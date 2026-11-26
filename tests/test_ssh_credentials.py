@@ -609,8 +609,11 @@ def test_catalog_provider_owner_scope_isolation_and_named_secrets(
 ) -> None:
     db_path = tmp_path / "catalog.db"
     monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(db_path))
-    monkeypatch.setenv("TEST_ALICE_TS_KEY", "tskey-auth-alice-secret-123456")
-    monkeypatch.setenv("TEST_ALICE_ADMIN_PW", "alice-admin-password-789")
+    from tests.broker_web_support import fake_sealbox
+
+    held = fake_sealbox(monkeypatch)
+    held["alice_boot:tailscale_auth_key"] = "tskey-auth-alice-secret-123456"
+    held["alice_boot:admin_password"] = "alice-admin-password-789"
 
     alice_scope = CredentialOwnerScope.user("usr_alice")
     credential_catalog.save_catalog(
@@ -623,12 +626,16 @@ def test_catalog_provider_owner_scope_isolation_and_named_secrets(
                         "admin_password": CatalogCredentialField(
                             kind="password",
                             visibility="secret",
-                            resolution_order=[CatalogSourceRef(source="env", env_var="TEST_ALICE_ADMIN_PW")],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id="alice_boot", field_ref="admin_password")
+                            ],
                         ),
                         "tailscale_auth_key": CatalogCredentialField(
                             kind="token",
                             visibility="secret",
-                            resolution_order=[CatalogSourceRef(source="env", env_var="TEST_ALICE_TS_KEY")],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id="alice_boot", field_ref="tailscale_auth_key")
+                            ],
                         ),
                     },
                 )
@@ -671,7 +678,7 @@ def test_catalog_provider_owner_scope_isolation_and_named_secrets(
         )
 
     # Team-scoped credentials resolve under OwnerScopeKind.TEAM and cannot be read by another team.
-    monkeypatch.setenv("TEST_TEAM_TS_KEY", "tskey-auth-team-secret-654321")
+    held["team_boot:tailscale_auth_key"] = "tskey-auth-team-secret-654321"
     credential_catalog.save_catalog(
         CredentialCatalog(
             credentials={
@@ -682,7 +689,9 @@ def test_catalog_provider_owner_scope_isolation_and_named_secrets(
                         "tailscale_auth_key": CatalogCredentialField(
                             kind="token",
                             visibility="secret",
-                            resolution_order=[CatalogSourceRef(source="env", env_var="TEST_TEAM_TS_KEY")],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id="team_boot", field_ref="tailscale_auth_key")
+                            ],
                         ),
                     },
                 )

@@ -1135,12 +1135,13 @@ async def test_credential_deletion_accepted_before_expiry_cannot_be_expired(
     assert completed_payload["used"] is True
 
 
-def test_resolve_secret_field_source_failover_env_file_then_credential_sources(
+def test_resolve_secret_field_source_failover_skips_legacy_env_to_credential_sources(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     file_secret = tmp_path / "password.txt"
     file_secret.write_text("from-file\n", encoding="utf-8")
+    monkeypatch.setenv("EXAMPLE_PASSWORD_FILE", str(file_secret))
     catalog = CredentialCatalog(
         credentials={
             "example": CatalogCredential(
@@ -1177,16 +1178,6 @@ def test_resolve_secret_field_source_failover_env_file_then_credential_sources(
         }
     )
 
-    resolved = credential_catalog.resolve_secret_field(
-        "example",
-        "password",
-        catalog=catalog,
-        env={"EXAMPLE_PASSWORD_FILE": str(file_secret)}, scope=TEST_OWNER_SCOPE,
-    )
-    assert not isinstance(resolved, ToolResult)
-    assert resolved.value == "from-file"
-    assert resolved.source == "env"
-
     calls: list[str] = []
 
     class FakeSource:
@@ -1205,7 +1196,7 @@ def test_resolve_secret_field_source_failover_env_file_then_credential_sources(
         lambda provider: FakeSource(provider),
     )
     resolved = credential_catalog.resolve_secret_field(
-        "example", "password", catalog=catalog, env={}, scope=TEST_OWNER_SCOPE
+        "example", "password", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
 
     assert not isinstance(resolved, ToolResult)
@@ -1232,7 +1223,7 @@ def test_resolve_secret_field_source_failover_env_file_then_credential_sources(
         lambda provider: KeepassFallbackSource(provider),
     )
     resolved = credential_catalog.resolve_secret_field(
-        "example", "password", catalog=catalog, env={}, scope=TEST_OWNER_SCOPE
+        "example", "password", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
 
     assert not isinstance(resolved, ToolResult)
@@ -1241,7 +1232,7 @@ def test_resolve_secret_field_source_failover_env_file_then_credential_sources(
     assert calls == ["bitwarden", "vault", "onepassword", "keepass"]
 
 
-def test_resolve_secret_field_prefers_team_env_over_process_env(
+def test_resolve_secret_field_refuses_legacy_env_and_ignores_team_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1255,7 +1246,7 @@ def test_resolve_secret_field_prefers_team_env_over_process_env(
         credentials={
             "example": CatalogCredential(
                 display_name="Example",
-                purpose="Testing team env priority.",
+                purpose="Testing legacy env refusal.",
                 fields={
                     "password": CatalogCredentialField(
                         kind="password",
@@ -1273,12 +1264,11 @@ def test_resolve_secret_field_prefers_team_env_over_process_env(
         "example", "password", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
 
-    assert not isinstance(resolved, ToolResult)
-    assert resolved.value == "from-team-file"
-    assert resolved.source == "env"
-    assert (
-        team_env.read_text(encoding="utf-8") == f"EXAMPLE_PASSWORD_FILE={file_secret}\n"
-    )
+    assert isinstance(resolved, ToolResult)
+    assert resolved.status == "error"
+    assert resolved.content["error_code"] == "credential_env_source_removed"
+    assert "from-team-file" not in json.dumps(resolved.content)
+    assert "from-process-env" not in json.dumps(resolved.content)
 
 
 def test_resolved_secret_cache_uses_sliding_ttl(
@@ -1323,28 +1313,28 @@ def test_resolved_secret_cache_uses_sliding_ttl(
     )
 
     first = credential_catalog.resolve_secret_field(
-        "example", "api_token", catalog=catalog, env={}, scope=TEST_OWNER_SCOPE
+        "example", "api_token", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
     assert not isinstance(first, ToolResult)
     assert calls == 1
 
     now[0] = 105.0
     second = credential_catalog.resolve_secret_field(
-        "example", "api_token", catalog=catalog, env={}, scope=TEST_OWNER_SCOPE
+        "example", "api_token", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
     assert not isinstance(second, ToolResult)
     assert calls == 1
 
     now[0] = 112.0
     third = credential_catalog.resolve_secret_field(
-        "example", "api_token", catalog=catalog, env={}, scope=TEST_OWNER_SCOPE
+        "example", "api_token", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
     assert not isinstance(third, ToolResult)
     assert calls == 1
 
     now[0] = 123.0
     fourth = credential_catalog.resolve_secret_field(
-        "example", "api_token", catalog=catalog, env={}, scope=TEST_OWNER_SCOPE
+        "example", "api_token", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
     assert not isinstance(fourth, ToolResult)
     assert calls == 2
@@ -1401,6 +1391,17 @@ def _env(name: str, field: str = "api_token") -> CredentialInjectionV1:
     return CredentialInjectionV1(placement=InjectionPlacement.ENV, name=name, field=field)
 
 
+def _ensure_fake_sealbox(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    from tests.broker_web_support import fake_sealbox
+
+    existing = getattr(credential_catalog.run_sealbox, "_fake_sealbox_held", None)
+    if isinstance(existing, dict):
+        return existing
+    held = fake_sealbox(monkeypatch)
+    credential_catalog.run_sealbox._fake_sealbox_held = held  # type: ignore[attr-defined]
+    return held
+
+
 def _save_linked_credential(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1410,10 +1411,13 @@ def _save_linked_credential(
     token: str = "LINKED-TOKEN-SECRET",
     credential_key: str = "example_api",
 ) -> None:
-    """Save a credential with a secret token (read from an env source) and a
+    """Save a credential with a secret token (in fake Sealbox) and a
     visible username, in the file-backed catalog of ``scope``."""
 
-    monkeypatch.setenv(token_env, token)
+    del token_env
+    held = _ensure_fake_sealbox(monkeypatch)
+    item_id = f"{scope.scope_kind}-{scope.owner_id}-{credential_key}"
+    held[f"{item_id}:api_token"] = token
     credential_catalog.save_catalog(
         CredentialCatalog(
             credentials={
@@ -1424,7 +1428,9 @@ def _save_linked_credential(
                         "api_token": CatalogCredentialField(
                             kind="token",
                             visibility="secret",
-                            resolution_order=[CatalogSourceRef(source="env", env_var=token_env)],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id=item_id, field_ref="api_token")
+                            ],
                         ),
                         "username": CatalogCredentialField(
                             kind="username",
@@ -1568,8 +1574,9 @@ def test_api_request_injects_account_and_team_gate_credentials_and_redacts_both(
         token="PERSON-GITEA-TOKEN",
         credential_key="gitea_person",
     )
-    monkeypatch.setenv("GATE_CLIENT_SECRET", "CF-GATE-SECRET-VALUE")
-    monkeypatch.setenv("GATE_QUERY_KEY", "GATE-QUERY-SECRET")
+    held = _ensure_fake_sealbox(monkeypatch)
+    held["gitea_gate:client_secret"] = "CF-GATE-SECRET-VALUE"
+    held["gitea_gate:gate_key"] = "GATE-QUERY-SECRET"
     credential_catalog.save_catalog(
         CredentialCatalog(
             credentials={
@@ -1580,12 +1587,16 @@ def test_api_request_injects_account_and_team_gate_credentials_and_redacts_both(
                         "client_secret": CatalogCredentialField(
                             kind="secret",
                             visibility="secret",
-                            resolution_order=[CatalogSourceRef(source="env", env_var="GATE_CLIENT_SECRET")],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id="gitea_gate", field_ref="client_secret")
+                            ],
                         ),
                         "gate_key": CatalogCredentialField(
                             kind="api_key",
                             visibility="secret",
-                            resolution_order=[CatalogSourceRef(source="env", env_var="GATE_QUERY_KEY")],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id="gitea_gate", field_ref="gate_key")
+                            ],
                         ),
                     },
                 )

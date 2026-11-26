@@ -233,7 +233,10 @@ async def test_web_requests_track_the_linked_account(links_world, monkeypatch) -
         return Response(int(answer))
 
     monkeypatch.setattr("secure_tool_broker.credential_catalog._send_api_request", fake_send)
-    monkeypatch.setenv("PORTAINER_TOKEN", "portainer-secret")
+    from tests.broker_web_support import fake_sealbox
+
+    held = fake_sealbox(monkeypatch)
+    held["PORTAINER_TOKEN"] = "portainer-secret"
     body = {
         "provider": "secure_requests",
         "action": "get",

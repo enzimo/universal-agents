@@ -140,7 +140,13 @@ def sealbox(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     return held
 
 
-def token_credential(env_var: str, *, field: str = "api_token", name: str = "Token") -> CatalogCredential:
+def token_credential(
+    item_id: str,
+    *,
+    field: str = "api_token",
+    name: str = "Token",
+    source: str = "sealbox",
+) -> CatalogCredential:
     return CatalogCredential(
         display_name=name,
         purpose="Tests account links.",
@@ -148,7 +154,7 @@ def token_credential(env_var: str, *, field: str = "api_token", name: str = "Tok
             field: CatalogCredentialField(
                 kind="token",
                 visibility="secret",
-                resolution_order=[CatalogSourceRef(source="env", env_var=env_var)],
+                resolution_order=[CatalogSourceRef(source=source, item_id=item_id, field_ref="value")],
             )
         },
     )
@@ -433,9 +439,11 @@ async def test_an_administrator_adds_the_teams_credential_without_replacing_a_st
     world, sealbox, monkeypatch
 ) -> None:
     gate, store = world
-    monkeypatch.setenv("PORTAINER_TOKEN", "older-team-secret")
     team = CredentialOwnerScope.team(TEST_TEAM)
-    save_credentials(team, **{"http-portainer-team": token_credential("PORTAINER_TOKEN", name="Older token")})
+    save_credentials(
+        team,
+        **{"http-portainer-team": token_credential("older-portainer-item", name="Older token", source="bitwarden")},
+    )
     service = SecureToolBrokerService(token=BROKER_ROOT, access_gate=gate)
     async with TestClient(TestServer(service.build_app())) as client:
         session = await (
@@ -452,7 +460,7 @@ async def test_an_administrator_adds_the_teams_credential_without_replacing_a_st
     assert submitted.status == 200
     credentials = load_catalog(scope=team).credentials
     older = credentials["http-portainer-team"].fields["api_token"].resolution_order[0]
-    assert older.source == "env" and older.env_var == "PORTAINER_TOKEN", "the stored credential is untouched"
+    assert older.source == "bitwarden" and older.item_id == "older-portainer-item", "the stored credential is untouched"
     assert set(credentials) == {"http-portainer-team", "http-portainer-team-2"}
     link = store.active_link(
         TEST_TEAM, "http:portainer", LinkOwnerKind.TEAM, TEST_TEAM, purpose=LinkPurpose.ACCOUNT
@@ -560,9 +568,9 @@ async def test_the_form_says_which_agents_use_the_account_for_whose_work(world) 
 
 
 @pytest.mark.asyncio
-async def test_web_requests_carry_the_linked_credential_only_in_the_linked_header(world, monkeypatch) -> None:
+async def test_web_requests_carry_the_linked_credential_only_in_the_linked_header(world, sealbox, monkeypatch) -> None:
     gate, store = world
-    monkeypatch.setenv("PORTAINER_TOKEN", "portainer-secret")
+    sealbox["PORTAINER_TOKEN"] = "portainer-secret"
     save_credentials(CredentialOwnerScope.team(TEST_TEAM), team_portainer=token_credential("PORTAINER_TOKEN"))
     link(store, LinkOwnerKind.TEAM, TEST_TEAM, "team_portainer")
     sent: list = []
@@ -606,7 +614,7 @@ async def test_web_requests_carry_the_linked_credential_only_in_the_linked_heade
 
 @pytest.mark.asyncio
 async def test_gated_web_request_requires_gate_link_sends_both_credentials_when_private_and_redacts_both(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, sealbox, monkeypatch
 ) -> None:
     from access_catalog.catalog import CatalogSource
     from access_control.account_sharing import TeamAccountSharing
@@ -652,8 +660,8 @@ tools:
         links=store,
     )
     monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "catalog.db"))
-    monkeypatch.setenv("GITEA_USER_TOKEN", "alice-gitea-secret")
-    monkeypatch.setenv("GITEA_GATE_SECRET", "team-cf-gate-secret")
+    sealbox["GITEA_USER_TOKEN"] = "alice-gitea-secret"
+    sealbox["GITEA_GATE_SECRET"] = "team-cf-gate-secret"
     save_credentials(CredentialOwnerScope.user("user-1"), alice_gitea=token_credential("GITEA_USER_TOKEN"))
     save_credentials(
         CredentialOwnerScope.team(TEST_TEAM),
@@ -1006,6 +1014,9 @@ async def test_gate_link_form_is_admin_only_ignores_sharing_and_works_with_auth_
     TeamAccountSharing(store, TEST_TEAM).choose_tool(gitea_tool, AccountSharing.PRIVATE, by="admin-1")
 
     saved_env_values: dict[str, dict[str, str]] = {}
+    from tests.broker_web_support import fake_sealbox
+
+    held = fake_sealbox(monkeypatch)
 
     def fake_collect(spec, values, *, scope):
         from secure_tool_broker.credential_catalog import (
@@ -1023,12 +1034,12 @@ async def test_gate_link_form_is_admin_only_ignores_sharing_and_works_with_auth_
         fields = {}
         for field_spec in spec["fields"]:
             fname = field_spec["name"]
-            env_var = f"TEST_{key.upper().replace('-', '_')}_{fname.upper()}"
-            monkeypatch.setenv(env_var, values[fname])
+            item_id = f"fake_{key}_{fname}"
+            held[item_id] = values[fname]
             fields[fname] = CatalogCredentialField(
                 kind="secret",
                 visibility="secret",
-                resolution_order=[CatalogSourceRef(source="env", env_var=env_var)],
+                resolution_order=[CatalogSourceRef(source="sealbox", item_id=item_id, field_ref="value")],
             )
         existing.credentials[key] = CatalogCredential(
             display_name=spec["display_name"],

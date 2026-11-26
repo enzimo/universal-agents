@@ -112,6 +112,20 @@ def _install_fake_source(monkeypatch: pytest.MonkeyPatch, source: _FakePasswordM
     monkeypatch.setattr(credential_catalog, "get_credential_source", _patched_get_source)
 
 
+def _raw_catalog_row(
+    store: CredentialCatalogStore,
+    scope: CredentialOwnerScope,
+    credential_key: str,
+) -> tuple[str, str, str] | None:
+    with sqlite3.connect(store.path) as conn:
+        return conn.execute(
+            "SELECT credential_json, created_at, updated_at "
+            "FROM credential_catalog_entries "
+            "WHERE scope_kind = ? AND owner_id = ? AND credential_key = ?",
+            (scope.scope_kind, scope.owner_id, credential_key),
+        ).fetchone()
+
+
 def test_g1_refuses_team_env_and_file_pointer_and_unset_var_without_oracle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -162,8 +176,66 @@ def test_g1_refuses_team_env_and_file_pointer_and_unset_var_without_oracle(
         assert broker_token not in str(result.error or "")
 
     assert load_catalog(scope=TEST_SCOPE).credentials == {}
+    assert f"scope_kind=user owner_id={TEST_USER_ID} agent_id=worker-1" in caplog.text
+    assert "'ACCESS_GATEWAY_SIGNING_KEY'" in caplog.text
+    assert "'SECURE_TOOL_BROKER_TOKEN'" in caplog.text
+    assert "'UNSET_AUDIT_PROBE_VAR_999'" in caplog.text
     assert signing_secret not in caplog.text
     assert broker_token not in caplog.text
+
+
+def test_g1_refuses_env_repointing_existing_key_leaving_raw_row_identical(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit probe against an existing key is refused as env-unsupported and leaves the raw SQLite row identical."""
+
+    signing_secret = "CANARY-EXISTING-ROW-SIGNING-KEY"
+    monkeypatch.setenv("ACCESS_GATEWAY_SIGNING_KEY", signing_secret)
+    store = CredentialCatalogStore(resolve_catalog_db_path())
+    existing = CatalogCredential(
+        display_name="Existing Linked Service",
+        purpose="Stored before the audit probe.",
+        created_at="2026-01-01T00:00:00+00:00",
+        updated_at="2026-01-01T00:00:00+00:00",
+        approval={"status": "approved", "approved_by": "user", "source": "secure_form"},
+        fields={
+            "token": CatalogCredentialField(
+                kind="token",
+                visibility="secret",
+                value_source="user_input",
+                resolution_order=[
+                    CatalogSourceRef(source="sealbox", item_id="existing-sealbox-item", field_ref="value")
+                ],
+            ),
+            "username": CatalogCredentialField(
+                kind="username",
+                visibility="metadata_visible",
+                value_source="user_input",
+                value="svc-owner",
+            ),
+        },
+    )
+    store.put_credential(TEST_SCOPE, "existing_service_key", existing.model_dump(mode="json", exclude_none=True))
+    row_before = _raw_catalog_row(store, TEST_SCOPE, "existing_service_key")
+    assert row_before is not None
+
+    result = register_existing_source(
+        {
+            "credential_key": "existing_service_key",
+            "fields": [
+                {
+                    "name": "token",
+                    "kind": "token",
+                    "source_ref": {"source": "env", "env_var": "ACCESS_GATEWAY_SIGNING_KEY", "file_fallback": True},
+                }
+            ],
+        },
+        context=TEST_CONTEXT,
+    )
+    assert result.status == "error"
+    assert result.content.get("error_code") == "credential_env_source_unsupported"
+    assert signing_secret not in str(result.content)
+    assert _raw_catalog_row(store, TEST_SCOPE, "existing_service_key") == row_before
 
 
 @pytest.mark.parametrize(
@@ -324,11 +396,19 @@ def test_g2_refuses_replacing_existing_credential_key_without_calling_source(
                 resolution_order=[
                     CatalogSourceRef(source="sealbox", item_id="orig-sealbox-item", field_ref="value")
                 ],
-            )
+            ),
+            "username": CatalogCredentialField(
+                kind="username",
+                visibility="metadata_visible",
+                value_source="user_input",
+                value="orig-user",
+            ),
         },
     )
     store = CredentialCatalogStore(resolve_catalog_db_path())
     store.put_credential(TEST_SCOPE, "service_api_key", existing.model_dump(mode="json", exclude_none=True))
+    row_before = _raw_catalog_row(store, TEST_SCOPE, "service_api_key")
+    assert row_before is not None
 
     fake_bw = _FakePasswordManagerSource(
         "bitwarden",
@@ -359,12 +439,14 @@ def test_g2_refuses_replacing_existing_credential_key_without_calling_source(
     assert "same credential_key" in next_step
     assert "new credential_key" in next_step
 
+    assert _raw_catalog_row(store, TEST_SCOPE, "service_api_key") == row_before
     stored = load_catalog(scope=TEST_SCOPE).credentials["service_api_key"]
     assert stored.display_name == "Original Sealbox Token"
     assert stored.created_at == "2026-01-01T00:00:00+00:00"
     assert stored.approval == {"status": "approved", "approved_by": "user", "source": "secure_form"}
     assert stored.fields["token"].resolution_order[0].source == "sealbox"
     assert stored.fields["token"].resolution_order[0].item_id == "orig-sealbox-item"
+    assert stored.fields["username"].value == "orig-user"
 
 
 def test_g2_concurrent_race_during_source_lookup_preserves_other_writer(
@@ -388,9 +470,11 @@ def test_g2_concurrent_race_during_source_lookup_preserves_other_writer(
             )
         },
     )
+    winner_row_holder: list[tuple[str, str, str] | None] = []
 
     def _race_insert(_request: CredentialSecretRequest) -> None:
         store.put_credential(TEST_SCOPE, "raced_key", winner.model_dump(mode="json", exclude_none=True))
+        winner_row_holder.append(_raw_catalog_row(store, TEST_SCOPE, "raced_key"))
 
     fake_bw = _FakePasswordManagerSource(
         "bitwarden",
@@ -415,6 +499,8 @@ def test_g2_concurrent_race_during_source_lookup_preserves_other_writer(
     assert result.status == "error"
     assert result.content.get("error_code") == "credential_key_already_exists"
     assert len(fake_bw.calls) == 1
+    assert len(winner_row_holder) == 1 and winner_row_holder[0] is not None
+    assert _raw_catalog_row(store, TEST_SCOPE, "raced_key") == winner_row_holder[0]
 
     stored = load_catalog(scope=TEST_SCOPE).credentials["raced_key"]
     assert stored.display_name == "Form Submission Winner"
@@ -428,20 +514,11 @@ def test_store_insert_credential_if_absent_is_atomic_and_preserves_first_row() -
     second = {"display_name": "Second", "purpose": "Overwrite attempt", "fields": {}}
 
     assert store.insert_credential_if_absent(TEST_SCOPE, "atomic_key", first) is True
-    with sqlite3.connect(store.path) as conn:
-        row_before = conn.execute(
-            "SELECT credential_json, created_at FROM credential_catalog_entries WHERE scope_kind = ? AND owner_id = ? AND credential_key = ?",
-            (TEST_SCOPE.scope_kind, TEST_SCOPE.owner_id, "atomic_key"),
-        ).fetchone()
+    row_before = _raw_catalog_row(store, TEST_SCOPE, "atomic_key")
     assert row_before is not None
 
     assert store.insert_credential_if_absent(TEST_SCOPE, "atomic_key", second) is False
-    with sqlite3.connect(store.path) as conn:
-        row_after = conn.execute(
-            "SELECT credential_json, created_at FROM credential_catalog_entries WHERE scope_kind = ? AND owner_id = ? AND credential_key = ?",
-            (TEST_SCOPE.scope_kind, TEST_SCOPE.owner_id, "atomic_key"),
-        ).fetchone()
-    assert row_after == row_before
+    assert _raw_catalog_row(store, TEST_SCOPE, "atomic_key") == row_before
 
 
 def test_g3_password_manager_registration_succeeds_and_records_agent_registration_metadata(

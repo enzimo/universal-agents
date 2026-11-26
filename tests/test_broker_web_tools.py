@@ -24,7 +24,7 @@ from tests.task_work_support import set_agent_ref
 from runtime_settings.instance_layout import InstanceLayout
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 from tests.broker_access_support import TEST_TEAM
-from tests.broker_web_support import CEDAR_BINARY, build_gate, isolate_credentials, start_broker, work_for
+from tests.broker_web_support import CEDAR_BINARY, build_gate, fake_sealbox, isolate_credentials, start_broker, work_for
 
 TEAM_EXA_KEY = "team-exa-secret-value"
 PERSON_EXA_KEY = "person-exa-secret-value"
@@ -67,10 +67,7 @@ def agent(tmp_path: Path):
 @pytest.fixture
 def secrets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     isolate_credentials(tmp_path, monkeypatch)
-    monkeypatch.setenv("TEST_TEAM_EXA_KEY", TEAM_EXA_KEY)
-    monkeypatch.setenv("TEST_PERSON_EXA_KEY", PERSON_EXA_KEY)
-    monkeypatch.setenv("TEST_TEAM_BRAVE_KEY", TEAM_BRAVE_KEY)
-    monkeypatch.setenv("TEST_CRAWL4AI_TOKEN", CRAWL4AI_TOKEN)
+    fake_sealbox(monkeypatch)
 
 
 @pytest.fixture
@@ -101,7 +98,7 @@ def _assert_no_secret_left_the_broker(broker) -> None:
 
 
 def _team_exa(broker) -> None:
-    broker.store_credential(CredentialOwnerScope.team(TEST_TEAM), "exa_team", "TEST_TEAM_EXA_KEY", "api_key")
+    broker.store_credential(CredentialOwnerScope.team(TEST_TEAM), "exa_team", TEAM_EXA_KEY, "api_key")
     broker.link("http:exa", "exa_team")
 
 
@@ -127,7 +124,7 @@ def test_the_persons_own_linked_key_beats_the_teams(broker, agent) -> None:
     from custom_tools.exa_tools import exa_get_contents
 
     _team_exa(broker)
-    broker.store_credential(CredentialOwnerScope.user("user-1"), "exa_mine", "TEST_PERSON_EXA_KEY", "api_key")
+    broker.store_credential(CredentialOwnerScope.user("user-1"), "exa_mine", PERSON_EXA_KEY, "api_key")
     broker.link("http:exa", "exa_mine", person_id="user-1")
     broker.answer_with({"results": [], "statuses": []})
 
@@ -168,7 +165,7 @@ def test_system_work_uses_the_teams_linked_key(broker, agent, monkeypatch) -> No
 def test_brave_search_goes_through_the_broker_and_saves_artifacts(broker, agent) -> None:
     from custom_tools.web_research_artifact_tools import brave_web_search_artifact
 
-    broker.store_credential(CredentialOwnerScope.team(TEST_TEAM), "brave_team", "TEST_TEAM_BRAVE_KEY", "api_key")
+    broker.store_credential(CredentialOwnerScope.team(TEST_TEAM), "brave_team", TEAM_BRAVE_KEY, "api_key")
     broker.link("http:brave-search", "brave_team")
     broker.answer_with(
         {
@@ -283,7 +280,7 @@ def test_the_screenshot_tool_reaches_the_configured_crawl4ai_server_through_the_
     from custom_tools.web_service_tools import capture_web_screenshot
 
     monkeypatch.setenv("CRAWL4AI_BASE_URL", CRAWL4AI_URL)
-    broker.store_credential(CredentialOwnerScope.team(TEST_TEAM), "crawl4ai_team", "TEST_CRAWL4AI_TOKEN", "api_token")
+    broker.store_credential(CredentialOwnerScope.team(TEST_TEAM), "crawl4ai_team", CRAWL4AI_TOKEN, "api_token")
     broker.link("http:crawl4ai", "crawl4ai_team")
     png = _png(8, 6)
     broker.answer_with({"success": True, "results": [{"success": True, "url": "https://example.com", "screenshot": base64.b64encode(png).decode()}]})
@@ -322,7 +319,7 @@ def test_with_authorization_on_agents_use_the_web_tools_without_asking_unless_bl
     running, stop = start_broker(gate, monkeypatch)
     try:
         work_for(monkeypatch, "user-1")
-        running.store_credential(CredentialOwnerScope.team(TEST_TEAM), "brave_team", "TEST_TEAM_BRAVE_KEY", "api_key")
+        running.store_credential(CredentialOwnerScope.team(TEST_TEAM), "brave_team", TEAM_BRAVE_KEY, "api_key")
         running.link("http:brave-search", "brave_team")
         running.answer_with({"web": {"results": []}})
 

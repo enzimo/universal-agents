@@ -288,29 +288,40 @@ async def test_broker_session_saves_approved_template_variant(
 OWNER = CredentialOwnerScope.user("person-1")
 
 
-def test_register_existing_env_source_stores_only_source_ref(
+def test_register_existing_password_manager_source_stores_only_source_ref(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "credential_catalog.db"))
-    secret_file = tmp_path / "twitter-token.txt"
-    secret_file.write_text("TWITTER-SECRET\n", encoding="utf-8")
-    monkeypatch.setenv("TWITTER_BEARER_TOKEN_FILE", str(secret_file))
+
+    class FakeBitwardenSource:
+        name = "bitwarden"
+
+        def get_secret(self, request):
+            assert request.ref.item_id == "bw-twitter-item"
+            assert request.field_ref == "password"
+            return "TWITTER-SECRET"
+
+    monkeypatch.setattr(
+        credential_catalog,
+        "get_credential_source",
+        lambda source: FakeBitwardenSource() if source == "bitwarden" else None,
+    )
 
     result = credential_catalog.register_existing_source(
         {
             "credential_key": "x_twitter_api_token",
             "display_name": "X/Twitter API Token",
-            "purpose": "Bootstrap env token registration.",
+            "purpose": "Existing password-manager token registration.",
             "fields": [
                 {
                     "name": "api_token",
                     "kind": "token",
                     "visibility": "secret",
                     "source_ref": {
-                        "source": "env",
-                        "env_var": "TWITTER_BEARER_TOKEN",
-                        "file_fallback": True,
+                        "source": "bitwarden",
+                        "item_id": "bw-twitter-item",
+                        "field_ref": "password",
                     },
                 }
             ],
@@ -323,30 +334,36 @@ def test_register_existing_env_source_stores_only_source_ref(
     assert "bindings" not in result.content["metadata"]
     catalog = credential_catalog.load_catalog(scope=OWNER)
     source_ref = catalog.credentials["x_twitter_api_token"].fields["api_token"].resolution_order[0]
-    assert source_ref.env_var == "TWITTER_BEARER_TOKEN"
+    assert source_ref.source == "bitwarden"
+    assert source_ref.item_id == "bw-twitter-item"
     assert "TWITTER-SECRET" not in json.dumps(catalog.model_dump(mode="json"), sort_keys=True)
 
 
-def test_register_existing_env_source_missing_returns_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_register_existing_env_source_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "credential_catalog.db"))
+    secret_file = tmp_path / "twitter-token.txt"
+    secret_file.write_text("TWITTER-SECRET\n", encoding="utf-8")
+    monkeypatch.setenv("TWITTER_BEARER_TOKEN_FILE", str(secret_file))
 
-    result = credential_catalog.register_existing_source(
-        {
-            "credential_key": "missing_token",
-            "fields": [
-                {
-                    "name": "api_token",
-                    "kind": "token",
-                    "visibility": "secret",
-                    "source_ref": {"source": "env", "env_var": "MISSING_TOKEN", "file_fallback": True},
-                }
-            ],
-        },
-        scope=OWNER,
-    )
-
-    assert result.status == "error"
-    assert result.content["status"] == "credential_unavailable"
+    for cred_key, env_var in (("x_twitter_api_token", "TWITTER_BEARER_TOKEN"), ("missing_token", "MISSING_TOKEN")):
+        result = credential_catalog.register_existing_source(
+            {
+                "credential_key": cred_key,
+                "fields": [
+                    {
+                        "name": "api_token",
+                        "kind": "token",
+                        "visibility": "secret",
+                        "source_ref": {"source": "env", "env_var": env_var, "file_fallback": True},
+                    }
+                ],
+            },
+            scope=OWNER,
+        )
+        assert result.status == "error"
+        assert result.content["error_code"] == "credential_env_source_unsupported"
+        assert "TWITTER-SECRET" not in json.dumps(result.content, sort_keys=True)
+    assert credential_catalog.load_catalog(scope=OWNER).credentials == {}
 
 
 @pytest.mark.asyncio

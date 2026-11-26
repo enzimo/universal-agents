@@ -111,7 +111,9 @@ _PLACEHOLDER_PATTERN = re.compile(
 _ALLOWED_API_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"}
 OPENSHELL_DEFAULT_PROVIDER_TYPE = "generic"
 _OPENSHELL_PROVIDER_TYPE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-# Error codes of credential.register_existing_source.
+# Error codes and removed-source marker for credential.register_existing_source.
+_REMOVED_ENV_SOURCE = "env"
+_MAX_LOGGED_ENV_VAR_LEN = 128
 CREDENTIAL_ENV_SOURCE_UNSUPPORTED = "credential_env_source_unsupported"
 CREDENTIAL_KEY_ALREADY_EXISTS = "credential_key_already_exists"
 CREDENTIAL_SOURCE_UNSUPPORTED = "credential_source_unsupported"
@@ -125,10 +127,14 @@ OPENSHELL_SANDBOX_NOT_OURS = "openshell_sandbox_not_the_persons"
 
 
 class CatalogSourceRef(BaseModel):
-    source: str = Field(description="Credential source type: sealbox, bitwarden, vault, onepassword, or keepass.")
+    # Keep this description verbatim: it is hashed into the frozen
+    # broker_credentials/2 team-transfer schema fingerprint. Version 2 archives
+    # can still hold legacy env references, which this runtime never resolves.
+    source: str = Field(description="Credential source type: env, sealbox, bitwarden, vault, onepassword, or keepass.")
     # Legacy persistence fields retained so pre-existing env-backed rows still
-    # name their variable for the startup warning and stored JSON does not churn
-    # on save; never read to resolve a secret value.
+    # name their variable for startup/import warnings, stored JSON does not churn
+    # on save, and the frozen broker_credentials/2 schema fingerprint stays
+    # intact; never read to resolve a secret value.
     env_var: str | None = None
     file_fallback: bool = True
     item_id: str | None = None
@@ -229,6 +235,40 @@ def _default_secret_cache_ttl_seconds() -> int:
         return 300
 
 
+def warn_legacy_env_catalog_entry(
+    *,
+    scope: CredentialOwnerScope,
+    credential_key: str,
+    credential: CatalogCredential,
+    context: str = "startup",
+) -> int:
+    """Log one warning per legacy env source reference on a catalog entry.
+
+    Never reads or logs any environment variable value.
+    """
+
+    warned = 0
+    for field_name, field in credential.fields.items():
+        for source_ref in field.resolution_order:
+            if source_ref.source != _REMOVED_ENV_SOURCE:
+                continue
+            env_var = _string(source_ref.env_var) or "<unset>"
+            _LOGGER.warning(
+                "Legacy env-backed catalog credential entry is no longer supported and will not resolve. "
+                "Re-enter the credential through the broker's secure form or /link, or delete the catalog entry. "
+                "event=legacy_env_catalog_credential_detected context=%s scope_kind=%s owner_id=%s "
+                "credential_key=%s field_ref=%s env_var=%s",
+                context,
+                scope.scope_kind,
+                scope.owner_id,
+                credential_key,
+                field_name,
+                env_var,
+            )
+            warned += 1
+    return warned
+
+
 def warn_legacy_env_catalog_credentials(*, db_path: Path | None = None) -> int:
     """Log one warning per legacy env-backed catalog field at broker startup.
 
@@ -261,23 +301,12 @@ def warn_legacy_env_catalog_credentials(*, db_path: Path | None = None) -> int:
                 exc,
             )
             continue
-        for field_name, field in credential.fields.items():
-            for source_ref in field.resolution_order:
-                if source_ref.source != "env":
-                    continue
-                env_var = _string(source_ref.env_var) or "<unset>"
-                _LOGGER.warning(
-                    "Legacy env-backed catalog credential entry is no longer supported and will not resolve. "
-                    "Re-enter the credential through the broker's secure form or /link, or delete the catalog entry. "
-                    "event=legacy_env_catalog_credential_detected scope_kind=%s owner_id=%s "
-                    "credential_key=%s field_ref=%s env_var=%s",
-                    scope.scope_kind,
-                    scope.owner_id,
-                    credential_key,
-                    field_name,
-                    env_var,
-                )
-                warned += 1
+        warned += warn_legacy_env_catalog_entry(
+            scope=scope,
+            credential_key=credential_key,
+            credential=credential,
+            context="startup",
+        )
     return warned
 
 
@@ -462,7 +491,7 @@ def resolve_secret_field(
     source_failed = False
     env_source_removed = False
     for source_index, source_ref in enumerate(field.resolution_order):
-        if source_ref.source == "env":
+        if source_ref.source == _REMOVED_ENV_SOURCE:
             env_source_removed = True
             _LOGGER.warning(
                 "Legacy env-backed credential source is no longer supported. "
@@ -511,16 +540,9 @@ def _resolve_source_ref(
     *,
     scope: CredentialOwnerScope,
 ) -> str | ToolResult | None:
-    if source_ref.source == "env":
-        _LOGGER.warning(
-            "Legacy env-backed credential source is no longer supported. "
-            "event=credential_env_source_removed"
-        )
-        return ToolResult(
-            status="error",
-            error="Environment-backed catalog credentials are no longer supported.",
-            content={"error_code": CREDENTIAL_ENV_SOURCE_REMOVED},
-        )
+    # Callers (resolve_secret_field and register_existing_source) filter out
+    # _REMOVED_ENV_SOURCE beforehand; even if called directly, env is not a
+    # registered source so get_credential_source returns None and fails closed.
     source = get_credential_source(source_ref.source)
     if source is None:
         return ToolResult(status="error", error=f"Credential source is not registered: {source_ref.source}")
@@ -840,46 +862,48 @@ def collect_credential(
         return ToolResult(status="error", error=f"Credential collection failed: {exc}")
 
 
-def _mapping_has_env_var_key(payload: Mapping[str, Any]) -> bool:
-    return bool(_string(payload.get("env_var") or payload.get("source_env_var")))
+def _mapping_env_var(payload: Mapping[str, Any]) -> str | None:
+    return _string(payload.get("env_var") or payload.get("source_env_var")) or None
 
 
-def _field_spec_has_env_var_key(field_spec: Any) -> bool:
+def _iter_field_spec_mappings(field_spec: Any) -> list[Mapping[str, Any]]:
     if not isinstance(field_spec, Mapping):
-        return False
-    if _mapping_has_env_var_key(field_spec):
-        return True
+        return []
+    mappings: list[Mapping[str, Any]] = [field_spec]
     raw_ref = field_spec.get("source_ref")
-    if isinstance(raw_ref, Mapping) and _mapping_has_env_var_key(raw_ref):
-        return True
+    if isinstance(raw_ref, Mapping):
+        mappings.append(raw_ref)
     raw_order = field_spec.get("resolution_order")
-    return isinstance(raw_order, list) and any(
-        isinstance(item, Mapping) and _mapping_has_env_var_key(item) for item in raw_order
-    )
+    if isinstance(raw_order, list):
+        mappings.extend(item for item in raw_order if isinstance(item, Mapping))
+    return mappings
 
 
-def _request_has_env_var_key(request_payload: Mapping[str, Any]) -> bool:
-    """Detect raw env_var/source_env_var keys on the normalized request payload."""
-    if _mapping_has_env_var_key(request_payload):
-        return True
+def _first_requested_env_var(request_payload: Mapping[str, Any]) -> str | None:
+    """Return the first raw env_var/source_env_var on the normalized request payload."""
+    mappings: list[Mapping[str, Any]] = [request_payload]
     raw_refs = request_payload.get("source_refs") or request_payload.get("resolution_order")
-    if isinstance(raw_refs, Mapping) and any(
-        isinstance(raw_ref, Mapping) and _mapping_has_env_var_key(raw_ref)
-        for raw_ref in raw_refs.values()
-    ):
-        return True
+    if isinstance(raw_refs, Mapping):
+        mappings.extend(ref for ref in raw_refs.values() if isinstance(ref, Mapping))
     raw_fields = request_payload.get("fields")
     field_items = (
         list(raw_fields.values()) if isinstance(raw_fields, Mapping)
         else raw_fields if isinstance(raw_fields, list)
         else []
     )
-    return any(_field_spec_has_env_var_key(field_spec) for field_spec in field_items)
+    for field_spec in field_items:
+        mappings.extend(_iter_field_spec_mappings(field_spec))
+    return next(
+        (env_var for mapping in mappings if (env_var := _mapping_env_var(mapping)) is not None),
+        None,
+    )
 
 
 def _validate_existing_source_refs(
     *,
     credential_key: str,
+    scope: CredentialOwnerScope,
+    agent_id: str | None,
     request_payload: Mapping[str, Any],
     source_refs_by_field: Mapping[str, CatalogSourceRef],
 ) -> ToolResult | None:
@@ -890,16 +914,27 @@ def _validate_existing_source_refs(
             or request_payload.get("credential_provider")
         )
     )
+    requested_env_var = _first_requested_env_var(request_payload)
     uses_env = (
-        top_level_source == "env"
-        or any(source_ref.source == "env" for source_ref in source_refs_by_field.values())
-        or _request_has_env_var_key(request_payload)
+        top_level_source == _REMOVED_ENV_SOURCE
+        or any(source_ref.source == _REMOVED_ENV_SOURCE for source_ref in source_refs_by_field.values())
+        or requested_env_var is not None
     )
     if uses_env:
+        logged_env_var = (
+            requested_env_var[:_MAX_LOGGED_ENV_VAR_LEN]
+            if requested_env_var is not None
+            else None
+        )
         _LOGGER.warning(
             "Refused env-backed credential registration. "
-            "event=credential_env_source_registration_refused credential_key=%s",
+            "event=credential_env_source_registration_refused scope_kind=%s owner_id=%s agent_id=%s "
+            "credential_key=%s env_var=%r",
+            scope.scope_kind,
+            scope.owner_id,
+            agent_id or "<unknown>",
             credential_key,
+            logged_env_var,
         )
         return ToolResult(
             status="error",
@@ -920,7 +955,11 @@ def _validate_existing_source_refs(
         if get_credential_source(source_ref.source) is None:
             _LOGGER.warning(
                 "Refused unregistered credential source in register_existing_source. "
-                "event=credential_unsupported_source_registration_refused credential_key=%s source=%s",
+                "event=credential_unsupported_source_registration_refused scope_kind=%s owner_id=%s agent_id=%s "
+                "credential_key=%s source=%r",
+                scope.scope_kind,
+                scope.owner_id,
+                agent_id or "<unknown>",
                 credential_key,
                 source_ref.source,
             )
@@ -945,12 +984,14 @@ def _existing_source_replace_refused(
     credential_key: str,
     *,
     scope: CredentialOwnerScope,
+    agent_id: str | None = None,
 ) -> ToolResult:
     _LOGGER.warning(
         "Refused overwriting an existing credential key via register_existing_source. "
-        "event=credential_existing_source_replace_refused scope_kind=%s owner_id=%s credential_key=%s",
+        "event=credential_existing_source_replace_refused scope_kind=%s owner_id=%s agent_id=%s credential_key=%s",
         scope.scope_kind,
         scope.owner_id,
+        agent_id or "<unknown>",
         credential_key,
     )
     return ToolResult(
@@ -980,12 +1021,15 @@ def register_existing_source(
 ) -> ToolResult:
     try:
         resolved_scope = _owner_scope(context=context, scope=scope)
+        agent_id = _string(context.agent_id) or None if context is not None else None
         request_payload = _normalize_existing_source_request_payload(dict(params.get("request") or params))
         credential_key = _credential_key(request_payload.get("credential_key"))
         field_specs = _normalize_field_specs(request_payload.get("fields") or [])
         source_refs_by_field = _normalize_source_refs_by_field(request_payload)
         source_refusal = _validate_existing_source_refs(
             credential_key=credential_key,
+            scope=resolved_scope,
+            agent_id=agent_id,
             request_payload=request_payload,
             source_refs_by_field=source_refs_by_field,
         )
@@ -1012,7 +1056,7 @@ def register_existing_source(
             )
         catalog = load_catalog(scope=resolved_scope)
         if credential_key in catalog.credentials:
-            return _existing_source_replace_refused(credential_key, scope=resolved_scope)
+            return _existing_source_replace_refused(credential_key, scope=resolved_scope, agent_id=agent_id)
         public_fields: dict[str, str] = {}
         catalog_fields: dict[str, CatalogCredentialField] = {}
         missing_fields: list[str] = []
@@ -1069,8 +1113,8 @@ def register_existing_source(
             "owner_scope_kind": resolved_scope.scope_kind,
             "owner_id": resolved_scope.owner_id,
         }
-        if context is not None and _string(context.agent_id):
-            registration_record["agent_id"] = _string(context.agent_id)
+        if agent_id:
+            registration_record["agent_id"] = agent_id
         credential = CatalogCredential(
             display_name=_string(request_payload.get("display_name")) or credential_key,
             purpose=_string(request_payload.get("purpose"))
@@ -1081,7 +1125,7 @@ def register_existing_source(
             fields=catalog_fields,
         )
         if not _insert_catalog_credential_if_absent(credential_key, credential, scope=resolved_scope):
-            return _existing_source_replace_refused(credential_key, scope=resolved_scope)
+            return _existing_source_replace_refused(credential_key, scope=resolved_scope, agent_id=agent_id)
         _SECRET_CACHE.clear()
         return ToolResult(
             status="success",
@@ -1943,7 +1987,7 @@ def delete_credential(
                 for source_ref in field.resolution_order:
                     if source_ref.source == "sealbox":
                         refs.append(source_ref)
-                    elif source_ref.source == "env":
+                    elif source_ref.source == _REMOVED_ENV_SOURCE:
                         has_legacy_env_ref = True
                     else:
                         return ToolResult(

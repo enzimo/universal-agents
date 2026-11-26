@@ -2573,9 +2573,12 @@ async def test_agent_ssh_tools_end_to_end_delegated_worker_primitives_and_shutdo
         "SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH",
         str(instance.config.credential_catalog_database_path),
     )
-    monkeypatch.setenv("TEST_E2E_SSH_PRIV", client_priv)
-    monkeypatch.setenv("TEST_E2E_ADMIN_PW", admin_pw)
-    monkeypatch.setenv("TEST_E2E_TS_KEY", ts_key)
+    from tests.broker_web_support import fake_sealbox
+
+    held = fake_sealbox(monkeypatch)
+    held["e2e_ssh_key:ssh_private_key"] = client_priv
+    held["e2e_boot:admin_password"] = admin_pw
+    held["e2e_boot:tailscale_auth_key"] = ts_key
     scope = CredentialOwnerScope.user(exec_service.owner.owner_id)
     credential_catalog.save_catalog(
         CredentialCatalog(
@@ -2594,7 +2597,9 @@ async def test_agent_ssh_tools_end_to_end_delegated_worker_primitives_and_shutdo
                             kind="credential_file",
                             visibility="secret",
                             value_source="existing_source",
-                            resolution_order=[CatalogSourceRef(source="env", env_var="TEST_E2E_SSH_PRIV")],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id="e2e_ssh_key", field_ref="ssh_private_key")
+                            ],
                         ),
                     },
                 ),
@@ -2612,13 +2617,17 @@ async def test_agent_ssh_tools_end_to_end_delegated_worker_primitives_and_shutdo
                             kind="password",
                             visibility="secret",
                             value_source="existing_source",
-                            resolution_order=[CatalogSourceRef(source="env", env_var="TEST_E2E_ADMIN_PW")],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id="e2e_boot", field_ref="admin_password")
+                            ],
                         ),
                         "tailscale_auth_key": CatalogCredentialField(
                             kind="token",
                             visibility="secret",
                             value_source="existing_source",
-                            resolution_order=[CatalogSourceRef(source="env", env_var="TEST_E2E_TS_KEY")],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id="e2e_boot", field_ref="tailscale_auth_key")
+                            ],
                         ),
                     },
                 ),
@@ -2855,7 +2864,7 @@ async def test_agent_ssh_tools_end_to_end_delegated_worker_primitives_and_shutdo
         assert "--hostname" in ts_data["args"] and "--ssh" in ts_data["args"]
 
         # Critic Note #1: Multiline stored credential returns structured invalid_credential_value without leaking secret.
-        monkeypatch.setenv("TEST_E2E_TS_KEY", "tskey-bad-line1\nline2-secret")
+        held["e2e_boot:tailscale_auth_key"] = "tskey-bad-line1\nline2-secret"
         bad_cred_res = await _invoke_with_access_hook(
             worker,
             tools.run_execution_ssh_sudo,
@@ -2869,7 +2878,7 @@ async def test_agent_ssh_tools_end_to_end_delegated_worker_primitives_and_shutdo
         assert bad_cred_res["field_name"] == "tailscale_auth_key"
         assert "next_step" in bad_cred_res
         assert "line2-secret" not in json.dumps(bad_cred_res)
-        monkeypatch.setenv("TEST_E2E_TS_KEY", ts_key)
+        held["e2e_boot:tailscale_auth_key"] = ts_key
 
         # Worker uploads non-sensitive workspace files via upload_execution_ssh_bundle; sensitive files, symlinks,
         # and missing paths return accurate error codes (C76(b)).
@@ -4234,7 +4243,10 @@ async def test_c82_tightened_network_rules_and_removed_pinned_target_stop_live_w
         "SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH",
         str(instance.config.credential_catalog_database_path),
     )
-    monkeypatch.setenv("TEST_C82_PRIV_KEY", client_priv)
+    from tests.broker_web_support import fake_sealbox
+
+    held = fake_sealbox(monkeypatch)
+    held["c82_key:ssh_private_key"] = client_priv
     exec_service_init = ExecutionControlService(lead)
     scope = CredentialOwnerScope.user(exec_service_init.owner.owner_id)
     credential_catalog.save_catalog(
@@ -4254,7 +4266,9 @@ async def test_c82_tightened_network_rules_and_removed_pinned_target_stop_live_w
                             kind="credential_file",
                             visibility="secret",
                             value_source="existing_source",
-                            resolution_order=[CatalogSourceRef(source="env", env_var="TEST_C82_PRIV_KEY")],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id="c82_key", field_ref="ssh_private_key")
+                            ],
                         ),
                     },
                 )
@@ -7295,9 +7309,12 @@ async def test_ssh_recipe_only_delegation_end_to_end_real_cedar(
         "SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH",
         str(instance.config.credential_catalog_database_path),
     )
-    monkeypatch.setenv("TEST_RECIPE_E2E_SSH_PRIV", client_priv)
-    monkeypatch.setenv("TEST_RECIPE_E2E_ADMIN_PW", admin_pw)
-    monkeypatch.setenv("TEST_RECIPE_E2E_TS_KEY", ts_key)
+    from tests.broker_web_support import fake_sealbox
+
+    held = fake_sealbox(monkeypatch)
+    held["recipe_ssh_key:ssh_private_key"] = client_priv
+    held["recipe_boot:admin_password"] = admin_pw
+    held["recipe_boot:tailscale_auth_key"] = ts_key
     scope = CredentialOwnerScope.user(exec_service.owner.owner_id)
     credential_catalog.save_catalog(
         CredentialCatalog(
@@ -7317,7 +7334,9 @@ async def test_ssh_recipe_only_delegation_end_to_end_real_cedar(
                             visibility="secret",
                             value_source="existing_source",
                             resolution_order=[
-                                CatalogSourceRef(source="env", env_var="TEST_RECIPE_E2E_SSH_PRIV")
+                                CatalogSourceRef(
+                                    source="sealbox", item_id="recipe_ssh_key", field_ref="ssh_private_key"
+                                )
                             ],
                         ),
                     },
@@ -7337,7 +7356,7 @@ async def test_ssh_recipe_only_delegation_end_to_end_real_cedar(
                             visibility="secret",
                             value_source="existing_source",
                             resolution_order=[
-                                CatalogSourceRef(source="env", env_var="TEST_RECIPE_E2E_ADMIN_PW")
+                                CatalogSourceRef(source="sealbox", item_id="recipe_boot", field_ref="admin_password")
                             ],
                         ),
                         "tailscale_auth_key": CatalogCredentialField(
@@ -7345,7 +7364,9 @@ async def test_ssh_recipe_only_delegation_end_to_end_real_cedar(
                             visibility="secret",
                             value_source="existing_source",
                             resolution_order=[
-                                CatalogSourceRef(source="env", env_var="TEST_RECIPE_E2E_TS_KEY")
+                                CatalogSourceRef(
+                                    source="sealbox", item_id="recipe_boot", field_ref="tailscale_auth_key"
+                                )
                             ],
                         ),
                     },

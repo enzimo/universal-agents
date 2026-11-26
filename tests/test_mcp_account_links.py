@@ -120,7 +120,10 @@ def prepare(tmp_path: Path, monkeypatch, endpoint: str):
     config.save(path)
     record = reconcile_instance_mcp_connections(config)[0]
     monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "credentials.db"))
-    monkeypatch.setenv("UA_STORED_TEST_TOKEN", TOKEN)
+    from tests.broker_web_support import fake_sealbox
+
+    held = fake_sealbox(monkeypatch)
+    held["crawl4ai_api_token"] = TOKEN
     save_catalog(
         CredentialCatalog(
             credentials={
@@ -131,7 +134,9 @@ def prepare(tmp_path: Path, monkeypatch, endpoint: str):
                         "api_token": CatalogCredentialField(
                             kind="token",
                             visibility="secret",
-                            resolution_order=[CatalogSourceRef(source="env", env_var="UA_STORED_TEST_TOKEN")],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id="crawl4ai_api_token", field_ref="value")
+                            ],
                         )
                     },
                 )

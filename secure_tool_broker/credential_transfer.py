@@ -467,6 +467,7 @@ def _import_catalog_entry(record: CatalogEntryV1) -> None:
         _SECRET_CACHE,
         _normalize_field_specs,
         _save_catalog_credential,
+        warn_legacy_env_catalog_entry,
         write_credential_to_source,
     )
     from secure_tools.providers import ToolResult
@@ -476,6 +477,12 @@ def _import_catalog_entry(record: CatalogEntryV1) -> None:
     if not record.secret_values:
         # Only external references and public fields: store the entry as it was.
         _save_catalog_credential(record.credential_key, original, scope=scope)
+        warn_legacy_env_catalog_entry(
+            scope=scope,
+            credential_key=record.credential_key,
+            credential=original,
+            context="transfer_import",
+        )
         return
     values = {name: value.strip() for name, value in record.secret_values.items()}
     if any(not value for value in values.values()):
@@ -500,7 +507,14 @@ def _import_catalog_entry(record: CatalogEntryV1) -> None:
             fields[name] = original.fields[name].model_copy(
                 update={"resolution_order": [written.source_ref_by_field[name]]}
             )
-        _save_catalog_credential(record.credential_key, original.model_copy(update={"fields": fields}), scope=scope)
+        saved = original.model_copy(update={"fields": fields})
+        _save_catalog_credential(record.credential_key, saved, scope=scope)
+        warn_legacy_env_catalog_entry(
+            scope=scope,
+            credential_key=record.credential_key,
+            credential=saved,
+            context="transfer_import",
+        )
     except Exception as exc:
         logger.warning(
             "A catalog credential import failed; retry the same backup to reuse its stored secret items. "
