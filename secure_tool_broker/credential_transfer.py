@@ -271,9 +271,9 @@ def _stored_secret_value(owner: CredentialOwnerV1, key: str, field_name: str, *,
     ``ToolResult`` when no source answers) and names the source that answered.
     Only a value from this instance's store is carried: the import stores it
     again and points the field at the new copy, so a value that came from an
-    environment variable or a password manager would silently become a stored
-    secret. Credentials save each stored field with that one source, so any
-    other answer is an anomaly and stops the export with the reason.
+    external password manager would silently become a stored secret.
+    Credentials save each stored field with that one source, so any other
+    answer is an anomaly and stops the export with the reason.
     """
 
     from secure_tool_broker.credential_catalog import ResolvedCredentialField, resolve_secret_field

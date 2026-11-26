@@ -6,6 +6,7 @@ CREDENTIAL_NOT_FOUND = "credential_not_found"
 CREDENTIAL_FIELD_MISSING = "credential_field_missing"
 CREDENTIAL_SOURCES_UNCONFIGURED = "credential_sources_unconfigured"
 CREDENTIAL_SOURCE_FAILED = "credential_source_failed"
+CREDENTIAL_ENV_SOURCE_REMOVED = "credential_env_source_removed"
 CREDENTIAL_VALUE_UNAVAILABLE = "credential_value_unavailable"
 CREDENTIAL_FIELD_NOT_SECRET = "credential_field_not_secret"
 CREDENTIAL_UNAVAILABLE = "credential_unavailable"
@@ -28,9 +29,13 @@ _REMEDIATION = {
         "team_lead",
         "A configured secret source could not be read and no source supplied a value. Have TeamLead investigate broker secret-source configuration and availability, involving the operator if needed. This does not establish that the external service rejected the credential.",
     ),
+    CREDENTIAL_ENV_SOURCE_REMOVED: (
+        "human",
+        "Environment-backed catalog credentials are no longer supported. Ask the owner to re-enter the credential through the broker's secure form or link an account with /link, or delete the legacy catalog entry.",
+    ),
     CREDENTIAL_VALUE_UNAVAILABLE: (
         "team_lead",
-        "Configured sources returned no usable value. Have TeamLead check the field references and broker environment or mounts; ask the owner to supply missing material only through the secure workflow.",
+        "Configured sources returned no usable value. Have TeamLead check the field references and secret-source configuration; ask the owner to supply missing material only through the secure workflow.",
     ),
     CREDENTIAL_FIELD_NOT_SECRET: (
         "human",

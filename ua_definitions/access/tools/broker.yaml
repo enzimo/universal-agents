@@ -121,6 +121,8 @@ tools:
     actions:
       credential.collect: write
       credential.get_metadata: read
+      # Registers a new catalog key pointing to an existing password-manager item only
+      # (refuses env sources and refuses to replace an existing credential_key).
       credential.register_existing_source: write
       # Hands code the linked credential of the tool named by params.tool_id,
       # so it needs full access to that tool, not to saved credentials.

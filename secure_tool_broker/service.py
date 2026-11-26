@@ -121,7 +121,11 @@ from secure_tool_broker.bitwarden_cli import (
     ensure_bitwarden_server_configured_from_env,
     set_bitwarden_server_url,
 )
-from secure_tool_broker.credential_catalog import collect_credential, delete_credential
+from secure_tool_broker.credential_catalog import (
+    collect_credential,
+    delete_credential,
+    warn_legacy_env_catalog_credentials,
+)
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 from secure_tool_broker.credential_state import credential_owner_context
 from secure_tool_broker.credential_templates import save_approved_template_variant
@@ -3002,6 +3006,9 @@ async def run_secure_tool_broker(
     # A token left in the environment would be a team-wide credential for a
     # per-person tool; refuse to start and name the sign-in that replaces it.
     reject_removed_tool_credential_env_vars()
+    # Warn once per legacy env-backed catalog entry so upgraded instances name
+    # every entry that must be re-entered or deleted without blocking startup.
+    await asyncio.to_thread(warn_legacy_env_catalog_credentials)
     bitwarden_server_url = bitwarden_server_url_from_env()
     if bitwarden_server_url:
         config_result = await asyncio.to_thread(

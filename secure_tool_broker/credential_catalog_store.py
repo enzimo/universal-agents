@@ -173,6 +173,34 @@ class CredentialCatalogStore:
                 ),
             )
 
+    def insert_credential_if_absent(
+        self,
+        scope: CredentialOwnerScope,
+        credential_key: str,
+        credential: Mapping[str, Any],
+    ) -> bool:
+        """Atomically insert one credential only if the key does not already exist."""
+        now = datetime.now(timezone.utc).isoformat()
+        rendered = json.dumps(dict(credential), sort_keys=True, separators=(",", ":"))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO credential_catalog_entries (
+                    scope_kind, owner_id, credential_key, credential_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    scope.scope_kind,
+                    scope.owner_id,
+                    str(credential_key),
+                    rendered,
+                    now,
+                    now,
+                ),
+            )
+        return bool(cursor.rowcount)
+
     def delete_credential(self, scope: CredentialOwnerScope, credential_key: str) -> bool:
         """Atomically delete one credential without touching sibling keys."""
         with self._connect() as conn:
@@ -293,23 +321,13 @@ class CredentialCatalogStore:
         return mapping
 
 
-def load_scope_readonly(
-    path: str | os.PathLike[str],
-    scope: CredentialOwnerScope,
-) -> dict[str, dict[str, Any]]:
-    """Read one owner's catalog rows read-only without creating files, folders, or tables.
-
-    Returns ``{}`` only when the catalog file does not exist or has not yet
-    created the ``credential_catalog_entries`` table. Any permission error,
-    corrupt/locked database, non-file path, or unreadable JSON logs a warning
-    with the path and raises ``CredentialCatalogReadError``.
-    """
-
+def _open_catalog_readonly(path: str | os.PathLike[str]) -> tuple[Path, sqlite3.Connection | None]:
+    """Open an existing catalog database in read-only mode without creating files or tables."""
     resolved = Path(path).expanduser().resolve()
     try:
         file_stat = os.stat(resolved)
     except FileNotFoundError:
-        return {}
+        return resolved, None
     except OSError as exc:
         logger.warning(
             "Credential catalog could not be accessed read-only. "
@@ -336,10 +354,28 @@ def load_scope_readonly(
             exc,
         )
         raise CredentialCatalogReadError("The credential catalog could not be read.") from exc
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON")
+    conn.execute(f"PRAGMA busy_timeout={_LOCK_WAIT_MS}")
+    return resolved, conn
+
+
+def load_scope_readonly(
+    path: str | os.PathLike[str],
+    scope: CredentialOwnerScope,
+) -> dict[str, dict[str, Any]]:
+    """Read one owner's catalog rows read-only without creating files, folders, or tables.
+
+    Returns ``{}`` only when the catalog file does not exist or has not yet
+    created the ``credential_catalog_entries`` table. Any permission error,
+    corrupt/locked database, non-file path, or unreadable JSON logs a warning
+    with the path and raises ``CredentialCatalogReadError``.
+    """
+
+    resolved, conn = _open_catalog_readonly(path)
+    if conn is None:
+        return {}
     try:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON")
-        conn.execute(f"PRAGMA busy_timeout={_LOCK_WAIT_MS}")
         try:
             rows = conn.execute(
                 """
@@ -378,11 +414,61 @@ def load_scope_readonly(
         conn.close()
 
 
+def load_all_entries_readonly(
+    path: str | os.PathLike[str],
+) -> list[tuple[CredentialOwnerScope, str, dict[str, Any]]]:
+    """Read catalog rows across all owners in read-only mode for startup diagnostics."""
+
+    resolved, conn = _open_catalog_readonly(path)
+    if conn is None:
+        return []
+    try:
+        try:
+            rows = conn.execute(
+                """
+                SELECT scope_kind, owner_id, credential_key, credential_json
+                FROM credential_catalog_entries
+                ORDER BY scope_kind, owner_id, credential_key
+                """
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            logger.warning(
+                "Credential catalog cross-owner query failed in read-only mode. "
+                "event=credential_catalog_readonly_failed path=%s error=%s",
+                resolved,
+                exc,
+            )
+            raise CredentialCatalogReadError("The credential catalog could not be read.") from exc
+        return [
+            (
+                CredentialOwnerScope(str(row["scope_kind"]), str(row["owner_id"])),
+                str(row["credential_key"]),
+                dict(json.loads(str(row["credential_json"]))),
+            )
+            for row in rows
+        ]
+    except CredentialCatalogReadError:
+        raise
+    except (sqlite3.Error, json.JSONDecodeError, TypeError, ValueError) as exc:
+        logger.warning(
+            "Credential catalog cross-owner entries could not be decoded in read-only mode. "
+            "event=credential_catalog_readonly_failed path=%s error=%s",
+            resolved,
+            exc,
+        )
+        raise CredentialCatalogReadError("The credential catalog could not be read.") from exc
+    finally:
+        conn.close()
+
+
 __all__ = [
     "CredentialCatalogReadError",
     "CredentialCatalogStore",
     "CredentialOwnerScope",
     "SealboxTenantMapping",
+    "load_all_entries_readonly",
     "load_scope_readonly",
     "resolve_catalog_db_path",
 ]

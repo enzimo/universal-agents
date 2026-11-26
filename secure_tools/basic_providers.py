@@ -260,7 +260,7 @@ class CredentialCatalogProvider(DeclaredProvider):
         ),
         "credential.register_existing_source": ActionSpec(
             "credential.register_existing_source",
-            "Register an existing broker-local env or *_FILE credential source without returning the secret value.",
+            "Register a new catalog key pointing to an existing password-manager item (Bitwarden, 1Password, KeePass, Vault, or Sealbox) without returning the secret value. Refuses environment-variable sources and refuses to replace an existing credential key.",
         ),
         "credential.bind_for_openshell": ActionSpec(
             "credential.bind_for_openshell",
