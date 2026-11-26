@@ -402,6 +402,7 @@ class GatewayRuntimeApplication:
             schedule_id,
             paused_until=paused_until,
             session_key=session_key,
+            route=self._request_context.console_route(),
         )
 
     async def resume_scheduled_job(
@@ -410,7 +411,11 @@ class GatewayRuntimeApplication:
         *,
         session_key: str | None = None,
     ) -> bool:
-        return await self._schedules.resume(schedule_id, session_key=session_key)
+        return await self._schedules.resume(
+            schedule_id,
+            session_key=session_key,
+            route=self._request_context.console_route(),
+        )
 
     async def disable_scheduled_job(
         self,
@@ -418,7 +423,11 @@ class GatewayRuntimeApplication:
         *,
         session_key: str | None = None,
     ) -> bool:
-        return await self._schedules.disable(schedule_id, session_key=session_key)
+        return await self._schedules.disable(
+            schedule_id,
+            session_key=session_key,
+            route=self._request_context.console_route(),
+        )
 
     async def remove_scheduled_job(
         self,
@@ -426,7 +435,11 @@ class GatewayRuntimeApplication:
         *,
         session_key: str | None = None,
     ) -> bool:
-        return await self._schedules.remove(schedule_id, session_key=session_key)
+        return await self._schedules.remove(
+            schedule_id,
+            session_key=session_key,
+            route=self._request_context.console_route(),
+        )
 
     def resolve_session(
         self,

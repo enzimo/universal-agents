@@ -131,8 +131,9 @@ async def test_only_an_administrator_may_change_system_schedules_with_authorizat
         application, commands = _application(check, roles)
         assert application.may_change_system_schedules(GatewayRequestRoute()) is allowed
 
+        carol_route = GatewayRequestRoute(channel_name="website", user_id=PERSON, chat_id="web-chat", canonical_user_id=PERSON)
         await application.pause("hb_sched_team", paused_until="2026-09-26T00:00:00+00:00",
-                                expected_record_digest="a" * 64)
+                                route=carol_route, expected_record_digest="a" * 64)
         await application.list(owner_wide=True)
     finally:
         check.close()
@@ -151,7 +152,8 @@ async def test_any_member_may_change_system_schedules_with_authorization_off(tmp
     check = PersonChangeCheck(_config(tmp_path, authorization_enabled=False), _Memberships(("member",)))
     application, commands = _application(check, ("member",))
 
-    await application.remove("hb_sched_team", expected_record_digest="a" * 64)
+    carol_route = GatewayRequestRoute(channel_name="website", user_id=PERSON, chat_id="web-chat", canonical_user_id=PERSON)
+    await application.remove("hb_sched_team", route=carol_route, expected_record_digest="a" * 64)
 
     assert commands.commands[0][0] == "schedules.remove"
 

@@ -567,6 +567,7 @@ class GatewayManagerControlCommandService:
         method: Any = getattr(self._schedules, selection.action)
         kwargs: dict[str, Any] = {
             "session_key": request.current_session_key,
+            "route": route,
             # The digest the manager's store checks (one shared function).
             "expected_record_digest": self._schedules.listing_digest(schedule),
         }

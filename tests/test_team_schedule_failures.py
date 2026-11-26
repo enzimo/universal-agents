@@ -13,6 +13,7 @@ import pytest
 from assistant_gateway.application.commands.context import GatewayActorContext
 from assistant_gateway.application.commands.manager_control import ManagerControlCommandRequest
 from assistant_gateway.application.manager_control_command_service import GatewayManagerControlCommandService
+from assistant_gateway.application.request_context import GatewayRequestRoute
 from assistant_gateway.application.schedule_management import ScheduleControlRefused
 from assistant_gateway.application.route_context import GatewayRouteContextV1
 from assistant_gateway.application.website_services import WebsiteOperationsApplication
@@ -251,7 +252,11 @@ async def test_chat_list_errors_and_change_refusals_keep_their_explanations(team
     result = await service.execute(ManagerControlCommandRequest(command="/schedules", current_session_key="session_ada_a", actor=actor))
     assert result.text == "The schedule store is unavailable."
     with pytest.raises(ScheduleControlRefused, match="store is unavailable") as refused:
-        await gateway.disable("sched_a", expected_record_digest=team.version("sched_a"))
+        await gateway.disable(
+            "sched_a",
+            route=GatewayRequestRoute(channel_name="cli", user_id="ada", chat_id="cli:team_schedules", canonical_user_id="ada"),
+            expected_record_digest=team.version("sched_a"),
+        )
     assert refused.value.outcome == "runtime_error"
 
 
@@ -259,10 +264,11 @@ async def test_chat_list_errors_and_change_refusals_keep_their_explanations(team
 async def test_invalid_pause_text_is_answered_before_a_command_is_sent_and_local_time_uses_the_persons_zone(team: Team) -> None:
     team.add("sched_a", "ada")
     gateway = _gateway(team)
+    ada_route = GatewayRequestRoute(channel_name="telegram", user_id="ada", chat_id="41", canonical_user_id="ada")
     with pytest.raises(ScheduleControlRefused, match="Use a pause time"):
-        await gateway.pause("sched_a", paused_until="tomorrow")
+        await gateway.pause("sched_a", paused_until="tomorrow", route=ada_route)
     gateway._request_context.requester_presentation_for_session = lambda *args: SimpleNamespace(timezone="America/Chicago")
-    assert await gateway.pause("sched_a", paused_until="2030-01-01T09:30:00")
+    assert await gateway.pause("sched_a", paused_until="2030-01-01T09:30:00", session_key="session_ada_a", route=ada_route)
     assert team.store.read_scheduled_message("sched_a").paused_until == "2030-01-01T15:30:00.000Z"
 
 

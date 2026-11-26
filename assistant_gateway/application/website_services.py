@@ -1595,8 +1595,9 @@ class WebsiteOperationsApplication:
         if request.action == "pause" and paused_until is None:
             raise ValueError("Schedule pause requires paused_until.")
         method = getattr(self._schedules, request.action)
-        kwargs = {
+        kwargs: dict[str, object] = {
             "session_key": request.context.session_key,
+            "route": self._route(request.context),
             "expected_record_digest": request.expected_record_digest,
         }
         if request.action == "pause":

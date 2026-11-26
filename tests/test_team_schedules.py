@@ -806,6 +806,61 @@ async def test_second_person_cannot_change_first_persons_schedule(team: Team, tm
     assert saved.paused_until is None
 
 
+@pytest.mark.asyncio
+async def test_cli_schedule_wrappers_sign_for_instances_person_without_session_key(team: Team, tmp_path: Path) -> None:
+    """The CLI's cron-* and heartbeat-* wrappers pass the explicit console route with no session key or digest."""
+
+    stack = _RealGatewayStack(team, tmp_path, default_owner="ada")
+    team.add("sched_cli_ada", "ada", session_key="session_cli_ada")
+    team.add("sched_cli_bo", "bo", session_key="session_cli_bo")
+
+    assert await stack.runtime_app.pause_scheduled_job("sched_cli_ada", paused_until=LATER) is True
+    assert team.store.get_scheduled_message("sched_cli_ada").paused_until == LATER
+    assert await stack.runtime_app.resume_scheduled_job("sched_cli_ada") is True
+    assert team.store.get_scheduled_message("sched_cli_ada").paused_until is None
+    assert await stack.runtime_app.disable_scheduled_job("sched_cli_ada") is True
+    assert team.store.get_scheduled_message("sched_cli_ada").enabled is False
+    assert await stack.runtime_app.remove_scheduled_job("sched_cli_ada") is True
+    assert team.store.get_scheduled_message("sched_cli_ada") is None
+
+    # Every list (to look up seen_version without a digest) and every change went out signed for Ada.
+    assert all(ref == reference_of("ada") for _kind, ref, _body in stack.transport.calls)
+    assert [kind for kind, _ref, _body in stack.transport.calls if kind != "schedules.list"] == [
+        "schedules.pause", "schedules.resume", "schedules.disable", "schedules.remove",
+    ]
+    # Bo's schedule was not affected.
+    assert team.store.get_scheduled_message("sched_cli_bo") is not None
+
+
+@pytest.mark.asyncio
+async def test_schedule_change_without_session_key_refuses_unidentified_routes(team: Team, tmp_path: Path) -> None:
+    """No-session-key changes require a route naming an explicit verified caller and never fall back to the default person."""
+
+    stack = _RealGatewayStack(team, tmp_path, default_owner="ada")
+    team.add("sched_ada", "ada")
+    team.add("sched_bo", "bo", session_key="session_bo_direct")
+
+    for bad_route in (
+        GatewayRequestRoute(),
+        GatewayRequestRoute(canonical_user_id="bo"),
+        GatewayRequestRoute(channel_name="telegram"),
+        GatewayRequestRoute(user_id="tg_bo"),
+    ):
+        with pytest.raises(PermissionError):
+            await stack.schedules.disable("sched_ada", route=bad_route, session_key=None)
+    assert stack.transport.calls == []
+    assert team.store.get_scheduled_message("sched_ada").enabled is True
+
+    # A verified channel route without session_key, chat_id or digest signs for Bo directly without touching sessions.
+    bo_chatless_route = GatewayRequestRoute(channel_name="telegram", user_id="tg_bo")
+    assert await stack.schedules.disable("sched_bo", route=bo_chatless_route, session_key=None) is True
+    assert team.store.get_scheduled_message("sched_bo").enabled is False
+    assert [(kind, ref) for kind, ref, _body in stack.transport.calls] == [
+        ("schedules.list", reference_of("bo")),
+        ("schedules.disable", reference_of("bo")),
+    ]
+
+
 # -- delivery references -------------------------------------------------------------
 
 
