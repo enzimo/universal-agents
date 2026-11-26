@@ -464,16 +464,24 @@ class GatewayScheduleApplication:
 
         if not _route_identifies_caller(route):
             raise PermissionError("Schedule changes require a route identifying the caller.")
-        caller = self._request_context.manager_principal(route)
+        effective_route = route
+        if not self._request_context.users_enabled and not str(route.canonical_user_id or "").strip():
+            # With gateway users off, the interactive console sends channel="cli" without a
+            # canonical_user_id; canonical_user_id() maps console routes to the instance's person
+            # and leaves chat-app routes resolved to None so manager_principal refuses them.
+            inferred_person = self._request_context.canonical_user_id(route)
+            if inferred_person:
+                effective_route = replace(route, canonical_user_id=inferred_person)
+        caller = self._request_context.manager_principal(effective_route)
         requested_session_key = str(session_key or "").strip() or None
         if requested_session_key is None:
-            resolved_route = replace(route, canonical_user_id=caller.canonical_user_id)
+            resolved_route = replace(effective_route, canonical_user_id=caller.canonical_user_id)
             return _ResolvedChangeCaller(person=caller.canonical_user_id, route=resolved_route, session=None)
-        session = self._resolve_session(requested_session_key, route)
+        session = self._resolve_session(requested_session_key, effective_route)
         # _resolve_session enforced session ownership against caller.canonical_user_id when
         # users are enabled, so caller.canonical_user_id is the verified signing identity.
         resolved_route = replace(
-            self._resolved_route(route, session),
+            self._resolved_route(effective_route, session),
             canonical_user_id=caller.canonical_user_id,
         )
         return _ResolvedChangeCaller(person=caller.canonical_user_id, route=resolved_route, session=session)
