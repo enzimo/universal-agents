@@ -4,19 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from types import SimpleNamespace
+from pathlib import Path
 from threading import Barrier, Event
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from assistant_gateway.application.commands.context import GatewayActorContext
 from assistant_gateway.application.commands.manager_control import ManagerControlCommandRequest
-from assistant_gateway.application.manager_control_command_service import GatewayManagerControlCommandService
-from assistant_gateway.application.request_context import GatewayRequestRoute
 from assistant_gateway.application.schedule_management import ScheduleControlRefused
-from assistant_gateway.application.route_context import GatewayRouteContextV1
-from assistant_gateway.application.website_services import WebsiteOperationsApplication
 from assistant_gateway.application.team_commands import TeamServicesUnavailable
 from assistant_gateway.config import GatewayInstanceConfig
 from access_control.people_directory import PeopleDirectory
@@ -24,7 +19,7 @@ from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from storage.operation_outcomes import CommandOutcome
 from storage.schedule_repository import RowWrite
 from tests.team_services_support import stand_in_frame
-from tests.test_team_schedules import LATER, TEAM, Team, _gateway, reference_of
+from tests.test_team_schedules import LATER, TEAM, Team, _RealGatewayStack, reference_of
 from team_services.schedules import SystemScheduleCheck
 from tests.change_approval_support import CEDAR_BINARY, needs_cedar
 
@@ -177,20 +172,20 @@ def test_list_pages_fit_in_a_frame_with_unicode_and_oversized_names(team: Team, 
 
 
 @pytest.mark.asyncio
-async def test_a_saved_invalid_pause_can_be_listed_and_resumed_without_repairing_storage_on_read(team: Team, caplog) -> None:
-    team.add("sched_a", "ada")
+async def test_a_saved_invalid_pause_can_be_listed_and_resumed_without_repairing_storage_on_read(
+    team: Team, tmp_path: Path, caplog
+) -> None:
+    stack = _RealGatewayStack(team, tmp_path)
+    ada_session = stack.open_session(stack.web_route("ada"))
+    team.add("sched_a", "ada", session_key=ada_session.session_key)
     team.store._repository.write_locked("sched_a", lambda row: RowWrite(columns={"paused_until": "tomorrow"}))
     with caplog.at_level(logging.WARNING):
         row, = team.listed()["schedules"]
     assert "paused_until" not in row
     assert team.store.read_scheduled_message("sched_a").paused_until == "tomorrow"
     assert "event=team_schedule_invalid_time" in caplog.text
-    gateway = _gateway(team)
-    website = WebsiteOperationsApplication(team=None, mcp=None, event_output=None, operational_controls=None,
-                                           schedules=gateway, memory_operations=None, workspace_browser=None,
-                                           team_commands=None)
-    card, = (await website.list_web_chat_schedules(
-        GatewayRouteContextV1(session_key="session_ada_a", canonical_user_id="ada"),
+    card, = (await stack.website.list_web_chat_schedules(
+        stack.web_context("ada", ada_session.session_key),
     )).schedules
     assert card.available_actions == ("resume", "remove")
     assert team.ask("schedules.resume", {"schedule_id": "sched_a", "seen_version": row["seen_version"]})["outcome"] == "ok"
@@ -237,39 +232,58 @@ def test_a_command_never_lists_or_changes_another_teams_schedule(team: Team) -> 
 
 
 @pytest.mark.asyncio
-async def test_chat_list_errors_and_change_refusals_keep_their_explanations(team: Team, monkeypatch) -> None:
-    team.add("sched_a", "ada")
-    gateway = _gateway(team)
-    service = GatewayManagerControlCommandService(None, schedules=gateway)
+async def test_chat_list_errors_and_change_refusals_keep_their_explanations(
+    team: Team, tmp_path: Path, monkeypatch
+) -> None:
+    stack = _RealGatewayStack(team, tmp_path)
+    ada_session = stack.open_session(stack.telegram_route("ada"))
+    team.add("sched_a", "ada", session_key=ada_session.session_key)
 
     async def request(kind, body, **kwargs):
         return {"outcome": "runtime_error", "message": "The schedule store is unavailable."}
 
-    monkeypatch.setattr(gateway._team_commands, "request", request)
+    monkeypatch.setattr(stack.schedules._team_commands, "request", request)
     with pytest.raises(TeamServicesUnavailable, match="store is unavailable"):
-        await gateway.list(owner_wide=True)
-    actor = GatewayActorContext(channel_name="cli", user_id="ada", canonical_user_id="ada")
-    result = await service.execute(ManagerControlCommandRequest(command="/schedules", current_session_key="session_ada_a", actor=actor))
+        await stack.schedules.list(owner_wide=True)
+    result = await stack.chat_commands.execute(ManagerControlCommandRequest(
+        command="/schedules",
+        current_session_key=ada_session.session_key,
+        actor=stack.telegram_actor("ada"),
+    ))
     assert result.text == "The schedule store is unavailable."
     with pytest.raises(ScheduleControlRefused, match="store is unavailable") as refused:
-        await gateway.disable(
+        await stack.schedules.disable(
             "sched_a",
-            route=GatewayRequestRoute(channel_name="cli", user_id="ada", chat_id="cli:team_schedules", canonical_user_id="ada"),
+            route=stack.request_context.console_route(),
             expected_record_digest=team.version("sched_a"),
         )
     assert refused.value.outcome == "runtime_error"
 
 
 @pytest.mark.asyncio
-async def test_invalid_pause_text_is_answered_before_a_command_is_sent_and_local_time_uses_the_persons_zone(team: Team) -> None:
-    team.add("sched_a", "ada")
-    gateway = _gateway(team)
-    ada_route = GatewayRequestRoute(channel_name="telegram", user_id="ada", chat_id="41", canonical_user_id="ada")
+async def test_invalid_pause_text_is_answered_before_a_command_is_sent_and_local_time_uses_the_persons_zone(
+    team: Team, tmp_path: Path
+) -> None:
+    stack = _RealGatewayStack(team, tmp_path)
+    bo_route = stack.telegram_route("bo")
+    bo_session = stack.open_session(bo_route)
+    team.add("sched_bo", "bo", session_key=bo_session.session_key)
+
     with pytest.raises(ScheduleControlRefused, match="Use a pause time"):
-        await gateway.pause("sched_a", paused_until="tomorrow", route=ada_route)
-    gateway._request_context.requester_presentation_for_session = lambda *args: SimpleNamespace(timezone="America/Chicago")
-    assert await gateway.pause("sched_a", paused_until="2030-01-01T09:30:00", session_key="session_ada_a", route=ada_route)
-    assert team.store.read_scheduled_message("sched_a").paused_until == "2030-01-01T15:30:00.000Z"
+        await stack.schedules.pause("sched_bo", paused_until="tomorrow", route=bo_route)
+    assert stack.transport.calls == []
+
+    # Bo's real identity record sets America/New_York (UTC-5 in January); Ada's default is UTC.
+    assert await stack.schedules.pause(
+        "sched_bo", paused_until="2030-01-01T09:30:00", session_key=bo_session.session_key, route=bo_route
+    )
+    assert team.store.read_scheduled_message("sched_bo").paused_until == "2030-01-01T14:30:00.000Z"
+
+    assert await stack.schedules.resume("sched_bo", session_key=None, route=bo_route)
+    assert await stack.schedules.pause(
+        "sched_bo", paused_until="2030-01-01T09:30:00", session_key=None, route=bo_route
+    )
+    assert team.store.read_scheduled_message("sched_bo").paused_until == "2030-01-01T14:30:00.000Z"
 
 
 @pytest.mark.asyncio

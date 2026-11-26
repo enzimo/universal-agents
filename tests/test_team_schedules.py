@@ -18,7 +18,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 import pytest
@@ -30,7 +30,6 @@ from assistant_gateway.application.delivery_service import GatewayDeliveryServic
 from assistant_gateway.application.identity_service import GatewayIdentityService, GatewayIdentitySettings
 from assistant_gateway.application.manager_control_command_service import GatewayManagerControlCommandService
 from assistant_gateway.application.request_context import (
-    GatewayCommandPerson,
     GatewayRequestContextService,
     GatewayRequestContextSettings,
     GatewayRequestRoute,
@@ -334,68 +333,38 @@ def test_a_refusal_is_kept_for_retries(team: Team) -> None:
 # -- through the gateway --------------------------------------------------------------
 
 
-def _session(session_key: str, owner: str, chat_id: str) -> SessionRecord:
-    return SessionRecord(
-        session_key=session_key, session_alias=None, conversation_id=f"conversation_{session_key}", last_task_id=None,
-        manager_agent_id="manager_1", channel_name="telegram", user_id=owner, chat_id=chat_id, thread_id=None,
-        status="active", created_at="2026-11-04T00:00:00+00:00", updated_at="2026-11-04T00:00:00+00:00",
-        owner_canonical_user_id=owner,
-    )
-
-
-def _gateway(team: Team, *, owner: str = "ada") -> GatewayScheduleApplication:
-    sessions = {key: _session(key, owner, chat) for key, chat in (("session_ada_a", "41"), ("session_ada_b", "42"))}
-
-    def resolve_session(*, requested_session_key: Optional[str], **_kwargs: Any) -> SessionRecord:
-        return sessions[requested_session_key or "session_ada_a"]
-
-    references = AccessStorePersonReferences(team.access.settings, TEAM)
-    return GatewayScheduleApplication(
-        settings=GatewayScheduleSettings(
-            instance_name="team_schedules", response_route="gateway", user_display_name="Ada", request_timezone="UTC",
-            default_session_key="session_ada_a", default_owner_canonical_user_id=owner,
-            manager_unavailable_text="unavailable",
-        ),
-        sessions=SimpleNamespace(resolve_session=resolve_session),  # type: ignore[arg-type]
-        request_context=SimpleNamespace(  # type: ignore[arg-type]
-            canonical_user_id=lambda route: owner,
-            manager_principal=lambda route: GatewayCommandPerson(canonical_user_id=owner, team_id=TEAM,
-                                                                 roles=PEOPLE[owner]),
-            users_enabled=True,
-        ),
-        delivery=SimpleNamespace(remove_scheduled_target=lambda schedule_id: None),  # type: ignore[arg-type]
-        manager=SimpleNamespace(manager_id="manager_1"),  # type: ignore[arg-type]
-        team_commands=GatewayTeamCommandService(team_services=_InProcess(team.operations), references=references,
-                                                request_ids=_Ids().new_correlation_id),
-        id_generator=SimpleNamespace(),  # type: ignore[arg-type]
-        delivery_refs=team.refs,
-    )
-
-
 @pytest.mark.asyncio
-async def test_the_gateway_lists_one_chats_schedules_by_its_reference(team: Team) -> None:
-    team.add("sched_a", "ada", session_key="session_ada_a")
-    team.add("sched_b", "ada", session_key="session_ada_b")
-    gateway = _gateway(team)
+async def test_the_gateway_lists_one_chats_schedules_by_its_reference(team: Team, tmp_path: Path) -> None:
+    stack = _RealGatewayStack(team, tmp_path)
+    route_a = stack.telegram_route("ada", chat_id="41")
+    route_b = stack.telegram_route("ada", chat_id="42")
+    session_a = stack.open_session(route_a)
+    session_b = stack.open_session(route_b)
+    team.add("sched_a", "ada", session_key=session_a.session_key)
+    team.add("sched_b", "ada", session_key=session_b.session_key)
 
-    chat_b = await gateway.list(session_key="session_ada_b")
-    everywhere = await gateway.list(session_key="session_ada_b", owner_wide=True)
+    chat_b = await stack.schedules.list(session_key=session_b.session_key, route=route_b)
+    everywhere = await stack.schedules.list(session_key=session_b.session_key, route=route_b, owner_wide=True)
 
-    assert [(item.schedule_id, item.session_key) for item in chat_b] == [("sched_b", "session_ada_b")]
+    assert [(item.schedule_id, item.session_key) for item in chat_b] == [("sched_b", session_b.session_key)]
     assert [item.schedule_id for item in everywhere] == ["sched_a", "sched_b"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["/pause schedule {id} 2030-01-01T00:00:00+00:00", "/disable schedule {id}"])
-async def test_chat_schedule_commands_reach_the_stores_version_check(team: Team, command: str) -> None:
+async def test_chat_schedule_commands_reach_the_stores_version_check(
+    team: Team, tmp_path: Path, command: str
+) -> None:
     """Chat and CLI commands name only the schedule: the gateway acts on its current listed version."""
 
-    schedule = team.add("sched_chat_control", "ada")
-    service = GatewayManagerControlCommandService(SimpleNamespace(), schedules=_gateway(team))  # type: ignore[arg-type]
+    stack = _RealGatewayStack(team, tmp_path)
+    ada_session = stack.open_session(stack.telegram_route("ada"))
+    schedule = team.add("sched_chat_control", "ada", session_key=ada_session.session_key)
 
-    result = await service.execute(ManagerControlCommandRequest(
-        command=command.format(id=schedule.schedule_id), current_session_key="session_ada_a",
-        actor=GatewayActorContext(channel_name="telegram", user_id="ada", chat_id="41", canonical_user_id="ada"),
+    result = await stack.chat_commands.execute(ManagerControlCommandRequest(
+        command=command.format(id=schedule.schedule_id),
+        current_session_key=ada_session.session_key,
+        actor=stack.telegram_actor("ada"),
     ))
 
     saved = team.store.get_scheduled_message(schedule.schedule_id)
@@ -413,6 +382,7 @@ class _RealGatewayStack:
     def __init__(self, team: Team, tmp_path: Path, *, default_owner: str = "ada") -> None:
         self.team = team
         self.default_owner = default_owner
+        tmp_path.mkdir(parents=True, exist_ok=True)
         self.store = GatewayStateStore(str(tmp_path / "gateway.db"))
         timezones = {"ada": "UTC", "bo": "America/New_York", "olu": "UTC"}
         with self.store.identity_unit_of_work() as uow:
@@ -567,19 +537,31 @@ class _RealGatewayStack:
             canonical_user_id=person,
         )
 
-    def telegram_route(self, person: str, *, include_canonical: bool = True) -> GatewayRequestRoute:
+    def telegram_route(
+        self,
+        person: str,
+        *,
+        include_canonical: bool = True,
+        chat_id: str | None = None,
+    ) -> GatewayRequestRoute:
         return GatewayRequestRoute(
             channel_name="telegram",
             user_id=f"tg_{person}",
-            chat_id=f"chat_{person}",
+            chat_id=chat_id if chat_id is not None else f"chat_{person}",
             canonical_user_id=person if include_canonical else None,
         )
 
-    def telegram_actor(self, person: str, *, include_canonical: bool = True) -> GatewayActorContext:
+    def telegram_actor(
+        self,
+        person: str,
+        *,
+        include_canonical: bool = True,
+        chat_id: str | None = None,
+    ) -> GatewayActorContext:
         return GatewayActorContext(
             channel_name="telegram",
             user_id=f"tg_{person}",
-            chat_id=f"chat_{person}",
+            chat_id=chat_id if chat_id is not None else f"chat_{person}",
             canonical_user_id=person if include_canonical else None,
         )
 
@@ -807,10 +789,52 @@ async def test_second_person_cannot_change_first_persons_schedule(team: Team, tm
 
 
 @pytest.mark.asyncio
+async def test_second_person_local_pause_time_uses_their_own_timezone(team: Team, tmp_path: Path) -> None:
+    """A pause time without a UTC offset uses the sender's time zone both with and without a session key."""
+
+    stack = _RealGatewayStack(team, tmp_path, default_owner="ada")
+    bo_session = stack.open_session(stack.telegram_route("bo"))
+    team.add("sched_bo", "bo", session_key=bo_session.session_key)
+    bo_actor = stack.telegram_actor("bo", include_canonical=False)
+
+    # Bo's configured time zone is America/New_York (UTC-5 in January); Ada's default is UTC.
+    with_session = await stack.chat_commands.execute(
+        ManagerControlCommandRequest(
+            command="/pause schedule sched_bo 2030-01-01T09:30:00",
+            current_session_key=bo_session.session_key,
+            actor=bo_actor,
+        )
+    )
+    assert with_session.text == "Schedule sched_bo paused."
+    assert team.store.get_scheduled_message("sched_bo").paused_until == "2030-01-01T14:30:00.000Z"
+
+    resumed = await stack.chat_commands.execute(
+        ManagerControlCommandRequest(
+            command="/resume schedule sched_bo",
+            current_session_key=bo_session.session_key,
+            actor=bo_actor,
+        )
+    )
+    assert resumed.text == "Schedule sched_bo resumed."
+    assert team.store.get_scheduled_message("sched_bo").paused_until is None
+
+    without_session = await stack.chat_commands.execute(
+        ManagerControlCommandRequest(
+            command="/pause schedule sched_bo 2030-01-01T09:30:00",
+            current_session_key=None,
+            actor=bo_actor,
+        )
+    )
+    assert without_session.text == "Schedule sched_bo paused."
+    assert team.store.get_scheduled_message("sched_bo").paused_until == "2030-01-01T14:30:00.000Z"
+    assert all(ref == reference_of("bo") for _kind, ref, _body in stack.transport.calls)
+
+
+@pytest.mark.asyncio
 async def test_cli_schedule_wrappers_sign_for_instances_person_without_session_key(team: Team, tmp_path: Path) -> None:
     """The CLI's cron-* and heartbeat-* wrappers pass the explicit console route with no session key or digest."""
 
-    stack = _RealGatewayStack(team, tmp_path, default_owner="ada")
+    stack = _RealGatewayStack(team, tmp_path / "user", default_owner="ada")
     team.add("sched_cli_ada", "ada", session_key="session_cli_ada")
     team.add("sched_cli_bo", "bo", session_key="session_cli_bo")
 
@@ -831,12 +855,62 @@ async def test_cli_schedule_wrappers_sign_for_instances_person_without_session_k
     # Bo's schedule was not affected.
     assert team.store.get_scheduled_message("sched_cli_bo") is not None
 
+    # Heartbeat system schedules: an administrator as the instance's person pauses, resumes, and disables
+    # with no digest; a member as the instance's person is refused with the schedule unchanged.
+    admin_stack = _RealGatewayStack(team, tmp_path / "admin", default_owner="olu")
+    team.add("hb_sched_olu", "olu", session_key="session_cli_olu", system=True)
+    assert await admin_stack.runtime_app.pause_scheduled_job("hb_sched_olu", paused_until=LATER) is True
+    assert team.store.get_scheduled_message("hb_sched_olu").paused_until == LATER
+    assert await admin_stack.runtime_app.resume_scheduled_job("hb_sched_olu") is True
+    assert team.store.get_scheduled_message("hb_sched_olu").paused_until is None
+    assert await admin_stack.runtime_app.disable_scheduled_job("hb_sched_olu") is True
+    assert team.store.get_scheduled_message("hb_sched_olu").enabled is False
+    assert all(ref == reference_of("olu") for _kind, ref, _body in admin_stack.transport.calls)
+
+    member_stack = _RealGatewayStack(team, tmp_path / "member", default_owner="ada")
+    team.add("hb_sched_ada", "ada", session_key="session_cli_ada_hb", system=True)
+    with pytest.raises(ScheduleControlRefused) as pause_refused:
+        await member_stack.runtime_app.pause_scheduled_job("hb_sched_ada", paused_until=LATER)
+    assert pause_refused.value.outcome == "not_allowed"
+    with pytest.raises(ScheduleControlRefused) as resume_refused:
+        await member_stack.runtime_app.resume_scheduled_job("hb_sched_ada")
+    assert resume_refused.value.outcome == "not_allowed"
+    with pytest.raises(ScheduleControlRefused) as disable_refused:
+        await member_stack.runtime_app.disable_scheduled_job("hb_sched_ada")
+    assert disable_refused.value.outcome == "not_allowed"
+    hb_ada = team.store.get_scheduled_message("hb_sched_ada")
+    assert hb_ada is not None and hb_ada.enabled is True and hb_ada.paused_until is None
+    assert all(ref == reference_of("ada") for _kind, ref, _body in member_stack.transport.calls)
+
 
 @pytest.mark.asyncio
 async def test_schedule_change_without_session_key_refuses_unidentified_routes(team: Team, tmp_path: Path) -> None:
     """No-session-key changes require a route naming an explicit verified caller and never fall back to the default person."""
 
     stack = _RealGatewayStack(team, tmp_path, default_owner="ada")
+    with stack.store.identity_unit_of_work() as uow:
+        uow.identity.create_gateway_user(
+            canonical_user_id="dan",
+            display_name="Dan",
+            timezone="UTC",
+            status="disabled",
+        )
+        uow.identity.create_team_membership(
+            canonical_user_id="dan", team_id=TEAM, role="member", status="active",
+        )
+        uow.identity.create_channel_binding(
+            canonical_user_id="dan", channel_name="telegram", external_user_id="tg_dan",
+        )
+        uow.identity.create_gateway_user(
+            canonical_user_id="eve",
+            display_name="Eve",
+            timezone="UTC",
+            status="active",
+        )
+        uow.identity.create_channel_binding(
+            canonical_user_id="eve", channel_name="telegram", external_user_id="tg_eve",
+        )
+        uow.commit()
     team.add("sched_ada", "ada")
     team.add("sched_bo", "bo", session_key="session_bo_direct")
 
@@ -845,6 +919,14 @@ async def test_schedule_change_without_session_key_refuses_unidentified_routes(t
         GatewayRequestRoute(canonical_user_id="bo"),
         GatewayRequestRoute(channel_name="telegram"),
         GatewayRequestRoute(user_id="tg_bo"),
+        # Channel identity bound to Ada paired with another person's canonical id.
+        GatewayRequestRoute(channel_name="telegram", user_id="tg_ada", canonical_user_id="bo"),
+        # Unbound channel user with no canonical id.
+        GatewayRequestRoute(channel_name="telegram", user_id="tg_stranger"),
+        # Disabled user.
+        GatewayRequestRoute(channel_name="telegram", user_id="tg_dan"),
+        # Active user without active membership in this team.
+        GatewayRequestRoute(channel_name="telegram", user_id="tg_eve"),
     ):
         with pytest.raises(PermissionError):
             await stack.schedules.disable("sched_ada", route=bad_route, session_key=None)
