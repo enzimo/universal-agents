@@ -26,11 +26,36 @@ import pytest
 from access_control.people_directory import PeopleDirectory
 from assistant_gateway.application.commands.context import GatewayActorContext
 from assistant_gateway.application.commands.manager_control import ManagerControlCommandRequest
+from assistant_gateway.application.delivery_service import GatewayDeliveryService
+from assistant_gateway.application.identity_service import GatewayIdentityService, GatewayIdentitySettings
 from assistant_gateway.application.manager_control_command_service import GatewayManagerControlCommandService
-from assistant_gateway.application.request_context import GatewayCommandPerson
-from assistant_gateway.application.schedule_management import GatewayScheduleApplication, GatewayScheduleSettings
+from assistant_gateway.application.request_context import (
+    GatewayCommandPerson,
+    GatewayRequestContextService,
+    GatewayRequestContextSettings,
+    GatewayRequestRoute,
+)
+from assistant_gateway.application.route_context import GatewayRouteContextV1
+from assistant_gateway.application.runtime_application import (
+    GatewayRuntimeApplication,
+    GatewayRuntimeApplicationSettings,
+)
+from assistant_gateway.application.schedule_management import (
+    GatewayScheduleApplication,
+    GatewayScheduleSettings,
+    ScheduleControlRefused,
+)
+from assistant_gateway.application.session_service import GatewaySessionRoute, GatewaySessionService
 from assistant_gateway.application.team_commands import GatewayTeamCommandService
+from assistant_gateway.application.website_application import WebScheduleControlRequestV1
+from assistant_gateway.application.website_services import WebsiteOperationsApplication
 from assistant_gateway.domain.sessions import SessionRecord
+from assistant_gateway.runtime_ports import (
+    MembershipRoleIdentityAuthorizer,
+    OwnershipPrivateResourceAuthorizer,
+    UuidGatewayIdGenerator,
+)
+from assistant_gateway.store import GatewayStateStore
 from assistant_gateway.team_services_client import AccessStorePersonReferences
 from custom_agents.person_schedule_controls import apply_person_schedule_change
 from custom_agents.schedule_store import ScheduleStore, schedule_record_digest
@@ -68,8 +93,10 @@ class _InProcess:
 
     def __init__(self, operations: ScheduleOperations) -> None:
         self.operations = operations
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
 
     async def command(self, kind: str, body: dict, *, person_ref: str, request_id: str) -> dict:
+        self.calls.append((kind, person_ref, dict(body)))
         return checked_reply(kind, self.operations.answer(
             stand_in_frame(TEAM, kind, body, person_ref=person_ref, request_id=request_id)))
 
@@ -378,6 +405,405 @@ async def test_chat_schedule_commands_reach_the_stores_version_check(team: Team,
     else:
         assert result.text == f"Schedule {schedule.schedule_id} disabled."
         assert saved.enabled is False
+
+
+class _RealGatewayStack:
+    """Real gateway session, identity, request-context, ownership and schedule services over Team."""
+
+    def __init__(self, team: Team, tmp_path: Path, *, default_owner: str = "ada") -> None:
+        self.team = team
+        self.default_owner = default_owner
+        self.store = GatewayStateStore(str(tmp_path / "gateway.db"))
+        timezones = {"ada": "UTC", "bo": "America/New_York", "olu": "UTC"}
+        with self.store.identity_unit_of_work() as uow:
+            for person, roles in PEOPLE.items():
+                uow.identity.create_gateway_user(
+                    canonical_user_id=person,
+                    display_name=person.title(),
+                    timezone=timezones[person],
+                )
+                for role in roles:
+                    uow.identity.create_team_membership(
+                        canonical_user_id=person, team_id=TEAM, role=role, status="active",
+                    )
+                uow.identity.create_channel_binding(
+                    canonical_user_id=person, channel_name="telegram", external_user_id=f"tg_{person}",
+                )
+            uow.identity.create_channel_binding(
+                canonical_user_id=default_owner,
+                channel_name="cli",
+                external_user_id=default_owner,
+                chat_scope="cli:team_schedules",
+            )
+            uow.commit()
+        self.identity = GatewayIdentityService(
+            repository=self.store.identity_repository,
+            unit_of_work_factory=self.store,
+            authorizer=MembershipRoleIdentityAuthorizer(),
+            secrets=SimpleNamespace(hash_secret=lambda raw: f"hashed:{raw}"),  # type: ignore[arg-type]
+            clock=SimpleNamespace(now_utc=lambda: datetime(2026, 11, 26, tzinfo=timezone.utc)),  # type: ignore[arg-type]
+            settings=GatewayIdentitySettings(
+                enabled=True,
+                allow_newuser_registration=True,
+                web_user_tokens_enabled=True,
+                web_user_token_ttl_days=7,
+                web_user_invite_ttl_seconds=900,
+                link_code_ttl_seconds=600,
+                default_timezone="UTC",
+                team_id=TEAM,
+                web_chat_url="https://agents.example.test/webchat",
+            ),
+            people_directory=SimpleNamespace(record=lambda _person: True),  # type: ignore[arg-type]
+        )
+        self.request_context = GatewayRequestContextService(
+            settings=GatewayRequestContextSettings(
+                instance_name="team_schedules",
+                team_id=TEAM,
+                default_canonical_user_id=default_owner,
+                default_display_name=default_owner.title(),
+                default_timezone="UTC",
+                heartbeat_source_id=None,
+                users_enabled=True,
+            ),
+            identity=self.identity,
+        )
+        self.sessions = GatewaySessionService(
+            repository=self.store.session_repository,
+            id_generator=UuidGatewayIdGenerator(),
+            authorizer=OwnershipPrivateResourceAuthorizer(),
+            team_id=TEAM,
+        )
+        self.transport = _InProcess(team.operations)
+        references = AccessStorePersonReferences(team.access.settings, TEAM)
+        self.schedules = GatewayScheduleApplication(
+            settings=GatewayScheduleSettings(
+                instance_name="team_schedules",
+                response_route="gateway",
+                user_display_name=default_owner.title(),
+                request_timezone="UTC",
+                default_session_key="session_default",
+                default_owner_canonical_user_id=default_owner,
+                manager_unavailable_text="unavailable",
+            ),
+            sessions=self.sessions,
+            request_context=self.request_context,
+            delivery=GatewayDeliveryService(
+                repository=self.store.delivery_repository,
+                unit_of_work_factory=self.store,
+            ),
+            manager=SimpleNamespace(manager_id="manager_1"),  # type: ignore[arg-type]
+            team_commands=GatewayTeamCommandService(
+                team_services=self.transport,
+                references=references,
+                request_ids=_Ids().new_correlation_id,
+            ),
+            id_generator=UuidGatewayIdGenerator(),
+            delivery_refs=team.refs,
+        )
+        self.website = WebsiteOperationsApplication(
+            team=None,  # type: ignore[arg-type]
+            mcp=None,  # type: ignore[arg-type]
+            event_output=None,  # type: ignore[arg-type]
+            operational_controls=None,  # type: ignore[arg-type]
+            schedules=self.schedules,
+            memory_operations=None,  # type: ignore[arg-type]
+            workspace_browser=None,  # type: ignore[arg-type]
+            team_commands=None,  # type: ignore[arg-type]
+        )
+        self.chat_commands = GatewayManagerControlCommandService(
+            SimpleNamespace(), schedules=self.schedules,  # type: ignore[arg-type]
+        )
+        self.runtime_app = GatewayRuntimeApplication(
+            settings=GatewayRuntimeApplicationSettings(
+                default_session_key="session_default",
+                default_owner_canonical_user_id=default_owner,
+            ),
+            sessions=self.sessions,
+            session_repository=self.store.session_repository,
+            delivery_repository=self.store.delivery_repository,
+            request_context=self.request_context,
+            manager=SimpleNamespace(manager_id="manager_1"),  # type: ignore[arg-type]
+            commands=None,  # type: ignore[arg-type]
+            progress=None,  # type: ignore[arg-type]
+            clarification=None,  # type: ignore[arg-type]
+            schedules=self.schedules,
+            deferred_delivery=None,  # type: ignore[arg-type]
+            submission=None,  # type: ignore[arg-type]
+            access_reviews=None,  # type: ignore[arg-type]
+        )
+
+    def open_session(self, route: GatewayRequestRoute) -> SessionRecord:
+        """Create or retrieve a person's real session through GatewaySessionService."""
+
+        owner = self.request_context.canonical_user_id(route)
+        return self.sessions.resolve_session(
+            requested_session_key=None,
+            default_session_key="session_default",
+            manager_agent_id="manager_1",
+            owner_canonical_user_id=owner,
+            default_owner_canonical_user_id=self.default_owner,
+            route=GatewaySessionRoute(
+                channel_name=route.channel_name,
+                user_id=route.user_id,
+                chat_id=route.chat_id,
+                thread_id=route.thread_id,
+            ),
+            enforce_owner_scope=True,
+        )
+
+    def web_route(self, person: str) -> GatewayRequestRoute:
+        return GatewayRequestRoute(
+            channel_name="website", user_id=person, chat_id="web-chat", canonical_user_id=person,
+        )
+
+    def web_context(self, person: str, session_key: str) -> GatewayRouteContextV1:
+        """Match website_handlers/access.py::_permission_api_context."""
+
+        return GatewayRouteContextV1(
+            session_key=session_key,
+            channel_name="website",
+            user_id=person,
+            chat_id="web-chat",
+            canonical_user_id=person,
+        )
+
+    def telegram_route(self, person: str, *, include_canonical: bool = True) -> GatewayRequestRoute:
+        return GatewayRequestRoute(
+            channel_name="telegram",
+            user_id=f"tg_{person}",
+            chat_id=f"chat_{person}",
+            canonical_user_id=person if include_canonical else None,
+        )
+
+    def telegram_actor(self, person: str, *, include_canonical: bool = True) -> GatewayActorContext:
+        return GatewayActorContext(
+            channel_name="telegram",
+            user_id=f"tg_{person}",
+            chat_id=f"chat_{person}",
+            canonical_user_id=person if include_canonical else None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_second_person_controls_own_schedules_through_web_chat(team: Team, tmp_path: Path) -> None:
+    stack = _RealGatewayStack(team, tmp_path)
+    ada_session = stack.open_session(stack.web_route("ada"))
+    bo_session = stack.open_session(stack.web_route("bo"))
+    team.add("sched_ada", "ada", session_key=ada_session.session_key)
+    team.add("sched_bo", "bo", session_key=bo_session.session_key)
+    bo_context = stack.web_context("bo", bo_session.session_key)
+
+    listed = await stack.website.list_web_chat_schedules(bo_context)
+    assert [item.schedule_id for item in listed.schedules] == ["sched_bo"]
+    stack.transport.calls.clear()
+
+    pause_res = await stack.website.control_web_chat_schedule(
+        WebScheduleControlRequestV1(
+            context=bo_context,
+            schedule_id="sched_bo",
+            action="pause",
+            expected_record_digest=team.version("sched_bo"),
+            paused_until=datetime(2030, 1, 1, 0, 0, tzinfo=timezone.utc),
+        )
+    )
+    assert pause_res.success is True
+    assert team.store.get_scheduled_message("sched_bo").paused_until == LATER
+
+    resume_res = await stack.website.control_web_chat_schedule(
+        WebScheduleControlRequestV1(
+            context=bo_context,
+            schedule_id="sched_bo",
+            action="resume",
+            expected_record_digest=team.version("sched_bo"),
+        )
+    )
+    assert resume_res.success is True
+    assert team.store.get_scheduled_message("sched_bo").paused_until is None
+
+    disable_res = await stack.website.control_web_chat_schedule(
+        WebScheduleControlRequestV1(
+            context=bo_context,
+            schedule_id="sched_bo",
+            action="disable",
+            expected_record_digest=team.version("sched_bo"),
+        )
+    )
+    assert disable_res.success is True
+    assert team.store.get_scheduled_message("sched_bo").enabled is False
+
+    remove_res = await stack.website.control_web_chat_schedule(
+        WebScheduleControlRequestV1(
+            context=bo_context,
+            schedule_id="sched_bo",
+            action="remove",
+            expected_record_digest=team.version("sched_bo"),
+        )
+    )
+    assert remove_res.success is True
+    assert team.store.get_scheduled_message("sched_bo") is None
+    assert [(kind, ref) for kind, ref, _body in stack.transport.calls] == [
+        ("schedules.pause", reference_of("bo")),
+        ("schedules.resume", reference_of("bo")),
+        ("schedules.disable", reference_of("bo")),
+        ("schedules.remove", reference_of("bo")),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_second_person_controls_own_schedules_through_chat_commands(team: Team, tmp_path: Path) -> None:
+    stack = _RealGatewayStack(team, tmp_path)
+    stack.open_session(stack.telegram_route("ada"))
+    bo_session = stack.open_session(stack.telegram_route("bo"))
+    team.add("sched_bo", "bo", session_key=bo_session.session_key)
+    bo_actor = stack.telegram_actor("bo")
+
+    paused = await stack.chat_commands.execute(
+        ManagerControlCommandRequest(
+            command="/pause schedule sched_bo 2030-01-01T00:00:00+00:00",
+            current_session_key=bo_session.session_key,
+            actor=bo_actor,
+        )
+    )
+    assert paused.text == "Schedule sched_bo paused."
+    assert team.store.get_scheduled_message("sched_bo").paused_until == LATER
+
+    resumed = await stack.chat_commands.execute(
+        ManagerControlCommandRequest(
+            command="/resume schedule sched_bo",
+            current_session_key=bo_session.session_key,
+            actor=bo_actor,
+        )
+    )
+    assert resumed.text == "Schedule sched_bo resumed."
+    assert team.store.get_scheduled_message("sched_bo").paused_until is None
+
+    disabled = await stack.chat_commands.execute(
+        ManagerControlCommandRequest(
+            command="/disable schedule sched_bo",
+            current_session_key=bo_session.session_key,
+            actor=bo_actor,
+        )
+    )
+    assert disabled.text == "Schedule sched_bo disabled."
+    assert team.store.get_scheduled_message("sched_bo").enabled is False
+
+    removed = await stack.chat_commands.execute(
+        ManagerControlCommandRequest(
+            command="/delete schedule sched_bo",
+            current_session_key=bo_session.session_key,
+            actor=bo_actor,
+        )
+    )
+    assert removed.text == "Schedule sched_bo removed."
+    assert team.store.get_scheduled_message("sched_bo") is None
+    assert all(ref == reference_of("bo") for _kind, ref, _body in stack.transport.calls)
+    assert [kind for kind, _ref, _body in stack.transport.calls if kind != "schedules.list"] == [
+        "schedules.pause", "schedules.resume", "schedules.disable", "schedules.remove",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_chat_command_without_session_key_signs_for_caller_not_default_person(team: Team, tmp_path: Path) -> None:
+    stack = _RealGatewayStack(team, tmp_path)
+    team.add("sched_ada", "ada")
+    team.add("sched_bo", "bo", session_key="session_bo_offline")
+    bo_actor = stack.telegram_actor("bo", include_canonical=False)
+
+    paused = await stack.chat_commands.execute(
+        ManagerControlCommandRequest(
+            command="/pause schedule sched_bo 2030-01-01T00:00:00+00:00",
+            current_session_key=None,
+            actor=bo_actor,
+        )
+    )
+    assert paused.text == "Schedule sched_bo paused."
+    assert team.store.get_scheduled_message("sched_bo").paused_until == LATER
+
+    resumed = await stack.chat_commands.execute(
+        ManagerControlCommandRequest(
+            command="/resume schedule sched_bo",
+            current_session_key=None,
+            actor=bo_actor,
+        )
+    )
+    assert resumed.text == "Schedule sched_bo resumed."
+    assert team.store.get_scheduled_message("sched_bo").paused_until is None
+
+    disabled = await stack.chat_commands.execute(
+        ManagerControlCommandRequest(
+            command="/disable schedule sched_bo",
+            current_session_key=None,
+            actor=bo_actor,
+        )
+    )
+    assert disabled.text == "Schedule sched_bo disabled."
+    assert team.store.get_scheduled_message("sched_bo").enabled is False
+
+    removed = await stack.chat_commands.execute(
+        ManagerControlCommandRequest(
+            command="/delete schedule sched_bo",
+            current_session_key=None,
+            actor=bo_actor,
+        )
+    )
+    assert removed.text == "Schedule sched_bo removed."
+    assert team.store.get_scheduled_message("sched_bo") is None
+    assert all(ref == reference_of("bo") for _kind, ref, _body in stack.transport.calls)
+
+
+@pytest.mark.asyncio
+async def test_second_person_cannot_change_first_persons_schedule(team: Team, tmp_path: Path) -> None:
+    stack = _RealGatewayStack(team, tmp_path)
+    ada_web = stack.open_session(stack.web_route("ada"))
+    bo_web = stack.open_session(stack.web_route("bo"))
+    bo_tg = stack.open_session(stack.telegram_route("bo"))
+    team.add("sched_ada", "ada", session_key=ada_web.session_key)
+    ada_digest = team.version("sched_ada")
+
+    # Web Chat with Bo's own session: command goes out as Bo, refused as not_found.
+    with pytest.raises(ScheduleControlRefused) as refused:
+        await stack.website.control_web_chat_schedule(
+            WebScheduleControlRequestV1(
+                context=stack.web_context("bo", bo_web.session_key),
+                schedule_id="sched_ada",
+                action="disable",
+                expected_record_digest=ada_digest,
+            )
+        )
+    assert refused.value.outcome == "not_found"
+    assert [(kind, ref) for kind, ref, _body in stack.transport.calls] == [
+        ("schedules.disable", reference_of("bo")),
+    ]
+    stack.transport.calls.clear()
+
+    # Web Chat with Ada's session key supplied by Bo: refused at session ownership check.
+    with pytest.raises(PermissionError, match="Session not found"):
+        await stack.website.control_web_chat_schedule(
+            WebScheduleControlRequestV1(
+                context=stack.web_context("bo", ada_web.session_key),
+                schedule_id="sched_ada",
+                action="remove",
+                expected_record_digest=ada_digest,
+            )
+        )
+    assert stack.transport.calls == []
+
+    # Chat commands (with Bo's session and with no session key): refused and no change command sent.
+    for session_key in (bo_tg.session_key, None):
+        result = await stack.chat_commands.execute(
+            ManagerControlCommandRequest(
+                command="/disable schedule sched_ada",
+                current_session_key=session_key,
+                actor=stack.telegram_actor("bo"),
+            )
+        )
+        assert "not found" in result.text.lower()
+    assert all(kind == "schedules.list" and ref == reference_of("bo") for kind, ref, _body in stack.transport.calls)
+
+    saved = team.store.get_scheduled_message("sched_ada")
+    assert saved is not None
+    assert saved.enabled is True
+    assert saved.paused_until is None
 
 
 # -- delivery references -------------------------------------------------------------
