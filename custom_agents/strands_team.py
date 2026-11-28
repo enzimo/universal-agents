@@ -83,6 +83,18 @@ CONVERT_DOCUMENTS_TO_MARKDOWN_SKILL_DIR = (
 LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR = (
     Path(__file__).resolve().parent / "skill_templates" / "long-horizon-plan-execution"
 )
+PUBLISHING_AND_USER_GUIDES_SKILL_DIR = (
+    Path(__file__).resolve().parent / "skill_templates" / "publishing-and-user-guides"
+)
+TEAM_SETTINGS_AND_CHANNELS_SKILL_DIR = (
+    Path(__file__).resolve().parent / "skill_templates" / "team-settings-and-channels"
+)
+TEAM_CAPABILITIES_AND_INTEGRATIONS_SKILL_DIR = (
+    Path(__file__).resolve().parent / "skill_templates" / "team-capabilities-and-integrations"
+)
+SCHEDULED_SPECIALIST_COVERAGE_SKILL_DIR = (
+    Path(__file__).resolve().parent / "skill_templates" / "scheduled-specialist-coverage"
+)
 XURL_SKILL_DIR = Path(__file__).resolve().parent / "skill_templates" / "xurl"
 HF_CLI_SKILL_DIR = Path(__file__).resolve().parent / "skill_templates" / "hf-cli"
 STANDARD_RUNTIME_SKILL_DIRS = (
@@ -92,6 +104,13 @@ STANDARD_RUNTIME_SKILL_DIRS = (
     RUNTIME_OPERATIONS_WORKFLOWS_SKILL_DIR,
     SHELL_EXECUTION_WORKFLOWS_SKILL_DIR,
     CONVERT_DOCUMENTS_TO_MARKDOWN_SKILL_DIR,
+    PUBLISHING_AND_USER_GUIDES_SKILL_DIR,
+)
+TEAM_ARCHITECT_SKILL_DIRS = (
+    LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR,
+    TEAM_SETTINGS_AND_CHANNELS_SKILL_DIR,
+    TEAM_CAPABILITIES_AND_INTEGRATIONS_SKILL_DIR,
+    SCHEDULED_SPECIALIST_COVERAGE_SKILL_DIR,
 )
 
 
@@ -124,9 +143,10 @@ def build_agent_skill_directories(
         skills_enabled=skills_enabled,
     )
     if skills_enabled and named_agent_type == TEAM_ARCHITECT_AGENT_TYPE:
-        long_horizon_skill_dir = str(LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR)
-        if long_horizon_skill_dir not in directories:
-            directories.append(long_horizon_skill_dir)
+        for skill_dir in TEAM_ARCHITECT_SKILL_DIRS:
+            skill_dir_text = str(skill_dir)
+            if skill_dir_text not in directories:
+                directories.append(skill_dir_text)
     return directories
 
 

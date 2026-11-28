@@ -133,10 +133,22 @@ def test_each_bundled_declaration_parses_through_strands_and_stays_small(skill_f
     loads = {
         name
         for tool_id in declared
-        for name in functions_of_tools(catalog, {tool_id}) - catalog.on_request.get(tool_id, frozenset())
+        for name in (
+            functions_of_tools(catalog, {tool_id})
+            - catalog.on_request.get(tool_id, frozenset())
+            - catalog.always_shown_functions
+        )
         if name in tools
     }
+    # With the tool index enabled (the default), every catalog group with
+    # functions outside catalog.always_shown loads on request (on_request_groups).
+    # Under full_definitions, declaring a non-on_request group that is already
+    # shown simply answers "Already in your tool list". Bundled skills therefore
+    # declare only catalog groups with functions that are not always_shown.
+    loadable_catalog_groups = {
+        binding.tool_id for binding in catalog.functions.values()
+    } - set(catalog.always_shown)
 
     assert len(declared) <= MAX_DECLARED_GROUPS
-    assert set(declared) <= set(catalog.on_request), "declare only groups that load on request"
+    assert set(declared) <= loadable_catalog_groups, "declare only catalog groups with functions that are not always_shown"
     assert sum(count(definition_text(tools[name])) for name in loads) <= MAX_DECLARED_TOKENS

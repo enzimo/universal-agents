@@ -448,7 +448,11 @@ class CallToolHook(HookProvider):
         sync = getattr(parts, "sync", None) if parts is not None else None
         if authorization_enabled(getattr(self.agent, "authorization_config", None)) and getattr(sync, "held_functions", None) is not None:
             if not (set(candidates) & held_functions(self.agent, parts)):
-                access_note = f"\nNote: you do not currently hold {target}; call request_access(tool_id={target!r}) if you need it."
+                access_note = (
+                    f"\nNote: you do not currently hold {target}; call request_access with "
+                    f"tool_id={target!r}, the level the function needs (read, write or full), "
+                    "and a plain reason if you need it."
+                )
         logger.info(
             "call_tool expanded a multi-function tool group id into its index lines. "
             "event=call_tool_group_expanded agent_id=%s group=%s functions=%d tool_use_id=%s",

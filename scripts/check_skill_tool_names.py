@@ -13,9 +13,12 @@ argument:
 
 - ``ua-tools`` is a space-separated string of catalog tool ids, at most
   ``MAX_DECLARED_GROUPS`` of them (a declaration names only the few groups the
-  skill's main procedure needs; lead ruling of the tool index round two). An
-  MCP server id (``mcp:<name>``) is installed per instance, so it is reported
-  as not checked, which does not fail the check.
+  skill's main procedure needs; bundled skills declare only catalog groups with
+  functions that are not ``always_shown``, because with the tool index enabled
+  every other catalog group with functions loads on request and under
+  ``full_definitions`` an already-shown group is simply reported as already in
+  the tool list). An MCP server id (``mcp:<name>``) is installed per instance,
+  so it is reported as not checked, which does not fail the check.
 - Every backticked name written as a call, such as ```name(...)``` or
   ```name()```, in ``SKILL.md`` and ``references/*.md`` outside fenced code
   blocks, is a catalog function, a catalog dispatcher or another agent tool.

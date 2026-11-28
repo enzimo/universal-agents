@@ -1415,7 +1415,8 @@ def test_a6_call_tool_unwraps_single_function_group_and_expands_multi_function_g
     unheld_text = _result_text(step["g-unheld"])
     assert step["g-unheld"]["status"] == "error"
     assert "fn:heartbeat" in unheld_text
-    assert "request_access(tool_id='fn:heartbeat')" in unheld_text
+    assert "call request_access with tool_id='fn:heartbeat'" in unheld_text
+    assert "read, write or full" in unheld_text and "plain reason" in unheld_text
 
     assert step["g-empty"]["status"] == "error" and "no callable functions" in _result_text(step["g-empty"])
     assert step["g-plugin"]["status"] == "error" and "plugin tool group" in _result_text(step["g-plugin"])

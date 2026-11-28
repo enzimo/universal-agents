@@ -100,10 +100,15 @@ def _agent_has_tool(agent: Any, name: str) -> bool:
         try:
             catalog = runtime_access(agent).catalog
         except RuntimeError:
-            from access_catalog.catalog import load_catalog
-
-            catalog = load_catalog(getattr(agent, "instance_root", None))
-        return name in callable_functions(agent, catalog, parts)
+            logger.warning(
+                "Timed wait could not read runtime access catalog while checking held tools; "
+                "falling back to the active tool registry. "
+                "event=timed_wait_catalog_fallback agent_id=%s tool=%s",
+                getattr(agent, "id", None),
+                name,
+            )
+        else:
+            return name in callable_functions(agent, catalog, parts)
     registry = getattr(turn_strands_agent(agent), "tool_registry", None)
     if registry is not None:
         return name in getattr(registry, "registry", {}) or name in getattr(registry, "dynamic_tools", {})

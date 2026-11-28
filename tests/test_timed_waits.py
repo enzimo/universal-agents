@@ -540,7 +540,7 @@ async def test_wait_unexpected_store_error_logs_and_returns_refused(
 
 @pytest.mark.asyncio
 async def test_wait_and_long_wait_share_persisted_budget_across_restart_and_auth_off(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
     db_path = tmp_path / "manager.db"
@@ -638,6 +638,29 @@ async def test_wait_and_long_wait_share_persisted_budget_across_restart_and_auth
         with task_work(TASK_ID):
             refused_blocked = json.loads(await wait(9, "over", _make_tool_context("tu-indexed-blocked")))
             assert "Use long_wait instead" not in refused_blocked["reason"]
+    finally:
+        set_agent_ref(None)
+
+    # C12: if runtime_access fails despite sync.held_functions, log a warning and fall back to the registry.
+    from custom_agents import access_runtime
+
+    def _broken_runtime_access(_agent: Any) -> Any:
+        raise RuntimeError("task storage unavailable")
+
+    agent_missing_access = _make_agent(restarted, auth_enabled=True, tools=(wait,))
+    agent_missing_access._strands_parts = SimpleNamespace(
+        sync=SimpleNamespace(held_functions=frozenset({WAIT_TOOL_NAME, LONG_WAIT_TOOL_NAME})),
+        agent=SimpleNamespace(tool_registry=SimpleNamespace(registry={"wait": wait}, dynamic_tools={})),
+    )
+    set_agent_ref(agent_missing_access)  # type: ignore[arg-type]
+    try:
+        with monkeypatch.context() as ctx:
+            ctx.setattr(access_runtime, "runtime_access", _broken_runtime_access)
+            with task_work(TASK_ID), caplog.at_level(logging.WARNING, logger="custom_tools.providers.timed_waits"):
+                refused_fallback = json.loads(await wait(9, "over", _make_tool_context("tu-indexed-fallback")))
+                assert "Use long_wait instead" not in refused_fallback["reason"]
+                assert "event=timed_wait_catalog_fallback" in caplog.text
+                assert "agent_id=agent-worker-1" in caplog.text
     finally:
         set_agent_ref(None)
 
