@@ -61,7 +61,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -285,13 +285,20 @@ def hidden_tool_ids(
     return hidden - (loaded or loaded_tools(agent)).loaded() - work_preloaded(agent)
 
 
-def is_hidden(name: str, catalog: Any, hidden: set[str]) -> bool:
+def is_hidden(
+    name: str,
+    catalog: Any,
+    hidden: set[str],
+    *,
+    kept_shown: Mapping[str, frozenset[str]] | None = None,
+) -> bool:
     """Whether a function belongs to a hidden group and is not one of its kept-shown functions."""
 
     binding = catalog.functions.get(name)
     if binding is None or binding.tool_id not in hidden:
         return False
-    return name not in catalog.on_request.get(binding.tool_id, frozenset())
+    kept = catalog.on_request if kept_shown is None else kept_shown
+    return name not in kept.get(binding.tool_id, frozenset())
 
 
 def shown_names(
@@ -299,9 +306,10 @@ def shown_names(
 ) -> set[str]:
     """The function names, without those of groups hidden from this agent now (or at start)."""
 
+    groups = on_request_groups(agent, catalog)
     hidden = hidden_tool_ids(agent, catalog, at_start=at_start, loaded=loaded)
     withheld = withheld_functions(agent, catalog)
-    return {name for name in names if name not in withheld and not is_hidden(name, catalog, hidden)}
+    return {name for name in names if name not in withheld and not is_hidden(name, catalog, hidden, kept_shown=groups)}
 
 
 def group_of(agent: Any, name: str, catalog: Any) -> str | None:
@@ -348,9 +356,10 @@ def loadable_tools_text(agent: Any, catalog: Any) -> str:
         f"catalog. A loaded group leaves your list after {LOADED_TOOL_IDLE_MODEL_CALLS} model calls without use "
         "and when the task ends; load it again when you need it.",
     ]
+    groups = on_request_groups(agent, catalog)
     for tool_id in tool_ids:
         tool = catalog.tools[tool_id]
-        kept = catalog.on_request.get(tool_id, frozenset())
+        kept = groups.get(tool_id, frozenset())
         functions = sorted(functions_of_tools(catalog, {tool_id}) - kept - catalog.not_offered)
         summary = str(tool.description or "").split(". ")[0].rstrip(".")
         about = f": {summary}." if summary else "."
@@ -408,7 +417,7 @@ def group_functions(agent: Any, catalog: Any, tool_id: str) -> set[str]:
 def loadable_functions(agent: Any, catalog: Any, tool_id: str) -> set[str]:
     """The functions loading a group adds, excluding its already-shown functions."""
 
-    return group_functions(agent, catalog, tool_id) - catalog.on_request.get(tool_id, frozenset())
+    return group_functions(agent, catalog, tool_id) - on_request_groups(agent, catalog).get(tool_id, frozenset())
 
 
 def projected_names(agent: Any, catalog: Any, registry: Any) -> set[str]:
@@ -418,9 +427,10 @@ def projected_names(agent: Any, catalog: Any, registry: Any) -> set[str]:
     load decided between calls is counted here before it is shown.
     """
 
+    groups = on_request_groups(agent, catalog)
     present = registry_names(registry)
     hidden = hidden_tool_ids(agent, catalog)
-    leaving = {name for name in present if is_hidden(name, catalog, hidden)}
+    leaving = {name for name in present if is_hidden(name, catalog, hidden, kept_shown=groups)}
     coming: set[str] = set()
     for tool_id in loaded_tools(agent).loaded() | work_preloaded(agent):
         coming |= loadable_functions(agent, catalog, tool_id)

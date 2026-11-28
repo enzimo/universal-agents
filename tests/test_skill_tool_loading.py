@@ -219,7 +219,11 @@ def test_groups_unloaded_to_make_room_are_named_in_the_skill_result(storage, tmp
 
 def worker_agent(storage, tmp_path: Path):
     worker = make_agent(storage, tmp_path, agent_type="WebResearchAgent")
-    worker.tools, worker.tool_filter, worker.default_tools = list(ALL_PROVIDER_TOOLS), {}, ()
+    worker.tools, worker.tool_filter, worker.default_tools = (
+        list(ALL_PROVIDER_TOOLS),
+        {"tool_presentation": "full_definitions"},
+        (),
+    )
     set_agent_ref(worker)
     return worker
 
@@ -315,7 +319,7 @@ def test_a_failure_while_loading_still_returns_the_instructions_with_the_use_too
     assert f"Call those functions of {OBJECTIVES} that are in your tool index with call_tool(name='<function>', inputs={{...}})." in indexed
     assert f"{SERVER}: {tool_loading.MCP_LOADS_ON_ITS_OWN}" in indexed
     assert "use_tools" not in indexed, "neither catalog groups nor MCP servers are sent to use_tools here"
-    lead.tool_filter = {}
+    lead.tool_filter = {"tool_presentation": "full_definitions"}
     full = activate(skill(name="full", ua_tools=f"{OBJECTIVES} {SERVER}"))
     assert f"use_tools(tool_ids=['{OBJECTIVES}'])" in full and f"{SERVER}: {tool_loading.MCP_LOADS_ON_ITS_OWN}" in full
 

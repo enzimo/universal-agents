@@ -567,11 +567,17 @@ def test_a7_auth_off_hydrates_wait_for_every_role_and_long_wait_only_from_defaul
     assert WAIT_TOOL_NAME in without_default and LONG_WAIT_TOOL_NAME not in without_default
     assert {WAIT_TOOL_NAME, LONG_WAIT_TOOL_NAME} <= with_default
 
-    # startup_tools with authorization disabled preserves those hydrated tools.
+    # startup_tools with authorization disabled preserves those hydrated tools in full_definitions;
+    # in the default index_and_scripts mode, default_tools (fn:long_wait) stays shown while fn:wait is indexed.
     auth_off_agent = _make_access_agent(storage, enabled=False)
     hydrated_with = list(_hydrate_tools("CustomWorker", "worker", (LONG_WAIT_TOOL_ID,)))
-    shown = {tool_name(t) for t in startup_tools(auth_off_agent, hydrated_with)}
-    assert {WAIT_TOOL_NAME, LONG_WAIT_TOOL_NAME} <= shown
+    auth_off_agent.tool_filter = {"tool_presentation": "full_definitions"}
+    shown_full = {tool_name(t) for t in startup_tools(auth_off_agent, hydrated_with)}
+    assert {WAIT_TOOL_NAME, LONG_WAIT_TOOL_NAME} <= shown_full
+    auth_off_agent.tool_filter = {}
+    auth_off_agent.default_tools = (LONG_WAIT_TOOL_ID,)
+    shown_default = {tool_name(t) for t in startup_tools(auth_off_agent, hydrated_with)}
+    assert LONG_WAIT_TOOL_NAME in shown_default and WAIT_TOOL_NAME not in shown_default
 
     # Access checks are bypassed cleanly when authorization is off.
     assert decide_call(auth_off_agent, WAIT_TOOL_NAME, {"minutes": 5, "reason": "check"}) is None

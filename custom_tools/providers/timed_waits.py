@@ -81,16 +81,21 @@ def _interrupt_reason(
 
 
 def _agent_has_tool(agent: Any, name: str) -> bool:
-    """Whether ``name`` is currently offered to this agent's model.
+    """Whether ``name`` is currently held/offered to this agent's model.
 
-    When a Strands agent with a ``tool_registry`` is attached, reads that
-    registry directly (so authorization-on reflects actual granted tools from
-    ``GrantToolSync``, and authorization-off reflects ``startup_tools``). Falls
+    When a Strands agent with a ``tool_registry`` is attached, checks both that
+    registry and the tool-sync's ``held_functions`` (so tools held in the tool
+    index without being loaded into the registry still count as held). Falls
     back to ``agent.tools`` only when no Strands registry is present.
     """
 
-    from custom_agents.strands_parts import turn_strands_agent
+    from custom_agents.strands_parts import current_parts, turn_strands_agent
 
+    parts = current_parts(agent)
+    sync = getattr(parts, "sync", None) if parts is not None else None
+    held = getattr(sync, "held_functions", None)
+    if held is not None and name in held:
+        return True
     registry = getattr(turn_strands_agent(agent), "tool_registry", None)
     if registry is not None:
         return name in getattr(registry, "registry", {}) or name in getattr(registry, "dynamic_tools", {})

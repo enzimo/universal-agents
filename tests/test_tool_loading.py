@@ -60,7 +60,7 @@ def objectives_functions() -> set[str]:
 def lead_agent(storage, tmp_path: Path, *, enabled: bool = True):
     agent = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True, enabled=enabled)
     agent.tools = list(ALL_PROVIDER_TOOLS)
-    agent.tool_filter = {}
+    agent.tool_filter = {"tool_presentation": "full_definitions"}
     agent.default_tools = ()
     agent.model_provider, agent.model_id = "litellm", "openai/gpt-6-luna"
     agent.model_capabilities = {}
@@ -433,7 +433,7 @@ def test_a_shown_group_reports_only_the_functions_the_agent_can_be_shown(storage
     agent = lead_agent(storage, tmp_path, enabled=False)
     agent.default_tools = (OBJECTIVES,)
     agent.tools = [t for t in agent.tools if tool_name(t) != "list_objectives"]
-    agent.tool_filter = {"tool_blocklist": ["create_objective"]}
+    agent.tool_filter = {"tool_presentation": "full_definitions", "tool_blocklist": ["create_objective"]}
     registry, hook = model_view(agent)
 
     [result] = use(OBJECTIVES)["tools"]
@@ -486,6 +486,7 @@ def test_a_real_team_lead_loads_objectives_and_its_next_request_carries_them(tmp
     config.update({
         "team_id": "team_real", "is_team_lead": True, "named_agent_type": "TeamArchitect",
         "authorization_config": {"enabled": False},
+        "tool_presentation": "full_definitions",
         "task_history_db_path": str(tmp_path / "t.db"), "storage_sqlite_path": str(tmp_path / "t.db"),
         "instance_root": str(tmp_path / "instance"),
     })
@@ -583,6 +584,7 @@ def test_a_real_team_lead_calling_a_function_it_has_not_loaded_runs_it(tmp_path,
     config.update({
         "team_id": "team_real", "is_team_lead": True, "named_agent_type": "TeamArchitect",
         "authorization_config": {"enabled": False},
+        "tool_presentation": "full_definitions",
         "task_history_db_path": str(tmp_path / "t.db"), "storage_sqlite_path": str(tmp_path / "t.db"),
         "instance_root": str(tmp_path / "instance"),
     })

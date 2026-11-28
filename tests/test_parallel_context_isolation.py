@@ -147,6 +147,7 @@ async def test_parallel_sdk_turns_keep_their_context_and_artifacts_then_main_con
     )
     model = RecordingModel()
     agent.tools = [get_context_status]
+    agent.tool_filter = {"tool_presentation": "full_definitions"}
     agent._strands_model = model
     agent._conversation_artifact_offloader = RecursiveLargeTextArtifactOffloader()
     agent._create_context_engine()

@@ -16,6 +16,18 @@
 # (custom_agents.sdk.strands.changes_first). In a tool where any operation
 # names one, every changing operation must name one, or none.
 #
+# Per-function presentation and runtime metadata:
+#   always_shown: true - keep this function's full definition in tool-index
+#     setups (index / index_and_scripts) without pulling its whole tool group
+#     into the core. Has no effect in full_definitions.
+#   key_inputs: [...] - optional inputs a model commonly needs to call this
+#     function accurately without describe_tools (for example action-dispatcher
+#     payload/target fields or primary optional search/content inputs). Rendered
+#     with a trailing '?' on the function's compact index line. Every entry
+#     must name an optional property in the tool's JSON schema.
+#   pauses_task: true - marks a function that pauses the running task with a
+#     local Strands interrupt, so tool scripts (run_tool_script) never run it.
+#
 # owner_scope: platform marks platform objects (settings, access, capabilities,
 # restarts): only administrators hold full on them, and agents may only propose.
 # owner_scope: administrators marks team settings every person shares (model
@@ -134,14 +146,14 @@ tools:
     description: Pause this task for a set number of minutes (within the team's without-approval total, default 20 minutes) and continue in the same task when the timer ends.
     tool_sets: [agent_runtime]
     functions:
-      wait: read
+      wait: {level: read, pauses_task: true}
 
   - tool_id: fn:long_wait
     provider: long_wait
     display_name: Long wait
     description: Pause this task for a longer duration (up to 24 hours total per task) with a person's approval, and continue in the same task when the timer ends.
     functions:
-      long_wait: write
+      long_wait: {level: write, pauses_task: true}
 
   - tool_id: fn:web_research
     provider: web_research
@@ -154,7 +166,7 @@ tools:
       brave_web_search_artifact: read
       brave_llm_context_artifact: read
       capture_web_screenshot: read
-      searxng: read
+      searxng: {level: read, key_inputs: [query]}
       web_artifact_inspect: read
 
   - tool_id: fn:publishing
@@ -163,7 +175,7 @@ tools:
     description: Publish a single-page website (with embedded chat, except for a coder-critic work report).
     tool_sets: [standard]
     functions:
-      publish_single_page_site: write
+      publish_single_page_site: {level: write, key_inputs: [site_kind, site_spec_json, site_spec_path]}
 
   - tool_id: fn:task_queue
     provider: task_queue
@@ -285,11 +297,14 @@ tools:
         argument: action
         values: {list: read, create: write, replace: write, delete: full, undo: write}
         record_kinds: {create: memory_fact, replace: memory_fact, delete: memory_fact, undo: memory_fact}
+        always_shown: true
+        key_inputs: [fact_text, memory_id, record_digest]
       # Topic tags are not ordered with other changes yet.
       topic_tags:
         argument: action
         values: {list: read, tag_thread: write, tag_turn: write, untag: write, find: read}
         record_kinds: {tag_thread: none, tag_turn: none, untag: none}
+        key_inputs: [conversation_id, tags]
       resolve_memory_review_job: {level: write, record_kind: none}
 
   # The shared knowledge base (knowledge_base.service): every agent searches
@@ -302,10 +317,10 @@ tools:
     description: Search, read and add to the team's and the person's knowledge pages.
     tool_sets: [agent_runtime]
     functions:
-      knowledge_search: read
+      knowledge_search: {level: read, key_inputs: [query, space]}
       knowledge_read: read
       knowledge_history: read
-      knowledge_write: {level: write, record_kind: knowledge_page}
+      knowledge_write: {level: write, record_kind: knowledge_page, key_inputs: [body, title, base_revision]}
       knowledge_add_note: {level: write, record_kind: knowledge_page}
       knowledge_archive: {level: write, record_kind: knowledge_page}
 
@@ -361,14 +376,17 @@ tools:
         argument: action
         values: {get: read, list: read, update_progress: write, update_status: write}
         record_kinds: {update_progress: objective, update_status: objective}
+        key_inputs: [objective_id, status, progress_summary]
       objective_work_sessions:
         argument: action
         values: {suggest: read, enable: write, disable: write, status: read, start: write}
         record_kinds: {enable: objective, disable: objective, start: objective}
+        key_inputs: [objective_id, profile_name]
       objective_work_profiles:
         argument: action
         values: {list: read, export: write, apply: write, remove: full}
         record_kinds: {apply: objective, export: none, remove: none}
+        key_inputs: [profile_name, objective_id]
       propose_objective_work_profile: {level: write, record_kind: none}
       record_objective_work_checkpoint: {level: write, record_kind: objective}
       create_objective: {level: write, record_kind: objective}
@@ -390,7 +408,7 @@ tools:
       authorize_scheduled_job_access: {level: full, record_kind: none}
       configure_scheduled_worker: {level: full, record_kind: schedule}
       prepare_scheduled_job_access: read
-      create_scheduled_job: {level: write, record_kind: schedule}
+      create_scheduled_job: {level: write, record_kind: schedule, key_inputs: [interval_seconds, cron_expression, delay_seconds]}
       update_scheduled_job: {level: write, record_kind: schedule}
       remove_scheduled_job: {level: full, record_kind: schedule}
       disable_scheduled_job: {level: write, record_kind: schedule}
@@ -455,9 +473,9 @@ tools:
     description: See agents, steer them, and create new ones.
     tool_sets: [team_lead_runtime]
     functions:
-      get_known_agents: read
+      get_known_agents: {level: read, always_shown: true}
       query_agent_state: read
-      get_available_agent_types: read
+      get_available_agent_types: {level: read, always_shown: true}
       instantiate_agent: full
       list_team_templates: read
       instantiate_team_template: full
@@ -540,19 +558,23 @@ tools:
       mcp_connections:
         argument: action
         values: {list: read, propose: write}
+        key_inputs: [connection_name, endpoint, reason]
       # plan_install and plan_remove only stage the change (hosted_mcp_server
       # below), which a person approves.
       hosted_mcp_servers:
         argument: action
         values: {list: read, propose: write, start: write, stop: write, plan_install: write, plan_remove: write}
+        key_inputs: [hosted_server_id, server_name, purpose]
       installed_permissions:
         argument: action
         values: {list: read, propose: write}
+        key_inputs: [handler_id, purpose]
       # plan and plan_removal stage the changes agent_definition and
       # agent_definition_rollback below.
       specialist_definitions:
         argument: action
         values: {plan: write, status: read, plan_removal: write}
+        key_inputs: [agent_type, description, prompt]
     changes:
       agent_definition: full
       agent_definition_rollback: full
@@ -597,7 +619,7 @@ tools:
     tool_sets: [agent_runtime]
     functions:
       list_my_access: read
-      request_access: write
+      request_access: {level: write, pauses_task: true}
       restrict_access: write
       revoke_access: write
 
@@ -648,7 +670,7 @@ tools:
     description: Set up the tools a request needs for the person (access, sign-in, linked account, team sign-in app, steps outside Universal Agents) and wait until they are ready.
     tool_sets: [team_lead_runtime]
     functions:
-      set_up_tools: write
+      set_up_tools: {level: write, pauses_task: true}
 
   # The team lead's published plans. They coordinate and grant nothing: each
   # request a plan shows is decided by a person or the access service, and each
@@ -664,7 +686,7 @@ tools:
       update_access_workflow: write
       revise_access_workflow_step: write
       get_access_workflow: read
-      request_access_workflow_approvals: write
+      request_access_workflow_approvals: {level: write, pauses_task: true}
 
   - tool_id: fn:runtime_control
     provider: runtime_control
@@ -760,7 +782,7 @@ tools:
     description: Apply a staged change after a person approves it (or with agreement when authorization is off).
     tool_sets: [team_lead_runtime]
     functions:
-      apply_change: {level: write, record_kind: staged_change}
+      apply_change: {level: write, record_kind: staged_change, pauses_task: true}
 
   # Code runs in the sandbox, reaching only the folders its agent and person
   # may use (custom_agents.code_access). The network comes from fn:internet.
@@ -775,7 +797,7 @@ tools:
     owner_scope: platform
     tool_sets: [team_lead_runtime]
     functions:
-      propose_access_change: write
+      propose_access_change: {level: write, pauses_task: true}
       get_proposal_status: read
     changes:
       access_proposal: full
@@ -807,6 +829,7 @@ tools:
         # Environments themselves and the code run in them are not ordered
         # with other changes yet; writing and deleting files are.
         record_kinds: {write_file: file, delete: file, create: none, install: none, run: none}
+        key_inputs: [env_name, code, command, packages]
 
   # Decided by the sandbox launcher for every command (decision D14): with it
   # the command may open TCP connections. Standard for every role, so code
@@ -878,9 +901,12 @@ on_request:
 # Tools whose full definitions every agent keeps when agent.tool_presentation
 # shows the rest through a one-line index (index, index_and_scripts;
 # custom_agents.tool_presentation): talking to the person, files, finding and
-# loading tools, asking for access, the execution plan, the task queue and the
-# team lead's agent management. Every other held tool waits for use_tools and
-# is listed in the index. With full_definitions only on_request applies.
+# loading tools, asking for access, the execution plan, and the task queue.
+# Individual frequently needed functions outside these groups (memory,
+# get_known_agents, get_available_agent_types) carry per-function
+# always_shown: true above. Every other held tool waits in the index and is
+# reachable through call_tool or use_tools. With full_definitions only
+# on_request applies.
 always_shown:
   - fn:communication
   - fn:files
@@ -889,7 +915,6 @@ always_shown:
   - fn:access
   - fn:execution_plan
   - fn:task_queue
-  - fn:agent_management
 
 # Functions whose operations belong to the tools they reach: secure_cli runs a
 # broker action (cli:*, http:*, procedure:credentials) and

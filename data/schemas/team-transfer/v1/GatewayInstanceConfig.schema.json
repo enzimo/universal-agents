@@ -568,7 +568,7 @@
           "type": "array"
         },
         "tool_presentation": {
-          "default": "full_definitions",
+          "default": "index_and_scripts",
           "title": "Tool Presentation",
           "type": "string"
         },

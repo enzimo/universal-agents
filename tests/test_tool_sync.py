@@ -55,7 +55,7 @@ def lead(storage, tmp_path: Path):
     agent = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True)
     agent.instance_root = str(tmp_path / "instance")
     agent.tools = list(ALL_PROVIDER_TOOLS)  # what its definition used to give it
-    agent.tool_filter = {}
+    agent.tool_filter = {"tool_presentation": "full_definitions"}
     set_agent_ref(agent)
     service = owner_service(storage)
     yield agent, service
@@ -200,7 +200,7 @@ def test_the_same_agent_shows_each_person_what_they_authorized(lead, storage, tm
 
 def test_blocks_on_a_whole_tool_remove_it_and_the_operators_block_list_applies(lead) -> None:
     agent, service = lead
-    agent.tool_filter = {"tool_blocklist": ["update_scheduled_job"]}
+    agent.tool_filter = {"tool_presentation": "full_definitions", "tool_blocklist": ["update_scheduled_job"]}
     registry, hook = model_view(agent)
     give(service, OWNER, SCHEDULES)
     seen = next_model_call(hook, registry)
@@ -234,6 +234,7 @@ def test_a_block_on_one_operation_leaves_the_tool_unless_an_update_removed_that_
 def test_with_authorization_off_the_definitions_tools_stay_and_only_mcp_servers_sync(storage, tmp_path) -> None:
     agent = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True, enabled=False)
     agent.tools = list(ALL_PROVIDER_TOOLS)
+    agent.tool_filter = {"tool_presentation": "full_definitions"}
     tools = startup_tools(agent, list(agent.tools))
     # The definition's tools, without the groups that load on request.
     shown = shown_names(agent, load_catalog(None), (tool_name(tool) for tool in agent.tools), at_start=True)
@@ -246,3 +247,32 @@ def test_with_authorization_off_the_definitions_tools_stay_and_only_mcp_servers_
 
     assert next_model_call(hook, registry) == {tool_name(tool) for tool in tools}
     access_runtime._runtime_access.cache_clear()
+
+
+def test_default_index_and_scripts_syncs_held_functions_while_keeping_core_and_always_shown_in_registry(
+    storage, tmp_path: Path
+) -> None:
+    agent = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True)
+    agent.instance_root = str(tmp_path / "instance")
+    agent.tools = list(ALL_PROVIDER_TOOLS)
+    agent.tool_filter = {}
+    set_agent_ref(agent)
+    service = owner_service(storage)
+    try:
+        registry, hook = model_view(agent)
+        shown = next_model_call(hook, registry)
+        assert {"call_tool", "run_tool_script", "memory", "get_known_agents", "get_available_agent_types"} <= shown
+        assert "exa_search" not in shown and "create_scheduled_job" not in shown
+        assert hook.held_functions is not None and "exa_search" in hook.held_functions
+        assert "create_scheduled_job" not in hook.held_functions
+
+        grant = give(service, OWNER, SCHEDULES)
+        assert "create_scheduled_job" not in next_model_call(hook, registry), "indexed, not loaded into registry"
+        assert hook.held_functions is not None and "create_scheduled_job" in hook.held_functions
+
+        service.revoke(grant.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id))
+        next_model_call(hook, registry)
+        assert hook.held_functions is not None and "create_scheduled_job" not in hook.held_functions
+    finally:
+        service.cedar.close()
+        access_runtime._runtime_access.cache_clear()

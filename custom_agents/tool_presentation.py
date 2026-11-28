@@ -9,7 +9,8 @@ questions the rest of the runtime asks:
   the catalog's ``on_request`` list with ``full_definitions``; with an index,
   every catalog tool that has functions, except the catalog's ``always_shown``
   tools. Their kept-shown functions (``on_request`` ``keep_shown``) stay
-  shown in every setting;
+  shown in every setting, and functions marked ``always_shown: true`` in
+  ``functions.yaml`` stay shown in index setups;
 - whether the agent may run tool scripts (``scripts_enabled``), and which
   functions it is never shown without them (``withheld_functions``).
 
@@ -45,8 +46,9 @@ def presentation(agent: Any) -> str:
         return value
     # Configuration validates the value, so this means a caller built the agent by hand.
     logger.warning(
-        "An agent has an unknown tool presentation; its tools are shown in full. "
+        "An agent has an unknown tool presentation; using the default (%s). "
         "event=tool_presentation_unknown agent_id=%s value=%s",
+        DEFAULT_TOOL_PRESENTATION,
         getattr(agent, "id", None),
         value,
     )
@@ -105,8 +107,12 @@ def on_request_groups(agent: Any, catalog: Any) -> Mapping[str, frozenset[str]]:
         return cached[1]
     always_shown = frozenset(getattr(catalog, "always_shown", ()) or ())
     with_functions = {binding.tool_id for binding in catalog.functions.values()}
+    always_shown_by_group: dict[str, set[str]] = {}
+    for name, binding in catalog.functions.items():
+        if getattr(binding, "always_shown", False):
+            always_shown_by_group.setdefault(binding.tool_id, set()).add(name)
     groups = {
-        tool_id: configured.get(tool_id, frozenset())
+        tool_id: configured.get(tool_id, frozenset()) | frozenset(always_shown_by_group.get(tool_id, ()))
         for tool_id in sorted(with_functions - always_shown)
     }
     if len(_GROUPS_CACHE) > 16:  # catalogs reload rarely; keep only recent ones

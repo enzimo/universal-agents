@@ -55,7 +55,10 @@ MAX_INDEX_SENTENCE_CHARS = 160
 COMPACT_SIGNATURE_MAX_ENUM = 6
 # Catalog tools whose functions never run from a tool script: loading and finding
 # tools, the script tool itself, and model-context loading, which only a direct
-# call can hand to the model.
+# call can hand to the model. Functions that pause the running task with a local
+# Strands interrupt cannot run inside a script either; those are marked
+# ``pauses_task: true`` in ``ua_definitions/access/tools/functions.yaml`` and
+# excluded automatically in ``script_inputs`` (for example ``fn:wait``'s ``wait``).
 SCRIPT_EXCLUDED_TOOLS = frozenset({"fn:tool_loading", "fn:tool_scripts"})
 SCRIPT_EXCLUDED_FUNCTIONS = frozenset({"load_local_media_for_model_context"})
 
@@ -93,7 +96,12 @@ def script_inputs(catalog: Any, name: str) -> ScriptInputs | None:
     """
 
     binding = catalog.functions.get(name)
-    if binding is None or binding.tool_id in SCRIPT_EXCLUDED_TOOLS or name in SCRIPT_EXCLUDED_FUNCTIONS:
+    if (
+        binding is None
+        or binding.tool_id in SCRIPT_EXCLUDED_TOOLS
+        or name in SCRIPT_EXCLUDED_FUNCTIONS
+        or getattr(binding, "pauses_task", False)
+    ):
         return None
     if binding.level is not None:
         return ScriptInputs() if binding.level is AccessLevel.READ else None
@@ -119,8 +127,8 @@ INDEX_HEADER = (
     "Each line below is a tool function you hold whose full definition is not in your tool list. "
     f"Call it in one step with {CALL_TOOL_NAME}(name='<function>', inputs={{...}}) "
     f"(tools already in your tool list are called directly, not through {CALL_TOOL_NAME}). "
-    "A line shows the required inputs; '+N optional' counts the optional ones. "
-    "describe_tools(names=['<function>']) gives the optional inputs and their allowed values, "
+    "A line shows required inputs, key optional inputs marked '?', and '+N optional' for the rest. "
+    "describe_tools(names=['<function>']) gives all optional inputs and their allowed values, "
     "and use_tools(tool_ids=['<group id>']) loads a group's full definitions.",
 )
 INDEX_SCRIPT_NOTE = (
@@ -146,9 +154,22 @@ def _group_lines(catalog: Any, tool_id: str, names: list[str], tools: Mapping[st
     for name in names:
         note = script_note(catalog, name) if scripts else ""
         marker = f" [{note}]" if note else ""
-        label = signature(name, tools[name], compact=True)
+        binding = catalog.functions.get(name)
+        key_inputs = getattr(binding, "key_inputs", ()) if binding is not None else ()
+        label = signature(name, tools[name], compact=True, key_inputs=key_inputs)
         lines.append(f"- {label}{marker}: {first_sentence(_description(tools[name]))}")
     return lines
+
+
+def group_index_text(
+    catalog: Any, tool_id: str, names: Iterable[str], tools: Mapping[str, Any], *, scripts: bool
+) -> str:
+    """One group's index heading and compact function lines, or empty when no listed function exists."""
+
+    available = [name for name in sorted(set(names)) if name in tools]
+    if not available:
+        return ""
+    return "\n".join(_group_lines(catalog, tool_id, available, tools, scripts=scripts))
 
 
 def index_text(catalog: Any, names: Iterable[str], tools: Mapping[str, Any], *, scripts: bool) -> str:
@@ -192,24 +213,26 @@ def _type_of(schema: Mapping[str, Any]) -> str:
     return _JSON_TYPES.get(str(kind), "Any")
 
 
-def _compact_arg(argument: str, prop: Mapping[str, Any]) -> str:
-    """Format one required argument for a compact index signature (short enum choices inline, list/object marked)."""
+def _compact_arg(argument: str, prop: Mapping[str, Any], *, optional: bool = False) -> str:
+    """Format one argument for a compact index signature (short enum choices inline, list/object marked)."""
 
+    suffix = "?" if optional else ""
     enum_values = prop.get("enum")
     if (
         isinstance(enum_values, list)
         and 1 <= len(enum_values) <= COMPACT_SIGNATURE_MAX_ENUM
         and all(isinstance(v, (str, int, float, bool)) for v in enum_values)
     ):
-        return f"{argument}={'|'.join(str(v) for v in enum_values)}"
-    # A required list or object is marked ([] or {}) so the model does not send it as text;
+        return f"{argument}{suffix}={'|'.join(str(v) for v in enum_values)}"
+    # A list or object is marked ([] or {}) so the model does not send it as text;
     # Strands' input validation does not turn a string into a list or a dict.
     kind = _type_of(prop)
-    return argument + ("[]" if kind.startswith("list[") else "{}" if kind.startswith("dict") else "")
+    marker = "[]" if kind.startswith("list[") else "{}" if kind.startswith("dict") else ""
+    return f"{argument}{marker}{suffix}"
 
 
-def _compact_signature(name: str, tool: Any) -> str:
-    """Compact signature for index lines: the required args, then how many optional ones there are."""
+def _compact_signature(name: str, tool: Any, *, key_inputs: Iterable[str] = ()) -> str:
+    """Compact signature for index lines: required args, key optional args ('?'), then '+N optional'."""
 
     schema = _schema_of(tool)
     properties: Mapping[str, Any] = schema.get("properties") or {}
@@ -219,20 +242,27 @@ def _compact_signature(name: str, tool: Any) -> str:
         for argument, prop in properties.items()
         if argument in required
     ]
-    optional = len(properties) - len(shown)
+    shown_names_set = set(required) & set(properties)
+    for argument in key_inputs:
+        if argument in properties and argument not in shown_names_set:
+            prop = properties[argument]
+            shown.append(_compact_arg(argument, prop if isinstance(prop, Mapping) else {}, optional=True))
+            shown_names_set.add(argument)
+    optional = len(properties) - len(shown_names_set)
     return f"{name}({', '.join([*shown, *([f'+{optional} optional'] if optional else [])])})"
 
 
-def signature(name: str, tool: Any, *, compact: bool = False) -> str:
+def signature(name: str, tool: Any, *, compact: bool = False, key_inputs: Iterable[str] = ()) -> str:
     """A Python-style signature from the tool's input schema: required inputs first, then optional ones.
 
-    With ``compact=True``, omits types and defaults, inlines short required enums
-    (up to ``COMPACT_SIGNATURE_MAX_ENUM`` values), and counts the optional
-    inputs (``+N optional``) instead of naming them.
+    With ``compact=True``, omits types and defaults, inlines short enums (up to
+    ``COMPACT_SIGNATURE_MAX_ENUM`` values), renders ``key_inputs`` optional args
+    with a trailing ``?``, and counts the remaining optional inputs
+    (``+N optional``).
     """
 
     if compact:
-        return _compact_signature(name, tool)
+        return _compact_signature(name, tool, key_inputs=key_inputs)
     schema = _schema_of(tool)
     properties: Mapping[str, Any] = schema.get("properties") or {}
     required = set(schema.get("required") or ())
@@ -335,6 +365,7 @@ __all__ = [
     "ToolIndexHook",
     "described",
     "first_sentence",
+    "group_index_text",
     "held_functions",
     "index_text",
     "script_inputs",

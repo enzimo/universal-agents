@@ -107,9 +107,68 @@ def test_timed_wait_tools_have_expected_catalog_classification(catalog):
     assert wait_tool.tool_sets == ("agent_runtime",)
     assert catalog.resolve_function("wait", {}).tool_id == "fn:wait"
     assert catalog.resolve_function("wait", {}).level is READ
+    assert catalog.functions["wait"].pauses_task is True
     assert long_wait_tool.tool_sets == ()
     assert catalog.resolve_function("long_wait", {}).tool_id == "fn:long_wait"
     assert catalog.resolve_function("long_wait", {}).level is WRITE
+    assert catalog.functions["long_wait"].pauses_task is True
+
+
+def test_always_shown_and_key_inputs_metadata_match_real_tool_schemas(catalog):
+    by_name = {tool_name(tool): tool for provider in TOOL_PROVIDERS for tool in provider.tools}
+    assert catalog.always_shown_functions == {"memory", "get_known_agents", "get_available_agent_types"}
+    assert not (catalog.always_shown_functions & catalog.not_offered)
+    with_key_inputs = {name: binding for name, binding in catalog.functions.items() if binding.key_inputs}
+    assert "memory" in with_key_inputs
+    assert "fact_text" in with_key_inputs["memory"].key_inputs
+    for name, binding in with_key_inputs.items():
+        assert name in by_name, f"key_inputs on non-provider function {name}"
+        schema = by_name[name].tool_spec["inputSchema"]["json"]
+        properties = schema.get("properties") or {}
+        required = set(schema.get("required") or ())
+        for field_name in binding.key_inputs:
+            assert field_name in properties, f"{name}.key_inputs names unknown property {field_name!r}"
+            assert field_name not in required, f"{name}.key_inputs names required property {field_name!r}"
+
+
+@pytest.mark.parametrize(
+    ("functions_yaml", "message"),
+    [
+        ("      note_read: {level: read, always_shown: 'yes'}\n", "always_shown must be a boolean"),
+        ("      note_read: {level: read, always_shown: 1}\n", "always_shown must be a boolean"),
+        ("      note_read: {level: read, pauses_task: 'true'}\n", "pauses_task must be a boolean"),
+        ("      note_read: {level: read, key_inputs: fact_text}\n", "key_inputs must be a non-empty list"),
+        ("      note_read: {level: read, key_inputs: []}\n", "key_inputs must be a non-empty list"),
+        ("      note_read: {level: read, key_inputs: [a, a]}\n", "duplicate key_inputs entry"),
+        ("      note_read: {level: read, key_inputs: ['  ']}\n", "non-empty strings without padding"),
+    ],
+)
+def test_the_loader_refuses_invalid_function_presentation_metadata(tmp_path, functions_yaml, message):
+    from access_catalog.catalog import CatalogError
+
+    with pytest.raises(CatalogError, match=message):
+        _function_tool_catalog(tmp_path, functions_yaml)
+
+
+def test_validate_refuses_function_marked_both_not_offered_and_always_shown(tmp_path):
+    from access_catalog.catalog import CatalogError, ToolCatalog
+
+    path = tmp_path / "conflict.yaml"
+    path.write_text(
+        "tools:\n"
+        "  - tool_id: fn:notes\n"
+        "    provider: notes\n"
+        "    display_name: Notes\n"
+        "    functions:\n"
+        "      note_read: {level: read, always_shown: true}\n"
+        "not_offered:\n"
+        "  - note_read\n",
+        encoding="utf-8",
+    )
+    catalog = ToolCatalog()
+    catalog.load_file(path)
+    with pytest.raises(CatalogError, match="both not_offered and always_shown"):
+        catalog.validate()
 
 
 def test_every_staged_change_kind_has_a_catalog_level(catalog):

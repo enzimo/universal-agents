@@ -25,6 +25,7 @@ from custom_agents.tool_index import (
     MAX_INDEX_SENTENCE_CHARS,
     ToolIndexHook,
     first_sentence,
+    group_index_text,
     index_text,
     script_inputs,
     signature,
@@ -36,6 +37,7 @@ from custom_tools.providers import tool_loading
 from custom_tools.registry import ALL_PROVIDER_TOOLS
 from runtime_settings.agents import AgentRuntimeDefaultsSettings, AgentRuntimeOverrideSettings
 from runtime_settings.tool_presentation_contract import (
+    DEFAULT_TOOL_PRESENTATION,
     TOOL_PRESENTATION_INDEX,
     TOOL_PRESENTATION_INDEX_AND_SCRIPTS,
     TOOL_PRESENTATIONS,
@@ -63,15 +65,15 @@ def test_the_setting_accepts_the_known_presentations_and_refuses_others(model) -
         assert model(tool_presentation=value).tool_presentation == value
     with pytest.raises(ValidationError, match="tool_presentation must be one of"):
         model(tool_presentation="tiny")
-    assert AgentRuntimeDefaultsSettings().tool_presentation == "full_definitions"
+    assert AgentRuntimeDefaultsSettings().tool_presentation == DEFAULT_TOOL_PRESENTATION == TOOL_PRESENTATION_INDEX_AND_SCRIPTS
     assert AgentRuntimeOverrideSettings().tool_presentation is None
 
 
-def test_an_unknown_presentation_on_an_agent_is_logged_and_shows_tools_in_full(caplog) -> None:
+def test_an_unknown_presentation_on_an_agent_is_logged_and_uses_the_default(caplog) -> None:
     with caplog.at_level(logging.WARNING):
-        assert presentation(an_agent("tiny")) == "full_definitions"
+        assert presentation(an_agent("tiny")) == DEFAULT_TOOL_PRESENTATION
     assert "event=tool_presentation_unknown" in caplog.text
-    assert presentation(an_agent(None)) == "full_definitions"
+    assert presentation(an_agent(None)) == DEFAULT_TOOL_PRESENTATION
 
 
 # -- the catalog ------------------------------------------------------------------------------
@@ -82,6 +84,7 @@ def test_always_shown_names_function_tools_of_every_agent() -> None:
     with_functions = {binding.tool_id for binding in CATALOG.functions.values()}
     assert CATALOG.always_shown <= with_functions
     assert {"fn:tool_loading", "fn:communication", "fn:files"} <= CATALOG.always_shown
+    assert {"memory", "get_known_agents", "get_available_agent_types"} <= CATALOG.always_shown_functions
 
 
 def test_with_an_index_every_function_tool_outside_the_core_loads_on_request() -> None:
@@ -89,10 +92,13 @@ def test_with_an_index_every_function_tool_outside_the_core_loads_on_request() -
     index = on_request_groups(an_agent(TOOL_PRESENTATION_INDEX), CATALOG)
 
     assert full == CATALOG.on_request
+    assert "fn:memory" not in full and "fn:agent_management" not in full
     with_functions = {binding.tool_id for binding in CATALOG.functions.values()}
     assert set(index) == with_functions - CATALOG.always_shown
     for tool_id, kept in CATALOG.on_request.items():
-        assert index[tool_id] == kept, "kept-shown functions stay shown with an index"
+        assert kept <= index[tool_id], "kept-shown functions stay shown with an index"
+    assert index["fn:memory"] == frozenset({"memory"})
+    assert index["fn:agent_management"] == frozenset({"get_known_agents", "get_available_agent_types"})
     assert on_request_groups(an_agent(TOOL_PRESENTATION_INDEX), CATALOG) is index, "built once per catalog"
 
 
@@ -122,6 +128,10 @@ def test_a_script_may_call_only_operations_the_catalog_rates_read() -> None:
     assert script_inputs(CATALOG, "secure_cli") is None, "dispatchers are not catalog functions"
     assert script_inputs(CATALOG, "find_tools") is None and script_inputs(CATALOG, "use_tools") is None
     assert script_inputs(CATALOG, "load_local_media_for_model_context") is None
+    assert script_inputs(CATALOG, "wait") is None, "pauses_task tools cannot pause inside a tool script"
+    assert script_inputs(CATALOG, "long_wait") is None
+    wait_line = index_text(CATALOG, {"wait"}, TOOLS, scripts=True)
+    assert "- wait(" in wait_line and "[script" not in wait_line
 
 
 def test_a_signature_lists_required_inputs_first_with_types() -> None:
@@ -172,11 +182,36 @@ def test_compact_signature_inlines_short_enums_and_caps_optional_args() -> None:
         }
     )
     assert signature("demo", fake, compact=True) == "demo(action=list|create|delete, big_enum, urls[], proposal{}, +6 optional)"
+    assert (
+        signature("demo", fake, compact=True, key_inputs=("opt1", "opt2"))
+        == "demo(action=list|create|delete, big_enum, urls[], proposal{}, opt1?, opt2?, +4 optional)"
+    )
+    key_typed = SimpleNamespace(
+        tool_spec={
+            "inputSchema": {
+                "json": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "space": {"type": "string", "enum": ["team", "personal"]},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "meta": {"type": "object"},
+                        "extra": {"type": "string"},
+                    },
+                    "required": ["id"],
+                }
+            }
+        }
+    )
+    assert (
+        signature("item", key_typed, compact=True, key_inputs=("space", "tags", "meta"))
+        == "item(id, space?=team|personal, tags[]?, meta{}?, +1 optional)"
+    )
     no_args = SimpleNamespace(tool_spec={"inputSchema": {"json": {"type": "object", "properties": {}}}})
     assert signature("ping", no_args, compact=True) == "ping()"
     assert signature("exa_get_contents", TOOLS["exa_get_contents"], compact=True).startswith("exa_get_contents(urls[],")
-    assert signature("memory", TOOLS["memory"], compact=True).startswith(
-        "memory(action=list|create|replace|delete|undo, bank=coremem|usermem,"
+    assert signature("memory", TOOLS["memory"], compact=True, key_inputs=CATALOG.functions["memory"].key_inputs) == (
+        "memory(action=list|create|replace|delete|undo, bank=coremem|usermem, fact_text?, memory_id?, record_digest?, +8 optional)"
     )
 
 
@@ -189,13 +224,26 @@ def test_the_index_groups_functions_by_the_group_use_tools_loads() -> None:
     assert lines[0] == "Your other tools:"
     assert "call_tool(name='<function>', inputs={...})" in lines[1]
     assert "already in your tool list are called directly" in lines[1]
+    assert "key optional inputs marked '?'" in lines[1]
     assert "fn:knowledge (Knowledge base)" in lines and "fn:memory (Team and personal memory)" in lines
-    assert any(line.startswith("- knowledge_search(+") and " optional): Search the shared knowledge base" in line for line in lines)
-    assert "optional inputs and their allowed values" in lines[1], "optional names are not listed; describe_tools gives them"
-    assert "?" not in text.split("\n", 2)[2].replace("? ", ""), "no optional names on index lines"
-    assert any(line.startswith("- memory(action=list|create|replace|delete|undo, bank=coremem|usermem,") for line in lines)
+    assert any(
+        line.startswith("- knowledge_search(query?, space?, +4 optional): Search the shared knowledge base")
+        for line in lines
+    )
+    assert any(
+        line.startswith(
+            "- memory(action=list|create|replace|delete|undo, bank=coremem|usermem, fact_text?, memory_id?, record_digest?, +8 optional):"
+        )
+        for line in lines
+    )
     assert "script" not in text.split("\n", 2)[2], "no script marks without tool scripts"
     assert index_text(CATALOG, set(), TOOLS, scripts=False) == ""
+
+    group_text = group_index_text(CATALOG, "fn:knowledge", {"knowledge_search", "knowledge_read"}, TOOLS, scripts=True)
+    assert group_text.startswith("fn:knowledge (Knowledge base)\n")
+    assert "- knowledge_read(page, +1 optional) [script]:" in group_text
+    assert "- knowledge_search(query?, space?, +4 optional) [script]:" in group_text
+    assert group_index_text(CATALOG, "fn:knowledge", set(), TOOLS, scripts=False) == ""
 
 
 def test_with_scripts_the_index_marks_what_a_script_may_call() -> None:
@@ -232,13 +280,24 @@ def test_with_an_index_the_team_lead_starts_with_its_core_and_the_index_lists_th
     shown = next_model_call(hook, registry)
     prompt = prompt_after_call(lead, registry, hook)
 
-    core = functions_of_tools(CATALOG, CATALOG.always_shown)
-    assert {"notify_user", "file_read", "find_tools", "describe_tools", "use_tools", "call_tool", "request_access"} <= shown
-    assert "knowledge_search" not in shown and "memory" not in shown, "outside the core"
+    core = functions_of_tools(CATALOG, CATALOG.always_shown) | CATALOG.always_shown_functions
+    assert {
+        "notify_user",
+        "file_read",
+        "find_tools",
+        "describe_tools",
+        "use_tools",
+        "call_tool",
+        "request_access",
+        "memory",
+        "get_known_agents",
+        "get_available_agent_types",
+    } <= shown
+    assert "knowledge_search" not in shown and "topic_tags" not in shown and "query_agent_state" not in shown
     assert "plan_runtime_setting_change" in shown, "kept-shown functions stay shown"
     assert prompt.startswith("BASE\n\nYour other tools:")
-    assert "- knowledge_search(" in prompt and "- memory(" in prompt
-    assert not any(f"- {name}(" in prompt for name in core), "the core is not repeated in the index"
+    assert "- knowledge_search(query?, space?," in prompt and "- topic_tags(" in prompt and "- query_agent_state(" in prompt
+    assert not any(f"- {name}(" in prompt for name in core), "the core and always-shown functions are not repeated in the index"
 
 
 @needs_cedar

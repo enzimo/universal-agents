@@ -734,7 +734,7 @@ def test_version_18_export_upgrades_with_the_default_tool_presentation_and_v19_c
     target = tmp_path / "from-v18"
     plan = _import(_export(tmp_path / "src-v18", path, ExportedAsV18()), target, dry_run=False)
     assert not plan.by_outcome(RecordOutcome.REFUSED)
-    assert GatewayInstanceConfig.load(target / "instance_config.yaml").agent.tool_presentation == "full_definitions"
+    assert GatewayInstanceConfig.load(target / "instance_config.yaml").agent.tool_presentation == "index_and_scripts"
 
     def with_index(config: Any) -> None:
         config.agent.tool_presentation = "index"

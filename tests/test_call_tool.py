@@ -1275,3 +1275,99 @@ def test_f8_a_function_already_in_the_tool_list_also_runs_through_call_tool(stor
 
     [step] = _tool_results_by_step(inner)
     assert step["cid"]["status"] == "success" and "42" in _result_text(step["cid"])
+
+
+# -- C09: timed waits through call_tool ------------------------------------------------------------
+
+
+@needs_cedar
+def test_c09_call_tool_wait_pauses_resumes_once_and_records_wait_in_ledger(
+    storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+
+    from custom_agents import timed_waits as timed_waits_rules
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.timed_wait_runtime import stage_timed_wait
+    from custom_agents.timed_waits import (
+        TIMED_WAIT_KIND,
+        TIMED_WAIT_RESPONSE_KIND,
+        WAIT_TOOL_NAME,
+        WaitLedger,
+    )
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from runtime_settings.timed_waits import TimedWaitLimits
+
+    base_time = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    now_box = [base_time]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+
+    mgr = TaskManager(storage_settings=storage)
+    mgr.set_owner_identity("agent-WebResearchAgent", "WebResearchAgent", TEAM, "WebResearchAgent")
+    signed = context_signer().issue(team_id=TEAM, person_id=OWNER.person_id, person_roles=OWNER.roles)
+    meta = MessageMeta(conversation_id="conv-wait", gateway_context=GatewayContext(task_context=signed))
+    assert mgr.add_task(
+        Task(task_id="task-wait-1", task_type=MessageMetaType.REQUEST, problem_statement="wait for deploy"),
+        MessageHeader(from_agent_id="gateway"),
+        meta,
+        owner_person_id=OWNER.person_id,
+    )
+
+    ua = _make_ua_agent(storage, agent_type="WebResearchAgent", lead=False, mode=TOOL_PRESENTATION_INDEX_AND_SCRIPTS)
+    ua.task_manager = mgr
+    ua.timed_wait_limits = TimedWaitLimits()
+    ua._scheduler_wake = SimpleNamespace(count=0, set=lambda: None)
+    bind_task("task-wait-1")
+
+    inner, parts = _build_agent(
+        ua,
+        [[("tu-call-wait", CALL_TOOL_NAME, {"name": "wait", "inputs": {"minutes": 5, "reason": "wait for deploy"}})]],
+    )
+    assert "wait" not in inner.tool_registry.registry
+
+    paused = asyncio.run(inner.invoke_async("pause for deploy"))
+    assert paused.stop_reason == "interrupt"
+    [interrupt] = paused.interrupts
+    assert interrupt.name == TIMED_WAIT_KIND
+    assert interrupt.reason["tool"] == WAIT_TOOL_NAME
+    assert interrupt.reason["tool_use_id"] == "tu-call-wait"
+    assert interrupt.reason["minutes"] == 5
+
+    decision = asyncio.run(
+        stage_timed_wait(
+            ua,
+            task_id="task-wait-1",
+            interrupt_id=interrupt.id,
+            reason=dict(interrupt.reason),
+            msg_meta=meta,
+        )
+    )
+    assert decision.action == "record"
+    ledger = WaitLedger.from_history(mgr.get_task_info("task-wait-1"))
+    assert ledger.total_minutes == 5
+    entry = ledger.entry_for(interrupt.reason["call_id"])
+    assert entry is not None and entry.tool == WAIT_TOOL_NAME
+
+    now_box[0] = base_time + timedelta(minutes=5, seconds=6)
+    resumed = asyncio.run(
+        inner.invoke_async(
+            [
+                {
+                    "interruptResponse": {
+                        "interruptId": interrupt.id,
+                        "response": {"kind": TIMED_WAIT_RESPONSE_KIND, "interrupt_id": interrupt.id},
+                    }
+                }
+            ]
+        )
+    )
+    assert resumed.stop_reason == "end_turn"
+    [step] = _tool_results_by_step(inner)
+    payload = json.loads(_result_text(step["tu-call-wait"]))
+    assert payload["status"] == "waited"
+    assert payload["minutes"] == 5
+    assert payload["waited_minutes"] == 5.1
+    assert parts.loaded.loaded() == frozenset(), "call_tool(wait) must not load fn:wait"
+    assert "wait" not in inner.tool_registry.registry
