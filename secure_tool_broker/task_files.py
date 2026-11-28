@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from access_control import safe_open
-from access_control.folders import FolderRoots
+from access_control.folders import FolderRoots, PathSpellingError, check_spelling_below
 from access_control.safe_open import UnsafePath
 from runtime_settings.instance_layout import InstanceLayout, WorkspaceScope
 
@@ -46,8 +46,9 @@ class LocatedTaskFile:
     root: Path  # one of the scope roots
     parts: tuple[str, ...]  # components below the root
     display: Path
-    # Folder id derived from the normalized path text only (no filesystem check).
-    # It names the real file only once opened through access_control.safe_open,
+    # Folder id derived from the normalized path text (the exact-spelling check
+    # reads directory entries but resolves nothing). It names the real file only
+    # once opened through access_control.safe_open,
     # so callers must decide folder access first and open only via safe_open,
     # never via display.
     folder_id: str
@@ -85,6 +86,10 @@ def _locate(raw: str, scope: WorkspaceScope) -> LocatedTaskFile:
             folder_id = folder_roots.folder_id_of(normalized)
             if folder_id is None:
                 break
+            try:
+                check_spelling_below(scope.workspaces_dir, root, parts)
+            except PathSpellingError as exc:
+                raise TaskFileRejected(str(exc)) from exc
             return LocatedTaskFile(root, parts, normalized, folder_id)
     raise TaskFileRejected(
         "Local files must be inside this task's folders (the person's workspace folder "
@@ -98,9 +103,10 @@ def locate_task_file(
     instance_root: str | None,
     person_id: str | None,
 ) -> LocatedTaskFile:
-    """Resolve one file path inside the task person's folders from path text only.
+    """Resolve one file path inside the task person's folders from its text.
 
-    Does not touch the filesystem: ``folder_id`` names the real file only when
+    Only the exact-spelling check reads the disk (directory entries of the
+    components that exist, without following links): ``folder_id`` names the real file only when
     the caller enforces any folder decision on it and then opens or deletes the
     file exclusively through ``access_control.safe_open`` using ``root`` and
     ``parts`` (never ``display``).
