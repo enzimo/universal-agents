@@ -86,12 +86,12 @@
     {
       "filename": "BrokerCredentialsDocumentV1.schema.json",
       "model": "BrokerCredentialsDocumentV1",
-      "sha256": "eceb5b5b8162940d2a2673067ec5d6fa18d1ce80b939551917dcbfbc35876a93"
+      "sha256": "8627013127eba3470b93b4e3932b83c9f8d535069fcbcb8b59171b7ed5bcf433"
     },
     {
       "filename": "GatewayInstanceConfig.schema.json",
       "model": "GatewayInstanceConfig",
-      "sha256": "19af7581aa0c1bf0a204281c7ff51e3f0ef4f6cca14af372bdb6d10fac369338"
+      "sha256": "a40766cf2ff307c59117223c3fe013a57742acb930899f272d9eedcdf336d4f6"
     },
     {
       "filename": "AgentCatalogDocument.schema.json",
@@ -176,7 +176,7 @@
     {
       "filename": "CatalogCredential.schema.json",
       "model": "CatalogCredential",
-      "sha256": "5273865388059a661ee4ea6e1d7403609992fb44e4a784d396975ae3170069a4"
+      "sha256": "5eaf0074d512205746c936400c7aadc4775f221a2158f969fe8d45f07e6728cc"
     },
     {
       "filename": "StoredModelKey.schema.json",
@@ -216,7 +216,7 @@
         "GatewayInstanceConfig"
       ],
       "record_model": "SettingV1",
-      "schema_version": 17
+      "schema_version": 19
     },
     {
       "name": "operator_secrets",
@@ -325,7 +325,7 @@
         "StoredModelKey"
       ],
       "record_model": "BrokerCredentialsDocumentV1",
-      "schema_version": 2
+      "schema_version": 3
     }
   ]
 }

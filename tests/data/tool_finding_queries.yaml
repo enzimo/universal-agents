@@ -117,6 +117,12 @@ tools:
       - look at the image the person uploaded
       - open the attachment from the chat
       - read part of a saved large tool result
+  fn:long_wait:
+    also: [fn:wait]
+    queries:
+      - pause this task for several hours until the overnight build completes
+      - sleep for three hours with approval and continue this task later
+      - wait a long time for an external job to finish
   fn:memory:
     queries:
       - remember the person's preferred airline
@@ -227,6 +233,12 @@ tools:
       - set up the tools this request needs for the person
       - make sure the person is signed in to the tools
       - prepare access and accounts for a task's tools
+  fn:wait:
+    also: [fn:long_wait]
+    queries:
+      - pause this task for ten minutes before checking again
+      - wait a few minutes for the deployment to finish
+      - sleep briefly until the cooldown timer ends
   fn:web_research:
     also: [http:exa, http:brave-search]
     queries:

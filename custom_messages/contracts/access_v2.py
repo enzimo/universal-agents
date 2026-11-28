@@ -498,6 +498,11 @@ class OperationResolutionV1(AccessContractModel):
     level: AccessLevel
     source: ClassificationSource
     detail: str = Field(default="", max_length=500)
+    # True only when a command-table line could not be parsed (operation
+    # ``command:unparsed``). The broker's access gate refuses exactly these
+    # before the access decision. The operation name alone cannot say it: a
+    # listed command, or a command group, may itself be called ``unparsed``.
+    command_line_rejected: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -850,6 +855,7 @@ class ScheduleRunIdentityV1(AccessContractModel):
 # and the MCP runtime all report these values.
 REASON_ACCOUNT_LINK_MISSING = "account_link_missing"
 REASON_ACCOUNT_LINK_OUTDATED = "account_link_outdated"
+REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED = "account_link_credential_expired"
 REASON_GATE_LINK_MISSING = "gate_link_missing"
 
 
@@ -1111,8 +1117,9 @@ class ChangeProposalV1(AccessContractModel):
     # Inbox keeps ``effect`` as the full detail. Build it with ``summary_line``.
     summary: str = Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_CHARS)
     effect: tuple[str, ...] = Field(min_length=1, max_length=40)
-    # A person who owns what the change affects (such as their own delivery
-    # target) may decide it besides those who could give its level.
+    # The person who may decide the change besides those who could give its
+    # level: the requester of a settings plan made only of settings marked
+    # user_authorized, or the person whose own records the change affects.
     owner_person_id: str | None = Field(default=None, max_length=240)
     # With authorization off: whether the person must agree in conversation
     # first (some bounded settings, such as adding a registered worker type to
@@ -1502,10 +1509,13 @@ class AccessNoticeKind(StrEnum):
     ACCOUNT_SHARING_CHANGED = "account_sharing_changed"  # an administrator shared a service's team account or made it private
     TOOL_LIMIT_REACHED = "tool_limit_reached"  # an agent's always-shown tools are more than its model takes in one request (custom_agents.tool_loading)
     BLOCK_WIDENED = "block_widened"  # a block named an operation an update removed, so it blocks the whole tool (access_control.stale_blocks)
+    FOLDER_TARGET_PROBLEM = "folder_target_problem"  # a stored folder grant targets a file or a stored grant/block misspells a disk path (access_control.folders)
     KNOWLEDGE_NEEDS_ATTENTION = "knowledge_needs_attention"  # pages frozen or agents refused many knowledge writes (custom_agents.knowledge_curation_runtime)
     HISTORY_CLEANED_UP = "history_cleaned_up"  # TeamLead deleted some of your chat history or finished tasks (assistant_gateway.history_cleanup)
     SAVED_OUTPUT_RETENTION = "saved_output_retention"  # saved tool outputs will start being deleted after the grace period (custom_agents.output_retention)
     STORAGE_USAGE = "storage_usage"  # the data the team stores for you passed another step (assistant_gateway.storage_usage)
+    CREDENTIAL_EXPIRED = "credential_expired"  # a temporary credential expired and its account or gate link was revoked (secure_tool_broker.janitor)
+    CREDENTIAL_CAPTURED = "credential_captured"  # an agent captured a temporary credential from a task file (secure_tool_broker.credential_capture)
 
 
 class AccessNoticeV1(AccessContractModel):
@@ -1852,6 +1862,7 @@ __all__ = [
     "AccessReviewChoice",
     "REASON_ACCOUNT_LINK_MISSING",
     "REASON_ACCOUNT_LINK_OUTDATED",
+    "REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED",
     "REASON_GATE_LINK_MISSING",
     "AccountLinkRequestV1",
     "ChangeApprovalMode",

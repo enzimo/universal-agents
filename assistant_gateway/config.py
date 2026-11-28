@@ -646,6 +646,8 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
         "delete unowned blobs; departed people's blobs are deleted immediately (1 to 3650). Agents cannot change it."
     ),
     "agent.max_tool_calls_per_task": "Cumulative tool calls across one ordinary local task-processing invocation, not per model turn. Accepted Objective work profiles use their own session total. Set null or <=0 to disable.",
+    "agent.max_wait_minutes_without_approval": "Minutes one task may pause itself in total with the wait tool, without anyone's approval (all its waits together). Only the operator changes it.",
+    "agent.max_wait_minutes_with_approval": "Minutes one task may pause itself in total once a person approved the long_wait tool for it (or for its scheduled job); at least the value above, at most 1440 (24 hours). Only the operator changes it.",
     "agent.max_tool_result_tokens_per_call": "Per-tool-result token safety cap. Oversized results are offloaded to artifacts.",
     "agent.runtime_budget_policy": "Policy for recoverable runtime budget/overload pauses.",
     "agent.runtime_budget_policy.mode": '"hard_stop" fails visibly; "user_guided" pauses and asks the requester.',
@@ -989,6 +991,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "security_layer.credential_catalog.openshell_binding_ttl_seconds": "Per-use OpenShell credential binding lease lifetime.",
     "security_layer.credential_catalog.collection_session_ttl_seconds": "Secure broker form session lifetime.",
     "security_layer.credential_catalog.secret_cache_ttl_seconds": "In-memory broker cache TTL for resolved catalog secrets; 0 disables.",
+    "security_layer.credential_catalog.notify_on_agent_capture": "Send the person one Inbox notice when an agent stores a temporary credential via credential.capture_file.",
     "security_layer.bitwarden_server_url": "Optional Bitwarden/Vaultwarden server URL configured before broker-side bw commands.",
     "security_layer.sealbox": "Independent encrypted credential service used by the broker; relative client paths resolve under broker_credentials_dir.",
     "security_layer.sealbox.enabled": "Configure Sealbox as a broker credential source.",

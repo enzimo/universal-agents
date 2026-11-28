@@ -1488,7 +1488,7 @@ def build_parser() -> argparse.ArgumentParser:
     access_revoke.add_argument("grant_id", help="The grant to revoke")
     access_block = access_commands.add_parser(
         "block",
-        help="Stop an agent type, agent, person, role or the team from using a tool set, tool, operation or folder",
+        help="Stop an agent type, agent, person, role or the team from using a tool set, tool, operation, folder or file path",
     )
     access_block.add_argument("--config", required=True, help="Path to instance_config.yaml")
     access_block.add_argument("--by", default=None, help="The person blocking (default: the default user)")
@@ -1505,7 +1505,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--tool", default=None, help="Tool id, tool#operation for one operation, or a tool set id such as internet"
     )
     access_block.add_argument("--operation", default=None, help="One operation, as tool#operation")
-    access_block.add_argument("--folder", default=None, help="Folder below team/, agents/ or data/<name>/")
+    access_block.add_argument("--folder", default=None, help="Folder or file path below team/, agents/ or data/<name>/")
     access_block.add_argument("--reason", required=True, help="Why, for the record and for the people who see it")
     access_block.add_argument(
         "--hours", type=int, default=None, help="Remove the block after this many hours (default: until removed)"
@@ -4251,6 +4251,12 @@ async def _run_secure_tool_broker_service(
                 "SECURE_TOOL_BROKER_SECRET_CACHE_TTL_SECONDS",
                 str(config.security_layer.credential_catalog.secret_cache_ttl_seconds),
             )
+            os.environ.setdefault(
+                "SECURE_TOOL_BROKER_NOTIFY_ON_AGENT_CAPTURE",
+                "true"
+                if config.security_layer.credential_catalog.notify_on_agent_capture
+                else "false",
+            )
         materialize_secret_file_envs()
         internal_base_url = resolve_secure_tool_broker_internal_base_url(
             config.security_layer.broker_internal_base_url
@@ -4723,6 +4729,7 @@ def _acting_person(args: argparse.Namespace, config: Any) -> Any:
 
 
 def _access_grant(args: argparse.Namespace, config: Any, service: Any) -> None:
+    from access_control.decisions import HandDownRefused
     from access_control.operator_commands import GrantRequest, build_grant_spec, describe_grant
 
     person = _acting_person(args, config)
@@ -4743,6 +4750,9 @@ def _access_grant(args: argparse.Namespace, config: Any, service: Any) -> None:
         by=person.person_id,
         now=service.clock(),
     )
+    refusal = service.grant_refusal(person, spec)
+    if refusal:
+        raise HandDownRefused(refusal)
     cover = service.covering_grant(spec)
     if cover is not None:
         print("Already given; nothing changed: " + describe_grant(cover))
@@ -4802,6 +4812,7 @@ _ACCESS_SERVICE_COMMANDS: dict[str, Callable[[argparse.Namespace, Any, Any], Non
 def _access_command(args: argparse.Namespace) -> None:
     """Give, revoke or list grants and the other ``access`` subcommands (access_control.operator_commands)."""
 
+    from access_control.data_folders import protected_locations
     from access_control.decisions import HandDownRefused
     from access_control.operator_commands import OperatorCommandError, open_access_service
 
@@ -4818,6 +4829,11 @@ def _access_command(args: argparse.Namespace) -> None:
         storage_settings=config.manager_storage_settings,
         cedar_binary=config.authorization.cedar_binary_path,
         lead_agent_type=config.manager.named_agent_type,
+        protected=protected_locations(
+            config.instance_root_path,
+            instance_config=Path(args.config).expanduser().resolve(),
+            broker_credentials=getattr(config, "broker_credentials_path", None),
+        ),
     )
     if not config.authorization.enabled:
         print("Authorization is off, so grants are recorded but not enforced until it is turned on.")
