@@ -115,6 +115,19 @@ class PendingDroppedSealboxDelete:
     queued_by: str = DROPPED_DELETE_QUEUED_BY_FORM
 
 
+@dataclass(frozen=True)
+class PendingCaptureNotice:
+    """Broker-local retry queue entry for an owed linked-capture Inbox notice."""
+
+    notice_id: str
+    team_id: str
+    scope_kind: str
+    owner_id: str
+    credential_key: str
+    notice_json: str
+    created_at: str
+
+
 def resolve_catalog_db_path() -> Path:
     """The catalog database: the launcher passes security_layer.credential_catalog.database_path."""
 
@@ -180,6 +193,17 @@ class CredentialCatalogStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_pending_dropped_sealbox_owner_cred
                     ON pending_dropped_sealbox_deletes(scope_kind, owner_id, credential_key);
+                CREATE TABLE IF NOT EXISTS pending_capture_notices (
+                    notice_id TEXT PRIMARY KEY,
+                    team_id TEXT NOT NULL,
+                    scope_kind TEXT NOT NULL,
+                    owner_id TEXT NOT NULL,
+                    credential_key TEXT NOT NULL,
+                    notice_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_pending_capture_notices_owner_cred
+                    ON pending_capture_notices(scope_kind, owner_id, credential_key);
                 """
             )
 
@@ -199,6 +223,35 @@ class CredentialCatalogStore:
             for row in rows
         }
 
+    @staticmethod
+    def _upsert_pending_capture_notice_row(
+        conn: sqlite3.Connection,
+        notice: PendingCaptureNotice,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO pending_capture_notices (
+                notice_id, team_id, scope_kind, owner_id, credential_key, notice_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(notice_id) DO UPDATE SET
+                team_id = excluded.team_id,
+                scope_kind = excluded.scope_kind,
+                owner_id = excluded.owner_id,
+                credential_key = excluded.credential_key,
+                notice_json = excluded.notice_json,
+                created_at = excluded.created_at
+            """,
+            (
+                str(notice.notice_id),
+                str(notice.team_id),
+                str(notice.scope_kind),
+                str(notice.owner_id),
+                str(notice.credential_key),
+                str(notice.notice_json),
+                str(notice.created_at),
+            ),
+        )
+
     def put_credential(
         self,
         scope: CredentialOwnerScope,
@@ -207,13 +260,17 @@ class CredentialCatalogStore:
         *,
         dropped_sealbox_targets: Sequence[tuple[str, str]] = (),
         queued_by: str = DROPPED_DELETE_QUEUED_BY_FORM,
+        pending_capture_notice: PendingCaptureNotice | None = None,
     ) -> None:
         """Atomically insert or replace one credential without touching sibling keys.
 
         When ``dropped_sealbox_targets`` is provided, those Sealbox record keys
         are queued in ``pending_dropped_sealbox_deletes`` inside the same
         transaction so a crash or Sealbox deletion failure never orphans an
-        older secret version.
+        older secret version. When ``pending_capture_notice`` is provided, the
+        owed linked-capture notice is recorded in ``pending_capture_notices``
+        inside the same transaction so a crash or notice-write failure after
+        commit can never lose it.
         """
         now = datetime.now(timezone.utc).isoformat()
         rendered = json.dumps(dict(credential), sort_keys=True, separators=(",", ":"))
@@ -273,6 +330,8 @@ class CredentialCatalogStore:
                         now,
                     ),
                 )
+            if pending_capture_notice is not None:
+                self._upsert_pending_capture_notice_row(conn, pending_capture_notice)
 
     def load_credential(
         self,
@@ -600,6 +659,67 @@ class CredentialCatalogStore:
                 removed += int(cursor.rowcount or 0)
         return removed
 
+    def put_pending_capture_notice(self, notice: PendingCaptureNotice) -> None:
+        """Insert or update an owed linked-capture notice awaiting delivery."""
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._upsert_pending_capture_notice_row(conn, notice)
+
+    def list_pending_capture_notices(
+        self,
+        *,
+        scope: CredentialOwnerScope | None = None,
+        credential_key: str | None = None,
+    ) -> list[PendingCaptureNotice]:
+        """List owed linked-capture notices awaiting Inbox delivery."""
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if scope is not None:
+            clauses.append("scope_kind = ? AND owner_id = ?")
+            params.extend([scope.scope_kind, scope.owner_id])
+        if credential_key is not None:
+            clauses.append("credential_key = ?")
+            params.append(str(credential_key))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT notice_id, team_id, scope_kind, owner_id, credential_key, notice_json, created_at
+                FROM pending_capture_notices
+                {where}
+                ORDER BY created_at, notice_id
+                """,
+                tuple(params),
+            ).fetchall()
+        return [
+            PendingCaptureNotice(
+                notice_id=str(row["notice_id"]),
+                team_id=str(row["team_id"]),
+                scope_kind=str(row["scope_kind"]),
+                owner_id=str(row["owner_id"]),
+                credential_key=str(row["credential_key"]),
+                notice_json=str(row["notice_json"]),
+                created_at=str(row["created_at"]),
+            )
+            for row in rows
+        ]
+
+    def remove_pending_capture_notice(self, notice_id: str) -> bool:
+        """Delete one owed linked-capture notice once delivered or superseded."""
+
+        normalized = str(notice_id).strip()
+        if not normalized:
+            return False
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                "DELETE FROM pending_capture_notices WHERE notice_id = ?",
+                (normalized,),
+            )
+        return bool(cursor.rowcount)
+
 
 def _open_readonly_connection(
     path: str | os.PathLike[str],
@@ -853,6 +973,7 @@ __all__ = [
     "DROPPED_DELETE_QUEUED_BY_AGENT_CAPTURE",
     "DROPPED_DELETE_QUEUED_BY_FORM",
     "DROPPED_DELETE_QUEUED_BY_TRANSFER_IMPORT",
+    "PendingCaptureNotice",
     "PendingDroppedSealboxDelete",
     "SealboxTenantMapping",
     "UnreadableCatalogEntryRow",
