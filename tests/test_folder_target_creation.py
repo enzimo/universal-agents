@@ -96,11 +96,14 @@ from id_generation import new_id
 from runtime_settings.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
-from tests.broker_access_support import context_signer, context_verify_keys
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_task_token,
+    use_broker_authority_verifier,
+)
 from tests.data_folder_support import store_data_folder
 from tests.folder_spelling_support import SimulatedFS, install_simulated_fs
 from tests.task_work_support import set_agent_ref
-from access_control.identity import ENV_VERIFY_KEYS
 
 TEAM = "team-creation-test"
 ADMIN = PersonPrincipal("admin-1", TEAM, ("admin",))
@@ -111,13 +114,13 @@ pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-aut
 
 
 @pytest.fixture(autouse=True)
-def _reset_state(monkeypatch: pytest.MonkeyPatch) -> Any:
-    monkeypatch.setenv(ENV_VERIFY_KEYS, context_verify_keys())
+def _reset_state() -> Any:
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     clear_spelling_cache()
-    access_runtime._runtime_access.cache_clear()
     yield
     clear_spelling_cache()
-    access_runtime._runtime_access.cache_clear()
+    forget_task_context_keys()
     set_agent_ref(None)
 
 
@@ -170,7 +173,7 @@ def _make_agent(
     is_team_lead: bool = False,
     task_id: str = "task-1",
 ) -> SimpleNamespace:
-    context = context_signer().issue(team_id=TEAM, person_id=person.person_id, person_roles=person.roles)
+    context = signed_task_token(person.person_id, team_id=TEAM, roles=person.roles)
     meta = SimpleNamespace(
         conversation_id="conv-1",
         gateway_context=SimpleNamespace(canonical_user_id=person.person_id, task_context=context),

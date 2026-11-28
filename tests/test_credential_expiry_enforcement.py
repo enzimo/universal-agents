@@ -13,7 +13,6 @@ import pytest
 from access_catalog.catalog import CatalogSource
 from access_control.account_sharing import TeamAccountSharing
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
-from access_control.identity import ContextVerifier
 from access_control.tool_setup_states import STEP_ACCOUNT_LINK, STEP_GATE_LINK, ToolSetupStates, verdict_from_status
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_messages.contracts.access_v2 import (
@@ -75,7 +74,7 @@ from secure_tool_broker.tool_setup_status import tool_status_entry
 from secure_tools.hub_providers import AUTH_STATUS, HF_PROVIDER
 from secure_tools.providers import ToolContext, ValidatedAction
 from storage.access_repository import AccessRepository
-from tests.broker_access_support import TEST_TEAM, access_store, context_verify_keys, signed_task_context
+from tests.broker_access_support import TEST_TEAM, access_store, broker_authority_verifier, signed_task_context
 
 TEAM_ID = TEST_TEAM
 PERSON_ID = "person-expiry-1"
@@ -309,7 +308,7 @@ def _gate_with_tools(tmp_path: Path, *tools: ToolDefinitionV1) -> tuple[BrokerAc
     custom_catalog = replace(base_catalog, tools=merged_tools, http_hosts=merged_hosts)
     gate = BrokerAccessGate(
         catalogs=SimpleNamespace(current=lambda: custom_catalog),  # type: ignore[arg-type]
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEAM_ID,
         access=None,
         links=store,
@@ -587,7 +586,7 @@ async def test_mcp_runtime_refuses_expired_credential_and_discards_cached_client
     store = access_store(tmp_path / "access.db")
     gate = BrokerAccessGate(
         catalogs=CatalogSource(root),
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEAM_ID,
         access=None,
         links=store,
