@@ -84,7 +84,6 @@ class PersonHold:
     hold_until: datetime
     restored_at: datetime | None = None
     purged_at: datetime | None = None
-    pending_delivery_refs: tuple[str, ...] = ()
 
     def restorable(self, now: datetime) -> bool:
         """Still held and inside the retention time."""
@@ -143,11 +142,8 @@ class PersonDepartureRepository:
                 team_id TEXT NOT NULL, person_id TEXT NOT NULL,
                 removed_at TEXT NOT NULL, hold_until TEXT NOT NULL,
                 restored_at TEXT, purged_at TEXT,
-                pending_delivery_refs_json TEXT,
                 PRIMARY KEY (team_id, person_id)
             )""")
-            if "pending_delivery_refs_json" not in table_column_names(conn, "person_departures"):
-                conn.execute("ALTER TABLE person_departures ADD COLUMN pending_delivery_refs_json TEXT")
             conn.execute("""CREATE TABLE IF NOT EXISTS person_held_rows (
                 held_row_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, person_id TEXT NOT NULL,
                 position INTEGER NOT NULL, source_table TEXT NOT NULL, row_json TEXT NOT NULL,
@@ -171,21 +167,14 @@ class PersonDepartureRepository:
         p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
-            existing = conn.execute(
-                f"SELECT pending_delivery_refs_json FROM person_departures WHERE team_id={p} AND person_id={p}",
-                (team_id, person_id),
-            ).fetchone()
-            carried_refs_json = existing[0] if existing and existing[0] else None
             conn.execute(f"DELETE FROM person_departures WHERE team_id={p} AND person_id={p}", (team_id, person_id))
             conn.execute(
-                "INSERT INTO person_departures (team_id, person_id, removed_at, hold_until, pending_delivery_refs_json) "
-                f"VALUES ({p}, {p}, {p}, {p}, {p})",
-                (team_id, person_id, _utc(at), _utc(hold_until), carried_refs_json),
+                "INSERT INTO person_departures (team_id, person_id, removed_at, hold_until) "
+                f"VALUES ({p}, {p}, {p}, {p})",
+                (team_id, person_id, _utc(at), _utc(hold_until)),
             )
             conn.commit()
-        return PersonHold(
-            team_id, person_id, at, hold_until, pending_delivery_refs=_parse_delivery_refs(carried_refs_json)
-        )
+        return PersonHold(team_id, person_id, at, hold_until)
 
     def hold_of(self, team_id: str, person_id: str) -> PersonHold | None:
         p = self.dialect.bind
@@ -204,42 +193,7 @@ class PersonDepartureRepository:
             hold_until=_parse(row["hold_until"]),  # type: ignore[arg-type]
             restored_at=_parse(row["restored_at"]),
             purged_at=_parse(row["purged_at"]),
-            pending_delivery_refs=_parse_delivery_refs(row["pending_delivery_refs_json"]),
         )
-
-    def record_pending_delivery_refs(self, team_id: str, person_id: str, delivery_refs: list[str] | tuple[str, ...]) -> tuple[str, ...]:
-        """Merge and persist unconfirmed ``delivery_refs`` on the person's departure record (F9, C01)."""
-
-        cleaned = [str(ref) for ref in delivery_refs if isinstance(ref, str) and ref]
-        p = self.dialect.bind
-        with self._connect() as conn:
-            conn.begin_write()
-            row = conn.execute(
-                f"SELECT pending_delivery_refs_json FROM person_departures WHERE team_id={p} AND person_id={p}",
-                (team_id, person_id),
-            ).fetchone()
-            if row is None:
-                conn.commit()
-                return tuple(sorted(set(cleaned)))
-            merged = tuple(sorted(set(_parse_delivery_refs(row[0])) | set(cleaned)))
-            conn.execute(
-                f"UPDATE person_departures SET pending_delivery_refs_json={p} WHERE team_id={p} AND person_id={p}",
-                (json.dumps(list(merged)) if merged else None, team_id, person_id),
-            )
-            conn.commit()
-        return merged
-
-    def clear_pending_delivery_refs(self, team_id: str, person_id: str) -> None:
-        """Clear persisted ``delivery_refs`` once team services confirm departure cleanup (F9, C01)."""
-
-        p = self.dialect.bind
-        with self._connect() as conn:
-            conn.begin_write()
-            conn.execute(
-                f"UPDATE person_departures SET pending_delivery_refs_json=NULL WHERE team_id={p} AND person_id={p}",
-                (team_id, person_id),
-            )
-            conn.commit()
 
     def expired_holds(self, team_id: str, now: datetime) -> list[PersonHold]:
         """Holds past their time that were neither restored nor purged."""
@@ -253,15 +207,7 @@ class PersonDepartureRepository:
         return [hold for hold in (self._hold(row) for row in rows) if hold.hold_until <= now]
 
     def mark_restored(self, team_id: str, person_id: str, *, at: datetime) -> None:
-        p = self.dialect.bind
-        with self._connect() as conn:
-            conn.begin_write()
-            conn.execute(
-                f"UPDATE person_departures SET restored_at={p}, pending_delivery_refs_json=NULL "
-                f"WHERE team_id={p} AND person_id={p}",
-                (_utc(at), team_id, person_id),
-            )
-            conn.commit()
+        self._mark(team_id, person_id, "restored_at", at)
 
     def mark_purged(self, team_id: str, person_id: str, *, at: datetime) -> None:
         self._mark(team_id, person_id, "purged_at", at)
@@ -540,18 +486,6 @@ class PersonDepartureRepository:
                 (team_id, person_id, "conversation_artifacts"),
             ).fetchall()
         return [str(path) for row in rows if (path := json.loads(row[0]).get("storage_path"))]
-
-
-def _parse_delivery_refs(value: Any) -> tuple[str, ...]:
-    if not value:
-        return ()
-    try:
-        parsed = json.loads(str(value))
-    except (TypeError, ValueError):
-        return ()
-    if not isinstance(parsed, list):
-        return ()
-    return tuple(sorted({str(item) for item in parsed if isinstance(item, str) and item}))
 
 
 def _payload_person(payload: Any) -> str | None:

@@ -64,6 +64,7 @@ from assistant_gateway.application.team_commands import (
     TeamServicesUnavailable,
 )
 from assistant_gateway.config import GatewayInstanceConfig
+from assistant_gateway.domain.identity import PendingDepartureRefsRecord
 from assistant_gateway.personal_setup import GatewayPersonalSetup
 from assistant_gateway.person_setup import GatewayPersonSetupStore
 from assistant_gateway.store import GatewayStateStore
@@ -77,7 +78,7 @@ from custom_messages.contracts.access_v2 import (
     SubjectKind,
     SubjectRefV1,
 )
-from custom_transport.protocol1.delivery_refs import DeliveryRefs
+from custom_transport.protocol1.delivery_refs import MAX_DELIVERY_REFS_PER_REQUEST, DeliveryRefs
 from runtime_settings.instance_layout import InstanceLayout, person_folder_name
 from storage.access_repository import AccessRepository
 from storage.person_departure_repository import PersonDepartureRepository, PersonHold
@@ -86,7 +87,6 @@ logger = logging.getLogger(__name__)
 
 WITHDRAWN_BECAUSE_DEPARTED = "The person this request concerns can no longer use the team."
 _LIVE_GRANT_STATES = frozenset({GrantStatus.ACTIVE, GrantStatus.PENDING})
-_MAX_DELIVERY_REFS_PER_REQUEST = 1000
 
 
 def request_concerns(request: AccessRequestV1, person_id: str) -> bool:
@@ -138,20 +138,36 @@ class GatewayPersonDeparture:
     def _compute_delivery_refs(self, session_keys: Iterable[str]) -> tuple[str, ...]:
         if self._delivery_refs is None:
             return ()
-        return tuple(sorted({self._delivery_refs.ref(sk) for sk in session_keys if sk}))[:_MAX_DELIVERY_REFS_PER_REQUEST]
+        return tuple(sorted({self._delivery_refs.ref(sk) for sk in session_keys if sk}))
 
-    def delivery_refs_for(self, person_id: str) -> tuple[str, ...]:
-        """Compute current delivery references from sessions and scheduled targets plus any persisted on the hold (F9, C01)."""
+    def record_pending_delivery_refs(self, person_id: str, *, actor_id: str) -> tuple[str, ...]:
+        """Compute and persist unconfirmed delivery references in the gateway's own store (F9, C01, C08).
+
+        Stored per ``(team_id, person_id)`` independently of any hold row, so both disable and
+        remove (even when holding fails) keep the references until team services confirm.
+        """
 
         live_refs = self._compute_delivery_refs(self._state_store.list_person_session_keys(person_id))
-        hold = self._departures().hold_of(self._team_id, person_id)
-        pending = hold.pending_delivery_refs if hold is not None else ()
-        return tuple(sorted(set(live_refs) | set(pending)))[:_MAX_DELIVERY_REFS_PER_REQUEST]
+        return self._state_store.record_pending_departure_refs(
+            self._team_id, person_id, live_refs, actor_person_id=actor_id
+        )
+
+    def delivery_refs_for(self, person_id: str) -> tuple[str, ...]:
+        """Compute current delivery references from sessions and scheduled targets plus any pending in the gateway store."""
+
+        live_refs = self._compute_delivery_refs(self._state_store.list_person_session_keys(person_id))
+        pending = self._state_store.get_pending_departure_refs(self._team_id, person_id)
+        return tuple(sorted(set(live_refs) | set(pending)))
+
+    def list_pending_delivery_refs(self) -> list[PendingDepartureRefsRecord]:
+        """Return all unconfirmed departing-person delivery references waiting for gateway retry (C08)."""
+
+        return self._state_store.list_pending_departure_refs(self._team_id)
 
     def confirm_delivery_refs_deleted(self, person_id: str) -> None:
-        """Clear persisted unconfirmed delivery references once team services confirm deletion (F9, C01)."""
+        """Clear persisted unconfirmed delivery references once team services confirm deletion or the person returns."""
 
-        self._departures().clear_pending_delivery_refs(self._team_id, person_id)
+        self._state_store.clear_pending_departure_refs(self._team_id, person_id)
 
     # -- requests ---------------------------------------------------------------------
 
@@ -176,18 +192,19 @@ class GatewayPersonDeparture:
     # -- removal ----------------------------------------------------------------------
 
     def forget(self, person_id: str, *, actor_id: str) -> ForgottenRecords:
-        # C01: Compute and persist delivery_refs BEFORE deleting sessions so even a crash mid-forget
-        # never loses them for retries or held-person purges.
-        departures = self._departures()
+        # C01 / C08: Compute and persist delivery_refs in the gateway-owned store BEFORE deleting
+        # sessions so even a crash mid-forget or a failed hold never loses them for retries.
         pre_refs = self._compute_delivery_refs(self._state_store.list_person_session_keys(person_id))
-        persisted_refs = departures.record_pending_delivery_refs(self._team_id, person_id, pre_refs)
+        persisted_refs = self._state_store.record_pending_departure_refs(
+            self._team_id, person_id, pre_refs, actor_person_id=actor_id
+        )
         deleted = self._state_store.forget_person_records(person_id)
         computed_refs = self._compute_delivery_refs(deleted.session_keys)
         if set(computed_refs) - set(persisted_refs):
-            persisted_refs = departures.record_pending_delivery_refs(self._team_id, person_id, computed_refs)
-        all_delivery_refs = tuple(sorted(set(pre_refs) | set(computed_refs) | set(persisted_refs)))[
-            :_MAX_DELIVERY_REFS_PER_REQUEST
-        ]
+            persisted_refs = self._state_store.record_pending_departure_refs(
+                self._team_id, person_id, computed_refs, actor_person_id=actor_id
+            )
+        all_delivery_refs = tuple(sorted(set(pre_refs) | set(computed_refs) | set(persisted_refs)))
         problems = self._delete_uploads(deleted.attachment_paths)
         access = self._access()
         actor = SubjectRefV1(kind=SubjectKind.USER, id=actor_id)
@@ -343,6 +360,53 @@ class GatewayTeamData:
         self._references = references
         self._logger = logger_
 
+    async def _send_delete_batch(
+        self,
+        *,
+        person_id: str,
+        target_ref: str,
+        actor_person_id: str,
+        batch: list[str],
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Send one ``team.delete_person_data`` batch; returns ``(reply, None)`` or ``(None, problem)``."""
+
+        payload: dict[str, Any] = {"person": target_ref}
+        if batch:
+            payload["delivery_refs"] = batch
+        try:
+            reply = await self._team_commands.request(
+                "team.delete_person_data",
+                payload,
+                person_id=actor_person_id,
+            )
+        except (TeamServicesUnavailable, TeamCommandRefused) as exc:
+            self._logger.warning(
+                "Team services could not delete a departed person's team data right now; upkeep will retry. "
+                "event=person_team_data_delete_unavailable person_id=%s error=%s",
+                person_id,
+                exc,
+            )
+            return (
+                None,
+                "Their temporary blob storage and set-aside message copies could not be cleared yet; "
+                "the gateway and team services will retry automatically.",
+            )
+        outcome = reply.get("outcome")
+        if outcome not in {"ok", "retry_later"}:
+            message = str(reply.get("message") or outcome or "unknown error")
+            self._logger.warning(
+                "Team services refused or could not finish deleting a departed person's team data. "
+                "event=person_team_data_delete_refused person_id=%s outcome=%s message=%s",
+                person_id,
+                outcome,
+                message,
+            )
+            return (
+                None,
+                f"Their temporary blob storage and set-aside message copies could not be cleared ({message}).",
+            )
+        return reply, None
+
     async def delete_person_data(
         self, person_id: str, *, actor_person_id: str, delivery_refs: Sequence[str] = ()
     ) -> PersonTeamDataDeletionResult:
@@ -361,51 +425,53 @@ class GatewayTeamData:
             )
         if target_ref is None:
             return PersonTeamDataDeletionResult()
-        payload: dict[str, Any] = {"person": target_ref}
-        cleaned_refs = list(dict.fromkeys(str(ref) for ref in delivery_refs if isinstance(ref, str) and ref))[
-            :_MAX_DELIVERY_REFS_PER_REQUEST
-        ]
-        if cleaned_refs:
-            payload["delivery_refs"] = cleaned_refs
-        try:
-            reply = await self._team_commands.request(
-                "team.delete_person_data",
-                payload,
-                person_id=actor_person_id,
-            )
-        except (TeamServicesUnavailable, TeamCommandRefused) as exc:
-            self._logger.warning(
-                "Team services could not delete a departed person's team data right now; upkeep will retry. "
-                "event=person_team_data_delete_unavailable person_id=%s error=%s",
+        batches = _delivery_ref_batches(delivery_refs)
+        if len(batches) > 1:
+            self._logger.info(
+                "Sending departed-person delivery references in multiple batches. "
+                "event=person_team_data_delete_batched person_id=%s total_refs=%d batches=%d",
                 person_id,
-                exc,
+                sum(len(batch) for batch in batches),
+                len(batches),
             )
-            return PersonTeamDataDeletionResult(
-                problem="Their temporary blob storage and set-aside message copies could not be cleared yet; "
-                "the team services will retry automatically."
+        owners_removed = 0
+        blobs_deleted = 0
+        blobs_kept = 0
+        dlq_copies_deleted = 0
+        dlq_copies_kept = 0
+        continuing_in_background = False
+        for batch in batches:
+            reply, problem = await self._send_delete_batch(
+                person_id=person_id,
+                target_ref=target_ref,
+                actor_person_id=actor_person_id,
+                batch=batch,
             )
-        outcome = reply.get("outcome")
-        if outcome not in {"ok", "retry_later"}:
-            message = str(reply.get("message") or outcome or "unknown error")
-            self._logger.warning(
-                "Team services refused or could not finish deleting a departed person's team data. "
-                "event=person_team_data_delete_refused person_id=%s outcome=%s message=%s",
-                person_id,
-                outcome,
-                message,
-            )
-            return PersonTeamDataDeletionResult(
-                problem=f"Their temporary blob storage and set-aside message copies could not be cleared ({message})."
-            )
+            if problem is not None or reply is None:
+                return PersonTeamDataDeletionResult(
+                    owners_removed=owners_removed,
+                    blobs_deleted=blobs_deleted,
+                    blobs_kept=blobs_kept,
+                    dlq_copies_deleted=dlq_copies_deleted,
+                    dlq_copies_kept=dlq_copies_kept,
+                    continuing_in_background=continuing_in_background,
+                    problem=problem,
+                )
+            owners_removed += int(reply.get("owners_removed", 0))
+            blobs_deleted += int(reply.get("blobs_deleted", 0))
+            blobs_kept = int(reply.get("blobs_kept", 0))
+            dlq_copies_deleted += int(reply.get("dlq_copies_deleted", 0))
+            dlq_copies_kept = int(reply.get("dlq_copies_kept", 0))
+            continuing_in_background = continuing_in_background or (reply.get("outcome") == "retry_later")
         result = PersonTeamDataDeletionResult(
-            owners_removed=int(reply.get("owners_removed", 0)),
-            blobs_deleted=int(reply.get("blobs_deleted", 0)),
-            blobs_kept=int(reply.get("blobs_kept", 0)),
-            dlq_copies_deleted=int(reply.get("dlq_copies_deleted", 0)),
-            dlq_copies_kept=int(reply.get("dlq_copies_kept", 0)),
-            continuing_in_background=(outcome == "retry_later"),
+            owners_removed=owners_removed,
+            blobs_deleted=blobs_deleted,
+            blobs_kept=blobs_kept,
+            dlq_copies_deleted=dlq_copies_deleted,
+            dlq_copies_kept=dlq_copies_kept,
+            continuing_in_background=continuing_in_background,
         )
-        if outcome == "retry_later":
+        if continuing_in_background:
             self._logger.info(
                 "Departed-person dead-letter scan is continuing in the background on team services. "
                 "event=person_team_data_delete_continuing person_id=%s owners_removed=%s blobs_deleted=%s "
@@ -420,9 +486,25 @@ class GatewayTeamData:
         return result
 
 
+def _delivery_ref_batches(delivery_refs: Sequence[str]) -> list[list[str]]:
+    cleaned = list(dict.fromkeys(str(ref) for ref in delivery_refs if isinstance(ref, str) and ref))
+    if not cleaned:
+        return [[]]
+    return [
+        cleaned[start : start + MAX_DELIVERY_REFS_PER_REQUEST]
+        for start in range(0, len(cleaned), MAX_DELIVERY_REFS_PER_REQUEST)
+    ]
+
+
 def _load_delivery_refs(config: GatewayInstanceConfig, log: logging.Logger) -> DeliveryRefs | None:
     path = config.layout.trust_delivery_ref_key_path
     if not path.exists():
+        log.error(
+            "The delivery reference key file is missing; departure cleanup will not match dr_-only "
+            "dead-letter copies until the key file is restored. "
+            "event=person_departure_delivery_ref_key_missing path=%s",
+            path,
+        )
         return None
     try:
         return DeliveryRefs.load(config.layout, config.gateway.team_id)

@@ -95,7 +95,7 @@ import re
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Awaitable, Callable, Coroutine, Iterable, Mapping, Optional, Sequence
+from typing import Any, Awaitable, Callable, Coroutine, Iterable, Mapping, Optional
 
 import rfc8785
 from pydantic import TypeAdapter, ValidationError
@@ -898,7 +898,6 @@ class AgentProcessHost:
         self,
         person_ref: str,
         *,
-        delivery_refs: Sequence[str] = (),
         request_id: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
@@ -925,9 +924,6 @@ class AgentProcessHost:
                 raise AgentUnreachable("this process has not joined the team's messaging yet", clears=True)
             req_id = request_id or new_message_id()
             body: dict[str, Any] = {"request_id": req_id, "person": person_ref}
-            cleaned_refs = list(dict.fromkeys(str(ref) for ref in delivery_refs if isinstance(ref, str) and ref))[:1000]
-            if cleaned_refs:
-                body["delivery_refs"] = cleaned_refs
             reply = await self.host.live.request(
                 "team.delete_person_data",
                 body,

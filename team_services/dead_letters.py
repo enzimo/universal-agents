@@ -2603,7 +2603,8 @@ class TeamPersonDataOperations:
             return {"outcome": "not_allowed", "message": "Sender certificate is missing."}
 
         roles = set(certificate.roles)
-        if GATEWAY_ROLE in roles:
+        is_gateway = GATEWAY_ROLE in roles
+        if is_gateway:
             check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
             if check.person is None:
                 return {"outcome": "not_allowed", "message": _short_message(check.reason)}
@@ -2626,6 +2627,17 @@ class TeamPersonDataOperations:
 
         body = verified.raw["body"]
         raw_delivery_refs = body.get("delivery_refs")
+        if raw_delivery_refs is not None and not is_gateway:
+            self._logger.warning(
+                "Refused team.delete_person_data carrying delivery_refs from a non-gateway sender. "
+                "event=team_delete_person_data_delivery_refs_gateway_only team=%s runtime=%s",
+                self._departure.team_id,
+                certificate.runtime,
+            )
+            return {
+                "outcome": "not_allowed",
+                "message": "Only an administrator through the gateway may supply delivery references.",
+            }
         delivery_refs = (
             tuple(str(ref) for ref in raw_delivery_refs if isinstance(ref, str) and ref)
             if isinstance(raw_delivery_refs, list)

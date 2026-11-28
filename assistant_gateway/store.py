@@ -21,6 +21,7 @@ from assistant_gateway.domain.identity import (
     GatewayUserTeamMembershipRecord,
     GatewayUserWebInviteRecord,
     GatewayUserWebTokenRecord,
+    PendingDepartureRefsRecord,
 )
 from assistant_gateway.domain.request_state import (
     PendingQueryAdded,
@@ -935,6 +936,27 @@ class GatewayStateStore:
 
     def list_person_session_keys(self, canonical_user_id: str) -> tuple[str, ...]:
         return self._repository.list_person_session_keys(canonical_user_id)
+
+    def record_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        delivery_refs: Sequence[str],
+        *,
+        actor_person_id: str,
+    ) -> tuple[str, ...]:
+        return self._repository.record_pending_departure_refs(
+            team_id, person_id, delivery_refs, actor_person_id=actor_person_id
+        )
+
+    def get_pending_departure_refs(self, team_id: str, person_id: str) -> tuple[str, ...]:
+        return self._repository.get_pending_departure_refs(team_id, person_id)
+
+    def list_pending_departure_refs(self, team_id: str) -> list[PendingDepartureRefsRecord]:
+        return self._repository.list_pending_departure_refs(team_id)
+
+    def clear_pending_departure_refs(self, team_id: str, person_id: str) -> None:
+        self._repository.clear_pending_departure_refs(team_id, person_id)
 
     def forget_person_records(self, canonical_user_id: str) -> GatewayPersonRecordsDeleted:
         return self._repository.forget_person_records(canonical_user_id)

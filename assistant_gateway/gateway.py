@@ -805,6 +805,10 @@ def _gateway_service_tasks(gateway: "UserGateway") -> list[asyncio.Task[Any]]:
             gateway.stored_data.usage.run(stop_event),
             name="gateway_storage_usage_loop",
         ),
+        asyncio.create_task(
+            gateway._person_lifecycle.run_pending_departure_refs_loop(stop_event),
+            name="gateway_departure_refs_retry_loop",
+        ),
     ]
     tasks.extend(
         _access_maintenance_tasks(
@@ -1462,6 +1466,22 @@ class UserGateway:
             id_generator=self._id_generator,
             refresh_delivery_preferences=self._delivery_preferences.refresh,
         )
+        # Disabling, removing and restoring people (assistant_gateway.person_departure).
+        self._person_lifecycle = build_gateway_person_lifecycle(
+            config,
+            identity=self._identity_service,
+            state_store=self.state_store,
+            manager_commands=self._manager_commands,
+            broker=self._secure_broker,
+            access_requests=self.access_inbox.requests,
+            person_schedules=self._maintenance_schedules,
+            clock=self._clock,
+            personal_setup=self.access_inbox.personal_setup,
+            team_data=_person_team_data(
+                resolved_manager_runtime, team_services, references=ownership_bootstrap.people_directory
+            ),
+            logger=logger,
+        )
         self._command_operations = GatewayCommandOperationsApplication(
             settings=GatewayCommandOperationsSettings(
                 default_session_key=config.user.default_session_key,
@@ -1477,22 +1497,7 @@ class UserGateway:
             ),
             pinned_memory=RuntimePinnedMemoryCodec(),
             private_authorizer=self._private_authorizer,
-            # Disabling, removing and restoring people (assistant_gateway.person_departure).
-            person_lifecycle=build_gateway_person_lifecycle(
-                config,
-                identity=self._identity_service,
-                state_store=self.state_store,
-                manager_commands=self._manager_commands,
-                broker=self._secure_broker,
-                access_requests=self.access_inbox.requests,
-                person_schedules=self._maintenance_schedules,
-                clock=self._clock,
-                personal_setup=self.access_inbox.personal_setup,
-                team_data=_person_team_data(
-                    resolved_manager_runtime, team_services, references=ownership_bootstrap.people_directory
-                ),
-                logger=logger,
-            ),
+            person_lifecycle=self._person_lifecycle,
         )
         # Whose account agents use for each service: the /accounts command and
         # the web chat's Settings > Accounts tab read the same rows.

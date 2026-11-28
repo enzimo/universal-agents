@@ -32,6 +32,7 @@ from assistant_gateway.domain.identity import (
     GatewayUserTeamMembershipRecord,
     GatewayUserWebInviteRecord,
     GatewayUserWebTokenRecord,
+    PendingDepartureRefsRecord,
     TeamRoleHolderRequired,
 )
 from assistant_gateway.domain.request_state import (
@@ -184,6 +185,18 @@ def _holder_required(
 
 def _json_dumps(value: Optional[dict[str, Any]]) -> str:
     return json.dumps(value or {}, sort_keys=True)
+
+
+def _parse_pending_delivery_refs(value: Any) -> tuple[str, ...]:
+    if not value:
+        return ()
+    try:
+        parsed = json.loads(str(value))
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    return tuple(sorted({str(item) for item in parsed if isinstance(item, str) and item}))
 
 
 def _transcript_attachment_json(
@@ -782,6 +795,21 @@ class GatewayStateRepository(
     ) -> GatewayUserSignInRevocation: ...
 
     def list_person_session_keys(self, canonical_user_id: str) -> tuple[str, ...]: ...
+
+    def record_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        delivery_refs: Sequence[str],
+        *,
+        actor_person_id: str,
+    ) -> tuple[str, ...]: ...
+
+    def get_pending_departure_refs(self, team_id: str, person_id: str) -> tuple[str, ...]: ...
+
+    def list_pending_departure_refs(self, team_id: str) -> list[PendingDepartureRefsRecord]: ...
+
+    def clear_pending_departure_refs(self, team_id: str, person_id: str) -> None: ...
 
     def forget_person_records(self, canonical_user_id: str) -> GatewayPersonRecordsDeleted: ...
 
@@ -1529,6 +1557,18 @@ class _RelationalGatewayStateRepository:
             ensure_column(
                 conn, "gateway_scheduled_targets", "owner_canonical_user_id", "TEXT",
                 logger=self._logger,
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gateway_pending_departure_refs (
+                    team_id TEXT NOT NULL,
+                    person_id TEXT NOT NULL,
+                    actor_person_id TEXT NOT NULL,
+                    delivery_refs_json TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (team_id, person_id)
+                )
+                """
             )
             conn.execute(
                 """
@@ -5250,6 +5290,93 @@ class _RelationalGatewayStateRepository:
 
         with self._connect() as conn:
             return self._person_session_keys_in(conn, canonical_user_id)
+
+    def record_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        delivery_refs: Sequence[str],
+        *,
+        actor_person_id: str,
+    ) -> tuple[str, ...]:
+        """Merge and persist unconfirmed departure ``delivery_refs`` owned by the gateway (F9, C08)."""
+
+        cleaned = {str(ref) for ref in delivery_refs if isinstance(ref, str) and ref}
+        bind = self._dialect.bind
+        now = utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT delivery_refs_json FROM gateway_pending_departure_refs "
+                f"WHERE team_id = {bind} AND person_id = {bind}",
+                (team_id, person_id),
+            ).fetchone()
+            existing = _parse_pending_delivery_refs(row[0] if row is not None else None)
+            merged = tuple(sorted(set(existing) | cleaned))
+            if not merged:
+                return ()
+            conn.execute(
+                f"""
+                INSERT INTO gateway_pending_departure_refs (
+                    team_id, person_id, actor_person_id, delivery_refs_json, updated_at_utc
+                ) VALUES ({bind}, {bind}, {bind}, {bind}, {bind})
+                ON CONFLICT(team_id, person_id) DO UPDATE SET
+                    actor_person_id = excluded.actor_person_id,
+                    delivery_refs_json = excluded.delivery_refs_json,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (team_id, person_id, actor_person_id, json.dumps(list(merged)), now),
+            )
+            conn.commit()
+        return merged
+
+    def get_pending_departure_refs(self, team_id: str, person_id: str) -> tuple[str, ...]:
+        """Return unconfirmed departure ``delivery_refs`` stored by the gateway for ``(team_id, person_id)``."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT delivery_refs_json FROM gateway_pending_departure_refs "
+                f"WHERE team_id = {bind} AND person_id = {bind}",
+                (team_id, person_id),
+            ).fetchone()
+        return _parse_pending_delivery_refs(row[0] if row is not None else None)
+
+    def list_pending_departure_refs(self, team_id: str) -> list[PendingDepartureRefsRecord]:
+        """Return all unconfirmed departure delivery-ref rows for ``team_id`` (for startup/upkeep retry, C08)."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT team_id, person_id, actor_person_id, delivery_refs_json, updated_at_utc "
+                f"FROM gateway_pending_departure_refs WHERE team_id = {bind} ORDER BY updated_at_utc ASC",
+                (team_id,),
+            ).fetchall()
+        records: list[PendingDepartureRefsRecord] = []
+        for row in rows:
+            refs = _parse_pending_delivery_refs(row["delivery_refs_json"])
+            if not refs:
+                continue
+            records.append(
+                PendingDepartureRefsRecord(
+                    team_id=str(row["team_id"]),
+                    person_id=str(row["person_id"]),
+                    actor_person_id=str(row["actor_person_id"]),
+                    delivery_refs=refs,
+                    updated_at_utc=str(row["updated_at_utc"]),
+                )
+            )
+        return records
+
+    def clear_pending_departure_refs(self, team_id: str, person_id: str) -> None:
+        """Delete the gateway's unconfirmed departure ``delivery_refs`` row once confirmed or restored (F9, C08)."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            conn.execute(
+                f"DELETE FROM gateway_pending_departure_refs WHERE team_id = {bind} AND person_id = {bind}",
+                (team_id, person_id),
+            )
+            conn.commit()
 
     def forget_person_records(self, canonical_user_id: str) -> GatewayPersonRecordsDeleted:
         """Delete a removed person's chat sessions, transcripts, sign-ins and preferences in one transaction."""

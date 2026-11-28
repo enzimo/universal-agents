@@ -140,6 +140,17 @@ class GatewayPersonRecordsDeleted:
     session_keys: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class PendingDepartureRefsRecord:
+    """Gateway-owned unconfirmed delivery references for a departed person (F9, C08)."""
+
+    team_id: str
+    person_id: str
+    actor_person_id: str
+    delivery_refs: tuple[str, ...]
+    updated_at_utc: str
+
+
 class TeamRoleHolderRequired(ValueError):
     """A role change or removal would leave the team with nobody holding one of ``roles``.
 

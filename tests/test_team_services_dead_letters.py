@@ -2070,3 +2070,77 @@ async def test_f9_delete_person_data_deletes_dr_only_copies_persists_for_watch_a
     scan_after_restore = await dead_letters.scan_raw_copies()
     assert scan_after_restore.departed_deleted == 0
     assert seq_after_restore in nc.messages[dlq_stream]
+
+
+@pytest.mark.asyncio
+async def test_c07_lead_host_delete_person_data_with_delivery_refs_refused(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C07: lead_host cannot supply delivery_refs on team.delete_person_data; nothing is stored or deleted."""
+
+    access = AccessRepository(_storage(tmp_path, "c07_dlq.db"))
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
+    access.record_person(_person(BOB_ID, BOB_REF, PersonStanding.ACTIVE))
+    people = PeopleDirectory(access, TEAM)
+    nc = DlqFakeNatsConnection()
+    ts_live, _worker_live = _make_hosts(nc)
+
+    bob_dr = "dr_" + "B" * 43
+    dlq_stream = dlq_stream_name(TEAM)
+    bob_result = json.dumps(
+        {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t_bob", "delivery_ref": bob_dr}}
+    ).encode()
+    alice_person_copy = json.dumps(
+        {"protocol": "1.0-pre", "kind": "task.request", "body": {"task_id": "t_alice", "person": ALICE_REF}}
+    ).encode()
+    seq_bob = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "a" * 64), bob_result)
+    seq_alice = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "b" * 64), alice_person_copy)
+
+    departure = TeamPersonDepartureService(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        people=people,
+        access_repository=access,
+        clock=lambda: NOW,
+    )
+    dead_letters = DeadLetterService(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        access_repository=access,
+        people=people,
+        clock=lambda: NOW,
+    )
+    ops = TeamPersonDataOperations(dead_letters=dead_letters, departure=departure, people=people)
+
+    # A compromised/faulty lead_host trying to attach active Bob's delivery_ref to departed Alice is refused.
+    malicious_frame = _verified_command(
+        "team.delete_person_data",
+        {"request_id": "req_c07_bad", "person": ALICE_REF, "delivery_refs": [bob_dr]},
+        roles=("lead_host",),
+        actor_person_ref=None,
+    )
+    with caplog.at_level(logging.WARNING):
+        reply = await ops.handle_delete_person_data(malicious_frame)
+    assert reply["outcome"] == "not_allowed"
+    assert "event=team_delete_person_data_delivery_refs_gateway_only" in caplog.text
+    assert access.list_departed_delivery_refs(TEAM, person_id=ALICE_ID) == frozenset()
+    assert seq_bob in nc.messages[dlq_stream]
+    assert seq_alice in nc.messages[dlq_stream]
+
+    # Periodic upkeep also keeps Bob's dr_-only copy untouched.
+    scan = await dead_letters.scan_raw_copies()
+    assert scan.departed_deleted == 1  # only Alice's person_ref copy
+    assert seq_bob in nc.messages[dlq_stream]
+    assert seq_alice not in nc.messages[dlq_stream]
+
+    # A normal lead_host safety-net call (person only, no delivery_refs) still succeeds.
+    normal_frame = _verified_command(
+        "team.delete_person_data",
+        {"request_id": "req_c07_ok", "person": ALICE_REF},
+        roles=("lead_host",),
+        actor_person_ref=None,
+    )
+    ok_reply = await ops.handle_delete_person_data(normal_frame)
+    assert ok_reply["outcome"] == "ok"
+    assert seq_bob in nc.messages[dlq_stream]

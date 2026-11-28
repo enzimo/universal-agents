@@ -25,6 +25,8 @@ from custom_transport.protocol1.host_keys import _KEY_FILE_VERSION, _read_privat
 from runtime_settings.instance_layout import InstanceLayout
 
 DELIVERY_REF_PREFIX = "dr_"
+# Maximum delivery_refs carried by one team.delete_person_data request (matches schema maxItems).
+MAX_DELIVERY_REFS_PER_REQUEST = 1000
 _DOMAIN = b"universal-agents/delivery-ref/v1\n"
 
 
