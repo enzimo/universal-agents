@@ -120,7 +120,11 @@ def credential_max_file_bytes() -> int:
 
 
 def notify_on_agent_capture_enabled() -> bool:
-    """Whether the broker sends an Inbox notice after credential.capture_file stores a credential."""
+    """Whether the broker sends an Inbox notice for routine credential.capture_file writes.
+
+    Captures onto a key used by any of the person's active account links always
+    send a notice even when this setting is off.
+    """
 
     raw = os.getenv(ENV_NOTIFY_ON_AGENT_CAPTURE)
     if raw is None or not raw.strip():

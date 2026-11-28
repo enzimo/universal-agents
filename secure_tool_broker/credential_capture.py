@@ -62,7 +62,7 @@ from secure_tool_broker.defaults import (
 )
 from secure_tool_broker.sealbox_cli import safe_key_component
 from secure_tool_broker.task_files import LocatedTaskFile, TaskFileRejected, locate_task_file
-from secure_tools.chat_commands import LINK_COMMAND, link_command
+from secure_tools.chat_commands import ACCOUNTS_COMMAND, LINK_COMMAND, link_command
 from secure_tools.providers import ToolContext, ToolResult
 
 if TYPE_CHECKING:
@@ -97,6 +97,8 @@ CAPTURE_FIELD_NAME_MISMATCH = "capture_field_name_mismatch"
 CAPTURE_LINKS_CHECK_UNAVAILABLE = "capture_links_check_unavailable"
 
 _LINKED_NOTICE_MAX_NAMED_TOOLS = 10
+_CAPTURE_VERB_SAVED = "saved"
+_CAPTURE_VERB_REPLACED = "replaced"
 
 NOTICE_STATUS_SENT = "sent"
 NOTICE_STATUS_OFF = "off"
@@ -312,6 +314,7 @@ def _format_linked_capture_summary(
     agent_type: str,
     validated: _ValidatedCaptureParams,
     linked_accounts: Sequence[AccountLinkV1],
+    verb: str,
     replaced: bool,
 ) -> str:
     """Format the summary for a capture affecting one or more of the person's active account links.
@@ -323,7 +326,6 @@ def _format_linked_capture_summary(
     within ``AccessNoticeV1``'s 4000-character limit.
     """
 
-    verb = "replaced" if replaced else "saved"
     shown = linked_accounts[:_LINKED_NOTICE_MAX_NAMED_TOOLS]
     overflow = len(linked_accounts) - len(shown)
     tool_names = [tool_display_name(access_gate, link.tool_id) for link in shown]
@@ -337,9 +339,13 @@ def _format_linked_capture_summary(
         commands_text = ", ".join(commands)
         if overflow > 0:
             names_text = f"{names_text}, and {overflow} more"
-            commands_text = f"{commands_text}, and {LINK_COMMAND} <tool> for the rest"
+            undo_phrase = (
+                f"To undo this, re-link these tools with {commands_text}, or run {ACCOUNTS_COMMAND} "
+                f"(Settings -> Accounts) to see your linked tools and re-link the rest with {LINK_COMMAND} <tool>."
+            )
+        else:
+            undo_phrase = f"To undo this, re-link each tool with {commands_text}."
         tools_phrase = f"Your linked accounts for {names_text} now use this new value."
-        undo_phrase = f"To undo this, re-link each tool with {commands_text}."
 
     expiry_phrase = (
         f"The new expiry is {format_expiry_label(validated.expires_at)} ({validated.expires_at_iso})."
@@ -366,7 +372,7 @@ def _build_capture_notice(
     """Build the person's Inbox notice (never contains secret values or file content)."""
 
     notice_id = f"credential_captured_{secrets.token_hex(16)}"
-    verb = "replaced" if replaced else "saved"
+    verb = _CAPTURE_VERB_REPLACED if replaced else _CAPTURE_VERB_SAVED
     if linked_accounts:
         title = f"{agent_type} {verb} a linked temporary credential: {validated.display_name}"
         summary = _format_linked_capture_summary(
@@ -374,6 +380,7 @@ def _build_capture_notice(
             agent_type=agent_type,
             validated=validated,
             linked_accounts=linked_accounts,
+            verb=verb,
             replaced=replaced,
         )
     else:

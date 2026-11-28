@@ -4210,9 +4210,27 @@ or clear one, and non-Sealbox write sources refuse an expiry
     place" note on `capture_file_not_found`), marks `credential.capture_file`
     and `credential.collect` as `outcome_unknown` writes in `secure_cli` on
     transport timeout/error, and sends the person one
-    `AccessNoticeKind.CREDENTIAL_CAPTURED` Inbox notice naming the agent type,
-    display name, and UTC deletion time unless
-    `security_layer.credential_catalog.notify_on_agent_capture` is `false`.
+    `AccessNoticeKind.CREDENTIAL_CAPTURED` Inbox notice. Before writing to
+    Sealbox and again before catalog commit (inside `_make_overwrite_guard`),
+    the broker reads the person's active personal account links for
+    `credential_key` through the shared link helper
+    (`secure_tool_broker.credential_links.active_links_for_credential`, shared
+    with `secure_tool_broker.janitor`), failing closed with
+    `capture_links_check_unavailable` when the access store is missing or raises
+    (Call 1 refuses before any write; Call 2 narrows the concurrent
+    link-creation window during the Sealbox write and rolls back the fresh
+    Sealbox record on failure, without closing a link created at the exact
+    moment of catalog commit because `create_link` does not take the catalog
+    lock). Routine unlinked captures send the notice (worded as "saved" or
+    "replaced") unless
+    `security_layer.credential_catalog.notify_on_agent_capture` is `false`;
+    captures onto a key used by any of the person's active account links (on
+    re-capture or first capture) keep the links working with the new value and
+    **always** send a notice naming the credential, the linked tools' catalog
+    display names, the expiry, and `/link <tool>` undo commands even when that
+    setting is `false`, because changing what a linked tool signs in with is not
+    routine. Success results also return `replaced` (bool) and `linked_tools`
+    (sorted catalog tool ids) so the agent can tell the person.
 
 - **Why catalog expiry checks are the primary guard and Sealbox TTL is a second
   guard.** Every Sealbox write for a temporary credential passes `--ttl <seconds

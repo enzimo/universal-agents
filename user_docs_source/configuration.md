@@ -1708,9 +1708,15 @@ uses a credential, and where the broker puts its values, is an
 [account link](permissions.md#account-links), not part of the saved credential.
 When an agent captures a temporary credential from a task file with
 `credential.capture_file`, the person receives one Inbox notice naming the
-agent type, display name, and UTC deletion time unless
+agent type, display name, and UTC deletion time (worded as replaced when
+updating an earlier agent capture) unless
 `security_layer.credential_catalog.notify_on_agent_capture` is set to `false`
-(default `true`; restart the broker after changing it).
+(default `true`; restart the broker after changing it). That switch only quiets
+routine captures: when the captured key is used by any of the person's active
+account links, changing what a linked tool signs in with is not routine, so the
+broker always sends an Inbox notice naming the credential, the linked tools now
+using the new value, the new expiry, and how to re-link with `/link <tool>`,
+even when `notify_on_agent_capture` is `false`.
 
 Agent web requests through the broker (`secure_requests` and
 `credential.api_request`) reach only hosts that a
