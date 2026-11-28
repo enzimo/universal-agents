@@ -481,9 +481,12 @@ class GatewayStateRepository(
         owner_canonical_user_id: Optional[str] = None,
         active_task_id: Optional[str] = None,
         run_state: Optional[str] = None,
+        original_message_id: Optional[str] = None,
     ) -> None: ...
 
     def get_request(self, correlation_id: str) -> Optional[RequestRecord]: ...
+
+    def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]: ...
 
     def update_request_status(self, correlation_id: str, status: str) -> None: ...
 
@@ -1246,7 +1249,8 @@ class _RelationalGatewayStateRepository:
                     status TEXT NOT NULL,
                     run_state TEXT,
                     agent_types_json TEXT,
-                    first_agent_at TEXT
+                    first_agent_at TEXT,
+                    original_message_id TEXT
                 )
                 """
             )
@@ -1260,6 +1264,7 @@ class _RelationalGatewayStateRepository:
             ensure_column(conn, "gateway_requests", "agent_types_json", "TEXT", logger=self._logger)
             # When its first agent was recorded: orders the trail, never rewritten (continuations rewrite created_at).
             ensure_column(conn, "gateway_requests", "first_agent_at", "TEXT", logger=self._logger)
+            ensure_column(conn, "gateway_requests", "original_message_id", "TEXT", logger=self._logger)
             # Agents name a request by its task (storage.gateway_agent_trails.record_request_agent). Created after
             # the column's ensure_column, so a store from before active_task_id opens too.
             conn.execute(
@@ -2899,6 +2904,7 @@ class _RelationalGatewayStateRepository:
         owner_canonical_user_id: Optional[str] = None,
         active_task_id: Optional[str] = None,
         run_state: Optional[str] = None,
+        original_message_id: Optional[str] = None,
     ) -> None:
         created_at = utc_now_iso()
         owner = owner_canonical_user_id
@@ -2914,9 +2920,9 @@ class _RelationalGatewayStateRepository:
                     (
                         correlation_id, session_key, request_kind, request_text, conversation_id,
                         followup_to_task_id, owner_canonical_user_id, created_at, status,
-                        active_task_id, run_state
+                        active_task_id, run_state, original_message_id
                     )
-                    VALUES ({", ".join([bind] * 11)})
+                    VALUES ({", ".join([bind] * 12)})
                     ON CONFLICT(correlation_id) DO UPDATE SET
                         session_key = excluded.session_key,
                         request_kind = excluded.request_kind,
@@ -2927,7 +2933,8 @@ class _RelationalGatewayStateRepository:
                         created_at = excluded.created_at,
                         status = excluded.status,
                         active_task_id = COALESCE(excluded.active_task_id, gateway_requests.active_task_id),
-                        run_state = COALESCE(excluded.run_state, gateway_requests.run_state)
+                        run_state = COALESCE(excluded.run_state, gateway_requests.run_state),
+                        original_message_id = COALESCE(excluded.original_message_id, gateway_requests.original_message_id)
                     """,
                     (
                         correlation_id,
@@ -2941,6 +2948,7 @@ class _RelationalGatewayStateRepository:
                         status,
                         active_task_id,
                         run_state,
+                        original_message_id,
                     ),
                 )
                 conn.commit()
@@ -2958,11 +2966,31 @@ class _RelationalGatewayStateRepository:
                 f"""
                 SELECT correlation_id, session_key, request_kind, request_text, conversation_id,
                        followup_to_task_id, created_at, status, owner_canonical_user_id,
-                       active_task_id, run_state
+                       active_task_id, run_state, original_message_id
                 FROM gateway_requests
                 WHERE correlation_id = {self._dialect.bind}
                 """,
                 (correlation_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return RequestRecord(**dict(row))
+
+    def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]:
+        if not active_task_id:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT correlation_id, session_key, request_kind, request_text, conversation_id,
+                       followup_to_task_id, created_at, status, owner_canonical_user_id,
+                       active_task_id, run_state, original_message_id
+                FROM gateway_requests
+                WHERE active_task_id = {self._dialect.bind}
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (active_task_id,),
             ).fetchone()
         if not row:
             return None
@@ -2980,7 +3008,7 @@ class _RelationalGatewayStateRepository:
                 f"""
                 SELECT correlation_id, session_key, request_kind, request_text, conversation_id,
                        followup_to_task_id, created_at, status, owner_canonical_user_id,
-                       active_task_id, run_state
+                       active_task_id, run_state, original_message_id
                 FROM gateway_requests
                 WHERE session_key = {bind}
                   AND COALESCE(conversation_id, '') = {bind}
@@ -3234,7 +3262,7 @@ class _RelationalGatewayStateRepository:
                 f"""
                 SELECT correlation_id, session_key, request_kind, request_text, conversation_id,
                        followup_to_task_id, created_at, status, owner_canonical_user_id,
-                       active_task_id, run_state
+                       active_task_id, run_state, original_message_id
                 FROM gateway_requests
                 WHERE session_key = {self._dialect.bind}
                 ORDER BY created_at DESC

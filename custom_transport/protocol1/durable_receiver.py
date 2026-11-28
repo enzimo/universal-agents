@@ -46,7 +46,7 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Final, Literal, Mapping, Optional
+from typing import Any, Awaitable, Callable, Final, Literal, Optional
 
 from custom_messages.wire.frame import Receiver, ReplayLookup, VerifiedFrame
 from custom_messages.wire.partitions import signed_subject_of
@@ -222,35 +222,20 @@ def _dlq_reason_for_refusal(refused: FrameRefused) -> str:
     return "malformed"
 
 
-def _reply_edge_from_frame(verified: VerifiedFrame) -> Optional[str]:
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        return None
-    work = body.get("work")
-    if not isinstance(work, Mapping):
-        return None
-    reply_to = work.get("reply_to")
-    if not isinstance(reply_to, Mapping):
-        return None
-    if reply_to.get("target") != "edge":
-        return None
-    edge_id = reply_to.get("id")
-    return edge_id if isinstance(edge_id, str) and edge_id else None
-
-
 def _delivery_refused_audience(
     verified: VerifiedFrame,
     *,
     receiver: Receiver,
     reply_edge: Optional[str],
 ) -> dict[str, str]:
-    """Resolve the ``delivery.refused`` audience back to the refused frame's sender (README "Replies", C19).
+    """Resolve the ``delivery.refused`` audience back to the refused frame's sender (README "Replies", C19, C23).
 
     - Agent sender (``verified.frame.issuer.agent``): back to that agent.
-    - Outside agent adapter (sender certificate role ``edge_adapter``) with a known reply edge:
-      back to that edge route.
+    - Outside agent adapter (sender certificate role ``edge_adapter``) with a handler-verified
+      ``reply_edge`` (from the receiver's own record of that adapter's edge, never read from
+      the untrusted frame body so an adapter cannot target a gateway route): back to that edge.
     - Any other host without an agent (gateway, scheduler, team services, or edge_adapter without
-      a known reply edge): to ``team_services``, which records it and tells the person.
+      a trusted ``reply_edge``): to ``team_services``, which records it and tells the person.
     """
 
     installation = verified.frame.issuer.installation
@@ -264,13 +249,12 @@ def _delivery_refused_audience(
             "id": issuer_agent,
         }
     sender_roles = verified.certificate.roles if verified.certificate is not None else frozenset()
-    resolved_edge = reply_edge or _reply_edge_from_frame(verified)
-    if resolved_edge and "edge_adapter" in sender_roles:
+    if reply_edge and "edge_adapter" in sender_roles:
         return {
             "installation": installation,
             "team": team,
             "target": "edge",
-            "id": resolved_edge,
+            "id": reply_edge,
         }
     return {
         "installation": installation,
@@ -579,7 +563,7 @@ class Protocol1DurableReceiver:
             refused.reason,
             refused.task_id or "-",
         )
-        if self._outbox is not None:
+        if self._outbox is not None and self._outbox.shares_storage(self._replay_ledger.settings):
             audience = _delivery_refused_audience(
                 verified,
                 receiver=self._receiver,
@@ -587,14 +571,31 @@ class Protocol1DurableReceiver:
             )
             body = _delivery_refused_body(verified, refused)
             agent = self._receiver.id if self._receiver.target == "agent" else None
-            await self._outbox.enqueue_and_publish(
+            refusal_status, _ = await self._outbox.enqueue_and_publish_with_replay(
+                replay_admission=delivery.admission,
                 kind="delivery.refused",
                 team=self._receiver.team,
                 body=body,
                 audience=audience,
                 agent=agent,
             )
-        refusal_status = self._replay_ledger.record_standalone(delivery.admission)
+        else:
+            refusal_status = self._replay_ledger.record_standalone(delivery.admission)
+            if refusal_status is ReplayStatus.NEW and self._outbox is not None:
+                audience = _delivery_refused_audience(
+                    verified,
+                    receiver=self._receiver,
+                    reply_edge=refused.reply_edge,
+                )
+                body = _delivery_refused_body(verified, refused)
+                agent = self._receiver.id if self._receiver.target == "agent" else None
+                await self._outbox.enqueue_and_publish(
+                    kind="delivery.refused",
+                    team=self._receiver.team,
+                    body=body,
+                    audience=audience,
+                    agent=agent,
+                )
         if refusal_status is ReplayStatus.CONFLICT:
             conflict = FrameRefused("replayed", "replay digest conflict on delivery refusal", at="/message_id")
             await self._handle_frame_refused(

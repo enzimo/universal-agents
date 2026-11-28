@@ -449,6 +449,7 @@ class GatewayStateStore:
         owner_canonical_user_id: Optional[str] = None,
         active_task_id: Optional[str] = None,
         run_state: Optional[str] = None,
+        original_message_id: Optional[str] = None,
     ) -> None:
         self._repository.record_request(
             correlation_id=correlation_id,
@@ -461,10 +462,14 @@ class GatewayStateStore:
             owner_canonical_user_id=owner_canonical_user_id,
             active_task_id=active_task_id,
             run_state=run_state,
+            original_message_id=original_message_id,
         )
 
     def get_request(self, correlation_id: str) -> Optional[RequestRecord]:
         return self._repository.get_request(correlation_id)
+
+    def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]:
+        return self._repository.get_request_by_task_id(active_task_id)
 
     def update_request_status(self, correlation_id: str, status: str) -> None:
         self._repository.update_request_status(correlation_id, status)

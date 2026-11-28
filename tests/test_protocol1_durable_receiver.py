@@ -38,7 +38,7 @@ import pytest
 from nats.js.errors import APIError, NotFoundError
 
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import HEADER_KIND, Receiver, sign_authority_token
+from custom_messages.wire.frame import HEADER_KIND, Receiver, ReplayKey, sign_authority_token
 from custom_messages.wire.partitions import agent_partition, arrival_subject
 from custom_messages.wire.queues import QueueConsumer, agent_consumers, edge_consumer, team_consumers
 from custom_messages.wire.refusals import FrameRefused
@@ -1370,6 +1370,249 @@ def test_c22_full_agent_keeps_reading_control_queue_and_isolates_revocations_pau
     asyncio.run(scenario())
 
 
+def test_c23_edge_adapter_cannot_redirect_delivery_refused_to_gateway_route(tmp_path: Path) -> None:
+    """C23: An edge_adapter-signed task.request naming a gateway route in body.work.reply_to
+    must not direct delivery.refused to that gateway edge when the handler supplies no trusted reply_edge."""
+
+    clock = _FakeClock()
+    _trust, _gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    edge_id = example_identity("edge-adapter-1", "test-edge-key-1", 1)
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c23.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    js = _BindOnlyFakeJetStream()
+
+    # Build an edge_adapter task.request whose untrusted body names gateway route "web".
+    body = _load_example_body("task.request", "for-person.json")
+    body["work"]["origin"] = "outside_agent"
+    body["work"]["reply_to"] = {"target": "edge", "id": "web"}
+    body["work"].pop("delivery_ref", None)
+    body["work"].pop("delivery_mode", None)
+    signed = sign_durable_frame(
+        identity=edge_id,
+        kind="task.request",
+        team=TEAM,
+        body=body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        issued_at=clock.now,
+    )
+    part = agent_partition(TEAM, "lead", 8)
+    inbox_qc = next(qc for qc in agent_consumers(contract_transport(), TEAM, "lead", 8) if qc.name == "agent~lead")
+    spec = DurableConsumerSpec.from_queue_consumer(inbox_qc, name=f"p1:agent:{TEAM}:lead")
+    ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"lead:{TEAM}:lead-host-1",
+        identity_provider=lambda: lead_id,
+        clock=clock,
+    )
+
+    async def refusing_handler(_delivery: DurableDelivery) -> ReplayStatus:
+        raise DeliveryRefused("edge_not_allowed", task_id=body["task_id"])
+
+    receiver = Protocol1DurableReceiver(
+        spec=spec,
+        js=js,
+        live=lead_live,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead"),
+        handler=refusing_handler,
+        replay_ledger=ledger,
+        dead_letter_setter=DeadLetterSetter(lead_live),
+        outbox=outbox,
+    )
+    msg = _FakeJetStreamMsg(
+        subject=arrival_subject(signed.subject, count=8),
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=f"UA1_PART_{TEAM}~{part}",
+        seq=1,
+        timestamp=clock.now,
+    )
+    asyncio.run(receiver._handle_message(msg))
+    assert msg.ack_calls == 1
+    assert len(js.published) == 1
+    ref_subject, ref_bytes, ref_headers = js.published[0]
+    assert ref_headers[HEADER_KIND] == "delivery.refused"
+    assert ref_subject == f"ua.v1.{TEAM}.{lead_id.runtime}.work.team"
+    ref_doc = json.loads(ref_bytes.decode("utf-8"))
+    assert ref_doc["audience"] == {
+        "installation": INSTALLATION,
+        "team": TEAM,
+        "target": "team_services",
+        "id": TEAM,
+    }
+
+
+def test_c24_delivery_refused_atomic_with_replay_and_no_duplicate_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C24: On a shared store, delivery.refused outbox + replay row commit in one transaction;
+    on separate stores, replay is recorded first so a failing replay write never emits repeated refusals."""
+
+    clock = _FakeClock()
+    _trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+
+    # --- Case 1: shared store (atomic transaction rolls back both on write error) ---
+    shared_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c24_shared.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(shared_settings)
+    ledger = Protocol1ReplayLedger(shared_settings, receiver_scope=f"lead:{TEAM}")
+    js = _BindOnlyFakeJetStream()
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"lead:{TEAM}:lead-host-1",
+        identity_provider=lambda: lead_id,
+        clock=clock,
+    )
+    assert outbox.shares_storage(ledger.settings) is True
+
+    body = _load_example_body("task.request", "for-person.json")
+    authority = _signed_root_authority(gw_id, root_task_id=body["work"]["root_task_id"], issued_at=clock.now)
+    signed = sign_durable_frame(
+        identity=gw_id,
+        kind="task.request",
+        team=TEAM,
+        body=body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        issued_at=clock.now,
+        authority=authority,
+    )
+    part = agent_partition(TEAM, "lead", 8)
+    inbox_qc = next(qc for qc in agent_consumers(contract_transport(), TEAM, "lead", 8) if qc.name == "agent~lead")
+    spec = DurableConsumerSpec.from_queue_consumer(inbox_qc, name=f"p1:agent:{TEAM}:lead")
+
+    async def refusing_handler(_delivery: DurableDelivery) -> ReplayStatus:
+        raise DeliveryRefused("task_unknown", task_id=body["task_id"])
+
+    receiver = Protocol1DurableReceiver(
+        spec=spec,
+        js=js,
+        live=lead_live,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead"),
+        handler=refusing_handler,
+        replay_ledger=ledger,
+        dead_letter_setter=DeadLetterSetter(lead_live),
+        outbox=outbox,
+    )
+
+    real_insert = outbox_repo._insert_entry_on_conn
+    fail_once = {"fail": True}
+
+    def flaky_insert(conn: Any, entry: Any) -> Any:
+        if fail_once["fail"]:
+            fail_once["fail"] = False
+            raise RuntimeError("simulated sqlite busy after record_replay")
+        return real_insert(conn, entry)
+
+    monkeypatch.setattr(outbox_repo, "_insert_entry_on_conn", flaky_insert)
+
+    msg1 = _FakeJetStreamMsg(
+        subject=arrival_subject(signed.subject, count=8),
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=f"UA1_PART_{TEAM}~{part}",
+        seq=1,
+        timestamp=clock.now,
+    )
+    with pytest.raises(RuntimeError, match="simulated sqlite busy"):
+        asyncio.run(receiver._handle_message(msg1))
+    # Both replay row and outbox row rolled back atomically; zero refusals emitted.
+    assert js.published == []
+    assert outbox_repo.pending_backlog(outbox.owner_scope).pending_count == 0
+    assert ledger.lookup(ReplayKey(INSTALLATION, gw_id.runtime, 1, signed.message_id)) is None
+
+    # Redelivery succeeds once and commits both replay and outbox rows together.
+    msg2 = _FakeJetStreamMsg(
+        subject=arrival_subject(signed.subject, count=8),
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=f"UA1_PART_{TEAM}~{part}",
+        seq=1,
+        timestamp=clock.now,
+        num_delivered=2,
+    )
+    asyncio.run(receiver._handle_message(msg2))
+    assert msg2.ack_calls == 1
+    assert len(js.published) == 1
+    assert ledger.lookup(ReplayKey(INSTALLATION, gw_id.runtime, 1, signed.message_id)) is not None
+
+    # A third delivery (lost ack) hits the duplicate fast path and emits no second refusal.
+    msg3 = _FakeJetStreamMsg(
+        subject=arrival_subject(signed.subject, count=8),
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=f"UA1_PART_{TEAM}~{part}",
+        seq=1,
+        timestamp=clock.now,
+        num_delivered=3,
+    )
+    asyncio.run(receiver._handle_message(msg3))
+    assert msg3.ack_calls == 1
+    assert len(js.published) == 1
+
+    # --- Case 2: separate stores (replay recorded first; failed replay write emits zero refusals) ---
+    sep_outbox_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c24_outbox.db")))
+    sep_ledger_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c24_ledger.db")))
+    sep_repo = Protocol1DurableOutboxRepository(sep_outbox_settings)
+    sep_ledger = Protocol1ReplayLedger(sep_ledger_settings, receiver_scope=f"lead:{TEAM}")
+    sep_js = _BindOnlyFakeJetStream()
+    sep_outbox = Protocol1DurableOutbox(
+        sep_repo,
+        sep_js,
+        owner_scope=f"lead:{TEAM}:lead-host-1",
+        identity_provider=lambda: lead_id,
+        clock=clock,
+    )
+    assert sep_outbox.shares_storage(sep_ledger.settings) is False
+
+    real_standalone = sep_ledger.record_standalone
+    fail_ledger = {"fail": True}
+
+    def flaky_standalone(admission: ReplayAdmission) -> ReplayStatus:
+        if fail_ledger["fail"]:
+            fail_ledger["fail"] = False
+            raise RuntimeError("simulated replay store outage")
+        return real_standalone(admission)
+
+    monkeypatch.setattr(sep_ledger, "record_standalone", flaky_standalone)
+
+    sep_receiver = Protocol1DurableReceiver(
+        spec=spec,
+        js=sep_js,
+        live=lead_live,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead"),
+        handler=refusing_handler,
+        replay_ledger=sep_ledger,
+        dead_letter_setter=DeadLetterSetter(lead_live),
+        outbox=sep_outbox,
+    )
+    sep_msg1 = _FakeJetStreamMsg(
+        subject=arrival_subject(signed.subject, count=8),
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=f"UA1_PART_{TEAM}~{part}",
+        seq=2,
+        timestamp=clock.now,
+    )
+    with pytest.raises(RuntimeError, match="simulated replay store outage"):
+        asyncio.run(sep_receiver._handle_message(sep_msg1))
+    assert sep_js.published == []
+    assert sep_repo.pending_backlog(sep_outbox.owner_scope).pending_count == 0
+
+    sep_msg2 = _FakeJetStreamMsg(
+        subject=arrival_subject(signed.subject, count=8),
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=f"UA1_PART_{TEAM}~{part}",
+        seq=2,
+        timestamp=clock.now,
+        num_delivered=2,
+    )
+    asyncio.run(sep_receiver._handle_message(sep_msg2))
+    assert sep_msg2.ack_calls == 1
+    assert len(sep_js.published) == 1
+
+
 @pytest.mark.postgres
 def test_c03_protocol1_replay_ledger_postgres_atomic_rollback() -> None:
     """Verify transactional protocol1_replay_ledger rollback, duplicate, conflict, and prune on real PostgreSQL."""
@@ -1453,6 +1696,44 @@ def test_c03_protocol1_replay_ledger_postgres_atomic_rollback() -> None:
                 == 1
             )
             conn.commit()
+
+        # Verify C24 enqueue_with_replay atomic commit and duplicate suppression on PostgreSQL.
+        from storage.config import PostgresStorageSettings
+        from storage.protocol1_durable_repository import NewDurableOutboxEntry
+
+        pg_settings = StorageSettings(backend="postgres", postgres=PostgresStorageSettings(dsn=dsn))
+        pg_outbox_repo = Protocol1DurableOutboxRepository(pg_settings)
+        pg_admission = ReplayAdmission(
+            receiver_scope=f"lead:{TEAM}",
+            installation=INSTALLATION,
+            runtime="gateway-1",
+            membership_epoch=1,
+            message_id="019a0000-0000-7000-8000-000000000101",
+            kind="task.request",
+            frame_digest="C" * 43,
+            idempotency_key="task.request:pg_1",
+            admitted_at_utc=clock.now,
+            keep_until_utc=clock.now + timedelta(days=7),
+        )
+        pg_entry = NewDurableOutboxEntry(
+            message_id="019a0000-0000-7000-8000-000000000102",
+            owner_scope=f"lead:{TEAM}:lead-host-1",
+            team_id=TEAM,
+            kind="delivery.refused",
+            primary_subject=f"ua.v1.{TEAM}.lead-host-1.work.team",
+            primary_headers={"UA-Kind": "delivery.refused"},
+            primary_frame_text="{}",
+            primary_idempotency_key="delivery.refused:pg_1",
+            created_at_utc=clock.now,
+            expires_at_utc=clock.now + timedelta(days=7),
+            effective_expires_at_utc=clock.now + timedelta(days=7),
+        )
+        status1, stored1 = pg_outbox_repo.enqueue_with_replay(pg_entry, pg_admission)
+        assert status1 is ReplayStatus.NEW and stored1 is not None
+        pg_entry_dup = NewDurableOutboxEntry(**{**pg_entry.__dict__, "message_id": "019a0000-0000-7000-8000-000000000103"})
+        status2, stored2 = pg_outbox_repo.enqueue_with_replay(pg_entry_dup, pg_admission)
+        assert status2 is ReplayStatus.DUPLICATE and stored2 is None
+        assert pg_outbox_repo.get(pg_entry_dup.message_id) is None
     finally:
         with psycopg.connect(base_dsn, autocommit=True) as admin:
             admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')

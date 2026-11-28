@@ -117,13 +117,16 @@ def prepared_gateway_host(
                        layout.trust_bootstrap_path)
         return None
     team_tuple = tuple(sorted(set(teams))) if teams is not None else (team,)
+    resolved_edges = (
+        dict(edges) if edges is not None else {team_name: (runtime,) for team_name in team_tuple}
+    )
     return GatewayMessageHost(
         layout,
         team,
         logger,
         runtime_id=runtime,
         teams=team_tuple,
-        edges=dict(edges) if edges else {},
+        edges=resolved_edges,
     )
 
 
@@ -145,6 +148,8 @@ class GatewayMessageHost:
     _task: Optional[asyncio.Task[None]] = None
     # Who is live and who leads, read once joined (assistant_gateway.team_view).
     team_view: Optional[Any] = None
+    # Protocol 1 durable work bridge (edge queue receiver + outbox drainer), started once joined.
+    work_bridge: Optional[Any] = None
     _joined: bool = False
     # Why it cannot join while this process runs (module docstring).
     _refusal: Optional[str] = None
@@ -166,6 +171,29 @@ class GatewayMessageHost:
         """Read the team's agent records into ``view`` once joined (``GatewayTeamView.run``)."""
 
         self.team_view = view
+
+    def attach_work_bridge(self, bridge: Any) -> None:
+        """Run the gateway's protocol 1 durable work bridge once joined (``bridge.run(host, stop)``)."""
+
+        self.work_bridge = bridge
+
+    def edge_ids_for_team(self, team: Optional[str] = None) -> tuple[str, ...]:
+        """Configured protocol 1 edge ids owned by this gateway for ``team`` (decision 102)."""
+
+        target_team = self.team if team is None else team
+        if target_team not in self.teams:
+            raise ValueError(f"gateway {self.runtime_id!r} does not serve team {target_team!r}")
+        configured = tuple(self.edges.get(target_team, ()))
+        if not configured:
+            raise ValueError(
+                f"gateway {self.runtime_id!r} has no configured protocol 1 edges for team {target_team!r}"
+            )
+        return configured
+
+    def primary_edge_id(self, team: Optional[str] = None) -> str:
+        """Primary protocol 1 reply edge id for ``team``."""
+
+        return self.edge_ids_for_team(team)[0]
 
     @property
     def runtime(self) -> str:
@@ -222,10 +250,15 @@ class GatewayMessageHost:
         except Exception:
             self.logger.exception("The gateway's first host record could not be written; the upkeep writes it again. "
                                   "event=gateway_host_first_record_failed")
-        if self.team_view is None:
-            await self.host.keep_up(self._stop)
+        tasks: list[Any] = [self.host.keep_up(self._stop)]
+        if self.team_view is not None:
+            tasks.append(self.team_view.run(self.host, self._stop))
+        if self.work_bridge is not None:
+            tasks.append(self.work_bridge.run(self.host, self._stop))
+        if len(tasks) == 1:
+            await tasks[0]
             return
-        await asyncio.gather(self.host.keep_up(self._stop), self.team_view.run(self.host, self._stop))
+        await asyncio.gather(*tasks)
 
     def _refuse(self, refused: JoinRefused) -> None:
         self._refusal = _FINAL_REFUSALS.get(

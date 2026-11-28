@@ -346,6 +346,7 @@ class GatewayInteractiveSubmissionService:
                 followup_to_task_id=thread.followup_to_task_id,
                 active_task_id=task.task_id,
                 run_state=RUN_STATE_RUNNING,
+                original_message_id=thread.route.original_message_id,
             ),
         )
         if accepted is not None and accepted.correlation_id != correlation_id:
@@ -364,6 +365,7 @@ class GatewayInteractiveSubmissionService:
                 followup_to_task_id=thread.followup_to_task_id,
                 active_task_id=task.task_id,
                 run_state=RUN_STATE_RUNNING,
+                original_message_id=thread.route.original_message_id,
             )
         # The request takes the thread's Run concurrently setting now that it
         # is recorded as open: the session read above came before awaits

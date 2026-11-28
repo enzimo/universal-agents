@@ -42,6 +42,7 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Final, Mapping, Optional
 
 from nats.errors import Error as NatsError
@@ -55,6 +56,7 @@ from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import build_frame, request_subject, utc_now
 from custom_transport.send_barrier import before_send
+from storage.config import StorageSettings
 from storage.protocol1_durable_repository import (
     STATUS_EXPIRED,
     STATUS_PUBLISHED,
@@ -65,6 +67,7 @@ from storage.protocol1_durable_repository import (
     OutboxStatus,
     Protocol1DurableOutboxRepository,
 )
+from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -292,6 +295,12 @@ def _effective_expiry(
     return min(candidates), (min(authority_expiries) if authority_expiries else None)
 
 
+def jetstream_for_host(host: Any) -> Any:
+    """Return the JetStream context for a joined ``MessageHost`` inside the protocol 1 transport boundary."""
+
+    return host.nc.jetstream()
+
+
 class Protocol1DurableOutbox:
     """Sign-once persistent durable outbox with copy-before-primary publishing and background draining.
 
@@ -373,7 +382,17 @@ class Protocol1DurableOutbox:
             raise DurableOutboxError("Cannot enqueue new frames on a drain-only outbox with no HostIdentity.")
         return self._identity_provider()
 
-    def enqueue(
+    def shares_storage(self, other: StorageSettings) -> bool:
+        """Whether this outbox and ``other`` point to the same SQLite or PostgreSQL store."""
+
+        mine = self._repo.settings
+        if mine.postgres_dsn or other.postgres_dsn:
+            return bool(mine.postgres_dsn and other.postgres_dsn and mine.postgres_dsn == other.postgres_dsn)
+        if not mine.sqlite_path or not other.sqlite_path:
+            return False
+        return Path(mine.sqlite_path).resolve() == Path(other.sqlite_path).resolve()
+
+    def _prepare_entry(
         self,
         *,
         kind: str,
@@ -387,9 +406,7 @@ class Protocol1DurableOutbox:
         correlation: Optional[Mapping[str, Any]] = None,
         traceparent: Optional[str] = None,
         tracestate: Optional[str] = None,
-    ) -> DurableOutboxEntry:
-        """Sign primary (and durable copy when ``copy_to`` applies) once and persist before publishing."""
-
+    ) -> NewDurableOutboxEntry:
         identity = self._require_identity()
         now = self._clock()
         primary = sign_durable_frame(
@@ -420,32 +437,98 @@ class Protocol1DurableOutbox:
         )
         effective_expiry, auth_expiry = _effective_expiry(primary, copy_frame)
         task_id, root_task_id = _extract_task_ids(body)
-        stored = self._repo.enqueue(
-            NewDurableOutboxEntry(
-                message_id=primary.message_id,
-                owner_scope=self.owner_scope,
-                team_id=team,
-                kind=kind,
-                task_id=task_id,
-                root_task_id=root_task_id,
-                correlation=dict(correlation or {}),
-                primary_subject=primary.subject,
-                primary_headers=primary.headers,
-                primary_frame_text=primary.frame_text,
-                primary_idempotency_key=primary.idempotency_key,
-                created_at_utc=now,
-                expires_at_utc=primary.expires_at_utc,
-                authority_expires_at_utc=auth_expiry,
-                effective_expires_at_utc=effective_expiry,
-                copy_message_id=None if copy_frame is None else copy_frame.message_id,
-                copy_subject=None if copy_frame is None else copy_frame.subject,
-                copy_headers=None if copy_frame is None else copy_frame.headers,
-                copy_frame_text=None if copy_frame is None else copy_frame.frame_text,
-                copy_idempotency_key=None if copy_frame is None else copy_frame.idempotency_key,
-            )
+        return NewDurableOutboxEntry(
+            message_id=primary.message_id,
+            owner_scope=self.owner_scope,
+            team_id=team,
+            kind=kind,
+            task_id=task_id,
+            root_task_id=root_task_id,
+            correlation=dict(correlation or {}),
+            primary_subject=primary.subject,
+            primary_headers=primary.headers,
+            primary_frame_text=primary.frame_text,
+            primary_idempotency_key=primary.idempotency_key,
+            created_at_utc=now,
+            expires_at_utc=primary.expires_at_utc,
+            authority_expires_at_utc=auth_expiry,
+            effective_expires_at_utc=effective_expiry,
+            copy_message_id=None if copy_frame is None else copy_frame.message_id,
+            copy_subject=None if copy_frame is None else copy_frame.subject,
+            copy_headers=None if copy_frame is None else copy_frame.headers,
+            copy_frame_text=None if copy_frame is None else copy_frame.frame_text,
+            copy_idempotency_key=None if copy_frame is None else copy_frame.idempotency_key,
         )
+
+    def enqueue(
+        self,
+        *,
+        kind: str,
+        team: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        copy_authority: Optional[Mapping[str, Any]] = None,
+        lifetime_seconds: Optional[int] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        traceparent: Optional[str] = None,
+        tracestate: Optional[str] = None,
+    ) -> DurableOutboxEntry:
+        """Sign primary (and durable copy when ``copy_to`` applies) once and persist before publishing."""
+
+        new_entry = self._prepare_entry(
+            kind=kind,
+            team=team,
+            body=body,
+            audience=audience,
+            agent=agent,
+            authority=authority,
+            copy_authority=copy_authority,
+            lifetime_seconds=lifetime_seconds,
+            correlation=correlation,
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
+        stored = self._repo.enqueue(new_entry)
         self._wakeup.set()
         return stored
+
+    def enqueue_with_replay(
+        self,
+        *,
+        replay_admission: ReplayAdmission,
+        kind: str,
+        team: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        copy_authority: Optional[Mapping[str, Any]] = None,
+        lifetime_seconds: Optional[int] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        traceparent: Optional[str] = None,
+        tracestate: Optional[str] = None,
+    ) -> tuple[ReplayStatus, Optional[DurableOutboxEntry]]:
+        """Atomically record ``replay_admission`` and persist a signed outbox entry in one transaction (C24)."""
+
+        new_entry = self._prepare_entry(
+            kind=kind,
+            team=team,
+            body=body,
+            audience=audience,
+            agent=agent,
+            authority=authority,
+            copy_authority=copy_authority,
+            lifetime_seconds=lifetime_seconds,
+            correlation=correlation,
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
+        status, stored = self._repo.enqueue_with_replay(new_entry, replay_admission)
+        if stored is not None:
+            self._wakeup.set()
+        return status, stored
 
     def _build_copy_frame(
         self,
@@ -518,6 +601,42 @@ class Protocol1DurableOutbox:
             tracestate=tracestate,
         )
         return await self.publish_entry(entry.message_id)
+
+    async def enqueue_and_publish_with_replay(
+        self,
+        *,
+        replay_admission: ReplayAdmission,
+        kind: str,
+        team: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        copy_authority: Optional[Mapping[str, Any]] = None,
+        lifetime_seconds: Optional[int] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        traceparent: Optional[str] = None,
+        tracestate: Optional[str] = None,
+    ) -> tuple[ReplayStatus, Optional[PublishAttemptResult]]:
+        """Atomically record ``replay_admission`` and enqueue the entry, publishing only when NEW (C24)."""
+
+        status, entry = self.enqueue_with_replay(
+            replay_admission=replay_admission,
+            kind=kind,
+            team=team,
+            body=body,
+            audience=audience,
+            agent=agent,
+            authority=authority,
+            copy_authority=copy_authority,
+            lifetime_seconds=lifetime_seconds,
+            correlation=correlation,
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
+        if status is not ReplayStatus.NEW or entry is None:
+            return status, None
+        return status, await self.publish_entry(entry.message_id)
 
     async def publish_entry(self, message_id: str) -> PublishAttemptResult:
         """Attempt to publish one persisted outbox entry (copy first, then primary), unchanged."""

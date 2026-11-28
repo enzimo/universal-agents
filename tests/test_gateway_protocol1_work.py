@@ -1,0 +1,828 @@
+"""Tests for gateway-side protocol 1 durable work (task.request, task.result, strict delivery_ref, #164, reply_leftovers).
+
+Covers:
+- Protocol 1 task.request encoding and contract validation (including parallel_thread from lead ruling,
+  root-task authority token, replied_message, zero chat fields on the wire, copy-before-primary).
+- #164 lead-change resend: resending the same task_id to a new lead produces a fresh message_id and
+  distinct idempotency_key (Nats-Msg-Id), while retrying the same outbox entry republishes unchanged bytes.
+- Strict GatewayDeliveryProjection.resolve_protocol1_delivery: resolves delivery_ref strictly from
+  gateway sessions / gateway_requests / gateway_scheduled_targets; recovers original_message_id from
+  gateway_requests; refuses unknown delivery_ref (never falling back to default_session_key) and
+  cross-person / request-session mismatches with delivery.refused back to the sending agent.
+- GatewayProtocol1WorkBridge edge receiver feeding GatewayManagerClient: live response_channel wake,
+  ReplyLeftovers (setup-incident fix 1: queued messages on a closing wait are never dropped), late
+  interactive reply via on_unsolicited, scheduled target delivery, and duplicate replay deduplication.
+- All 7 protocol 1 task.result outcome states (completed, partial, failed, cancelled, paused, yielded, rejected).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from pathlib import Path
+from typing import Any, Optional
+
+import pytest
+
+from assistant_gateway.application.delivery_presentation import (
+    GatewayDeliveryPresentation,
+)
+from assistant_gateway.application.delivery_projection import (
+    GatewayDeliveryProjection,
+    GatewayDeliveryProjectionSettings,
+)
+from assistant_gateway.application.delivery_service import GatewayDeliveryService
+from assistant_gateway.application.manager_client import (
+    GatewayManagerClient,
+    GatewayManagerClientSettings,
+)
+from assistant_gateway.application.request_service import GatewayRequestService
+from assistant_gateway.domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
+from assistant_gateway.message_host import GatewayMessageHost, prepared_gateway_host
+from assistant_gateway.protocol1_work import (
+    GatewayProtocol1WorkBridge,
+    GatewayTaskRequestDispatch,
+    build_task_request_body,
+    render_task_result_outcome,
+)
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.replied_message_v1 import RepliedMessage
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import ProgressState
+from custom_messages.wire.frame import HEADER_KIND, HEADER_MSG_ID, Receiver, verify_frame
+from custom_transport.protocol1.dead_letters import DeadLetterSetter
+from custom_transport.protocol1.delivery_refs import DeliveryRefs
+from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from runtime_settings.instance_layout import InstanceLayout
+from storage.config import SqliteStorageSettings, StorageSettings
+from storage.gateway_state_repository import create_gateway_state_repository
+from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+from tests.test_protocol1_durable_receiver import (
+    INSTALLATION,
+    TEAM,
+    _BindOnlyFakeJetStream,
+    _FakeClock,
+    _FakeJetStreamMsg,
+    _build_trust_and_hosts,
+)
+
+
+class _SimpleIdGen:
+    def __init__(self) -> None:
+        self._n = 0
+
+    def new_correlation_id(self) -> str:
+        self._n += 1
+        return f"corr_{self._n}"
+
+    def new_session_key(self) -> str:
+        self._n += 1
+        return f"sess_{self._n}"
+
+    def new_conversation_id(self) -> str:
+        self._n += 1
+        return f"conv_{self._n}"
+
+
+class _EmptyAttachments:
+    def resolve(self, _content: object, *, person_id: str | None) -> tuple[Any, ...]:
+        _ = person_id
+        return ()
+
+
+def _setup_gateway_stack(
+    tmp_path: Path,
+    clock: _FakeClock,
+    *,
+    edge_ids: tuple[str, ...] = ("web",),
+) -> dict[str, Any]:
+    trust, gw_id, lead_id, _nc, gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    db_path = str(tmp_path / "gateway.db")
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=db_path))
+    state_repo = create_gateway_state_repository(settings)
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"gateway:{TEAM}")
+    delivery_refs = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789")
+    delivery_service = GatewayDeliveryService(
+        repository=state_repo,
+        unit_of_work_factory=state_repo.delivery_unit_of_work,
+    )
+    request_service = GatewayRequestService(
+        repository=state_repo,
+        unit_of_work_factory=state_repo.request_unit_of_work,
+    )
+    projection = GatewayDeliveryProjection(
+        settings=GatewayDeliveryProjectionSettings(default_session_key="default_sess"),
+        sessions=state_repo,
+        delivery=delivery_service,
+        presentation=GatewayDeliveryPresentation(),
+        attachments=_EmptyAttachments(),
+        delivery_refs=delivery_refs,
+    )
+    unsolicited: list[MessageEnvelope] = []
+
+    async def on_unsolicited(env: MessageEnvelope) -> None:
+        unsolicited.append(env)
+
+    manager_client = GatewayManagerClient(
+        settings=GatewayManagerClientSettings(
+            instance_name="test-gw",
+            user_display_name="Tester",
+            team_id=TEAM,
+            manager_named_agent_type="TeamLead",
+            response_route="gateway_response",
+            initial_manager_id="lead",
+            leftover_attempts=2,
+            leftover_retry_seconds=0.01,
+        ),
+        id_generator=_SimpleIdGen(),
+        logger=logging.getLogger("test.gateway.p1"),
+        on_unsolicited=on_unsolicited,
+    )
+    js = _BindOnlyFakeJetStream()
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"gateway:{TEAM}:{gw_id.runtime}",
+        identity_provider=lambda: gw_id,
+        clock=clock,
+        partitions=8,
+    )
+    bridge = GatewayProtocol1WorkBridge(
+        team_id=TEAM,
+        edge_ids=edge_ids,
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        projection=projection,
+        requests=request_service,
+        manager_client=manager_client,
+        identity_provider=lambda: gw_id,
+        clock=clock,
+    )
+    return {
+        "trust": trust,
+        "gw_id": gw_id,
+        "lead_id": lead_id,
+        "gw_live": gw_live,
+        "lead_live": lead_live,
+        "state_repo": state_repo,
+        "outbox_repo": outbox_repo,
+        "replay_ledger": replay_ledger,
+        "delivery_refs": delivery_refs,
+        "delivery_service": delivery_service,
+        "request_service": request_service,
+        "projection": projection,
+        "manager_client": manager_client,
+        "unsolicited": unsolicited,
+        "js": js,
+        "outbox": outbox,
+        "bridge": bridge,
+    }
+
+
+def _sign_task_result(
+    *,
+    lead_id: Any,
+    clock: _FakeClock,
+    task_id: str,
+    delivery_ref: Optional[str],
+    conversation_id: Optional[str],
+    edge_id: str = "web",
+    answer_text: str = "All done!",
+    sequence: int = 1,
+    outcome: Optional[dict[str, Any]] = None,
+) -> Any:
+    body: dict[str, Any] = {
+        "task_id": task_id,
+        "sequence": sequence,
+        "outcome": outcome
+        or {
+            "state": "completed",
+            "custody_token": 1,
+            "answer": {"form": "text", "text": answer_text},
+        },
+    }
+    if delivery_ref is not None:
+        body["delivery_ref"] = delivery_ref
+    if conversation_id is not None:
+        body["conversation_id"] = conversation_id
+    return sign_durable_frame(
+        identity=lead_id,
+        kind="task.result",
+        team=TEAM,
+        body=body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": edge_id},
+        issued_at=clock.now,
+        agent="lead",
+    )
+
+
+def test_task_request_protocol1_carries_parallel_thread_authority_and_no_chat_fields(tmp_path: Path) -> None:
+    """task.request validates under contract 1.0-pre, carries parallel_thread and root-task authority,
+    publishes copy-before-primary, and contains zero chat fields on the wire."""
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock)
+    delivery_refs: DeliveryRefs = env["delivery_refs"]
+    bridge: GatewayProtocol1WorkBridge = env["bridge"]
+    js: _BindOnlyFakeJetStream = env["js"]
+    trust = env["trust"]
+
+    session_key = "telegram:chat-98765:topic-42"
+    dref = delivery_refs.ref(session_key)
+    replied = RepliedMessage.bounded(
+        author="assistant",
+        text="Earlier summary",
+        sent_at="2026-10-22T04:00:00Z",
+    )
+
+    result = asyncio.run(
+        bridge.send_task_request(
+            GatewayTaskRequestDispatch(
+                task_id="task_root_parallel_1",
+                manager_id="lead",
+                instructions="Analyze the quarterly report in parallel.",
+                delivery_ref=dref,
+                person_ref="p-0123456789abcdef012345",
+                request_id="message_context_abc123",
+                correlation_id="corr_parallel_1",
+                conversation_id="conv_parallel_1",
+                follows_task_id="task_prev_0",
+                time_zone="Europe/Berlin",
+                parallel_thread=True,
+                replied_message=replied,
+            )
+        )
+    )
+    assert result.published is True
+    # Copy-before-primary: UA1_TEAM_WORK copy published first, primary work.agent.lead second.
+    assert len(js.published) == 2
+    copy_subj, copy_bytes, copy_headers = js.published[0]
+    prim_subj, prim_bytes, prim_headers = js.published[1]
+    assert copy_subj == f"ua.v1.{TEAM}.gateway-1.work.team"
+    assert prim_subj == f"ua.v1.{TEAM}.gateway-1.work.agent.lead"
+    assert copy_headers[HEADER_KIND] == "task.request"
+    assert prim_headers[HEADER_KIND] == "task.request"
+
+    # Verify primary frame against real contract rules + signature + authority token.
+    verified = verify_frame(
+        prim_bytes,
+        arrived_on=prim_subj,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead"),
+        trust=trust,
+        now=clock.now,
+        replay=lambda _key: None,
+        headers=prim_headers,
+        stored_at=clock.now,
+    )
+    body = verified.raw["body"]
+    assert body["task_id"] == "task_root_parallel_1"
+    assert body["work"]["origin"] == "person_request"
+    assert body["work"]["reply_to"] == {"target": "edge", "id": "web"}
+    assert body["work"]["delivery_ref"] == dref
+    assert body["work"]["delivery_mode"] == "interactive"
+    assert body["work"]["parallel_thread"] is True
+    assert body["work"]["conversation_id"] == "conv_parallel_1"
+    assert body["work"]["follows_task_id"] == "task_prev_0"
+    assert body["work"]["time_zone"] == "Europe/Berlin"
+    assert body["replied_message"]["author"] == "assistant"
+    assert body["replied_message"]["text"] == "Earlier summary"
+    assert verified.raw["authority"]["person"] == "p-0123456789abcdef012345"
+    assert verified.raw["authority"]["bound_to"] == {
+        "type": "root_task",
+        "id": "task_root_parallel_1",
+        "request_id": "message_context_abc123",
+    }
+
+    # Zero chat fields on the wire (A2).
+    wire_text = prim_bytes.decode("utf-8") + copy_bytes.decode("utf-8")
+    for forbidden in ("session_key", "channel_name", "chat_id", "thread_id", "original_message_id", session_key, "chat-98765"):
+        assert forbidden not in wire_text
+
+
+def test_lead_change_resend_uses_distinct_idempotency_key_while_retry_republishes_unchanged(tmp_path: Path) -> None:
+    """A6 (#164): Resending the same task_id to a replacement lead gets a fresh message_id and
+    distinct Nats-Msg-Id on the new lead's subject; retrying one outbox entry keeps exact bytes."""
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock)
+    delivery_refs: DeliveryRefs = env["delivery_refs"]
+    bridge: GatewayProtocol1WorkBridge = env["bridge"]
+    outbox: Protocol1DurableOutbox = env["outbox"]
+    js: _BindOnlyFakeJetStream = env["js"]
+
+    dref = delivery_refs.ref("web:alice:thread-1")
+    first = asyncio.run(
+        bridge.send_task_request(
+            GatewayTaskRequestDispatch(
+                task_id="task_lead_switch_1",
+                manager_id="lead-old",
+                instructions="Keep going after lead replacement.",
+                delivery_ref=dref,
+                person_ref="p-0123456789abcdef012345",
+                request_id="task_context_164",
+                correlation_id="corr_164",
+                conversation_id="conv_164",
+            )
+        )
+    )
+    second = asyncio.run(
+        bridge.send_task_request(
+            GatewayTaskRequestDispatch(
+                task_id="task_lead_switch_1",
+                manager_id="lead-new",
+                instructions="Keep going after lead replacement.",
+                delivery_ref=dref,
+                person_ref="p-0123456789abcdef012345",
+                request_id="task_context_164",
+                correlation_id="corr_164",
+                conversation_id="conv_164",
+            )
+        )
+    )
+    assert first.published is True
+    assert second.published is True
+    assert first.entry.message_id != second.entry.message_id
+    assert first.entry.primary_idempotency_key != second.entry.primary_idempotency_key
+    assert first.entry.primary_subject.endswith(".work.agent.lead-old")
+    assert second.entry.primary_subject.endswith(".work.agent.lead-new")
+
+    # Published primary frames have distinct Nats-Msg-Id headers so JetStream does not drop the resend.
+    prim1 = js.published[1]
+    prim2 = js.published[3]
+    assert prim1[2][HEADER_MSG_ID] != prim2[2][HEADER_MSG_ID]
+
+    # Meanwhile, an entry persisted by enqueue keeps identical bytes across publish retries.
+    stored = outbox.enqueue(
+        kind="task.request",
+        team=TEAM,
+        body=build_task_request_body(
+            task_id="task_retry_same_1",
+            instructions="Retry unchanged",
+            delivery_ref=dref,
+            reply_edge="web",
+        ),
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead-new"},
+    )
+    assert stored.primary_frame_text == env["outbox_repo"].get(stored.message_id).primary_frame_text
+
+
+def test_edge_task_result_wakes_response_channel_recovers_original_message_id_and_deduplicates(tmp_path: Path) -> None:
+    """Protocol 1 task.result resolves delivery_ref strictly from gateway records, recovers
+    correlation_id and original_message_id from gateway_requests, wakes response_channel, and deduplicates."""
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock)
+    state_repo = env["state_repo"]
+    request_service: GatewayRequestService = env["request_service"]
+    delivery_refs: DeliveryRefs = env["delivery_refs"]
+    manager_client: GatewayManagerClient = env["manager_client"]
+    bridge: GatewayProtocol1WorkBridge = env["bridge"]
+    js: _BindOnlyFakeJetStream = env["js"]
+
+    # Seed Alice's session and request (with original_message_id kept strictly on gateway).
+    state_repo.upsert_session(
+        session_key="telegram:alice:100",
+        channel_name="telegram",
+        user_id="tg_alice",
+        chat_id="100",
+        thread_id="55",
+        conversation_id="conv_alice_1",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="alice",
+    )
+    request_service.record(
+        correlation_id="corr_alice_1",
+        session_key="telegram:alice:100",
+        request_kind=REQUEST_KIND_INTERACTIVE,
+        request_text="Check weather",
+        conversation_id="conv_alice_1",
+        followup_to_task_id=None,
+        active_task_id="task_alice_1",
+        run_state=RUN_STATE_RUNNING,
+        original_message_id="tg_msg_999",
+    )
+    dref = delivery_refs.ref("telegram:alice:100")
+
+    signed_result = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_alice_1",
+        delivery_ref=dref,
+        conversation_id="conv_alice_1",
+        answer_text="Sunny, 21C.",
+    )
+    receivers = bridge.build_edge_receivers(
+        js=js,
+        live=env["gw_live"],
+        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
+        installation=INSTALLATION,
+        runtime_id="gateway-1",
+    )
+    assert len(receivers) == 1
+    edge_receiver = receivers[0]
+    assert edge_receiver.spec.consumer == f"edge~{TEAM}~web"
+    assert edge_receiver.spec.stream == f"UA1_EDGE_WORK_{TEAM}"
+
+    async def scenario() -> None:
+        async with manager_client.response_channel("corr_alice_1", task_id="task_alice_1") as queue:
+            msg = _FakeJetStreamMsg(
+                subject=signed_result.subject,
+                data=signed_result.frame_bytes,
+                headers=signed_result.headers,
+                stream=edge_receiver.spec.stream,
+                seq=1,
+                timestamp=clock.now,
+            )
+            await edge_receiver._handle_message(msg)
+            assert msg.ack_calls == 1
+            delivered = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert isinstance(delivered.msg_content, Task)
+            assert delivered.msg_content.task_id == "task_alice_1"
+            assert GatewayDeliveryPresentation.render_envelope(delivered) == "Sunny, 21C."
+            assert delivered.msg_content.task_state[-1][0] == ProgressState.COMPLETED
+            assert delivered.msg_meta is not None
+            assert delivered.msg_meta.msg_correlation_id == "corr_alice_1"
+            assert delivered.msg_meta.conversation_id == "conv_alice_1"
+            gc = delivered.msg_meta.gateway_context
+            assert gc is not None
+            assert gc.session_key == "telegram:alice:100"
+            assert gc.channel_name == "telegram"
+            assert gc.chat_id == "100"
+            assert gc.thread_id == "55"
+            assert gc.original_message_id == "tg_msg_999"
+            assert gc.canonical_user_id == "alice"
+
+            # Duplicate redelivery hits replay fast path and never enqueues a second response.
+            dup_msg = _FakeJetStreamMsg(
+                subject=signed_result.subject,
+                data=signed_result.frame_bytes,
+                headers=signed_result.headers,
+                stream=edge_receiver.spec.stream,
+                seq=1,
+                timestamp=clock.now,
+                num_delivered=2,
+            )
+            await edge_receiver._handle_message(dup_msg)
+            assert dup_msg.ack_calls == 1
+            assert queue.empty()
+
+    asyncio.run(scenario())
+
+
+def test_edge_task_result_refuses_unknown_delivery_ref_and_person_mismatch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: Unknown delivery_ref or cross-person/session mismatch is logged and refused with
+    delivery.refused back to the sending agent, never delivered to default_session_key or another person."""
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock)
+    state_repo = env["state_repo"]
+    request_service: GatewayRequestService = env["request_service"]
+    delivery_refs: DeliveryRefs = env["delivery_refs"]
+    bridge: GatewayProtocol1WorkBridge = env["bridge"]
+    js: _BindOnlyFakeJetStream = env["js"]
+
+    # Seed a default session + Alice's session + Bob's request.
+    state_repo.upsert_session(
+        session_key="default_sess",
+        channel_name="cli",
+        user_id="owner",
+        chat_id="cli",
+        conversation_id="conv_default",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="owner",
+    )
+    state_repo.upsert_session(
+        session_key="web:alice:1",
+        channel_name="web",
+        user_id="alice",
+        chat_id="web-chat",
+        conversation_id="conv_alice_1",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="alice",
+    )
+    state_repo.upsert_session(
+        session_key="web:bob:1",
+        channel_name="web",
+        user_id="bob",
+        chat_id="web-chat",
+        conversation_id="conv_bob_1",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="bob",
+    )
+    request_service.record(
+        correlation_id="corr_bob_1",
+        session_key="web:bob:1",
+        request_kind=REQUEST_KIND_INTERACTIVE,
+        request_text="Bob's secret question",
+        conversation_id="conv_bob_1",
+        followup_to_task_id=None,
+        active_task_id="task_bob_1",
+        run_state=RUN_STATE_RUNNING,
+        owner_canonical_user_id="bob",
+    )
+
+    edge_receiver = bridge.build_edge_receivers(
+        js=js,
+        live=env["gw_live"],
+        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
+        installation=INSTALLATION,
+        runtime_id="gateway-1",
+    )[0]
+
+    # Case 1: completely unknown delivery_ref -> never falls back to default_sess.
+    unknown_signed = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_unknown_1",
+        delivery_ref="dr_bm90X2Ffa25vd25fc2Vzc2lvbg",
+        conversation_id="conv_unknown_1",
+        answer_text="Should not be delivered anywhere.",
+    )
+    with caplog.at_level(logging.WARNING):
+        msg1 = _FakeJetStreamMsg(
+            subject=unknown_signed.subject,
+            data=unknown_signed.frame_bytes,
+            headers=unknown_signed.headers,
+            stream=edge_receiver.spec.stream,
+            seq=1,
+            timestamp=clock.now,
+        )
+        asyncio.run(edge_receiver._handle_message(msg1))
+    assert msg1.ack_calls == 1
+    assert env["unsolicited"] == []
+    assert "event=gateway_unknown_delivery_ref" in caplog.text
+    assert len(js.published) == 1
+    ref_subj, ref_bytes, ref_headers = js.published[0]
+    assert ref_headers[HEADER_KIND] == "delivery.refused"
+    assert ref_subj == f"ua.v1.{TEAM}.gateway-1.work.control.lead"
+    ref_doc = json.loads(ref_bytes.decode("utf-8"))
+    assert ref_doc["body"]["reason"] == "task_unknown"
+    assert ref_doc["body"]["task_id"] == "task_unknown_1"
+
+    # Case 2: Bob's task_id paired with Alice's delivery_ref -> refused (person mismatch).
+    alice_ref = delivery_refs.ref("web:alice:1")
+    mismatch_signed = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_bob_1",
+        delivery_ref=alice_ref,
+        conversation_id="conv_bob_1",
+        answer_text="Bob's private answer.",
+    )
+    msg2 = _FakeJetStreamMsg(
+        subject=mismatch_signed.subject,
+        data=mismatch_signed.frame_bytes,
+        headers=mismatch_signed.headers,
+        stream=edge_receiver.spec.stream,
+        seq=2,
+        timestamp=clock.now,
+    )
+    asyncio.run(edge_receiver._handle_message(msg2))
+    assert msg2.ack_calls == 1
+    assert env["unsolicited"] == []
+    assert len(js.published) == 2
+    assert js.published[1][2][HEADER_KIND] == "delivery.refused"
+
+
+def test_late_interactive_reply_scheduled_target_and_reply_leftovers_on_protocol1(tmp_path: Path) -> None:
+    """A4 & A6: Late interactive replies, scheduled target deliveries, and ReplyLeftovers
+    (messages still queued when a response_channel closes) all work unchanged on protocol 1."""
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock)
+    state_repo = env["state_repo"]
+    request_service: GatewayRequestService = env["request_service"]
+    delivery_service: GatewayDeliveryService = env["delivery_service"]
+    delivery_refs: DeliveryRefs = env["delivery_refs"]
+    manager_client: GatewayManagerClient = env["manager_client"]
+    bridge: GatewayProtocol1WorkBridge = env["bridge"]
+    js: _BindOnlyFakeJetStream = env["js"]
+
+    state_repo.upsert_session(
+        session_key="web:alice:late",
+        channel_name="web",
+        user_id="alice",
+        chat_id="web-chat",
+        conversation_id="conv_late",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="alice",
+    )
+    request_service.record(
+        correlation_id="corr_late",
+        session_key="web:alice:late",
+        request_kind=REQUEST_KIND_INTERACTIVE,
+        request_text="Long running task",
+        conversation_id="conv_late",
+        followup_to_task_id=None,
+        active_task_id="task_late",
+        run_state=RUN_STATE_RUNNING,
+        original_message_id="web_req_77",
+    )
+    state_repo.upsert_session(
+        session_key="telegram:alice:sched",
+        channel_name="telegram",
+        user_id="tg_alice",
+        chat_id="555",
+        conversation_id="conv_sched",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="alice",
+    )
+    delivery_service.upsert_scheduled_target(
+        scheduled_job_id="sched_daily_1",
+        session_key="telegram:alice:sched",
+        conversation_id="conv_sched",
+        owner_canonical_user_id="alice",
+    )
+
+    edge_receiver = bridge.build_edge_receivers(
+        js=js,
+        live=env["gw_live"],
+        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
+        installation=INSTALLATION,
+        runtime_id="gateway-1",
+    )[0]
+
+    # 1. Late interactive reply (no response_channel open) routes via on_unsolicited.
+    late_signed = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_late",
+        delivery_ref=delivery_refs.ref("web:alice:late"),
+        conversation_id="conv_late",
+        answer_text="Finished after timeout.",
+    )
+    asyncio.run(
+        edge_receiver._handle_message(
+            _FakeJetStreamMsg(
+                subject=late_signed.subject,
+                data=late_signed.frame_bytes,
+                headers=late_signed.headers,
+                stream=edge_receiver.spec.stream,
+                seq=1,
+                timestamp=clock.now,
+            )
+        )
+    )
+    assert len(env["unsolicited"]) == 1
+    assert GatewayDeliveryPresentation.render_envelope(env["unsolicited"][0]) == "Finished after timeout."
+    assert env["unsolicited"][0].msg_meta.gateway_context.session_key == "web:alice:late"
+    assert env["unsolicited"][0].msg_meta.gateway_context.original_message_id == "web_req_77"
+
+    # 2. Scheduled run delivery resolves strictly to the schedule's chat.
+    sched_signed = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_sched_run_1",
+        delivery_ref=delivery_refs.ref("telegram:alice:sched"),
+        conversation_id="conv_sched",
+        answer_text="Daily digest ready.",
+    )
+    asyncio.run(
+        edge_receiver._handle_message(
+            _FakeJetStreamMsg(
+                subject=sched_signed.subject,
+                data=sched_signed.frame_bytes,
+                headers=sched_signed.headers,
+                stream=edge_receiver.spec.stream,
+                seq=2,
+                timestamp=clock.now,
+            )
+        )
+    )
+    assert len(env["unsolicited"]) == 2
+    assert GatewayDeliveryPresentation.render_envelope(env["unsolicited"][1]) == "Daily digest ready."
+    assert env["unsolicited"][1].msg_meta.gateway_context.session_key == "telegram:alice:sched"
+    assert env["unsolicited"][1].msg_meta.gateway_context.scheduled_job_id == "sched_daily_1"
+
+    # 3. ReplyLeftovers (setup-incident fix 1): a second protocol 1 result left queued
+    # when response_channel closes is never dropped and is handed to on_unsolicited.
+    leftover_signed1 = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_late",
+        delivery_ref=delivery_refs.ref("web:alice:late"),
+        conversation_id="conv_late",
+        answer_text="First response.",
+        sequence=2,
+    )
+    leftover_signed2 = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_late",
+        delivery_ref=delivery_refs.ref("web:alice:late"),
+        conversation_id="conv_late",
+        answer_text="Queued leftover behind it.",
+        sequence=3,
+    )
+
+    async def leftover_scenario() -> None:
+        async with manager_client.response_channel("corr_late", task_id="task_late") as queue:
+            await edge_receiver._handle_message(
+                _FakeJetStreamMsg(
+                    subject=leftover_signed1.subject,
+                    data=leftover_signed1.frame_bytes,
+                    headers=leftover_signed1.headers,
+                    stream=edge_receiver.spec.stream,
+                    seq=3,
+                    timestamp=clock.now,
+                )
+            )
+            await edge_receiver._handle_message(
+                _FakeJetStreamMsg(
+                    subject=leftover_signed2.subject,
+                    data=leftover_signed2.frame_bytes,
+                    headers=leftover_signed2.headers,
+                    stream=edge_receiver.spec.stream,
+                    seq=4,
+                    timestamp=clock.now,
+                )
+            )
+            first_msg = await queue.get()
+            assert GatewayDeliveryPresentation.render_envelope(first_msg) == "First response."
+            # Close the wait while leftover_signed2 is still queued.
+        for _ in range(50):
+            if len(env["unsolicited"]) >= 3:
+                break
+            await asyncio.sleep(0.01)
+        assert len(env["unsolicited"]) == 3
+        assert GatewayDeliveryPresentation.render_envelope(env["unsolicited"][2]) == "Queued leftover behind it."
+
+    asyncio.run(leftover_scenario())
+
+
+def test_render_task_result_outcome_covers_every_contract_state() -> None:
+    """Every protocol 1 task.result outcome state maps cleanly to user text and ProgressState."""
+
+    text, state, err = render_task_result_outcome(
+        {"outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "Done"}}}
+    )
+    assert (text, state, err) == ("Done", ProgressState.COMPLETED, None)
+
+    text, state, err = render_task_result_outcome(
+        {
+            "outcome": {
+                "state": "partial",
+                "custody_token": 1,
+                "answer": {"form": "text", "text": "Part 1"},
+                "missing": "Part 2 timed out",
+            }
+        }
+    )
+    assert "Part 1" in text and "Part 2 timed out" in text and state == ProgressState.PARTIAL and err is None
+
+    text, state, err = render_task_result_outcome(
+        {"outcome": {"state": "failed", "custody_token": 1, "failure": {"category": "error", "message": "Boom"}}}
+    )
+    assert (text, state, err) == ("Boom", ProgressState.FAILED, "Boom")
+
+    text, state, err = render_task_result_outcome(
+        {"outcome": {"state": "cancelled", "custody_token": 1, "reason": "stopped"}}
+    )
+    assert "stopped" in text and state == ProgressState.CANCELLED and err is None
+
+    text, state, err = render_task_result_outcome(
+        {"outcome": {"state": "paused", "custody_token": 1, "trigger": "tool_call_budget_exceeded", "detail": "Budget hit"}}
+    )
+    assert (text, state, err) == ("Budget hit", ProgressState.PAUSED, None)
+
+    text, state, err = render_task_result_outcome(
+        {"outcome": {"state": "yielded", "custody_token": 1, "reason": "Handed off"}}
+    )
+    assert (text, state, err) == ("Handed off", ProgressState.PAUSED, None)
+
+    text, state, err = render_task_result_outcome(
+        {"outcome": {"state": "rejected", "reason": "queue_full", "detail": "Try again later"}}
+    )
+    assert (text, state, err) == ("Try again later", ProgressState.FAILED, "Try again later")
+
+
+def test_gateway_message_host_edge_configuration(tmp_path: Path) -> None:
+    """GatewayMessageHost defaults single-gateway edges to runtime id and refuses empty edges."""
+
+    layout = InstanceLayout(tmp_path)
+    layout.trust_bootstrap_path.parent.mkdir(parents=True, exist_ok=True)
+    layout.trust_bootstrap_path.write_text("{}", encoding="utf-8")
+
+    host = prepared_gateway_host(layout, TEAM)
+    assert host is not None
+    assert host.edge_ids_for_team(TEAM) == ("gateway",)
+    assert host.primary_edge_id(TEAM) == "gateway"
+
+    multi = GatewayMessageHost(layout, TEAM, runtime_id="gateway-web", edges={TEAM: ("web", "telegram")})
+    assert multi.edge_ids_for_team(TEAM) == ("telegram", "web")
+    assert multi.primary_edge_id(TEAM) == "telegram"
+
+    unconfigured = GatewayMessageHost(layout, TEAM, runtime_id="gateway-empty", edges={})
+    with pytest.raises(ValueError, match="no configured protocol 1 edges"):
+        unconfigured.edge_ids_for_team(TEAM)

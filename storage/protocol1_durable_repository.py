@@ -36,6 +36,12 @@ from storage.postgres_connection import (
     connect_postgres,
     ensure_storage_parent_dir,
 )
+from storage.protocol1_replay_ledger import (
+    ReplayAdmission,
+    ReplayStatus,
+    admit_once,
+    ensure_replay_ledger_table,
+)
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE
 from storage.sqlite_connection import connect_sqlite
@@ -308,6 +314,7 @@ class Protocol1DurableOutboxRepository:
                 """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_cleanup
                 ON protocol1_durable_outbox(status, updated_at_utc)"""
             )
+            ensure_replay_ledger_table(conn, self.dialect)
             conn.commit()
 
     def _connect(self) -> Any:
@@ -321,9 +328,7 @@ class Protocol1DurableOutboxRepository:
     def close(self) -> None:
         """No persistent connection is held open; provided for repository lifecycle symmetry."""
 
-    def enqueue(self, entry: NewDurableOutboxEntry) -> DurableOutboxEntry:
-        """Persist a newly signed outbox entry before any publish attempt."""
-
+    def _insert_entry_on_conn(self, conn: Any, entry: NewDurableOutboxEntry) -> DurableOutboxEntry:
         copy_fields = (
             entry.copy_message_id,
             entry.copy_subject,
@@ -344,91 +349,121 @@ class Protocol1DurableOutboxRepository:
             else json.dumps(dict(entry.copy_headers), sort_keys=True, separators=(",", ":"))
         )
 
-        with self._connect() as conn:
-            conn.begin_write()
-            conn.execute(
-                f"""INSERT INTO protocol1_durable_outbox (
-                    message_id,
-                    owner_scope,
-                    team_id,
-                    kind,
-                    task_id,
-                    root_task_id,
-                    correlation_json,
-                    primary_subject,
-                    primary_headers_json,
-                    primary_frame_text,
-                    primary_idempotency_key,
-                    primary_published_at_utc,
-                    copy_message_id,
-                    copy_subject,
-                    copy_headers_json,
-                    copy_frame_text,
-                    copy_idempotency_key,
-                    copy_published_at_utc,
-                    status,
-                    attempt_count,
-                    next_attempt_at_utc,
-                    created_at_utc,
-                    expires_at_utc,
-                    authority_expires_at_utc,
-                    effective_expires_at_utc,
-                    last_error_code,
-                    last_error,
-                    last_logged_reason,
-                    last_logged_at_utc,
-                    expired_at_utc,
-                    failure_reported_at_utc,
-                    report_attempt_count,
-                    next_report_at_utc,
-                    updated_at_utc
-                ) VALUES (
-                    {", ".join([p] * 34)}
-                )""",
-                (
-                    entry.message_id,
-                    entry.owner_scope,
-                    entry.team_id,
-                    entry.kind,
-                    entry.task_id,
-                    entry.root_task_id,
-                    json.dumps(correlation_dict, sort_keys=True, separators=(",", ":")),
-                    entry.primary_subject,
-                    primary_headers_json,
-                    entry.primary_frame_text,
-                    entry.primary_idempotency_key,
-                    None,
-                    entry.copy_message_id,
-                    entry.copy_subject,
-                    copy_headers_json,
-                    entry.copy_frame_text,
-                    entry.copy_idempotency_key,
-                    None,
-                    STATUS_PENDING,
-                    0,
-                    created_text,
-                    created_text,
-                    _iso_utc(entry.expires_at_utc),
-                    _opt_iso(entry.authority_expires_at_utc),
-                    _iso_utc(entry.effective_expires_at_utc),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    0,
-                    None,
-                    created_text,
-                ),
-            )
-            row = conn.execute(
-                f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
-                (entry.message_id,),
-            ).fetchone()
-            conn.commit()
+        conn.execute(
+            f"""INSERT INTO protocol1_durable_outbox (
+                message_id,
+                owner_scope,
+                team_id,
+                kind,
+                task_id,
+                root_task_id,
+                correlation_json,
+                primary_subject,
+                primary_headers_json,
+                primary_frame_text,
+                primary_idempotency_key,
+                primary_published_at_utc,
+                copy_message_id,
+                copy_subject,
+                copy_headers_json,
+                copy_frame_text,
+                copy_idempotency_key,
+                copy_published_at_utc,
+                status,
+                attempt_count,
+                next_attempt_at_utc,
+                created_at_utc,
+                expires_at_utc,
+                authority_expires_at_utc,
+                effective_expires_at_utc,
+                last_error_code,
+                last_error,
+                last_logged_reason,
+                last_logged_at_utc,
+                expired_at_utc,
+                failure_reported_at_utc,
+                report_attempt_count,
+                next_report_at_utc,
+                updated_at_utc
+            ) VALUES (
+                {", ".join([p] * 34)}
+            )""",
+            (
+                entry.message_id,
+                entry.owner_scope,
+                entry.team_id,
+                entry.kind,
+                entry.task_id,
+                entry.root_task_id,
+                json.dumps(correlation_dict, sort_keys=True, separators=(",", ":")),
+                entry.primary_subject,
+                primary_headers_json,
+                entry.primary_frame_text,
+                entry.primary_idempotency_key,
+                None,
+                entry.copy_message_id,
+                entry.copy_subject,
+                copy_headers_json,
+                entry.copy_frame_text,
+                entry.copy_idempotency_key,
+                None,
+                STATUS_PENDING,
+                0,
+                created_text,
+                created_text,
+                _iso_utc(entry.expires_at_utc),
+                _opt_iso(entry.authority_expires_at_utc),
+                _iso_utc(entry.effective_expires_at_utc),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0,
+                None,
+                created_text,
+            ),
+        )
+        row = conn.execute(
+            f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
+            (entry.message_id,),
+        ).fetchone()
         assert row is not None
         return _row_to_entry(row)
+
+    def enqueue(self, entry: NewDurableOutboxEntry) -> DurableOutboxEntry:
+        """Persist a newly signed outbox entry before any publish attempt."""
+
+        with self._connect() as conn:
+            conn.begin_write()
+            stored = self._insert_entry_on_conn(conn, entry)
+            conn.commit()
+        return stored
+
+    def enqueue_with_replay(
+        self,
+        entry: NewDurableOutboxEntry,
+        admission: ReplayAdmission,
+    ) -> tuple[ReplayStatus, Optional[DurableOutboxEntry]]:
+        """Atomically record ``admission`` and persist ``entry`` in one transaction (C24).
+
+        When ``admission`` is already present as a duplicate or conflict, no outbox row is
+        written and ``None`` is returned alongside the ``ReplayStatus`` so a refusal retry
+        cannot emit a second ``delivery.refused`` frame.
+        """
+
+        stored: Optional[DurableOutboxEntry] = None
+
+        def _apply(conn: Any) -> None:
+            nonlocal stored
+            stored = self._insert_entry_on_conn(conn, entry)
+
+        with self._connect() as conn:
+            conn.begin_write()
+            status = admit_once(conn, self.dialect, admission, _apply)
+            conn.commit()
+        return status, stored
 
     def get(self, message_id: str) -> Optional[DurableOutboxEntry]:
         """Load one outbox entry by primary ``message_id``, or ``None`` if absent."""

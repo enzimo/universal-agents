@@ -167,6 +167,7 @@ class TranscriptRequestRecord:
     run_state: str | None = None
     # Guidance for the running request, held until that request confirms it.
     held_guidance: HeldGuidanceRecord | None = None
+    original_message_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -365,6 +366,7 @@ class GatewayTranscriptService:
                     owner_canonical_user_id=owner,
                     active_task_id=request_record.active_task_id,
                     run_state=request_record.run_state,
+                    original_message_id=request_record.original_message_id,
                 )
                 if request_record.held_guidance is not None:
                     unit_of_work.request.hold_guidance(request_record.held_guidance)

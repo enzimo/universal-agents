@@ -65,6 +65,9 @@ class RequestRecord:
     # request, later the task a manager reply names.
     active_task_id: str | None = None
     run_state: str | None = None
+    # Channel message id that originated this request, kept on the gateway so
+    # protocol 1 replies can quote/reply-to it without sending chat ids to agents.
+    original_message_id: str | None = None
 
     def matches_task(self, task_id: str | None) -> bool:
         """A tracked chat request changes only for its admitted task.

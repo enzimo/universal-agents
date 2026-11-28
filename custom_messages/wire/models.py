@@ -663,6 +663,7 @@ class WorkContext(WireModel):
     delivery_ref: Union[DeliveryRef, MISSING] = Field(default=MISSING)
     delivery_mode: Union[Literal['interactive', 'cron', 'deferred', 'heartbeat', 'memory_review', 'internal_improvement', 'knowledge_curation'], MISSING] = Field(default=MISSING)
     started_on_purpose: Union[bool, MISSING] = Field(default=MISSING)
+    parallel_thread: Union[bool, MISSING] = Field(default=MISSING)
     topology: Literal['hub_and_spoke', 'same_type_peers', 'all_peers', 'nested']
     intent: Union[WorkContextIntent, MISSING] = Field(default=MISSING)
     root_request: Union[BlobRef, MISSING] = Field(default=MISSING)

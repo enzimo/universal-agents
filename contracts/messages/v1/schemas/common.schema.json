@@ -1964,6 +1964,10 @@
         "started_on_purpose": {
           "type": "boolean"
         },
+        "parallel_thread": {
+          "description": "The person started this thread with Web Chat's Run concurrently switch, so the team lead may run it in its own lane beside its other work. Scheduling only; it grants nothing.",
+          "type": "boolean"
+        },
         "topology": {
           "type": "string",
           "enum": [

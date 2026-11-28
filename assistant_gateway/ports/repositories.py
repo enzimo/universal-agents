@@ -265,6 +265,7 @@ class RequestRepository(Protocol):
         owner_canonical_user_id: str | None = None,
         active_task_id: str | None = None,
         run_state: str | None = None,
+        original_message_id: str | None = None,
     ) -> None:
         """Insert or update a request row.
 
@@ -275,6 +276,8 @@ class RequestRepository(Protocol):
         """
 
     def get_request(self, correlation_id: str) -> RequestRecord | None: ...
+
+    def get_request_by_task_id(self, active_task_id: str) -> RequestRecord | None: ...
 
     def get_running_request(
         self,
