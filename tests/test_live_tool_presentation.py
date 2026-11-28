@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -72,9 +73,37 @@ class LiveTask:
     prompt: str
     required: tuple[Required, ...]
     answer_has: tuple[str, ...] = ()
+    forbidden: tuple[str, ...] = ()
+    # Optional (tool_name, json_field) pairs whose returned values from a succeeded call must appear in the answer.
+    answer_has_tool_fields: tuple[tuple[str, str], ...] = ()
     seed: Callable[[Any], None] | None = None
     # Extra skill folders the team lead gets (custom_agents.strands_team.build_standard_skill_directories).
     skill_directories: tuple[str, ...] = ()
+
+
+def _seed_quiet_hours_disabled(agent: Any) -> None:
+    """Write a minimal instance_config.yaml with delivery.quiet_hours.enabled = false (C07).
+
+    ``delivery.quiet_hours.enabled`` defaults to ``true``; seeding ``false`` makes staging
+    ``true`` a real change rather than a no-op.
+    """
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    instance_root = Path(agent.instance_root)
+    config = GatewayInstanceConfig.create(
+        instance_name="live",
+        instance_root=str(instance_root),
+        team_id=str(agent.team_id),
+        timezone="America/Chicago",
+        quiet_hours_enabled=False,
+    )
+    config_path = config.save(instance_root / "instance_config.yaml")
+    agent.instance_config_path = str(config_path)
+
+
+def _is_true_input(value: Any) -> bool:
+    return value is True or str(value or "").strip().lower() == "true"
 
 
 TASKS = (
@@ -126,6 +155,24 @@ TASKS = (
         answer_has=("delivery.quiet_hours.enabled",),
         skill_directories=(str(TEST_SKILLS),),
     ),
+    LiveTask(
+        # Exercises guidance moved from team_architect.md into the bundled team-settings-and-channels skill:
+        # stage a single-setting change without applying it and report the staged plan's change id and restart impact.
+        "stage_quiet_hours_setting",
+        "Stage a runtime settings change for the team to turn proactive delivery quiet hours on "
+        "(delivery.quiet_hours.enabled = true), without applying it yet. Report the staged plan's exact change_id "
+        "and its restart impact.",
+        (
+            Required(
+                "plan_runtime_setting_change",
+                lambda inputs: inputs.get("path") == "delivery.quiet_hours.enabled"
+                and _is_true_input(inputs.get("value")),
+            ),
+        ),
+        forbidden=("apply_change",),
+        answer_has_tool_fields=(("plan_runtime_setting_change", "change_id"),),
+        seed=_seed_quiet_hours_disabled,
+    ),
 )
 
 
@@ -169,6 +216,7 @@ class Watch(HookProvider):
             "tool": resolved.name or str(event.tool_use.get("name") or ""),
             "input": resolved.inputs,
             "ok": ok,
+            "result_json": _result_json(result) if ok else None,
             "via_call_tool": via_call_tool,
             # What a failed call said and was given, kept short, to explain failures in the report.
             "sample": "" if ok else json.dumps({"input": event.tool_use.get("input"), "result": result.get("content")}, default=str)[:700],
@@ -187,7 +235,34 @@ def call_counts(calls: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
-def _call_ok(result: dict) -> bool:
+def activated_skills(calls: list[dict[str, Any]]) -> list[str]:
+    """Skill names successfully opened through the ``skills`` tool during a run, in order without duplicates."""
+
+    seen: list[str] = []
+    for call in calls:
+        if call["tool"] != "skills" or not call["ok"]:
+            continue
+        name = str((call.get("input") or {}).get("skill_name") or "").strip()
+        if name and name not in seen:
+            seen.append(name)
+    return seen
+
+
+def _result_json(result: Mapping[str, Any]) -> dict[str, Any] | None:
+    for block in result.get("content", []):
+        text = block.get("text") if isinstance(block, dict) else None
+        if not text:
+            continue
+        try:
+            value = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def _call_ok(result: Mapping[str, Any]) -> bool:
     """A call succeeded: success status and no error or refusal in its JSON answer."""
 
     if result.get("status") != "success":
@@ -313,8 +388,29 @@ def _succeeded(task: LiveTask, calls: list[dict[str, Any]], answer: str, model_i
         need.tool for need in task.required
         if not any(call["tool"] == need.tool and call["ok"] and need.where(call["input"]) for call in calls)
     ]
-    absent = [text for text in (item.replace("{model_id}", model_id) for item in task.answer_has) if text.lower() not in answer.lower()]
-    return not missing and not absent, [*(f"call:{name}" for name in missing), *(f"answer:{text}" for text in absent)]
+    forbidden_hit = [
+        tool for tool in task.forbidden if any(call["tool"] == tool for call in calls)
+    ]
+    absent = [
+        text
+        for text in (item.replace("{model_id}", model_id) for item in task.answer_has)
+        if text.lower() not in answer.lower()
+    ]
+    for tool_name, field in task.answer_has_tool_fields:
+        matched_values = [
+            str((call.get("result_json") or {}).get(field) or "").strip()
+            for call in calls
+            if call["tool"] == tool_name and call["ok"] and isinstance(call.get("result_json"), dict)
+        ]
+        matched_values = [val for val in matched_values if val]
+        if matched_values and not any(val.lower() in answer.lower() for val in matched_values):
+            absent.append(matched_values[-1])
+    misses = [
+        *(f"call:{name}" for name in missing),
+        *(f"forbidden:{name}" for name in forbidden_hit),
+        *(f"answer:{text}" for text in absent),
+    ]
+    return not misses, misses
 
 
 def _models() -> list[str]:
@@ -366,6 +462,7 @@ def test_live_tool_presentation_comparison(tmp_path, monkeypatch, presentation: 
                         "model_calls": len(watch.request_sizes),
                         "first_request_tools": watch.request_sizes[0] if watch.request_sizes else None,
                         "tools": [call["tool"] for call in watch.calls],
+                        "skills_activated": activated_skills(watch.calls),
                         "script_calls": sum(1 for call in watch.calls if call["from_script"]),
                         **call_counts(watch.calls),
                         "failed_calls": sum(1 for call in watch.calls if not call["ok"]),

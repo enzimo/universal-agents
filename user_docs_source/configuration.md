@@ -197,36 +197,51 @@ must name `memory`. These lists cannot select individual actions; use
 [access blocks](permissions.md) for operation-specific restrictions. MCP server
 tools are not filtered by these lists and their names are refused.
 
-## How agents' tools are shown (experiment)
+## How agents' tools are shown
 
-`agent.tool_presentation` decides how the model sees an agent's tools. It is an
-experiment setting while its effect is measured:
+`agent.tool_presentation` decides how the model sees an agent's tools:
 
-- `full_definitions` (default): every tool the agent holds is sent with its full
-  definition, except the groups that load on request.
-- `index`: only a small core keeps full definitions (messages to the person,
-  files, finding and calling tools, asking for access, the plan and the task
-  queue). Every other tool the agent holds is listed in one line in its
-  instructions, with its required inputs and a count of its optional ones
-  (`describe_tools` gives the optional inputs and their allowed values), and
-  the agent can call any listed
-  function in one step through `call_tool(name, inputs)` without loading its
-  group first. Tools already in the agent's tool list and MCP server tools are
-  still called directly; MCP server tools load on their own before the agent's
-  next model call once it has access, and `use_tools` loads a group's full
-  definitions when the agent wants them.
-- `index_and_scripts`: like `index`, and agents may also run a short script that
-  chains read-only tool lookups in one step. The script runs in the code
-  sandbox with no files and no network, so this needs the sandbox on.
+- `index_and_scripts` (default): only a small core keeps full tool definitions
+  (messages to the person, files, finding and calling tools, asking for access,
+  the plan, the task queue, and a few frequently needed catalog functions marked
+  `always_shown` in `ua_definitions/access/tools/functions.yaml`, such as
+  `memory`, `get_known_agents`, and `get_available_agent_types`). Every other
+  tool the agent holds is listed in one line in its instructions with its
+  required inputs, key optional inputs marked in the catalog (`key_inputs`), and
+  a count of its remaining optional inputs (`describe_tools` returns the full
+  schema). The agent calls any indexed function in one step through
+  `call_tool(name, inputs)` or directly by name without loading its group first
+  and without counting against `max_tools_per_request`. Agents may also run a
+  short Python script (`run_tool_script`) that chains read-only tool lookups in
+  one step; the script runs in the code sandbox with no files and no network, so
+  this needs the sandbox on. Tools already in the agent's tool list and MCP
+  server tools are still called directly; MCP server tools load on their own
+  before the agent's next model call once it has access, and `use_tools` loads a
+  group's full definitions when the agent wants them.
+- `index`: the same core and one-line tool index as `index_and_scripts`, without
+  `run_tool_script`.
+- `full_definitions`: every tool the agent holds is sent with its full
+  definition, except the catalog's `on_request` groups, which wait for
+  `use_tools` or a skill activation.
 
-Measured first-request tool context per role (`scripts/measure_tool_context.py`,
-`o200k_base` tokens):
+Measured first-request system prompt size per role
+(`scripts/measure_tool_context.py`, `o200k_base` tokens, including each role's
+bundled skills menu):
 
-| Role | `full_definitions` | `index` | `index_and_scripts` |
+| Role | Representative agent | System prompt | Change vs pre-adoption `release/0.10` |
+| --- | --- | ---: | ---: |
+| `worker` | `WebResearchAgent` | 4,689 tokens (22,203 chars; 749 skills menu) | -48.2% tokens |
+| `team_lead` | `TeamArchitect` | 9,285 tokens (44,558 chars; 1,213 skills menu) | -52.0% tokens |
+| `system` | `InternalImprovementAgent` | 6,020 tokens (28,890 chars; 749 skills menu) | -42.1% tokens |
+
+Measured first-request tool context and combined first-request total per role
+(`scripts/measure_tool_context.py`, `o200k_base` tokens):
+
+| Role | `full_definitions` | `index` | `index_and_scripts` (default) |
 | --- | ---: | ---: | ---: |
-| `worker` | 11,665 tokens (47 shown) | 4,421 tokens (20 shown, 28 indexed) | 4,779 tokens (21 shown, 28 indexed) |
-| `team_lead` | 18,641 tokens (77 shown) | 8,382 tokens (31 shown, 92 indexed) | 8,863 tokens (32 shown, 92 indexed) |
-| `system` | 15,135 tokens (57 shown) | 4,773 tokens (20 shown, 38 indexed) | 5,166 tokens (21 shown, 38 indexed) |
+| `worker` | 12,096 tool tokens (48 shown; 16,785 total) | 4,602 tool+index tokens (20 shown, 29 indexed; 9,291 total) | 4,960 tool+index tokens (21 shown, 29 indexed; 9,649 total) |
+| `team_lead` | 19,072 tool + 585 loadable tokens (78 shown; 28,942 total) | 8,401 tool+index tokens (26 shown, 98 indexed; 17,686 total) | 8,885 tool+index tokens (27 shown, 98 indexed; 18,170 total) |
+| `system` | 15,566 tool tokens (58 shown; 21,586 total) | 5,841 tool+index tokens (21 shown, 38 indexed; 11,861 total) | 6,228 tool+index tokens (22 shown, 38 indexed; 12,248 total) |
 
 Skills that name the tool groups they use (`ua-tools`, see [Skills](skills.md))
 work in every setting. With `full_definitions`, activating such a skill loads
@@ -236,7 +251,8 @@ their functions; the skill result tells the agent to call them through
 `call_tool`.
 
 Access does not change with this setting: every tool call is still checked,
-including calls made through `call_tool`.
+including calls made through `call_tool`, direct calls to indexed functions, and
+calls made inside `run_tool_script`.
 
 ## Instance Folders
 

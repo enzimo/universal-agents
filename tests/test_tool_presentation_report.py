@@ -18,7 +18,15 @@ from strands import Skill
 
 from custom_agents.tool_loading import declared_skill_tool_ids
 from scripts.summarize_tool_presentation_report import COUNTED, main, summarize
-from tests.test_live_tool_presentation import CEDAR_BINARY, TASKS, TEST_SKILLS, Watch, call_counts
+from tests.test_live_tool_presentation import (
+    CEDAR_BINARY,
+    TASKS,
+    TEST_SKILLS,
+    Watch,
+    _succeeded,
+    activated_skills,
+    call_counts,
+)
 
 SUCCESS = {"status": "success", "content": [{"text": "{}"}]}
 
@@ -97,3 +105,134 @@ def test_the_skill_tasks_function_returns_real_data_in_the_harness_team_lead(tmp
 
     assert decision is not None and decision.allowed
     assert "delivery.quiet_hours.enabled" in paths
+
+
+def test_the_summary_compares_input_tokens_against_a_baseline_report(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    baseline_rows = [
+        {"model": "m1", "presentation": "full_definitions", "task": "a", "success": True, "inputTokens": 2000, "outputTokens": 10},
+        {"model": "m1", "presentation": "full_definitions", "task": "b", "success": True, "inputTokens": 2000, "outputTokens": 10},
+        # Non-full_definitions rows in the baseline file must not affect the baseline mean.
+        {"model": "m1", "presentation": "index_and_scripts", "task": "a", "success": True, "inputTokens": 100, "outputTokens": 10},
+        {"model": "m2", "presentation": "index", "task": "a", "success": True, "inputTokens": 1000, "outputTokens": 10},
+    ]
+    report_rows = [
+        {"model": "m1", "presentation": "full_definitions", "task": "a", "success": True, "inputTokens": 1500, "outputTokens": 10},
+        {"model": "m1", "presentation": "index_and_scripts", "task": "a", "success": True, "inputTokens": 1000, "outputTokens": 12},
+        {"model": "m2", "presentation": "index_and_scripts", "task": "a", "success": True, "inputTokens": 900, "outputTokens": 9},
+    ]
+
+    summary = summarize(report_rows, baseline_rows=baseline_rows)
+    by_key = {(row["model"], row["presentation"]): row for row in summary}
+
+    assert by_key[("m1", "full_definitions")]["input_vs_full"] == "+0%"
+    assert by_key[("m1", "full_definitions")]["input_vs_baseline"] == "-25%"
+    assert by_key[("m1", "index_and_scripts")]["input_vs_full"] == "-33%"
+    assert by_key[("m1", "index_and_scripts")]["input_vs_baseline"] == "-50%"
+    assert by_key[("m2", "index_and_scripts")]["input_vs_full"] == "n/a"
+    assert by_key[("m2", "index_and_scripts")]["input_vs_baseline"] == "n/a"
+
+    baseline = tmp_path / "baseline.jsonl"
+    report = tmp_path / "report.jsonl"
+    baseline.write_text("\n".join(json.dumps(row) for row in baseline_rows), encoding="utf-8")
+    report.write_text("\n".join(json.dumps(row) for row in report_rows), encoding="utf-8")
+
+    assert main(["summarize", str(report), "--baseline", str(baseline), "--markdown"]) == 0
+    md_out = capsys.readouterr().out
+    assert "| input_tokens | input_vs_full | input_vs_baseline |" in md_out
+    assert "| -33% | -50% |" in md_out
+    assert "| n/a | n/a |" in md_out
+
+    assert main(["summarize", str(report), "--baseline", str(baseline)]) == 0
+    plain_out = capsys.readouterr().out
+    assert "input_vs_baseline=-50%" in plain_out
+    assert "input_vs_baseline=n/a" in plain_out
+
+    assert main(["summarize", str(report), "--baseline", str(tmp_path / "missing.jsonl")]) == 2
+
+
+def test_moved_guidance_task_checks_staged_plan_forbids_apply_and_tracks_skill_activation() -> None:
+    [task] = [item for item in TASKS if item.task_id == "stage_quiet_hours_setting"]
+    assert task.seed is not None
+    assert "apply_change" in task.forbidden
+
+    watch = Watch()
+    run_tool(
+        watch,
+        {"toolUseId": "s1", "name": "skills", "input": {"skill_name": "team-settings-and-channels"}},
+        {"toolUseId": "s1", "name": "skills", "input": {"skill_name": "team-settings-and-channels"}},
+    )
+    run_tool(
+        watch,
+        {
+            "toolUseId": "p1",
+            "name": "plan_runtime_setting_change",
+            "input": {"path": "delivery.quiet_hours.enabled", "value": True, "reason": "Enable quiet hours"},
+        },
+        {
+            "toolUseId": "p1",
+            "name": "plan_runtime_setting_change",
+            "input": {"path": "delivery.quiet_hours.enabled", "value": True, "reason": "Enable quiet hours"},
+        },
+        result={"status": "success", "content": [{"text": json.dumps({"change_id": "set_abc123", "requires_restart": True})}]},
+    )
+
+    assert activated_skills(watch.calls) == ["team-settings-and-channels"]
+    ok, misses = _succeeded(task, watch.calls, "Staged plan set_abc123; requires gateway restart.", "model")
+    assert ok and misses == []
+
+    # Missing the staged change id in the answer fails.
+    ok_missing_id, misses_id = _succeeded(task, watch.calls, "Staged the change; restart needed.", "model")
+    assert not ok_missing_id and misses_id == ["answer:set_abc123"]
+
+    # Calling apply_change violates the forbidden rule even when staging succeeded.
+    run_tool(
+        watch,
+        {"toolUseId": "a1", "name": "apply_change", "input": {"change_id": "set_abc123", "reason": "apply"}},
+        {"toolUseId": "a1", "name": "apply_change", "input": {"change_id": "set_abc123", "reason": "apply"}},
+    )
+    ok_applied, misses_applied = _succeeded(task, watch.calls, "Applied set_abc123.", "model")
+    assert not ok_applied and misses_applied == ["forbidden:apply_change"]
+
+
+@pytest.mark.skipif(not CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+def test_moved_guidance_task_stages_a_real_quiet_hours_change_in_the_harness_team_lead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tests.test_live_tool_presentation as live
+    from custom_agents import access_runtime
+    from custom_tools.tool_lookup import trusted_tools
+    from tests.test_call_tool import ScriptedStepsModel
+
+    [task] = [item for item in TASKS if item.task_id == "stage_quiet_hours_setting"]
+    assert task.seed is not None
+
+    monkeypatch.setattr(live, "_settings", lambda: ("http://127.0.0.1:9", {"LITELLM_API_KEY": "unused"}))
+    with patch("custom_agents.strands_model_factory.build_strands_model", return_value=ScriptedStepsModel([])):
+        agent, _watch = live.team_lead(tmp_path, monkeypatch, "openai/unused", "index_and_scripts")
+    try:
+        task.seed(agent)
+        decision = access_runtime.decide_call(
+            agent,
+            "plan_runtime_setting_change",
+            {"path": "delivery.quiet_hours.enabled", "value": True, "reason": "Enable quiet hours"},
+        )
+        staged = json.loads(
+            trusted_tools()["plan_runtime_setting_change"](
+                "delivery.quiet_hours.enabled",
+                True,
+                "Enable quiet hours",
+            )
+        )
+    finally:
+        access_runtime._runtime_access.cache_clear()
+
+    assert decision is not None and decision.allowed
+    assert "error" not in staged, staged
+    assert str(staged.get("change_id") or "").strip()
+    assert staged["requires_restart"] is True
+    [change] = staged["changes"]
+    assert change["path"] == "delivery.quiet_hours.enabled"
+    assert change["previous_value"] is False
+    assert change["value"] is True
