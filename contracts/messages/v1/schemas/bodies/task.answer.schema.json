@@ -18,6 +18,14 @@
       "description": "The answer as a text file in the object store, when it is longer than text allows.",
       "$ref": "../common.schema.json#/$defs/blob_ref"
     },
+    "attachments": {
+      "description": "Files sent with the answer, held in the object store.",
+      "type": "array",
+      "items": {
+        "$ref": "../common.schema.json#/$defs/attachment"
+      },
+      "maxItems": 20
+    },
     "selected_choice_ids": {
       "type": "array",
       "items": {

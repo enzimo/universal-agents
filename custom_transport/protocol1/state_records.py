@@ -22,7 +22,7 @@ import json
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Optional
+from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Optional
 
 from nats.js.errors import BadRequestError, KeyNotFoundError, KeyWrongLastSequenceError
 
@@ -274,3 +274,21 @@ class StateRecords:
                         caught_up.set()  # the end of the first values
                     continue
                 yield change.key, (change.value or None)
+
+    async def watch_revisions(
+        self,
+        record: str,
+        keys: str = ">",
+        *,
+        team: Optional[str] = None,
+        caught_up: Optional[asyncio.Event] = None,
+    ) -> AsyncGenerator[tuple[str, int, Optional[bytes]], None]:
+        """Each change under ``keys`` as ``(key, revision, raw record)`` (CR-1 revision tracking)."""
+
+        async with aclosing(watch_keys(self._js, self._bucket_name(record, team=team), keys)) as changes:
+            async for change in changes:
+                if change is None:
+                    if caught_up is not None:
+                        caught_up.set()  # the end of the first values
+                    continue
+                yield change.key, change.revision, (change.value or None)

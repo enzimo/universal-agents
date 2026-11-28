@@ -137,6 +137,7 @@ class GatewayPersonRecordsDeleted:
     transcript_messages: int
     sign_ins: int
     attachment_paths: tuple[str, ...] = ()
+    session_keys: tuple[str, ...] = ()
 
 
 class TeamRoleHolderRequired(ValueError):

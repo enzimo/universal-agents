@@ -57,6 +57,10 @@ MIN_QUEUE_BYTES = MIB
 # The largest message a protocol 1 work stream stores: a full-size frame with its headers
 # (every stream's max_message_bytes in the contract; checked by the same test).
 MAX_QUEUE_MESSAGE_BYTES = 263_168
+# Extra JetStream per-message storage overhead (subject, metadata, record framing) counted
+# against a stream's max_bytes limit on nats-server 2.15 (~84 bytes measured; 128 bytes gives
+# margin so the partition floor holds five full senders' worth of full-size messages, EA-1).
+QUEUE_MESSAGE_STORAGE_OVERHEAD_BYTES = 128
 # How many senders at the per-subject cap (transport.queues.max_messages_per_subject) a
 # partition stream keeps room beside. The stored subject names the sender, so each running
 # host that may send to an agent's queues is a sender of its own: every gateway, worker host

@@ -933,6 +933,9 @@ class GatewayStateStore:
             canonical_user_id, now_utc=now_utc
         )
 
+    def list_person_session_keys(self, canonical_user_id: str) -> tuple[str, ...]:
+        return self._repository.list_person_session_keys(canonical_user_id)
+
     def forget_person_records(self, canonical_user_id: str) -> GatewayPersonRecordsDeleted:
         return self._repository.forget_person_records(canonical_user_id)
 

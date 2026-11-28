@@ -250,8 +250,14 @@ async def _delete_person_team_data(
     person_ref = await asyncio.to_thread(people_directory(agent).person_ref, person_id)
     if not person_ref:
         return
+    store = departure_store(agent)
+    hold = await asyncio.to_thread(store.hold_of, str(agent.team_id), person_id)
+    pending_delivery_refs = hold.pending_delivery_refs if hold is not None else ()
     try:
-        reply = await host.delete_person_data(person_ref)
+        if pending_delivery_refs:
+            reply = await host.delete_person_data(person_ref, delivery_refs=pending_delivery_refs)
+        else:
+            reply = await host.delete_person_data(person_ref)
     except AgentUnreachable as exc:
         logger.info(
             "Deferred departed-person team data deletion because the lead host is not ready yet; "
@@ -277,6 +283,8 @@ async def _delete_person_team_data(
         )
         return
     reply_outcome = reply.get("outcome") if isinstance(reply, dict) else None
+    if reply_outcome in {"ok", "retry_later"} and pending_delivery_refs:
+        await asyncio.to_thread(store.clear_pending_delivery_refs, str(agent.team_id), person_id)
     if reply_outcome == "retry_later":
         logger.info(
             "Departed-person dead-letter scan is continuing in the background on team services. "

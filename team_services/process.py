@@ -446,6 +446,8 @@ def team_operations(
             live_fn=lambda: host.live,
             people=people,
             blobs=blob_service,
+            access_repository=access_repo,
+            clock=clock,
             logger=_LOGGER,
         )
         families.append(

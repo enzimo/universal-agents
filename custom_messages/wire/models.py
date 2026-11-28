@@ -8184,6 +8184,7 @@ class TaskAnswerBody(WireModel):
     task_id: RecordId
     text: Union[LongText, MISSING] = Field(default=MISSING)
     text_file: Union[BlobRef, MISSING] = Field(default=MISSING)
+    attachments: Union[Annotated[list[Attachment], Field(max_length=20)], MISSING] = Field(default=MISSING)
     selected_choice_ids: Union[Annotated[list[Annotated[str, StringConstraints(pattern='^[a-z0-9_-]{1,64}$')]], Field(max_length=20)], MISSING] = Field(default=MISSING)
     decision: Union[Literal['resume', 'partial', 'cancel', 'retry', 'retry_in_5_minutes', 'retry_in_10_minutes'], MISSING] = Field(default=MISSING)
     replied_message: Union[RepliedMessage, MISSING] = Field(default=MISSING)
@@ -8860,6 +8861,7 @@ class TeamDeletePersonDataBody(WireModel):
 
     request_id: RecordId
     person: PersonRef
+    delivery_refs: Union[Annotated[list[DeliveryRef], Field(max_length=1000)], MISSING] = Field(default=MISSING)
 
 
 class TeamDeletePersonDataReplyOk(WireModel):

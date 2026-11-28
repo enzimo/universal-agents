@@ -70,7 +70,7 @@ import json
 import logging
 import re
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Collection, Optional
 
 from nats.errors import BadSubscriptionError, ConnectionClosedError, ConnectionDrainingError
@@ -141,10 +141,13 @@ class KeyChange:
     """One key's change: its value, or ``None`` when the key was deleted or purged.
 
     A headers-only read (a listing) gives ``b""`` as the value of a key that holds one.
+    ``revision`` carries the JetStream stream sequence (KV revision) when available, excluded
+    from equality so callers comparing ``KeyChange(key, value)`` keep working unchanged.
     """
 
     key: str
     value: Optional[bytes]
+    revision: int = field(default=0, compare=False)
 
 
 async def watch_keys(js: Any, bucket: str, keys: str = ">", *,
@@ -296,9 +299,19 @@ async def _still_held(js: Any, bucket: str, subject: str, awaited: set[str]) -> 
     return held
 
 
+def _message_revision(message: Any) -> int:
+    try:
+        meta = message.metadata
+    except Exception:
+        return 0
+    seq = getattr(getattr(meta, "sequence", None), "stream", None)
+    return int(seq) if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0 else 0
+
+
 def _change(bucket: str, key: str, message: Any) -> Optional[KeyChange]:
     """The change a message carries; ``None`` (logged) for a server marker this module does not know."""
 
+    revision = _message_revision(message)
     headers = message.headers or {}
     operation = headers.get(KV_OP)
     if operation is None and KV_MARKER_REASON in headers:
@@ -307,10 +320,10 @@ def _change(bucket: str, key: str, message: Any) -> Optional[KeyChange]:
             _LOGGER.warning("A bucket message carries a marker reason this version does not know; it is skipped. "
                             "event=bucket_read_marker_unknown bucket=%s key=%s reason=%s", bucket, key, reason)
             return None
-        return KeyChange(key, None)
+        return KeyChange(key, None, revision=revision)
     if operation in _DELETIONS:
-        return KeyChange(key, None)
-    return KeyChange(key, message.data)
+        return KeyChange(key, None, revision=revision)
+    return KeyChange(key, message.data, revision=revision)
 
 
 async def _unsubscribe(subscription: Any) -> None:

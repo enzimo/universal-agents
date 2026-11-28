@@ -1921,7 +1921,33 @@ def _merge_targets(single: Optional[str], many: Collection[str]) -> frozenset[st
     return frozenset(items)
 
 
-def _protocol1_frame_names_person(doc: Mapping[str, Any], target_refs: frozenset[str]) -> bool:
+def _protocol1_frame_delivery_refs(doc: Mapping[str, Any]) -> frozenset[str]:
+    """Extract every protocol 1 or legacy ``delivery_ref`` field that addresses a person (F9)."""
+
+    found: set[str] = set()
+    for path in (
+        ("body", "delivery_ref"),
+        ("body", "recipient", "delivery_ref"),
+        ("body", "work", "delivery_ref"),
+        ("body", "state", "decider", "delivery_ref"),
+    ):
+        value = _nested_str(doc, *path)
+        if value is not None:
+            found.add(value)
+    for gw_path in _OLD_ENVELOPE_GATEWAY_CONTEXT_PATHS:
+        value = _nested_str(doc, *gw_path, "delivery_ref")
+        if value is not None:
+            found.add(value)
+    return frozenset(found)
+
+
+def _protocol1_frame_names_person(
+    doc: Mapping[str, Any],
+    target_refs: frozenset[str],
+    target_delivery_refs: frozenset[str] = frozenset(),
+) -> bool:
+    if target_delivery_refs and (_protocol1_frame_delivery_refs(doc) & target_delivery_refs):
+        return True
     if not target_refs:
         return False
     if _nested_str(doc, "authority", "person") in target_refs:
@@ -1941,11 +1967,14 @@ _CLOSED_LEGACY_PERSON_ID_FIELDS: Final[tuple[str, ...]] = ("canonical_user_id", 
 
 
 def _unparsable_copy_names_person(
-    data: bytes, target_refs: frozenset[str], target_ids: frozenset[str]
+    data: bytes,
+    target_refs: frozenset[str],
+    target_ids: frozenset[str],
+    target_delivery_refs: frozenset[str] = frozenset(),
 ) -> bool:
-    """Fallback matcher when raw bytes fail JSON parsing (truncated, deeply nested, or malformed, F4/EA-3).
+    """Fallback matcher when raw bytes fail JSON parsing (truncated, deeply nested, or malformed, F4/EA-3/F9).
 
-    - ``person_ref`` values (opaque 128-bit random identifiers) are matched by substring.
+    - ``person_ref`` and ``delivery_ref`` values (opaque high-entropy identifiers) are matched by substring.
     - ``person_id`` values are matched ONLY field-anchored against the closed set of legacy
       envelope person-id field names (``canonical_user_id``, ``person_id``), never as bare text.
     """
@@ -1954,6 +1983,8 @@ def _unparsable_copy_names_person(
         return False
     text = data.decode("utf-8", errors="replace")
     if target_refs and any(ref in text for ref in target_refs):
+        return True
+    if target_delivery_refs and any(ref in text for ref in target_delivery_refs):
         return True
     if not target_ids:
         return False
@@ -1977,6 +2008,8 @@ def raw_copy_names_person(
     person_id: Optional[str] = None,
     person_refs: Collection[str] = (),
     person_ids: Collection[str] = (),
+    delivery_ref: Optional[str] = None,
+    delivery_refs: Collection[str] = (),
 ) -> bool:
     """Whether raw copy ``data`` names any departing person (protocol 1 frame or legacy ``MessageEnvelope``).
 
@@ -1985,21 +2018,27 @@ def raw_copy_names_person(
       authority tokens (``gateway_context.task_context.person``,
       ``gateway_context.schedule_run.permit.person``): ``authority.person`` and any
       opaque ``person_ref`` value anywhere in the JSON document.
+    - Protocol 1 frames addressing a person only by ``delivery_ref`` (``task.result``,
+      ``task.question``, ``person.notify``, ``task.request``, ``access.review``) and legacy
+      ``gateway_context.delivery_ref`` (F9).
     - Legacy ``MessageEnvelope`` objects (``msg_meta`` / ``msg_content``): only the closed set of
       person-id fields documented in ``contracts/messages/v1/README.md`` ("People's content", C13).
-    - When JSON parsing fails (truncated, deeply nested, or corrupt bytes, F4/EA-3): matches
-      opaque ``person_ref`` tokens by substring and ``person_id`` values strictly field-anchored
-      over the closed legacy field names (``canonical_user_id``, ``person_id``).
+    - When JSON parsing fails (truncated, deeply nested, or corrupt bytes, F4/EA-3/F9): matches
+      opaque ``person_ref`` and ``delivery_ref`` tokens by substring and ``person_id`` values
+      strictly field-anchored over the closed legacy field names (``canonical_user_id``, ``person_id``).
     """
 
     target_refs = _merge_targets(person_ref, person_refs)
     target_ids = _merge_targets(person_id, person_ids)
-    if not target_refs and not target_ids:
+    target_delivery_refs = _merge_targets(delivery_ref, delivery_refs)
+    if not target_refs and not target_ids and not target_delivery_refs:
         return False
     doc = _safe_parse_json_object(data)
     if doc is None:
-        return _unparsable_copy_names_person(data, target_refs, target_ids)
-    return _protocol1_frame_names_person(doc, target_refs) or _legacy_envelope_names_person(doc, target_ids)
+        return _unparsable_copy_names_person(data, target_refs, target_ids, target_delivery_refs)
+    return _protocol1_frame_names_person(doc, target_refs, target_delivery_refs) or _legacy_envelope_names_person(
+        doc, target_ids
+    )
 
 
 def _first_matching_id(candidates: Sequence[Optional[str]], pattern: re.Pattern[str]) -> Optional[str]:

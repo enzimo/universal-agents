@@ -781,6 +781,8 @@ class GatewayStateRepository(
         now_utc: str,
     ) -> GatewayUserSignInRevocation: ...
 
+    def list_person_session_keys(self, canonical_user_id: str) -> tuple[str, ...]: ...
+
     def forget_person_records(self, canonical_user_id: str) -> GatewayPersonRecordsDeleted: ...
 
     def delete_history_records(
@@ -5220,21 +5222,41 @@ class _RelationalGatewayStateRepository:
         "gateway_user_appearance_preferences",
     )
 
+    _PERSON_SESSION_KEY_TABLES = (
+        "gateway_sessions",
+        "gateway_transcript_messages",
+        "gateway_attachments",
+        "gateway_scheduled_targets",
+    )
+
+    def _person_session_keys_in(self, conn: Any, canonical_user_id: str) -> tuple[str, ...]:
+        bind = self._dialect.bind
+        return tuple(
+            sorted(
+                {
+                    str(row[0])
+                    for table in self._PERSON_SESSION_KEY_TABLES
+                    for row in conn.execute(
+                        f"SELECT session_key FROM {table} WHERE owner_canonical_user_id = {bind}",
+                        (canonical_user_id,),
+                    ).fetchall()
+                    if row[0]
+                }
+            )
+        )
+
+    def list_person_session_keys(self, canonical_user_id: str) -> tuple[str, ...]:
+        """Return all distinct gateway session keys owned by ``canonical_user_id`` (sessions + scheduled targets, F9)."""
+
+        with self._connect() as conn:
+            return self._person_session_keys_in(conn, canonical_user_id)
+
     def forget_person_records(self, canonical_user_id: str) -> GatewayPersonRecordsDeleted:
         """Delete a removed person's chat sessions, transcripts, sign-ins and preferences in one transaction."""
 
         bind = self._dialect.bind
         with self._connect() as conn:
-            session_keys = sorted(
-                {
-                    str(row[0])
-                    for table in ("gateway_sessions", "gateway_transcript_messages", "gateway_attachments")
-                    for row in conn.execute(
-                        f"SELECT session_key FROM {table} WHERE owner_canonical_user_id = {bind}",
-                        (canonical_user_id,),
-                    ).fetchall()
-                }
-            )
+            session_keys = self._person_session_keys_in(conn, canonical_user_id)
             paths = tuple(
                 str(row[0])
                 for row in conn.execute(
@@ -5271,6 +5293,7 @@ class _RelationalGatewayStateRepository:
             transcript_messages=max(transcript, 0),
             sign_ins=sign_ins,
             attachment_paths=paths,
+            session_keys=session_keys,
         )
 
     # -- a person's history clean-up (assistant_gateway.history_cleanup) ----------------

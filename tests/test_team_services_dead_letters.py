@@ -1206,7 +1206,7 @@ async def test_c23_budgeted_raw_scan_resumes_across_passes_with_departed_set(tmp
     assert rep4.copies_scanned == 0 and rep4.budget_reached is False
     assert service._raw_scan_resume_seq is None
     assert service._departed_rewalk_targets is None
-    assert service._last_departed_targets == (frozenset({BOB_REF}), frozenset({BOB_ID}))
+    assert service._last_departed_targets == (frozenset({BOB_REF}), frozenset({BOB_ID}), frozenset())
 
     # Pass 5 with the unchanged departed set does NOT restart a full re-walk!
     nc.requests.clear()
@@ -1667,7 +1667,7 @@ async def test_c30_shared_authority_constant_people_snapshot_and_alias_warning(
     service = DeadLetterService(
         team_id=TEAM, live_fn=lambda: ts_live, access_repository=access, people=people, logger=test_logger
     )
-    refs, ids, by_id = service._people_directory_snapshot()
+    refs, ids, _delivery_refs, by_id = service._people_directory_snapshot()
     assert refs == frozenset({ALICE_REF})
     assert ids == frozenset({ALICE_ID})
     assert by_id[ADMIN_ID].display_name == "Admin"
@@ -1959,3 +1959,114 @@ async def test_f8_crit3_departure_scan_breaks_when_stored_seq_exceeds_last_seq(t
     assert reply.dlq_copies_kept == 0
     # Seq 2 was past the snapshot bound info.last_seq=1, so the scan broke without reading past its bound.
     assert 2 in nc.messages[dlq_stream]
+
+
+@pytest.mark.asyncio
+async def test_f9_delete_person_data_deletes_dr_only_copies_persists_for_watch_and_upkeep_and_prunes(
+    tmp_path: Path,
+) -> None:
+    """F9 / A1: delivery_refs delete task.result, task.question, and person.notify raw copies while keeping Bob's."""
+
+    access = AccessRepository(_storage(tmp_path, "f9_dlq.db"))
+    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, roles=("owner",)))
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
+    access.record_person(_person(BOB_ID, BOB_REF, PersonStanding.ACTIVE))
+    people = PeopleDirectory(access, TEAM)
+    nc = DlqFakeNatsConnection()
+    ts_live, worker_live = _make_hosts(nc)
+
+    alice_dr_chat = "dr_" + "A" * 43
+    alice_dr_sched = "dr_" + "C" * 43
+    bob_dr = "dr_" + "B" * 43
+    dlq_stream = dlq_stream_name(TEAM)
+
+    alice_result = json.dumps(
+        {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t1", "delivery_ref": alice_dr_chat}}
+    ).encode()
+    alice_question = json.dumps(
+        {"protocol": "1.0-pre", "kind": "task.question", "body": {"question_id": "q1", "delivery_ref": alice_dr_sched}}
+    ).encode()
+    alice_notify = json.dumps(
+        {
+            "protocol": "1.0-pre",
+            "kind": "person.notify",
+            "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": alice_dr_chat}},
+        }
+    ).encode()
+    bob_result = json.dumps(
+        {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t2", "delivery_ref": bob_dr}}
+    ).encode()
+
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "1" * 64), alice_result)
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "2" * 64), alice_question)
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "3" * 64), alice_notify)
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "4" * 64), bob_result)
+
+    now = [NOW]
+    departure = TeamPersonDepartureService(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        people=people,
+        access_repository=access,
+        clock=lambda: now[0],
+    )
+    dead_letters = DeadLetterService(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        access_repository=access,
+        people=people,
+        clock=lambda: now[0],
+    )
+    ops = TeamPersonDataOperations(dead_letters=dead_letters, departure=departure, people=people)
+
+    # Validate the wire body against the generated Pydantic contract model and call the handler.
+    from custom_messages.wire.kinds import KINDS
+
+    wire_body = {
+        "request_id": "req_f9_delete_1",
+        "person": ALICE_REF,
+        "delivery_refs": [alice_dr_chat, alice_dr_sched],
+    }
+    KINDS["team.delete_person_data"].body_model.validate_python(wire_body)
+    req_frame = _verified_command(
+        "team.delete_person_data",
+        wire_body,
+        roles=("gateway",),
+        actor_person_ref=ADMIN_REF,
+    )
+    reply = await ops.handle_delete_person_data(req_frame)
+    assert reply["outcome"] == "ok"
+    assert reply["dlq_copies_deleted"] == 3
+    assert reply["dlq_copies_kept"] == 1
+    assert set(nc.messages[dlq_stream].keys()) == {4}, "Alice's 3 dr_-only copies deleted; Bob's copy kept"
+
+    # A late-arriving dr_-only copy for Alice is caught by periodic upkeep using persisted delivery_refs.
+    seq_late_notify = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "5" * 64), alice_notify)
+    scan_report = await dead_letters.scan_raw_copies()
+    assert scan_report.departed_deleted == 1
+    assert seq_late_notify not in nc.messages[dlq_stream]
+
+    # A newly fetched notice in the notice watch also deletes Alice's dr_-only raw copy immediately.
+    set_aside_res, notice_delivery = await _emit_set_aside_into_dlq(
+        nc,
+        worker_live,
+        raw_bytes=alice_result,
+        reason="delivery_limit",
+        original_subject=f"ua.v1.{TEAM}.lead-1.work.edge.gateway",
+        original_stream=f"UA1_EDGE_WORK_{TEAM}",
+        original_seq=6,
+    )
+    reported = await dead_letters.process_delivered_notices([notice_delivery])
+    assert reported == 1
+    assert not any(
+        entry["subject"] == set_aside_res.raw_subject for entry in nc.messages[dlq_stream].values()
+    )
+
+    # Once Alice becomes ACTIVE again, maintain() prunes her persisted delivery_refs and stops matching her copies.
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE))
+    await dead_letters.maintain()
+    assert access.list_departed_delivery_refs(TEAM, person_id=ALICE_ID) == frozenset()
+    seq_after_restore = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "7" * 64), alice_result)
+    scan_after_restore = await dead_letters.scan_raw_copies()
+    assert scan_after_restore.departed_deleted == 0
+    assert seq_after_restore in nc.messages[dlq_stream]

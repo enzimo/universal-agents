@@ -1057,3 +1057,118 @@ def test_removal_deletes_the_persons_records_inside_one_task_operation(
 
     assert inside == [True]
     assert world.tasks.get_objective(ids["objective"]) is None
+
+
+def test_c01_f9_removed_computes_and_persists_delivery_refs_before_forget_and_retries_cleanly(world: World) -> None:
+    """C01 / F9: _removed() computes delivery_refs before forget() deletes sessions, persists them on
+    person_departures until team_services confirms, and deletes dr_-only copies on retry."""
+
+    from assistant_gateway.application.person_lifecycle import PersonTeamDataDeletionResult
+    from custom_transport.protocol1.dead_letters import raw_copy_names_person
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
+
+    drefs = DeliveryRefs(TEAM, b"test-delivery-ref-secret-key-32b")
+    chat_session_key = "telegram:chat-mia-1"
+    sched_session_key = "telegram:chat-mia-sched-2"
+    other_session_key = "telegram:chat-olive-1"
+
+    # Seed both a regular session and a scheduled target owned by Mia (with distinct session keys).
+    world.gateway.upsert_session(
+        session_key=chat_session_key,
+        channel_name="telegram",
+        user_id="tg_mia",
+        chat_id="chat-mia-1",
+        conversation_id="conv_mia_1",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=MIA,
+    )
+    world.gateway.upsert_scheduled_target(
+        scheduled_job_id="sched_mia_target_1",
+        session_key=sched_session_key,
+        conversation_id="conv_sched_mia_1",
+        owner_canonical_user_id=MIA,
+    )
+    world.gateway.upsert_session(
+        session_key=other_session_key,
+        channel_name="telegram",
+        user_id="tg_olive",
+        chat_id="chat-olive-1",
+        conversation_id="conv_olive_1",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=OLIVE,
+    )
+
+    expected_mia_refs = tuple(sorted({drefs.ref(chat_session_key), drefs.ref(sched_session_key)}))
+    olive_ref = drefs.ref(other_session_key)
+
+    # Simulated UA1_DLQ raw copies naming Mia/Olive ONLY by delivery_ref (no authority token or person_ref).
+    dlq_copies = {
+        "mia_result": json.dumps(
+            {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t1", "delivery_ref": drefs.ref(chat_session_key)}}
+        ).encode(),
+        "mia_question": json.dumps(
+            {"protocol": "1.0-pre", "kind": "task.question", "body": {"question_id": "q1", "delivery_ref": drefs.ref(sched_session_key)}}
+        ).encode(),
+        "mia_notify": json.dumps(
+            {"protocol": "1.0-pre", "kind": "person.notify", "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": drefs.ref(chat_session_key)}}}
+        ).encode(),
+        "olive_result": json.dumps(
+            {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t2", "delivery_ref": olive_ref}}
+        ).encode(),
+    }
+
+    calls: list[tuple[str, tuple[str, ...]]] = []
+    fail_first = {"should_fail": True}
+
+    class _FakeTeamData:
+        async def delete_person_data(
+            self, person_id: str, *, actor_person_id: str, delivery_refs: tuple[str, ...] = ()
+        ) -> PersonTeamDataDeletionResult:
+            calls.append((person_id, tuple(delivery_refs)))
+            if fail_first["should_fail"]:
+                fail_first["should_fail"] = False
+                return PersonTeamDataDeletionResult(problem="team_services temporarily unavailable")
+            deleted = 0
+            kept = 0
+            for name in list(dlq_copies):
+                if raw_copy_names_person(dlq_copies[name], delivery_refs=delivery_refs):
+                    del dlq_copies[name]
+                    deleted += 1
+                else:
+                    kept += 1
+            return PersonTeamDataDeletionResult(dlq_copies_deleted=deleted, dlq_copies_kept=kept)
+
+    # Wire DeliveryRefs and FakeTeamData onto the real GatewayPersonDeparture + GatewayPersonLifecycle.
+    world.lifecycle._records._delivery_refs = drefs  # type: ignore[attr-defined]
+    world.lifecycle._team_data = _FakeTeamData()
+
+    # 1. Disable passes delivery_refs computed from live sessions + scheduled targets before any removal.
+    #    Wait: let's test disable first with a second person or test remove + retry directly on Mia!
+    #    Run full _removed() path where forget() runs BEFORE _delete_team_data().
+    reply1 = world.remove(ADAM, MIA)
+    assert "team_services temporarily unavailable" in reply1
+    # Mia's sessions and scheduled targets are now GONE from gateway state...
+    assert world.gateway.list_person_session_keys(MIA) == ()
+    # ...yet the first delete_person_data call received BOTH computed delivery_refs...
+    assert calls == [(MIA, expected_mia_refs)]
+    # ...and because the first send failed, the refs remain persisted on person_departures!
+    hold_after_failure = world.departures.hold_of(TEAM, MIA)
+    assert hold_after_failure is not None
+    assert hold_after_failure.pending_delivery_refs == expected_mia_refs
+    assert set(dlq_copies) == {"mia_result", "mia_question", "mia_notify", "olive_result"}
+
+    # 2. Retry /user remove mia after sessions are already gone: persisted refs are sent and delete Mia's copies!
+    reply2 = world.remove(ADAM, MIA)
+    assert "team_services temporarily unavailable" not in reply2
+    assert calls == [(MIA, expected_mia_refs), (MIA, expected_mia_refs)]
+    assert set(dlq_copies) == {"olive_result"}, "all three dr_-only copies for Mia deleted; Olive's kept"
+    # Once team_services confirmed, pending_delivery_refs is cleared from person_departures.
+    hold_after_confirm = world.departures.hold_of(TEAM, MIA)
+    assert hold_after_confirm is not None
+    assert hold_after_confirm.pending_delivery_refs == ()
+
+    # 3. Disabling Olive (without deleting sessions) also passes her computed delivery_ref.
+    world.disable(OTTO, OLIVE)
+    assert calls[-1] == (OLIVE, (olive_ref,))

@@ -40,7 +40,7 @@ import logging
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
+from typing import Any, Callable, Collection, Mapping, Optional, Protocol, Sequence
 
 from nats.errors import TimeoutError as NatsTimeoutError
 from nats.js.errors import NotFoundError
@@ -282,6 +282,8 @@ class _DepartureRun:
 
     person_ref: str
     person_id: str
+    delivery_refs: frozenset[str] = frozenset()
+    needs_rescan: bool = False
     owners_removed: int = 0
     blobs_deleted: int = 0
     blobs_kept: int = 0
@@ -629,8 +631,8 @@ class DeadLetterService:
         self._orphan_confirmed_seq: int = 0
         self._raw_scan_resume_seq: Optional[int] = None
         self._raw_scan_saw_young: bool = False
-        self._last_departed_targets: Optional[tuple[frozenset[str], frozenset[str]]] = None
-        self._departed_rewalk_targets: Optional[tuple[frozenset[str], frozenset[str]]] = None
+        self._last_departed_targets: Optional[tuple[frozenset[str], frozenset[str], frozenset[str]]] = None
+        self._departed_rewalk_targets: Optional[tuple[frozenset[str], frozenset[str], frozenset[str]]] = None
         # C22: bounded in-memory set of notice ids already sent to chat while awaiting Inbox store recovery.
         self._chat_sent_notice_ids: dict[str, None] = {}
 
@@ -657,7 +659,9 @@ class DeadLetterService:
             runtime=live.identity.runtime,
         )
 
-    def _people_directory_snapshot(self) -> tuple[frozenset[str], frozenset[str], dict[str, PersonNow]]:
+    def _people_directory_snapshot(
+        self,
+    ) -> tuple[frozenset[str], frozenset[str], frozenset[str], dict[str, PersonNow]]:
         by_id = self._people.people()
         refs = frozenset(
             person.person_ref
@@ -669,11 +673,16 @@ class DeadLetterService:
             for person in by_id.values()
             if person.standing in _DEPARTED_STANDINGS and person.person_id
         )
-        return refs, ids, by_id
+        delivery_refs = (
+            self._access.list_departed_delivery_refs(self._team_id, person_ids=ids)
+            if ids
+            else frozenset()
+        )
+        return refs, ids, delivery_refs, by_id
 
-    def _departed_person_targets(self) -> tuple[frozenset[str], frozenset[str]]:
-        refs, ids, _ = self._people_directory_snapshot()
-        return refs, ids
+    def _departed_person_targets(self) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+        refs, ids, delivery_refs, _ = self._people_directory_snapshot()
+        return refs, ids, delivery_refs
 
     def sweep_stream_names(self, live: LiveHost) -> tuple[str, ...]:
         """Team work streams swept by ``team_services`` (never ``UA1_TEAM_WORK_<team>``)."""
@@ -731,6 +740,17 @@ class DeadLetterService:
             cutoff = _utc(self._clock()) - timedelta(seconds=self._receipt_retention_seconds)
             pruned = await asyncio.to_thread(
                 self._access.prune_dlq_reported_notices, self._team_id, before_utc=cutoff
+            )
+            active_ids = [
+                pid
+                for pid, person in (await asyncio.to_thread(self._people.people)).items()
+                if person.standing not in _DEPARTED_STANDINGS
+            ]
+            await asyncio.to_thread(
+                self._access.prune_departed_delivery_refs,
+                self._team_id,
+                before_utc=cutoff,
+                active_person_ids=active_ids,
             )
         except Exception as exc:
             self._logger.exception(
@@ -863,7 +883,9 @@ class DeadLetterService:
         live = self._require_live()
         now = _utc(self._clock())
         receiver = self._dlq_receiver(live)
-        departed_refs, departed_ids, people_by_id = await asyncio.to_thread(self._people_directory_snapshot)
+        departed_refs, departed_ids, departed_delivery_refs, people_by_id = await asyncio.to_thread(
+            self._people_directory_snapshot
+        )
 
         verified_items: list[_VerifiedNoticeItem] = []
         invalid_items: list[_InvalidNoticeItem] = []
@@ -879,6 +901,7 @@ class DeadLetterService:
                 now=now,
                 departed_refs=departed_refs,
                 departed_ids=departed_ids,
+                departed_delivery_refs=departed_delivery_refs,
                 people_by_id=people_by_id,
             )
             if outcome == "pause":
@@ -916,6 +939,7 @@ class DeadLetterService:
         now: datetime,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
+        departed_delivery_refs: frozenset[str],
         people_by_id: Mapping[str, PersonNow],
     ) -> _VerifiedNoticeItem | _InvalidNoticeItem | str:
         raw_bytes = bytes(msg.data)
@@ -958,6 +982,7 @@ class DeadLetterService:
             verified,
             departed_refs=departed_refs,
             departed_ids=departed_ids,
+            departed_delivery_refs=departed_delivery_refs,
             people_by_id=people_by_id,
         )
 
@@ -1045,6 +1070,7 @@ class DeadLetterService:
         *,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
+        departed_delivery_refs: frozenset[str] = frozenset(),
         people_by_id: Mapping[str, PersonNow],
     ) -> _VerifiedNoticeItem:
         body = verified.raw["body"]
@@ -1071,6 +1097,7 @@ class DeadLetterService:
                 expected_sha256=raw_sha256,
                 departed_refs=departed_refs,
                 departed_ids=departed_ids,
+                departed_delivery_refs=departed_delivery_refs,
             )
 
         person_labels: tuple[str, ...] = ()
@@ -1115,6 +1142,7 @@ class DeadLetterService:
         expected_sha256: str,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
+        departed_delivery_refs: frozenset[str] = frozenset(),
     ) -> tuple[str, Optional[OldEnvelopeSummary]]:
         raw_subj = dlq_raw_subject(self._team_id, issuer_runtime, copy_id)
         stored = await get_stream_message(
@@ -1123,10 +1151,13 @@ class DeadLetterService:
         if stored is None:
             return "missing", None
 
-        # C04: Check departed standing immediately when fetching any raw copy; delete straight away
+        # C04/F9: Check departed standing immediately when fetching any raw copy; delete straight away
         # and never surface departed upgrade_old_format prompt text in administrator notices.
-        if (departed_refs or departed_ids) and raw_copy_names_person(
-            stored.data, person_refs=departed_refs, person_ids=departed_ids
+        if (departed_refs or departed_ids or departed_delivery_refs) and raw_copy_names_person(
+            stored.data,
+            person_refs=departed_refs,
+            person_ids=departed_ids,
+            delivery_refs=departed_delivery_refs,
         ):
             await delete_stream_message(nc, self._dlq_stream, stored.seq, timeout=self._api_timeout_seconds)
             self._logger.info(
@@ -1275,7 +1306,7 @@ class DeadLetterService:
         if not has_old_people:
             return list(verified_items)
 
-        _, departed_ids, people_by_id = await asyncio.to_thread(self._people_directory_snapshot)
+        _, departed_ids, _, people_by_id = await asyncio.to_thread(self._people_directory_snapshot)
         return [
             await self._refresh_verified_item_for_delivery(
                 item, departed_ids=departed_ids, people_by_id=people_by_id
@@ -1534,6 +1565,7 @@ class DeadLetterService:
         now: datetime,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
+        departed_delivery_refs: frozenset[str],
         people_by_id: Mapping[str, PersonNow],
         verified_items: list[_VerifiedNoticeItem],
         invalid_items: list[_InvalidNoticeItem],
@@ -1549,6 +1581,7 @@ class DeadLetterService:
                 now=now,
                 departed_refs=departed_refs,
                 departed_ids=departed_ids,
+                departed_delivery_refs=departed_delivery_refs,
                 people_by_id=people_by_id,
             )
             if outcome == "temporary":
@@ -1572,7 +1605,9 @@ class DeadLetterService:
 
         now = _utc(self._clock())
         receiver = self._dlq_receiver(live)
-        departed_refs, departed_ids, people_by_id = await asyncio.to_thread(self._people_directory_snapshot)
+        departed_refs, departed_ids, departed_delivery_refs, people_by_id = await asyncio.to_thread(
+            self._people_directory_snapshot
+        )
         verified_items: list[_VerifiedNoticeItem] = []
         invalid_items: list[_InvalidNoticeItem] = []
         next_seq = start_seq
@@ -1595,6 +1630,7 @@ class DeadLetterService:
                     now=now,
                     departed_refs=departed_refs,
                     departed_ids=departed_ids,
+                    departed_delivery_refs=departed_delivery_refs,
                     people_by_id=people_by_id,
                     verified_items=verified_items,
                     invalid_items=invalid_items,
@@ -1693,6 +1729,7 @@ class DeadLetterService:
         now: datetime,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
+        departed_delivery_refs: frozenset[str] = frozenset(),
         people_by_id: Mapping[str, PersonNow],
     ) -> _VerifiedNoticeItem | _InvalidNoticeItem | str:
         try:
@@ -1721,6 +1758,7 @@ class DeadLetterService:
             verified,
             departed_refs=departed_refs,
             departed_ids=departed_ids,
+            departed_delivery_refs=departed_delivery_refs,
             people_by_id=people_by_id,
         )
 
@@ -1917,10 +1955,10 @@ class DeadLetterService:
         self,
         *,
         first_seq: int,
-        departed_targets: tuple[frozenset[str], frozenset[str]],
+        departed_targets: tuple[frozenset[str], frozenset[str], frozenset[str]],
     ) -> int:
-        departed_refs, departed_ids = departed_targets
-        has_departed = bool(departed_refs or departed_ids)
+        departed_refs, departed_ids, departed_delivery_refs = departed_targets
+        has_departed = bool(departed_refs or departed_ids or departed_delivery_refs)
         if has_departed and self._last_departed_targets != departed_targets:
             if self._departed_rewalk_targets == departed_targets and self._raw_scan_resume_seq is not None:
                 return max(first_seq, self._raw_scan_resume_seq)
@@ -1953,6 +1991,7 @@ class DeadLetterService:
         last_seq: int,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
+        departed_delivery_refs: frozenset[str],
         orphan_cutoff_ns: int,
         deadline: float,
         stop: Optional[asyncio.Event],
@@ -1981,6 +2020,7 @@ class DeadLetterService:
                 stored,
                 departed_refs=departed_refs,
                 departed_ids=departed_ids,
+                departed_delivery_refs=departed_delivery_refs,
                 orphan_cutoff_ns=orphan_cutoff_ns,
                 skip_orphan_check=stored.seq <= self._orphan_confirmed_seq,
             )
@@ -2009,7 +2049,7 @@ class DeadLetterService:
 
         self._reset_raw_scan_if_stream_changed(info.created, info.last_seq)
         departed_targets = await asyncio.to_thread(self._departed_person_targets)
-        departed_refs, departed_ids = departed_targets
+        departed_refs, departed_ids, departed_delivery_refs = departed_targets
         orphan_cutoff = _utc(self._clock()) - timedelta(seconds=self._orphan_grace_seconds)
         orphan_cutoff_ns = int(orphan_cutoff.timestamp() * 1_000_000_000)
 
@@ -2020,6 +2060,7 @@ class DeadLetterService:
             last_seq=info.last_seq,
             departed_refs=departed_refs,
             departed_ids=departed_ids,
+            departed_delivery_refs=departed_delivery_refs,
             orphan_cutoff_ns=orphan_cutoff_ns,
             deadline=started + self._scan_budget_seconds,
             stop=stop,
@@ -2057,11 +2098,15 @@ class DeadLetterService:
         *,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
+        departed_delivery_refs: frozenset[str] = frozenset(),
         orphan_cutoff_ns: int,
         skip_orphan_check: bool = False,
     ) -> str:
-        if (departed_refs or departed_ids) and raw_copy_names_person(
-            stored.data, person_refs=departed_refs, person_ids=departed_ids
+        if (departed_refs or departed_ids or departed_delivery_refs) and raw_copy_names_person(
+            stored.data,
+            person_refs=departed_refs,
+            person_ids=departed_ids,
+            delivery_refs=departed_delivery_refs,
         ):
             if await delete_stream_message(nc, self._dlq_stream, stored.seq, timeout=self._api_timeout_seconds):
                 self._logger.info(
@@ -2118,6 +2163,8 @@ class TeamPersonDepartureService:
         live_fn: Callable[[], Optional[LiveHost]],
         people: PeopleDirectory,
         blobs: Optional[BlobService] = None,
+        access_repository: Optional[AccessRepository] = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         delete_budget_seconds: float = DEFAULT_DELETE_BUDGET_SECONDS,
         api_timeout_seconds: float = 5.0,
         logger: logging.Logger = _LOGGER,
@@ -2127,6 +2174,8 @@ class TeamPersonDepartureService:
         self._live_fn = live_fn
         self._people = people
         self._blobs = blobs
+        self._access = access_repository
+        self._clock = clock
         self._delete_budget_seconds = max(0.0, float(delete_budget_seconds))
         self._api_timeout_seconds = max(0.2, float(api_timeout_seconds))
         self._logger = logger
@@ -2159,8 +2208,10 @@ class TeamPersonDepartureService:
                 run.initial_done.set()
         self._active_runs.clear()
 
-    async def delete_person_data(self, person_ref: str) -> PersonDataDeleteReply:
-        """Delete a departed person's blobs and ``UA1_DLQ_<team>`` raw copies (coalesced per person, C19)."""
+    async def delete_person_data(
+        self, person_ref: str, *, delivery_refs: Collection[str] = ()
+    ) -> PersonDataDeleteReply:
+        """Delete a departed person's blobs and ``UA1_DLQ_<team>`` raw copies (coalesced per person, C19, F9)."""
 
         person = await asyncio.to_thread(self._people.person_by_ref, person_ref)
         if person is None:
@@ -2181,13 +2232,38 @@ class TeamPersonDepartureService:
                 message=f"Cannot delete team data for a person whose standing is {person.describe()}.",
             )
 
+        incoming_refs = frozenset(str(ref) for ref in delivery_refs if isinstance(ref, str) and ref)
+        all_delivery_refs = incoming_refs
+        if self._access is not None:
+            if incoming_refs:
+                await asyncio.to_thread(
+                    self._access.record_departed_delivery_refs,
+                    self._team_id,
+                    person.person_id,
+                    sorted(incoming_refs),
+                    recorded_at_utc=_utc(self._clock()),
+                )
+            persisted_refs = await asyncio.to_thread(
+                self._access.list_departed_delivery_refs,
+                self._team_id,
+                person_id=person.person_id,
+            )
+            all_delivery_refs = incoming_refs | persisted_refs
+
         # C11 & C19: Check and register before any await so concurrent gateway + manager calls
         # coalesce onto one blob deletion and one DLQ scan with identical cumulative counts.
         existing = self._active_runs.get(person_ref)
         if existing is not None:
+            if all_delivery_refs - existing.delivery_refs:
+                existing.delivery_refs = existing.delivery_refs | all_delivery_refs
+                existing.needs_rescan = True
             return await self._join_active_run(existing)
 
-        run = _DepartureRun(person_ref=person_ref, person_id=person.person_id)
+        run = _DepartureRun(
+            person_ref=person_ref,
+            person_id=person.person_id,
+            delivery_refs=all_delivery_refs,
+        )
         self._active_runs[person_ref] = run
         return await self._execute_initial_run(run)
 
@@ -2260,7 +2336,13 @@ class TeamPersonDepartureService:
 
             # F4/FA-2: Always run the dead-letter raw-copy scan even when blob deletion reported an error,
             # preserving pending blob retries and returning combined counts.
+            started = time.monotonic()
             finished = await self._scan_dlq_segment(run, budget_seconds=self._delete_budget_seconds)
+            while finished and run.needs_rescan and not self._stopping:
+                run.needs_rescan = False
+                run.next_seq = 1
+                remaining = max(0.0, self._delete_budget_seconds - (time.monotonic() - started))
+                finished = await self._scan_dlq_segment(run, budget_seconds=remaining)
             if finished:
                 if run.blob_failed:
                     reply = PersonDataDeleteReply(
@@ -2377,7 +2459,12 @@ class TeamPersonDepartureService:
     async def _handle_dlq_copy_for_departure(
         self, nc: Any, stored: StoredStreamMessage, run: _DepartureRun
     ) -> None:
-        if raw_copy_names_person(stored.data, person_ref=run.person_ref, person_id=run.person_id):
+        if raw_copy_names_person(
+            stored.data,
+            person_ref=run.person_ref,
+            person_id=run.person_id,
+            delivery_refs=run.delivery_refs,
+        ):
             if await delete_stream_message(nc, self._dlq_stream, stored.seq, timeout=self._api_timeout_seconds):
                 run.dlq_copies_deleted += 1
         else:
@@ -2420,6 +2507,10 @@ class TeamPersonDepartureService:
     async def _run_continuation(self, run: _DepartureRun) -> None:
         try:
             completed = await self._scan_dlq_segment(run, budget_seconds=None)
+            while completed and run.needs_rescan and not self._stopping:
+                run.needs_rescan = False
+                run.next_seq = 1
+                completed = await self._scan_dlq_segment(run, budget_seconds=None)
             if completed:
                 self._logger.info(
                     "Finished background departed-person dead-letter scan. "
@@ -2534,8 +2625,14 @@ class TeamPersonDataOperations:
             }
 
         body = verified.raw["body"]
+        raw_delivery_refs = body.get("delivery_refs")
+        delivery_refs = (
+            tuple(str(ref) for ref in raw_delivery_refs if isinstance(ref, str) and ref)
+            if isinstance(raw_delivery_refs, list)
+            else ()
+        )
         try:
-            result = await self._departure.delete_person_data(str(body["person"]))
+            result = await self._departure.delete_person_data(str(body["person"]), delivery_refs=delivery_refs)
         except Exception as exc:
             self._logger.exception(
                 "Departed-person team data deletion failed unexpectedly. "

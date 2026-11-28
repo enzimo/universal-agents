@@ -44,9 +44,13 @@
   "algorithm": "ed25519",
   "body": {
     "request_id": "team_delete_person_data_1",
-    "person": "person_1"
+    "person": "person_1",
+    "delivery_refs": [
+      "dr_person_1_chat_ref_01",
+      "dr_person_1_sched_ref_02"
+    ]
   },
   "idempotency_key": "team.delete_person_data:JOkbwED-eSwcMJ_U9GWKcyf3WNk8p1UZmZwGeD6dpFs",
-  "body_digest": "Kozde4hhNyicHtLz4h96QQmeR763VG7af6t0D18gds4",
-  "signature": "1HIxpzi5kzrRlH4Hy5rY2aX_SvOoW3rcQPwNTEB3pFJVtky1lAtEA32R1DRgJmLGP_C2KS76doz1ef78DbEtDQ"
+  "body_digest": "1Bk3sxLqOA-Bvj_tdq_dvDHbPHcwk-CYa9mygm-nzDc",
+  "signature": "0-supu_pfsWUAAY_ha7upCh7OC9HnHr-bKysYPkyuDvGmdmhiLQg5yOiGgpPVNEBxv7zqzIyFdDvyNtKOD_YBw"
 }

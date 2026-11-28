@@ -44,6 +44,7 @@ about people, not access checks.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Protocol, runtime_checkable
@@ -118,6 +119,7 @@ class ForgottenRecords:
     requests_deleted: int = 0
     notices_deleted: int = 0
     credential_keys: tuple[str, ...] = ()
+    delivery_refs: tuple[str, ...] = ()
     problems: tuple[str, ...] = ()
 
 
@@ -159,7 +161,7 @@ class GatewayPersonTeamData(Protocol):
     """Tell the team services to delete a departed person's blobs and dead-letter raw copies."""
 
     async def delete_person_data(
-        self, person_id: str, *, actor_person_id: str
+        self, person_id: str, *, actor_person_id: str, delivery_refs: Sequence[str] = ()
     ) -> PersonTeamDataDeletionResult:
         """Send ``team.delete_person_data`` for ``person_id``, authorized for ``actor_person_id``."""
 
@@ -345,7 +347,8 @@ class GatewayPersonLifecycle:
         person_id = str(change.person_id)
         reply = _Reply([change.text])
         withdrawn = self._withdraw(person_id, reply)
-        await self._delete_team_data(actor, person_id, reply)
+        delivery_refs = self._delivery_refs_for(person_id)
+        await self._delete_team_data(actor, person_id, reply, delivery_refs=delivery_refs)
         outcome = await self._tell_manager(actor, person_id, PersonStanding.DISABLED, reply)
         reply.lines += _work_lines(outcome, removed=False, withdrawn=withdrawn)
         reply.lines.append(
@@ -361,7 +364,8 @@ class GatewayPersonLifecycle:
         held = self._hold(person_id, until, reply)
         withdrawn = self._withdraw(person_id, reply)
         forgotten = self._forget(actor, person_id, reply)
-        await self._delete_team_data(actor, person_id, reply)
+        delivery_refs = tuple(sorted(set(forgotten.delivery_refs) | set(self._delivery_refs_for(person_id))))
+        await self._delete_team_data(actor, person_id, reply, delivery_refs=delivery_refs)
         credentials = await self._delete_credentials(person_id, forgotten, reply)
         outcome = await self._tell_manager(actor, person_id, PersonStanding.REMOVED, reply)
         reply.lines += _work_lines(outcome, removed=True, withdrawn=withdrawn)
@@ -444,15 +448,52 @@ class GatewayPersonLifecycle:
         reply.problems.extend(forgotten.problems)
         return forgotten
 
+    def _delivery_refs_for(self, person_id: str) -> tuple[str, ...]:
+        getter = getattr(self._records, "delivery_refs_for", None)
+        if getter is None:
+            return ()
+        try:
+            return tuple(getter(person_id))
+        except Exception:  # noqa: BLE001 - logged; team_services still deletes by person_ref/person_id
+            self._logger.exception(
+                "Could not read a departing person's delivery references. "
+                "event=person_delivery_refs_read_failed person_id=%s",
+                person_id,
+            )
+            return ()
+
+    def _confirm_delivery_refs_deleted(self, person_id: str) -> None:
+        confirmer = getattr(self._records, "confirm_delivery_refs_deleted", None)
+        if confirmer is None:
+            return
+        try:
+            confirmer(person_id)
+        except Exception:  # noqa: BLE001 - logged; harmless on next retry
+            self._logger.exception(
+                "Could not clear persisted departing-person delivery references after confirmation. "
+                "event=person_delivery_refs_clear_failed person_id=%s",
+                person_id,
+            )
+
     async def _delete_team_data(
-        self, actor: ResolvedGatewayUser, person_id: str, reply: _Reply
+        self,
+        actor: ResolvedGatewayUser,
+        person_id: str,
+        reply: _Reply,
+        *,
+        delivery_refs: Sequence[str] = (),
     ) -> PersonTeamDataDeletionResult | None:
         if self._team_data is None:
             return None
         try:
-            result = await self._team_data.delete_person_data(
-                person_id, actor_person_id=actor.user.canonical_user_id
-            )
+            if delivery_refs:
+                result = await self._team_data.delete_person_data(
+                    person_id, actor_person_id=actor.user.canonical_user_id, delivery_refs=delivery_refs
+                )
+            else:
+                result = await self._team_data.delete_person_data(
+                    person_id, actor_person_id=actor.user.canonical_user_id
+                )
         except Exception:  # noqa: BLE001 - reported in the reply; team_services upkeep retries
             self._logger.exception(
                 "Could not ask the team services to delete a departed person's team data. "
@@ -466,6 +507,8 @@ class GatewayPersonLifecycle:
             return None
         if result.problem:
             reply.problems.append(result.problem)
+        else:
+            self._confirm_delivery_refs_deleted(person_id)
         return result
 
     async def _delete_credentials(

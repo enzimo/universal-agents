@@ -76,6 +76,19 @@ class _Retry:
     wait: float
 
 
+class _StalePlacementRead(RuntimeError):
+    """A direct KV ``raw()`` read returned a revision older than the placement watch already saw (CR-1)."""
+
+    def __init__(self, team: str, agent: str, *, watched_revision: int, read_revision: Optional[int]) -> None:
+        super().__init__(
+            f"Stale placement read for {team}.{agent}: watched revision {watched_revision}, read revision {read_revision}"
+        )
+        self.team = team
+        self.agent = agent
+        self.watched_revision = watched_revision
+        self.read_revision = read_revision
+
+
 class PlacementRecords(Protocol):
     """The placement records as ``custom_transport.protocol1.state_records.StateRecords`` reads them."""
 
@@ -114,6 +127,8 @@ class PlacedConsumers:
         self._lock = asyncio.Lock()
         # Per team, the agents with a placement key as the current watch has read them.
         self._present: dict[str, set[str]] = {team: set() for team in self.teams}
+        # Per (team, agent), the latest (revision, deleted) delivered by the placement watch (CR-1).
+        self._watched: dict[tuple[str, str], tuple[int, bool]] = {}
         # Agents whose placement ended while their queues held work.
         self._kept: set[tuple[str, str]] = set()
         # Agents whose consumer change failed, and when each is tried again from its placement.
@@ -171,12 +186,46 @@ class PlacedConsumers:
             if await _stopped_within(stop, self._retry_seconds):
                 return
 
+    def _record_watched(self, team: str, agent: str, *, revision: int, deleted: bool) -> None:
+        """Record the latest revision and operation the watch delivered for ``(team, agent)`` (CR-1)."""
+
+        prev = self._watched.get((team, agent))
+        if revision > 0 and prev is not None and prev[0] > revision:
+            return
+        self._watched[(team, agent)] = (revision, deleted)
+
+    def _is_stale_read(self, team: str, agent: str, stored: Optional[tuple[int, bytes]]) -> bool:
+        """Whether a direct KV ``raw()`` read is older than the last revision delivered by the watch (CR-1)."""
+
+        watched = self._watched.get((team, agent))
+        if watched is None:
+            return False
+        watched_rev, watched_deleted = watched
+        if watched_rev <= 0:
+            return False
+        if stored is None:
+            return not watched_deleted
+        return int(stored[0]) < watched_rev
+
+    async def _watch_events(
+        self, team: str, caught_up: asyncio.Event
+    ) -> AsyncIterator[tuple[str, int, Optional[bytes]]]:
+        watch_revisions = getattr(self._records, "watch_revisions", None)
+        if watch_revisions is not None:
+            async for key, revision, raw in watch_revisions(PLACEMENT, f"{team}.*", team=team, caught_up=caught_up):
+                yield key, int(revision), raw
+            return
+        async for key, raw in self._records.watch(PLACEMENT, f"{team}.*", team=team, caught_up=caught_up):
+            yield key, 0, raw
+
     async def _watch(self, team: str, caught_up: asyncio.Event) -> None:
         present = self._present[team] = set()
-        async for key, raw in self._records.watch(PLACEMENT, f"{team}.*", team=team, caught_up=caught_up):
+        self._watched = {k: v for k, v in self._watched.items() if k[0] != team}
+        async for key, revision, raw in self._watch_events(team, caught_up):
             agent = self._agent_of(team, key)
             if agent is None:
                 continue
+            self._record_watched(team, agent, revision=revision, deleted=(raw is None))
             if raw is None:
                 present.discard(agent)
                 if caught_up.is_set():  # a deleted key among the first values ended nothing new
@@ -233,6 +282,19 @@ class PlacedConsumers:
 
         try:
             await change
+        except _StalePlacementRead as stale:
+            wait = min(max(2 * waited, self._retry_seconds), self._recheck_seconds)
+            self._failed[(team, agent)] = _Retry(asyncio.get_running_loop().time() + wait, wait)
+            self._logger.warning(
+                "Placement re-read returned an older revision than the watch already saw; retrying later without changing consumers. "
+                "event=placement_read_stale team=%s agent=%s action=%s watched_revision=%s read_revision=%s retry_in=%s",
+                team,
+                agent,
+                action,
+                stale.watched_revision,
+                stale.read_revision,
+                wait,
+            )
         except Exception:
             wait = min(max(2 * waited, self._retry_seconds), self._recheck_seconds)
             self._failed[(team, agent)] = _Retry(asyncio.get_running_loop().time() + wait, wait)
@@ -249,6 +311,11 @@ class PlacedConsumers:
 
         async with self._lock:
             stored = await self._records.raw(PLACEMENT, f"{team}.{agent}")
+            if self._is_stale_read(team, agent, stored):
+                watched_rev = self._watched[(team, agent)][0]
+                raise _StalePlacementRead(
+                    team, agent, watched_revision=watched_rev, read_revision=None if stored is None else int(stored[0])
+                )
             if stored is None:
                 await self._remove_if_idle(team, agent)
                 return
@@ -260,7 +327,13 @@ class PlacedConsumers:
         """Remove the agent's consumers if its placement is still gone and its queues hold nothing; keep them otherwise."""
 
         async with self._lock:
-            if await self._records.raw(PLACEMENT, f"{team}.{agent}") is not None:
+            stored = await self._records.raw(PLACEMENT, f"{team}.{agent}")
+            if self._is_stale_read(team, agent, stored):
+                watched_rev = self._watched[(team, agent)][0]
+                raise _StalePlacementRead(
+                    team, agent, watched_revision=watched_rev, read_revision=None if stored is None else int(stored[0])
+                )
+            if stored is not None:
                 self._kept.discard((team, agent))  # placed again meanwhile: the watch brings its placement
                 return
             await self._remove_if_idle(team, agent)
