@@ -280,6 +280,18 @@ def test_team_architect_prompt_keeps_always_active_never_do_rules() -> None:
     assert "an installed or updated team skill" in settings_skill
 
 
+def test_shared_prompt_retains_tightened_knowledge_python_env_and_action_order_rules() -> None:
+    """Rules called out in C16 stay present in the tightened always-sent shared prompt."""
+
+    for required in (
+        "add a note explaining your view instead",
+        "`personal/` pages belong to the person your task works for",
+        "named environments stay until deleted",
+        "also use multiple actions when their order matters",
+    ):
+        assert required in shared_agent_base_prompt, required
+
+
 def test_no_agent_text_asks_for_an_object_store_mirror_for_a_file_this_host_cannot_read() -> None:
     """GEN-2: no agent tool can arrange such a mirror; the texts say what agents can do instead."""
 
