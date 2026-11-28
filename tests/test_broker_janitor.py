@@ -16,7 +16,6 @@ import pytest
 from access_catalog.catalog import CatalogSource
 from access_control.account_sharing import TeamAccountSharing
 from access_control.entities import AGENT_ROLE_SYSTEM, role_id
-from access_control.identity import ContextVerifier
 from access_control.people import PERSON_ROLE_ADMIN
 from access_control.tool_setup_states import (
     HOW_OWN_LINK,
@@ -61,7 +60,7 @@ from secure_tool_broker.tool_setup_recheck import RecheckReport
 from secure_tools.providers import ToolResult
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
-from tests.broker_access_support import context_verify_keys
+from tests.broker_access_support import broker_authority_verifier
 
 TEAM_ID = "team-janitor"
 PERSON_ID = "person-alice"
@@ -166,7 +165,7 @@ def _make_gate(
     custom_catalog = replace(base_catalog, tools=merged_tools)
     gate = BrokerAccessGate(
         catalogs=SimpleNamespace(current=lambda: custom_catalog),  # type: ignore[arg-type]
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEAM_ID,
         access=None,
         links=store,

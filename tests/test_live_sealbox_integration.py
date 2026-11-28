@@ -1432,7 +1432,6 @@ def test_live_sealbox_temporary_credential_expiry_overwrite_fallback_and_janitor
     from access_catalog.catalog import CatalogSource
     from access_control.account_sharing import TeamAccountSharing
     from access_control.entities import AGENT_ROLE_SYSTEM, role_id
-    from access_control.identity import ContextVerifier
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccessNoticeKind,
@@ -1456,7 +1455,7 @@ def test_live_sealbox_temporary_credential_expiry_overwrite_fallback_and_janitor
     from secure_tool_broker.sealbox_cli import first_json_value
     from storage.access_repository import AccessRepository
     from storage.config import resolve_storage_settings
-    from tests.broker_access_support import context_verify_keys
+    from tests.broker_access_support import broker_authority_verifier
 
     monkeypatch.setenv("SECURE_TOOL_BROKER_DEFAULT_CREDENTIAL_WRITE_SOURCE", "sealbox")
     monkeypatch.setenv("TEAM_INSTANCE_NAME", "live-temp-cred")
@@ -1527,7 +1526,7 @@ def test_live_sealbox_temporary_credential_expiry_overwrite_fallback_and_janitor
     custom_catalog = dataclasses.replace(base_catalog, tools={**base_catalog.tools, demo_tool.tool_id: demo_tool})
     gate = BrokerAccessGate(
         catalogs=SimpleNamespace(current=lambda: custom_catalog),  # type: ignore[arg-type]
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=team_id,
         access=None,
         links=access_store,
@@ -1670,7 +1669,6 @@ async def test_live_sealbox_capture_file_account_link_expiry_and_janitor(
     from access_catalog.catalog import CatalogSource
     from access_control.account_sharing import TeamAccountSharing
     from access_control.entities import AGENT_ROLE_SYSTEM, role_id
-    from access_control.identity import ContextVerifier
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccessNoticeKind,
@@ -1701,7 +1699,7 @@ async def test_live_sealbox_capture_file_account_link_expiry_and_janitor(
         TEST_TEAM,
         agent_context,
         caller_headers,
-        context_verify_keys,
+        broker_authority_verifier,
     )
 
     layout = InstanceLayout(tmp_path / "instance")
@@ -1746,7 +1744,7 @@ async def test_live_sealbox_capture_file_account_link_expiry_and_janitor(
     )
     gate = BrokerAccessGate(
         catalogs=SimpleNamespace(current=lambda: custom_catalog),  # type: ignore[arg-type]
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=team_id,
         access=None,
         links=access_store,

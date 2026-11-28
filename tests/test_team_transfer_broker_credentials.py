@@ -814,7 +814,6 @@ def test_transfer_import_skips_expired_credential_revokes_destination_link_and_n
     from types import SimpleNamespace
     from access_catalog.catalog import CatalogSource
     from access_control.entities import AGENT_ROLE_SYSTEM, role_id
-    from access_control.identity import ContextVerifier
     from custom_messages.contracts.access_v2 import (
         AccessNoticeKind,
         AccountLinkStatus,
@@ -839,7 +838,7 @@ def test_transfer_import_skips_expired_credential_revokes_destination_link_and_n
     )
     from storage.access_repository import AccessRepository
     from storage.config import resolve_storage_settings
-    from tests.broker_access_support import context_verify_keys
+    from tests.broker_access_support import broker_authority_verifier
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
     short_expiry = (now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
@@ -890,7 +889,7 @@ def test_transfer_import_skips_expired_credential_revokes_destination_link_and_n
     custom_catalog = replace(base_catalog, tools={**base_catalog.tools, demo_tool.tool_id: demo_tool})
     gate = BrokerAccessGate(
         catalogs=SimpleNamespace(current=lambda: custom_catalog),  # type: ignore[arg-type]
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEST_TEAM,
         access=None,
         links=access_store,
@@ -948,7 +947,6 @@ def test_transfer_import_expired_credential_is_retryable_when_link_revocation_fa
     from typing import Any
     from access_catalog.catalog import CatalogSource
     from access_control.entities import AGENT_ROLE_SYSTEM, role_id
-    from access_control.identity import ContextVerifier
     from custom_messages.contracts.access_v2 import (
         AccessNoticeKind,
         AccountLinkStatus,
@@ -974,7 +972,7 @@ def test_transfer_import_expired_credential_is_retryable_when_link_revocation_fa
     )
     from storage.access_repository import AccessRepository
     from storage.config import resolve_storage_settings
-    from tests.broker_access_support import context_verify_keys
+    from tests.broker_access_support import broker_authority_verifier
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
     short_expiry = (now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
@@ -1022,7 +1020,7 @@ def test_transfer_import_expired_credential_is_retryable_when_link_revocation_fa
     custom_catalog = replace(base_catalog, tools={**base_catalog.tools, demo_tool.tool_id: demo_tool})
     gate = BrokerAccessGate(
         catalogs=SimpleNamespace(current=lambda: custom_catalog),  # type: ignore[arg-type]
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEST_TEAM,
         access=None,
         links=access_store,
@@ -1089,7 +1087,6 @@ def test_f5_expired_before_export_carries_key_only_and_revokes_destination_link(
     from types import SimpleNamespace
     from access_catalog.catalog import CatalogSource
     from access_control.entities import AGENT_ROLE_SYSTEM, role_id
-    from access_control.identity import ContextVerifier
     from custom_messages.contracts.access_v2 import (
         AccessNoticeKind,
         AccountLinkStatus,
@@ -1123,7 +1120,7 @@ def test_f5_expired_before_export_carries_key_only_and_revokes_destination_link(
     )
     from storage.access_repository import AccessRepository
     from storage.config import resolve_storage_settings
-    from tests.broker_access_support import context_verify_keys
+    from tests.broker_access_support import broker_authority_verifier
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
     past_expiry = (now - timedelta(minutes=15)).isoformat().replace("+00:00", "Z")
@@ -1185,7 +1182,7 @@ def test_f5_expired_before_export_carries_key_only_and_revokes_destination_link(
     custom_catalog = replace(base_catalog, tools={**base_catalog.tools, demo_tool.tool_id: demo_tool})
     gate = BrokerAccessGate(
         catalogs=SimpleNamespace(current=lambda: custom_catalog),  # type: ignore[arg-type]
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEST_TEAM,
         access=None,
         links=access_store,

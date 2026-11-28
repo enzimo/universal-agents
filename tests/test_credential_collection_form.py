@@ -852,7 +852,6 @@ async def test_f6_hand_deleting_expired_credential_via_form_revokes_link_and_sen
     from types import SimpleNamespace
     from access_catalog.catalog import CatalogSource
     from access_control.entities import AGENT_ROLE_SYSTEM, role_id
-    from access_control.identity import ContextVerifier
     from custom_messages.contracts.access_v2 import (
         AccessNoticeKind,
         AccountLinkStatus,
@@ -872,7 +871,7 @@ async def test_f6_hand_deleting_expired_credential_via_form_revokes_link_and_sen
     from secure_tool_broker.credential_catalog_store import CredentialCatalogStore, resolve_catalog_db_path
     from storage.access_repository import AccessRepository
     from storage.config import resolve_storage_settings
-    from tests.broker_access_support import context_verify_keys
+    from tests.broker_access_support import broker_authority_verifier
 
     past_expiry = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
     CredentialCatalogStore(resolve_catalog_db_path()).put_credential(
@@ -916,7 +915,7 @@ async def test_f6_hand_deleting_expired_credential_via_form_revokes_link_and_sen
     custom_catalog = replace(base_catalog, tools={**base_catalog.tools, demo_tool.tool_id: demo_tool})
     gate = BrokerAccessGate(
         catalogs=SimpleNamespace(current=lambda: custom_catalog),  # type: ignore[arg-type]
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEST_TEAM,
         access=None,
         links=access_store,
