@@ -298,7 +298,6 @@ tools:
         values: {list: read, create: write, replace: write, delete: full, undo: write}
         record_kinds: {create: memory_fact, replace: memory_fact, delete: memory_fact, undo: memory_fact}
         always_shown: true
-        key_inputs: [fact_text, memory_id, record_digest]
       # Topic tags are not ordered with other changes yet.
       topic_tags:
         argument: action

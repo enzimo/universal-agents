@@ -747,9 +747,22 @@ class ToolCatalog:
         )
 
     def record_kind(self, function: str, arguments: Mapping[str, Any] | None = None) -> ChangeRecordKind | None:
-        """The kind of record a function call changes, when its changes run first in a model step."""
+        """The kind of record a function call changes, when its changes run first in a model step.
+
+        Also resolves a single-function catalog tool group id (for example
+        ``fn:changes`` -> ``apply_change``) because ``call_tool`` unwraps
+        single-function group ids to their function before execution.
+        """
 
         binding = self.functions.get(function)
+        if binding is None and function in self.tools:
+            candidates = [
+                name
+                for name, item in self.functions.items()
+                if item.tool_id == function and name not in self.not_offered
+            ]
+            if len(candidates) == 1:
+                binding = self.functions[candidates[0]]
         if binding is None:
             return None
         if binding.argument is None:

@@ -158,22 +158,40 @@ def _expect_char(text: str, pos: int, ch: str) -> int | None:
     return pos + 1 if pos < len(text) and text[pos] == ch else None
 
 
-def _extract_top_level_json_string_field(text: str, field_name: str) -> str | None:
-    """Read one complete top-level string field from a possibly partial JSON object without matching nested keys."""
+def _extract_top_level_json_string_field_state(text: str, field_name: str) -> tuple[str | None, bool]:
+    """Read one complete top-level string field from partial JSON; also report if that field's value is truncated."""
 
     pos = _expect_char(text, 0, "{")
     while pos is not None:
         key_pair = _decode_json_at(text, pos)
         if key_pair is None or not isinstance(key_pair[0], str):
-            return None
+            return None, False
         after_colon = _expect_char(text, key_pair[1], ":")
-        value_pair = _decode_json_at(text, after_colon) if after_colon is not None else None
+        if after_colon is None:
+            return None, key_pair[0] == field_name
+        value_pair = _decode_json_at(text, after_colon)
         if value_pair is None:
-            return None
+            return None, key_pair[0] == field_name
         if key_pair[0] == field_name:
-            return value_pair[0].strip(" \t") or None if isinstance(value_pair[0], str) else None
+            return (value_pair[0].strip(" \t") or None if isinstance(value_pair[0], str) else None), False
         pos = _expect_char(text, value_pair[1], ",")
-    return None
+    return None, False
+
+
+def _extract_top_level_json_string_field(text: str, field_name: str) -> str | None:
+    """Read one complete top-level string field from a possibly partial JSON object without matching nested keys."""
+
+    value, _truncated = _extract_top_level_json_string_field_state(text, field_name)
+    return value
+
+
+def _ends_with_closing_brace(text: str) -> bool:
+    """O(1) check whether a streamed JSON buffer currently ends with ``}`` (ignoring trailing whitespace)."""
+
+    idx = len(text) - 1
+    while idx >= 0 and text[idx] in " \t\r\n":
+        idx -= 1
+    return idx >= 0 and text[idx] == "}"
 
 
 def _unwrap_mapping_input(raw_input: Mapping[str, Any]) -> UnwrappedToolUse:
@@ -182,6 +200,13 @@ def _unwrap_mapping_input(raw_input: Mapping[str, Any]) -> UnwrappedToolUse:
         inputs = raw_input.get("inputs") if resolved.error else resolved.inputs
         return UnwrappedToolUse(name=resolved.name, inputs=inputs, unwrapped=True, complete=True)
     return UnwrappedToolUse(name=None, inputs=None, unwrapped=True, complete=True)
+
+
+def _validated_partial_name(text: str) -> tuple[str | None, bool]:
+    partial_name, awaiting = _extract_top_level_json_string_field_state(text, "name")
+    if partial_name is not None and not is_valid_tool_name(partial_name):
+        partial_name = None
+    return partial_name, awaiting
 
 
 def unwrap_tool_use(tool_use: Any) -> UnwrappedToolUse:
@@ -199,23 +224,148 @@ def unwrap_tool_use(tool_use: Any) -> UnwrappedToolUse:
     if isinstance(raw_input, Mapping):
         return _unwrap_mapping_input(raw_input)
     if isinstance(raw_input, str):
+        if _ends_with_closing_brace(raw_input):
+            try:
+                parsed = json.loads(raw_input)
+            except (TypeError, ValueError):
+                parsed = None
+            else:
+                if isinstance(parsed, Mapping):
+                    return _unwrap_mapping_input(parsed)
+                return UnwrappedToolUse(name=None, inputs=None, unwrapped=True, complete=True)
+        partial_name, _awaiting = _validated_partial_name(raw_input)
+        return UnwrappedToolUse(name=partial_name, inputs=None, unwrapped=True, complete=False)
+    return UnwrappedToolUse(name=None, inputs=None, unwrapped=True, complete=True)
+
+
+_STREAM_HEAD_CHARS = 64
+_MAX_STREAM_CACHE_ENTRIES = 32
+
+
+@dataclass
+class _StreamEntry:
+    last_len: int
+    head: str
+    partial_name: str | None = None
+    awaiting_name_value: bool = False
+    complete_result: UnwrappedToolUse | None = None
+
+
+class StreamingToolUseUnwrapper:
+    """Stateful O(1)-per-chunk ``unwrap_tool_use`` for streaming callback handlers.
+
+    Skips ``json.loads`` on partial pieces that do not end with ``}`` and caches
+    the first readable top-level ``name`` per ``toolUseId`` so streaming a large
+    ``call_tool`` input does not re-parse the growing buffer on every chunk.
+    Parses once at completion (``}`` or ``Mapping``), where Python's JSON parser
+    resolves duplicate ``name`` keys to the last occurrence (the function that
+    actually runs).
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[str, _StreamEntry] = {}
+
+    def reset(self) -> None:
+        self._entries.clear()
+
+    def unwrap(self, tool_use: Any) -> UnwrappedToolUse:
+        if not isinstance(tool_use, Mapping):
+            return UnwrappedToolUse(name=None, inputs=None, unwrapped=False, complete=True)
+        raw_name = tool_use.get("name")
+        outer_name = raw_name.strip() if isinstance(raw_name, str) else ""
+        if not outer_name:
+            return UnwrappedToolUse(name=None, inputs=None, unwrapped=False, complete=True)
+        raw_input = tool_use.get("input")
+        if outer_name != CALL_TOOL_NAME:
+            return UnwrappedToolUse(name=outer_name, inputs=raw_input, unwrapped=False, complete=True)
+        if isinstance(raw_input, Mapping):
+            return _unwrap_mapping_input(raw_input)
+        if not isinstance(raw_input, str):
+            return UnwrappedToolUse(name=None, inputs=None, unwrapped=True, complete=True)
+        tool_use_id = tool_use.get("toolUseId")
+        if not tool_use_id:
+            return unwrap_tool_use(tool_use)
+        return self._unwrap_str_stream(str(tool_use_id), raw_input)
+
+    def _unwrap_str_stream(self, key: str, raw_input: str) -> UnwrappedToolUse:
+        entry = self._entries.get(key)
+        text_len = len(raw_input)
+        same_stream = (
+            entry is not None
+            and text_len >= entry.last_len
+            and raw_input[: len(entry.head)] == entry.head
+        )
+        if same_stream and entry is not None and text_len == entry.last_len and entry.complete_result is not None:
+            return entry.complete_result
+
+        completed = self._try_complete(key, raw_input, text_len)
+        if completed is not None:
+            return completed
+
+        if same_stream and entry is not None:
+            return self._advance_partial(entry, raw_input, text_len)
+
+        partial_name, awaiting = _validated_partial_name(raw_input) if '"name"' in raw_input else (None, False)
+        self._store(
+            key,
+            _StreamEntry(
+                last_len=text_len,
+                head=raw_input[:_STREAM_HEAD_CHARS],
+                partial_name=partial_name,
+                awaiting_name_value=awaiting,
+            ),
+        )
+        return UnwrappedToolUse(name=partial_name, inputs=None, unwrapped=True, complete=False)
+
+    def _try_complete(self, key: str, raw_input: str, text_len: int) -> UnwrappedToolUse | None:
+        if not _ends_with_closing_brace(raw_input):
+            return None
         try:
             parsed = json.loads(raw_input)
         except (TypeError, ValueError):
-            partial_name = _extract_top_level_json_string_field(raw_input, "name")
-            if partial_name is not None and not is_valid_tool_name(partial_name):
-                partial_name = None
-            return UnwrappedToolUse(name=partial_name, inputs=None, unwrapped=True, complete=False)
-        if isinstance(parsed, Mapping):
-            return _unwrap_mapping_input(parsed)
-        return UnwrappedToolUse(name=None, inputs=None, unwrapped=True, complete=True)
-    return UnwrappedToolUse(name=None, inputs=None, unwrapped=True, complete=True)
+            return None
+        result = (
+            _unwrap_mapping_input(parsed)
+            if isinstance(parsed, Mapping)
+            else UnwrappedToolUse(name=None, inputs=None, unwrapped=True, complete=True)
+        )
+        self._store(
+            key,
+            _StreamEntry(
+                last_len=text_len,
+                head=raw_input[:_STREAM_HEAD_CHARS],
+                partial_name=result.name,
+                complete_result=result,
+            ),
+        )
+        return result
+
+    @staticmethod
+    def _advance_partial(entry: _StreamEntry, raw_input: str, text_len: int) -> UnwrappedToolUse:
+        prev_len = entry.last_len
+        entry.last_len = text_len
+        if len(entry.head) < _STREAM_HEAD_CHARS:
+            entry.head = raw_input[:_STREAM_HEAD_CHARS]
+        if entry.partial_name is None:
+            should_scan = (
+                '"name"' in raw_input[max(0, prev_len - 6) :]
+                or (entry.awaiting_name_value and '"' in raw_input[prev_len:])
+            )
+            if should_scan:
+                entry.partial_name, entry.awaiting_name_value = _validated_partial_name(raw_input)
+        return UnwrappedToolUse(name=entry.partial_name, inputs=None, unwrapped=True, complete=False)
+
+    def _store(self, key: str, entry: _StreamEntry) -> None:
+        if key not in self._entries and len(self._entries) >= _MAX_STREAM_CACHE_ENTRIES:
+            self._entries.pop(next(iter(self._entries)))
+        self._entries[key] = entry
 
 
 __all__ = [
     "CALL_TOOL_NAME",
     "MAX_TOOL_NAME_CHARS",
     "ResolvedCall",
+    "StreamingToolUseUnwrapper",
     "UnwrappedToolUse",
     "checked_target_name",
     "is_valid_tool_name",

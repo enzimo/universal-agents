@@ -119,8 +119,8 @@ def test_always_shown_and_key_inputs_metadata_match_real_tool_schemas(catalog):
     assert catalog.always_shown_functions == {"memory", "get_known_agents", "get_available_agent_types"}
     assert not (catalog.always_shown_functions & catalog.not_offered)
     with_key_inputs = {name: binding for name, binding in catalog.functions.items() if binding.key_inputs}
-    assert "memory" in with_key_inputs
-    assert "fact_text" in with_key_inputs["memory"].key_inputs
+    assert "memory" not in with_key_inputs, "memory is always_shown so key_inputs would be unused"
+    assert "topic_tags" in with_key_inputs and "knowledge_search" in with_key_inputs
     for name, binding in with_key_inputs.items():
         assert name in by_name, f"key_inputs on non-provider function {name}"
         schema = by_name[name].tool_spec["inputSchema"]["json"]

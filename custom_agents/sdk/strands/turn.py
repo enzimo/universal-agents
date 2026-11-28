@@ -46,7 +46,7 @@ from custom_agents.activity_callbacks import (
     TerminalReasoningCallbackHandler,
     TerminalReasoningDiagnosticsCallbackHandler,
 )
-from custom_agents.tool_use_unwrap import unwrap_tool_use
+from custom_agents.tool_use_unwrap import StreamingToolUseUnwrapper
 from custom_agents.context_engine import (
     AssembledContext,
     ContextAssemblyRequest,
@@ -306,10 +306,12 @@ async def _finalize_objective_work_invocation(
             raise_on_exceeded=True,
         )
 
+        checkpoint_unwrapper = StreamingToolUseUnwrapper()
+
         def checkpoint_callback(**callback_kwargs: Any) -> None:
             current_tool_use = callback_kwargs.get("current_tool_use") or {}
             if current_tool_use and current_tool_use.get("name"):
-                unwrapped = unwrap_tool_use(current_tool_use)
+                unwrapped = checkpoint_unwrapper.unwrap(current_tool_use)
                 if unwrapped.name is None:
                     if unwrapped.complete:
                         outer_name = str(current_tool_use.get("name") or "")

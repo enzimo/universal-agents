@@ -19,7 +19,9 @@ argument:
 - Every backticked name written as a call, such as ```name(...)``` or
   ```name()```, in ``SKILL.md`` and ``references/*.md`` outside fenced code
   blocks, is a catalog function, a catalog dispatcher or another agent tool.
-  Dotted names (``json.loads()``) are not checked.
+  Dotted names (``json.loads()``) are not checked; Python builtins (``len()``)
+  and MCP tool calls matching a declared ``mcp:<server>`` prefix (or ``mcp_``)
+  are reported as ``not-checked`` without failing.
 
 Usable on any skill folder, including the sibling ua-skills repository.
 Prints ``path:line: kind: message`` per finding; exits 0 when clean (or with
@@ -31,6 +33,7 @@ Run: ``.venv/bin/python scripts/check_skill_tool_names.py SKILL_DIR [SKILL_DIR .
 
 from __future__ import annotations
 
+import builtins
 import difflib
 import logging
 import re
@@ -59,9 +62,14 @@ KIND_INVALID = "invalid-ua-tools"
 KIND_UNKNOWN_ID = "unknown-tool-id"
 KIND_TOO_MANY = "too-many-groups"
 KIND_UNKNOWN_FUNCTION = "unknown-function"
-# An MCP server id (mcp:<name>) is installed per instance, so this instance-free check cannot know it.
+# An MCP server id (mcp:<name>), an MCP tool call, or a Python builtin cannot be verified as a catalog function.
 KIND_NOT_CHECKED = "not-checked"
 MCP_ID_PREFIX = mcp_tool_id("")
+_PYTHON_BUILTINS = frozenset(
+    name
+    for name in dir(builtins)
+    if not name.startswith("_") and callable(getattr(builtins, name, None))
+)
 
 
 @dataclass(frozen=True)
@@ -159,15 +167,72 @@ def _prose_lines(lines: list[str]) -> Iterator[tuple[int, str]]:
             yield number, text
 
 
-def check_calls(path: Path, lines: list[str], known: set[str]) -> list[Finding]:
-    """Findings for backticked calls to names that are no agent tool."""
+def _declared_mcp_prefixes(lines: list[str]) -> set[str]:
+    """Tool-name prefixes for ``mcp:<server>`` ids declared in a skill's ``ua-tools`` frontmatter."""
 
-    return [
-        Finding(path, number, KIND_UNKNOWN_FUNCTION, f"{name}() is not a tool function{_closest(name, known)}")
-        for number, text in _prose_lines(lines)
-        for name in _CALL.findall(text)
-        if name not in known
-    ]
+    try:
+        metadata = _frontmatter(lines).get("metadata")
+    except yaml.YAMLError:
+        return set()
+    if not isinstance(metadata, dict):
+        return set()
+    value = metadata.get(SKILL_TOOLS_METADATA_KEY)
+    if not isinstance(value, str):
+        return set()
+    prefixes: set[str] = set()
+    for tool_id in value.split():
+        if tool_id.startswith(MCP_ID_PREFIX):
+            raw = tool_id[len(MCP_ID_PREFIX) :].strip()
+            if raw:
+                prefixes.add(raw.replace("-", "_"))
+    return prefixes
+
+
+def _is_mcp_tool_call(name: str, mcp_prefixes: Iterable[str]) -> bool:
+    if name.startswith("mcp_"):
+        return True
+    return any(name.startswith(f"{prefix}_") for prefix in mcp_prefixes)
+
+
+def check_calls(
+    path: Path,
+    lines: list[str],
+    known: set[str],
+    *,
+    mcp_prefixes: Iterable[str] = (),
+) -> list[Finding]:
+    """Findings for backticked calls to names that are no agent tool.
+
+    Python builtins (such as ``len()``) and MCP tool calls matching a declared
+    ``mcp:<server>`` prefix (or ``mcp_``) are reported as ``not-checked``
+    without failing the check.
+    """
+
+    prefixes = tuple(mcp_prefixes)
+    findings: list[Finding] = []
+    for number, text in _prose_lines(lines):
+        for name in _CALL.findall(text):
+            if name in known:
+                continue
+            if name in _PYTHON_BUILTINS:
+                findings.append(
+                    Finding(path, number, KIND_NOT_CHECKED, f"{name}() is a Python builtin, not a tool function", fails=False)
+                )
+            elif _is_mcp_tool_call(name, prefixes):
+                findings.append(
+                    Finding(
+                        path,
+                        number,
+                        KIND_NOT_CHECKED,
+                        f"{name}() looks like an MCP tool call; MCP servers are installed per instance, so it is not checked",
+                        fails=False,
+                    )
+                )
+            else:
+                findings.append(
+                    Finding(path, number, KIND_UNKNOWN_FUNCTION, f"{name}() is not a tool function{_closest(name, known)}")
+                )
+    return findings
 
 
 def _closest(name: str, known: set[str]) -> str:
@@ -178,9 +243,17 @@ def _closest(name: str, known: set[str]) -> str:
 def check_skill(folder: Path, catalog: ToolCatalog, known: set[str]) -> list[Finding]:
     skill_file = folder / SKILL_FILE
     lines = skill_file.read_text(encoding="utf-8").splitlines()
-    findings = check_declaration(skill_file, lines, catalog) + check_calls(skill_file, lines, known)
+    mcp_prefixes = _declared_mcp_prefixes(lines)
+    findings = check_declaration(skill_file, lines, catalog) + check_calls(
+        skill_file, lines, known, mcp_prefixes=mcp_prefixes
+    )
     for reference in sorted((folder / "references").glob("*.md")):
-        findings += check_calls(reference, reference.read_text(encoding="utf-8").splitlines(), known)
+        findings += check_calls(
+            reference,
+            reference.read_text(encoding="utf-8").splitlines(),
+            known,
+            mcp_prefixes=mcp_prefixes,
+        )
     return findings
 
 

@@ -613,6 +613,34 @@ async def test_wait_and_long_wait_share_persisted_budget_across_restart_and_auth
     finally:
         set_agent_ref(None)
 
+    # C10: held in sync.held_functions (index mode) gives direct guidance only when offered (not blocklisted).
+    agent_indexed_held = _make_agent(restarted, auth_enabled=True, tools=(wait,))
+    agent_indexed_held._strands_parts = SimpleNamespace(
+        sync=SimpleNamespace(held_functions=frozenset({WAIT_TOOL_NAME, LONG_WAIT_TOOL_NAME})),
+        agent=SimpleNamespace(tool_registry=SimpleNamespace(registry={}, dynamic_tools={})),
+    )
+    set_agent_ref(agent_indexed_held)  # type: ignore[arg-type]
+    try:
+        with task_work(TASK_ID):
+            refused_indexed = json.loads(await wait(9, "over", _make_tool_context("tu-indexed-held")))
+            assert "Use long_wait instead" in refused_indexed["reason"]
+    finally:
+        set_agent_ref(None)
+
+    agent_indexed_blocklisted = _make_agent(restarted, auth_enabled=True, tools=(wait,))
+    agent_indexed_blocklisted.tool_filter = {"tool_blocklist": [LONG_WAIT_TOOL_NAME]}
+    agent_indexed_blocklisted._strands_parts = SimpleNamespace(
+        sync=SimpleNamespace(held_functions=frozenset({WAIT_TOOL_NAME, LONG_WAIT_TOOL_NAME})),
+        agent=SimpleNamespace(tool_registry=SimpleNamespace(registry={}, dynamic_tools={})),
+    )
+    set_agent_ref(agent_indexed_blocklisted)  # type: ignore[arg-type]
+    try:
+        with task_work(TASK_ID):
+            refused_blocked = json.loads(await wait(9, "over", _make_tool_context("tu-indexed-blocked")))
+            assert "Use long_wait instead" not in refused_blocked["reason"]
+    finally:
+        set_agent_ref(None)
+
 
 # -- A5 + C06: recurring schedule next-run check with real ScheduleStore --------------------
 

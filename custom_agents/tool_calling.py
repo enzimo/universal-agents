@@ -32,12 +32,15 @@ also checks the shape of every target name: ``call_tool``'s ``name`` is free
 text, so only a name that looks like a tool function name is ever logged,
 shown to the person or stored in task notes.
 
-Callable target rule: ``call_tool`` resolves only names in ``catalog.functions``
-or ``catalog.function_dispatchers`` (when the dispatcher is already in the
-agent's registry). It never searches the registry for non-catalog tools (such
-as ``skills``, MCP tools, or structured-output turn-decision tools) and cancels
-those without renaming so neither access checks nor structured-output failure
-counts are affected.
+Callable target rule: ``call_tool`` resolves catalog functions (in
+``catalog.functions``), catalog dispatchers (when already in the registry),
+single-function catalog tool group ids (for example ``fn:calculator`` ->
+``calculator``), and an active turn-decision ``StructuredOutputTool`` in the
+registry. A multi-function catalog group id returns that group's compact index
+lines and signatures without running anything. Recursion into ``call_tool``
+(and ``use_tools``), plugin tools (such as ``skills``), MCP tools, and inactive
+turn-decision tools stay refused without renaming so neither access checks nor
+structured-output failure counts are affected.
 """
 
 from __future__ import annotations
@@ -55,17 +58,21 @@ from strands.hooks import (
     HookProvider,
     HookRegistry,
 )
+from strands.tools.structured_output.structured_output_tool import StructuredOutputTool
 
 from custom_agents.runtime_guardrails import STRUCTURED_OUTPUT_TOOL_NAMES
-from custom_agents.tool_loading import offered
-from custom_agents.tool_presentation import CALL_TOOL_NAME, index_enabled, withheld_functions
+from custom_agents.tool_loading import group_functions, offered
+from custom_agents.tool_presentation import CALL_TOOL_NAME, index_enabled, scripts_enabled, withheld_functions
+from custom_agents.tool_signatures import append_signature_hint_on_error
 from custom_agents.tool_use_unwrap import checked_target_name, resolve_tool_use
 from custom_tools.provider_contract import tool_name
 
 logger = logging.getLogger(__name__)
 
-# Catalog tools whose functions cannot be called through call_tool (no recursion into tool loading).
-CALL_TOOL_EXCLUDED_TOOLS = frozenset({"fn:tool_loading"})
+# Functions that cannot be called through call_tool (no recursion into call_tool or loading via use_tools).
+CALL_TOOL_EXCLUDED_FUNCTIONS = frozenset({CALL_TOOL_NAME, "use_tools"})
+# Tool-loading helpers forwarded directly when a model wraps them in call_tool.
+CALL_TOOL_TOOL_LOADING_FORWARDED = frozenset({"describe_tools", "find_tools"})
 # Catalog tools owned by Strands plugins rather than providers; always called directly, never through call_tool.
 CALL_TOOL_PLUGIN_TOOLS = frozenset({"fn:skills"})
 # Strictly before Strands' HookOrder.SDK_FIRST (-100), OnRequestToolHook (-10), steering (0), and AccessDecisionHook (+inf).
@@ -136,8 +143,9 @@ def _resolve_target_tool(agent: Any, catalog: Any, registry: Any, name: str) -> 
     """Resolve a target in the callable target set: ``(selected_tool, was_in_registry)``.
 
     Never searches the Strands registry outside ``catalog.functions`` and
-    ``catalog.function_dispatchers`` so non-catalog tools (skills, MCP tools,
-    structured-output tools) can never be selected through ``call_tool``.
+    ``catalog.function_dispatchers`` so non-catalog tools (skills, MCP tools)
+    can never be selected through ``call_tool`` (active turn-decision
+    ``StructuredOutputTool`` calls are handled explicitly before this helper).
     """
 
     if name in catalog.function_dispatchers:
@@ -156,14 +164,9 @@ def _resolve_target_tool(agent: Any, catalog: Any, registry: Any, name: str) -> 
     return tool, False
 
 
-def _append_text_block(result: Any, text: str) -> Any:
-    if not isinstance(result, Mapping):
-        return result
-    content = list(result.get("content") or []) if isinstance(result.get("content"), list) else []
-    content.append({"text": text})
-    updated = dict(result)
-    updated["content"] = content
-    return updated
+def _is_active_structured_output_tool(registry: Any, target: str) -> StructuredOutputTool | None:
+    reg_tool = _registry_lookup(registry, target)
+    return reg_tool if isinstance(reg_tool, StructuredOutputTool) else None
 
 
 class CallToolHook(HookProvider):
@@ -259,33 +262,33 @@ class CallToolHook(HookProvider):
             event.cancel_tool = "call_tool is only available when the tool index is enabled; call tools directly."
             return
 
-        resolved = resolve_tool_use(event.tool_use)
-        if resolved.error:
-            logger.info(
-                "call_tool received invalid inputs. event=call_tool_invalid_input agent_id=%s target=%s tool_use_id=%s error=%s",
-                agent_id,
-                resolved.name or None,
-                tool_use_id or None,
-                resolved.error,
-            )
-            event.cancel_tool = resolved.error
+        resolved = self._resolve_or_cancel(event, tool_use_id)
+        if resolved is None:
             return
-
-        if resolved.inputs_parsed_from_json:
-            logger.info(
-                "call_tool parsed JSON string inputs into an object. "
-                "event=call_tool_inputs_string_parsed agent_id=%s target=%s tool_use_id=%s",
-                agent_id,
-                resolved.name,
-                tool_use_id or None,
-            )
 
         catalog = runtime_access(self.agent).catalog
         registry = getattr(getattr(event, "agent", None), "tool_registry", None)
         target = resolved.name
 
+        if self._forward_structured_output(event, registry, target, resolved.inputs, tool_use_id):
+            return
+
+        unwrapped_target = self._handle_group_target(event, catalog, target, tool_use_id)
+        if unwrapped_target is None:
+            return
+        target = unwrapped_target
+
         if self._cancel_disallowed_target(event, catalog, registry, target, tool_use_id):
             return
+
+        if target in CALL_TOOL_TOOL_LOADING_FORWARDED:
+            logger.info(
+                "call_tool forwarded a tool-loading helper directly. "
+                "event=call_tool_tool_loading_forwarded agent_id=%s target=%s tool_use_id=%s",
+                agent_id,
+                target,
+                tool_use_id or None,
+            )
 
         selected_tool, was_in_registry = (
             _resolve_target_tool(self.agent, catalog, registry, target)
@@ -303,6 +306,162 @@ class CallToolHook(HookProvider):
         event.selected_tool = selected_tool
         if selected_tool is not None and not was_in_registry and tool_use_id:
             self._unshown_calls[tool_use_id] = (target, selected_tool)
+
+    def _resolve_or_cancel(self, event: BeforeToolCallEvent, tool_use_id: str) -> Any | None:
+        agent_id = getattr(self.agent, "id", None)
+        resolved = resolve_tool_use(event.tool_use)
+        if resolved.error:
+            logger.info(
+                "call_tool received invalid inputs. event=call_tool_invalid_input agent_id=%s target=%s tool_use_id=%s error=%s",
+                agent_id,
+                resolved.name or None,
+                tool_use_id or None,
+                resolved.error,
+            )
+            event.cancel_tool = resolved.error
+            return None
+        if resolved.inputs_parsed_from_json:
+            logger.info(
+                "call_tool parsed JSON string inputs into an object. "
+                "event=call_tool_inputs_string_parsed agent_id=%s target=%s tool_use_id=%s",
+                agent_id,
+                resolved.name,
+                tool_use_id or None,
+            )
+        return resolved
+
+    def _forward_structured_output(
+        self,
+        event: BeforeToolCallEvent,
+        registry: Any,
+        target: str,
+        inputs: dict[str, Any],
+        tool_use_id: str,
+    ) -> bool:
+        """Forward ``call_tool(name=<active StructuredOutputTool>)`` to the real turn-decision tool.
+
+        Strands ``StructuredOutputContext.extract_result(tool_uses)`` matches
+        ``tool_use["name"] == expected_tool_name`` on the original ``tool_uses``
+        dicts from the assistant message, so this branch mutates ``event.tool_use``
+        in place (safe because a ``StructuredOutputTool`` never pauses on an
+        interrupt and ends the loop on validation).
+        """
+
+        structured_tool = _is_active_structured_output_tool(registry, target)
+        if structured_tool is None:
+            return False
+        if isinstance(event.tool_use, dict):
+            event.tool_use["name"] = target
+            event.tool_use["input"] = inputs
+        else:
+            event.tool_use = {
+                "toolUseId": event.tool_use.get("toolUseId"),
+                "name": target,
+                "input": inputs,
+            }
+        event.selected_tool = structured_tool
+        logger.info(
+            "call_tool forwarded inputs to the active turn-decision tool. "
+            "event=call_tool_structured_output_forwarded agent_id=%s target=%s tool_use_id=%s",
+            getattr(self.agent, "id", None),
+            target,
+            tool_use_id or None,
+        )
+        return True
+
+    def _handle_group_target(
+        self,
+        event: BeforeToolCallEvent,
+        catalog: Any,
+        target: str,
+        tool_use_id: str,
+    ) -> str | None:
+        """Handle a catalog tool group id passed as ``name``: unwrap 1-function groups, expand multi-function groups.
+
+        Returns the target name to execute (either unchanged ``target`` or the
+        single function name of ``target``), or ``None`` when ``event.cancel_tool``
+        was set and processing should stop.
+        """
+
+        if target not in catalog.tools:
+            return target
+        agent_id = getattr(self.agent, "id", None)
+        if target.startswith("mcp:"):
+            from custom_tools.providers.tool_loading import MCP_LOADS_ON_ITS_OWN
+
+            logger.info(
+                "call_tool refused an MCP server group id. event=call_tool_mcp_refused agent_id=%s target=%s tool_use_id=%s",
+                agent_id,
+                target,
+                tool_use_id or None,
+            )
+            event.cancel_tool = (
+                f"{target} is an MCP server, not a catalog function; call its tools directly. {MCP_LOADS_ON_ITS_OWN}"
+            )
+            return None
+        if target in CALL_TOOL_PLUGIN_TOOLS:
+            logger.info(
+                "call_tool refused a plugin tool group id. event=call_tool_not_catalog_function "
+                "agent_id=%s target=%s tool_use_id=%s",
+                agent_id,
+                target,
+                tool_use_id or None,
+            )
+            event.cancel_tool = f"{target} is a plugin tool group; call its tool directly, not through call_tool."
+            return None
+        candidates = sorted(
+            (group_functions(self.agent, catalog, target) & set(catalog.functions))
+            - withheld_functions(self.agent, catalog)
+        )
+        if not candidates:
+            logger.info(
+                "call_tool received a group id with no callable functions. "
+                "event=call_tool_group_no_functions agent_id=%s group=%s tool_use_id=%s",
+                agent_id,
+                target,
+                tool_use_id or None,
+            )
+            event.cancel_tool = (
+                f"{target} is a tool group with no callable functions available to you. "
+                "Use find_tools to see available tools."
+            )
+            return None
+        if len(candidates) == 1:
+            fn_name = candidates[0]
+            logger.info(
+                "call_tool unwrapped a single-function tool group id. "
+                "event=call_tool_group_unwrapped agent_id=%s group=%s target=%s tool_use_id=%s",
+                agent_id,
+                target,
+                fn_name,
+                tool_use_id or None,
+            )
+            return fn_name
+        from custom_agents.access_runtime import authorization_enabled
+        from custom_agents.strands_parts import current_parts
+        from custom_agents.tool_index import group_index_text, held_functions
+        from custom_tools.tool_lookup import trusted_tools
+
+        lines = group_index_text(catalog, target, candidates, trusted_tools(), scripts=scripts_enabled(self.agent))
+        access_note = ""
+        parts = current_parts(self.agent)
+        sync = getattr(parts, "sync", None) if parts is not None else None
+        if authorization_enabled(getattr(self.agent, "authorization_config", None)) and getattr(sync, "held_functions", None) is not None:
+            if not (set(candidates) & held_functions(self.agent, parts)):
+                access_note = f"\nNote: you do not currently hold {target}; call request_access(tool_id={target!r}) if you need it."
+        logger.info(
+            "call_tool expanded a multi-function tool group id into its index lines. "
+            "event=call_tool_group_expanded agent_id=%s group=%s functions=%d tool_use_id=%s",
+            agent_id,
+            target,
+            len(candidates),
+            tool_use_id or None,
+        )
+        event.cancel_tool = (
+            f"{target} is a tool group, not a function name. "
+            f"Call one of its functions with {CALL_TOOL_NAME}(name='<function>', inputs={{...}}):\n{lines}{access_note}"
+        )
+        return None
 
     def _cancel_unresolved(self, event: BeforeToolCallEvent, catalog: Any, registry: Any, target: str, tool_use_id: str) -> bool:
         """Cancel a target that resolved to no tool, unless no tool can run under its name.
@@ -343,8 +502,7 @@ class CallToolHook(HookProvider):
         tool_use_id: str,
     ) -> bool:
         agent_id = getattr(self.agent, "id", None)
-        binding = catalog.functions.get(target)
-        if target == CALL_TOOL_NAME or (binding is not None and binding.tool_id in CALL_TOOL_EXCLUDED_TOOLS):
+        if target in CALL_TOOL_EXCLUDED_FUNCTIONS:
             logger.info(
                 "call_tool refused an excluded target. event=call_tool_excluded_target agent_id=%s target=%s tool_use_id=%s",
                 agent_id,
@@ -392,30 +550,13 @@ class CallToolHook(HookProvider):
     def after_tool_call(self, event: AfterToolCallEvent) -> None:
         tool_use_id = str(event.tool_use.get("toolUseId") or "") if isinstance(event.tool_use, Mapping) else ""
         tracked = self._unshown_calls.pop(tool_use_id, None) if tool_use_id else None
-        if tracked is None:
-            return
-        if event.cancel_message is not None or event.selected_tool is None:
-            return
-        result = event.result
-        if not isinstance(result, Mapping) or result.get("status") != "error":
-            return
-        target_name, tool = tracked
-        try:
-            from custom_agents.tool_index import signature
-
-            full_sig = signature(target_name, tool)
-            event.result = _append_text_block(
-                result,
-                f"Full signature for {target_name}: {full_sig}",
-            )
-        except Exception:  # noqa: BLE001 - signature hint is best effort; keep the tool's own error result
-            logger.exception(
-                "Could not append full signature to a failed call_tool result. "
-                "event=call_tool_signature_hint_failed agent_id=%s target=%s tool_use_id=%s",
-                getattr(self.agent, "id", None),
-                target_name,
-                tool_use_id,
-            )
+        append_signature_hint_on_error(
+            self.agent,
+            event,
+            tracked,
+            tool_use_id=tool_use_id,
+            log_event="call_tool_signature_hint_failed",
+        )
 
     def after_invocation(self, event: AfterInvocationEvent) -> None:
         del event
@@ -423,8 +564,9 @@ class CallToolHook(HookProvider):
 
 
 __all__ = [
-    "CALL_TOOL_EXCLUDED_TOOLS",
+    "CALL_TOOL_EXCLUDED_FUNCTIONS",
     "CALL_TOOL_HOOK_ORDER",
     "CALL_TOOL_NAME",
+    "CALL_TOOL_TOOL_LOADING_FORWARDED",
     "CallToolHook",
 ]

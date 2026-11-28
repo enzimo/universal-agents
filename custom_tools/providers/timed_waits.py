@@ -81,21 +81,29 @@ def _interrupt_reason(
 
 
 def _agent_has_tool(agent: Any, name: str) -> bool:
-    """Whether ``name`` is currently held/offered to this agent's model.
+    """Whether ``name`` is currently held and callable by this agent's model.
 
-    When a Strands agent with a ``tool_registry`` is attached, checks both that
-    registry and the tool-sync's ``held_functions`` (so tools held in the tool
-    index without being loaded into the registry still count as held). Falls
-    back to ``agent.tools`` only when no Strands registry is present.
+    When a tool-sync record is attached, checks the same callable-function set
+    the tool index lists (``held_functions`` filtered by the operator's
+    allowlist/blocklist and presentation's withheld functions). Otherwise
+    checks the active Strands ``tool_registry``, falling back to ``agent.tools``
+    only when no Strands registry is present.
     """
 
+    from custom_agents.access_runtime import runtime_access
     from custom_agents.strands_parts import current_parts, turn_strands_agent
+    from custom_agents.tool_index import callable_functions
 
     parts = current_parts(agent)
     sync = getattr(parts, "sync", None) if parts is not None else None
-    held = getattr(sync, "held_functions", None)
-    if held is not None and name in held:
-        return True
+    if getattr(sync, "held_functions", None) is not None:
+        try:
+            catalog = runtime_access(agent).catalog
+        except RuntimeError:
+            from access_catalog.catalog import load_catalog
+
+            catalog = load_catalog(getattr(agent, "instance_root", None))
+        return name in callable_functions(agent, catalog, parts)
     registry = getattr(turn_strands_agent(agent), "tool_registry", None)
     if registry is not None:
         return name in getattr(registry, "registry", {}) or name in getattr(registry, "dynamic_tools", {})

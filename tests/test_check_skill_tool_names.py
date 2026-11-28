@@ -81,13 +81,32 @@ def test_invalid_and_oversized_declarations_are_reported(tmp_path: Path) -> None
 
 
 def test_a_declared_mcp_server_is_reported_as_not_checked_without_failing(tmp_path: Path, capsys) -> None:
-    write_skill(tmp_path, "tickets", "metadata:\n  ua-tools: mcp:tickets fn:objectives\n", "Body.")
+    write_skill(
+        tmp_path,
+        "tickets",
+        "metadata:\n  ua-tools: mcp:tickets mcp:my-crm fn:objectives\n",
+        "Search with `tickets_search(query='open')`, count with `len(items)`, sort with `sorted(items)`, "
+        "and inspect `my_crm_lookup(id='1')` or `mcp_custom_ping()`.",
+        reference="Also check `tickets_get(id='2')` and `dict(a=1)`.\n",
+    )
 
-    [finding] = check([tmp_path])
+    findings = check([tmp_path])
 
-    assert (finding.kind, finding.fails) == (KIND_NOT_CHECKED, False) and "mcp:tickets" in finding.message
+    assert all(f.kind == KIND_NOT_CHECKED and not f.fails for f in findings), [str(f) for f in findings]
+    messages = "\n".join(f.message for f in findings)
+    assert "mcp:tickets is an MCP server id" in messages
+    assert "mcp:my-crm is an MCP server id" in messages
+    assert "tickets_search() looks like an MCP tool call" in messages
+    assert "my_crm_lookup() looks like an MCP tool call" in messages
+    assert "mcp_custom_ping() looks like an MCP tool call" in messages
+    assert "tickets_get() looks like an MCP tool call" in messages
+    assert "len() is a Python builtin" in messages
+    assert "sorted() is a Python builtin" in messages
+    assert "dict() is a Python builtin" in messages
     assert main([str(tmp_path)]) == 0
-    assert "not-checked: mcp:tickets is an MCP server id" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "not-checked: mcp:tickets is an MCP server id" in out
+    assert "not-checked: len() is a Python builtin" in out
 
 
 def test_the_command_exits_1_with_findings_0_when_clean_and_2_on_bad_arguments(tmp_path: Path, capsys) -> None:

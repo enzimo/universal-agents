@@ -598,10 +598,12 @@ def test_a3_wrong_calls_through_call_tool_get_expected_answers(storage: Any) -> 
     for cid, target in (
         ("cid-recurse", CALL_TOOL_NAME),
         ("cid-use", "use_tools"),
-        ("cid-find", "find_tools"),
-        ("cid-desc", "describe_tools"),
     ):
         assert f"{target} cannot be called through call_tool" in _result_text(step[cid])
+
+    assert step["cid-find"]["status"] == "success", _result_text(step["cid-find"])
+    assert step["cid-desc"]["status"] == "success", _result_text(step["cid-desc"])
+    assert "calculator" in _result_text(step["cid-desc"])
 
 
 def test_a3_call_tool_inside_tool_script_is_refused() -> None:
@@ -1371,3 +1373,270 @@ def test_c09_call_tool_wait_pauses_resumes_once_and_records_wait_in_ledger(
     assert payload["waited_minutes"] == 5.1
     assert parts.loaded.loaded() == frozenset(), "call_tool(wait) must not load fn:wait"
     assert "wait" not in inner.tool_registry.registry
+
+
+# -- A6: tolerant call_tool (group ids, turn decision, tool-loading helpers, recursion) -------
+
+
+@needs_cedar
+def test_a6_call_tool_unwraps_single_function_group_and_expands_multi_function_group(
+    storage: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    from custom_tools.tool_lookup import trusted_tools
+
+    ua = _make_ua_agent(storage, agent_type="WebResearchAgent", lead=False, mode=TOOL_PRESENTATION_INDEX_AND_SCRIPTS)
+    inner, parts = _build_agent(
+        ua,
+        [
+            [
+                ("g-one", CALL_TOOL_NAME, {"name": "fn:calculator", "inputs": {"expression": "9*9"}}),
+                ("g-many", CALL_TOOL_NAME, {"name": "fn:knowledge", "inputs": {}}),
+                ("g-unheld", CALL_TOOL_NAME, {"name": "fn:heartbeat", "inputs": {}}),
+                ("g-empty", CALL_TOOL_NAME, {"name": "cli:github", "inputs": {}}),
+                ("g-plugin", CALL_TOOL_NAME, {"name": "fn:skills", "inputs": {}}),
+            ]
+        ],
+    )
+    parts.sync = SimpleNamespace(held_functions=frozenset({"calculator", "knowledge_search", "knowledge_read"}))
+
+    with caplog.at_level(logging.INFO, logger="custom_agents.tool_calling"):
+        asyncio.run(inner.invoke_async("try groups"))
+
+    [step] = _tool_results_by_step(inner)
+    assert step["g-one"]["status"] == "success" and "81" in _result_text(step["g-one"])
+    assert parts.loaded.loaded() == frozenset()
+
+    many_text = _result_text(step["g-many"])
+    assert step["g-many"]["status"] == "error"
+    assert "fn:knowledge (Knowledge base)" in many_text
+    assert "- knowledge_search(query?, space?," in many_text
+    assert "request_access" not in many_text
+
+    unheld_text = _result_text(step["g-unheld"])
+    assert step["g-unheld"]["status"] == "error"
+    assert "fn:heartbeat" in unheld_text
+    assert "request_access(tool_id='fn:heartbeat')" in unheld_text
+
+    assert step["g-empty"]["status"] == "error" and "no callable functions" in _result_text(step["g-empty"])
+    assert step["g-plugin"]["status"] == "error" and "plugin tool group" in _result_text(step["g-plugin"])
+
+    assert "event=call_tool_group_unwrapped" in caplog.text
+    assert "event=call_tool_group_expanded" in caplog.text
+    assert "event=call_tool_group_no_functions" in caplog.text
+
+    # Auth-off single-function group outside definition is refused cleanly (no widening).
+    ua_off = _make_ua_agent(
+        storage,
+        agent_type="WebResearchAgent",
+        enabled=False,
+        mode=TOOL_PRESENTATION_INDEX,
+        tools=[call_tool, trusted_tools()["calculator"]],
+    )
+    inner_off, _ = _build_agent(
+        ua_off,
+        [[("g-off", CALL_TOOL_NAME, {"name": "fn:changes", "inputs": {"change_id": "chg-1"}})]],
+    )
+    asyncio.run(inner_off.invoke_async("go"))
+    [step_off] = _tool_results_by_step(inner_off)
+    assert step_off["g-off"]["status"] == "error" and "no callable functions" in _result_text(step_off["g-off"])
+
+
+def test_a6_single_function_group_record_change_still_orders_first_in_changes_first_executor(storage: Any) -> None:
+    from custom_tools.tool_lookup import trusted_tools
+
+    ua = _make_ua_agent(storage, agent_type="TeamArchitect", lead=True, enabled=False, mode=TOOL_PRESENTATION_INDEX)
+    inner, _parts = _build_agent(
+        ua,
+        [
+            [
+                ("read-1", "calculator", {"expression": "1+1"}),
+                ("chg", CALL_TOOL_NAME, {"name": "fn:changes", "inputs": "not-an-object"}),
+            ]
+        ],
+        registry_tools=[trusted_tools()["calculator"]],
+    )
+    asyncio.run(inner.invoke_async("go"))
+
+    [step] = _tool_results_by_step(inner)
+    assert step["chg"]["status"] == "error" and "must be an object" in _result_text(step["chg"])
+    assert step["read-1"]["status"] == "error" and "Not run:" in _result_text(step["read-1"])
+
+
+@needs_cedar
+def test_a6_call_tool_forwards_active_turn_decision_structured_output_and_handles_validation_error(
+    storage: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    from custom_agents.structured_llm_messages import ModelAgentTurnDecision
+
+    ua = _make_ua_agent(storage, agent_type="TeamArchitect", lead=True, mode=TOOL_PRESENTATION_INDEX)
+    guardrails = RuntimeGuardrailsPlugin(structured_output_failure_threshold=2)
+    inner, _parts = _build_agent(
+        ua,
+        [
+            [
+                (
+                    "so-bad",
+                    CALL_TOOL_NAME,
+                    {"name": "ModelAgentTurnDecision", "inputs": {"actions": [{"action_type": "not_a_real_action"}]}},
+                )
+            ],
+            [
+                (
+                    "so-ok",
+                    CALL_TOOL_NAME,
+                    {
+                        "name": "ModelAgentTurnDecision",
+                        "inputs": {
+                            "actions": [
+                                {"action_type": "task_response", "task": {"answer": "All set."}},
+                            ]
+                        },
+                    },
+                )
+            ],
+        ],
+        guardrails=guardrails,
+    )
+    invocation_state: dict[str, Any] = {}
+    with caplog.at_level(logging.INFO, logger="custom_agents.tool_calling"):
+        result = asyncio.run(
+            inner.invoke_async(
+                "answer",
+                structured_output_model=ModelAgentTurnDecision,
+                invocation_state=invocation_state,
+            )
+        )
+
+    assert isinstance(result.structured_output, ModelAgentTurnDecision)
+    assert result.structured_output.actions[0].action_type == "task_response"
+    assert result.structured_output.actions[0].task.answer == "All set."
+    assert "event=call_tool_structured_output_forwarded" in caplog.text
+    step1, step2 = _tool_results_by_step(inner)
+    assert step1["so-bad"]["status"] == "error" and "Validation failed" in _result_text(step1["so-bad"])
+    assert step2["so-ok"]["status"] == "success"
+    request_state = invocation_state.get("request_state") or {}
+    assert request_state.get(RuntimeGuardrailsPlugin._STRUCTURED_COUNT_KEY, 0) == 0, "success resets failure count"
+
+
+@needs_cedar
+def test_a6_call_tool_forwards_describe_tools_and_find_tools_and_logs_events(
+    storage: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    ua = _make_ua_agent(storage, agent_type="TeamArchitect", lead=True, mode=TOOL_PRESENTATION_INDEX_AND_SCRIPTS)
+    inner, _parts = _build_agent(
+        ua,
+        [
+            [
+                ("tl-find", CALL_TOOL_NAME, {"name": "find_tools", "inputs": {"query": "calculator"}}),
+                ("tl-desc", CALL_TOOL_NAME, {"name": "describe_tools", "inputs": {"names": ["calculator"]}}),
+            ]
+        ],
+    )
+    with caplog.at_level(logging.INFO, logger="custom_agents.tool_calling"):
+        asyncio.run(inner.invoke_async("inspect"))
+
+    [step] = _tool_results_by_step(inner)
+    assert step["tl-find"]["status"] == "success" and "fn:calculator" in _result_text(step["tl-find"])
+    assert step["tl-desc"]["status"] == "success" and "calculator(" in _result_text(step["tl-desc"])
+    assert caplog.text.count("event=call_tool_tool_loading_forwarded") == 2
+
+
+# -- PR #224 follow-ups + C06: streaming cache performance and duplicate "name" handling -----
+
+
+def test_c06_streaming_unwrapper_and_callbacks_stay_fast_on_100kb_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from custom_agents.tool_use_unwrap import StreamingToolUseUnwrapper
+
+    payload_text = "x" * 100_000
+    call_tool_json = json.dumps({"name": "file_write", "inputs": {"path": "team/a.txt", "content": payload_text}})
+    inputs_first_json = json.dumps({"inputs": {"path": "team/a.txt", "content": payload_text}, "name": "file_write"})
+    direct_json = json.dumps({"path": "team/a.txt", "content": payload_text})
+    chunk_size = 50
+
+    loads_count = 0
+    real_loads = json.loads
+
+    def counting_loads(*args: Any, **kwargs: Any) -> Any:
+        nonlocal loads_count
+        loads_count += 1
+        return real_loads(*args, **kwargs)
+
+    def _run_stream(tool_name_outer: str, full_json: str) -> tuple[float, list[str], list[str]]:
+        emitted: list[str] = []
+        activity = ActivityPhaseCallbackHandler(
+            emit_activity=lambda **kw: emitted.append(kw["details"]["tool_name"]),
+            task_id="t-perf",
+        )
+        limits = ToolCallLimitCallbackHandler(max_tool_calls=5, delegate=activity)
+        unwrapper = StreamingToolUseUnwrapper()
+        t0 = time.perf_counter()
+        for end in range(chunk_size, len(full_json) + chunk_size, chunk_size):
+            piece = full_json[:end]
+            tu = {"toolUseId": "big-1", "name": tool_name_outer, "input": piece}
+            unwrapper.unwrap(tu)
+            limits(current_tool_use=tu)
+        elapsed = time.perf_counter() - t0
+        return elapsed, emitted, list(limits.tool_sequence)
+
+    monkeypatch.setattr("custom_agents.tool_use_unwrap.json.loads", counting_loads)
+    ct_elapsed, ct_emitted, ct_seq = _run_stream(CALL_TOOL_NAME, call_tool_json)
+    assert ct_emitted == ["file_write"] and ct_seq == ["file_write"]
+    # 3 handlers (unwrapper, limits, activity) parse at completion once each -> 3 calls total (not ~6,000).
+    assert loads_count == 3, f"expected 1 json.loads per handler at completion, got {loads_count}"
+
+    loads_count = 0
+    if_elapsed, if_emitted, if_seq = _run_stream(CALL_TOOL_NAME, inputs_first_json)
+    assert if_emitted == ["file_write"] and if_seq == ["file_write"]
+    assert loads_count <= 6, f"inputs-before-name stream should not parse partial chunks, got {loads_count}"
+
+    dir_elapsed, dir_emitted, dir_seq = _run_stream("file_write", direct_json)
+    assert dir_emitted == ["file_write"] and dir_seq == ["file_write"]
+    assert ct_elapsed < 1.0 and if_elapsed < 1.0, (
+        f"100 KB call_tool stream too slow: name-first={ct_elapsed:.3f}s inputs-first={if_elapsed:.3f}s direct={dir_elapsed:.3f}s"
+    )
+
+
+def test_di3_duplicate_name_key_reports_only_final_function_in_limits_and_updates_activity() -> None:
+    emitted: list[str] = []
+    activity = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted.append(kw["details"]["tool_name"]),
+        task_id="t-dup",
+    )
+    limits = ToolCallLimitCallbackHandler(max_tool_calls=0, raise_on_exceeded=False, delegate=activity)
+
+    # Streamed duplicate name: first "calculator", then completed with final "memory" (the one json.loads runs).
+    _stream(
+        limits,
+        "dup-1",
+        CALL_TOOL_NAME,
+        [
+            '{"name": "calculator", ',
+            '"inputs": {"action": "list"}, ',
+            '"name": "memory"}',
+        ],
+    )
+    assert limits.tool_sequence == ["memory"]
+    assert limits.tool_observations[0]["name"] == "memory"
+    assert limits.limit_error is not None
+    assert limits.limit_error.last_attempted_tool == "memory"
+    assert limits.limit_error.tool_sequence == ["memory"]
+    # Activity emitted on first readable name, then updated to the final function that runs.
+    assert emitted == ["calculator", "memory"]
+
+    # Complete single-chunk duplicate name reports only the function that runs.
+    emitted2: list[str] = []
+    activity2 = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted2.append(kw["details"]["tool_name"]),
+        task_id="t-dup-2",
+    )
+    activity2(
+        current_tool_use={
+            "toolUseId": "dup-2",
+            "name": CALL_TOOL_NAME,
+            "input": '{"name": "calculator", "name": "memory", "inputs": {"action": "list"}}',
+        }
+    )
+    assert emitted2 == ["memory"]

@@ -65,11 +65,19 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from strands.hooks import BeforeModelCallEvent, BeforeToolCallEvent, HookProvider, HookRegistry
+from strands.hooks import (
+    AfterInvocationEvent,
+    AfterToolCallEvent,
+    BeforeModelCallEvent,
+    BeforeToolCallEvent,
+    HookProvider,
+    HookRegistry,
+)
 
 from access_catalog.tool_functions import functions_of_tools
 from custom_agents.model_runtime_profile import DEFAULT_MAX_TOOLS_PER_REQUEST
-from custom_agents.tool_presentation import on_request_groups, withheld_functions
+from custom_agents.tool_presentation import index_enabled, on_request_groups, withheld_functions
+from custom_agents.tool_signatures import append_signature_hint_on_error
 from custom_tools.provider_contract import tool_name
 from custom_tools.tool_script_context import in_tool_script
 
@@ -524,13 +532,17 @@ class ToolLimitHook(HookProvider):
 
 
 class OnRequestToolHook(HookProvider):
-    """A call to a function of a group not loaded gets its tool and loads the group; calls mark groups used."""
+    """Give unloaded on-request calls their tool: direct execution in index mode, group load in full definitions."""
 
     name = "on_request_tools"
 
     def __init__(self, agent: Any, parts: Any) -> None:
         self.agent = agent
         self.parts = parts
+        # Direct calls to indexed functions whose definition was not in the registry:
+        # toolUseId -> (function_name, selected_tool). Used to append the full signature
+        # on an error result, matching CallToolHook.
+        self._unshown_calls: dict[str, tuple[str, Any]] = {}
 
     def _may_load(self, name: str) -> bool:
         """With authorization on the access hook decides the call; with it off only the definition's tools load.
@@ -545,8 +557,18 @@ class OnRequestToolHook(HookProvider):
             return True
         return name in {tool_name(tool) for tool in getattr(self.agent, "tools", ()) or ()}
 
+    def _select_unloaded_tool(self, name: str) -> Any | None:
+        """Select a catalog function that is offered by tool settings and allowed by authorization mode."""
+
+        tool = self._tool_for(name)
+        if tool is None or not offered(self.agent, [tool]) or not self._may_load(name):
+            return None
+        return tool
+
     def register_hooks(self, registry: HookRegistry, **_: Any) -> None:
         registry.add_callback(BeforeToolCallEvent, self.before_tool_call, order=ON_REQUEST_TOOL_HOOK_ORDER)
+        registry.add_callback(AfterToolCallEvent, self.after_tool_call)
+        registry.add_callback(AfterInvocationEvent, self.after_invocation)
 
     def before_tool_call(self, event: BeforeToolCallEvent) -> None:
         if getattr(event, "cancel_tool", False):
@@ -569,12 +591,44 @@ class OnRequestToolHook(HookProvider):
         if event.selected_tool is not None:
             state.used(tool_id)
             return
-        if tool_id not in hidden_tool_ids(self.agent, catalog, loaded=state):
+        if index_enabled(self.agent):
+            self._select_index_direct_call(event, tool_id, name)
             return
-        tool = self._tool_for(name)
-        if tool is None or not offered(self.agent, [tool]) or not self._may_load(name):
+        self._select_and_load_group(event, catalog, state, tool_id, name)
+
+    def _select_index_direct_call(self, event: BeforeToolCallEvent, tool_id: str, name: str) -> None:
+        """In index setups a direct call by name runs like call_tool: no group load and no cap slot."""
+
+        tool = self._select_unloaded_tool(name)
+        if tool is None:
             return
-        state.load([tool_id])
+        event.selected_tool = tool
+        tool_use_id = str(event.tool_use.get("toolUseId") or "") if isinstance(event.tool_use, Mapping) else ""
+        if tool_use_id:
+            self._unshown_calls[tool_use_id] = (name, tool)
+        logger.info(
+            "A direct call to an indexed tool selected it without loading its group. "
+            "event=index_tool_direct_call agent_id=%s tool_id=%s function=%s",
+            getattr(self.agent, "id", None),
+            tool_id,
+            name,
+        )
+
+    def _select_and_load_group(
+        self, event: BeforeToolCallEvent, catalog: Any, state: LoadedTools, tool_id: str, name: str
+    ) -> None:
+        """In full_definitions, select an unloaded group's tool and load the group (including concurrent step calls)."""
+
+        already_loaded = tool_id in state.loaded()
+        if not already_loaded and tool_id not in hidden_tool_ids(self.agent, catalog, loaded=state):
+            return
+        tool = self._select_unloaded_tool(name)
+        if tool is None:
+            return
+        if already_loaded:
+            state.used(tool_id)
+        else:
+            state.load([tool_id])
         event.selected_tool = tool
         logger.info(
             "A call to a tool that was not loaded loaded its group. event=tool_group_loaded_on_call agent_id=%s "
@@ -583,6 +637,21 @@ class OnRequestToolHook(HookProvider):
             tool_id,
             name,
         )
+
+    def after_tool_call(self, event: AfterToolCallEvent) -> None:
+        tool_use_id = str(event.tool_use.get("toolUseId") or "") if isinstance(event.tool_use, Mapping) else ""
+        tracked = self._unshown_calls.pop(tool_use_id, None) if tool_use_id else None
+        append_signature_hint_on_error(
+            self.agent,
+            event,
+            tracked,
+            tool_use_id=tool_use_id,
+            log_event="index_direct_call_signature_hint_failed",
+        )
+
+    def after_invocation(self, event: AfterInvocationEvent) -> None:
+        del event
+        self._unshown_calls.clear()
 
     def _tool_for(self, name: str) -> Any | None:
         """The function to give a call: with authorization on any trusted function (the access hook decides it),
@@ -613,8 +682,8 @@ class OnRequestToolHook(HookProvider):
 
         if event.selected_tool is not None:
             return
-        tool = self._tool_for(name)
-        if tool is None or not offered(self.agent, [tool]) or not self._may_load(name):
+        tool = self._select_unloaded_tool(name)
+        if tool is None:
             return
         event.selected_tool = tool
 

@@ -210,8 +210,8 @@ def test_compact_signature_inlines_short_enums_and_caps_optional_args() -> None:
     no_args = SimpleNamespace(tool_spec={"inputSchema": {"json": {"type": "object", "properties": {}}}})
     assert signature("ping", no_args, compact=True) == "ping()"
     assert signature("exa_get_contents", TOOLS["exa_get_contents"], compact=True).startswith("exa_get_contents(urls[],")
-    assert signature("memory", TOOLS["memory"], compact=True, key_inputs=CATALOG.functions["memory"].key_inputs) == (
-        "memory(action=list|create|replace|delete|undo, bank=coremem|usermem, fact_text?, memory_id?, record_digest?, +8 optional)"
+    assert signature("topic_tags", TOOLS["topic_tags"], compact=True, key_inputs=CATALOG.functions["topic_tags"].key_inputs) == (
+        "topic_tags(action=list|tag_thread|tag_turn|untag|find, conversation_id?, tags[]?, +2 optional)"
     )
 
 
@@ -219,7 +219,7 @@ def test_compact_signature_inlines_short_enums_and_caps_optional_args() -> None:
 
 
 def test_the_index_groups_functions_by_the_group_use_tools_loads() -> None:
-    text = index_text(CATALOG, {"knowledge_search", "knowledge_write", "memory"}, TOOLS, scripts=False)
+    text = index_text(CATALOG, {"knowledge_search", "knowledge_write", "topic_tags"}, TOOLS, scripts=False)
     lines = text.splitlines()
     assert lines[0] == "Your other tools:"
     assert "call_tool(name='<function>', inputs={...})" in lines[1]
@@ -232,7 +232,7 @@ def test_the_index_groups_functions_by_the_group_use_tools_loads() -> None:
     )
     assert any(
         line.startswith(
-            "- memory(action=list|create|replace|delete|undo, bank=coremem|usermem, fact_text?, memory_id?, record_digest?, +8 optional):"
+            "- topic_tags(action=list|tag_thread|tag_turn|untag|find, conversation_id?, tags[]?, +2 optional):"
         )
         for line in lines
     )
@@ -247,10 +247,10 @@ def test_the_index_groups_functions_by_the_group_use_tools_loads() -> None:
 
 
 def test_with_scripts_the_index_marks_what_a_script_may_call() -> None:
-    text = index_text(CATALOG, {"knowledge_search", "knowledge_write", "memory"}, TOOLS, scripts=True)
+    text = index_text(CATALOG, {"knowledge_search", "knowledge_write", "topic_tags"}, TOOLS, scripts=True)
     assert any(line.startswith("- knowledge_search(") and ") [script]:" in line for line in text.splitlines())
     assert any(line.startswith("- knowledge_write(") and "[script" not in line for line in text.splitlines())
-    assert any(line.startswith("- memory(") and "[script: action=" in line for line in text.splitlines())
+    assert any(line.startswith("- topic_tags(") and "[script: action=" in line for line in text.splitlines())
     assert "run_tool_script" in text
 
 
@@ -295,8 +295,10 @@ def test_with_an_index_the_team_lead_starts_with_its_core_and_the_index_lists_th
     } <= shown
     assert "knowledge_search" not in shown and "topic_tags" not in shown and "query_agent_state" not in shown
     assert "plan_runtime_setting_change" in shown, "kept-shown functions stay shown"
+    memory_tool = registry.registry.get("memory") or registry.dynamic_tools.get("memory")
+    assert memory_tool is not None and "fact_text" in memory_tool.tool_spec["inputSchema"]["json"]["properties"]
     assert prompt.startswith("BASE\n\nYour other tools:")
-    assert "- knowledge_search(query?, space?," in prompt and "- topic_tags(" in prompt and "- query_agent_state(" in prompt
+    assert "- knowledge_search(query?, space?," in prompt and "- topic_tags(action=list|tag_thread|tag_turn|untag|find, conversation_id?, tags[]?," in prompt and "- query_agent_state(" in prompt
     assert not any(f"- {name}(" in prompt for name in core), "the core and always-shown functions are not repeated in the index"
 
 
@@ -315,16 +317,16 @@ def test_loading_a_group_shows_it_without_changing_the_index(storage, tmp_path) 
 
 
 @needs_cedar
-def test_a_call_by_name_from_the_index_loads_its_group(storage, tmp_path) -> None:
+def test_a_call_by_name_from_the_index_runs_without_loading_its_group(storage, tmp_path) -> None:
     lead = index_lead(storage, tmp_path)
     registry, hook = model_view(lead)
     next_model_call(hook, registry)
-    event = SimpleNamespace(tool_use={"name": "knowledge_search"}, selected_tool=None)
+    event = SimpleNamespace(tool_use={"toolUseId": "tu-1", "name": "knowledge_search"}, selected_tool=None)
 
     OnRequestToolHook(lead, main_parts(lead)).before_tool_call(event)
 
     assert tool_name(event.selected_tool) == "knowledge_search"
-    assert "fn:knowledge" in loaded_tools(lead).loaded()
+    assert loaded_tools(lead).loaded() == frozenset(), "direct index calls run like call_tool without loading groups"
 
 
 @needs_cedar

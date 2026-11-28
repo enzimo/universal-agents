@@ -19,12 +19,13 @@ How it works:
 - **Where it goes.** ``ToolIndexHook`` runs before every model call, after the
   tool-list sync, and appends the index to the Strands agent's system prompt
   when it changed. Strands reads the system prompt after these hooks.
-- **Using a listed function.** ``use_tools`` loads its group, a call by name
-  loads it too (``custom_agents.tool_loading.OnRequestToolHook``), and
-  ``describe_tools`` returns the exact inputs (``signature``). With tool
-  scripts, functions marked ``script`` run from ``run_tool_script`` without
-  loading (``script_inputs``). Nothing here gives access: the access hook
-  decides every call.
+- **Using a listed function.** ``call_tool`` or a direct call by name
+  (``custom_agents.tool_loading.OnRequestToolHook``) runs the function in one
+  step without loading its group into later model calls; ``use_tools`` loads
+  its group, and ``describe_tools`` returns the exact inputs (``signature``).
+  With tool scripts, functions marked ``script`` run from ``run_tool_script``
+  without loading (``script_inputs``). Nothing here gives access: the access
+  hook decides every call.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from typing import Any
 from strands.hooks import BeforeModelCallEvent, HookProvider, HookRegistry
 
 from custom_agents.tool_presentation import CALL_TOOL_NAME
+from custom_agents.tool_signatures import COMPACT_SIGNATURE_MAX_ENUM, signature
 from custom_messages.contracts.access_v2 import AccessLevel
 
 logger = logging.getLogger(__name__)
@@ -46,13 +48,6 @@ logger = logging.getLogger(__name__)
 TOOL_INDEX_HOOK_ORDER = -90.0
 # The longest first sentence an index line may carry (tests/test_tool_index.py checks every tool).
 MAX_INDEX_SENTENCE_CHARS = 160
-# Index lines carry a compact signature so the model can call through call_tool without
-# describe_tools: the required inputs (short enums inlined as a|b|c, at most COMPACT_SIGNATURE_MAX_ENUM
-# values; lists marked [] and objects {}) and a count of the optional ones ("+N optional").
-# Full typed signatures on every line cost the team lead ~59% of full definitions (budget is 50%).
-# Optional names without their allowed values made models guess them in the live comparison
-# (calculator(mode='exact'), get_self_status(info_type='basic'), refused and retried every run).
-COMPACT_SIGNATURE_MAX_ENUM = 6
 # Catalog tools whose functions never run from a tool script: loading and finding
 # tools, the script tool itself, and model-context loading, which only a direct
 # call can hand to the model. Functions that pause the running task with a local
@@ -63,7 +58,6 @@ SCRIPT_EXCLUDED_TOOLS = frozenset({"fn:tool_loading", "fn:tool_scripts"})
 SCRIPT_EXCLUDED_FUNCTIONS = frozenset({"load_local_media_for_model_context"})
 
 _SENTENCE_END = re.compile(r"(.+?[.!?])(?:\s|$)")
-_JSON_TYPES = {"string": "str", "integer": "int", "number": "float", "boolean": "bool", "object": "dict", "null": "None"}
 
 
 def first_sentence(description: str) -> str:
@@ -189,95 +183,6 @@ def _description(tool: Any) -> str:
     return str(spec.get("description") or "")
 
 
-def _schema_of(tool: Any) -> Mapping[str, Any]:
-    spec = getattr(tool, "tool_spec", None) or {}
-    schema = spec.get("inputSchema") or {}
-    return schema.get("json", schema) if isinstance(schema, Mapping) else {}
-
-
-def _type_of(schema: Mapping[str, Any]) -> str:
-    """A Python-style type for one JSON schema (best effort; the description carries the details)."""
-
-    if "enum" in schema:
-        return "Literal[" + ", ".join(repr(value) for value in schema["enum"]) + "]"
-    for key in ("anyOf", "oneOf"):
-        if key in schema:
-            parts = [_type_of(option) for option in schema[key] if isinstance(option, Mapping)]
-            return " | ".join(dict.fromkeys(parts)) or "Any"
-    kind = schema.get("type")
-    if isinstance(kind, list):
-        return " | ".join(_JSON_TYPES.get(str(item), "Any") for item in kind)
-    if kind == "array":
-        items = schema.get("items")
-        return f"list[{_type_of(items) if isinstance(items, Mapping) else 'Any'}]"
-    return _JSON_TYPES.get(str(kind), "Any")
-
-
-def _compact_arg(argument: str, prop: Mapping[str, Any], *, optional: bool = False) -> str:
-    """Format one argument for a compact index signature (short enum choices inline, list/object marked)."""
-
-    suffix = "?" if optional else ""
-    enum_values = prop.get("enum")
-    if (
-        isinstance(enum_values, list)
-        and 1 <= len(enum_values) <= COMPACT_SIGNATURE_MAX_ENUM
-        and all(isinstance(v, (str, int, float, bool)) for v in enum_values)
-    ):
-        return f"{argument}{suffix}={'|'.join(str(v) for v in enum_values)}"
-    # A list or object is marked ([] or {}) so the model does not send it as text;
-    # Strands' input validation does not turn a string into a list or a dict.
-    kind = _type_of(prop)
-    marker = "[]" if kind.startswith("list[") else "{}" if kind.startswith("dict") else ""
-    return f"{argument}{marker}{suffix}"
-
-
-def _compact_signature(name: str, tool: Any, *, key_inputs: Iterable[str] = ()) -> str:
-    """Compact signature for index lines: required args, key optional args ('?'), then '+N optional'."""
-
-    schema = _schema_of(tool)
-    properties: Mapping[str, Any] = schema.get("properties") or {}
-    required = set(schema.get("required") or ())
-    shown = [
-        _compact_arg(argument, prop if isinstance(prop, Mapping) else {})
-        for argument, prop in properties.items()
-        if argument in required
-    ]
-    shown_names_set = set(required) & set(properties)
-    for argument in key_inputs:
-        if argument in properties and argument not in shown_names_set:
-            prop = properties[argument]
-            shown.append(_compact_arg(argument, prop if isinstance(prop, Mapping) else {}, optional=True))
-            shown_names_set.add(argument)
-    optional = len(properties) - len(shown_names_set)
-    return f"{name}({', '.join([*shown, *([f'+{optional} optional'] if optional else [])])})"
-
-
-def signature(name: str, tool: Any, *, compact: bool = False, key_inputs: Iterable[str] = ()) -> str:
-    """A Python-style signature from the tool's input schema: required inputs first, then optional ones.
-
-    With ``compact=True``, omits types and defaults, inlines short enums (up to
-    ``COMPACT_SIGNATURE_MAX_ENUM`` values), renders ``key_inputs`` optional args
-    with a trailing ``?``, and counts the remaining optional inputs
-    (``+N optional``).
-    """
-
-    if compact:
-        return _compact_signature(name, tool, key_inputs=key_inputs)
-    schema = _schema_of(tool)
-    properties: Mapping[str, Any] = schema.get("properties") or {}
-    required = set(schema.get("required") or ())
-    first: list[str] = []
-    rest: list[str] = []
-    for argument, prop in properties.items():
-        prop = prop if isinstance(prop, Mapping) else {}
-        text = f"{argument}: {_type_of(prop)}"
-        if argument in required:
-            first.append(text)
-        else:
-            rest.append(f"{text} = {prop.get('default')!r}")
-    return f"{name}({', '.join(first + rest)})"
-
-
 def described(name: str, tool: Any, catalog: Any, *, scripts: bool) -> dict[str, Any]:
     """What ``describe_tools`` returns for one function."""
 
@@ -328,18 +233,14 @@ class ToolIndexHook(HookProvider):
 
     def current_text(self) -> str:
         from custom_agents.access_runtime import runtime_access
-        from custom_agents.tool_loading import offered_names, shown_names
-        from custom_agents.tool_presentation import scripts_enabled, withheld_functions
+        from custom_agents.tool_loading import shown_names
+        from custom_agents.tool_presentation import scripts_enabled
         from custom_tools.tool_lookup import trusted_tools
 
         catalog = runtime_access(self.agent).catalog
-        held = held_functions(self.agent, self.parts)
+        callable_now = callable_functions(self.agent, catalog, self.parts)
         # Shown in full before anything loads: the core, the definition's groups, kept-shown functions.
-        indexed = (
-            offered_names(self.agent, held)
-            - shown_names(self.agent, catalog, held, at_start=True)
-            - withheld_functions(self.agent, catalog)
-        )
+        indexed = callable_now - shown_names(self.agent, catalog, callable_now, at_start=True)
         return index_text(catalog, indexed, trusted_tools(), scripts=scripts_enabled(self.agent))
 
 
@@ -355,6 +256,15 @@ def held_functions(agent: Any, parts: Any) -> set[str]:
     return {tool_name(tool) for tool in getattr(agent, "tools", ()) or ()}
 
 
+def callable_functions(agent: Any, catalog: Any, parts: Any) -> set[str]:
+    """Catalog functions this agent can call now: held, kept by tool settings, and not withheld by presentation."""
+
+    from custom_agents.tool_loading import offered_names
+    from custom_agents.tool_presentation import withheld_functions
+
+    return offered_names(agent, held_functions(agent, parts)) - withheld_functions(agent, catalog)
+
+
 __all__ = [
     "COMPACT_SIGNATURE_MAX_ENUM",
     "MAX_INDEX_SENTENCE_CHARS",
@@ -363,6 +273,7 @@ __all__ = [
     "ScriptInputs",
     "TOOL_INDEX_HOOK_ORDER",
     "ToolIndexHook",
+    "callable_functions",
     "described",
     "first_sentence",
     "group_index_text",
