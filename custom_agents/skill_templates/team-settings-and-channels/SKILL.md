@@ -127,6 +127,9 @@ the group with `use_tools(tool_ids=['fn:conversations'])`.
 - Restart is a separate change. Never pass restart intent through a settings
   change, and never treat a settings approval or chat agreement as a restart
   approval.
+- Never stage a restart for `LLM_OVERRIDES.yaml` model changes, a new
+  specialist, an installed or updated team skill, or MCP tools that are missing
+  while access is in place (those refresh or report status without a restart).
 - Use `plan_runtime_restart`, show the affected processes and
   current/queued/waiting work, then call `apply_change` with the restart's
   `change_id`.

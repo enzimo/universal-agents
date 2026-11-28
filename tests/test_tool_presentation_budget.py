@@ -1,10 +1,15 @@
-"""What each role's first request carries in tool definitions, per tool presentation (scripts/measure_tool_context.py).
+"""What each role's first request carries in system prompt and tool definitions (scripts/measure_tool_context.py).
 
-These checks keep the tool-index context savings from eroding as tools and
-``key_inputs`` are added. Numbers on 2026-11-28 with per-function
-``always_shown`` (``memory``, ``get_known_agents``, ``get_available_agent_types``)
-and ``key_inputs`` compact signatures: worker 12,096 -> 4,602 / 4,960 tokens,
-team lead 19,072 -> 8,401 / 8,885, system 15,566 -> 5,841 / 6,228.
+These checks keep the tool-index and prompt-reduction context savings from
+eroding as tools, ``key_inputs``, or prompt rules are added.
+
+Merge-point system prompt baselines measured with ``compose_role_system_prompt``
+on commit ``f9524de4`` (``Merge origin/release/0.10 into feat/tool-index-lean-prompt``,
+base + representative built-in definition + backstory + bundled skills XML):
+
+- ``worker`` (``WebResearchAgent``): 44,184 chars / 9,060 o200k tokens
+- ``team_lead`` (``TeamArchitect``): 93,661 chars / 19,363 o200k tokens
+- ``system`` (``InternalImprovementAgent``): 50,871 chars / 10,391 o200k tokens
 """
 
 from __future__ import annotations
@@ -24,17 +29,34 @@ from runtime_settings.tool_presentation_contract import (
     TOOL_PRESENTATION_INDEX,
     TOOL_PRESENTATION_INDEX_AND_SCRIPTS,
 )
-from scripts.measure_tool_context import measure
+from scripts.measure_tool_context import ROLES, measure, measure_prompts
 
 # The index setups must cost at most this share of full definitions.
 MAX_SHARE_OF_FULL = 0.5
 # The core every role keeps in full stays small.
 MAX_CORE_TOOLS = {"worker": 22, "system": 22, "team_lead": 34}
 
+# Release/0.10 merge-point system prompt baseline (commit f9524de4): (chars, o200k tokens).
+PROMPT_BASELINE_COMMIT = "f9524de4"
+PROMPT_BASELINE_BY_ROLE: dict[str, tuple[int, int]] = {
+    "worker": (44_184, 9_060),
+    "team_lead": (93_661, 19_363),
+    "system": (50_871, 10_391),
+}
+MIN_PROMPT_REDUCTION_BY_ROLE: dict[str, float] = {
+    "team_lead": 0.40,
+    "worker": 0.25,
+}
+
 
 @pytest.fixture(scope="module")
 def rows():
     return {(row.role, row.presentation): row for row in measure()}
+
+
+@pytest.fixture(scope="module")
+def prompt_rows():
+    return {row.role: row for row in measure_prompts()}
 
 
 @pytest.mark.parametrize("role", ["worker", "team_lead", "system"])
@@ -68,3 +90,29 @@ def test_always_shown_functions_keep_full_definitions_in_index_and_scripts() -> 
     shown = shown_names(agent, catalog, held, at_start=True)
     assert catalog.always_shown_functions <= shown
     assert "topic_tags" not in shown and "query_agent_state" not in shown
+
+
+def test_measure_prompts_covers_all_roles_and_includes_bundled_skills_menu(prompt_rows) -> None:
+    assert set(prompt_rows) == set(ROLES)
+    for role in ROLES:
+        row = prompt_rows[role]
+        assert row.chars > 0 and row.tokens > 0
+        # Real bundled skills XML (not the 20-token empty placeholder) must be included.
+        assert row.skills_xml_tokens >= 500, (role, row)
+
+
+@pytest.mark.parametrize("role", ["team_lead", "worker"])
+def test_system_prompt_stays_within_reduction_target_vs_merge_baseline(prompt_rows, role: str) -> None:
+    row = prompt_rows[role]
+    baseline_chars, baseline_tokens = PROMPT_BASELINE_BY_ROLE[role]
+    min_reduction = MIN_PROMPT_REDUCTION_BY_ROLE[role]
+    char_reduction = (baseline_chars - row.chars) / baseline_chars
+    token_reduction = (baseline_tokens - row.tokens) / baseline_tokens
+    assert char_reduction >= min_reduction, (
+        f"{role} prompt char reduction {char_reduction:.1%} < {min_reduction:.0%} "
+        f"vs {PROMPT_BASELINE_COMMIT} ({row.chars} vs {baseline_chars})"
+    )
+    assert token_reduction >= min_reduction, (
+        f"{role} prompt token reduction {token_reduction:.1%} < {min_reduction:.0%} "
+        f"vs {PROMPT_BASELINE_COMMIT} ({row.tokens} vs {baseline_tokens})"
+    )
