@@ -78,7 +78,10 @@ ARG BW_FILE_SHA256=
 ARG BW_FILE_SHA256_AMD64=
 ARG BW_FILE_SHA256_ARM64=
 ARG SEALBOX_REPO_URL=https://github.com/enzimo/sealbox.git
-ARG SEALBOX_GIT_REF=main
+# A Sealbox release tag, not a branch: images stay reproducible and get the CLI the
+# broker needs (`secret cleanup-expired` for the credential janitor). Keep it equal to
+# DEFAULT_SEALBOX_VERSION in install.sh.
+ARG SEALBOX_GIT_REF=v0.3.0
 
 WORKDIR /app
 
@@ -225,6 +228,7 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
             && sealbox-cli --help >/dev/null \
             && sealbox-cli credential delete --help >/dev/null \
             && sealbox-cli secret delete --help | grep -F "If omitted, all versions are deleted" >/dev/null \
+            && sealbox-cli secret cleanup-expired --help >/dev/null \
             ;; \
         *) echo "Skipping Sealbox install because INSTALL_CREDENTIAL_CLIS=${INSTALL_CREDENTIAL_CLIS:-<empty>}" ;; \
     esac \
