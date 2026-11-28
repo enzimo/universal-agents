@@ -7,8 +7,9 @@ unknown tool calls, calls made from scripts, and calls that went through
 ``call_tool`` or were ``use_tools`` or ``describe_tools`` (rows from reports
 before these counts existed count 0); then the change in input tokens against
 ``full_definitions`` in the same report, optionally against an external
-``--baseline`` report's ``full_definitions`` rows for the same model, and each
-task's success per presentation.
+``--baseline`` report's ``full_definitions`` rows matched by ``(model, task)``
+(comparing per-task means over tasks present in both files and listing any
+omitted tasks), and each task's success per presentation.
 
 Run: ``.venv/bin/python scripts/summarize_tool_presentation_report.py <report.jsonl> [--baseline <baseline.jsonl>] [--markdown]``
 """
@@ -33,18 +34,55 @@ def load(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def _baseline_input_tokens_by_model(rows: list[dict[str, Any]]) -> dict[str, int]:
-    """Mean input tokens per model across ``full_definitions`` rows with token counts."""
+def _task_input_means(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """Mean ``inputTokens`` per task across rows that include token counts."""
 
-    by_model: dict[str, list[int]] = defaultdict(list)
+    by_task: dict[str, list[int]] = defaultdict(list)
     for row in rows:
-        if row.get("presentation") == BASELINE and "inputTokens" in row:
-            by_model[str(row["model"])].append(int(row["inputTokens"]))
-    return {model: round(mean(values)) for model, values in by_model.items() if values}
+        if "inputTokens" in row and row.get("task") is not None:
+            by_task[str(row["task"])].append(int(row["inputTokens"]))
+    return {task: mean(values) for task, values in by_task.items()}
 
 
-def _pct_delta(value: int, base: int | None) -> str:
+def _baseline_input_tokens_by_model_task(rows: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
+    """Mean ``inputTokens`` per ``(model, task)`` across ``full_definitions`` baseline rows."""
+
+    by_model: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        if row.get("presentation") == BASELINE and "inputTokens" in row and row.get("task") is not None:
+            by_model[str(row["model"])].append(row)
+    return {model: _task_input_means(model_rows) for model, model_rows in by_model.items()}
+
+
+def _pct_delta(value: float, base: float | None) -> str:
     return f"{(value - base) / base:+.0%}" if base else "n/a"
+
+
+def _compare_to_baseline(
+    report_by_task: dict[str, float],
+    baseline_by_task: dict[str, float] | None,
+) -> str:
+    """Compare per-task mean input tokens against the baseline on matching tasks only."""
+
+    if not report_by_task or not baseline_by_task:
+        return "n/a"
+    matched = sorted(report_by_task.keys() & baseline_by_task.keys())
+    only_in_report = sorted(report_by_task.keys() - baseline_by_task.keys())
+    only_in_baseline = sorted(baseline_by_task.keys() - report_by_task.keys())
+    delta = (
+        _pct_delta(mean(report_by_task[t] for t in matched), mean(baseline_by_task[t] for t in matched))
+        if matched
+        else "n/a"
+    )
+    if not only_in_report and not only_in_baseline:
+        return delta
+    total_tasks = len(report_by_task.keys() | baseline_by_task.keys())
+    omitted: list[str] = []
+    if only_in_report:
+        omitted.append(f"not in baseline: {', '.join(only_in_report)}")
+    if only_in_baseline:
+        omitted.append(f"not in report: {', '.join(only_in_baseline)}")
+    return f"{delta} over {len(matched)}/{total_tasks} tasks; {'; '.join(omitted)}"
 
 
 def _mean_or_zero(values: list[int | float], *, digits: int | None = None) -> int | float:
@@ -83,11 +121,12 @@ def summarize(
         for (model, presentation), items in sorted(groups.items(), key=lambda kv: (kv[0][0], ORDER.index(kv[0][1])))
     ]
     in_report_baseline = {row["model"]: row["input_tokens"] for row in summary if row["presentation"] == BASELINE}
-    external_baseline = _baseline_input_tokens_by_model(baseline_rows) if baseline_rows is not None else None
+    external_baseline = _baseline_input_tokens_by_model_task(baseline_rows) if baseline_rows is not None else None
     for row in summary:
         row["input_vs_full"] = _pct_delta(row["input_tokens"], in_report_baseline.get(row["model"]))
         if external_baseline is not None:
-            row["input_vs_baseline"] = _pct_delta(row["input_tokens"], external_baseline.get(row["model"]))
+            report_by_task = _task_input_means(groups[(row["model"], row["presentation"])])
+            row["input_vs_baseline"] = _compare_to_baseline(report_by_task, external_baseline.get(row["model"]))
     return summary
 
 
@@ -111,7 +150,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace | None:
         "--baseline",
         type=Path,
         default=None,
-        help="Optional baseline JSON Lines report; compares each row's input tokens against that file's full_definitions rows for the same model.",
+        help=(
+            "Optional baseline JSON Lines report; matches (model, task) against that file's "
+            "full_definitions rows, compares per-task mean input tokens over matching tasks, "
+            "and lists any tasks omitted from the comparison."
+        ),
     )
     parser.add_argument("--markdown", action="store_true", help="Print the summary as a Markdown table.")
     try:

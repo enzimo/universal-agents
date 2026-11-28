@@ -119,7 +119,9 @@ def test_the_summary_compares_input_tokens_against_a_baseline_report(
     ]
     report_rows = [
         {"model": "m1", "presentation": "full_definitions", "task": "a", "success": True, "inputTokens": 1500, "outputTokens": 10},
+        {"model": "m1", "presentation": "full_definitions", "task": "b", "success": True, "inputTokens": 1500, "outputTokens": 10},
         {"model": "m1", "presentation": "index_and_scripts", "task": "a", "success": True, "inputTokens": 1000, "outputTokens": 12},
+        {"model": "m1", "presentation": "index_and_scripts", "task": "b", "success": True, "inputTokens": 1000, "outputTokens": 12},
         {"model": "m2", "presentation": "index_and_scripts", "task": "a", "success": True, "inputTokens": 900, "outputTokens": 9},
     ]
 
@@ -150,6 +152,60 @@ def test_the_summary_compares_input_tokens_against_a_baseline_report(
     assert "input_vs_baseline=n/a" in plain_out
 
     assert main(["summarize", str(report), "--baseline", str(tmp_path / "missing.jsonl")]) == 2
+
+
+def test_the_summary_matches_baseline_by_task_with_missing_tasks_and_unequal_repeats(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    baseline_rows = [
+        # m1: 3 repeats of task a (mean 1000) and 1 repeat of task b (mean 3000) -> equal-weighted task mean 2000.
+        # Lacks stage_quiet_hours_setting.
+        {"model": "m1", "presentation": "full_definitions", "task": "a", "success": True, "inputTokens": 1000, "outputTokens": 10},
+        {"model": "m1", "presentation": "full_definitions", "task": "a", "success": True, "inputTokens": 1000, "outputTokens": 10},
+        {"model": "m1", "presentation": "full_definitions", "task": "a", "success": True, "inputTokens": 1000, "outputTokens": 10},
+        {"model": "m1", "presentation": "full_definitions", "task": "b", "success": True, "inputTokens": 3000, "outputTokens": 10},
+        # m2: baseline has extra task c (9000) that the filtered report did not run.
+        {"model": "m2", "presentation": "full_definitions", "task": "a", "success": True, "inputTokens": 1000, "outputTokens": 10},
+        {"model": "m2", "presentation": "full_definitions", "task": "c", "success": True, "inputTokens": 9000, "outputTokens": 10},
+        # m3: disjoint task set from report.
+        {"model": "m3", "presentation": "full_definitions", "task": "y", "success": True, "inputTokens": 2000, "outputTokens": 10},
+    ]
+    report_rows = [
+        # m1: 1 repeat of task a (500) and 3 repeats of task b (1500) -> matched task mean 1000 (-50% vs 2000),
+        # plus an expensive new task not in baseline that must not skew the delta.
+        {"model": "m1", "presentation": "index_and_scripts", "task": "a", "success": True, "inputTokens": 500, "outputTokens": 10},
+        {"model": "m1", "presentation": "index_and_scripts", "task": "b", "success": True, "inputTokens": 1500, "outputTokens": 10},
+        {"model": "m1", "presentation": "index_and_scripts", "task": "b", "success": True, "inputTokens": 1500, "outputTokens": 10},
+        {"model": "m1", "presentation": "index_and_scripts", "task": "b", "success": True, "inputTokens": 1500, "outputTokens": 10},
+        {"model": "m1", "presentation": "index_and_scripts", "task": "stage_quiet_hours_setting", "success": True, "inputTokens": 9000, "outputTokens": 20},
+        # m2: only task a ran (600 vs baseline 1000 -> -40%).
+        {"model": "m2", "presentation": "index_and_scripts", "task": "a", "success": True, "inputTokens": 600, "outputTokens": 10},
+        # m3: no overlapping task with baseline.
+        {"model": "m3", "presentation": "index_and_scripts", "task": "x", "success": True, "inputTokens": 1000, "outputTokens": 10},
+    ]
+
+    summary = summarize(report_rows, baseline_rows=baseline_rows)
+    by_key = {(row["model"], row["presentation"]): row for row in summary}
+
+    assert (
+        by_key[("m1", "index_and_scripts")]["input_vs_baseline"]
+        == "-50% over 2/3 tasks; not in baseline: stage_quiet_hours_setting"
+    )
+    assert by_key[("m2", "index_and_scripts")]["input_vs_baseline"] == "-40% over 1/2 tasks; not in report: c"
+    assert (
+        by_key[("m3", "index_and_scripts")]["input_vs_baseline"]
+        == "n/a over 0/2 tasks; not in baseline: x; not in report: y"
+    )
+
+    baseline = tmp_path / "baseline.jsonl"
+    report = tmp_path / "report.jsonl"
+    baseline.write_text("\n".join(json.dumps(row) for row in baseline_rows), encoding="utf-8")
+    report.write_text("\n".join(json.dumps(row) for row in report_rows), encoding="utf-8")
+
+    assert main(["summarize", str(report), "--baseline", str(baseline)]) == 0
+    out = capsys.readouterr().out
+    assert "input_vs_baseline=-50% over 2/3 tasks; not in baseline: stage_quiet_hours_setting" in out
+    assert "input_vs_baseline=-40% over 1/2 tasks; not in report: c" in out
 
 
 def test_moved_guidance_task_checks_staged_plan_forbids_apply_and_tracks_skill_activation() -> None:
