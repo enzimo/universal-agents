@@ -4217,20 +4217,30 @@ or clear one, and non-Sealbox write sources refuse an expiry
     (`secure_tool_broker.credential_links.active_links_for_credential`, shared
     with `secure_tool_broker.janitor`), failing closed with
     `capture_links_check_unavailable` when the access store is missing or raises
-    (Call 1 refuses before any write; Call 2 narrows the concurrent
-    link-creation window during the Sealbox write and rolls back the fresh
-    Sealbox record on failure, without closing a link created at the exact
-    moment of catalog commit because `create_link` does not take the catalog
-    lock). Routine unlinked captures send the notice (worded as "saved" or
-    "replaced") unless
+    and refusing pre-write with `capture_linked_field_mismatch` when the
+    captured `field_name` does not cover every injection field read by those
+    active links (Call 1 refuses before any write; Call 2 narrows the
+    concurrent link-creation window during the Sealbox write and rolls back the
+    fresh Sealbox record on refusal or read failure). After the catalog commit
+    succeeds, `capture_file_credential` reads the person's active links once
+    more (`_refresh_notice_plan_after_save`) and builds `linked_tools` and the
+    notice from that read, falling back to the pre-save set with a warning if
+    the post-save read fails (never refusing after commit). Routine unlinked
+    captures send the notice (worded as "saved" or "replaced") unless
     `security_layer.credential_catalog.notify_on_agent_capture` is `false`;
     captures onto a key used by any of the person's active account links (on
     re-capture or first capture) keep the links working with the new value and
     **always** send a notice naming the credential, the linked tools' catalog
     display names, the expiry, and `/link <tool>` undo commands even when that
     setting is `false`, because changing what a linked tool signs in with is not
-    routine. Success results also return `replaced` (bool) and `linked_tools`
-    (sorted catalog tool ids) so the agent can tell the person.
+    routine. Owed linked notices use a deterministic `notice_id` derived from
+    the capture's fresh Sealbox record id and are persisted atomically with the
+    catalog row in `pending_capture_notices` (`CredentialCatalogStore.put_credential`),
+    cleared on successful immediate delivery, and retried idempotently by the
+    maintenance janitor (`janitor.retry_pending_capture_notices` inside
+    `clean_expired_credentials`) if immediate delivery fails or the broker
+    restarts before delivery. Success results also return `replaced` (bool) and
+    `linked_tools` (sorted catalog tool ids) so the agent can tell the person.
 
 - **Why catalog expiry checks are the primary guard and Sealbox TTL is a second
   guard.** Every Sealbox write for a temporary credential passes `--ttl <seconds

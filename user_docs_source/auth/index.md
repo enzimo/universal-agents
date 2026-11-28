@@ -167,18 +167,23 @@ Sealbox credential store through `credential.capture_file`:
   secret). Every agent write records agent provenance rather than your
   approval.
 - You receive one Inbox notice naming the agent type, credential display name,
-  and deletion time (with no secret value). Routine captures respect
+  and deletion time (with no secret value); unlinked re-captures say the
+  credential was replaced. Routine captures respect
   `security_layer.credential_catalog.notify_on_agent_capture` (default `true`;
-  set to `false` to quiet routine captures, with unlinked re-captures worded as
-  replaced). When an agent saves or replaces a credential key that one or more
-  of your active personal account links use, the capture still succeeds and your
-  links immediately use the new value, and the broker **always** sends you an
-  Inbox notice — even when `notify_on_agent_capture` is `false` — naming the
-  credential, the tools whose linked accounts now use the new value, the new
-  expiry, and how to undo it with `/link <tool>`. That setting only quiets
-  routine captures because changing what a linked tool signs in with is not
-  routine. If the broker cannot read your account links to check this, it
-  refuses the capture and leaves the source file in place.
+  set to `false` to turn off routine capture notices). When an agent saves or
+  replaces a credential key that one or more of your active personal account
+  links use, the capture still succeeds and your links immediately use the new
+  value, and the broker **always** sends you an Inbox notice — even when
+  `notify_on_agent_capture` is `false` — naming the credential, the tools whose
+  linked accounts now use the new value, the new expiry, and how to undo it with
+  `/link <tool>`. The owed notice is recorded atomically with the saved
+  credential, so if writing the notice fails right after saving, the broker's
+  maintenance janitor retries delivery automatically on its next run without
+  sending a duplicate. That setting only quiets routine captures because
+  changing what a linked tool signs in with is not routine. If the broker cannot
+  read your account links to check this, or if the captured `field_name` does
+  not cover every field that your active personal links for that key read, it
+  refuses the capture before writing and leaves the source file in place.
 
 ## What Is Sent to the Agent
 

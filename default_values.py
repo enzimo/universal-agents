@@ -1927,7 +1927,7 @@ class SecurityLayerDefaultValues:
     )
     credential_catalog_notify_on_agent_capture: DefaultValue[bool] = default_value(
         DEFAULT_NOTIFY_ON_AGENT_CAPTURE,
-        "Whether the broker sends the person an Inbox notice for routine credential.capture_file writes. Captures onto a key used by any of the person's active account links always send a notice even when false.",
+        "Whether the broker sends the person an Inbox notice for routine credential.capture_file writes. Captures onto a key used by any of the person's active account links always send a notice even when false (retried by the janitor if delivery fails).",
         onboarding_overridable=False,
     )
 

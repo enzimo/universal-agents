@@ -270,15 +270,19 @@ class CredentialCatalogProvider(DeclaredProvider):
             "Capture a secret from a task file into the current verified person's Sealbox-backed temporary "
             "credential catalog without passing the secret in parameters or returning it. Requires path, "
             "credential_key, display_name, purpose, and expires_at (UTC, 5 minutes to 90 days ahead); optional "
-            "field_name (default secret). Never replaces a person-entered, external-source, or team credential, "
+            "field_name (default secret; must cover every injection field read by any active personal account "
+            "link using credential_key, or the capture is refused pre-write with capture_linked_field_mismatch). "
+            "Never replaces a person-entered, external-source, or team credential, "
             "respects folder access, deletes the source file after commit (reporting source_file_deleted, "
             "source_file_status, source_file_changed_after_read, and source_file_already_gone), reports replaced "
             "(bool) and linked_tools (sorted tool ids whose active personal account links now use this value; "
             "when non-empty, tell the person which tools now use the new value), and reports notice_status "
             "('sent', 'off', or 'failed') beside notice_sent (captures affecting active personal account links "
-            "always send an Inbox notice even when routine capture notices are off). Error "
-            "capture_access_gate_required is a broker fault to stop and report; capture_folder_check_unavailable "
-            "and capture_links_check_unavailable are transient store errors worth one retry before reporting.",
+            "always send an Inbox notice even when routine capture notices are off, and failed linked notices "
+            "are retried by the maintenance janitor). Error capture_access_gate_required is a broker fault to "
+            "stop and report; capture_folder_check_unavailable is a transient check error worth one retry; "
+            "capture_links_check_unavailable may be either a transient access-store error or a missing broker "
+            "access store — retry at most once, and if it fails again stop and report it as a broker fault.",
         ),
         "credential.get_metadata": ActionSpec(
             "credential.get_metadata",

@@ -1716,7 +1716,9 @@ routine captures: when the captured key is used by any of the person's active
 account links, changing what a linked tool signs in with is not routine, so the
 broker always sends an Inbox notice naming the credential, the linked tools now
 using the new value, the new expiry, and how to re-link with `/link <tool>`,
-even when `notify_on_agent_capture` is `false`.
+even when `notify_on_agent_capture` is `false` (the owed notice is recorded
+atomically with the saved credential and retried by the maintenance janitor if
+immediate delivery fails, without sending duplicates).
 
 Agent web requests through the broker (`secure_requests` and
 `credential.api_request`) reach only hosts that a

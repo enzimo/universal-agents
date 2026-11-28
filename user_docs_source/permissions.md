@@ -1527,8 +1527,11 @@ That switch only quiets routine captures: whenever the captured key is used by
 any of the person's active account links (whether on a re-capture or a first
 capture onto a previously linked key), the links keep working with the new value
 and the broker always sends an Inbox notice naming the credential, the linked
-tools, the expiry, and how to undo it with `/link <tool>`, so a person never
-silently signs in to a linked tool with an agent-supplied value.
+tools, the expiry, and how to undo it with `/link <tool>` (recorded atomically
+with the saved credential and retried by the maintenance janitor if immediate
+delivery fails), so a person never silently signs in to a linked tool with an
+agent-supplied value. Captures whose `field_name` does not cover every field
+read by those active links are refused before anything is written.
 
 Operators can list links (including each link's `[account]` or `[gate]`
 purpose) and remove them (including gate links):
