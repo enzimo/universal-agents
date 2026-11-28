@@ -798,7 +798,9 @@ async def test_live_several_gateways_join_and_connect_with_scoped_credentials(tm
         multi_gw = gateway_profile((TEAM_A, TEAM_B), runtime="gateway-multi")
         ts_b_profile = team_services_profile(TEAM_B)
         expected = {
-            default_gw.runtime: message_hosts.expected_host(layout, default_gw),
+            default_gw.runtime: message_hosts.expected_host(
+                layout, default_gw, edges={TEAM_A: (GATEWAY_RUNTIME,)}
+            ),
             alpha_gw.runtime: message_hosts.expected_host(layout, alpha_gw, edges={TEAM_A: ("web",)}),
             beta_only_gw.runtime: message_hosts.expected_host(layout, beta_only_gw, edges={TEAM_B: ("web_b",)}),
             multi_gw.runtime: message_hosts.expected_host(

@@ -1386,3 +1386,200 @@ def test_c09_delivery_refs_batched_past_schema_limit_and_missing_key_logged(
         loaded = _load_delivery_refs(_FakeConfig(), test_logger)  # type: ignore[arg-type]
     assert loaded is None
     assert "event=person_departure_delivery_ref_key_missing" in caplog.text
+
+
+def test_c10_demoted_actor_falls_back_to_active_admin_and_refusal_backs_off(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C10: Retry requires an active administrator, falls back when original actor is demoted, skips when
+    no active administrator exists, and backs off on not_allowed refusals instead of retrying at full rate."""
+
+    from assistant_gateway.application.person_lifecycle import PersonTeamDataDeletionResult
+    from custom_transport.protocol1.dead_letters import raw_copy_names_person
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
+
+    drefs = DeliveryRefs(TEAM, b"test-delivery-ref-secret-key-32b")
+    olive_session = "telegram:chat-olive-c10"
+    mia_session = "telegram:chat-mia-c10"
+    world.gateway.upsert_session(
+        session_key=olive_session,
+        channel_name="telegram",
+        user_id="tg_olive",
+        chat_id="chat-olive-c10",
+        conversation_id="conv_olive_c10",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=OLIVE,
+    )
+    world.gateway.upsert_session(
+        session_key=mia_session,
+        channel_name="telegram",
+        user_id="tg_mia",
+        chat_id="chat-mia-c10",
+        conversation_id="conv_mia_c10",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=MIA,
+    )
+    olive_ref = drefs.ref(olive_session)
+    mia_ref = drefs.ref(mia_session)
+    dlq_copies = {
+        "olive_notify": json.dumps(
+            {"protocol": "1.0-pre", "kind": "person.notify", "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": olive_ref}}}
+        ).encode(),
+    }
+
+    mode = {"state": "down"}
+    calls: list[tuple[str, str, tuple[str, ...]]] = []
+
+    class _FakeTeamData:
+        async def delete_person_data(
+            self, person_id: str, *, actor_person_id: str, delivery_refs: tuple[str, ...] = ()
+        ) -> PersonTeamDataDeletionResult:
+            calls.append((person_id, actor_person_id, tuple(delivery_refs)))
+            if mode["state"] == "down":
+                return PersonTeamDataDeletionResult(problem="team_services unavailable")
+            if mode["state"] == "refused":
+                return PersonTeamDataDeletionResult(
+                    problem="Only an administrator may delete a departed person's team data.",
+                    refused=True,
+                )
+            deleted = 0
+            for name in list(dlq_copies):
+                if raw_copy_names_person(dlq_copies[name], delivery_refs=delivery_refs):
+                    del dlq_copies[name]
+                    deleted += 1
+            return PersonTeamDataDeletionResult(dlq_copies_deleted=deleted)
+
+    world.lifecycle._records._delivery_refs = drefs  # type: ignore[attr-defined]
+    world.lifecycle._team_data = _FakeTeamData()
+
+    # 1. Admin ADAM disables MIA while team_services is down -> persisted with actor=ADAM.
+    world.disable(ADAM, MIA)
+    assert world.gateway.get_pending_departure_refs(TEAM, MIA) == (mia_ref,)
+
+    # 2. ADAM is demoted to member (stays ACTIVE). Retry must NOT sign as ADAM; it falls back to active owner OLIVE.
+    world.gateway.change_team_membership_role(canonical_user_id=ADAM, team_id=TEAM, role="member")
+    mode["state"] = "ok"
+    cleared = asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=100.0))
+    assert cleared == 1
+    assert calls[-1] == (MIA, OLIVE, (mia_ref,))
+    assert world.gateway.get_pending_departure_refs(TEAM, MIA) == ()
+
+    # 3. Owner OTTO disables OLIVE while down -> persisted. Then simulate no active administrator available.
+    mode["state"] = "down"
+    world.disable(OTTO, OLIVE)
+    assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == (olive_ref,)
+    calls.clear()
+    monkeypatch.setattr(world.identity, "team_administrator", lambda preferred=None: None)
+    with caplog.at_level(logging.ERROR):
+        cleared_none = asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=200.0, refused_backoff_seconds=300.0))
+    assert cleared_none == 0
+    assert calls == [], "must not send when no active administrator qualifies"
+    assert "event=person_delivery_refs_retry_no_administrator" in caplog.text
+
+    # 4. When team_services refuses with not_allowed (refused=True), log distinct ERROR and back off.
+    monkeypatch.undo()
+    world.lifecycle._departure_retry_backoff.clear()
+    mode["state"] = "refused"
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=300.0, refused_backoff_seconds=300.0)) == 0
+        # Immediate retry within backoff window is skipped (not hammered every 60s).
+        assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=360.0, refused_backoff_seconds=300.0)) == 0
+    assert len(calls) == 1
+    assert "event=person_delivery_refs_retry_refused" in caplog.text
+    # Once backoff expires, retry runs again and clears when accepted.
+    mode["state"] = "ok"
+    assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=601.0, refused_backoff_seconds=300.0)) == 1
+    assert len(calls) == 2
+    assert dlq_copies == {}
+    assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == ()
+
+
+def test_c10_retry_loop_survives_unexpected_exception_and_continues(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C10: A transient DB error in team_standing or the retry iteration does not kill run_pending_departure_refs_loop."""
+
+    from assistant_gateway.application.person_lifecycle import PersonTeamDataDeletionResult
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
+
+    drefs = DeliveryRefs(TEAM, b"test-delivery-ref-secret-key-32b")
+    olive_session = "telegram:chat-olive-loop"
+    world.gateway.upsert_session(
+        session_key=olive_session,
+        channel_name="telegram",
+        user_id="tg_olive",
+        chat_id="chat-olive-loop",
+        conversation_id="conv_olive_loop",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=OLIVE,
+    )
+    olive_ref = drefs.ref(olive_session)
+    available = {"ok": False}
+
+    class _FakeTeamData:
+        async def delete_person_data(
+            self, person_id: str, *, actor_person_id: str, delivery_refs: tuple[str, ...] = ()
+        ) -> PersonTeamDataDeletionResult:
+            if not available["ok"]:
+                return PersonTeamDataDeletionResult(problem="down")
+            return PersonTeamDataDeletionResult(dlq_copies_deleted=1)
+
+    world.lifecycle._records._delivery_refs = drefs  # type: ignore[attr-defined]
+    world.lifecycle._team_data = _FakeTeamData()
+    world.disable(OTTO, OLIVE)
+    assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == (olive_ref,)
+
+    # Simulate: tick 1 raises out of retry_pending_departure_refs (e.g. unexpected outer error),
+    # tick 2 raises inside team_standing (per-row DB error), tick 3 succeeds and clears the row.
+    real_retry = world.lifecycle.retry_pending_departure_refs
+    real_standing = world.identity.team_standing
+    tick = {"n": 0}
+    stop_event = asyncio.Event()
+
+    async def flaky_retry(*args: Any, **kwargs: Any) -> int:
+        tick["n"] += 1
+        if tick["n"] == 1:
+            raise RuntimeError("simulated outer loop db glitch")
+        if tick["n"] == 3:
+            available["ok"] = True
+        cleared = await real_retry(*args, **kwargs)
+        if cleared:
+            stop_event.set()
+        return cleared
+
+    standing_calls = {"n": 0}
+
+    def flaky_standing(person_id: str) -> Any:
+        standing_calls["n"] += 1
+        if standing_calls["n"] == 1:
+            raise RuntimeError("simulated team_standing db glitch")
+        return real_standing(person_id)
+
+    monkeypatch.setattr(world.lifecycle, "retry_pending_departure_refs", flaky_retry)
+    monkeypatch.setattr(world.identity, "team_standing", flaky_standing)
+
+    async def run_loop() -> None:
+        await asyncio.wait_for(
+            world.lifecycle.run_pending_departure_refs_loop(
+                stop_event,
+                retry_interval_seconds=0.01,
+                idle_interval_seconds=0.02,
+            ),
+            timeout=5.0,
+        )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(run_loop())
+
+    assert tick["n"] >= 3
+    assert "event=person_delivery_refs_loop_error" in caplog.text
+    assert "event=person_delivery_refs_retry_failed" in caplog.text
+    assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == ()

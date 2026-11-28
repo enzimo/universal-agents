@@ -764,3 +764,22 @@ def test_an_agents_consumers_are_deleted_and_listed_through_every_page(monkeypat
     assert asyncio.run(topology.delete_agent_consumers(TEAM, "researcher-0")) == 2
     assert asyncio.run(topology.delete_agent_consumers(TEAM, "researcher-0")) == 0
     assert asyncio.run(topology.agents_with_consumers(TEAM)) == set(agents[1:])
+
+
+def test_topology_ensure_creates_declared_edge_consumers_and_ensure_edge_consumers_is_idempotent() -> None:
+    js = StandInJetStream()
+    topology = topology_of(js)
+    asyncio.run(topology.ensure([TEAM], edges_by_team={TEAM: ("web", "chat")}))
+    stream = f"UA1_EDGE_WORK_{TEAM}"
+    assert (stream, f"edge~{TEAM}~web") in js.consumers
+    assert (stream, f"edge~{TEAM}~chat") in js.consumers
+    assert js.consumers[(stream, f"edge~{TEAM}~web")].filter_subject == f"ua.v1.{TEAM}.*.work.edge.web"
+    assert js.consumers[(stream, f"edge~{TEAM}~chat")].filter_subject == f"ua.v1.{TEAM}.*.work.edge.chat"
+
+    # Second ensure with the same edges makes no consumer changes; adding a new edge via ensure_edge_consumers creates only it.
+    before_calls = len(js.calls)
+    asyncio.run(topology.ensure_edge_consumers(TEAM, ("web", "chat")))
+    assert len(js.calls) == before_calls
+    asyncio.run(topology.ensure_edge_consumers(TEAM, ("web", "slack")))
+    assert (stream, f"edge~{TEAM}~slack") in js.consumers
+    assert js.consumers[(stream, f"edge~{TEAM}~slack")].filter_subject == f"ua.v1.{TEAM}.*.work.edge.slack"

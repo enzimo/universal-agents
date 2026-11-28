@@ -3057,7 +3057,11 @@ def message_hosts_to_approve(
 
     return agent_process_hosts(config, startup_agent_commands) | {
         TEAM_SERVICES_RUNTIME: expected_host(config.layout, team_services_profile(config.manager.team_id)),
-        GATEWAY_RUNTIME: expected_host(config.layout, gateway_profile(config.manager.team_id)),
+        GATEWAY_RUNTIME: expected_host(
+            config.layout,
+            gateway_profile(config.manager.team_id),
+            edges={config.manager.team_id: (GATEWAY_RUNTIME,)},
+        ),
     }
 
 

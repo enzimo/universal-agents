@@ -91,7 +91,16 @@ def test_every_runtime_but_the_gateway_serves_one_team_even_when_listed_for_more
         body = join_body(runtime="host-1", roles=[role])
         assert _denial(listed, dict(body, teams=["team_one", "team_two"]), listed.agent_types) == "team_not_allowed"
         assert _denial(listed, dict(body, teams=["team_two"]), listed.agent_types) is None
-    gateway = ExpectedHost("gateway-1", "worker.key1", "PUBLIC1", frozenset({"gateway"}), teams, frozenset(), 0)
+    gateway = ExpectedHost(
+        "gateway-1",
+        "worker.key1",
+        "PUBLIC1",
+        frozenset({"gateway"}),
+        teams,
+        frozenset(),
+        0,
+        edges={"team_one": ("gw1",), "team_two": ("gw2",)},
+    )
     body = join_body(runtime="gateway-1", roles=["gateway"], agent_types=[], session_limit=0)
     assert _denial(gateway, dict(body, teams=["team_one", "team_two"]), frozenset()) is None
 
@@ -133,7 +142,16 @@ def test_a_certificate_that_names_two_teams_for_a_one_team_role_is_not_renewed()
                                    listed.agent_types)
         assert "join again, once for each team" in str(refusal), role
         assert _renewal_refusal(listed, certificate(roles=frozenset({role})), KEPT_KEY, listed.agent_types) is None
-    gateway = ExpectedHost("gateway-1", "worker.key1", "PUBLIC1", frozenset({"gateway"}), teams, frozenset(), 0)
+    gateway = ExpectedHost(
+        "gateway-1",
+        "worker.key1",
+        "PUBLIC1",
+        frozenset({"gateway"}),
+        teams,
+        frozenset(),
+        0,
+        edges={"team_one": ("gw1",), "team_two": ("gw2",)},
+    )
     assert _renewal_refusal(gateway, certificate(roles=frozenset({"gateway"}), teams=teams, agent_types=frozenset(),
                                                  session_limit=0), KEPT_KEY, frozenset()) is None
 
@@ -677,7 +695,7 @@ def test_denial_and_renewal_refusal_enforce_known_teams_and_gateway_edges() -> N
         "PUBLIC1",
         frozenset({"gateway"}),
         frozenset({"team_one", "team_two"}),
-        edges={"team_one": ("web",)},
+        edges={"team_one": ("web",), "team_two": ("web_two",)},
     )
     body = join_body(runtime="gateway-1", roles=["gateway"], teams=["team_one", "team_two"], agent_types=[], session_limit=0)
     assert _denial(gw, body, frozenset(), known_teams=frozenset({"team_one"})) == "team_not_allowed"
@@ -1022,6 +1040,7 @@ async def test_renew_skips_placement_scan_for_non_partition_owning_roles(tmp_pat
                 gw_keys.public_key_text,
                 frozenset({"gateway"}),
                 frozenset({"team_a", "team_b"}),
+                edges={"team_a": ("gw_a",), "team_b": ("gw_b",)},
             )
         },
     )
@@ -2358,3 +2377,169 @@ async def test_f1_authority_advisory_watch_and_near_expiry_summary(
     assert await authority.poll_delivery_advisories_once() == 1
     assert adv_msg.ack_calls == 1
     assert set(nc.messages[stream]) == {2}
+
+
+@pytest.mark.asyncio
+async def test_c06_gateway_edges_validation_refuses_empty_invalid_and_overlapping_and_ensures_on_join_and_renew(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C06: Refuse empty/invalid/overlapping gateway edges at start, join and renew; ensure edge consumers on start/join/renew."""
+
+    from installation_authority.expected_hosts import edge_conflict_for_host, validate_expected_host_edges
+    from installation_authority.service import EdgeConfigurationError
+    from tests.test_authority_queue_topology import StandInConnection, StandInJetStream
+
+    gw_missing = ExpectedHost(
+        "gateway-empty",
+        "gw.k1",
+        "PUBLIC1",
+        frozenset({"gateway"}),
+        frozenset({"team_a"}),
+        edges={},
+    )
+    gw_partial = ExpectedHost(
+        "gateway-partial",
+        "gw.k1",
+        "PUBLIC1",
+        frozenset({"gateway"}),
+        frozenset({"team_a", "team_b"}),
+        edges={"team_a": ("web",)},
+    )
+    gw_bad_id = ExpectedHost(
+        "gateway-bad",
+        "gw.k1",
+        "PUBLIC1",
+        frozenset({"gateway"}),
+        frozenset({"team_a"}),
+        edges={"team_a": ("web.bad",)},
+    )
+    gw_one = ExpectedHost(
+        "gateway-one",
+        "gw.k1",
+        "PUBLIC1",
+        frozenset({"gateway"}),
+        frozenset({"team_a"}),
+        edges={"team_a": ("web",)},
+    )
+    gw_overlap = ExpectedHost(
+        "gateway-two",
+        "gw.k2",
+        "PUBLIC2",
+        frozenset({"gateway"}),
+        frozenset({"team_a"}),
+        edges={"team_a": ("web",)},
+    )
+    gw_disjoint = ExpectedHost(
+        "gateway-two",
+        "gw.k2",
+        "PUBLIC2",
+        frozenset({"gateway"}),
+        frozenset({"team_a"}),
+        edges={"team_a": ("chat",)},
+    )
+
+    with pytest.raises(ValueError, match="no configured edges"):
+        validate_expected_host_edges({"gateway-empty": gw_missing})
+    with pytest.raises(ValueError, match="team_b"):
+        validate_expected_host_edges({"gateway-partial": gw_partial})
+    with pytest.raises(ValueError, match="invalid edge id"):
+        validate_expected_host_edges({"gateway-bad": gw_bad_id})
+    with pytest.raises(ValueError, match="both claim edge"):
+        validate_expected_host_edges({"gateway-one": gw_one, "gateway-two": gw_overlap})
+    assert validate_expected_host_edges({"gateway-one": gw_one, "gateway-two": gw_disjoint}) == {
+        "team_a": ("chat", "web")
+    }
+
+    # Join & renew refusals for empty edges or overlap with another gateway host.
+    body_empty = join_body(
+        runtime="gateway-empty",
+        roles=["gateway"],
+        teams=["team_a"],
+        agent_types=[],
+        session_limit=0,
+        application_key={"key_id": "gw.k1", "public_key": "PUBLIC1"},
+    )
+    assert _denial(gw_missing, body_empty, frozenset()) == "not_approved"
+    body_overlap = join_body(
+        runtime="gateway-two",
+        roles=["gateway"],
+        teams=["team_a"],
+        agent_types=[],
+        session_limit=0,
+        application_key={"key_id": "gw.k2", "public_key": "PUBLIC2"},
+    )
+    assert _denial(gw_overlap, body_overlap, frozenset(), all_expected={"gateway-one": gw_one, "gateway-two": gw_overlap}) == "not_approved"
+    assert edge_conflict_for_host(gw_overlap, {"gateway-one": gw_one, "gateway-two": gw_overlap}) is not None
+    cert_overlap = certificate(runtime="gateway-two", roles=frozenset({"gateway"}), teams=frozenset({"team_a"}), agent_types=frozenset(), session_limit=0)
+    assert "both claim edge" in str(
+        _renewal_refusal(
+            gw_overlap,
+            cert_overlap,
+            {"key_id": "gw.k2", "public_key": "PUBLIC2"},
+            frozenset(),
+            all_expected={"gateway-one": gw_one, "gateway-two": gw_overlap},
+        )
+    )
+
+    # Authority start refuses empty gateway edges before changing anything on NATS, logging ERROR.
+    authority = authority_at(tmp_path)
+    write_bundle(
+        authority.layout.trust_bootstrap_path,
+        BootstrapBundle(
+            authority.installation,
+            ((authority.authority.key_id, authority.authority.public_key_text),),
+            partitions=authority.partitions,
+        ),
+    )
+    write_expected_hosts(authority.layout.trust_expected_hosts_path, {"gateway-empty": gw_missing})
+    js = StandInJetStream()
+    nc = StandInConnection(js)
+    with caplog.at_level(logging.ERROR), pytest.raises(EdgeConfigurationError, match="Nothing was changed"):
+        await authority.start(nc, teams=["team_a"])
+    assert "event=installation_authority_invalid_gateway_edges" in caplog.text
+    assert not js.streams
+
+    # Valid disjoint gateways -> ensure_topology creates both edge consumers on UA1_EDGE_WORK_team_a.
+    write_expected_hosts(
+        authority.layout.trust_expected_hosts_path,
+        {"gateway-one": gw_one, "gateway-two": gw_disjoint},
+    )
+    authority._nc, authority._js = nc, js
+    edges_by_team = authority._validated_edges_by_team(
+        read_expected_hosts(authority.layout.trust_expected_hosts_path),
+        teams=["team_a"],
+    )
+    await authority.ensure_topology(["team_a"], edges_by_team=edges_by_team)
+    assert ("UA1_EDGE_WORK_team_a", "edge~team_a~web") in js.consumers
+    assert ("UA1_EDGE_WORK_team_a", "edge~team_a~chat") in js.consumers
+
+    # Updating expected-hosts.json while running and calling _ensure_gateway_edges creates the new edge consumer.
+    gw_one_plus = ExpectedHost(
+        "gateway-one",
+        "gw.k1",
+        "PUBLIC1",
+        frozenset({"gateway"}),
+        frozenset({"team_a"}),
+        edges={"team_a": ("web", "telegram")},
+    )
+    await authority._ensure_gateway_edges(gw_one_plus, ("team_a",))
+    assert ("UA1_EDGE_WORK_team_a", "edge~team_a~telegram") in js.consumers
+
+
+def test_c06_launch_headless_message_hosts_to_approve_sets_explicit_gateway_edges(tmp_path: Path) -> None:
+    """C06: Launcher always populates explicit per-team edges on the gateway ExpectedHost."""
+
+    from assistant_gateway.message_host import GATEWAY_RUNTIME
+    from docker.launch_headless import message_hosts_to_approve
+    from runtime_settings.instance_layout import InstanceLayout
+
+    layout = InstanceLayout.at(tmp_path / "inst")
+    fake_config = SimpleNamespace(
+        layout=layout,
+        manager=SimpleNamespace(team_id="team_alpha", max_concurrent_sessions=4),
+        agent=SimpleNamespace(worker_pools=SimpleNamespace(max_total_workers_per_team=4)),
+        agents={},
+    )
+    hosts = message_hosts_to_approve(fake_config, ())  # type: ignore[arg-type]
+    assert hosts[GATEWAY_RUNTIME].edges == {"team_alpha": (GATEWAY_RUNTIME,)}

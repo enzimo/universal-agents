@@ -236,6 +236,30 @@ def team_work_owner(
     return min(ranked)[1] if ranked else None
 
 
+def team_administrator(
+    people: Iterable[tuple[str, bool, Iterable[str]]], *, preferred: str | None = None
+) -> str | None:
+    """An active administrator for administrator-only team work, or None when nobody qualifies.
+
+    ``people`` are ``(person_id, active, roles)``. Unlike ``team_work_owner``,
+    ``preferred`` is kept only while they are both active and still hold an
+    administrator role (owner or admin); otherwise an active owner, else an
+    active administrator, the lowest person id first, is chosen.
+    """
+
+    ranked: list[tuple[int, str]] = []
+    for person_id, active, roles in people:
+        if not active:
+            continue
+        held = effective_roles(roles)
+        if not is_administrator(held):
+            continue
+        if person_id == preferred:
+            return person_id
+        ranked.append((0 if is_owner(held) else 1, person_id))
+    return min(ranked)[1] if ranked else None
+
+
 def person_standing(*, membership_status: str | None, person_status: str | None) -> PersonStanding | None:
     """Where a person stands in a team, from the gateway's two status fields.
 
@@ -281,5 +305,6 @@ __all__ = [
     "status_change_refusal",
     "team_export_refusal",
     "team_model_keys_refusal",
+    "team_administrator",
     "team_work_owner",
 ]

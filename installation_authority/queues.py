@@ -72,6 +72,7 @@ from custom_messages.wire.queues import (
     delivery_advisory_consumers,
     delivery_advisory_max_bytes,
     delivery_advisory_stream_config,
+    edge_consumer,
     object_store_stream_config,
     object_store_streams,
     queue_stream_config,
@@ -297,8 +298,13 @@ class QueueTopology:
         self.partitions = partitions
         self._logger = logger
 
-    async def ensure(self, teams: Iterable[str]) -> None:
-        """Create or update every stream, bucket and team consumer of ``teams``; ``AuthorityStartRefused`` when it cannot."""
+    async def ensure(
+        self,
+        teams: Iterable[str],
+        *,
+        edges_by_team: Optional[Mapping[str, Iterable[str]]] = None,
+    ) -> None:
+        """Create or update every stream, bucket, team consumer and declared edge consumer of ``teams``; ``AuthorityStartRefused`` when it cannot."""
 
         teams = sorted(set(teams))
         changes: list[StreamChange] = []
@@ -319,7 +325,11 @@ class QueueTopology:
                 if "delivery_advisories" in self._transport
                 else ()
             )
-            for consumer in (*team_consumers(self._transport, team), *advisory):
+            edges = tuple(
+                edge_consumer(self._transport, team, edge)
+                for edge in sorted(set((edges_by_team or {}).get(team, ())))
+            )
+            for consumer in (*team_consumers(self._transport, team), *advisory, *edges):
                 try:
                     await self._ensure_consumer(consumer)
                 except _SERVER_ERRORS as error:
@@ -546,6 +556,12 @@ class QueueTopology:
 
         for consumer in agent_consumers(self._transport, team, agent, self.partitions):
             await self._ensure_consumer(consumer)
+
+    async def ensure_edge_consumers(self, team: str, edges: Iterable[str]) -> None:
+        """Create or update every declared edge consumer (``edge~{team}~{edge}``) on ``UA1_EDGE_WORK_{team}``."""
+
+        for edge in sorted(set(edges)):
+            await self._ensure_consumer(edge_consumer(self._transport, team, edge))
 
     async def agent_backlog(self, team: str, agent: str) -> AgentBacklog:
         """What the agent's two queues hold; a consumer that does not exist holds nothing of its own."""

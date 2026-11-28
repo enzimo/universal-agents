@@ -63,7 +63,14 @@ async def connect(stack: AsyncExitStack, url: str, runtime: str):
 async def installation(stack: AsyncExitStack, url: str, layout: InstanceLayout, *profiles: HostProfile) -> None:
     """What the launcher does: keys, the expected hosts, then a running authority."""
 
-    hosts = {profile.runtime: message_hosts.expected_host(layout, profile) for profile in profiles}
+    hosts = {
+        profile.runtime: message_hosts.expected_host(
+            layout,
+            profile,
+            edges={team: (profile.runtime,) for team in profile.teams} if "gateway" in profile.roles else None,
+        )
+        for profile in profiles
+    }
     message_hosts.prepare_message_host_trust(layout, hosts, partitions=DEFAULT_PARTITION_COUNT)
     authority = InstallationAuthority(layout, load_authority_keys(layout), load_host_keys(layout, AUTHORITY_RUNTIME),
                                       partitions=DEFAULT_PARTITION_COUNT, queues=TEST_QUEUE_LIMITS)

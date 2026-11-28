@@ -34,7 +34,7 @@ import stat
 from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from access_control.folders import FOLDER_ROOT_USERS
 from access_control.held_person_folders import (
@@ -78,10 +78,12 @@ from custom_messages.contracts.access_v2 import (
     SubjectKind,
     SubjectRefV1,
 )
-from custom_transport.protocol1.delivery_refs import MAX_DELIVERY_REFS_PER_REQUEST, DeliveryRefs
 from runtime_settings.instance_layout import InstanceLayout, person_folder_name
 from storage.access_repository import AccessRepository
 from storage.person_departure_repository import PersonDepartureRepository, PersonHold
+
+if TYPE_CHECKING:
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
 
 logger = logging.getLogger(__name__)
 
@@ -346,6 +348,9 @@ class GatewayPersonDeparture:
 
 
 
+_PERMANENT_TEAM_COMMAND_REFUSAL_CODES = frozenset({"not_allowed", "wrong_sender", "invalid_body", "unsupported"})
+
+
 class GatewayTeamData:
     """``GatewayPersonTeamData`` over ``GatewayTeamCommandService`` (``team.delete_person_data``)."""
 
@@ -367,8 +372,8 @@ class GatewayTeamData:
         target_ref: str,
         actor_person_id: str,
         batch: list[str],
-    ) -> tuple[dict[str, Any] | None, str | None]:
-        """Send one ``team.delete_person_data`` batch; returns ``(reply, None)`` or ``(None, problem)``."""
+    ) -> tuple[dict[str, Any] | None, str | None, bool]:
+        """Send one ``team.delete_person_data`` batch; returns ``(reply, problem, refused)``."""
 
         payload: dict[str, Any] = {"person": target_ref}
         if batch:
@@ -379,7 +384,7 @@ class GatewayTeamData:
                 payload,
                 person_id=actor_person_id,
             )
-        except (TeamServicesUnavailable, TeamCommandRefused) as exc:
+        except TeamServicesUnavailable as exc:
             self._logger.warning(
                 "Team services could not delete a departed person's team data right now; upkeep will retry. "
                 "event=person_team_data_delete_unavailable person_id=%s error=%s",
@@ -390,11 +395,31 @@ class GatewayTeamData:
                 None,
                 "Their temporary blob storage and set-aside message copies could not be cleared yet; "
                 "the gateway and team services will retry automatically.",
+                False,
+            )
+        except TeamCommandRefused as exc:
+            permanent = exc.code in _PERMANENT_TEAM_COMMAND_REFUSAL_CODES
+            log_fn = self._logger.error if permanent else self._logger.warning
+            event = "person_team_data_delete_refused" if permanent else "person_team_data_delete_unavailable"
+            log_fn(
+                "Team services refused deleting a departed person's team data. "
+                "event=%s person_id=%s code=%s error=%s",
+                event,
+                person_id,
+                exc.code,
+                exc,
+            )
+            return (
+                None,
+                f"Their temporary blob storage and set-aside message copies could not be cleared ({exc}).",
+                permanent,
             )
         outcome = reply.get("outcome")
         if outcome not in {"ok", "retry_later"}:
             message = str(reply.get("message") or outcome or "unknown error")
-            self._logger.warning(
+            permanent = outcome == "not_allowed"
+            log_fn = self._logger.error if permanent else self._logger.warning
+            log_fn(
                 "Team services refused or could not finish deleting a departed person's team data. "
                 "event=person_team_data_delete_refused person_id=%s outcome=%s message=%s",
                 person_id,
@@ -404,8 +429,9 @@ class GatewayTeamData:
             return (
                 None,
                 f"Their temporary blob storage and set-aside message copies could not be cleared ({message}).",
+                permanent,
             )
-        return reply, None
+        return reply, None, False
 
     async def delete_person_data(
         self, person_id: str, *, actor_person_id: str, delivery_refs: Sequence[str] = ()
@@ -441,7 +467,7 @@ class GatewayTeamData:
         dlq_copies_kept = 0
         continuing_in_background = False
         for batch in batches:
-            reply, problem = await self._send_delete_batch(
+            reply, problem, refused = await self._send_delete_batch(
                 person_id=person_id,
                 target_ref=target_ref,
                 actor_person_id=actor_person_id,
@@ -456,6 +482,7 @@ class GatewayTeamData:
                     dlq_copies_kept=dlq_copies_kept,
                     continuing_in_background=continuing_in_background,
                     problem=problem,
+                    refused=refused,
                 )
             owners_removed += int(reply.get("owners_removed", 0))
             blobs_deleted += int(reply.get("blobs_deleted", 0))
@@ -490,6 +517,8 @@ def _delivery_ref_batches(delivery_refs: Sequence[str]) -> list[list[str]]:
     cleaned = list(dict.fromkeys(str(ref) for ref in delivery_refs if isinstance(ref, str) and ref))
     if not cleaned:
         return [[]]
+    from custom_transport.protocol1.delivery_refs import MAX_DELIVERY_REFS_PER_REQUEST
+
     return [
         cleaned[start : start + MAX_DELIVERY_REFS_PER_REQUEST]
         for start in range(0, len(cleaned), MAX_DELIVERY_REFS_PER_REQUEST)
@@ -507,6 +536,8 @@ def _load_delivery_refs(config: GatewayInstanceConfig, log: logging.Logger) -> D
         )
         return None
     try:
+        from custom_transport.protocol1.delivery_refs import DeliveryRefs
+
         return DeliveryRefs.load(config.layout, config.gateway.team_id)
     except Exception:
         log.warning(

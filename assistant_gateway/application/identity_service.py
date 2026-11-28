@@ -21,6 +21,7 @@ from access_control.people import (
     is_owner,
     parse_person_role,
     person_standing,
+    team_administrator,
     team_model_keys_refusal,
     team_work_owner,
 )
@@ -1041,6 +1042,24 @@ class GatewayIdentityService:
             )
             return preferred
         return owner
+
+    def team_administrator(self, preferred: str | None = None) -> str | None:
+        """An active administrator for administrator-only team work (``access_control.people.team_administrator``).
+
+        Keeps ``preferred`` only while they are active and still an administrator;
+        otherwise selects an active owner or administrator, or ``None`` when nobody qualifies.
+        """
+
+        people = (
+            (
+                row.canonical_user_id,
+                person_standing(membership_status=row.membership_status, person_status=row.person_status)
+                is PersonStanding.ACTIVE,
+                (row.role,),
+            )
+            for row in self._repository.list_team_people(self._settings.team_id)
+        )
+        return team_administrator(people, preferred=preferred)
 
     def _store_removal(
         self,

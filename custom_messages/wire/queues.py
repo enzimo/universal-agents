@@ -22,17 +22,18 @@ from typing import Any, Iterable, Mapping, Optional
 
 from pydantic import TypeAdapter, ValidationError
 
-from custom_messages.wire.models import AgentId, TeamId
+from custom_messages.wire.models import AgentId, TeamId, TokenId
 from custom_messages.wire.partitions import agent_partition, check_partition_count
 
 # A partition stream records the count it was created with, so the authority can refuse a
 # start with another count instead of mixing two layouts (transport.queues.partitions).
 PARTITION_COUNT_METADATA = "ua.partitions"
 
-_TEAM, _PARTITION, _AGENT = "team", "partition", "agent"
+_TEAM, _PARTITION, _AGENT, _EDGE = "team", "partition", "agent", "edge"
 _PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
 _TEAM_ID: TypeAdapter[str] = TypeAdapter(TeamId)
 _AGENT_ID: TypeAdapter[str] = TypeAdapter(AgentId)
+_EDGE_ID: TypeAdapter[str] = TypeAdapter(TokenId)
 
 # Contract stream fields and the NATS field each becomes; the size kind, the cap's setting and
 # the subjects are filled separately (queue_stream_config).
@@ -365,6 +366,15 @@ def agent_consumers(transport: Mapping[str, Any], team: str, agent: str, count: 
     _check_id(_AGENT_ID, agent, "agent id")
     partition = agent_partition(team, agent, count)
     return tuple(_consumer(spec, team=team, agent=agent, partition=partition) for spec in _agent_consumer_specs(transport))
+
+
+def edge_consumer(transport: Mapping[str, Any], team: str, edge: str) -> QueueConsumer:
+    """The edge delivery consumer (``edge~{team}~{edge}``) on ``UA1_EDGE_WORK_{team}`` (decision 102)."""
+
+    _check_id(_TEAM_ID, team, "team id")
+    _check_id(_EDGE_ID, edge, "edge id")
+    spec = transport["consumers"]["edge"]
+    return _consumer(spec, team=team, edge=edge)
 
 
 def consumer_agent(transport: Mapping[str, Any], name: str) -> Optional[str]:
