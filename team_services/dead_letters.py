@@ -58,6 +58,7 @@ from custom_messages.wire.encoding import b64url
 from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, INSTALLATION_SCOPE
 from custom_messages.wire.models import RuntimeId
+from custom_messages.wire.queues import edge_from_work_subject, edge_subjects_filter
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.transport_codec import encode_envelope
 from custom_transport.protocol1.dead_letters import (
@@ -87,12 +88,14 @@ from custom_transport.protocol1.dead_letters import (
     format_near_expiry_notice,
     get_stream_message,
     hold_with_in_progress,
+    list_consumers,
     message_stored_timestamp_ns,
     parse_dlq_notice_subject,
     parse_dlq_raw_subject,
     publish_jetstream_message,
     raw_copy_names_person,
     stream_info,
+    stream_subject_counts,
     sweep_exhausted_streams,
 )
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
@@ -1877,6 +1880,89 @@ class DeadLetterService:
             )
         return near
 
+    async def _check_orphaned_edge_messages(self, nc: Any, *, now: datetime) -> int:
+        """Warn and notify administrators when ``UA1_EDGE_WORK_<team>`` holds messages for an edge with no consumer (C18)."""
+
+        edge_stream = f"UA1_EDGE_WORK_{self._team_id}"
+        try:
+            result = await stream_subject_counts(
+                nc,
+                edge_stream,
+                subjects_filter=edge_subjects_filter(self._team_id),
+                timeout=self._api_timeout_seconds,
+            )
+            if result is None:
+                return 0
+            first_seq, subject_counts = result
+            if not subject_counts:
+                return 0
+            consumers = await list_consumers(nc, edge_stream, timeout=self._api_timeout_seconds)
+        except Exception as exc:
+            self._logger.warning(
+                "Could not inspect UA1_EDGE_WORK subjects for consumerless edge messages. "
+                "event=protocol1_dlq_orphaned_edge_check_failed team=%s stream=%s error_type=%s error=%s",
+                self._team_id,
+                edge_stream,
+                type(exc).__name__,
+                exc,
+            )
+            return 0
+
+        prefix = f"edge~{self._team_id}~"
+        active_edges = {
+            c.name[len(prefix):]
+            for c in consumers
+            if c.name.startswith(prefix) and len(c.name) > len(prefix)
+        }
+        by_edge: dict[str, int] = {}
+        for subj, count in subject_counts.items():
+            edge = edge_from_work_subject(self._team_id, subj)
+            if edge is None or edge in active_edges:
+                continue
+            by_edge[edge] = by_edge.get(edge, 0) + count
+
+        notified = 0
+        for edge, total in sorted(by_edge.items()):
+            self._logger.warning(
+                "Messages are stored in %s for edge %s with no consumer; they will not be delivered. "
+                "event=protocol1_dlq_orphaned_edge_messages team=%s stream=%s edge=%s messages=%d first_seq=%d",
+                edge_stream,
+                edge,
+                self._team_id,
+                edge_stream,
+                edge,
+                total,
+                first_seq,
+            )
+            notice_id = f"orphaned_edge:{self._team_id}:{edge}:{first_seq}"
+            notice = AccessNoticeV1(
+                notice_id=notice_id,
+                team_id=self._team_id,
+                kind=AccessNoticeKind.QUEUED_MESSAGE_EXPIRING,
+                recipient_roles=(PERSON_ROLE_ADMIN,),
+                title=f"Unread messages are waiting for removed edge {edge}",
+                summary=(
+                    f"Stream {edge_stream} holds {total} message(s) addressed to edge '{edge}', "
+                    f"which has no consumer. These messages will not be delivered until an edge "
+                    f"with that id is declared or they expire from the stream."
+                ),
+                created_at_utc=now,
+            )
+            try:
+                created = await asyncio.to_thread(self._access.create_notice_if_absent, notice)
+            except Exception:
+                self._logger.exception(
+                    "Could not store orphaned-edge Inbox notice. "
+                    "event=protocol1_dlq_orphaned_edge_inbox_failed team=%s stream=%s edge=%s",
+                    self._team_id,
+                    edge_stream,
+                    edge,
+                )
+            else:
+                if created:
+                    notified += 1
+        return notified
+
     async def sweep_work_streams(self, *, stop: Optional[asyncio.Event] = None) -> SweepSummary:
         """Sweep partition, pool, and edge streams of this team (idle backstop) and check near-expiry on all team work streams."""
 
@@ -1901,6 +1987,7 @@ class DeadLetterService:
             team_work_near = await self._check_team_work_near_expiry(live.nc, now=now)
             if team_work_near is not None:
                 all_near_expiry.append(team_work_near)
+            await self._check_orphaned_edge_messages(live.nc, now=now)
         for item in all_near_expiry:
             if stop is not None and stop.is_set():
                 break

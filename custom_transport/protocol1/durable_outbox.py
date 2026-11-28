@@ -18,14 +18,20 @@
   separate copy frame for ``team_services`` (its own ``message_id`` and copy
   ``idempotency_key``) is signed and persisted on the same outbox entry and must be
   acknowledged by ``UA1_TEAM_WORK_<team>`` before the primary frame is published.
-- **Stream full (10077) & transport backoff:** Refusals with JetStream error ``10077``
-  (``stream_full``) or transport errors mark the entry ``retry_scheduled`` with capped
-  exponential backoff (``1s -> 2s -> 5s -> 10s -> 30s -> 60s``) and log one structured
-  warning per backoff transition.
+- **Stream full (10077), transport, and unexpected-error backoff:** Refusals with JetStream
+  error ``10077`` (``stream_full``) or transport errors mark the entry ``retry_scheduled``
+  with capped exponential backoff (``1s -> 2s -> 5s -> 10s -> 30s -> 60s``), logging each
+  backoff transition and a periodic reminder every 10 minutes (with attempt count and age)
+  while an entry remains unsent. Unclassified publish errors (for example client-side
+  ``ValueError`` or ``TypeError``) are contained per entry: logged at ``ERROR`` with
+  ``event=protocol1_outbox_publish_failed`` and backed off with reason ``unexpected_error``
+  so one bad entry moves behind newer rows instead of wedging the whole outbox, and expires
+  cleanly if the error persists.
 - **Expiry handling:** If a frame or its carried authority token expires before JetStream
   accepts it, the outbox never re-signs in place: it marks the entry ``expired``, logs
   ``event=protocol1_outbox_expired`` with identifiers only, and invokes the caller's
-  ``on_expired`` failure reporter (retrying unreported expiries across restarts).
+  ``on_expired`` failure reporter under the per-entry ``_in_flight`` guard (retrying failed
+  reports with capped backoff across restarts).
 """
 
 from __future__ import annotations
@@ -55,6 +61,7 @@ from storage.protocol1_durable_repository import (
     STATUS_RETRY_SCHEDULED,
     DurableOutboxEntry,
     NewDurableOutboxEntry,
+    OutboxBacklog,
     OutboxStatus,
     Protocol1DurableOutboxRepository,
 )
@@ -65,6 +72,8 @@ _LOGGER = logging.getLogger(__name__)
 JS_ERR_STREAM_FULL: Final = 10077
 # Capped exponential backoff for retryable durable outbox publishes (plan.md C02).
 OUTBOX_BACKOFF_SECONDS: Final[tuple[float, ...]] = (1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
+# Periodic reminder interval for an entry that stays unsent past the initial backoff steps (C16).
+PERIODIC_WARNING_INTERVAL_SECONDS: Final = 600.0
 # W3C Trace Context tracestate length limit (README "NATS headers").
 MAX_TRACESTATE_CHARS: Final = 512
 DEFAULT_PUBLISH_TIMEOUT_SECONDS: Final = 5.0
@@ -72,6 +81,7 @@ DEFAULT_DRAIN_POLL_SECONDS: Final = 1.0
 
 REASON_STREAM_FULL: Final = "stream_full"
 REASON_TRANSPORT_ERROR: Final = "transport_error"
+REASON_UNEXPECTED_ERROR: Final = "unexpected_error"
 REASON_EXPIRED: Final = "expired"
 
 ExpiredCallback = Callable[[DurableOutboxEntry], Awaitable[None] | None]
@@ -300,6 +310,7 @@ class Protocol1DurableOutbox:
         on_expired: Optional[ExpiredCallback] = None,
         partitions: Optional[int] = None,
         publish_timeout_seconds: float = DEFAULT_PUBLISH_TIMEOUT_SECONDS,
+        periodic_warning_interval_seconds: float = PERIODIC_WARNING_INTERVAL_SECONDS,
         logger: logging.Logger = _LOGGER,
     ) -> None:
         if not owner_scope or not owner_scope.strip():
@@ -312,6 +323,7 @@ class Protocol1DurableOutbox:
         self._on_expired = on_expired
         self._partitions = partitions
         self._publish_timeout_seconds = float(publish_timeout_seconds)
+        self._periodic_warning_interval_seconds = max(1.0, float(periodic_warning_interval_seconds))
         self._logger = logger
         self._in_flight: set[str] = set()
         self._wakeup = asyncio.Event()
@@ -327,9 +339,16 @@ class Protocol1DurableOutbox:
         on_expired: Optional[ExpiredCallback] = None,
         partitions: Optional[int] = None,
         publish_timeout_seconds: float = DEFAULT_PUBLISH_TIMEOUT_SECONDS,
+        periodic_warning_interval_seconds: float = PERIODIC_WARNING_INTERVAL_SECONDS,
         logger: logging.Logger = _LOGGER,
     ) -> "Protocol1DurableOutbox":
-        """Create a drain-only outbox with no signing identity (retries exact saved bytes)."""
+        """Create a drain-only outbox with no signing identity (retries exact saved bytes).
+
+        Because a drain-only outbox holds no ``HostIdentity``, its ``on_expired`` reporter
+        must not try to sign and enqueue new frames (such as ``person.notify``) on this
+        outbox: it should only record the failed delivery locally (for example in local task
+        state) and leave signing a notice to the next process that holds the host's identity.
+        """
 
         return cls(
             repository,
@@ -340,8 +359,14 @@ class Protocol1DurableOutbox:
             on_expired=on_expired,
             partitions=partitions,
             publish_timeout_seconds=publish_timeout_seconds,
+            periodic_warning_interval_seconds=periodic_warning_interval_seconds,
             logger=logger,
         )
+
+    def pending_backlog(self) -> OutboxBacklog:
+        """Current count of unsent entries and oldest unsent timestamp for this ``owner_scope``."""
+
+        return self._repo.pending_backlog(self.owner_scope)
 
     def _require_identity(self) -> HostIdentity:
         if self._identity_provider is None:
@@ -497,20 +522,25 @@ class Protocol1DurableOutbox:
     async def publish_entry(self, message_id: str) -> PublishAttemptResult:
         """Attempt to publish one persisted outbox entry (copy first, then primary), unchanged."""
 
-        entry = self._repo.get(message_id)
-        if entry is None:
-            raise DurableOutboxError(f"Outbox entry {message_id!r} was not found")
-        if entry.status == STATUS_PUBLISHED:
-            return PublishAttemptResult(entry=entry, status=STATUS_PUBLISHED, published=True)
-        if entry.status == STATUS_EXPIRED:
-            if entry.failure_reported_at_utc is None:
-                entry = await self._report_expired(entry)
-            return PublishAttemptResult(entry=entry, status=STATUS_EXPIRED, expired=True, reason=REASON_EXPIRED)
         if message_id in self._in_flight:
-            return PublishAttemptResult(entry=entry, status=entry.status)
+            existing = self._repo.get(message_id)
+            if existing is None:
+                raise DurableOutboxError(f"Outbox entry {message_id!r} was not found")
+            return PublishAttemptResult(entry=existing, status=existing.status)
 
         self._in_flight.add(message_id)
         try:
+            entry = self._repo.get(message_id)
+            if entry is None:
+                raise DurableOutboxError(f"Outbox entry {message_id!r} was not found")
+            if entry.status == STATUS_PUBLISHED:
+                return PublishAttemptResult(entry=entry, status=STATUS_PUBLISHED, published=True)
+            if entry.status == STATUS_EXPIRED:
+                if entry.failure_reported_at_utc is None and (
+                    entry.next_report_at_utc is None or self._clock() >= entry.next_report_at_utc
+                ):
+                    entry = await self._report_expired(entry)
+                return PublishAttemptResult(entry=entry, status=STATUS_EXPIRED, expired=True, reason=REASON_EXPIRED)
             return await self._publish_loaded(entry)
         finally:
             self._in_flight.discard(message_id)
@@ -571,10 +601,65 @@ class Protocol1DurableOutbox:
             )
             return None
         except Exception as exc:
-            reason = _classify_publish_error(exc)
-            if reason is None:
-                raise
+            reason = _classify_publish_error(exc) or REASON_UNEXPECTED_ERROR
             return self._record_deferred(entry=entry, subject=subject, reason=reason, error=exc, is_copy=is_copy)
+
+    def _should_log_deferred(self, entry: DurableOutboxEntry, *, attempt: int, reason: str, now: datetime) -> bool:
+        if attempt <= len(OUTBOX_BACKOFF_SECONDS) or reason != entry.last_logged_reason:
+            return True
+        if entry.last_logged_at_utc is None:
+            return True
+        return (now - entry.last_logged_at_utc).total_seconds() >= self._periodic_warning_interval_seconds
+
+    def _log_deferred_publish(
+        self,
+        *,
+        entry: DurableOutboxEntry,
+        subject: str,
+        reason: str,
+        error: Exception,
+        is_copy: bool,
+        attempt: int,
+        delay: float,
+        age_seconds: float,
+    ) -> None:
+        stream = stream_name_for_subject(subject, partitions=self._partitions)
+        if reason == REASON_UNEXPECTED_ERROR:
+            self._logger.error(
+                "Protocol 1 durable outbox publish failed with an unexpected error; backed off so later entries proceed. "
+                "event=protocol1_outbox_publish_failed reason=%s message_id=%s kind=%s task_id=%s "
+                "stream=%s subject=%s copy=%s attempt=%d age_seconds=%.1f retry_in_seconds=%.1f "
+                "error_type=%s error=%s",
+                reason,
+                entry.message_id,
+                entry.kind,
+                entry.task_id or "-",
+                stream,
+                subject,
+                "true" if is_copy else "false",
+                attempt,
+                age_seconds,
+                delay,
+                type(error).__name__,
+                error,
+            )
+            return
+        self._logger.warning(
+            "Deferred protocol 1 durable outbox publish; will retry saved frame unchanged. "
+            "event=protocol1_outbox_publish_deferred reason=%s message_id=%s kind=%s task_id=%s "
+            "stream=%s subject=%s copy=%s attempt=%d age_seconds=%.1f retry_in_seconds=%.1f error=%s",
+            reason,
+            entry.message_id,
+            entry.kind,
+            entry.task_id or "-",
+            stream,
+            subject,
+            "true" if is_copy else "false",
+            attempt,
+            age_seconds,
+            delay,
+            error,
+        )
 
     def _record_deferred(
         self,
@@ -589,31 +674,27 @@ class Protocol1DurableOutbox:
         attempt = entry.attempt_count + 1
         delay = backoff_seconds_for_attempt(attempt)
         next_at = now + timedelta(seconds=delay)
-        stream = stream_name_for_subject(subject, partitions=self._partitions)
-        should_log = attempt <= len(OUTBOX_BACKOFF_SECONDS) or reason != entry.last_logged_reason
+        age_seconds = max(0.0, (now - entry.created_at_utc).total_seconds())
+        should_log = self._should_log_deferred(entry, attempt=attempt, reason=reason, now=now)
         if should_log:
-            self._logger.warning(
-                "Deferred protocol 1 durable outbox publish; will retry saved frame unchanged. "
-                "event=protocol1_outbox_publish_deferred reason=%s message_id=%s kind=%s task_id=%s "
-                "stream=%s subject=%s copy=%s attempt=%d retry_in_seconds=%.1f error=%s",
-                reason,
-                entry.message_id,
-                entry.kind,
-                entry.task_id or "-",
-                stream,
-                subject,
-                "true" if is_copy else "false",
-                attempt,
-                delay,
-                error,
+            self._log_deferred_publish(
+                entry=entry,
+                subject=subject,
+                reason=reason,
+                error=error,
+                is_copy=is_copy,
+                attempt=attempt,
+                delay=delay,
+                age_seconds=age_seconds,
             )
         updated = self._repo.schedule_retry(
             entry.message_id,
             attempt_count=attempt,
             next_attempt_at_utc=next_at,
             error_code=reason,
-            error_message=str(error),
-            logged_reason=reason,
+            error_message=f"{type(error).__name__}: {error}" if reason == REASON_UNEXPECTED_ERROR else str(error),
+            logged_reason=reason if should_log else entry.last_logged_reason,
+            last_logged_at_utc=now if should_log else entry.last_logged_at_utc,
             updated_at_utc=now,
         )
         return PublishAttemptResult(
@@ -656,38 +737,120 @@ class Protocol1DurableOutbox:
             reason=REASON_EXPIRED,
         )
 
+    def _log_expiry_report_failure(
+        self,
+        entry: DurableOutboxEntry,
+        *,
+        report_attempt: int,
+        delay: float,
+        error: Exception,
+    ) -> None:
+        if report_attempt == 1:
+            self._logger.error(
+                "Failed to report expired protocol 1 outbox entry; will retry with backoff. "
+                "event=protocol1_outbox_expiry_report_failed message_id=%s kind=%s task_id=%s "
+                "report_attempt=%d retry_in_seconds=%.1f error_type=%s error=%s",
+                entry.message_id,
+                entry.kind,
+                entry.task_id or "-",
+                report_attempt,
+                delay,
+                type(error).__name__,
+                error,
+                exc_info=True,
+            )
+            return
+        periodic_steps = max(1, int(round(self._periodic_warning_interval_seconds / OUTBOX_BACKOFF_SECONDS[-1])))
+        if report_attempt <= len(OUTBOX_BACKOFF_SECONDS) or (report_attempt - len(OUTBOX_BACKOFF_SECONDS)) % periodic_steps == 0:
+            self._logger.error(
+                "Retrying failed expiry report for protocol 1 outbox entry failed again. "
+                "event=protocol1_outbox_expiry_report_failed message_id=%s kind=%s task_id=%s "
+                "report_attempt=%d retry_in_seconds=%.1f error_type=%s error=%s",
+                entry.message_id,
+                entry.kind,
+                entry.task_id or "-",
+                report_attempt,
+                delay,
+                type(error).__name__,
+                error,
+            )
+
     async def _report_expired(self, entry: DurableOutboxEntry) -> DurableOutboxEntry:
-        if self._on_expired is None:
+        if self._on_expired is None or entry.failure_reported_at_utc is not None:
             return entry
         try:
             outcome = self._on_expired(entry)
             if inspect.isawaitable(outcome):
                 await outcome
-        except Exception:
-            self._logger.exception(
-                "Failed to report expired protocol 1 outbox entry; will retry reporting on next drain. "
-                "event=protocol1_outbox_expiry_report_failed message_id=%s kind=%s task_id=%s",
+        except Exception as exc:
+            now = self._clock()
+            report_attempt = entry.report_attempt_count + 1
+            delay = backoff_seconds_for_attempt(report_attempt)
+            next_report = now + timedelta(seconds=delay)
+            self._log_expiry_report_failure(entry, report_attempt=report_attempt, delay=delay, error=exc)
+            updated = self._repo.schedule_report_retry(
+                entry.message_id,
+                report_attempt_count=report_attempt,
+                next_report_at_utc=next_report,
+                error_message=f"{type(exc).__name__}: {exc}",
+                updated_at_utc=now,
+            )
+            return updated or entry
+        return self._repo.mark_failure_reported(entry.message_id, reported_at_utc=self._clock()) or entry
+
+    async def _drain_one_entry(self, entry: DurableOutboxEntry) -> None:
+        try:
+            await self.publish_entry(entry.message_id)
+        except Exception as exc:
+            self._logger.error(
+                "Unexpected error draining protocol 1 durable outbox entry; continuing remaining entries. "
+                "event=protocol1_outbox_publish_failed message_id=%s kind=%s task_id=%s error_type=%s error=%s",
                 entry.message_id,
                 entry.kind,
                 entry.task_id or "-",
+                type(exc).__name__,
+                exc,
+                exc_info=True,
             )
-            return entry
-        return self._repo.mark_failure_reported(entry.message_id, reported_at_utc=self._clock()) or entry
+
+    async def _drain_one_expired(self, expired: DurableOutboxEntry) -> None:
+        self._in_flight.add(expired.message_id)
+        try:
+            current = self._repo.get(expired.message_id)
+            if current is None or current.status != STATUS_EXPIRED or current.failure_reported_at_utc is not None:
+                return
+            await self._report_expired(current)
+        except Exception as exc:
+            self._logger.error(
+                "Unexpected error reporting expired protocol 1 durable outbox entry; continuing remaining entries. "
+                "event=protocol1_outbox_expiry_report_failed message_id=%s kind=%s task_id=%s error_type=%s error=%s",
+                expired.message_id,
+                expired.kind,
+                expired.task_id or "-",
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
+        finally:
+            self._in_flight.discard(expired.message_id)
 
     async def drain_once(self, *, limit: int = 100) -> int:
-        """Process due unsent entries and any unreported expired entries; returns count handled."""
+        """Process due unsent entries and due unreported expired entries; returns count handled."""
 
         handled = 0
+        seen_in_pass: set[str] = set()
         now = self._clock()
         for entry in self._repo.list_due(self.owner_scope, now_utc=now, limit=limit):
             if entry.message_id in self._in_flight:
                 continue
-            await self.publish_entry(entry.message_id)
+            seen_in_pass.add(entry.message_id)
+            await self._drain_one_entry(entry)
             handled += 1
-        for expired in self._repo.list_unreported_expired(self.owner_scope, limit=limit):
-            if expired.message_id in self._in_flight:
+        for expired in self._repo.list_unreported_expired(self.owner_scope, now_utc=now, limit=limit):
+            if expired.message_id in seen_in_pass or expired.message_id in self._in_flight:
                 continue
-            await self._report_expired(expired)
+            seen_in_pass.add(expired.message_id)
+            await self._drain_one_expired(expired)
             handled += 1
         return handled
 
@@ -740,11 +903,13 @@ __all__ = [
     "JS_ERR_STREAM_FULL",
     "MAX_TRACESTATE_CHARS",
     "OUTBOX_BACKOFF_SECONDS",
+    "PERIODIC_WARNING_INTERVAL_SECONDS",
     "Protocol1DurableOutbox",
     "PublishAttemptResult",
     "REASON_EXPIRED",
     "REASON_STREAM_FULL",
     "REASON_TRANSPORT_ERROR",
+    "REASON_UNEXPECTED_ERROR",
     "SignedDurableFrame",
     "backoff_seconds_for_attempt",
     "durable_headers",

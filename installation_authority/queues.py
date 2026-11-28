@@ -74,7 +74,9 @@ from custom_messages.wire.queues import (
     delivery_advisory_max_bytes,
     delivery_advisory_stream_config,
     edge_consumer,
+    edge_from_work_subject,
     edge_stream_name,
+    edge_subjects_filter,
     object_store_stream_config,
     object_store_streams,
     queue_stream_config,
@@ -579,12 +581,51 @@ class QueueTopology:
             await self._ensure_consumer(edge_consumer(self._transport, team, edge))
 
     async def _reconcile_edge_consumers(self, team: str, declared_edges: set[str]) -> None:
-        """Warn on any undeclared ``edge~`` consumer on ``UA1_EDGE_WORK_{team}`` and delete it once empty (C12)."""
+        """Warn on any undeclared ``edge~`` consumer or stored undeclared-edge subjects on ``UA1_EDGE_WORK_{team}`` (C12/C18)."""
 
         stream_name = edge_stream_name(self._transport, team)
         undeclared = await self._list_undeclared_edge_consumers(stream_name, team, declared_edges)
+        retained_edges: set[str] = set()
         for name, edge, pending, ack_pending, filter_subject in undeclared:
-            await self._reconcile_one_edge_consumer(stream_name, team, name, edge, pending, ack_pending, filter_subject)
+            retained = await self._reconcile_one_edge_consumer(
+                stream_name, team, name, edge, pending, ack_pending, filter_subject
+            )
+            if retained:
+                retained_edges.add(edge)
+        await self._warn_undeclared_edge_subjects(stream_name, team, declared_edges, retained_edges)
+
+    async def _warn_undeclared_edge_subjects(
+        self,
+        stream_name: str,
+        team: str,
+        declared_edges: set[str],
+        retained_edges: set[str],
+    ) -> None:
+        subjects_filter = edge_subjects_filter(team)
+        try:
+            held = await self._js.stream_info(stream_name, subjects_filter=subjects_filter)
+        except _SERVER_ERRORS as error:
+            raise self._server_refusal(
+                f"inspect stored edge subjects on stream {stream_name}",
+                error,
+                after=_MADE_SO_FAR_STAY,
+            ) from None
+        by_edge = _group_undeclared_edge_subjects(team, declared_edges, held.state.subjects or {})
+        for edge, entries in sorted(by_edge.items()):
+            total = sum(count for _, count in entries)
+            consumer_present = edge in retained_edges
+            self._logger.warning(
+                "Messages are stored on an undeclared edge%s; they will not be delivered until an edge declares it. "
+                "event=protocol1_undeclared_edge_messages_stored stream=%s team=%s edge=%s "
+                "messages=%d consumer_present=%s subjects=%s",
+                "" if consumer_present else " with no consumer to read them",
+                stream_name,
+                team,
+                edge,
+                total,
+                "true" if consumer_present else "false",
+                ",".join(f"{subj}:{cnt}" for subj, cnt in sorted(entries)),
+            )
 
     async def _list_undeclared_edge_consumers(
         self, stream_name: str, team: str, declared_edges: set[str]
@@ -633,7 +674,7 @@ class QueueTopology:
         pending: int,
         ack_pending: int,
         filter_subject: str,
-    ) -> None:
+    ) -> bool:
         try:
             held = await self._js.stream_info(stream_name, subjects_filter=filter_subject)
             stored = sum((held.state.subjects or {}).values())
@@ -656,7 +697,7 @@ class QueueTopology:
                 ack_pending,
                 stored,
             )
-            return
+            return True
         try:
             await self._js.delete_consumer(stream_name, name)
         except NotFoundError:
@@ -676,6 +717,7 @@ class QueueTopology:
             team,
             edge,
         )
+        return False
 
     async def agent_backlog(self, team: str, agent: str) -> AgentBacklog:
         """What the agent's two queues hold; a consumer that does not exist holds nothing of its own."""
@@ -901,6 +943,23 @@ class QueueTopology:
         return (f"A team needs {self.partitions + others + team_buckets:,} streams at partition count "
                 f"{self.partitions} ({self.partitions} partition streams, {others} more and {team_buckets} buckets), "
                 f"and the installation {shared} buckets and {object_stores} {store_noun} of its own.")
+
+
+def _group_undeclared_edge_subjects(
+    team: str,
+    declared_edges: set[str],
+    subjects: Mapping[str, Any],
+) -> dict[str, list[tuple[str, int]]]:
+    by_edge: dict[str, list[tuple[str, int]]] = {}
+    for subject, raw_count in subjects.items():
+        count = int(raw_count or 0)
+        if count <= 0:
+            continue
+        edge = edge_from_work_subject(team, str(subject))
+        if edge is None or edge in declared_edges:
+            continue
+        by_edge.setdefault(edge, []).append((str(subject), count))
+    return by_edge
 
 
 def _first_upper(text: str) -> str:

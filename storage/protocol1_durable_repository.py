@@ -39,6 +39,7 @@ from storage.postgres_connection import (
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE
 from storage.sqlite_connection import connect_sqlite
+from storage.table_columns import ensure_column
 
 OutboxStatus = Literal["pending", "retry_scheduled", "published", "expired"]
 
@@ -78,10 +79,21 @@ _SELECT_COLUMNS = """
     last_error_code,
     last_error,
     last_logged_reason,
+    last_logged_at_utc,
     expired_at_utc,
     failure_reported_at_utc,
+    report_attempt_count,
+    next_report_at_utc,
     updated_at_utc
 """
+
+
+@dataclass(frozen=True)
+class OutboxBacklog:
+    """Unsent backlog summary for one ``owner_scope`` (Status page / observability, C16)."""
+
+    pending_count: int
+    oldest_created_at_utc: Optional[datetime]
 
 
 @dataclass(frozen=True)
@@ -116,8 +128,11 @@ class DurableOutboxEntry:
     last_error_code: Optional[str]
     last_error: Optional[str]
     last_logged_reason: Optional[str]
+    last_logged_at_utc: Optional[datetime]
     expired_at_utc: Optional[datetime]
     failure_reported_at_utc: Optional[datetime]
+    report_attempt_count: int
+    next_report_at_utc: Optional[datetime]
     updated_at_utc: datetime
 
     @property
@@ -220,8 +235,11 @@ def _row_to_entry(row: Any) -> DurableOutboxEntry:
         last_error_code=None if row["last_error_code"] is None else str(row["last_error_code"]),
         last_error=None if row["last_error"] is None else str(row["last_error"]),
         last_logged_reason=None if row["last_logged_reason"] is None else str(row["last_logged_reason"]),
+        last_logged_at_utc=_opt_parse_utc(row["last_logged_at_utc"]),
         expired_at_utc=_opt_parse_utc(row["expired_at_utc"]),
         failure_reported_at_utc=_opt_parse_utc(row["failure_reported_at_utc"]),
+        report_attempt_count=int(row["report_attempt_count"] or 0),
+        next_report_at_utc=_opt_parse_utc(row["next_report_at_utc"]),
         updated_at_utc=_parse_utc(row["updated_at_utc"]),
     )
 
@@ -267,18 +285,24 @@ class Protocol1DurableOutboxRepository:
                 last_error_code TEXT,
                 last_error TEXT,
                 last_logged_reason TEXT,
+                last_logged_at_utc TEXT,
                 expired_at_utc TEXT,
                 failure_reported_at_utc TEXT,
+                report_attempt_count INTEGER NOT NULL DEFAULT 0,
+                next_report_at_utc TEXT,
                 updated_at_utc TEXT NOT NULL
             )"""
             )
+            ensure_column(conn, "protocol1_durable_outbox", "last_logged_at_utc", "TEXT")
+            ensure_column(conn, "protocol1_durable_outbox", "report_attempt_count", "INTEGER NOT NULL DEFAULT 0")
+            ensure_column(conn, "protocol1_durable_outbox", "next_report_at_utc", "TEXT")
             conn.execute(
                 """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_due
                 ON protocol1_durable_outbox(owner_scope, status, next_attempt_at_utc)"""
             )
             conn.execute(
                 """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_unreported
-                ON protocol1_durable_outbox(owner_scope, status, failure_reported_at_utc)"""
+                ON protocol1_durable_outbox(owner_scope, status, failure_reported_at_utc, next_report_at_utc)"""
             )
             conn.execute(
                 """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_cleanup
@@ -352,11 +376,14 @@ class Protocol1DurableOutboxRepository:
                     last_error_code,
                     last_error,
                     last_logged_reason,
+                    last_logged_at_utc,
                     expired_at_utc,
                     failure_reported_at_utc,
+                    report_attempt_count,
+                    next_report_at_utc,
                     updated_at_utc
                 ) VALUES (
-                    {", ".join([p] * 31)}
+                    {", ".join([p] * 34)}
                 )""",
                 (
                     entry.message_id,
@@ -389,6 +416,9 @@ class Protocol1DurableOutboxRepository:
                     None,
                     None,
                     None,
+                    None,
+                    0,
+                    None,
                     created_text,
                 ),
             )
@@ -418,7 +448,7 @@ class Protocol1DurableOutboxRepository:
         now_utc: datetime,
         limit: int = 100,
     ) -> list[DurableOutboxEntry]:
-        """Return unsent entries for ``owner_scope`` whose retry time is at or before ``now_utc``."""
+        """Return unsent entries for ``owner_scope`` due at or before ``now_utc``, ordered by retry deadline first."""
 
         p = self.dialect.bind
         now_text = _iso_utc(now_utc)
@@ -429,7 +459,7 @@ class Protocol1DurableOutboxRepository:
                     WHERE owner_scope = {p}
                       AND status IN ({p}, {p})
                       AND next_attempt_at_utc <= {p}
-                    ORDER BY created_at_utc ASC, message_id ASC
+                    ORDER BY next_attempt_at_utc ASC, created_at_utc ASC, message_id ASC
                     LIMIT {p}""",
                 (owner_scope, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1], now_text, max(1, int(limit))),
             ).fetchall()
@@ -439,36 +469,58 @@ class Protocol1DurableOutboxRepository:
         self,
         owner_scope: str,
         *,
+        now_utc: Optional[datetime] = None,
         limit: int = 100,
     ) -> list[DurableOutboxEntry]:
-        """Return expired entries for ``owner_scope`` whose expiry failure has not yet been reported."""
+        """Return expired entries for ``owner_scope`` whose expiry report is due (at or before ``now_utc``)."""
 
         p = self.dialect.bind
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"""SELECT {_SELECT_COLUMNS}
+        if now_utc is None:
+            sql = f"""SELECT {_SELECT_COLUMNS}
                     FROM protocol1_durable_outbox
                     WHERE owner_scope = {p}
                       AND status = {p}
                       AND failure_reported_at_utc IS NULL
-                    ORDER BY expired_at_utc ASC, message_id ASC
-                    LIMIT {p}""",
-                (owner_scope, STATUS_EXPIRED, max(1, int(limit))),
-            ).fetchall()
+                    ORDER BY COALESCE(next_report_at_utc, expired_at_utc) ASC, message_id ASC
+                    LIMIT {p}"""
+            params: tuple[Any, ...] = (owner_scope, STATUS_EXPIRED, max(1, int(limit)))
+        else:
+            now_text = _iso_utc(now_utc)
+            sql = f"""SELECT {_SELECT_COLUMNS}
+                    FROM protocol1_durable_outbox
+                    WHERE owner_scope = {p}
+                      AND status = {p}
+                      AND failure_reported_at_utc IS NULL
+                      AND (next_report_at_utc IS NULL OR next_report_at_utc <= {p})
+                    ORDER BY COALESCE(next_report_at_utc, expired_at_utc) ASC, message_id ASC
+                    LIMIT {p}"""
+            params = (owner_scope, STATUS_EXPIRED, now_text, max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
         return [_row_to_entry(row) for row in rows]
 
     def count_pending(self, owner_scope: str) -> int:
         """How many unsent entries remain for ``owner_scope``."""
 
+        return self.pending_backlog(owner_scope).pending_count
+
+    def pending_backlog(self, owner_scope: str) -> OutboxBacklog:
+        """Count unsent entries and the oldest unsent ``created_at_utc`` for ``owner_scope`` (C16)."""
+
         p = self.dialect.bind
         with self._connect() as conn:
             row = conn.execute(
-                f"""SELECT COUNT(*) AS cnt
+                f"""SELECT COUNT(*) AS cnt, MIN(created_at_utc) AS oldest_created_at_utc
                     FROM protocol1_durable_outbox
                     WHERE owner_scope = {p} AND status IN ({p}, {p})""",
                 (owner_scope, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1]),
             ).fetchone()
-        return int(row["cnt"]) if row is not None else 0
+        if row is None:
+            return OutboxBacklog(pending_count=0, oldest_created_at_utc=None)
+        return OutboxBacklog(
+            pending_count=int(row["cnt"] or 0),
+            oldest_created_at_utc=_opt_parse_utc(row["oldest_created_at_utc"]),
+        )
 
     def mark_copy_published(self, message_id: str, *, published_at_utc: datetime) -> Optional[DurableOutboxEntry]:
         """Record that the durable copy frame was acknowledged by JetStream (before primary publish)."""
@@ -528,6 +580,7 @@ class Protocol1DurableOutboxRepository:
         error_message: str,
         logged_reason: Optional[str],
         updated_at_utc: datetime,
+        last_logged_at_utc: Optional[datetime] = None,
     ) -> Optional[DurableOutboxEntry]:
         """Mark an active entry ``retry_scheduled`` with the next backoff deadline."""
 
@@ -542,6 +595,7 @@ class Protocol1DurableOutboxRepository:
                         last_error_code = {p},
                         last_error = {p},
                         last_logged_reason = {p},
+                        last_logged_at_utc = {p},
                         updated_at_utc = {p}
                     WHERE message_id = {p}
                       AND status IN ({p}, {p})""",
@@ -552,10 +606,50 @@ class Protocol1DurableOutboxRepository:
                     error_code,
                     error_message[:500],
                     logged_reason,
+                    _opt_iso(last_logged_at_utc),
                     _iso_utc(updated_at_utc),
                     message_id,
                     _ACTIVE_STATUSES[0],
                     _ACTIVE_STATUSES[1],
+                ),
+            )
+            row = conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
+                (message_id,),
+            ).fetchone()
+            conn.commit()
+        return None if row is None else _row_to_entry(row)
+
+    def schedule_report_retry(
+        self,
+        message_id: str,
+        *,
+        report_attempt_count: int,
+        next_report_at_utc: datetime,
+        error_message: str,
+        updated_at_utc: datetime,
+    ) -> Optional[DurableOutboxEntry]:
+        """Record a failed expiry-report attempt and its next backoff deadline (C15)."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""UPDATE protocol1_durable_outbox
+                    SET report_attempt_count = {p},
+                        next_report_at_utc = {p},
+                        last_error = {p},
+                        updated_at_utc = {p}
+                    WHERE message_id = {p}
+                      AND status = {p}
+                      AND failure_reported_at_utc IS NULL""",
+                (
+                    int(report_attempt_count),
+                    _iso_utc(next_report_at_utc),
+                    error_message[:500],
+                    _iso_utc(updated_at_utc),
+                    message_id,
+                    STATUS_EXPIRED,
                 ),
             )
             row = conn.execute(
@@ -656,6 +750,7 @@ class Protocol1DurableOutboxRepository:
 __all__ = [
     "DurableOutboxEntry",
     "NewDurableOutboxEntry",
+    "OutboxBacklog",
     "OutboxStatus",
     "Protocol1DurableOutboxRepository",
     "STATUS_EXPIRED",

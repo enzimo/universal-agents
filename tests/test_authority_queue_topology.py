@@ -846,3 +846,35 @@ def test_c12_ensure_warns_and_deletes_empty_undeclared_edge_consumers_but_retain
     asyncio.run(topology.ensure([TEAM]))
     assert (stream, f"edge~{TEAM}~web") in js.consumers
     assert (stream, f"edge~{TEAM}~telegram") in js.consumers
+
+
+def test_c18_ensure_warns_on_stored_messages_for_deleted_undeclared_edge(caplog) -> None:
+    """C18: After an empty undeclared edge consumer is deleted, messages later stored on that edge still trigger a WARNING."""
+
+    import logging
+
+    js = StandInJetStream()
+    topology = topology_of(js)
+    stream = f"UA1_EDGE_WORK_{TEAM}"
+
+    # Initial topology declares chat; operator renames chat -> telegram while chat is empty.
+    asyncio.run(topology.ensure([TEAM], edges_by_team={TEAM: ("chat",)}))
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(topology.ensure([TEAM], edges_by_team={TEAM: ("telegram",)}))
+    assert (stream, f"edge~{TEAM}~chat") not in js.consumers
+    assert (stream, f"edge~{TEAM}~telegram") in js.consumers
+
+    # An in-flight task now publishes its task.result to the old edge 'chat' (stored with no consumer).
+    caplog.clear()
+    js.subjects[stream] = {
+        f"ua.v1.{TEAM}.lead-host.work.edge.chat": 3,
+        f"ua.v1.{TEAM}.lead-host.work.edge.telegram": 1,
+    }
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(topology.ensure([TEAM], edges_by_team={TEAM: ("telegram",)}))
+
+    assert "event=protocol1_undeclared_edge_messages_stored" in caplog.text
+    assert "edge=chat" in caplog.text
+    assert "messages=3" in caplog.text
+    assert "consumer_present=false" in caplog.text
+    assert "edge=telegram" not in caplog.text

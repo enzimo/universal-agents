@@ -48,9 +48,11 @@ from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.durable_outbox import (
     JS_ERR_STREAM_FULL,
     OUTBOX_BACKOFF_SECONDS,
+    PERIODIC_WARNING_INTERVAL_SECONDS,
     REASON_EXPIRED,
     REASON_STREAM_FULL,
     REASON_TRANSPORT_ERROR,
+    REASON_UNEXPECTED_ERROR,
     DurableFrameTooLarge,
     DurableHeadersTooLarge,
     DurableOutboxError,
@@ -409,7 +411,9 @@ def test_frame_and_authority_token_expiry_report_once_and_never_resign(
     assert stored is not None and stored.failure_reported_at_utc is None
     assert reported == []
 
-    # Next drain retries the unreported expiry callback and marks it reported.
+    # Next drain retries the unreported expiry callback once its 1s backoff elapses and marks it reported.
+    assert asyncio.run(outbox.drain_once()) == 0
+    clock.advance(OUTBOX_BACKOFF_SECONDS[0])
     assert asyncio.run(outbox.drain_once()) == 1
     assert reported == [entry.message_id]
     stored_after = repo.get(entry.message_id)
@@ -672,6 +676,213 @@ def test_task_result_copy_before_primary_and_run_drainer_recovers_from_db_error(
     ]
     done = repo.get(entry.message_id)
     assert done is not None and done.status == STATUS_PUBLISHED
+
+
+def test_c14_unclassified_publish_error_is_contained_and_later_entries_still_publish(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C14: one entry raising ValueError logs ERROR, backs off, and never blocks later entries in the same drain."""
+
+    repo = _sqlite_repo(tmp_path)
+    clock = FakeClock()
+    lead = _lead_identity()
+    bad_ids: set[str] = set()
+    published_ids: list[str] = []
+
+    class _SelectiveValueErrorJS:
+        async def publish(
+            self,
+            subject: str,
+            payload: bytes,
+            *,
+            headers: dict[str, str] | None = None,
+            timeout: float | None = None,
+        ) -> Any:
+            msg_id = (headers or {}).get(HEADER_ID, "")
+            if msg_id in bad_ids:
+                raise ValueError("simulated bad header rejected by client")
+            published_ids.append(msg_id)
+            return SimpleNamespace(stream="UA1_EDGE_WORK_team_alpha", seq=len(published_ids))
+
+    outbox = Protocol1DurableOutbox(
+        repo,
+        _SelectiveValueErrorJS(),
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        identity_provider=lambda: lead,
+        clock=clock,
+    )
+    body = _load_example_body("person.notify", "agent.json")
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "gateway"}
+    first = outbox.enqueue(kind="person.notify", team=TEAM, body=body, audience=audience, agent="lead")
+    clock.advance(0.1)
+    second = outbox.enqueue(kind="person.notify", team=TEAM, body=body, audience=audience, agent="lead")
+    clock.advance(0.1)
+    third = outbox.enqueue(kind="person.notify", team=TEAM, body=body, audience=audience, agent="lead")
+    bad_ids.add(first.message_id)
+
+    with caplog.at_level(logging.ERROR):
+        handled = asyncio.run(outbox.drain_once())
+
+    assert handled == 3
+    assert published_ids == [second.message_id, third.message_id]
+    assert "event=protocol1_outbox_publish_failed" in caplog.text
+    assert first.message_id in caplog.text
+    assert "error_type=ValueError" in caplog.text
+    first_row = repo.get(first.message_id)
+    assert first_row is not None
+    assert first_row.status == STATUS_RETRY_SCHEDULED
+    assert first_row.last_error_code == REASON_UNEXPECTED_ERROR
+    assert first_row.attempt_count == 1
+    assert repo.count_pending(outbox.owner_scope) == 1
+
+    # A fourth newly enqueued entry arrives at the front of list_due ahead of the backed-off first entry.
+    clock.advance(0.2)
+    fourth = outbox.enqueue(kind="person.notify", team=TEAM, body=body, audience=audience, agent="lead")
+    due_now = repo.list_due(outbox.owner_scope, now_utc=clock.now)
+    assert [e.message_id for e in due_now] == [fourth.message_id]
+
+
+def test_c15_failing_expiry_report_backs_off_skips_same_pass_and_serializes_concurrent_calls(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C15: failing on_expired backs off without per-poll spam, does not double-run in one drain, and is _in_flight guarded."""
+
+    repo = _sqlite_repo(tmp_path)
+    clock = FakeClock()
+    js = FaultyJetStream()
+    lead = _lead_identity()
+    calls: list[str] = []
+    fail_reporter = {"fail": True}
+
+    def flaky_reporter(entry: Any) -> None:
+        calls.append(entry.message_id)
+        if fail_reporter["fail"]:
+            raise RuntimeError("drain-only process cannot sign person.notify")
+
+    outbox = Protocol1DurableOutbox(
+        repo,
+        js,
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        identity_provider=lambda: lead,
+        clock=clock,
+        on_expired=flaky_reporter,
+    )
+    body = _load_example_body("person.notify", "agent.json")
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "gateway"}
+    entry = outbox.enqueue(
+        kind="person.notify", team=TEAM, body=body, audience=audience, agent="lead", lifetime_seconds=10
+    )
+
+    # Expire the entry; drain 1 must invoke reporter ONCE (not twice via second loop) and schedule +1s backoff.
+    clock.advance(11.0)
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(outbox.drain_once())
+    assert len(calls) == 1
+    row = repo.get(entry.message_id)
+    assert row is not None
+    assert row.status == STATUS_EXPIRED
+    assert row.failure_reported_at_utc is None
+    assert row.report_attempt_count == 1
+    assert row.next_report_at_utc == clock.now + timedelta(seconds=OUTBOX_BACKOFF_SECONDS[0])
+
+    # Before the 1s backoff expires, another drain does not call the reporter at all.
+    clock.advance(0.5)
+    asyncio.run(outbox.drain_once())
+    assert len(calls) == 1
+
+    # After 1s (attempt 2 -> +2s backoff), another drain calls it once, then stays silent at +1s.
+    clock.advance(0.5)
+    asyncio.run(outbox.drain_once())
+    assert len(calls) == 2
+    clock.advance(1.0)
+    asyncio.run(outbox.drain_once())
+    assert len(calls) == 2
+
+    # Concurrent publish_entry + drain_once on the same expired entry reports only once (C15 _in_flight guard).
+    clock.advance(2.0)
+    fail_reporter["fail"] = False
+    started = asyncio.Event()
+    release = asyncio.Event()
+    concurrent_calls: list[str] = []
+
+    async def slow_reporter(expired_entry: Any) -> None:
+        concurrent_calls.append(expired_entry.message_id)
+        started.set()
+        await release.wait()
+
+    concurrent_outbox = Protocol1DurableOutbox.for_draining(
+        repo,
+        js,
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        clock=clock,
+        on_expired=slow_reporter,
+    )
+
+    async def run_concurrent() -> None:
+        t1 = asyncio.create_task(concurrent_outbox.publish_entry(entry.message_id))
+        await started.wait()
+        t2 = asyncio.create_task(concurrent_outbox.drain_once())
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(t1, t2)
+
+    asyncio.run(run_concurrent())
+    assert concurrent_calls == [entry.message_id]
+    final_row = repo.get(entry.message_id)
+    assert final_row is not None and final_row.failure_reported_at_utc is not None
+
+
+def test_c16_periodic_warning_continues_past_sixth_attempt_and_backlog_reports_oldest_age(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C16: a stuck entry still logs periodic WARNINGs past attempt 6 with attempt and age, and pending_backlog reports oldest timestamp."""
+
+    repo = _sqlite_repo(tmp_path)
+    clock = FakeClock()
+    js = FaultyJetStream()
+    lead = _lead_identity()
+    outbox = Protocol1DurableOutbox(
+        repo,
+        js,
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        identity_provider=lambda: lead,
+        clock=clock,
+        periodic_warning_interval_seconds=PERIODIC_WARNING_INTERVAL_SECONDS,
+    )
+    body = _load_example_body("person.notify", "agent.json")
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "gateway"}
+    created_at = clock.now
+    entry = outbox.enqueue(kind="person.notify", team=TEAM, body=body, audience=audience, agent="lead")
+
+    backlog = outbox.pending_backlog()
+    assert backlog.pending_count == 1
+    assert backlog.oldest_created_at_utc == created_at
+
+    # Exhaust attempts 1..6 (all 6 log warnings).
+    for expected_delay in OUTBOX_BACKOFF_SECONDS:
+        js.script.append(("work.edge.gateway", APIError(code=500, err_code=JS_ERR_STREAM_FULL, description="full"), False))
+        asyncio.run(outbox.publish_entry(entry.message_id))
+        clock.advance(expected_delay)
+
+    # Attempt 7 right after attempt 6 is within the 10-minute periodic window: no warning logged.
+    caplog.clear()
+    js.script.append(("work.edge.gateway", APIError(code=500, err_code=JS_ERR_STREAM_FULL, description="full"), False))
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(outbox.publish_entry(entry.message_id))
+    assert "event=protocol1_outbox_publish_deferred" not in caplog.text
+
+    # Advance past the 10-minute periodic interval: attempt 8 MUST emit a WARNING with attempt=8 and age_seconds.
+    clock.advance(PERIODIC_WARNING_INTERVAL_SECONDS)
+    caplog.clear()
+    js.script.append(("work.edge.gateway", APIError(code=500, err_code=JS_ERR_STREAM_FULL, description="full"), False))
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(outbox.publish_entry(entry.message_id))
+    assert "event=protocol1_outbox_publish_deferred" in caplog.text
+    assert "attempt=8" in caplog.text
+    assert "age_seconds=" in caplog.text
 
 
 @pytest.mark.postgres

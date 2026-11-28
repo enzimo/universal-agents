@@ -1068,6 +1068,27 @@ async def stream_info(nc: Any, stream: str, *, timeout: float = 5.0) -> Optional
     )
 
 
+async def stream_subject_counts(
+    nc: Any,
+    stream: str,
+    *,
+    subjects_filter: str,
+    timeout: float = 5.0,
+) -> Optional[tuple[int, dict[str, int]]]:
+    """Read ``(first_seq, {subject: count})`` via ``$JS.API.STREAM.INFO.<stream>`` with ``subjects_filter``; ``None`` if absent."""
+
+    subject = f"$JS.API.STREAM.INFO.{stream}"
+    data = await _js_api_json(nc, subject, {"subjects_filter": subjects_filter}, timeout=timeout)
+    if _api_error_code(data) == JS_ERR_STREAM_NOT_FOUND:
+        return None
+    _raise_if_api_error(subject, data)
+    state = data.get("state") or {}
+    first_seq = int(state.get("first_seq", 0) or 0)
+    raw_subjects = state.get("subjects") or {}
+    counts = {str(subj): int(cnt or 0) for subj, cnt in raw_subjects.items() if int(cnt or 0) > 0}
+    return first_seq, counts
+
+
 def _consumer_cutoff_from_dict(entry: Mapping[str, Any]) -> ConsumerCutoff:
     config = entry.get("config") or {}
     delivered = entry.get("delivered") or {}

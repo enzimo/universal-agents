@@ -385,6 +385,24 @@ def edge_consumer(transport: Mapping[str, Any], team: str, edge: str) -> QueueCo
     return _consumer(spec, team=team, edge=edge)
 
 
+def edge_subjects_filter(team: str) -> str:
+    """Wildcard subject matching every edge work message for ``team`` (``ua.v1.{team}.*.work.edge.*``)."""
+
+    _check_id(_TEAM_ID, team, "team id")
+    return f"ua.v1.{team}.*.work.edge.*"
+
+
+def edge_from_work_subject(team: str, subject: str) -> Optional[str]:
+    """Return the edge token from a stored ``ua.v1.{team}.<sender>.work.edge.<edge>`` subject, or ``None``."""
+
+    tokens = subject.split(".")
+    if len(tokens) != 7 or tokens[0] != "ua" or tokens[1] != "v1" or tokens[2] != team:
+        return None
+    if tokens[4] != "work" or tokens[5] != "edge" or not tokens[3] or not tokens[6]:
+        return None
+    return tokens[6]
+
+
 def consumer_edge(transport: Mapping[str, Any], team: str, name: str) -> Optional[str]:
     """The edge id an edge consumer's name holds (``edge~{team}~{edge}``); None for any other name or team."""
 

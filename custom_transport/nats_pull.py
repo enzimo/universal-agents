@@ -204,6 +204,8 @@ class PullRunner:
         logger: logging.Logger,
         set_aside: Optional[Callable[[Any, str, str], Awaitable[bool]]] = None,
         on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
+        bind_only: bool = False,
+        on_handler_error: Optional[Callable[[Any, Exception], Awaitable[str]]] = None,
     ) -> None:
         self.name = name
         self._js = jetstream
@@ -224,6 +226,11 @@ class PullRunner:
         self._set_aside = set_aside
         # Told when the loop ends without being asked to (subscription name, error).
         self._on_stopped = on_stopped
+        # When True, binds an authority-owned consumer via pull_subscribe_bind without
+        # ever calling ensure_pull_consumer / add_consumer (protocol 1 durable queues).
+        self._bind_only = bool(bind_only)
+        # Optional protocol-specific handler-error containment (replaces default return_or_end).
+        self._on_handler_error = on_handler_error
         # When the last request ended (monotonic clock). How long the receiver
         # then asked for nothing tells whether NATS removed a process-owned
         # consumer for inactivity (_recover_from_fetch_error).
@@ -234,11 +241,12 @@ class PullRunner:
         return str(self._config.durable_name)
 
     async def start(self) -> None:
-        """Make sure the consumer exists, bind to it and start asking."""
+        """Make sure the consumer exists (unless ``bind_only``), bind to it and start asking."""
 
-        await ensure_pull_consumer(
-            self._js, stream_name=self._stream_name, config=self._config, logger=self._logger
-        )
+        if not self._bind_only:
+            await ensure_pull_consumer(
+                self._js, stream_name=self._stream_name, config=self._config, logger=self._logger
+            )
         self._subscription = await self._js.pull_subscribe_bind(
             durable=self.durable_name, stream=self._stream_name
         )
@@ -343,17 +351,20 @@ class PullRunner:
         except Exception as exc:
             # The handling failed outside its own error handling. Keep asking for
             # messages; give this one back (or end it on its last delivery).
-            set_aside = self._set_aside
-            error_type = type(exc).__name__
-            outcome = await return_or_end(
-                message,
-                max_deliver=self._max_deliver,
-                set_aside=(
-                    (lambda: set_aside(message, REASON_HANDLER_FAILED, error_type))
-                    if set_aside is not None
-                    else None
-                ),
-            )
+            if self._on_handler_error is not None:
+                outcome = await self._on_handler_error(message, exc)
+            else:
+                set_aside = self._set_aside
+                error_type = type(exc).__name__
+                outcome = await return_or_end(
+                    message,
+                    max_deliver=self._max_deliver,
+                    set_aside=(
+                        (lambda: set_aside(message, REASON_HANDLER_FAILED, error_type))
+                        if set_aside is not None
+                        else None
+                    ),
+                )
             self._logger.error(
                 "A received message could not be handled; this receiver keeps "
                 "asking for messages. event=nats_delivery_handler_failed "
@@ -431,18 +442,27 @@ class PullRunner:
         await asyncio.sleep(delay)
         if not consumer_gone:
             return
-        # Recreate the consumer and bind again; its stored messages remain.
+        # Rebind (and recreate only when this process owns the consumer); stored messages remain.
         try:
-            await ensure_pull_consumer(
-                self._js, stream_name=self._stream_name, config=self._config, logger=self._logger
-            )
+            if not self._bind_only:
+                await ensure_pull_consumer(
+                    self._js, stream_name=self._stream_name, config=self._config, logger=self._logger
+                )
             old = self._subscription
             self._subscription = await self._js.pull_subscribe_bind(
                 durable=self.durable_name, stream=self._stream_name
             )
-            with contextlib.suppress(Exception):
-                await old.unsubscribe()
-            if expected:
+            if old is not None:
+                with contextlib.suppress(Exception):
+                    await old.unsubscribe()
+            if self._bind_only:
+                self._logger.info(
+                    "Rebound to authority-owned NATS consumer after fetch error. "
+                    "event=nats_pull_consumer_rebound subscription=%s consumer_name=%s",
+                    self.name,
+                    self.durable_name,
+                )
+            elif expected:
                 self._logger.info(
                     "Recreated this process's NATS consumer, which NATS removed after it asked for nothing "
                     "for its inactivity limit; expected while a receiver is full or idle, and its messages "

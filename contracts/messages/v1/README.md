@@ -1359,9 +1359,17 @@ yet, without anyone being told:
   `person.notify`. When a task's holder's `task.result` or `task.question` expires unsent
   (for example because `UA1_EDGE_WORK_<team>` stayed full past the frame's expiry), the
   holder records the failed delivery on the task's snapshot/history (closing an unsent
-  waiting question as failed rather than stranding it), logs the frame identifiers, and
-  enqueues an administrator/person `person.notify` (while a `task.result`'s durable copy
-  to `UA1_TEAM_WORK_<team>` was already published first to its own stream). What the
+  waiting question as failed rather than stranding it — that recorded failure is what the
+  lead sees from then on), logs the frame identifiers, and enqueues a `person.notify`
+  addressed to the person the task works for (taken from the task's authority token). That
+  `person.notify` waits in the holder's outbox for the same `UA1_EDGE_WORK_<team>` stream
+  with its own fresh expiry, so it is delivered once room returns (and expires unsent with
+  a logged error if the stream stays full past that fresh expiry too). Administrators'
+  signal during the outage is the Status page's stream-size warning
+  (`transport.queues.warn_at_percent`) and its Access Inbox alert, not this per-task
+  notice. Team services do not try to re-deliver a `task.result` copy whose primary frame
+  never reached the edge: the copy in `UA1_TEAM_WORK_<team>` only updates team services'
+  custody and request-lifecycle records. What the
   scheduler records for a run whose task expired unsent stays open for the step that moves
   the scheduler.
 - **Control messages share their stream's room.** An agent's control queue is stored in

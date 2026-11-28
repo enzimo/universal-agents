@@ -2144,3 +2144,70 @@ async def test_c07_lead_host_delete_person_data_with_delivery_refs_refused(
     ok_reply = await ops.handle_delete_person_data(normal_frame)
     assert ok_reply["outcome"] == "ok"
     assert seq_bob in nc.messages[dlq_stream]
+
+
+@pytest.mark.asyncio
+async def test_c18_team_services_sweep_warns_and_notifies_admins_on_consumerless_edge_messages(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C18: team_services periodic sweep warns and alerts administrators when UA1_EDGE_WORK holds messages for an edge with no consumer."""
+
+    nc = DlqFakeNatsConnection()
+    ts_live, _worker_live = _make_hosts(nc)
+    ts_live.trust.store.partition_count = 1
+    access = AccessRepository(_storage(tmp_path, "c18_edge.db"))
+    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
+    people = PeopleDirectory(access, TEAM)
+    service = DeadLetterService(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        access_repository=access,
+        people=people,
+        clock=lambda: NOW,
+    )
+
+    edge_stream = f"UA1_EDGE_WORK_{TEAM}"
+    nc.streams[edge_stream] = {"created": "2026-10-20T00:00:00Z"}
+    nc.consumers[edge_stream] = [
+        {"name": f"edge~{TEAM}~telegram", "config": {"filter_subject": f"ua.v1.{TEAM}.*.work.edge.telegram"}},
+    ]
+    nc.messages[edge_stream] = {
+        1: {"subject": f"ua.v1.{TEAM}.lead-host-1.work.edge.chat", "data": b"orphaned-1", "time": "2026-10-28T00:00:00Z"},
+        2: {"subject": f"ua.v1.{TEAM}.lead-host-1.work.edge.chat", "data": b"orphaned-2", "time": "2026-10-28T00:01:00Z"},
+        3: {"subject": f"ua.v1.{TEAM}.lead-host-1.work.edge.telegram", "data": b"ok-1", "time": "2026-10-28T00:02:00Z"},
+    }
+    orig_req = nc.request
+
+    async def req_with_subjects(subject: str, payload: bytes = b"", timeout: float = 5.0) -> Any:
+        resp = await orig_req(subject, payload, timeout=timeout)
+        if subject == f"$JS.API.STREAM.INFO.{edge_stream}":
+            req_doc = json.loads(payload.decode("utf-8")) if payload else {}
+            if req_doc.get("subjects_filter"):
+                doc = json.loads(resp.data.decode("utf-8"))
+                counts: dict[str, int] = {}
+                for entry in nc.messages.get(edge_stream, {}).values():
+                    subj = str(entry["subject"])
+                    counts[subj] = counts.get(subj, 0) + 1
+                doc["state"]["subjects"] = counts
+                resp = SimpleNamespace(data=json.dumps(doc).encode("utf-8"))
+        return resp
+
+    nc.request = req_with_subjects  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.WARNING):
+        await service.sweep_work_streams()
+
+    assert "event=protocol1_dlq_orphaned_edge_messages" in caplog.text
+    assert "edge=chat" in caplog.text
+    assert "messages=2" in caplog.text
+    notices = access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))
+    assert len(notices) == 1
+    notice, _ = notices[0]
+    assert notice.kind is AccessNoticeKind.QUEUED_MESSAGE_EXPIRING
+    assert "chat" in notice.title
+    assert "2 message(s)" in notice.summary
+
+    # Repeat sweep is idempotent (no duplicate notice for the same first_seq).
+    await service.sweep_work_streams()
+    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 1
