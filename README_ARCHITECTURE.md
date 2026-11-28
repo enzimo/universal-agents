@@ -2102,7 +2102,49 @@ one-link regular file of bounded size, and checks the digest. A link or changed
 bytes swapped in after staging are refused (Web Chat answers "no longer
 available"), so the file delivered is the file that was checked. The Photon
 sidecar reads a path, so it gets a private 0600 copy under `state/` that is
-removed after the call.
+removed after the call. Attachment media types and inline display follow one
+shared policy (`assistant_gateway/attachment_media.py`). The Web Chat page keeps
+its own copy in `chat_attachments.mjs`; a test compares the inline image list
+and runs a shared table of sample media types (malformed, mixed-case,
+whitespace-padded and non-ASCII ones included) through both parsers and kind
+rules, so the page shows a file the way the server sends it. Outgoing
+`notify_user` validation rejects malformed `content_type` strings and rejects
+explicit `kind` values that disagree with the normalized media type (only
+`image/png`, `image/jpeg`, `image/gif`, and `image/webp` have `kind="image"`),
+so an agent cannot label SVG, HTML, or arbitrary bytes as an inline image.
+The gateway runs the same check again on every notification it receives, so a
+notification in the older format (queued during an upgrade, or sent by a worker
+still on older code) arrives without the files this check refuses; each one is
+logged as `event=outgoing_attachment_skipped` and the message text is still
+delivered. No compatibility path keeps them. The older code produced these
+refused shapes: a non-raster image (SVG, HEIC, AVIF, BMP, TIFF) labelled
+`kind: image`, which older code did for every `image/*` type; an explicit
+`application/octet-stream` on a `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp`
+file, which older code called an image by its suffix; any explicit `kind` that
+disagrees with the media type, such as `kind: document` on `image/png`, or
+`kind: audio` on a file whose suffix gives no media type (such as `.caf`); and a
+`content_type` that is not a media type, such as `png`. A `.opus` file with
+`kind: audio` is refused only when it was also sent with an explicit
+`application/octet-stream` type; without a type its suffix gives `audio/opus`.
+Every `/api/web-chat/attachments/{attachment_id}` response sends
+`Content-Security-Policy: sandbox; default-src 'none'`,
+`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
+`Cross-Origin-Resource-Policy: same-origin`, `Referrer-Policy: no-referrer`,
+and a sanitized RFC 5987 `Content-Disposition` derived from the stored
+normalized media type rather than `kind`. Only allowlisted raster images open
+with `Content-Disposition: inline`; non-XML `audio/*` and `video/*` keep their
+normalized `Content-Type` so `<audio>` and `<video>` players inside Web Chat
+play normally, while sending `Content-Disposition: attachment` so opening the
+raw attachment URL in its own tab downloads the file instead of showing a
+sandbox-blocked empty player. Every other attachment type (including
+`image/svg+xml`, `text/html`, `text/javascript`, and `text/css`) is sent with
+`Content-Disposition: attachment` and `Content-Type: application/octet-stream`
+so it cannot execute as a page, script, or stylesheet on the Web Chat origin.
+Workspace image previews (`/api/web-chat/workspace/content`) also send
+`Content-Security-Policy: sandbox; default-src 'none'` alongside `nosniff`.
+PDF previews are sent without that policy only so a PDF opened directly in its
+own tab still shows in the browser's built-in PDF viewer, which needs scripts;
+the in-page preview frame is sandboxed by the page either way.
 
 Published pages (how-tos, articles, apps and work reports from
 `publish_single_page_site`) are deliverables too, so they are written into the
@@ -2330,9 +2372,21 @@ agent's grants for this person's work) and grants each one
 read-write where both may write, read-only where they may only read, or not at
 all; the command also gets read-only skill folders, a private scratch home, and
 read-only system files. Landlock rules only add access, so a folder with a
-blocked folder below it is left out entirely and the result says so, rather
-than exposing the blocked part. Control files, databases, secrets, instance
-configuration, other people's folders, and other processes stay out of reach.
+blocked folder or file below it (or a file block naming the folder itself) is
+left out entirely and the result says so, rather than exposing the blocked
+part. Before mounting, `custom_agents/code_access.py` walks every granted
+folder from its trusted root (`workspaces/` or the registered data folder)
+with `access_control.safe_open.open_directory`: folders reached through a
+symbolic link, non-directories (code mounts are folders only), and folders the
+runtime itself cannot open are skipped with a warning and a sandbox note. As
+independent layers, `custom_tools/code_sandbox.py` (`sandbox_policy`) drops
+symlinked or instance-private task and granted-read roots while passing the
+planned link-free paths unresolved to `custom_tools/code_sandbox_exec.py`,
+which opens every Landlock rule path from `/` component by component with
+`O_NOFOLLOW` and `fstat` and refuses any symbolic link with exit 126 before
+`execvp` (closing the check-then-use race). Control files, databases, secrets,
+instance configuration, other people's folders, and other processes stay out
+of reach.
 TCP connect and listen are open only when the agent and its person hold
 internet access (`fn:internet`, operation `connect`, decision D14). It sits
 with the web research tools in the `internet` tool set, which every role
@@ -2753,15 +2807,89 @@ cannot open or share it, and agent grants on a person's folder are refused.
 An agent working for the recipient uses what was shared with that person at
 the shared level, for file tools and sandbox mounts, through per-decision
 copies of the person's share grants (`AccessService.shared_with`); blocks on
-the agent still apply. In Cedar a file is inside each folder
-up to its root, so a grant or block on a folder covers everything below it.
+the agent still apply. In Cedar a file is inside each folder up to its root, so a grant or block on a
+folder covers everything below it. Every `TargetKind.FOLDER` block also emits a
+forbid link (`block-file:<grant_id>`) targeting `File::<id>` alongside
+`Folder::<id>` (`access_control/entities.py`), and `AccessService._evaluate`
+normalizes those ids back to `block:<grant_id>`, so blocking a file path (via
+`/access block`, `assistant_cli access block --folder`, or `restrict_access`)
+stops file tools from opening that file while siblings remain accessible and
+keeps the containing folder out of sandboxed code (`custom_agents/code_access.py`).
+Every existing path component below a registered root must match the disk's
+exact spelling (letter case and Unicode normalization) whenever files are
+accessed or access targets are created (`access_control.folders.check_exact_spelling`,
+`check_spelling_below`, `check_folder_id_spelling`, walking one `dir_fd` at a
+time with `O_NOFOLLOW`, stopping at the first mismatched component without
+opening anything below it, and probing per parent directory so case-sensitive
+filesystems do not list directories for ordinary ASCII-letter names, while
+names with no ASCII letters list the parent directly): `custom_tools/file_access.py`
+runs the check after the access decision (so unauthorized callers get no
+existence or filename oracle), `notify_user` runs the agent-side `file_access`
+decision before gateway attachment validation, `assistant_gateway/attachments.py` and
+`secure_tool_broker/task_files.py` run it on their located paths (note that
+broker-staged CLI task files check location and spelling only), and
+`custom_agents/code_access.py` skips stored folder grants whose spelling no
+longer matches disk with a structured warning and sandbox note. Non-existent
+components (new files being created or future block/grant targets) are not
+checked; if a block is stored on a path that does not exist yet and a file is
+later created under a different letter case or Unicode form, the old block
+will not match that file. At gateway startup,
+`access_control.folders.report_folder_target_problems` inspects active stored
+folder/file grants and blocks without modifying or deleting them, logging
+structured warnings and storing problem-kind-scoped deterministic
+administrators' Inbox notices (`AccessNoticeKind.FOLDER_TARGET_PROBLEM`) for
+confirmed legacy file-path grants, misspelled grants/shares, or misspelled
+blocks (targets that cannot be verified due to a transient I/O error are logged
+and checked again at the next start without storing a notice, and store errors
+are handled per item).
 `AccessService.decide_folder` decides each file use (agent side, then person
-side), and `custom_agents/folder_access.py` keeps allowed answers for 10
-seconds per folder, keyed by the access store version, so a crawl or a Python
-environment does not ask for every file while every grant, revocation or block
-still applies to the next file. `request_access`, `restrict_access`, `/access`
-and `assistant_cli access grant|block --folder` accept folders, and a worker's
-task gets a folder from TeamLead's access like a tool.
+side). `AccessService.reusable_folder_allowance` decides when a folder allowance
+covers its direct children and returns the set of blocked direct-child ids
+(skipping the second Cedar check on folder listings when neither side holds a
+one-time grant). `custom_agents/folder_access.py` keeps allowed answers for up
+to 10 seconds, keyed by team, access store version, agent, work/schedule/task,
+person, level, scope (`folder` or `file`), and target id: a folder-level entry
+holds its blocked direct-child exclusions so crawls beside a blocked sibling
+still reuse one answer per folder while blocked files fall through to Cedar,
+whereas a single-file share (or any file-only allowance) is kept only under its
+exact `file` key and never opens siblings or the parent folder. Because the
+access store version is part of every key, every grant, revocation, or block
+applies to the next file. `request_access`, `restrict_access`, `/access`,
+`assistant_cli access grant|block --folder`, and `propose_access_change` accept
+folders (and blocks accept file paths as well), and a worker's task gets a
+folder from TeamLead's access like a tool. A folder-kind access grant on a file
+path links only `Folder::<id>`, so it never opens `File::<id>` (only blocks get
+the extra file link); creating or applying a `TargetKind.FOLDER` access grant
+on an existing file path is therefore refused at creation and apply time
+(`access_control.folders.check_folder_target` across `AccessService.grant_refusal`,
+`_prepare_hand_down`, `approve_pending`, `AccessRequests.submit`,
+`GatewayAccessCommands.grant`, `assistant_cli._access_grant`, `ProposalCompiler`,
+and `ProposalApplier`), naming the containing folder to grant instead (or
+`/share` for a person's own file), while blocks on file paths and
+`TargetKind.FILE` single-file shares remain allowed. `AccessService.grant_refusal`,
+`_prepare_hand_down`, `approve_pending`, `GatewayAccessCommands.grant`, and
+`assistant_cli._access_grant` run disk checks only after authority checks pass,
+and `AccessRequests.submit` refuses `users/…` targets and agent/person blocks
+before any disk check. However, because `request_access` (`AccessRequests.submit`)
+and `propose_access_change` (`ProposalCompiler.compile`) check already-registered
+data folders when asked, an unblocked requester without read access to a
+registered data folder can still learn both the on-disk spelling of an existing
+path (up to its first mismatched component) and whether a path there is an
+existing file (refused immediately) versus missing (waits for review); newly
+proposed data folders are skipped until `ProposalApplier` runs after
+administrator approval.
+Misspelled existing targets are refused with the disk's exact spelling up to the
+first mismatched component at every grant, block, restriction, request, proposal,
+and share creation site. `AccessService._prepare_hand_down` refuses to hand on a folder when the
+grantor holds a block on a path inside it (`access_control.folders.paths_inside`,
+the rule the sandbox uses), because the worker holds no such block and would
+reach the blocked path through the folder. That refusal is
+`HandDownBlockedInside`; when a person approves a worker's folder request with
+"Keep", `AccessRequests._give_specs` catches it and gives the worker its task
+grant on the reviewer's authority, as "approve for this task only" does, and
+logs `event=approval_worker_grant_by_person` with the block ids. A block added
+after a folder was already handed on to a running task does not take that
+task's grant back; the grant ends with the task.
 
 People share and send files through `assistant_gateway/file_sharing.py`
 (`/share`, `/unshare`, `/shares`, `/send`, and the workspace browser's Share
@@ -3139,9 +3267,28 @@ staged as exact, digest-checked plans and applied with one tool,
 `apply_change` (`access_control/changes.py`, `custom_agents/change_approvals.py`).
 Agents never hold `full` access to platform tools (a standard Cedar guardrail),
 so with authorization on a person approves the exact plan in the Inbox; the
-resumed call then claims the approval once and applies the plan in the agent's
-process. With authorization off the person's conversational agreement applies
-it. One narrow class applies at once instead: a settings plan that only
+resumed call re-checks the stored request's change id, plan digest, owner and
+change kind against a fresh description, claims the approval once and applies
+the plan in the agent's process. When the same change's digest, owner or kind
+no longer matches (for example after an upgrade that tightened who may approve
+it, or if the plan file changed), trusted code uses up the approval and records
+why so a stale approval cannot be reused; a request for a different change id
+is refused without consuming that other change's approval. A request that was
+waiting before such an upgrade can still be decided by the person it named
+then, but nothing applies: the resumed call refuses it and uses up the
+approval. `ChangeApproval` carries the described or approved `plan_digest` in
+all three approval modes (person approval, held access and agreement); the
+owner and kind re-check runs only when a person-approval request resumes. Only
+`RuntimeSettingsService` compares that digest with the plan it reloads and
+refuses when it is missing or differs today; the other change services do not
+yet. For runtime settings (`custom_agents/runtime_settings_service.py`), a
+plan's decision class is the most restrictive class of its changes
+(`operator_only`, then `lead_managed`, then `user_authorized`), `describe` sets
+`owner_person_id` to the requester only when every change in the plan is
+`user_authorized` (mixed plans wait for an administrator), and `load_plan`
+refuses stored plans whose class no longer matches their changes or the
+setting registry. With authorization off the person's conversational agreement
+applies it. One narrow class applies at once instead: a settings plan that only
 switches an agent type's model (provider, model, reasoning, context window
 and input settings; `custom_agents/model_choice.py`) is the `model_choice` change on
 `fn:model_choice`, a tool only administrators hold (Cedar
@@ -3790,11 +3937,12 @@ person which command to run or asking whether to start:
    `unknown`; `set_up_tools` records the person's missing access. TeamLead
    gets the task person's states as one pinned context line
    (`custom_agents/tool_setup_runtime.tool_setup_context`, only for the
-   verified person) and uses a ready tool without checking. The broker's own
-   loop re-checks ready states nobody used or checked for
-   `security_layer.tool_setup_recheck_days` days (default 30, 0 off;
-   `secure_tool_broker/tool_setup_recheck.py`) and sends one Inbox notice per
-   problem. Rationale: a model re-checking before every use costs a call each
+   verified person) and uses a ready tool without checking. The broker's single
+   periodic janitor (`secure_tool_broker/janitor.py`, running ~10 minutes after
+   start and every 6 hours thereafter) includes the tool setup re-check for ready
+   states nobody used or checked for `security_layer.tool_setup_recheck_days`
+   days (default 30, 0 off; `secure_tool_broker/tool_setup_recheck.py`) and
+   sends one Inbox notice per problem. Rationale: a model re-checking before every use costs a call each
    time and can decide differently from run to run; a state trusted code keeps
    is cheap and deterministic, and the periodic check covers sign-ins that
    expire while nobody uses them. It runs in the broker because only the broker
@@ -3959,6 +4107,254 @@ is exempt from secret-field redaction. Other secret markers, such as
 still pass the credential-shape check. The broker derives identity from
 the signed task context and chooses the credential from the tool's account link
 on every use.
+
+### Temporary credentials and the broker janitor
+
+People can save a Sealbox-backed password, token, or auth file with an expiry
+timestamp through the broker's secure credential collection form (presets from
+15 minutes to 3 months, or a local date and time at least 5 minutes in the
+future; `secure_tool_broker/credential_expiry.py`,
+`secure_tool_broker/credential_collection_form.py`). An agent may pre-fill a
+proposed UTC `expires_at` in `SecureCredentialCollectionRequest`, or store a
+secret it already holds in a task file through `credential.capture_file`
+(`secure_tool_broker/credential_capture.py`). Only those three paths — the
+person's form submission, team transfer import (re-applying remaining TTL), and
+`credential.capture_file` — may set or clear an expiry; direct
+`credential.collect` and `credential.register_existing_source` calls cannot set
+or clear one, and non-Sealbox write sources refuse an expiry
+(`credential_expiry_unsupported_source`).
+
+- **Agent file-only capture (`secure_tool_broker/credential_capture.py`).**
+  `credential.capture_file` (`procedure:credentials`, level `write`) lets an
+  agent save an auth file or temporary secret it already holds in a task file
+  into the verified task person's Sealbox tenant without the secret ever
+  crossing a tool parameter, reply, log, or notice. Rationale for its
+  invariants:
+  - *File-only single read*: tool parameters are kept in the model's context,
+    transcripts, and logs, so passing a secret as a broker parameter would leak
+    it outside Sealbox (the one owner-accepted exception is writing a temporary
+    password an agent already holds as text to the person's `scratch/` folder
+    with the file tool and capturing it immediately; no secret is ever passed
+    to `credential.capture_file`, `credential.collect`, or other broker tools).
+    Capture parameters use a strict allowlist that rejects secret-bearing keys
+    (`capture_secret_param_rejected`) and require `credential_key` and
+    `field_name` to already be in normalized Sealbox form; the broker locates
+    the file via `secure_tool_broker.task_files.locate_task_file` (the person's
+    folder plus `team/` and `agents/`, naming refusals by `folder_id` only,
+    never host paths), requires a `BrokerAccessGate` and checks folder write
+    access (`access_gate.decide_folder_for_context`, returning
+    `capture_folder_check_unavailable` on backend/storage errors), then reads
+    the file once through `access_control.safe_open.opened_file` (no symlinks,
+    regular UTF-8 files only, non-empty, capped at the broker's 256 KiB
+    credential file limit).
+  - *Required bounded expiry*: an agent-stored secret must not outlive its
+    intended use (an explicit owner decision), so every capture requires a
+    timezone-aware UTC `expires_at` between 5 minutes and 90 days ahead
+    (`validate_capture_expiry`), reusing `collect_credential`'s Sealbox `--ttl`
+    and catalog `expires_at` storage so immediate expiry checks, the janitor,
+    link revocation, and team transfer apply identically to form-entered
+    temporary credentials.
+  - *Strict person scope, fresh-record re-capture, record locks, and agent
+    provenance*: an agent — or untrusted text that steers it — must never be
+    able to supply a secret to overwrite a person's existing credentials or
+    modify team-wide credentials. Captures work only for a verified `user` task
+    context (never system work, never team scope) and write each capture to a
+    fresh Sealbox record name (`agent-capture:<key>:<nonce>`). On re-capture of
+    the same person's own Sealbox-only `agent_file_capture` row (including
+    after team transfer or instance rename), `collect_credential` commits the
+    new catalog row and deletes the old record via
+    `allow_drop_captured_for_person=person_id` (queued under `agent_capture` if
+    deletion fails); `capture_file` never passes `allow_drop_stored_records=True`
+    and can never drop records of a person-entered, external-source, or team
+    credential. Inside `credential_key_lock`, Sealbox writes, janitor deletes,
+    and pending dropped-record retries acquire per-owner normalized Sealbox
+    record locks (`sealbox_record_locks`) in sorted order before entering
+    `_scope_catalog_lock` so aliased catalog keys cannot race. The team-key
+    check runs only pre-write, and any exception after
+    `write_credential_to_source` before catalog commit routes through
+    `_rollback_new_sealbox_writes` so a failed re-capture leaves the prior
+    record's value and TTL untouched. Both agent-callable catalog saves
+    (`credential.collect` and `credential.register_existing_source`) enforce
+    the same existing-key layout rule: over an existing key, field names and
+    secret/non-secret status per field must stay identical (no field added,
+    removed, or reclassified), only existing non-secret metadata values may
+    change, and every existing secret field either stays untouched (by omitting
+    it from the request or, in `credential.register_existing_source`, naming
+    its exact current stored env or password-manager references) or, in
+    `credential.collect` only, rotates to a store-generated value
+    (`store_generated_secret`) on its existing stored record; any other change
+    is refused before writing with `credential_replacement_form_only`.
+    Rotation never touches a field registered from an existing source
+    (`value_source="existing_source"`): that value belongs to an environment
+    variable, a password-manager item or a record the broker did not write.
+    Agents never name a stored record (`credential_record_name_not_allowed`),
+    because a name an agent picks can point at a record that belongs to
+    something else, such as the person's stored sign-in or model key in the
+    same Sealbox tenant, or another key's Bitwarden item through the broker's
+    shared Bitwarden session: `credential.collect` refuses `item_id`,
+    `item_name` and `sealbox_key` (an existing key rotates on the record or
+    Bitwarden item its fields already reference, and a new key's derived
+    Bitwarden item must not already exist), and
+    `credential.register_existing_source` refuses `sealbox_key`, every Sealbox
+    source (the broker writes every Sealbox record itself, so an agent never
+    has one of its own to register; existing Sealbox-backed fields stay
+    untouched when omitted) and any password-manager item another catalog key
+    of the same owner references. `credential.collect` also refuses secret
+    values (`allow_submitted_secrets=False`), refuses saving over an agent
+    capture (`credential_captured_key_capture_only`, next step
+    `credential.capture_file`, so the row keeps its capture provenance and stays
+    open to the next capture), and checks before the first write that every
+    rotated username-and-password Sealbox record has a username in the request
+    (`credential_rotation_username_required`), so a multi-secret rotation cannot
+    write one secret and then fail on the next. `credential.register_existing_source`
+    refuses secret-field inline values, and both actions refuse any Sealbox
+    record already referenced by another catalog key (`temporary_only=False`),
+    while first registration of a new env or password-manager key keeps
+    working. Every agent write (`credential.capture_file`,
+    `credential.collect`, `credential.register_existing_source`) records agent
+    provenance (agent type, person) rather than person approval, never
+    rewriting a captured row as person-approved.
+  - *Post-commit source deletion, timeout safety, and Inbox notice*: the secret
+    must not stay on disk in a workspace folder that agents and sandboxed code
+    can read, and the person must know when an agent stores a credential for
+    them; therefore, after catalog commit, the broker removes the source file
+    with `safe_open.remove_file(..., expected_identity=...)` so a concurrently
+    swapped file is never deleted — reporting `source_file_changed_after_read`
+    when rewritten after read (so the agent re-captures instead of deleting)
+    and `source_file_already_gone` when already removed by a concurrent capture
+    — leaves the source file untouched on refusals (dropping the "left in
+    place" note on `capture_file_not_found`), marks `credential.capture_file`
+    and `credential.collect` as `outcome_unknown` writes in `secure_cli` on
+    transport timeout/error, and sends the person one
+    `AccessNoticeKind.CREDENTIAL_CAPTURED` Inbox notice naming the agent type,
+    display name, and UTC deletion time unless
+    `security_layer.credential_catalog.notify_on_agent_capture` is `false`.
+
+- **Why catalog expiry checks are the primary guard and Sealbox TTL is a second
+  guard.** Every Sealbox write for a temporary credential passes `--ttl <seconds
+  remaining>` so Sealbox itself drops expired secret versions. However,
+  Sealbox's real read behavior is to delete a key's expired versions on read
+  and then return the newest remaining non-expired version. When a temporary
+  value replaces an existing lasting credential key, Sealbox alone would fall
+  back to the older version after expiry until the janitor deletes all versions
+  of that record. Therefore, every broker read path checks the catalog row's
+  `expires_at` immediately (before and after slow source reads) and refuses
+  with `credential_expired` (or `account_link_credential_expired` on linked
+  tool calls when no shared team fallback applies): metadata reads, secret
+  resolution, the in-memory `_SECRET_CACHE` (each entry carries its hard UTC
+  expiry so cached values can never serve or extend past expiry), `cli:sealbox`
+  action use (including `credential.search` and `credential.get_metadata`,
+  which hide Sealbox records owned by expired catalog entries so expired
+  secrets cannot be discovered or inspected before the janitor removes them),
+  the account-link picker (which hides expired credentials and labels active
+  temporary ones with their UTC deletion time), web API / CLI / MCP / OpenShell
+  binding paths, tool setup status, and team transfer export. Shared-record
+  alias prevention (`credential_expiry_shared_record`) forbids two catalog keys
+  in the same owner scope from referencing the same Sealbox record when either
+  key is temporary, closing both alias-read leaks and janitor data loss on
+  lasting credentials.
+- **Deleting dropped Sealbox records on overwrite.** Deleting a person's stored
+  Sealbox data requires the person's own action. Direct agent-callable saves
+  (`credential.collect` with `allow_drop_stored_records=False` and
+  `credential.register_existing_source`), and any other `collect_credential`
+  caller without `allow_drop_stored_records=True`, refuse before writing
+  anything with `credential_replacement_form_only` (and a next step directing
+  the agent to request a secure form via `secure_credential_collection_request`)
+  whenever the save would drop any Sealbox record referenced by the existing
+  row (a different `item_id`, removed secret field, or move to another source),
+  regardless of `allow_expiry_change`; saves that keep the same Sealbox records
+  proceed unchanged. `allow_expiry_change` and `allow_drop_stored_records` are
+  kept separate so a caller can set an expiry without gaining the right to drop
+  stored Sealbox records. Only the person's submitted secure form sets
+  `allow_drop_stored_records=True` (team transfer import writes directly and
+  runs its own replacement cleanup through
+  `_save_credential_and_cleanup_dropped`); both check under
+  `credential_key_lock` and `_scope_catalog_lock` whether the new row drops any
+  Sealbox record referenced by the previous row: they refuse before saving if
+  another catalog entry still references any dropped record
+  (`credential_expiry_shared_record`), retry any queued target record inline
+  before writing to Sealbox (refusing with `credential_dropped_cleanup_pending`
+  only if deletion still fails), record dropped targets in the broker-local
+  `pending_dropped_sealbox_deletes` table inside the same SQLite transaction as
+  the catalog commit, and delete every version of those dropped records while
+  still holding `_scope_catalog_lock` (so no other key can adopt them in between
+  and no earlier lasting version can outlive a later expiry). If deleting a
+  dropped record fails, the target stays in `pending_dropped_sealbox_deletes`
+  (hidden from `cli:sealbox` `credential.search`, `credential.get_metadata`, and
+  `credential.use_for_action`), the result reports `dropped_records_not_deleted`
+  with `dropped_cleanup_retry_scheduled: true` (the secure form shows a red
+  warning and keeps inline cards open; team transfer import returns a retryable
+  outcome), and the janitor retries the deletion per owner scope (isolating one
+  owner's unreadable catalog from other owners, and skipping any record that a
+  catalog entry references again).
+- **Expired and missing-row link semantics.** From the expiry instant onward,
+  an expired personal link behaves identically to a missing link: if the team
+  shares the service and holds an active, unexpired team link, work falls back
+  to the team's shared account; otherwise calls fail with
+  `account_link_credential_expired` and the `/link` command. Likewise, a link
+  whose `credential_key` has no catalog row counts as a missing link on use
+  (`account_link_missing`, falling back to a shared team account when the
+  service is shared). There is deliberately no janitor job that auto-revokes
+  links with no catalog row: during a team transfer, links are imported before
+  credentials arrive in a later batch, so auto-revoking missing-row links would
+  destroy valid links before their credentials arrive. Deleting an
+  already-expired credential by hand through `delete_credential` runs the same
+  `revoke_expired_credential_links_before_delete` hook before removing the
+  Sealbox records and catalog row so hand deletion never leaves active links
+  dangling without an expiry notice.
+- **Team transfer of temporary and expired credentials.** `broker_credentials/3`
+  carries `expires_at` on active `catalog_entry` records (import applies the
+  remaining TTL to Sealbox and refuses or retries if dropped-record deletion
+  fails) and carries entries that were already expired at export as key-only
+  `expired_catalog_entry` records with no secret values. On import, expired
+  entries are skipped without storing and the broker revokes any active
+  destination links for that owner and key with
+  `revoke_links_for_expired_credential`.
+- **Single broker janitor (`secure_tool_broker/janitor.py`).** Replaces the old
+  standalone re-check loop with one background loop running once 10 minutes
+  after start and every 6 hours thereafter (module constants, no new settings;
+  each run catches unexpected errors so the loop never stops the broker). It
+  runs isolated jobs:
+  1. *Expired temporary credentials, link revocation, and dropped-record
+     cleanup*: scans all owner scopes row-by-row (one unreadable row is logged
+     and skipped without halting other owners). For each expired row, under
+     `credential_key_lock` and after verifying `updated_at` and `expires_at`
+     have not changed (compare-and-delete so concurrently renewed or replaced
+     credentials survive untouched; if the row was rewritten concurrently while
+     still expired, the janitor reloads the row and retries up to 3 times with
+     the new `updated_at` and `expires_at`), it runs in retry-safe order:
+     revoke each active link referencing the key first with the team's system
+     role actor (`<team_id>/system`, never a fake person), and only when that
+     revocation actually changed the link (so a person who relinked
+     concurrently never gets a false expiry notice) create one deterministic
+     `AccessNoticeKind.CREDENTIAL_EXPIRED` Inbox notice (keyed by team, link
+     id, credential key, and `expires_at`, naming whether a shared team account
+     now applies and the exact `/link` command; sent to the link owner for
+     personal links or to team administrators for team/gate links). If notice
+     creation fails after revocation, the catalog row stays intact and a later
+     run finds the system-revoked link (revoked at or after `expires_at` by the
+     system actor) and delivers the missing notice once without duplicating
+     already-sent notices. Only after all link revocations and notices succeed
+     does `delete_credential` remove all Sealbox versions (`already_absent`
+     counts as deleted) and compare-and-delete the catalog row. Team transfer
+     import reuses the same `revoke_links_for_expired_credential` helper when
+     an imported temporary credential expired before import; a failed link
+     revocation during import is a retryable outcome because the import has no
+     catalog row to retry from. Finally, job 1 retries any rows queued in the
+     broker-local `pending_dropped_sealbox_deletes` table (under each owner's
+     `_scope_catalog_lock`, skipping any record a catalog entry references
+     again).
+  2. *Per-tenant Sealbox expired-secret cleanup*: runs `sealbox-cli secret
+     cleanup-expired --output json` for each tenant mapping using a strictly
+     isolated environment built by `sealbox_tenants._build_tenant_environment`
+     (allowlisted OS variables only, isolated `HOME`/`XDG_CONFIG_HOME`, never
+     inheriting `SEALBOX_TOKEN`, `SEALBOX_TOKEN_FILE`, `SEALBOX_ROOT_TOKEN_FILE`,
+     or `SEALBOX_CONFIG`), with a 90-second subprocess limit (above Sealbox's
+     10s connect + 60s request budget) that logs timeouts as an unknown server
+     outcome to be repeated next run, and warns once per run if an older
+     `sealbox-cli` lacks the subcommand.
+  3. *Periodic tool setup re-check*: runs `tool_setup_recheck.recheck_due`
+     unchanged (`security_layer.tool_setup_recheck_days == 0` disables it).
 
 ### Broker pages inside Web Chat cards
 
@@ -6421,7 +6817,19 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   backfill records or repair schemas. The shared memory planner rejects blank
   text after trimming, and schedule planning computes a next run with the store's
   timezone rules. Editable YAML errors show their location without repeating
-  private input. These checks run before the unfinished-import marker is written.
+  private input. The `skills` section (`team_transfer.skills`) restricts unit
+  names to a single folder name and file paths to relative paths inside their
+  skill, and verifies reviewed installs in memory against their attested tree
+  digest without writing or deleting on disk
+  (`custom_agents.skill_repository.build_skill_tree_manifest_from_files`,
+  `custom_agents.skill_installation.verify_managed_skill_attestation_digest`).
+  These checks run before the unfinished-import marker is written. During apply,
+  after the marker is written, each skill is staged and checked in a sibling
+  temporary entry beside its destination and swapped in only when complete. A
+  failure the import catches restores the previous folder and attestation. A
+  process killed mid-import restores nothing and can leave a dot-named staging or
+  backup folder that the skill loader would read; the unfinished-import marker
+  (`team_transfer.runtime_guard`) keeps that instance from starting.
 - **Credentials stay with their owners.** A passphrase-derived key
   authenticates the manifest and encrypts secrets. Operator secrets from
   `team.env` travel encrypted in the file. The other sections are plain,

@@ -1722,7 +1722,7 @@
     "contracts/messages/v1/examples/valid/wait.ended/record-removed.json": "7f039bbb58df8e24840d026a36b1dec0c73b1ada3fa33ff3a9e1c0f590293097",
     "contracts/messages/v1/examples/valid/wait.ended/request-ended.json": "cba05f66ef085d11e1c660b63d143848fa61edb4eeed44a93ec6885ed499bf86",
     "contracts/messages/v1/generated/asyncapi.json": "b8361d941e96ebc259557177592f346b11caaa94bc2871795f424e2b133690f8",
-    "contracts/messages/v1/generated/compatibility.json": "dc352de65c88f424b1ab8acb6485d94d89fb4484388d288aed83606010963c6d",
+    "contracts/messages/v1/generated/compatibility.json": "0997e293103d1c8a1730ffe18694d11ff277e5f4a9c5d6f3f962c4ca5bf020b9",
     "contracts/messages/v1/generated/permissions/edge_adapter.json": "fa76539b1afd854b14c96be865828c3c9392a51239693be22fd8c6a471018019",
     "contracts/messages/v1/generated/permissions/gateway.json": "6917a7bd2b8428dc3da099331334a4c02c4f4458feddfdc9249c362408718c00",
     "contracts/messages/v1/generated/permissions/installation_authority.json": "98146727d8014f3c6c3d2e97c0ad92da5272ae36a6dff6555125d0990498c944",
@@ -1751,8 +1751,8 @@
     "contracts/messages/v1/schemas/bodies/agent.status.schema.json": "e354b3556b266d87c5a7ca454e6fa86b3cb1ce4f7347522bf3c308961def63e7",
     "contracts/messages/v1/schemas/bodies/blobs.register.reply.schema.json": "7ff968b281fe5e3974c3703e0e4855ebc646d9a0688cf568e6d48b93c81db18e",
     "contracts/messages/v1/schemas/bodies/blobs.register.schema.json": "e2ba299bc57ba177d8af010d91a79678c257ba4bdd6d39fd71fe2a8010cc3a40",
-    "contracts/messages/v1/schemas/bodies/credential.form.request.schema.json": "e478bdffdecc05bb02509dea30debc1faf4a1a06bbfdd382753e3560ccd9bf27",
-    "contracts/messages/v1/schemas/bodies/credential.form.result.schema.json": "8abe7a0cea7cefe2a41712837fec32f0e06f9e54d55ee2353d858737b9906cab",
+    "contracts/messages/v1/schemas/bodies/credential.form.request.schema.json": "fff4449271b2fb20506aa4590a49863c361bc64ea25b734f9c1f5f890e2f3d70",
+    "contracts/messages/v1/schemas/bodies/credential.form.result.schema.json": "2ad8e41a36d6e0d5adcc4beebfbd9e67074639adf6b583f46dfc531a5625f5d8",
     "contracts/messages/v1/schemas/bodies/custody.confirmed.schema.json": "d39b5432eec5ee25dd1c9d469c4e17f980ad1669143e0fd9bbd155b1434766f4",
     "contracts/messages/v1/schemas/bodies/custody.decide.reply.schema.json": "114974f126f59a6b6f05e2a2f69553dfe2dcb6f2dc44e8c2b180030b79af767a",
     "contracts/messages/v1/schemas/bodies/custody.decide.schema.json": "b4bd7efac9926ec7848b5092303260102b6971c0ba99b9fb793c903cc27d5829",
@@ -1992,8 +1992,8 @@
     "contracts/messages/v1/signing-vectors/vectors.json": "246891a0db4b3bc6bcbb57c5e81518a68aae0110c324356c0d9e6d72e6335396",
     "contracts/messages/v1/team-topologies.yaml": "912a29719c2e75421a3b5172fa941f2d7d21122f603439de7f4465a196d174f1",
     "contracts/messages/v1/transport.yaml": "b4d8f6525f80c9baf61edef9603fd93e19ed3f58ad9e663bec90491c8ed649d2",
-    "custom_messages/wire/kinds.py": "07453671c58f64ba0e24b6a5fa0342f9cbf3576bc8db2893e2a30d835458883b",
-    "custom_messages/wire/models.py": "f4a1f6f26038a6751f1ba1ea924b89ed2aad7ef1cf61b9e48bdb879058b19eb0"
+    "custom_messages/wire/kinds.py": "ad3660bf4fb7f069fa2494df1540c61d436149b7724e1bdad1d80f1ae9b54158",
+    "custom_messages/wire/models.py": "c1469116d70a05e01a584d48403f4695cbd39dbea6b02753023445fb95c27e06"
   },
   "protocol": "1.0-pre"
 }

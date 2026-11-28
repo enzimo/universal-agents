@@ -1636,6 +1636,7 @@ security_layer:
     default_write_source: bitwarden
     openshell_binding_ttl_seconds: 900
     collection_session_ttl_seconds: 900
+    notify_on_agent_capture: true
 ```
 
 For broker-only credentials, prefer:
@@ -1680,8 +1681,11 @@ security_layer:
 ```
 
 Every `tool_setup_recheck_days` days (default 30) since a person last used or
-checked a tool, the broker re-checks it with the same read-only checks as
-TeamLead's setup check. For GitHub (`gh auth status`) and Google (a token check
+checked a tool, the broker's 6-hour maintenance janitor re-checks it with the
+same read-only checks as TeamLead's setup check. Setting
+`tool_setup_recheck_days: 0` turns off only this tool setup re-check; temporary
+credential deletion and per-tenant Sealbox cleanup continue on the 6-hour
+schedule. For GitHub (`gh auth status`) and Google (a token check
 with Google) this asks the service itself; for X it checks that the sign-in is
 stored (X checks it when an agent posts), and for other tools that an account
 is linked (the credential is checked when it is used). When a tool that
@@ -1701,6 +1705,11 @@ for newly collected workflow credentials. Passwords and tokens are submitted
 through broker forms and stay in the configured credential store. Which tool
 uses a credential, and where the broker puts its values, is an
 [account link](permissions.md#account-links), not part of the saved credential.
+When an agent captures a temporary credential from a task file with
+`credential.capture_file`, the person receives one Inbox notice naming the
+agent type, display name, and UTC deletion time unless
+`security_layer.credential_catalog.notify_on_agent_capture` is set to `false`
+(default `true`; restart the broker after changing it).
 
 Agent web requests through the broker (`secure_requests` and
 `credential.api_request`) reach only hosts that a
@@ -1780,8 +1789,13 @@ sandboxed command can:
 - use any extra paths you list outside the instance root.
 
 Landlock can only add access, never take part of a folder away, so a folder
-with a blocked folder inside it is left out of the command entirely; the
-command result's sandbox note says so, and file tools still reach the rest.
+with a blocked folder or file inside it is left out of the command entirely;
+the command result's sandbox note says so, and file tools still reach the rest.
+Code mounts are folders only, and the sandbox never mounts a folder reached
+through a symbolic link or a folder the runtime itself cannot open: each mount
+is verified from its trusted root without following links during planning,
+checked again when building the policy, and walked component by component with
+`O_NOFOLLOW` by the Landlock launcher before starting the command.
 
 It cannot read `team.env`, the instance configuration, control files,
 credential files, databases, runtime records, other people's folders, or other
@@ -1790,7 +1804,8 @@ processes' memory and environment. The runtime sets `SKILLS_DIR` to
 Environment variables that name a path outside these areas (for example a
 `GIT_CONFIG_GLOBAL` in your home directory) are removed for the command.
 Commands may create links in the folders they can write (Python environments
-need them); file tools, attachments and the gateway never follow those links.
+need them); file tools, attachments, the gateway, and subsequent sandbox mounts
+never follow those links.
 
 **Network.** A command can open TCP connections and listen on a port when the
 agent and its person hold [internet access](permissions.md#internet-access),

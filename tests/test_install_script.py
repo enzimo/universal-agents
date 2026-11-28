@@ -131,6 +131,9 @@ def test_native_mode_contract_includes_required_local_services() -> None:
     assert "sealbox-cli" in content
     assert "sealbox-server" in content
     assert 'cargo build --locked --release --manifest-path "$sealbox_dir/Cargo.toml"' in content
+    assert 'git clone --depth 1 --branch "$DEFAULT_SEALBOX_VERSION"' in content
+    assert 'fetch --depth 1 origin "refs/tags/$DEFAULT_SEALBOX_VERSION"' in content
+    assert "origin main" not in content
     assert "Node.js 24.5+ was not found" in content
     assert "major === 24 && minor >= 5" in content
     assert "${INTERNAL_WEBSITE_BIND_PORT:-18090}" in content
