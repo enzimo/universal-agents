@@ -1583,3 +1583,87 @@ def test_c10_retry_loop_survives_unexpected_exception_and_continues(
     assert "event=person_delivery_refs_loop_error" in caplog.text
     assert "event=person_delivery_refs_retry_failed" in caplog.text
     assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == ()
+
+
+def test_c13_gateway_team_data_maps_permanent_refusals_and_transient_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C13: GatewayTeamData maps real not_allowed replies and permanent TeamCommandRefused codes to
+    refused=True (ERROR log), while handler_failed and TeamServicesUnavailable stay transient (WARNING)."""
+
+    from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesUnavailable
+    from assistant_gateway.person_departure import GatewayTeamData
+
+    class _FakeRefs:
+        def person_ref(self, person_id: str) -> str:
+            return f"person_ref_{person_id}"
+
+    class _FakeTeamCommands:
+        def __init__(self, behavior: Any) -> None:
+            self._behavior = behavior
+
+        async def request(self, kind: str, payload: dict[str, Any], *, person_id: str) -> dict[str, Any]:
+            assert kind == "team.delete_person_data"
+            if isinstance(self._behavior, BaseException):
+                raise self._behavior
+            return dict(self._behavior)
+
+    cases: list[tuple[str, Any, bool, int, str]] = [
+        (
+            "reply_not_allowed",
+            {"outcome": "not_allowed", "message": "administrator required"},
+            True,
+            logging.ERROR,
+            "event=person_team_data_delete_refused",
+        ),
+        (
+            "exc_not_allowed",
+            TeamCommandRefused("team.delete_person_data", "not_allowed"),
+            True,
+            logging.ERROR,
+            "event=person_team_data_delete_refused",
+        ),
+        (
+            "exc_invalid_body",
+            TeamCommandRefused("team.delete_person_data", "invalid_body"),
+            True,
+            logging.ERROR,
+            "event=person_team_data_delete_refused",
+        ),
+        (
+            "exc_handler_failed",
+            TeamCommandRefused("team.delete_person_data", "handler_failed"),
+            False,
+            logging.WARNING,
+            "event=person_team_data_delete_unavailable",
+        ),
+        (
+            "exc_unavailable",
+            TeamServicesUnavailable("no responders"),
+            False,
+            logging.WARNING,
+            "event=person_team_data_delete_unavailable",
+        ),
+    ]
+
+    for label, behavior, expected_refused, expected_level, expected_event in cases:
+        caplog.clear()
+        test_logger = logging.getLogger(f"test.c13.{label}")
+        team_data = GatewayTeamData(
+            team_commands=_FakeTeamCommands(behavior),  # type: ignore[arg-type]
+            references=_FakeRefs(),  # type: ignore[arg-type]
+            logger_=test_logger,
+        )
+        with caplog.at_level(logging.WARNING, logger=test_logger.name):
+            result = asyncio.run(
+                team_data.delete_person_data(
+                    MIA,
+                    actor_person_id=ADAM,
+                    delivery_refs=("dr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",),
+                )
+            )
+        assert result.problem is not None, label
+        assert result.refused is expected_refused, label
+        assert expected_event in caplog.text, (label, caplog.text)
+        matching = [rec for rec in caplog.records if expected_event in rec.getMessage()]
+        assert matching and matching[0].levelno == expected_level, (label, matching)

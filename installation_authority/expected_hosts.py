@@ -183,8 +183,8 @@ def edge_conflict_for_host(
         if missing:
             return (
                 f"Gateway host {expected.runtime!r} has no configured edges in expected-hosts.json for team(s) "
-                f"{', '.join(missing)}. List explicit per-team edges for every gateway host (or run "
-                "'assistant_cli.py upgrade gateway-work')."
+                f"{', '.join(missing)}. List explicit per-team edges for every gateway host in expected-hosts.json "
+                "(the bundled launcher writes them on each start)."
             )
     return _overlapping_edge_conflict(expected, all_hosts)
 

@@ -21,12 +21,14 @@ from custom_messages.wire.queues import (
     QueueLimits,
     agent_consumers,
     consumer_agent,
+    consumer_edge,
     delivery_advisory_consumers,
     delivery_advisory_max_bytes,
     delivery_advisory_stream_config,
     delivery_advisory_stream_name,
     delivery_advisory_subjects,
     edge_consumer,
+    edge_stream_name,
     object_store_stream_config,
     object_store_streams,
     queue_stream_config,
@@ -258,6 +260,12 @@ def test_edge_consumer_fills_team_and_edge_and_refuses_bad_ids() -> None:
         "max_deliver": 20,
         "ack_policy": "explicit",
     }
+    assert edge_stream_name(TRANSPORT, "team_a") == "UA1_EDGE_WORK_team_a"
+    assert consumer_edge(TRANSPORT, "team_a", consumer.name) == "gateway-web"
+    assert consumer_edge(TRANSPORT, "team_b", consumer.name) is None
+    assert consumer_edge(TRANSPORT, "team_a", "edge~team_a~") is None
+    assert consumer_edge(TRANSPORT, "team_a", "edge~team_a~bad.edge") is None
+    assert consumer_edge(TRANSPORT, "team_a", "team~team_a") is None
     ConsumerConfig(**consumer.config).as_dict()
     assert consumer_agent(TRANSPORT, consumer.name) is None
     assert _matches(consumer.config["filter_subject"], "ua.v1.team_a.lead-host.work.edge.gateway-web")

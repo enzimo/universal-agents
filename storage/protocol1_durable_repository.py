@@ -1,0 +1,665 @@
+"""Persistent SQLite and PostgreSQL store for the protocol 1 durable outbox.
+
+Every durable protocol 1 frame (``task.request``, ``task.result``, ``task.question``,
+``task.answer``, ``person.notify``, ``delivery.receipt``, ``delivery.refused``) is signed
+once at enqueue and stored as exact UTF-8 JSON text with its headers and subject before
+any JetStream publish attempt (``contracts/messages/v1/README.md`` "Task dispatch and
+retries" and "Durable copies"):
+
+- Retries publish the exact saved bytes unchanged, keeping the same ``message_id``,
+  ``idempotency_key``, and signature across NATS's 120 s duplicate window and across host
+  certificate or agent session renewals, without needing a signing key in the drainer.
+- For kinds with a durable copy (``copy_to: [work.team]``), the separate copy frame is
+  stored on the same row and tracked independently (``copy_published_at_utc``) so the
+  outbox always publishes and acknowledges the copy before the primary frame.
+- Rows are scoped by ``owner_scope`` (for example ``gateway:<team>:<runtime>`` or
+  ``host:<team>:<runtime>``) so multiple processes sharing one database never compete for
+  each other's rows, while a restarted process for the same scope picks up unsent entries.
+- Expiry transitions mark ``status = 'expired'`` and track ``failure_reported_at_utc`` so
+  a crash between expiry and notifying the caller still reports the failure on restart.
+
+Both SQLite (``BEGIN IMMEDIATE``) and PostgreSQL (``PROTOCOL1_OUTBOX_WRITE_LOCK_KEY``
+transaction advisory lock) serialize writes identically through ``conn.begin_write()``.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Literal, Mapping, Optional
+
+from storage.config import StorageSettings
+from storage.postgres_connection import (
+    PROTOCOL1_OUTBOX_WRITE_LOCK_KEY,
+    connect_postgres,
+    ensure_storage_parent_dir,
+)
+from storage.schema_setup import begin_schema_setup
+from storage.sql_dialect import POSTGRES, SQLITE
+from storage.sqlite_connection import connect_sqlite
+
+OutboxStatus = Literal["pending", "retry_scheduled", "published", "expired"]
+
+STATUS_PENDING: OutboxStatus = "pending"
+STATUS_RETRY_SCHEDULED: OutboxStatus = "retry_scheduled"
+STATUS_PUBLISHED: OutboxStatus = "published"
+STATUS_EXPIRED: OutboxStatus = "expired"
+
+_ACTIVE_STATUSES = (STATUS_PENDING, STATUS_RETRY_SCHEDULED)
+
+_SELECT_COLUMNS = """
+    message_id,
+    owner_scope,
+    team_id,
+    kind,
+    task_id,
+    root_task_id,
+    correlation_json,
+    primary_subject,
+    primary_headers_json,
+    primary_frame_text,
+    primary_idempotency_key,
+    primary_published_at_utc,
+    copy_message_id,
+    copy_subject,
+    copy_headers_json,
+    copy_frame_text,
+    copy_idempotency_key,
+    copy_published_at_utc,
+    status,
+    attempt_count,
+    next_attempt_at_utc,
+    created_at_utc,
+    expires_at_utc,
+    authority_expires_at_utc,
+    effective_expires_at_utc,
+    last_error_code,
+    last_error,
+    last_logged_reason,
+    expired_at_utc,
+    failure_reported_at_utc,
+    updated_at_utc
+"""
+
+
+@dataclass(frozen=True)
+class DurableOutboxEntry:
+    """One persisted protocol 1 durable outbox entry (signed primary frame plus optional durable copy)."""
+
+    message_id: str
+    owner_scope: str
+    team_id: str
+    kind: str
+    task_id: Optional[str]
+    root_task_id: Optional[str]
+    correlation: Mapping[str, Any]
+    primary_subject: str
+    primary_headers: Mapping[str, str]
+    primary_frame_text: str
+    primary_idempotency_key: str
+    primary_published_at_utc: Optional[datetime]
+    copy_message_id: Optional[str]
+    copy_subject: Optional[str]
+    copy_headers: Optional[Mapping[str, str]]
+    copy_frame_text: Optional[str]
+    copy_idempotency_key: Optional[str]
+    copy_published_at_utc: Optional[datetime]
+    status: OutboxStatus
+    attempt_count: int
+    next_attempt_at_utc: datetime
+    created_at_utc: datetime
+    expires_at_utc: datetime
+    authority_expires_at_utc: Optional[datetime]
+    effective_expires_at_utc: datetime
+    last_error_code: Optional[str]
+    last_error: Optional[str]
+    last_logged_reason: Optional[str]
+    expired_at_utc: Optional[datetime]
+    failure_reported_at_utc: Optional[datetime]
+    updated_at_utc: datetime
+
+    @property
+    def primary_frame_bytes(self) -> bytes:
+        return self.primary_frame_text.encode("utf-8")
+
+    @property
+    def has_copy(self) -> bool:
+        return self.copy_message_id is not None
+
+    @property
+    def copy_frame_bytes(self) -> Optional[bytes]:
+        if self.copy_frame_text is None:
+            return None
+        return self.copy_frame_text.encode("utf-8")
+
+    @property
+    def copy_pending(self) -> bool:
+        return self.has_copy and self.copy_published_at_utc is None
+
+
+@dataclass(frozen=True)
+class NewDurableOutboxEntry:
+    """Input payload for persisting a newly signed durable outbox entry before publication."""
+
+    message_id: str
+    owner_scope: str
+    team_id: str
+    kind: str
+    primary_subject: str
+    primary_headers: Mapping[str, str]
+    primary_frame_text: str
+    primary_idempotency_key: str
+    created_at_utc: datetime
+    expires_at_utc: datetime
+    effective_expires_at_utc: datetime
+    task_id: Optional[str] = None
+    root_task_id: Optional[str] = None
+    correlation: Mapping[str, Any] = field(default_factory=dict)
+    authority_expires_at_utc: Optional[datetime] = None
+    copy_message_id: Optional[str] = None
+    copy_subject: Optional[str] = None
+    copy_headers: Optional[Mapping[str, str]] = None
+    copy_frame_text: Optional[str] = None
+    copy_idempotency_key: Optional[str] = None
+
+
+def _iso_utc(moment: datetime) -> str:
+    """Fixed-width UTC ISO-8601 timestamp so SQL string comparisons match chronological order."""
+
+    utc = moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
+    return utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _opt_iso(moment: Optional[datetime]) -> Optional[str]:
+    return None if moment is None else _iso_utc(moment)
+
+
+def _parse_utc(raw: str) -> datetime:
+    return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def _opt_parse_utc(raw: Any) -> Optional[datetime]:
+    return None if raw is None else _parse_utc(str(raw))
+
+
+def _decode_str_dict(raw: Any) -> dict[str, str]:
+    loaded = json.loads(str(raw))
+    return {str(k): str(v) for k, v in loaded.items()}
+
+
+def _row_to_entry(row: Any) -> DurableOutboxEntry:
+    copy_headers_raw = row["copy_headers_json"]
+    return DurableOutboxEntry(
+        message_id=str(row["message_id"]),
+        owner_scope=str(row["owner_scope"]),
+        team_id=str(row["team_id"]),
+        kind=str(row["kind"]),
+        task_id=None if row["task_id"] is None else str(row["task_id"]),
+        root_task_id=None if row["root_task_id"] is None else str(row["root_task_id"]),
+        correlation=json.loads(str(row["correlation_json"] or "{}")),
+        primary_subject=str(row["primary_subject"]),
+        primary_headers=_decode_str_dict(row["primary_headers_json"]),
+        primary_frame_text=str(row["primary_frame_text"]),
+        primary_idempotency_key=str(row["primary_idempotency_key"]),
+        primary_published_at_utc=_opt_parse_utc(row["primary_published_at_utc"]),
+        copy_message_id=None if row["copy_message_id"] is None else str(row["copy_message_id"]),
+        copy_subject=None if row["copy_subject"] is None else str(row["copy_subject"]),
+        copy_headers=None if copy_headers_raw is None else _decode_str_dict(copy_headers_raw),
+        copy_frame_text=None if row["copy_frame_text"] is None else str(row["copy_frame_text"]),
+        copy_idempotency_key=None if row["copy_idempotency_key"] is None else str(row["copy_idempotency_key"]),
+        copy_published_at_utc=_opt_parse_utc(row["copy_published_at_utc"]),
+        status=row["status"],
+        attempt_count=int(row["attempt_count"]),
+        next_attempt_at_utc=_parse_utc(row["next_attempt_at_utc"]),
+        created_at_utc=_parse_utc(row["created_at_utc"]),
+        expires_at_utc=_parse_utc(row["expires_at_utc"]),
+        authority_expires_at_utc=_opt_parse_utc(row["authority_expires_at_utc"]),
+        effective_expires_at_utc=_parse_utc(row["effective_expires_at_utc"]),
+        last_error_code=None if row["last_error_code"] is None else str(row["last_error_code"]),
+        last_error=None if row["last_error"] is None else str(row["last_error"]),
+        last_logged_reason=None if row["last_logged_reason"] is None else str(row["last_logged_reason"]),
+        expired_at_utc=_opt_parse_utc(row["expired_at_utc"]),
+        failure_reported_at_utc=_opt_parse_utc(row["failure_reported_at_utc"]),
+        updated_at_utc=_parse_utc(row["updated_at_utc"]),
+    )
+
+
+class Protocol1DurableOutboxRepository:
+    """SQLite and PostgreSQL storage for ``protocol1_durable_outbox``."""
+
+    def __init__(self, settings: StorageSettings) -> None:
+        self.settings = settings
+        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
+        if not settings.postgres_dsn and not settings.sqlite_path:
+            raise ValueError("The protocol 1 durable outbox requires configured storage.")
+        ensure_storage_parent_dir(settings.sqlite_path)
+        with self._connect() as conn:
+            begin_schema_setup(conn, __name__)
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS protocol1_durable_outbox (
+                message_id TEXT PRIMARY KEY,
+                owner_scope TEXT NOT NULL,
+                team_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                task_id TEXT,
+                root_task_id TEXT,
+                correlation_json TEXT NOT NULL,
+                primary_subject TEXT NOT NULL,
+                primary_headers_json TEXT NOT NULL,
+                primary_frame_text TEXT NOT NULL,
+                primary_idempotency_key TEXT NOT NULL,
+                primary_published_at_utc TEXT,
+                copy_message_id TEXT,
+                copy_subject TEXT,
+                copy_headers_json TEXT,
+                copy_frame_text TEXT,
+                copy_idempotency_key TEXT,
+                copy_published_at_utc TEXT,
+                status TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at_utc TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL,
+                expires_at_utc TEXT NOT NULL,
+                authority_expires_at_utc TEXT,
+                effective_expires_at_utc TEXT NOT NULL,
+                last_error_code TEXT,
+                last_error TEXT,
+                last_logged_reason TEXT,
+                expired_at_utc TEXT,
+                failure_reported_at_utc TEXT,
+                updated_at_utc TEXT NOT NULL
+            )"""
+            )
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_due
+                ON protocol1_durable_outbox(owner_scope, status, next_attempt_at_utc)"""
+            )
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_unreported
+                ON protocol1_durable_outbox(owner_scope, status, failure_reported_at_utc)"""
+            )
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_cleanup
+                ON protocol1_durable_outbox(status, updated_at_utc)"""
+            )
+            conn.commit()
+
+    def _connect(self) -> Any:
+        if self.settings.postgres_dsn:
+            return connect_postgres(
+                self.settings.postgres_dsn,
+                write_lock_key=PROTOCOL1_OUTBOX_WRITE_LOCK_KEY,
+            )
+        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
+
+    def close(self) -> None:
+        """No persistent connection is held open; provided for repository lifecycle symmetry."""
+
+    def enqueue(self, entry: NewDurableOutboxEntry) -> DurableOutboxEntry:
+        """Persist a newly signed outbox entry before any publish attempt."""
+
+        copy_fields = (
+            entry.copy_message_id,
+            entry.copy_subject,
+            entry.copy_headers,
+            entry.copy_frame_text,
+            entry.copy_idempotency_key,
+        )
+        if any(field is not None for field in copy_fields) and not all(field is not None for field in copy_fields):
+            raise ValueError("Copy frame fields must all be provided together or all omitted.")
+
+        p = self.dialect.bind
+        created_text = _iso_utc(entry.created_at_utc)
+        correlation_dict = dict(entry.correlation) if entry.correlation else {}
+        primary_headers_json = json.dumps(dict(entry.primary_headers), sort_keys=True, separators=(",", ":"))
+        copy_headers_json = (
+            None
+            if entry.copy_headers is None
+            else json.dumps(dict(entry.copy_headers), sort_keys=True, separators=(",", ":"))
+        )
+
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""INSERT INTO protocol1_durable_outbox (
+                    message_id,
+                    owner_scope,
+                    team_id,
+                    kind,
+                    task_id,
+                    root_task_id,
+                    correlation_json,
+                    primary_subject,
+                    primary_headers_json,
+                    primary_frame_text,
+                    primary_idempotency_key,
+                    primary_published_at_utc,
+                    copy_message_id,
+                    copy_subject,
+                    copy_headers_json,
+                    copy_frame_text,
+                    copy_idempotency_key,
+                    copy_published_at_utc,
+                    status,
+                    attempt_count,
+                    next_attempt_at_utc,
+                    created_at_utc,
+                    expires_at_utc,
+                    authority_expires_at_utc,
+                    effective_expires_at_utc,
+                    last_error_code,
+                    last_error,
+                    last_logged_reason,
+                    expired_at_utc,
+                    failure_reported_at_utc,
+                    updated_at_utc
+                ) VALUES (
+                    {", ".join([p] * 31)}
+                )""",
+                (
+                    entry.message_id,
+                    entry.owner_scope,
+                    entry.team_id,
+                    entry.kind,
+                    entry.task_id,
+                    entry.root_task_id,
+                    json.dumps(correlation_dict, sort_keys=True, separators=(",", ":")),
+                    entry.primary_subject,
+                    primary_headers_json,
+                    entry.primary_frame_text,
+                    entry.primary_idempotency_key,
+                    None,
+                    entry.copy_message_id,
+                    entry.copy_subject,
+                    copy_headers_json,
+                    entry.copy_frame_text,
+                    entry.copy_idempotency_key,
+                    None,
+                    STATUS_PENDING,
+                    0,
+                    created_text,
+                    created_text,
+                    _iso_utc(entry.expires_at_utc),
+                    _opt_iso(entry.authority_expires_at_utc),
+                    _iso_utc(entry.effective_expires_at_utc),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    created_text,
+                ),
+            )
+            row = conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
+                (entry.message_id,),
+            ).fetchone()
+            conn.commit()
+        assert row is not None
+        return _row_to_entry(row)
+
+    def get(self, message_id: str) -> Optional[DurableOutboxEntry]:
+        """Load one outbox entry by primary ``message_id``, or ``None`` if absent."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
+                (message_id,),
+            ).fetchone()
+        return None if row is None else _row_to_entry(row)
+
+    def list_due(
+        self,
+        owner_scope: str,
+        *,
+        now_utc: datetime,
+        limit: int = 100,
+    ) -> list[DurableOutboxEntry]:
+        """Return unsent entries for ``owner_scope`` whose retry time is at or before ``now_utc``."""
+
+        p = self.dialect.bind
+        now_text = _iso_utc(now_utc)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS}
+                    FROM protocol1_durable_outbox
+                    WHERE owner_scope = {p}
+                      AND status IN ({p}, {p})
+                      AND next_attempt_at_utc <= {p}
+                    ORDER BY created_at_utc ASC, message_id ASC
+                    LIMIT {p}""",
+                (owner_scope, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1], now_text, max(1, int(limit))),
+            ).fetchall()
+        return [_row_to_entry(row) for row in rows]
+
+    def list_unreported_expired(
+        self,
+        owner_scope: str,
+        *,
+        limit: int = 100,
+    ) -> list[DurableOutboxEntry]:
+        """Return expired entries for ``owner_scope`` whose expiry failure has not yet been reported."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS}
+                    FROM protocol1_durable_outbox
+                    WHERE owner_scope = {p}
+                      AND status = {p}
+                      AND failure_reported_at_utc IS NULL
+                    ORDER BY expired_at_utc ASC, message_id ASC
+                    LIMIT {p}""",
+                (owner_scope, STATUS_EXPIRED, max(1, int(limit))),
+            ).fetchall()
+        return [_row_to_entry(row) for row in rows]
+
+    def count_pending(self, owner_scope: str) -> int:
+        """How many unsent entries remain for ``owner_scope``."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""SELECT COUNT(*) AS cnt
+                    FROM protocol1_durable_outbox
+                    WHERE owner_scope = {p} AND status IN ({p}, {p})""",
+                (owner_scope, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1]),
+            ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def mark_copy_published(self, message_id: str, *, published_at_utc: datetime) -> Optional[DurableOutboxEntry]:
+        """Record that the durable copy frame was acknowledged by JetStream (before primary publish)."""
+
+        p = self.dialect.bind
+        ts = _iso_utc(published_at_utc)
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""UPDATE protocol1_durable_outbox
+                    SET copy_published_at_utc = COALESCE(copy_published_at_utc, {p}),
+                        updated_at_utc = {p}
+                    WHERE message_id = {p}
+                      AND copy_message_id IS NOT NULL
+                      AND status IN ({p}, {p})""",
+                (ts, ts, message_id, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1]),
+            )
+            row = conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
+                (message_id,),
+            ).fetchone()
+            conn.commit()
+        return None if row is None else _row_to_entry(row)
+
+    def mark_published(self, message_id: str, *, published_at_utc: datetime) -> Optional[DurableOutboxEntry]:
+        """Record that the primary frame was acknowledged by JetStream."""
+
+        p = self.dialect.bind
+        ts = _iso_utc(published_at_utc)
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""UPDATE protocol1_durable_outbox
+                    SET primary_published_at_utc = {p},
+                        status = {p},
+                        last_error_code = NULL,
+                        last_error = NULL,
+                        updated_at_utc = {p}
+                    WHERE message_id = {p}
+                      AND status IN ({p}, {p})""",
+                (ts, STATUS_PUBLISHED, ts, message_id, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1]),
+            )
+            row = conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
+                (message_id,),
+            ).fetchone()
+            conn.commit()
+        return None if row is None else _row_to_entry(row)
+
+    def schedule_retry(
+        self,
+        message_id: str,
+        *,
+        attempt_count: int,
+        next_attempt_at_utc: datetime,
+        error_code: str,
+        error_message: str,
+        logged_reason: Optional[str],
+        updated_at_utc: datetime,
+    ) -> Optional[DurableOutboxEntry]:
+        """Mark an active entry ``retry_scheduled`` with the next backoff deadline."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""UPDATE protocol1_durable_outbox
+                    SET status = {p},
+                        attempt_count = {p},
+                        next_attempt_at_utc = {p},
+                        last_error_code = {p},
+                        last_error = {p},
+                        last_logged_reason = {p},
+                        updated_at_utc = {p}
+                    WHERE message_id = {p}
+                      AND status IN ({p}, {p})""",
+                (
+                    STATUS_RETRY_SCHEDULED,
+                    int(attempt_count),
+                    _iso_utc(next_attempt_at_utc),
+                    error_code,
+                    error_message[:500],
+                    logged_reason,
+                    _iso_utc(updated_at_utc),
+                    message_id,
+                    _ACTIVE_STATUSES[0],
+                    _ACTIVE_STATUSES[1],
+                ),
+            )
+            row = conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
+                (message_id,),
+            ).fetchone()
+            conn.commit()
+        return None if row is None else _row_to_entry(row)
+
+    def mark_expired(
+        self,
+        message_id: str,
+        *,
+        expired_at_utc: datetime,
+        reason: str,
+    ) -> Optional[DurableOutboxEntry]:
+        """Mark an active entry ``expired`` without re-signing; caller reports failure afterwards."""
+
+        p = self.dialect.bind
+        ts = _iso_utc(expired_at_utc)
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""UPDATE protocol1_durable_outbox
+                    SET status = {p},
+                        last_error_code = {p},
+                        last_error = {p},
+                        expired_at_utc = {p},
+                        updated_at_utc = {p}
+                    WHERE message_id = {p}
+                      AND status IN ({p}, {p})""",
+                (
+                    STATUS_EXPIRED,
+                    "expired",
+                    reason[:500],
+                    ts,
+                    ts,
+                    message_id,
+                    _ACTIVE_STATUSES[0],
+                    _ACTIVE_STATUSES[1],
+                ),
+            )
+            row = conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
+                (message_id,),
+            ).fetchone()
+            conn.commit()
+        return None if row is None else _row_to_entry(row)
+
+    def mark_failure_reported(
+        self,
+        message_id: str,
+        *,
+        reported_at_utc: datetime,
+    ) -> Optional[DurableOutboxEntry]:
+        """Record that an expired entry's failure callback succeeded."""
+
+        p = self.dialect.bind
+        ts = _iso_utc(reported_at_utc)
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""UPDATE protocol1_durable_outbox
+                    SET failure_reported_at_utc = COALESCE(failure_reported_at_utc, {p}),
+                        updated_at_utc = {p}
+                    WHERE message_id = {p}
+                      AND status = {p}""",
+                (ts, ts, message_id, STATUS_EXPIRED),
+            )
+            row = conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
+                (message_id,),
+            ).fetchone()
+            conn.commit()
+        return None if row is None else _row_to_entry(row)
+
+    def prune_completed(self, *, older_than_utc: datetime) -> int:
+        """Delete published entries and reported expired entries last updated before ``older_than_utc``."""
+
+        p = self.dialect.bind
+        cutoff = _iso_utc(older_than_utc)
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"""DELETE FROM protocol1_durable_outbox
+                    WHERE updated_at_utc < {p}
+                      AND (
+                          status = {p}
+                          OR (status = {p} AND failure_reported_at_utc IS NOT NULL)
+                      )""",
+                (cutoff, STATUS_PUBLISHED, STATUS_EXPIRED),
+            )
+            deleted = int(cursor.rowcount or 0)
+            conn.commit()
+        return deleted
+
+
+__all__ = [
+    "DurableOutboxEntry",
+    "NewDurableOutboxEntry",
+    "OutboxStatus",
+    "Protocol1DurableOutboxRepository",
+    "STATUS_EXPIRED",
+    "STATUS_PENDING",
+    "STATUS_PUBLISHED",
+    "STATUS_RETRY_SCHEDULED",
+]

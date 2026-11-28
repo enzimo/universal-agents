@@ -368,6 +368,14 @@ def agent_consumers(transport: Mapping[str, Any], team: str, agent: str, count: 
     return tuple(_consumer(spec, team=team, agent=agent, partition=partition) for spec in _agent_consumer_specs(transport))
 
 
+def edge_stream_name(transport: Mapping[str, Any], team: str) -> str:
+    """The edge work stream name (``UA1_EDGE_WORK_{team}``) for ``team``."""
+
+    _check_id(_TEAM_ID, team, "team id")
+    spec = transport["consumers"]["edge"]
+    return _fill(spec["stream"], team=team)
+
+
 def edge_consumer(transport: Mapping[str, Any], team: str, edge: str) -> QueueConsumer:
     """The edge delivery consumer (``edge~{team}~{edge}``) on ``UA1_EDGE_WORK_{team}`` (decision 102)."""
 
@@ -375,6 +383,24 @@ def edge_consumer(transport: Mapping[str, Any], team: str, edge: str) -> QueueCo
     _check_id(_EDGE_ID, edge, "edge id")
     spec = transport["consumers"]["edge"]
     return _consumer(spec, team=team, edge=edge)
+
+
+def consumer_edge(transport: Mapping[str, Any], team: str, name: str) -> Optional[str]:
+    """The edge id an edge consumer's name holds (``edge~{team}~{edge}``); None for any other name or team."""
+
+    _check_id(_TEAM_ID, team, "team id")
+    spec = transport["consumers"]["edge"]
+    template = _fill(spec["name"].replace("{" + _EDGE + "}", "__EDGE_PLACEHOLDER__"), team=team)
+    before, sep, after = template.partition("__EDGE_PLACEHOLDER__")
+    if not sep or not (name.startswith(before) and name.endswith(after)):
+        return None
+    if len(name) <= len(before) + len(after):
+        return None
+    edge = name[len(before):len(name) - len(after)]
+    try:
+        return _check_id(_EDGE_ID, edge, "edge id")
+    except ValueError:
+        return None
 
 
 def consumer_agent(transport: Mapping[str, Any], name: str) -> Optional[str]:

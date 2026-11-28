@@ -1356,10 +1356,14 @@ yet, without anyone being told:
   for it as it reports other work that could not start: the gateway tells the person in
   their conversation; a lead or worker host ends the delegating agent's delegation as
   failed in that agent's task; the team services tell the person the work was for with
-  `person.notify`. Open for the step that builds the senders' outboxes: what the scheduler
-  records for a run whose task expired unsent, and what a task's holder does when a
-  result, question or progress report it sends up expires unsent (a result's copy to the
-  team services travels through `UA1_TEAM_WORK_<team>`, another stream).
+  `person.notify`. When a task's holder's `task.result` or `task.question` expires unsent
+  (for example because `UA1_EDGE_WORK_<team>` stayed full past the frame's expiry), the
+  holder records the failed delivery on the task's snapshot/history (closing an unsent
+  waiting question as failed rather than stranding it), logs the frame identifiers, and
+  enqueues an administrator/person `person.notify` (while a `task.result`'s durable copy
+  to `UA1_TEAM_WORK_<team>` was already published first to its own stream). What the
+  scheduler records for a run whose task expired unsent stays open for the step that moves
+  the scheduler.
 - **Control messages share their stream's room.** An agent's control queue is stored in
   the same stream as its inbox ("An agent's two queues"), so a partition stream that new
   tasks have filled also refuses stops, steers, custody confirmations, access decisions and

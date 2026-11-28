@@ -1,0 +1,754 @@
+"""Persistent protocol 1 durable outbox: sign once at enqueue, copy-before-primary, and retry unchanged.
+
+``contracts/messages/v1/README.md`` ("Task dispatch and retries", "Durable copies",
+"Stream sizes", "NATS headers"):
+
+- **Sign once at enqueue:** Every durable frame is validated against its contract schema,
+  signed once with the host's current key, checked against ``MAX_FRAME_BYTES`` and
+  ``MAX_HEADER_BYTES``, and persisted to ``Protocol1DurableOutboxRepository`` before any
+  JetStream publish is attempted.
+- **Retry unchanged:** Retries publish the exact saved UTF-8 bytes with the exact saved
+  headers (``UA-Kind``, ``UA-Id``, ``Nats-Msg-Id``). Because queued work is verified
+  against the certificate valid at issue time ("Trust over time"), retries across
+  certificate/session renewals and past NATS's 120 s duplicate window keep the same
+  ``(installation, runtime, membership_epoch, message_id)`` and frame digest — recognized
+  as a duplicate rather than refused as ``replayed`` or admitted twice. A drainer running
+  after a worker process has exited needs no signing key or ``HostIdentity``.
+- **Copy-first rule:** For kinds with ``copy_to`` (``task.request``, ``task.result``), a
+  separate copy frame for ``team_services`` (its own ``message_id`` and copy
+  ``idempotency_key``) is signed and persisted on the same outbox entry and must be
+  acknowledged by ``UA1_TEAM_WORK_<team>`` before the primary frame is published.
+- **Stream full (10077) & transport backoff:** Refusals with JetStream error ``10077``
+  (``stream_full``) or transport errors mark the entry ``retry_scheduled`` with capped
+  exponential backoff (``1s -> 2s -> 5s -> 10s -> 30s -> 60s``) and log one structured
+  warning per backoff transition.
+- **Expiry handling:** If a frame or its carried authority token expires before JetStream
+  accepts it, the outbox never re-signs in place: it marks the entry ``expired``, logs
+  ``event=protocol1_outbox_expired`` with identifiers only, and invokes the caller's
+  ``on_expired`` failure reporter (retrying unreported expiries across restarts).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Awaitable, Callable, Final, Mapping, Optional
+
+from nats.errors import Error as NatsError
+from nats.errors import TimeoutError as NatsTimeoutError
+from nats.js.errors import APIError, NoStreamResponseError
+
+from custom_messages.wire.frame import DURABLE, HEADER_ID, HEADER_KIND, HEADER_MSG_ID, sign_frame
+from custom_messages.wire.kinds import KINDS, MAX_FRAME_BYTES, MAX_HEADER_BYTES
+from custom_messages.wire.partitions import agent_partition
+from custom_messages.wire.values import parse_timestamp
+from custom_transport.protocol1.identity import HostIdentity
+from custom_transport.protocol1.live import build_frame, request_subject, utc_now
+from custom_transport.send_barrier import before_send
+from storage.protocol1_durable_repository import (
+    STATUS_EXPIRED,
+    STATUS_PUBLISHED,
+    STATUS_RETRY_SCHEDULED,
+    DurableOutboxEntry,
+    NewDurableOutboxEntry,
+    OutboxStatus,
+    Protocol1DurableOutboxRepository,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+# JetStream error code for stream byte, message, or per-subject limit reached (README "Stream sizes").
+JS_ERR_STREAM_FULL: Final = 10077
+# Capped exponential backoff for retryable durable outbox publishes (plan.md C02).
+OUTBOX_BACKOFF_SECONDS: Final[tuple[float, ...]] = (1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
+# W3C Trace Context tracestate length limit (README "NATS headers").
+MAX_TRACESTATE_CHARS: Final = 512
+DEFAULT_PUBLISH_TIMEOUT_SECONDS: Final = 5.0
+DEFAULT_DRAIN_POLL_SECONDS: Final = 1.0
+
+REASON_STREAM_FULL: Final = "stream_full"
+REASON_TRANSPORT_ERROR: Final = "transport_error"
+REASON_EXPIRED: Final = "expired"
+
+ExpiredCallback = Callable[[DurableOutboxEntry], Awaitable[None] | None]
+
+
+class DurableOutboxError(RuntimeError):
+    """Base error for invalid protocol 1 durable outbox inputs or state."""
+
+
+class DurableFrameTooLarge(DurableOutboxError):
+    """Signed frame exceeds the contract's ``MAX_FRAME_BYTES`` limit."""
+
+
+class DurableHeadersTooLarge(DurableOutboxError):
+    """Encoded NATS header block exceeds the contract's ``MAX_HEADER_BYTES`` limit."""
+
+
+@dataclass(frozen=True)
+class SignedDurableFrame:
+    """One signed protocol 1 durable frame ready to persist and publish unchanged."""
+
+    message_id: str
+    kind: str
+    subject: str
+    headers: dict[str, str]
+    frame_text: str
+    idempotency_key: str
+    issued_at_utc: datetime
+    expires_at_utc: datetime
+    authority_expires_at_utc: Optional[datetime]
+
+    @property
+    def frame_bytes(self) -> bytes:
+        return self.frame_text.encode("utf-8")
+
+
+@dataclass(frozen=True)
+class PublishAttemptResult:
+    """Outcome of one publish or drain attempt for a durable outbox entry."""
+
+    entry: DurableOutboxEntry
+    status: OutboxStatus
+    published: bool = False
+    expired: bool = False
+    reason: Optional[str] = None
+
+
+def nats_header_block_bytes(headers: Mapping[str, str]) -> int:
+    """Exact byte length of ``headers`` in NATS's ``NATS/1.0`` wire header format."""
+
+    total = len(b"NATS/1.0\r\n") + len(b"\r\n")
+    for key, value in headers.items():
+        total += len(f"{key}:{value}\r\n".encode("utf-8"))
+    return total
+
+
+def durable_headers(
+    frame: Mapping[str, Any],
+    *,
+    traceparent: Optional[str] = None,
+    tracestate: Optional[str] = None,
+) -> dict[str, str]:
+    """Build and size-check NATS headers for a durable protocol 1 frame (README "NATS headers")."""
+
+    headers: dict[str, str] = {
+        HEADER_KIND: str(frame["kind"]),
+        HEADER_ID: str(frame["message_id"]),
+        HEADER_MSG_ID: str(frame["idempotency_key"]),
+    }
+    if traceparent:
+        headers["traceparent"] = str(traceparent)
+    if tracestate:
+        if len(tracestate) > MAX_TRACESTATE_CHARS:
+            raise DurableHeadersTooLarge(
+                f"tracestate length {len(tracestate)} exceeds maximum {MAX_TRACESTATE_CHARS} characters"
+            )
+        headers["tracestate"] = str(tracestate)
+    size = nats_header_block_bytes(headers)
+    if size > MAX_HEADER_BYTES:
+        raise DurableHeadersTooLarge(
+            f"Headers for {frame['kind']} ({frame['message_id']}) take {size} bytes, exceeding {MAX_HEADER_BYTES}"
+        )
+    return headers
+
+
+def stream_name_for_subject(subject: str, *, partitions: Optional[int] = None) -> str:
+    """Best-effort protocol 1 stream name for structured logs and expiry diagnostics."""
+
+    tokens = subject.split(".")
+    # Standard team subject: ua.v1.<team>.<sender>.work.<target>[.<id>]
+    if len(tokens) < 6 or tokens[0] != "ua" or tokens[1] != "v1" or tokens[4] != "work":
+        return subject
+    team = tokens[2]
+    route = tokens[5]
+    if route == "edge":
+        return f"UA1_EDGE_WORK_{team}"
+    if route == "team":
+        return f"UA1_TEAM_WORK_{team}"
+    if route == "pool":
+        return f"UA1_POOL_WORK_{team}"
+    if route in {"agent", "control"} and len(tokens) >= 7:
+        if partitions is not None:
+            return f"UA1_PART_{team}~{agent_partition(team, tokens[6], partitions)}"
+        return f"UA1_PART_{team}"
+    return subject
+
+
+def _extract_task_ids(body: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    task_id = body.get("task_id")
+    root_task_id = body.get("root_task_id")
+    work = body.get("work")
+    if root_task_id is None and isinstance(work, Mapping):
+        root_task_id = work.get("root_task_id")
+    task_str = str(task_id) if isinstance(task_id, str) and task_id else None
+    root_str = str(root_task_id) if isinstance(root_task_id, str) and root_task_id else None
+    return task_str, root_str
+
+
+def _authority_expiry(authority: Optional[Mapping[str, Any]]) -> Optional[datetime]:
+    if not isinstance(authority, Mapping):
+        return None
+    raw = authority.get("expires_at")
+    if not isinstance(raw, str) or not raw:
+        return None
+    return parse_timestamp(raw)
+
+
+def sign_durable_frame(
+    *,
+    identity: HostIdentity,
+    kind: str,
+    team: str,
+    body: Mapping[str, Any],
+    audience: Mapping[str, Any],
+    issued_at: datetime,
+    agent: Optional[str] = None,
+    authority: Optional[Mapping[str, Any]] = None,
+    lifetime_seconds: Optional[int] = None,
+    traceparent: Optional[str] = None,
+    tracestate: Optional[str] = None,
+) -> SignedDurableFrame:
+    """Validate, build, sign once, and size-check one protocol 1 durable frame."""
+
+    spec = KINDS.get(kind)
+    if spec is None or spec.delivery_class != DURABLE:
+        raise DurableOutboxError(f"{kind!r} is not a durable protocol 1 message kind")
+    subject = request_subject(kind, audience, identity.runtime)
+    unsigned = build_frame(
+        kind,
+        body,
+        audience,
+        issuer=identity.issuer(team, agent=agent),
+        issued=issued_at,
+        subject=subject,
+        authority=authority,
+        lifetime_seconds=lifetime_seconds,
+    )
+    signed = sign_frame(unsigned, identity.keys.application_key)
+    frame_text = json.dumps(signed, separators=(",", ":"), ensure_ascii=False)
+    frame_bytes = frame_text.encode("utf-8")
+    if len(frame_bytes) > MAX_FRAME_BYTES:
+        raise DurableFrameTooLarge(
+            f"Signed {kind} frame ({signed['message_id']}) is {len(frame_bytes)} bytes, exceeding {MAX_FRAME_BYTES}"
+        )
+    headers = durable_headers(signed, traceparent=traceparent, tracestate=tracestate)
+    return SignedDurableFrame(
+        message_id=str(signed["message_id"]),
+        kind=kind,
+        subject=subject,
+        headers=headers,
+        frame_text=frame_text,
+        idempotency_key=str(signed["idempotency_key"]),
+        issued_at_utc=parse_timestamp(str(signed["issued_at"])),
+        expires_at_utc=parse_timestamp(str(signed["expires_at"])),
+        authority_expires_at_utc=_authority_expiry(authority),
+    )
+
+
+def backoff_seconds_for_attempt(attempt_count: int) -> float:
+    """Return the capped backoff delay for 1-based ``attempt_count``."""
+
+    index = max(0, min(int(attempt_count) - 1, len(OUTBOX_BACKOFF_SECONDS) - 1))
+    return OUTBOX_BACKOFF_SECONDS[index]
+
+
+def _classify_publish_error(exc: BaseException) -> Optional[str]:
+    if isinstance(exc, APIError) and exc.err_code == JS_ERR_STREAM_FULL:
+        return REASON_STREAM_FULL
+    if isinstance(exc, (NoStreamResponseError, NatsTimeoutError, APIError, NatsError, ConnectionError, OSError)):
+        return REASON_TRANSPORT_ERROR
+    return None
+
+
+def _effective_expiry(
+    primary: SignedDurableFrame,
+    copy_frame: Optional[SignedDurableFrame],
+) -> tuple[datetime, Optional[datetime]]:
+    candidates = [primary.expires_at_utc]
+    authority_expiries: list[datetime] = []
+    if primary.authority_expires_at_utc is not None:
+        candidates.append(primary.authority_expires_at_utc)
+        authority_expiries.append(primary.authority_expires_at_utc)
+    if copy_frame is not None:
+        candidates.append(copy_frame.expires_at_utc)
+        if copy_frame.authority_expires_at_utc is not None:
+            candidates.append(copy_frame.authority_expires_at_utc)
+            authority_expiries.append(copy_frame.authority_expires_at_utc)
+    return min(candidates), (min(authority_expiries) if authority_expiries else None)
+
+
+class Protocol1DurableOutbox:
+    """Sign-once persistent durable outbox with copy-before-primary publishing and background draining.
+
+    ``identity_provider`` may be ``None`` when running a drain-only instance (for example after
+    a worker process has ended): draining only publishes already-signed bytes from storage.
+    """
+
+    def __init__(
+        self,
+        repository: Protocol1DurableOutboxRepository,
+        js: Any,
+        *,
+        owner_scope: str,
+        identity_provider: Optional[Callable[[], HostIdentity]] = None,
+        clock: Callable[[], datetime] = utc_now,
+        on_expired: Optional[ExpiredCallback] = None,
+        partitions: Optional[int] = None,
+        publish_timeout_seconds: float = DEFAULT_PUBLISH_TIMEOUT_SECONDS,
+        logger: logging.Logger = _LOGGER,
+    ) -> None:
+        if not owner_scope or not owner_scope.strip():
+            raise ValueError("owner_scope must be a non-empty string")
+        self._repo = repository
+        self._js = js
+        self.owner_scope = owner_scope
+        self._identity_provider = identity_provider
+        self._clock = clock
+        self._on_expired = on_expired
+        self._partitions = partitions
+        self._publish_timeout_seconds = float(publish_timeout_seconds)
+        self._logger = logger
+        self._in_flight: set[str] = set()
+        self._wakeup = asyncio.Event()
+
+    @classmethod
+    def for_draining(
+        cls,
+        repository: Protocol1DurableOutboxRepository,
+        js: Any,
+        *,
+        owner_scope: str,
+        clock: Callable[[], datetime] = utc_now,
+        on_expired: Optional[ExpiredCallback] = None,
+        partitions: Optional[int] = None,
+        publish_timeout_seconds: float = DEFAULT_PUBLISH_TIMEOUT_SECONDS,
+        logger: logging.Logger = _LOGGER,
+    ) -> "Protocol1DurableOutbox":
+        """Create a drain-only outbox with no signing identity (retries exact saved bytes)."""
+
+        return cls(
+            repository,
+            js,
+            owner_scope=owner_scope,
+            identity_provider=None,
+            clock=clock,
+            on_expired=on_expired,
+            partitions=partitions,
+            publish_timeout_seconds=publish_timeout_seconds,
+            logger=logger,
+        )
+
+    def _require_identity(self) -> HostIdentity:
+        if self._identity_provider is None:
+            raise DurableOutboxError("Cannot enqueue new frames on a drain-only outbox with no HostIdentity.")
+        return self._identity_provider()
+
+    def enqueue(
+        self,
+        *,
+        kind: str,
+        team: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        copy_authority: Optional[Mapping[str, Any]] = None,
+        lifetime_seconds: Optional[int] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        traceparent: Optional[str] = None,
+        tracestate: Optional[str] = None,
+    ) -> DurableOutboxEntry:
+        """Sign primary (and durable copy when ``copy_to`` applies) once and persist before publishing."""
+
+        identity = self._require_identity()
+        now = self._clock()
+        primary = sign_durable_frame(
+            identity=identity,
+            kind=kind,
+            team=team,
+            body=body,
+            audience=audience,
+            issued_at=now,
+            agent=agent,
+            authority=authority,
+            lifetime_seconds=lifetime_seconds,
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
+        copy_frame = self._build_copy_frame(
+            identity=identity,
+            kind=kind,
+            team=team,
+            body=body,
+            primary_audience=audience,
+            issued_at=now,
+            agent=agent,
+            authority=copy_authority if copy_authority is not None else authority,
+            lifetime_seconds=lifetime_seconds,
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
+        effective_expiry, auth_expiry = _effective_expiry(primary, copy_frame)
+        task_id, root_task_id = _extract_task_ids(body)
+        stored = self._repo.enqueue(
+            NewDurableOutboxEntry(
+                message_id=primary.message_id,
+                owner_scope=self.owner_scope,
+                team_id=team,
+                kind=kind,
+                task_id=task_id,
+                root_task_id=root_task_id,
+                correlation=dict(correlation or {}),
+                primary_subject=primary.subject,
+                primary_headers=primary.headers,
+                primary_frame_text=primary.frame_text,
+                primary_idempotency_key=primary.idempotency_key,
+                created_at_utc=now,
+                expires_at_utc=primary.expires_at_utc,
+                authority_expires_at_utc=auth_expiry,
+                effective_expires_at_utc=effective_expiry,
+                copy_message_id=None if copy_frame is None else copy_frame.message_id,
+                copy_subject=None if copy_frame is None else copy_frame.subject,
+                copy_headers=None if copy_frame is None else copy_frame.headers,
+                copy_frame_text=None if copy_frame is None else copy_frame.frame_text,
+                copy_idempotency_key=None if copy_frame is None else copy_frame.idempotency_key,
+            )
+        )
+        self._wakeup.set()
+        return stored
+
+    def _build_copy_frame(
+        self,
+        *,
+        identity: HostIdentity,
+        kind: str,
+        team: str,
+        body: Mapping[str, Any],
+        primary_audience: Mapping[str, Any],
+        issued_at: datetime,
+        agent: Optional[str],
+        authority: Optional[Mapping[str, Any]],
+        lifetime_seconds: Optional[int],
+        traceparent: Optional[str],
+        tracestate: Optional[str],
+    ) -> Optional[SignedDurableFrame]:
+        spec = KINDS[kind]
+        if not spec.copies or str(primary_audience.get("target")) in spec.copies:
+            return None
+        if len(spec.copies) != 1 or spec.copies[0] != "team_services":
+            raise DurableOutboxError(f"Unsupported copy_to targets {spec.copies!r} for kind {kind!r}")
+        copy_audience = {
+            "installation": str(primary_audience.get("installation", identity.installation)),
+            "team": team,
+            "target": "team_services",
+            "id": team,
+        }
+        return sign_durable_frame(
+            identity=identity,
+            kind=kind,
+            team=team,
+            body=body,
+            audience=copy_audience,
+            issued_at=issued_at,
+            agent=agent,
+            authority=authority,
+            lifetime_seconds=lifetime_seconds,
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
+
+    async def enqueue_and_publish(
+        self,
+        *,
+        kind: str,
+        team: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        copy_authority: Optional[Mapping[str, Any]] = None,
+        lifetime_seconds: Optional[int] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        traceparent: Optional[str] = None,
+        tracestate: Optional[str] = None,
+    ) -> PublishAttemptResult:
+        """Persist a signed durable entry and attempt immediate publication (retries scheduled on failure)."""
+
+        entry = self.enqueue(
+            kind=kind,
+            team=team,
+            body=body,
+            audience=audience,
+            agent=agent,
+            authority=authority,
+            copy_authority=copy_authority,
+            lifetime_seconds=lifetime_seconds,
+            correlation=correlation,
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
+        return await self.publish_entry(entry.message_id)
+
+    async def publish_entry(self, message_id: str) -> PublishAttemptResult:
+        """Attempt to publish one persisted outbox entry (copy first, then primary), unchanged."""
+
+        entry = self._repo.get(message_id)
+        if entry is None:
+            raise DurableOutboxError(f"Outbox entry {message_id!r} was not found")
+        if entry.status == STATUS_PUBLISHED:
+            return PublishAttemptResult(entry=entry, status=STATUS_PUBLISHED, published=True)
+        if entry.status == STATUS_EXPIRED:
+            if entry.failure_reported_at_utc is None:
+                entry = await self._report_expired(entry)
+            return PublishAttemptResult(entry=entry, status=STATUS_EXPIRED, expired=True, reason=REASON_EXPIRED)
+        if message_id in self._in_flight:
+            return PublishAttemptResult(entry=entry, status=entry.status)
+
+        self._in_flight.add(message_id)
+        try:
+            return await self._publish_loaded(entry)
+        finally:
+            self._in_flight.discard(message_id)
+
+    async def _publish_loaded(self, entry: DurableOutboxEntry) -> PublishAttemptResult:
+        now = self._clock()
+        if now >= entry.effective_expires_at_utc:
+            return await self._expire_entry(entry, now)
+
+        if entry.copy_pending:
+            assert entry.copy_subject is not None and entry.copy_headers is not None and entry.copy_frame_bytes is not None
+            copy_error = await self._send_saved_frame(
+                entry=entry,
+                subject=entry.copy_subject,
+                payload=entry.copy_frame_bytes,
+                headers=entry.copy_headers,
+                is_copy=True,
+            )
+            if copy_error is not None:
+                return copy_error
+            updated = self._repo.mark_copy_published(entry.message_id, published_at_utc=self._clock())
+            if updated is not None:
+                entry = updated
+
+        now = self._clock()
+        if now >= entry.effective_expires_at_utc:
+            return await self._expire_entry(entry, now)
+
+        primary_error = await self._send_saved_frame(
+            entry=entry,
+            subject=entry.primary_subject,
+            payload=entry.primary_frame_bytes,
+            headers=entry.primary_headers,
+            is_copy=False,
+        )
+        if primary_error is not None:
+            return primary_error
+
+        published_entry = self._repo.mark_published(entry.message_id, published_at_utc=self._clock()) or entry
+        return PublishAttemptResult(entry=published_entry, status=STATUS_PUBLISHED, published=True)
+
+    async def _send_saved_frame(
+        self,
+        *,
+        entry: DurableOutboxEntry,
+        subject: str,
+        payload: bytes,
+        headers: Mapping[str, str],
+        is_copy: bool,
+    ) -> Optional[PublishAttemptResult]:
+        try:
+            await before_send()
+            await self._js.publish(
+                subject,
+                payload,
+                headers=dict(headers),
+                timeout=self._publish_timeout_seconds,
+            )
+            return None
+        except Exception as exc:
+            reason = _classify_publish_error(exc)
+            if reason is None:
+                raise
+            return self._record_deferred(entry=entry, subject=subject, reason=reason, error=exc, is_copy=is_copy)
+
+    def _record_deferred(
+        self,
+        *,
+        entry: DurableOutboxEntry,
+        subject: str,
+        reason: str,
+        error: Exception,
+        is_copy: bool,
+    ) -> PublishAttemptResult:
+        now = self._clock()
+        attempt = entry.attempt_count + 1
+        delay = backoff_seconds_for_attempt(attempt)
+        next_at = now + timedelta(seconds=delay)
+        stream = stream_name_for_subject(subject, partitions=self._partitions)
+        should_log = attempt <= len(OUTBOX_BACKOFF_SECONDS) or reason != entry.last_logged_reason
+        if should_log:
+            self._logger.warning(
+                "Deferred protocol 1 durable outbox publish; will retry saved frame unchanged. "
+                "event=protocol1_outbox_publish_deferred reason=%s message_id=%s kind=%s task_id=%s "
+                "stream=%s subject=%s copy=%s attempt=%d retry_in_seconds=%.1f error=%s",
+                reason,
+                entry.message_id,
+                entry.kind,
+                entry.task_id or "-",
+                stream,
+                subject,
+                "true" if is_copy else "false",
+                attempt,
+                delay,
+                error,
+            )
+        updated = self._repo.schedule_retry(
+            entry.message_id,
+            attempt_count=attempt,
+            next_attempt_at_utc=next_at,
+            error_code=reason,
+            error_message=str(error),
+            logged_reason=reason,
+            updated_at_utc=now,
+        )
+        return PublishAttemptResult(
+            entry=updated or entry,
+            status=STATUS_RETRY_SCHEDULED,
+            reason=reason,
+        )
+
+    async def _expire_entry(self, entry: DurableOutboxEntry, now: datetime) -> PublishAttemptResult:
+        token_expired = (
+            entry.authority_expires_at_utc is not None and now >= entry.authority_expires_at_utc
+        )
+        why = (
+            "Authority token expired before JetStream accepted the saved frame."
+            if token_expired
+            else "Frame expired before JetStream accepted the saved frame."
+        )
+        stream = stream_name_for_subject(
+            entry.copy_subject if entry.copy_pending and entry.copy_subject else entry.primary_subject,
+            partitions=self._partitions,
+        )
+        expired_entry = self._repo.mark_expired(entry.message_id, expired_at_utc=now, reason=why) or entry
+        self._logger.error(
+            "Protocol 1 durable outbox entry expired unsent; frame was not re-signed. "
+            "event=protocol1_outbox_expired message_id=%s kind=%s task_id=%s stream=%s "
+            "copy_published=%s token_expired=%s attempts=%d",
+            expired_entry.message_id,
+            expired_entry.kind,
+            expired_entry.task_id or "-",
+            stream,
+            "true" if expired_entry.copy_published_at_utc is not None else "false",
+            "true" if token_expired else "false",
+            expired_entry.attempt_count,
+        )
+        reported_entry = await self._report_expired(expired_entry)
+        return PublishAttemptResult(
+            entry=reported_entry,
+            status=STATUS_EXPIRED,
+            expired=True,
+            reason=REASON_EXPIRED,
+        )
+
+    async def _report_expired(self, entry: DurableOutboxEntry) -> DurableOutboxEntry:
+        if self._on_expired is None:
+            return entry
+        try:
+            outcome = self._on_expired(entry)
+            if inspect.isawaitable(outcome):
+                await outcome
+        except Exception:
+            self._logger.exception(
+                "Failed to report expired protocol 1 outbox entry; will retry reporting on next drain. "
+                "event=protocol1_outbox_expiry_report_failed message_id=%s kind=%s task_id=%s",
+                entry.message_id,
+                entry.kind,
+                entry.task_id or "-",
+            )
+            return entry
+        return self._repo.mark_failure_reported(entry.message_id, reported_at_utc=self._clock()) or entry
+
+    async def drain_once(self, *, limit: int = 100) -> int:
+        """Process due unsent entries and any unreported expired entries; returns count handled."""
+
+        handled = 0
+        now = self._clock()
+        for entry in self._repo.list_due(self.owner_scope, now_utc=now, limit=limit):
+            if entry.message_id in self._in_flight:
+                continue
+            await self.publish_entry(entry.message_id)
+            handled += 1
+        for expired in self._repo.list_unreported_expired(self.owner_scope, limit=limit):
+            if expired.message_id in self._in_flight:
+                continue
+            await self._report_expired(expired)
+            handled += 1
+        return handled
+
+    async def run_drainer(
+        self,
+        stop: asyncio.Event,
+        *,
+        poll_interval_seconds: float = DEFAULT_DRAIN_POLL_SECONDS,
+        batch_limit: int = 100,
+    ) -> None:
+        """Continuously drain due outbox entries until ``stop`` is set; transient errors never stop the loop."""
+
+        while not stop.is_set():
+            self._wakeup.clear()
+            try:
+                await self.drain_once(limit=batch_limit)
+            except Exception:
+                self._logger.exception(
+                    "Protocol 1 durable outbox drain iteration failed; continuing. "
+                    "event=protocol1_outbox_drain_error owner_scope=%s",
+                    self.owner_scope,
+                )
+            if stop.is_set():
+                break
+            stop_wait = asyncio.create_task(stop.wait())
+            wake_wait = asyncio.create_task(self._wakeup.wait())
+            try:
+                await asyncio.wait(
+                    (stop_wait, wake_wait),
+                    timeout=poll_interval_seconds,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for task in (stop_wait, wake_wait):
+                    if not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
+
+
+__all__ = [
+    "DEFAULT_DRAIN_POLL_SECONDS",
+    "DEFAULT_PUBLISH_TIMEOUT_SECONDS",
+    "DurableFrameTooLarge",
+    "DurableHeadersTooLarge",
+    "DurableOutboxError",
+    "ExpiredCallback",
+    "JS_ERR_STREAM_FULL",
+    "MAX_TRACESTATE_CHARS",
+    "OUTBOX_BACKOFF_SECONDS",
+    "Protocol1DurableOutbox",
+    "PublishAttemptResult",
+    "REASON_EXPIRED",
+    "REASON_STREAM_FULL",
+    "REASON_TRANSPORT_ERROR",
+    "SignedDurableFrame",
+    "backoff_seconds_for_attempt",
+    "durable_headers",
+    "nats_header_block_bytes",
+    "sign_durable_frame",
+    "stream_name_for_subject",
+]

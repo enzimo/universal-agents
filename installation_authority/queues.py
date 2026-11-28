@@ -69,10 +69,12 @@ from custom_messages.wire.queues import (
     QueueStream,
     agent_consumers,
     consumer_agent,
+    consumer_edge,
     delivery_advisory_consumers,
     delivery_advisory_max_bytes,
     delivery_advisory_stream_config,
     edge_consumer,
+    edge_stream_name,
     object_store_stream_config,
     object_store_streams,
     queue_stream_config,
@@ -320,25 +322,38 @@ class QueueTopology:
             await self._apply(change, pending=pending)
             pending -= change.reserve
         for team in teams:
-            advisory = (
-                delivery_advisory_consumers(self._transport, team, self.partitions)
-                if "delivery_advisories" in self._transport
-                else ()
-            )
-            edges = tuple(
-                edge_consumer(self._transport, team, edge)
-                for edge in sorted(set((edges_by_team or {}).get(team, ())))
-            )
-            for consumer in (*team_consumers(self._transport, team), *advisory, *edges):
-                try:
-                    await self._ensure_consumer(consumer)
-                except _SERVER_ERRORS as error:
-                    raise self._server_refusal(f"create or update consumer {consumer.name} of stream {consumer.stream}",
-                                               error, after=_MADE_SO_FAR_STAY) from None
+            await self._ensure_team_consumers(team, edges_by_team=edges_by_team)
         self._logger.info("Every team's message streams are set up. event=protocol1_queue_streams_ready teams=%s "
                           "created=%s updated=%s", ",".join(teams),
                           sum(change.current is None for change in changes),
                           sum(change.current is not None for change in changes))
+
+    async def _ensure_team_consumers(
+        self,
+        team: str,
+        *,
+        edges_by_team: Optional[Mapping[str, Iterable[str]]] = None,
+    ) -> None:
+        advisory = (
+            delivery_advisory_consumers(self._transport, team, self.partitions)
+            if "delivery_advisories" in self._transport
+            else ()
+        )
+        edges = tuple(
+            edge_consumer(self._transport, team, edge)
+            for edge in sorted(set((edges_by_team or {}).get(team, ())))
+        )
+        for consumer in (*team_consumers(self._transport, team), *advisory, *edges):
+            try:
+                await self._ensure_consumer(consumer)
+            except _SERVER_ERRORS as error:
+                raise self._server_refusal(
+                    f"create or update consumer {consumer.name} of stream {consumer.stream}",
+                    error,
+                    after=_MADE_SO_FAR_STAY,
+                ) from None
+        if edges_by_team is not None:
+            await self._reconcile_edge_consumers(team, set(edges_by_team.get(team, ())))
 
     # -- reading what is there ------------------------------------------------------------------
 
@@ -562,6 +577,105 @@ class QueueTopology:
 
         for edge in sorted(set(edges)):
             await self._ensure_consumer(edge_consumer(self._transport, team, edge))
+
+    async def _reconcile_edge_consumers(self, team: str, declared_edges: set[str]) -> None:
+        """Warn on any undeclared ``edge~`` consumer on ``UA1_EDGE_WORK_{team}`` and delete it once empty (C12)."""
+
+        stream_name = edge_stream_name(self._transport, team)
+        undeclared = await self._list_undeclared_edge_consumers(stream_name, team, declared_edges)
+        for name, edge, pending, ack_pending, filter_subject in undeclared:
+            await self._reconcile_one_edge_consumer(stream_name, team, name, edge, pending, ack_pending, filter_subject)
+
+    async def _list_undeclared_edge_consumers(
+        self, stream_name: str, team: str, declared_edges: set[str]
+    ) -> list[tuple[str, str, int, int, str]]:
+        offset = 0
+        undeclared: list[tuple[str, str, int, int, str]] = []
+        while True:
+            page = await self._list_consumers_page(stream_name, offset)
+            for info in page:
+                parsed = self._undeclared_edge_entry(team, declared_edges, info)
+                if parsed is not None:
+                    undeclared.append(parsed)
+            if len(page) < CONSUMER_LIST_PAGE:
+                return undeclared
+            offset += len(page)
+
+    async def _list_consumers_page(self, stream_name: str, offset: int) -> list[Any]:
+        try:
+            return list(await self._js.consumers_info(stream_name, offset=offset))
+        except _SERVER_ERRORS as error:
+            raise self._server_refusal(
+                f"list consumers of stream {stream_name}", error, after=_MADE_SO_FAR_STAY
+            ) from None
+
+    def _undeclared_edge_entry(
+        self, team: str, declared_edges: set[str], info: Any
+    ) -> Optional[tuple[str, str, int, int, str]]:
+        name = str(getattr(info, "name", "") or "")
+        edge = consumer_edge(self._transport, team, name)
+        if edge is None or edge in declared_edges:
+            return None
+        pending = int(getattr(info, "num_pending", 0) or 0)
+        ack_pending = int(getattr(info, "num_ack_pending", 0) or 0)
+        cfg = getattr(info, "config", None)
+        filter_subject = str(getattr(cfg, "filter_subject", "") or "") or str(
+            edge_consumer(self._transport, team, edge).config["filter_subject"]
+        )
+        return (name, edge, pending, ack_pending, filter_subject)
+
+    async def _reconcile_one_edge_consumer(
+        self,
+        stream_name: str,
+        team: str,
+        name: str,
+        edge: str,
+        pending: int,
+        ack_pending: int,
+        filter_subject: str,
+    ) -> None:
+        try:
+            held = await self._js.stream_info(stream_name, subjects_filter=filter_subject)
+            stored = sum((held.state.subjects or {}).values())
+        except _SERVER_ERRORS as error:
+            raise self._server_refusal(
+                f"inspect undeclared edge consumer {name} on stream {stream_name}",
+                error,
+                after=_MADE_SO_FAR_STAY,
+            ) from None
+        if pending or ack_pending or stored:
+            self._logger.warning(
+                "An undeclared edge consumer still holds messages and was kept until it drains. "
+                "event=protocol1_undeclared_edge_consumer_retained stream=%s consumer=%s team=%s edge=%s "
+                "pending=%d ack_pending=%d stored=%d",
+                stream_name,
+                name,
+                team,
+                edge,
+                pending,
+                ack_pending,
+                stored,
+            )
+            return
+        try:
+            await self._js.delete_consumer(stream_name, name)
+        except NotFoundError:
+            pass
+        except _SERVER_ERRORS as error:
+            raise self._server_refusal(
+                f"delete undeclared edge consumer {name} of stream {stream_name}",
+                error,
+                after=_MADE_SO_FAR_STAY,
+            ) from None
+        self._logger.warning(
+            "Deleted an undeclared edge consumer that held no messages. "
+            "event=protocol1_undeclared_edge_consumer_deleted stream=%s consumer=%s team=%s edge=%s "
+            "pending=0 ack_pending=0 stored=0",
+            stream_name,
+            name,
+            team,
+            edge,
+        )
 
     async def agent_backlog(self, team: str, agent: str) -> AgentBacklog:
         """What the agent's two queues hold; a consumer that does not exist holds nothing of its own."""

@@ -29,6 +29,9 @@ DELEGATED_TASKS_WRITE_LOCK_KEY = 7_302_211_555
 # Protocol 1 UA1_BLOBS ownership index and pending-delete queue
 # (storage.blob_index_repository).
 BLOB_INDEX_WRITE_LOCK_KEY = 7_302_211_556
+# Protocol 1 durable outbox entries and retry scheduling
+# (storage.protocol1_durable_repository).
+PROTOCOL1_OUTBOX_WRITE_LOCK_KEY = 7_302_211_557
 
 
 def ensure_storage_parent_dir(path: Optional[str]) -> None:
