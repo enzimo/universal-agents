@@ -62,7 +62,11 @@ from custom_tools.providers import access as access_tools
 from custom_tools.workspace_scope import current_workspace_scope
 from runtime_settings.instance_layout import InstanceLayout
 from storage.config import resolve_storage_settings
-from tests.broker_access_support import context_signer
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_task_token,
+    use_broker_authority_verifier,
+)
 from tests.task_work_support import set_agent_ref
 from tests.test_workspace_scope_policy import TEAM
 from tests.test_workspace_scope_policy import layout as _scope_layout
@@ -100,7 +104,7 @@ def _make_agent(
     task_id: str = "task-1",
     agent_id: str | None = None,
 ) -> SimpleNamespace:
-    context = signed_context or context_signer().issue(team_id=TEAM, person_id=person, person_roles=roles)
+    context = signed_context or signed_task_token(person, team_id=TEAM, roles=roles)
     meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=person, task_context=context))
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(layout.root / "manager.db")}})
     task_manager = SimpleNamespace(
@@ -286,10 +290,9 @@ def test_operator_cli_block_folder_on_file_path_refuses_file_read_until_unblocke
     from assistant_gateway.bootstrap import seed_default_gateway_user
     from assistant_gateway.config import GatewayInstanceConfig
     from assistant_gateway.store import GatewayStateStore
-    from tests.broker_access_support import context_verify_keys
 
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
-    access_runtime._runtime_access.cache_clear()
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     try:
         root = tmp_path / "instance"
         config = GatewayInstanceConfig.create(
@@ -329,7 +332,7 @@ def test_operator_cli_block_folder_on_file_path_refuses_file_read_until_unblocke
         )
         assert "Blocked " in out
 
-        context = context_signer().issue(team_id="team_cli", person_id="alice", person_roles=("member",))
+        context = signed_task_token("alice", team_id="team_cli", roles=("member",))
         meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id="alice", task_context=context))
         task_manager = SimpleNamespace(
             current_task_id="task-cli",
@@ -367,7 +370,7 @@ def test_operator_cli_block_folder_on_file_path_refuses_file_read_until_unblocke
         assert "secret-payroll" in _text(restored)
     finally:
         set_agent_ref(None)
-        access_runtime._runtime_access.cache_clear()
+        forget_task_context_keys()
 
 
 # -- C01: Worker hand-on, person-side block, and blocks_on normalization -----
@@ -535,8 +538,8 @@ def test_restrict_access_on_file_path_isolates_to_its_request_even_with_warm_cac
     public.write_text("open-public\n", encoding="utf-8")
 
     # Two separate requests for Alice (distinct signed context_ids -> distinct principal.work_id).
-    req_first = context_signer().issue(team_id=TEAM, person_id="alice", person_roles=("member",))
-    req_second = context_signer().issue(team_id=TEAM, person_id="alice", person_roles=("member",))
+    req_first = signed_task_token("alice", team_id=TEAM, roles=("member",))
+    req_second = signed_task_token("alice", team_id=TEAM, roles=("member",))
 
     lead_first = _make_agent(
         layout, "alice", agent_type="TeamArchitect", lead=True, signed_context=req_first, task_id="task-lead-1"
@@ -926,8 +929,8 @@ def test_kept_answers_are_keyed_by_work_id_with_one_agent_and_task_id(
     finance_dir = layout.team_dir / "finance"
     finance_dir.mkdir(parents=True, exist_ok=True)
     (finance_dir / "payroll.csv").write_text("restricted-payroll\n", encoding="utf-8")
-    req_first = context_signer().issue(team_id=TEAM, person_id="alice", person_roles=("member",))
-    req_second = context_signer().issue(team_id=TEAM, person_id="alice", person_roles=("member",))
+    req_first = signed_task_token("alice", team_id=TEAM, roles=("member",))
+    req_second = signed_task_token("alice", team_id=TEAM, roles=("member",))
     lead_first = _make_agent(
         layout, "alice", agent_type="TeamArchitect", lead=True, signed_context=req_first, task_id="task-lead-1"
     )

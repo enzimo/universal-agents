@@ -66,7 +66,11 @@ from runtime_settings.tool_presentation_contract import (
 )
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
-from tests.broker_access_support import context_signer, context_verify_keys
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_task_token,
+    use_broker_authority_verifier,
+)
 from tests.task_work_support import bind_task, set_agent_ref
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -114,8 +118,9 @@ class _TurnDecision(BaseModel):
 
 
 @pytest.fixture
-def storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
+def storage(tmp_path: Path):
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     access_runtime._runtime_access.cache_clear()
     yield resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
     access_runtime._runtime_access.cache_clear()
@@ -131,7 +136,7 @@ def _make_ua_agent(
     tools: list[Any] | None = None,
     tool_filter: dict[str, Any] | None = None,
 ) -> SimpleNamespace:
-    signed = context_signer().issue(team_id=TEAM, person_id=OWNER.person_id, person_roles=OWNER.roles)
+    signed = signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-1")
     meta = SimpleNamespace(gateway_context=SimpleNamespace(task_context=signed), conversation_id="conv-1")
     task_manager = SimpleNamespace(
         storage_settings=storage,
@@ -151,7 +156,7 @@ def _make_ua_agent(
         authorization_config={"enabled": enabled, "cedar_binary_path": str(BINARY)},
         task_manager=task_manager,
         instance_root=None,
-        work_id=signed.context.context_id,
+        work_id=signed.bound_to.request_id,
         tool_filter={"tool_presentation": mode, **(tool_filter or {})},
         default_tools=(),
         tools=list(ALL_PROVIDER_TOOLS) if tools is None else list(tools),
@@ -1308,7 +1313,7 @@ def test_c09_call_tool_wait_pauses_resumes_once_and_records_wait_in_ledger(
 
     mgr = TaskManager(storage_settings=storage)
     mgr.set_owner_identity("agent-WebResearchAgent", "WebResearchAgent", TEAM, "WebResearchAgent")
-    signed = context_signer().issue(team_id=TEAM, person_id=OWNER.person_id, person_roles=OWNER.roles)
+    signed = signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-wait-1")
     meta = MessageMeta(conversation_id="conv-wait", gateway_context=GatewayContext(task_context=signed))
     assert mgr.add_task(
         Task(task_id="task-wait-1", task_type=MessageMetaType.REQUEST, problem_statement="wait for deploy"),

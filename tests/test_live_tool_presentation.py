@@ -222,14 +222,19 @@ def team_lead(tmp_path: Path, monkeypatch, model_id: str, presentation: str, ski
     from custom_agents.model_keys import ModelKeys
     from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
     from custom_agents.strands_team import AGENT_TYPE_MAP, create_strands_agent
-    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
-    from tests.broker_access_support import context_signer, context_verify_keys
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
     from tests.task_work_support import bind_task, set_agent_ref
 
     base, values = _settings()
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     access_runtime._runtime_access.cache_clear()
     model = build_strands_model(
         StrandsModelFactoryConfig(
@@ -252,10 +257,13 @@ def team_lead(tmp_path: Path, monkeypatch, model_id: str, presentation: str, ski
     with patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=model):
         agent = create_strands_agent(config)
     set_agent_ref(agent)
-    meta = MessageMeta(conversation_id="conv-live")
-    meta.gateway_context = type("Gateway", (), {})()
-    meta.gateway_context.task_context = context_signer().issue(
-        team_id="team_live", person_id="usr_live_owner", person_roles=("owner",)
+    meta = MessageMeta(
+        conversation_id="conv-live",
+        gateway_context=GatewayContext(
+            task_context=signed_task_token(
+                "usr_live_owner", team_id="team_live", roles=("owner",), root_task_id="task-live"
+            )
+        ),
     )
     # The task's owner is the signed person, as the gateway admits it, so the change ledger records the
     # request and its writes (a team memory fact) are accepted (storage.change_ledger).

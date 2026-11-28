@@ -890,7 +890,7 @@ def test_c09_direct_index_call_wait_pauses_resumes_once_and_records_wait_in_ledg
     from custom_messages.contracts.routing_v1 import GatewayContext
     from runtime_settings.timed_waits import TimedWaitLimits
     from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX_AND_SCRIPTS
-    from tests.broker_access_support import context_signer
+    from tests.broker_access_support import signed_task_token
     from tests.test_call_tool import OWNER, TEAM, ScriptedStepsModel, _make_ua_agent, _result_text, _tool_results_by_step
 
     base_time = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
@@ -899,7 +899,7 @@ def test_c09_direct_index_call_wait_pauses_resumes_once_and_records_wait_in_ledg
 
     mgr = TaskManager(storage_settings=storage)
     mgr.set_owner_identity("agent-WebResearchAgent", "WebResearchAgent", TEAM, "WebResearchAgent")
-    signed = context_signer().issue(team_id=TEAM, person_id=OWNER.person_id, person_roles=OWNER.roles)
+    signed = signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-direct-wait-1")
     meta = MessageMeta(conversation_id="conv-direct-wait", gateway_context=GatewayContext(task_context=signed))
     assert mgr.add_task(
         Task(task_id="task-direct-wait-1", task_type=MessageMetaType.REQUEST, problem_statement="wait directly"),

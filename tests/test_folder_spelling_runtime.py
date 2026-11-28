@@ -52,7 +52,7 @@ from id_generation import new_id
 from runtime_settings.instance_layout import InstanceLayout
 from secure_tool_broker.task_files import TaskFileRejected, TaskFileStage
 from storage.config import resolve_storage_settings
-from tests.broker_access_support import context_signer
+from tests.broker_access_support import signed_task_token
 from tests.data_folder_support import store_data_folder
 from tests.folder_spelling_support import CountingPosixFS, SimulatedFS, install_simulated_fs
 from tests.task_work_support import set_agent_ref
@@ -91,7 +91,7 @@ def _make_agent(
     agent_type: str = "WebResearchAgent",
     task_id: str = "task-1",
 ) -> SimpleNamespace:
-    context = context_signer().issue(team_id=TEAM, person_id=person, person_roles=roles)
+    context = signed_task_token(person, team_id=TEAM, roles=roles)
     meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=person, task_context=context))
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(layout.root / "manager.db")}})
     task_manager = SimpleNamespace(
