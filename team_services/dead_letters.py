@@ -58,9 +58,14 @@ from custom_messages.wire.encoding import b64url
 from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, INSTALLATION_SCOPE
 from custom_messages.wire.models import RuntimeId
-from custom_messages.wire.queues import edge_from_work_subject, edge_subjects_filter
+from custom_messages.wire.queues import (
+    edge_from_work_subject,
+    edge_stream_name,
+    edge_subjects_filter,
+)
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.transport_codec import encode_envelope
+from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.dead_letters import (
     DEFAULT_NEAR_EXPIRY_MARGIN_SECONDS,
     PEER_REVOCATIONS_NAK_DELAY_SECONDS,
@@ -692,7 +697,11 @@ class DeadLetterService:
 
         partition_count = int(getattr(live.trust.store, "partition_count", DEFAULT_PARTITION_COUNT))
         parts = tuple(f"UA1_PART_{self._team_id}~{idx}" for idx in range(partition_count))
-        return (*parts, f"UA1_POOL_WORK_{self._team_id}", f"UA1_EDGE_WORK_{self._team_id}")
+        return (
+            *parts,
+            f"UA1_POOL_WORK_{self._team_id}",
+            edge_stream_name(contract_transport(), self._team_id),
+        )
 
     # -- lifecycle hooks -----------------------------------------------------------------------
 
@@ -1883,7 +1892,7 @@ class DeadLetterService:
     async def _check_orphaned_edge_messages(self, nc: Any, *, now: datetime) -> int:
         """Warn and notify administrators when ``UA1_EDGE_WORK_<team>`` holds messages for an edge with no consumer (C18)."""
 
-        edge_stream = f"UA1_EDGE_WORK_{self._team_id}"
+        edge_stream = edge_stream_name(contract_transport(), self._team_id)
         try:
             result = await stream_subject_counts(
                 nc,

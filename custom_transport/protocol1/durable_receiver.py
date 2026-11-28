@@ -46,10 +46,11 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Final, Literal, Optional
+from typing import Any, Awaitable, Callable, Final, Literal, Mapping, Optional
 
 from custom_messages.wire.frame import Receiver, ReplayLookup, VerifiedFrame
 from custom_messages.wire.partitions import signed_subject_of
+from custom_messages.wire.queues import QueueConsumer
 from custom_messages.wire.refusals import FrameRefused
 from custom_transport.base import FetchPolicy
 from custom_transport.nats_pull import (
@@ -71,7 +72,11 @@ from custom_transport.protocol1.dead_letters import (
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.live import LiveHost
 from custom_transport.send_barrier import before_send
-from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -134,15 +139,46 @@ class DeliveryRefused(Exception):
 
 @dataclass(frozen=True)
 class DurableConsumerSpec:
-    """Authority-owned durable consumer bound by ``Protocol1DurableReceiver``."""
+    """Authority-owned durable consumer bound by ``Protocol1DurableReceiver`` (C21).
+
+    Construct via :meth:`from_queue_consumer` from ``custom_messages.wire.queues``
+    (``edge_consumer``, ``agent_consumers``, ``team_consumers``) so stream name, consumer
+    name, ``max_deliver``, and ``ack_wait_seconds`` stay aligned with ``transport.yaml``.
+    """
 
     name: str
     stream: str
     consumer: str
-    max_deliver: int = 20
-    ack_wait_seconds: float = 60.0
+    max_deliver: int
+    ack_wait_seconds: float
     policy: FetchPolicy = FetchPolicy.CONTINUOUS
     ready: Optional[Callable[[], bool]] = None
+
+    @classmethod
+    def from_queue_consumer(
+        cls,
+        queue_consumer: QueueConsumer,
+        *,
+        name: Optional[str] = None,
+        policy: FetchPolicy = FetchPolicy.CONTINUOUS,
+        ready: Optional[Callable[[], bool]] = None,
+    ) -> "DurableConsumerSpec":
+        """Build a consumer spec from a contract-derived ``QueueConsumer``."""
+
+        config = queue_consumer.config
+        if "max_deliver" not in config or "ack_wait" not in config:
+            raise ValueError(
+                f"QueueConsumer {queue_consumer.name!r} is missing contract max_deliver or ack_wait"
+            )
+        return cls(
+            name=name or queue_consumer.name,
+            stream=queue_consumer.stream,
+            consumer=queue_consumer.name,
+            max_deliver=int(config["max_deliver"]),
+            ack_wait_seconds=float(config["ack_wait"]),
+            policy=policy,
+            ready=ready,
+        )
 
     @property
     def durable_name(self) -> str:
@@ -166,7 +202,7 @@ class DurableDelivery:
     arrived_on: str
 
 
-DurableHandler = Callable[[DurableDelivery], Awaitable[Optional[ReplayStatus]]]
+DurableHandler = Callable[[DurableDelivery], Awaitable[ReplayStatus]]
 
 
 def _stored_at_utc(message: Any, *, fallback: datetime) -> datetime:
@@ -186,14 +222,36 @@ def _dlq_reason_for_refusal(refused: FrameRefused) -> str:
     return "malformed"
 
 
+def _reply_edge_from_frame(verified: VerifiedFrame) -> Optional[str]:
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        return None
+    work = body.get("work")
+    if not isinstance(work, Mapping):
+        return None
+    reply_to = work.get("reply_to")
+    if not isinstance(reply_to, Mapping):
+        return None
+    if reply_to.get("target") != "edge":
+        return None
+    edge_id = reply_to.get("id")
+    return edge_id if isinstance(edge_id, str) and edge_id else None
+
+
 def _delivery_refused_audience(
     verified: VerifiedFrame,
     *,
     receiver: Receiver,
-    sender_roles: tuple[str, ...],
     reply_edge: Optional[str],
 ) -> dict[str, str]:
-    """Resolve the ``delivery.refused`` audience back to the sender (README "Routing")."""
+    """Resolve the ``delivery.refused`` audience back to the refused frame's sender (README "Replies", C19).
+
+    - Agent sender (``verified.frame.issuer.agent``): back to that agent.
+    - Outside agent adapter (sender certificate role ``edge_adapter``) with a known reply edge:
+      back to that edge route.
+    - Any other host without an agent (gateway, scheduler, team services, or edge_adapter without
+      a known reply edge): to ``team_services``, which records it and tells the person.
+    """
 
     installation = verified.frame.issuer.installation
     team = receiver.team
@@ -205,12 +263,14 @@ def _delivery_refused_audience(
             "target": "agent",
             "id": issuer_agent,
         }
-    if reply_edge and any(role in {"lead_host", "team_services"} for role in sender_roles):
+    sender_roles = verified.certificate.roles if verified.certificate is not None else frozenset()
+    resolved_edge = reply_edge or _reply_edge_from_frame(verified)
+    if resolved_edge and "edge_adapter" in sender_roles:
         return {
             "installation": installation,
             "team": team,
             "target": "edge",
-            "id": reply_edge,
+            "id": resolved_edge,
         }
     return {
         "installation": installation,
@@ -243,9 +303,8 @@ class Protocol1DurableReceiver:
         js: Any,
         live: LiveHost,
         receiver: Receiver,
-        receiver_scope: str,
         handler: DurableHandler,
-        replay_lookup: ReplayLookup,
+        replay_ledger: Protocol1ReplayLedger,
         dead_letter_setter: DeadLetterSetter,
         hold_tracker: Optional[DeadLetterHoldTracker] = None,
         outbox: Optional[Protocol1DurableOutbox] = None,
@@ -255,15 +314,14 @@ class Protocol1DurableReceiver:
         wpi_interval_seconds: Optional[float] = None,
         logger: logging.Logger = _LOGGER,
     ) -> None:
-        if not receiver_scope or not receiver_scope.strip():
-            raise ValueError("receiver_scope must be a non-empty string")
         self.spec = spec
         self._js = js
         self._live = live
         self._receiver = receiver
-        self._receiver_scope = receiver_scope
+        self._replay_ledger = replay_ledger
+        self._receiver_scope = replay_ledger.receiver_scope
         self._handler = handler
-        self._replay_lookup = replay_lookup
+        self._replay_lookup: ReplayLookup = replay_ledger.lookup
         self._setter = dead_letter_setter
         self._hold_tracker = hold_tracker or DeadLetterHoldTracker(dead_letter_setter)
         self._outbox = outbox
@@ -463,6 +521,20 @@ class Protocol1DurableReceiver:
             with contextlib.suppress(asyncio.CancelledError):
                 await wpi_task
 
+        if not isinstance(status, ReplayStatus):
+            self._logger.error(
+                "Protocol 1 durable handler returned %s instead of ReplayStatus; treating as handler error. "
+                "event=protocol1_durable_handler_invalid_status consumer=%s kind=%s message_id=%s",
+                type(status).__name__,
+                self.spec.consumer,
+                delivery.verified.frame.kind,
+                delivery.verified.frame.message_id,
+            )
+            raise TypeError(
+                f"Protocol 1 durable handler for {delivery.verified.frame.kind} "
+                f"(message_id={delivery.verified.frame.message_id}) must return ReplayStatus, "
+                f"got {type(status).__name__}"
+            )
         if status is ReplayStatus.CONFLICT:
             conflict = FrameRefused("replayed", "replay digest conflict on admission", at="/message_id")
             await self._handle_frame_refused(
@@ -511,7 +583,6 @@ class Protocol1DurableReceiver:
             audience = _delivery_refused_audience(
                 verified,
                 receiver=self._receiver,
-                sender_roles=tuple(self._live.identity.certificate.roles),
                 reply_edge=refused.reply_edge,
             )
             body = _delivery_refused_body(verified, refused)
@@ -523,6 +594,15 @@ class Protocol1DurableReceiver:
                 audience=audience,
                 agent=agent,
             )
+        refusal_status = self._replay_ledger.record_standalone(delivery.admission)
+        if refusal_status is ReplayStatus.CONFLICT:
+            conflict = FrameRefused("replayed", "replay digest conflict on delivery refusal", at="/message_id")
+            await self._handle_frame_refused(
+                delivery.message,
+                raw_bytes=bytes(delivery.message.data),
+                refused=conflict,
+            )
+            return
         await before_send()
         await delivery.message.ack()
 

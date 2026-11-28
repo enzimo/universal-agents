@@ -29,7 +29,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from custom_messages.wire.frame import ReplayKey, VerifiedFrame
 from custom_transport.protocol1.replay import accepted_until
@@ -220,6 +220,25 @@ def record_replay(
     return ReplayStatus.CONFLICT
 
 
+def admit_once(
+    conn: Any,
+    dialect: SqlDialect,
+    admission: ReplayAdmission,
+    apply: Callable[[Any], Any],
+) -> ReplayStatus:
+    """Record ``admission`` first and run ``apply(conn)`` only when the frame is ``NEW`` (C20).
+
+    Executes on ``conn`` inside the caller's open write transaction without committing or
+    rolling back. If ``record_replay`` returns ``DUPLICATE`` or ``CONFLICT``, ``apply`` is
+    never called, preventing duplicate side effects on redelivery.
+    """
+
+    status = record_replay(conn, dialect, admission)
+    if status is ReplayStatus.NEW:
+        apply(conn)
+    return status
+
+
 def prune_replay_ledger(
     conn: Any,
     dialect: SqlDialect,
@@ -305,6 +324,7 @@ __all__ = [
     "Protocol1ReplayLedger",
     "ReplayAdmission",
     "ReplayStatus",
+    "admit_once",
     "ensure_replay_ledger_table",
     "lookup_replay",
     "prune_replay_ledger",

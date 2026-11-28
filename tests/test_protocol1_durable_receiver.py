@@ -40,10 +40,12 @@ from nats.js.errors import APIError, NotFoundError
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import HEADER_KIND, Receiver, sign_authority_token
 from custom_messages.wire.partitions import agent_partition, arrival_subject
+from custom_messages.wire.queues import QueueConsumer, agent_consumers, edge_consumer, team_consumers
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import TrustStore
 from custom_transport.base import FetchPolicy
 from custom_transport.nats_pull import UNHANDLED_RETURN_DELAY_SECONDS
+from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.dead_letters import (
     PEER_REVOCATIONS_NAK_DELAY_SECONDS,
     DeadLetterSetter,
@@ -69,6 +71,7 @@ from storage.protocol1_replay_ledger import (
     Protocol1ReplayLedger,
     ReplayAdmission,
     ReplayStatus,
+    admit_once,
     ensure_replay_ledger_table,
     lookup_replay,
     prune_replay_ledger,
@@ -168,12 +171,19 @@ class _FakePullSubscription:
 class _BindOnlyFakeJetStream:
     """Fake JetStream that fails loudly if a bind-only receiver ever tries to create/alter consumers."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, per_consumer: bool = False) -> None:
         self.queue: asyncio.Queue[Any] = asyncio.Queue()
+        self._per_consumer = per_consumer
+        self.queues: dict[str, asyncio.Queue[Any]] = {}
         self.bind_calls: list[tuple[str, str]] = []
         self.forbidden_calls: list[str] = []
         self.published: list[tuple[str, bytes, dict[str, str]]] = []
         self.subscriptions: list[_FakePullSubscription] = []
+
+    def queue_for(self, durable: str) -> asyncio.Queue[Any]:
+        if not self._per_consumer:
+            return self.queue
+        return self.queues.setdefault(durable, asyncio.Queue())
 
     async def add_consumer(self, *args: Any, **kwargs: Any) -> Any:
         self.forbidden_calls.append("add_consumer")
@@ -189,7 +199,7 @@ class _BindOnlyFakeJetStream:
 
     async def pull_subscribe_bind(self, *, durable: str, stream: str) -> _FakePullSubscription:
         self.bind_calls.append((stream, durable))
-        sub = _FakePullSubscription(self.queue)
+        sub = _FakePullSubscription(self.queue_for(durable))
         self.subscriptions.append(sub)
         return sub
 
@@ -401,20 +411,19 @@ def test_c04_bind_only_pull_ready_gating_partition_suffix_and_rebind_never_creat
         return ledger.record_standalone(delivery.admission)
 
     part = agent_partition(TEAM, "lead", 8)
+    inbox_qc = next(qc for qc in agent_consumers(contract_transport(), TEAM, "lead", 8) if qc.name == "agent~lead")
     receiver = Protocol1DurableReceiver(
-        spec=DurableConsumerSpec(
+        spec=DurableConsumerSpec.from_queue_consumer(
+            inbox_qc,
             name=f"p1:agent:{TEAM}:lead",
-            stream=f"UA1_PART_{TEAM}~{part}",
-            consumer="agent~lead",
             policy=FetchPolicy.CONTINUOUS,
             ready=lambda: is_ready["flag"],
         ),
         js=js,
         live=lead_live,
         receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead"),
-        receiver_scope=f"lead:{TEAM}",
         handler=handler,
-        replay_lookup=ledger.lookup,
+        replay_ledger=ledger,
         dead_letter_setter=setter,
     )
 
@@ -509,18 +518,14 @@ def test_revocations_not_current_pauses_or_naks_without_set_aside(tmp_path: Path
     js = _BindOnlyFakeJetStream()
     setter = DeadLetterSetter(lead_live)
 
+    control_qc = next(qc for qc in agent_consumers(contract_transport(), TEAM, "lead", 8) if qc.name == "control~lead")
     receiver = Protocol1DurableReceiver(
-        spec=DurableConsumerSpec(
-            name=f"p1:control:{TEAM}:lead",
-            stream=f"UA1_PART_{TEAM}~0",
-            consumer="control~lead",
-        ),
+        spec=DurableConsumerSpec.from_queue_consumer(control_qc, name=f"p1:control:{TEAM}:lead"),
         js=js,
         live=lead_live,
         receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead"),
-        receiver_scope=f"lead:{TEAM}",
         handler=lambda _d: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
-        replay_lookup=ledger.lookup,
+        replay_ledger=ledger,
         dead_letter_setter=setter,
         pause_on_revocations_seconds=3.5,
     )
@@ -588,14 +593,14 @@ def test_dlq_full_holds_with_wpi_and_long_handler_extends_wpi_heartbeat(tmp_path
             name=f"p1:edge:{TEAM}:web",
             stream=f"UA1_EDGE_WORK_{TEAM}",
             consumer=f"edge~{TEAM}~web",
+            max_deliver=20,
             ack_wait_seconds=1.0,
         ),
         js=js,
         live=gw_live,
         receiver=Receiver(INSTALLATION, TEAM, "edge", "web", "gateway-1"),
-        receiver_scope=f"gateway:{TEAM}",
         handler=slow_handler,
-        replay_lookup=ledger.lookup,
+        replay_ledger=ledger,
         dead_letter_setter=setter,
         wpi_interval_seconds=0.03,
     )
@@ -683,13 +688,13 @@ def test_delivery_refused_enqueues_signed_refusal_and_handler_errors_are_contain
             stream=f"UA1_EDGE_WORK_{TEAM}",
             consumer=f"edge~{TEAM}~web",
             max_deliver=3,
+            ack_wait_seconds=60.0,
         ),
         js=js,
         live=gw_live,
         receiver=Receiver(INSTALLATION, TEAM, "edge", "web", "gateway-1"),
-        receiver_scope=f"gateway:{TEAM}",
         handler=handler,
-        replay_lookup=ledger.lookup,
+        replay_ledger=ledger,
         dead_letter_setter=setter,
         outbox=outbox,
     )
@@ -764,6 +769,607 @@ def test_delivery_refused_enqueues_signed_refusal_and_handler_errors_are_contain
         asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("sender_case", "reply_edge", "expected_target", "expected_id", "expected_subject_tail"),
+    [
+        ("agent", "web", "agent", "lead", "work.control.lead"),
+        ("gateway", "web", "team_services", TEAM, "work.team"),
+        ("scheduler", "web", "team_services", TEAM, "work.team"),
+        ("team_services", "web", "team_services", TEAM, "work.team"),
+        ("edge_adapter", "outside1", "edge", "outside1", "work.edge.outside1"),
+        ("edge_adapter", None, "team_services", TEAM, "work.team"),
+    ],
+)
+def test_c19_delivery_refused_audience_follows_sender_not_receiver(
+    tmp_path: Path,
+    sender_case: str,
+    reply_edge: Optional[str],
+    expected_target: str,
+    expected_id: str,
+    expected_subject_tail: str,
+) -> None:
+    """C19: delivery.refused routes from the refused frame's sender (agent -> agent; edge_adapter + edge -> edge; else team_services)."""
+
+    clock = _FakeClock()
+    _trust, gw_id, lead_id, _nc, gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c19.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    js = _BindOnlyFakeJetStream()
+
+    if sender_case in {"gateway", "scheduler", "team_services", "edge_adapter"}:
+        # Lead host refuses a frame sent by a host without an agent (gateway, scheduler, team_services, or edge_adapter).
+        # Per README "Sender": edge_adapter speaks for outside agents and reaches only the lead or team_services.
+        refusing_live = lead_live
+        refusing_id = lead_id
+        refusing_receiver = Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead")
+        part = agent_partition(TEAM, "lead", 8)
+        inbox_qc = next(qc for qc in agent_consumers(contract_transport(), TEAM, "lead", 8) if qc.name == "agent~lead")
+        spec = DurableConsumerSpec.from_queue_consumer(inbox_qc, name=f"p1:agent:{TEAM}:lead")
+        ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+        if sender_case == "gateway":
+            body = _load_example_body("task.request", "for-person.json")
+            authority = _signed_root_authority(gw_id, root_task_id=body["work"]["root_task_id"], issued_at=clock.now)
+            signed = sign_durable_frame(
+                identity=gw_id,
+                kind="task.request",
+                team=TEAM,
+                body=body,
+                audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+                issued_at=clock.now,
+                authority=authority,
+            )
+        elif sender_case == "scheduler":
+            sched_id = example_identity("scheduler-1", "test-scheduler-key-1", 1)
+            body = _load_example_body("task.request", "scheduled-run.json")
+            signed = sign_durable_frame(
+                identity=sched_id,
+                kind="task.request",
+                team=TEAM,
+                body=body,
+                audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+                issued_at=clock.now,
+            )
+        elif sender_case == "team_services":
+            ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+            body = _load_example_body("task.request", "reassigned-by-team-services.json")
+            signed = sign_durable_frame(
+                identity=ts_id,
+                kind="task.request",
+                team=TEAM,
+                body=body,
+                audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+                issued_at=clock.now,
+            )
+        else:
+            edge_id = example_identity("edge-adapter-1", "test-edge-key-1", 1)
+            body = _load_example_body("task.result", "completed.json")
+            signed = sign_durable_frame(
+                identity=edge_id,
+                kind="task.result",
+                team=TEAM,
+                body=body,
+                audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+                issued_at=clock.now,
+            )
+        arrived_subject = arrival_subject(signed.subject, count=8)
+        stream_name = f"UA1_PART_{TEAM}~{part}"
+    else:
+        # Gateway refuses a frame sent by an agent.
+        refusing_live = gw_live
+        refusing_id = gw_id
+        refusing_receiver = Receiver(INSTALLATION, TEAM, "edge", "web", "gateway-1")
+        spec = DurableConsumerSpec.from_queue_consumer(
+            edge_consumer(contract_transport(), TEAM, "web"), name=f"p1:edge:{TEAM}:web"
+        )
+        ledger = Protocol1ReplayLedger(settings, receiver_scope=f"gateway:{TEAM}")
+        body = _load_example_body("person.notify", "agent.json")
+        signed = sign_durable_frame(
+            identity=lead_id,
+            kind="person.notify",
+            team=TEAM,
+            body=body,
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+            issued_at=clock.now,
+            agent="lead",
+        )
+        arrived_subject = signed.subject
+        stream_name = spec.stream
+
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"refuser:{TEAM}:{refusing_id.runtime}",
+        identity_provider=lambda: refusing_id,
+        clock=clock,
+    )
+
+    async def refusing_handler(_delivery: DurableDelivery) -> ReplayStatus:
+        raise DeliveryRefused("task_unknown", task_id="task_refused_1", reply_edge=reply_edge)
+
+    receiver = Protocol1DurableReceiver(
+        spec=spec,
+        js=js,
+        live=refusing_live,
+        receiver=refusing_receiver,
+        handler=refusing_handler,
+        replay_ledger=ledger,
+        dead_letter_setter=DeadLetterSetter(refusing_live),
+        outbox=outbox,
+    )
+    msg = _FakeJetStreamMsg(
+        subject=arrived_subject,
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=stream_name,
+        seq=1,
+        timestamp=clock.now,
+    )
+    asyncio.run(receiver._handle_message(msg))
+    assert msg.ack_calls == 1
+    assert len(js.published) == 1
+    ref_subject, ref_bytes, ref_headers = js.published[0]
+    assert ref_headers[HEADER_KIND] == "delivery.refused"
+    assert ref_subject == f"ua.v1.{TEAM}.{refusing_id.runtime}.{expected_subject_tail}"
+    ref_doc = json.loads(ref_bytes.decode("utf-8"))
+    assert ref_doc["audience"] == {
+        "installation": INSTALLATION,
+        "team": TEAM,
+        "target": expected_target,
+        "id": expected_id,
+    }
+
+
+def test_c20_admit_once_invalid_handler_return_and_delivery_refused_replay(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C20: admit_once guards apply; non-ReplayStatus naks (never acks); DeliveryRefused records replay to prevent duplicate refusals."""
+
+    clock = _FakeClock()
+    _trust, gw_id, lead_id, _nc, gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock)
+    db_path = tmp_path / "c20.db"
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    ledger = Protocol1ReplayLedger(settings, receiver_scope=f"gateway:{TEAM}")
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    js = _BindOnlyFakeJetStream()
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"gateway:{TEAM}:gateway-1",
+        identity_provider=lambda: gw_id,
+        clock=clock,
+    )
+
+    # 1. Direct admit_once unit check: runs apply on NEW, skips apply on DUPLICATE and CONFLICT.
+    apply_calls: list[str] = []
+    with connect_sqlite(str(db_path), row_factory=sqlite3.Row) as conn:
+        conn.begin_write()
+        ensure_replay_ledger_table(conn, SQLITE)
+        conn.execute("CREATE TABLE c20_items (id TEXT PRIMARY KEY)")
+        conn.commit()
+
+    ad = ReplayAdmission(
+        receiver_scope=f"gateway:{TEAM}",
+        installation=INSTALLATION,
+        runtime="lead-host-1",
+        membership_epoch=3,
+        message_id="019a0000-0000-7000-8000-000000000c20",
+        kind="person.notify",
+        frame_digest="D" * 43,
+        idempotency_key="person.notify:c20",
+        admitted_at_utc=clock.now,
+        keep_until_utc=clock.now + timedelta(days=1),
+    )
+    with connect_sqlite(str(db_path), row_factory=sqlite3.Row) as conn:
+        conn.begin_write()
+        assert (
+            admit_once(
+                conn,
+                SQLITE,
+                ad,
+                lambda c: (apply_calls.append("new"), c.execute("INSERT INTO c20_items (id) VALUES (?)", ("i1",))),
+            )
+            is ReplayStatus.NEW
+        )
+        assert (
+            admit_once(conn, SQLITE, ad, lambda _c: apply_calls.append("dup-should-not-run"))
+            is ReplayStatus.DUPLICATE
+        )
+        conflict_ad = ReplayAdmission(**{**ad.__dict__, "frame_digest": "E" * 43})
+        assert (
+            admit_once(conn, SQLITE, conflict_ad, lambda _c: apply_calls.append("conflict-should-not-run"))
+            is ReplayStatus.CONFLICT
+        )
+        conn.commit()
+    assert apply_calls == ["new"]
+
+    # 2. Handler returning None must log ERROR with message_id and nak via PullRunner, never ack.
+    mode = {"action": "none"}
+    handler_calls: list[str] = []
+
+    async def handler(delivery: DurableDelivery) -> ReplayStatus:
+        handler_calls.append(delivery.verified.frame.message_id)
+        if mode["action"] == "none":
+            return None  # type: ignore[return-value]
+        if mode["action"] == "refuse":
+            raise DeliveryRefused("task_unknown", task_id="task_dup_refuse")
+        return ledger.record_standalone(delivery.admission)
+
+    receiver = Protocol1DurableReceiver(
+        spec=DurableConsumerSpec.from_queue_consumer(
+            edge_consumer(contract_transport(), TEAM, "web"), name=f"p1:edge:{TEAM}:web"
+        ),
+        js=js,
+        live=gw_live,
+        receiver=Receiver(INSTALLATION, TEAM, "edge", "web", "gateway-1"),
+        handler=handler,
+        replay_ledger=ledger,
+        dead_letter_setter=DeadLetterSetter(gw_live),
+        outbox=outbox,
+    )
+
+    notify_body = _load_example_body("person.notify", "agent.json")
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"}
+    signed_none = sign_durable_frame(
+        identity=lead_id, kind="person.notify", team=TEAM, body=notify_body, audience=audience, issued_at=clock.now, agent="lead"
+    )
+    signed_refuse = sign_durable_frame(
+        identity=lead_id, kind="person.notify", team=TEAM, body=notify_body, audience=audience, issued_at=clock.now, agent="lead"
+    )
+
+    async def scenario() -> None:
+        await receiver.start()
+
+        msg_none = _FakeJetStreamMsg(
+            subject=signed_none.subject,
+            data=signed_none.frame_bytes,
+            headers=signed_none.headers,
+            stream=f"UA1_EDGE_WORK_{TEAM}",
+            seq=1,
+            timestamp=clock.now,
+        )
+        await js.queue.put(msg_none)
+        await _wait_until(lambda: msg_none.nak_calls == [UNHANDLED_RETURN_DELAY_SECONDS])
+        assert msg_none.ack_calls == 0
+
+        # 3. DeliveryRefused records the frame in replay ledger; redelivery hits duplicate fast path with no second refusal.
+        mode["action"] = "refuse"
+        msg_ref1 = _FakeJetStreamMsg(
+            subject=signed_refuse.subject,
+            data=signed_refuse.frame_bytes,
+            headers=signed_refuse.headers,
+            stream=f"UA1_EDGE_WORK_{TEAM}",
+            seq=2,
+            timestamp=clock.now,
+        )
+        await js.queue.put(msg_ref1)
+        await _wait_until(lambda: msg_ref1.ack_calls == 1)
+        assert len(js.published) == 1
+
+        # Simulate lost ack -> JetStream redelivers the same frame.
+        msg_ref2 = _FakeJetStreamMsg(
+            subject=signed_refuse.subject,
+            data=signed_refuse.frame_bytes,
+            headers=signed_refuse.headers,
+            stream=f"UA1_EDGE_WORK_{TEAM}",
+            seq=2,
+            num_delivered=2,
+            timestamp=clock.now,
+        )
+        await js.queue.put(msg_ref2)
+        await _wait_until(lambda: msg_ref2.ack_calls == 1)
+        assert len(js.published) == 1, "redelivery after DeliveryRefused must not emit a second delivery.refused"
+        assert handler_calls.count(signed_refuse.message_id) == 1
+
+        await receiver.stop()
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(scenario())
+    assert any(
+        "protocol1_durable_handler_invalid_status" in rec.message and signed_none.message_id in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_c20_receiver_commit_failure_after_ledger_write_admits_once_on_redelivery(tmp_path: Path) -> None:
+    """C20: receiver-level commit failure after ledger + domain write rolls back; redelivery admits once."""
+
+    clock = _FakeClock()
+    _trust, gw_id, _lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    db_path = tmp_path / "c20_commit_fail.db"
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+    with connect_sqlite(str(db_path), row_factory=sqlite3.Row) as conn:
+        conn.begin_write()
+        conn.execute("CREATE TABLE domain_tasks (task_id TEXT PRIMARY KEY)")
+        conn.commit()
+
+    js = _BindOnlyFakeJetStream()
+    state = {"fail_commit_once": True, "handler_runs": 0}
+
+    async def transactional_handler(delivery: DurableDelivery) -> ReplayStatus:
+        state["handler_runs"] += 1
+        task_id = str(delivery.verified.raw["body"]["task_id"])
+        with connect_sqlite(str(db_path), row_factory=sqlite3.Row) as conn:
+            conn.begin_write()
+            try:
+                status = admit_once(
+                    conn,
+                    SQLITE,
+                    delivery.admission,
+                    lambda c: c.execute("INSERT INTO domain_tasks (task_id) VALUES (?)", (task_id,)),
+                )
+                if state["fail_commit_once"]:
+                    state["fail_commit_once"] = False
+                    raise RuntimeError("simulated commit failure after ledger write")
+                conn.commit()
+                return status
+            except Exception:
+                conn.rollback()
+                raise
+
+    part = agent_partition(TEAM, "lead", 8)
+    inbox_qc = next(qc for qc in agent_consumers(contract_transport(), TEAM, "lead", 8) if qc.name == "agent~lead")
+    receiver = Protocol1DurableReceiver(
+        spec=DurableConsumerSpec.from_queue_consumer(inbox_qc, name=f"p1:agent:{TEAM}:lead"),
+        js=js,
+        live=lead_live,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead"),
+        handler=transactional_handler,
+        replay_ledger=ledger,
+        dead_letter_setter=DeadLetterSetter(lead_live),
+    )
+
+    body = _load_example_body("task.request", "for-person.json")
+    authority = _signed_root_authority(gw_id, root_task_id=body["work"]["root_task_id"], issued_at=clock.now)
+    signed = sign_durable_frame(
+        identity=gw_id,
+        kind="task.request",
+        team=TEAM,
+        body=body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        issued_at=clock.now,
+        authority=authority,
+    )
+    arrived = arrival_subject(signed.subject, count=8)
+
+    async def scenario() -> None:
+        await receiver.start()
+
+        # Delivery 1: ledger + domain written, then commit fails and rolls back -> delayed nak, 0 rows persisted.
+        msg1 = _FakeJetStreamMsg(
+            subject=arrived,
+            data=signed.frame_bytes,
+            headers=signed.headers,
+            stream=f"UA1_PART_{TEAM}~{part}",
+            seq=1,
+            num_delivered=1,
+            timestamp=clock.now,
+        )
+        await js.queue.put(msg1)
+        await _wait_until(lambda: msg1.nak_calls == [UNHANDLED_RETURN_DELAY_SECONDS])
+        assert msg1.ack_calls == 0
+
+        with connect_sqlite(str(db_path), row_factory=sqlite3.Row) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM domain_tasks").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM protocol1_replay_ledger").fetchone()[0] == 0
+
+        # Delivery 2: redelivered through receiver -> commits cleanly and acks -> 1 domain row, 1 replay row.
+        msg2 = _FakeJetStreamMsg(
+            subject=arrived,
+            data=signed.frame_bytes,
+            headers=signed.headers,
+            stream=f"UA1_PART_{TEAM}~{part}",
+            seq=1,
+            num_delivered=2,
+            timestamp=clock.now,
+        )
+        await js.queue.put(msg2)
+        await _wait_until(lambda: msg2.ack_calls == 1)
+
+        with connect_sqlite(str(db_path), row_factory=sqlite3.Row) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM domain_tasks").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM protocol1_replay_ledger").fetchone()[0] == 1
+
+        # Delivery 3: redelivered again (e.g. lost ack) -> duplicate fast path acks without re-running handler.
+        msg3 = _FakeJetStreamMsg(
+            subject=arrived,
+            data=signed.frame_bytes,
+            headers=signed.headers,
+            stream=f"UA1_PART_{TEAM}~{part}",
+            seq=1,
+            num_delivered=3,
+            timestamp=clock.now,
+        )
+        await js.queue.put(msg3)
+        await _wait_until(lambda: msg3.ack_calls == 1)
+        assert state["handler_runs"] == 2
+
+        await receiver.stop()
+
+    asyncio.run(scenario())
+
+
+def test_c21_durable_consumer_spec_from_queue_consumer_reads_contract_limits() -> None:
+    """C21: DurableConsumerSpec.from_queue_consumer pulls stream, name, max_deliver, and ack_wait from transport.json."""
+
+    transport = contract_transport()
+    edge_qc = edge_consumer(transport, TEAM, "web")
+    edge_spec = DurableConsumerSpec.from_queue_consumer(edge_qc)
+    assert edge_spec.stream == f"UA1_EDGE_WORK_{TEAM}"
+    assert edge_spec.consumer == f"edge~{TEAM}~web"
+    assert edge_spec.max_deliver == int(transport["consumers"]["edge"]["max_deliveries"])
+    assert edge_spec.ack_wait_seconds == float(transport["consumers"]["edge"]["ack_wait_seconds"])
+
+    for qc in agent_consumers(transport, TEAM, "lead", 8):
+        spec = DurableConsumerSpec.from_queue_consumer(qc)
+        assert spec.stream == qc.stream
+        assert spec.consumer == qc.name
+        assert spec.max_deliver == int(qc.config["max_deliver"])
+        assert spec.ack_wait_seconds == float(qc.config["ack_wait"])
+
+    team_qc = next(qc for qc in team_consumers(transport, TEAM) if qc.name == f"team~{TEAM}")
+    team_spec = DurableConsumerSpec.from_queue_consumer(team_qc)
+    assert team_spec.stream == f"UA1_TEAM_WORK_{TEAM}"
+    assert team_spec.max_deliver == int(transport["consumers"]["team_services"]["max_deliveries"])
+    assert team_spec.ack_wait_seconds == float(transport["consumers"]["team_services"]["ack_wait_seconds"])
+
+    with pytest.raises(ValueError, match="missing contract max_deliver or ack_wait"):
+        DurableConsumerSpec.from_queue_consumer(QueueConsumer("S", {"name": "c"}))
+
+
+def test_c22_full_agent_keeps_reading_control_queue_and_isolates_revocations_pause(tmp_path: Path) -> None:
+    """C22: while inbox ready() is False (or paused on revocations), control~<agent> keeps admitting."""
+
+    clock = _FakeClock()
+    _trust, gw_id, _lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c22.db")))
+    ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+    js = _BindOnlyFakeJetStream(per_consumer=True)
+    setter = DeadLetterSetter(lead_live)
+
+    inbox_ready = {"flag": False}
+    inbox_admitted: list[str] = []
+    control_admitted: list[str] = []
+
+    async def inbox_handler(delivery: DurableDelivery) -> ReplayStatus:
+        inbox_admitted.append(delivery.verified.frame.message_id)
+        return ledger.record_standalone(delivery.admission)
+
+    async def control_handler(delivery: DurableDelivery) -> ReplayStatus:
+        control_admitted.append(delivery.verified.frame.message_id)
+        return ledger.record_standalone(delivery.admission)
+
+    consumers_by_name = {qc.name: qc for qc in agent_consumers(contract_transport(), TEAM, "lead", 8)}
+    part = agent_partition(TEAM, "lead", 8)
+    agent_receiver = Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead")
+
+    inbox_receiver = Protocol1DurableReceiver(
+        spec=DurableConsumerSpec.from_queue_consumer(
+            consumers_by_name["agent~lead"],
+            name=f"p1:agent:{TEAM}:lead",
+            policy=FetchPolicy.CONTINUOUS,
+            ready=lambda: inbox_ready["flag"],
+        ),
+        js=js,
+        live=lead_live,
+        receiver=agent_receiver,
+        handler=inbox_handler,
+        replay_ledger=ledger,
+        dead_letter_setter=setter,
+        pause_on_revocations_seconds=30.0,
+    )
+    control_receiver = Protocol1DurableReceiver(
+        spec=DurableConsumerSpec.from_queue_consumer(
+            consumers_by_name["control~lead"],
+            name=f"p1:control:{TEAM}:lead",
+            policy=FetchPolicy.CONTINUOUS,
+            ready=None,
+        ),
+        js=js,
+        live=lead_live,
+        receiver=agent_receiver,
+        handler=control_handler,
+        replay_ledger=ledger,
+        dead_letter_setter=setter,
+        pause_on_revocations_seconds=30.0,
+    )
+
+    req_body = _load_example_body("task.request", "for-person.json")
+    authority = _signed_root_authority(gw_id, root_task_id=req_body["work"]["root_task_id"], issued_at=clock.now)
+    signed_req = sign_durable_frame(
+        identity=gw_id,
+        kind="task.request",
+        team=TEAM,
+        body=req_body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        issued_at=clock.now,
+        authority=authority,
+    )
+    stop_body = _load_example_body("task.stop", "from-team-services.json")
+    signed_stop1 = sign_durable_frame(
+        identity=ts_id,
+        kind="task.stop",
+        team=TEAM,
+        body=stop_body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        issued_at=clock.now,
+    )
+    signed_stop2 = sign_durable_frame(
+        identity=ts_id,
+        kind="task.stop",
+        team=TEAM,
+        body={**stop_body, "stop_id": "stop_4"},
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        issued_at=clock.now,
+    )
+
+    async def scenario() -> None:
+        await inbox_receiver.start()
+        await control_receiver.start()
+
+        # 1. Agent inbox is full (ready=False): inbox returns message via nak while control queue admits & acks.
+        inbox_msg = _FakeJetStreamMsg(
+            subject=arrival_subject(signed_req.subject, count=8),
+            data=signed_req.frame_bytes,
+            headers=signed_req.headers,
+            stream=f"UA1_PART_{TEAM}~{part}",
+            seq=1,
+            timestamp=clock.now,
+        )
+        ctrl_msg1 = _FakeJetStreamMsg(
+            subject=arrival_subject(signed_stop1.subject, count=8),
+            data=signed_stop1.frame_bytes,
+            headers=signed_stop1.headers,
+            stream=f"UA1_PART_{TEAM}~{part}",
+            seq=2,
+            timestamp=clock.now,
+        )
+        await js.queue_for("agent~lead").put(inbox_msg)
+        await js.queue_for("control~lead").put(ctrl_msg1)
+        await _wait_until(lambda: len(inbox_msg.nak_calls) == 1 and ctrl_msg1.ack_calls == 1)
+        assert inbox_admitted == []
+        assert control_admitted == [signed_stop1.message_id]
+
+        # 2. Trigger revocations_not_current pause on inbox_receiver: ONLY inbox_receiver pauses; control keeps pulling.
+        inbox_ready["flag"] = True
+        assert inbox_receiver._is_ready() is True
+        paused_msg = _FakeJetStreamMsg(
+            subject=arrival_subject(signed_req.subject, count=8),
+            data=signed_req.frame_bytes,
+            headers=signed_req.headers,
+            stream=f"UA1_PART_{TEAM}~{part}",
+            seq=3,
+            timestamp=clock.now,
+        )
+        await inbox_receiver._handle_frame_refused(
+            paused_msg,
+            raw_bytes=signed_req.frame_bytes,
+            refused=FrameRefused("revocations_not_current", "stale own revocations", at="/issuer"),
+        )
+        assert inbox_receiver._is_ready() is False
+        assert control_receiver._is_ready() is True
+
+        ctrl_msg2 = _FakeJetStreamMsg(
+            subject=arrival_subject(signed_stop2.subject, count=8),
+            data=signed_stop2.frame_bytes,
+            headers=signed_stop2.headers,
+            stream=f"UA1_PART_{TEAM}~{part}",
+            seq=4,
+            timestamp=clock.now,
+        )
+        await js.queue_for("control~lead").put(ctrl_msg2)
+        await _wait_until(lambda: ctrl_msg2.ack_calls == 1)
+        assert control_admitted == [signed_stop1.message_id, signed_stop2.message_id]
+        assert inbox_admitted == []
+
+        await inbox_receiver.stop()
+        await control_receiver.stop()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.postgres
 def test_c03_protocol1_replay_ledger_postgres_atomic_rollback() -> None:
     """Verify transactional protocol1_replay_ledger rollback, duplicate, conflict, and prune on real PostgreSQL."""
@@ -812,18 +1418,34 @@ def test_c03_protocol1_replay_ledger_postgres_atomic_rollback() -> None:
             assert lookup_replay(conn, POSTGRES, receiver_scope=f"gateway:{TEAM}", key=admission.replay_key) is None
             assert conn.execute("SELECT COUNT(*) FROM domain_pg_test").fetchone()[0] == 0
 
-        # Commit both atomically, then verify DUPLICATE, CONFLICT, and prune.
+        # Commit both atomically via admit_once, then verify DUPLICATE skips apply, CONFLICT, and prune.
+        pg_apply_calls: list[str] = []
         with connect_postgres(dsn, write_lock_key=PROTOCOL1_OUTBOX_WRITE_LOCK_KEY) as conn:
             conn.begin_write()
-            assert record_replay(conn, POSTGRES, admission) is ReplayStatus.NEW
-            conn.execute("INSERT INTO domain_pg_test (id) VALUES (%s)", ("r1",))
+            assert (
+                admit_once(
+                    conn,
+                    POSTGRES,
+                    admission,
+                    lambda c: (pg_apply_calls.append("new"), c.execute("INSERT INTO domain_pg_test (id) VALUES (%s)", ("r1",))),
+                )
+                is ReplayStatus.NEW
+            )
             conn.commit()
 
         with connect_postgres(dsn, write_lock_key=PROTOCOL1_OUTBOX_WRITE_LOCK_KEY) as conn:
             conn.begin_write()
-            assert record_replay(conn, POSTGRES, admission) is ReplayStatus.DUPLICATE
+            assert (
+                admit_once(conn, POSTGRES, admission, lambda _c: pg_apply_calls.append("dup"))
+                is ReplayStatus.DUPLICATE
+            )
+            assert pg_apply_calls == ["new"]
             conflict = ReplayAdmission(**{**admission.__dict__, "frame_digest": "B" * 43})
-            assert record_replay(conn, POSTGRES, conflict) is ReplayStatus.CONFLICT
+            assert (
+                admit_once(conn, POSTGRES, conflict, lambda _c: pg_apply_calls.append("conflict"))
+                is ReplayStatus.CONFLICT
+            )
+            assert pg_apply_calls == ["new"]
             assert (
                 prune_replay_ledger(
                     conn, POSTGRES, receiver_scope=f"gateway:{TEAM}", now_utc=admission.keep_until_utc + timedelta(seconds=1)
