@@ -9,6 +9,8 @@ readonly DEFAULT_BROKER_PORT="18600"
 readonly DEFAULT_BIND_HOST="127.0.0.1"
 readonly DEFAULT_BRANCH="main"
 readonly DEFAULT_NATS_VERSION="v2.15.3"
+# Sealbox release built for native installs; keep it equal to SEALBOX_GIT_REF in the Dockerfiles.
+readonly DEFAULT_SEALBOX_VERSION="v0.3.0"
 
 mode="docker"
 image="${UA_IMAGE:-$DEFAULT_IMAGE}"
@@ -376,16 +378,16 @@ install_native() {
     if [[ -n "$(git -C "$sealbox_dir" status --porcelain)" ]]; then
       warn "Sealbox checkout has local changes; leaving it unchanged."
     else
-      git -C "$sealbox_dir" fetch --depth 1 origin main
+      git -C "$sealbox_dir" fetch --depth 1 origin "refs/tags/$DEFAULT_SEALBOX_VERSION"
       git -C "$sealbox_dir" checkout --detach FETCH_HEAD
     fi
   elif [[ -e "$sealbox_dir" ]]; then
     die "Sealbox path exists but is not a Git checkout: $sealbox_dir"
   else
     log "Cloning Sealbox for native encrypted credential storage"
-    git clone --depth 1 https://github.com/enzimo/sealbox.git "$sealbox_dir"
+    git clone --depth 1 --branch "$DEFAULT_SEALBOX_VERSION" https://github.com/enzimo/sealbox.git "$sealbox_dir"
   fi
-  log "Building Sealbox CLI and server"
+  log "Building Sealbox $DEFAULT_SEALBOX_VERSION CLI and server"
   cargo build --locked --release --manifest-path "$sealbox_dir/Cargo.toml"
   install -m 755 "$sealbox_dir/target/release/sealbox-cli" "$bin_dir/sealbox-cli"
   install -m 755 "$sealbox_dir/target/release/sealbox-server" "$bin_dir/sealbox-server"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -652,8 +653,15 @@ def test_dockerfiles_use_selectable_credential_cli_installer() -> None:
     assert "ARG INSTALL_CREDENTIAL_CLIS=sealbox" in dockerfile
     assert "ARG INSTALL_CREDENTIAL_CLIS=sealbox" in bundle_dockerfile
     assert "ARG SEALBOX_REPO_URL=https://github.com/enzimo/sealbox.git" in dockerfile
+    sealbox_version = re.search(
+        r'^readonly DEFAULT_SEALBOX_VERSION="(v\d+\.\d+\.\d+)"$',
+        (Path.cwd() / "install.sh").read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    assert sealbox_version is not None
     for content in (dockerfile, bundle_dockerfile):
-        assert "ARG SEALBOX_GIT_REF=main" in content
+        # Images and native installs build the same tagged Sealbox release, never a branch.
+        assert f"ARG SEALBOX_GIT_REF={sealbox_version.group(1)}\n" in content
         assert 'git init "${sealbox_tmp}"' in content
         assert 'git -C "${sealbox_tmp}" remote add origin "${SEALBOX_REPO_URL}"' in content
         assert 'git -C "${sealbox_tmp}" fetch --depth 1 origin "${SEALBOX_GIT_REF}"' in content
@@ -664,6 +672,7 @@ def test_dockerfiles_use_selectable_credential_cli_installer() -> None:
             'sealbox-cli secret delete --help | grep -F "If omitted, all versions are deleted" >/dev/null'
             in content
         )
+        assert "sealbox-cli secret cleanup-expired --help >/dev/null" in content
     for content in (dockerfile, bundle_dockerfile):
         assert "COPY docker/install_credential_clis.sh /usr/local/bin/install_credential_clis.sh" in content
         assert "/usr/local/bin/install_credential_clis.sh" in content
