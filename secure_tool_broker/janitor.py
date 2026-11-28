@@ -74,6 +74,7 @@ from secure_tool_broker.credential_catalog_store import (
     resolve_catalog_db_path,
 )
 from secure_tool_broker.credential_expiry import is_expired, parse_utc_timestamp
+from secure_tool_broker.credential_links import link_matches_scope, tool_display_name
 from secure_tool_broker.redaction import redact_text
 from secure_tool_broker.sealbox_cli import (
     SEALBOX_TIMEOUT_ERROR_CODE,
@@ -149,21 +150,6 @@ def _system_actor(team_id: str) -> SubjectRefV1:
     return SubjectRefV1(kind=SubjectKind.ROLE, id=role_id(team_id, AGENT_ROLE_SYSTEM))
 
 
-def _tool_display_name(gate: Any, tool_id: str) -> str:
-    tool = gate.catalog.tools.get(tool_id) if getattr(gate, "catalog", None) is not None else None
-    return tool.display_name if tool is not None else tool_id
-
-
-def _link_matches_scope(link: AccountLinkV1, scope: CredentialOwnerScope, credential_key: str) -> bool:
-    if link.credential_key != credential_key:
-        return False
-    if scope.scope_kind == "user":
-        return link.owner_kind is LinkOwnerKind.PERSON and link.owner_id == scope.owner_id
-    if scope.scope_kind == "team":
-        return link.owner_kind is LinkOwnerKind.TEAM and link.owner_id == scope.owner_id
-    return False
-
-
 def _expired_link_notice_id(
     team_id: str,
     link: AccountLinkV1,
@@ -182,7 +168,7 @@ def _build_revoked_link_notice(
     now: datetime,
     expires_at: str,
 ) -> AccessNoticeV1:
-    tool_name = _tool_display_name(gate, link.tool_id)
+    tool_name = tool_display_name(gate, link.tool_id)
     command = link_command(link.tool_id, link.owner_kind, purpose=link.purpose)
     if link.owner_kind is LinkOwnerKind.TEAM:
         if link.purpose is LinkPurpose.GATE:
@@ -337,12 +323,12 @@ def revoke_links_for_expired_credential(
     matching_active = [
         link
         for link in all_links
-        if link.status is AccountLinkStatus.ACTIVE and _link_matches_scope(link, scope, credential_key)
+        if link.status is AccountLinkStatus.ACTIVE and link_matches_scope(link, scope, credential_key)
     ]
     matching_retry_notice = [
         link
         for link in all_links
-        if _link_matches_scope(link, scope, credential_key)
+        if link_matches_scope(link, scope, credential_key)
         and _needs_retry_notice_for_system_revoked_link(link, actor=actor, expires_at=expires_at)
     ]
     if not matching_active and not matching_retry_notice:

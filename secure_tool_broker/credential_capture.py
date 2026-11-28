@@ -5,9 +5,12 @@ Implements broker action ``credential.capture_file`` on ``procedure:credentials`
 inside the task person's folders without following symbolic links, stored in
 the person's Sealbox tenant with a required expiry (5 minutes to 90 days) via
 ``credential_catalog.collect_credential``, deleted with an identity check after
-the catalog commit succeeds, and reported to the person with one Inbox notice
-(unless ``security_layer.credential_catalog.notify_on_agent_capture`` is off).
-No secret bytes ever appear in parameters, results, notices, or logs.
+the catalog commit succeeds, and reported to the person with one Inbox notice.
+Routine captures respect ``security_layer.credential_catalog.notify_on_agent_capture``;
+a capture onto a key that one or more of the person's active account links use
+always sends a notice naming the linked tools, the expiry, and how to re-link,
+even when that setting is off. No secret bytes ever appear in parameters,
+results, notices, or logs.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Mapping
@@ -29,6 +33,7 @@ from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessNoticeKind,
     AccessNoticeV1,
+    AccountLinkV1,
 )
 from secure_tool_broker.credential_catalog import (
     CAPTURE_APPROVAL_SOURCE,
@@ -47,12 +52,17 @@ from secure_tool_broker.credential_expiry import (
     format_utc_timestamp,
     validate_capture_expiry,
 )
+from secure_tool_broker.credential_links import (
+    active_links_for_credential,
+    tool_display_name,
+)
 from secure_tool_broker.defaults import (
     credential_max_file_bytes,
     notify_on_agent_capture_enabled,
 )
 from secure_tool_broker.sealbox_cli import safe_key_component
 from secure_tool_broker.task_files import LocatedTaskFile, TaskFileRejected, locate_task_file
+from secure_tools.chat_commands import LINK_COMMAND, link_command
 from secure_tools.providers import ToolContext, ToolResult
 
 if TYPE_CHECKING:
@@ -84,6 +94,9 @@ CAPTURE_TEAM_KEY_REFUSED = "capture_team_key_refused"
 CAPTURE_EXTERNAL_SOURCE_KEY_REFUSED = "capture_external_source_key_refused"
 CAPTURE_PERSON_CREDENTIAL_REFUSED = "capture_person_credential_refused"
 CAPTURE_FIELD_NAME_MISMATCH = "capture_field_name_mismatch"
+CAPTURE_LINKS_CHECK_UNAVAILABLE = "capture_links_check_unavailable"
+
+_LINKED_NOTICE_MAX_NAMED_TOOLS = 10
 
 NOTICE_STATUS_SENT = "sent"
 NOTICE_STATUS_OFF = "off"
@@ -131,6 +144,13 @@ class _ValidatedCaptureParams:
     field_name: str
     expires_at: datetime
     expires_at_iso: str
+
+
+@dataclass
+class _CaptureNoticePlan:
+    replaced: bool = False
+    linked_tools: tuple[str, ...] = ()
+    notice: AccessNoticeV1 | None = None
 
 
 def _refuse(error_code: str, message: str, **extra: Any) -> ToolResult:
@@ -286,23 +306,83 @@ def _validate_params(
     )
 
 
+def _format_linked_capture_summary(
+    access_gate: BrokerAccessGate,
+    *,
+    agent_type: str,
+    validated: _ValidatedCaptureParams,
+    linked_accounts: Sequence[AccountLinkV1],
+    replaced: bool,
+) -> str:
+    """Format the summary for a capture affecting one or more of the person's active account links.
+
+    Person links are always account links with at most one active link per tool
+    (enforced by ``AccountLinkV1`` and ``_one_active_link_per_owner``), so each
+    entry names one tool and uses the person's own ``/link <tool_id>`` form.
+    Naming up to ``_LINKED_NOTICE_MAX_NAMED_TOOLS`` tools keeps the summary well
+    within ``AccessNoticeV1``'s 4000-character limit.
+    """
+
+    verb = "replaced" if replaced else "saved"
+    shown = linked_accounts[:_LINKED_NOTICE_MAX_NAMED_TOOLS]
+    overflow = len(linked_accounts) - len(shown)
+    tool_names = [tool_display_name(access_gate, link.tool_id) for link in shown]
+    commands = [link_command(link.tool_id) for link in shown]
+
+    if len(linked_accounts) == 1:
+        tools_phrase = f"Your linked account for {tool_names[0]} now uses this new value."
+        undo_phrase = f"To undo this, re-link the tool with {commands[0]}."
+    else:
+        names_text = ", ".join(tool_names)
+        commands_text = ", ".join(commands)
+        if overflow > 0:
+            names_text = f"{names_text}, and {overflow} more"
+            commands_text = f"{commands_text}, and {LINK_COMMAND} <tool> for the rest"
+        tools_phrase = f"Your linked accounts for {names_text} now use this new value."
+        undo_phrase = f"To undo this, re-link each tool with {commands_text}."
+
+    expiry_phrase = (
+        f"The new expiry is {format_expiry_label(validated.expires_at)} ({validated.expires_at_iso})."
+        if replaced
+        else f"It is set to be deleted automatically on {format_expiry_label(validated.expires_at)} ({validated.expires_at_iso})."
+    )
+    return (
+        f"{agent_type} {verb} a temporary credential ({validated.display_name}, key {validated.credential_key}) "
+        f"for your account from a task file. {tools_phrase} {expiry_phrase} {undo_phrase}"
+    )
+
+
 def _build_capture_notice(
+    access_gate: BrokerAccessGate,
     *,
     team_id: str,
     person_id: str,
     agent_type: str,
     validated: _ValidatedCaptureParams,
     now: datetime,
+    replaced: bool,
+    linked_accounts: Sequence[AccountLinkV1],
 ) -> AccessNoticeV1:
     """Build the person's Inbox notice (never contains secret values or file content)."""
 
     notice_id = f"credential_captured_{secrets.token_hex(16)}"
-    title = f"{agent_type} saved a temporary credential: {validated.display_name}"
-    summary = (
-        f"{agent_type} saved a temporary credential ({validated.display_name}, key {validated.credential_key}) "
-        f"for your account from a task file. It is set to be deleted automatically on "
-        f"{format_expiry_label(validated.expires_at)} ({validated.expires_at_iso})."
-    )
+    verb = "replaced" if replaced else "saved"
+    if linked_accounts:
+        title = f"{agent_type} {verb} a linked temporary credential: {validated.display_name}"
+        summary = _format_linked_capture_summary(
+            access_gate,
+            agent_type=agent_type,
+            validated=validated,
+            linked_accounts=linked_accounts,
+            replaced=replaced,
+        )
+    else:
+        title = f"{agent_type} {verb} a temporary credential: {validated.display_name}"
+        summary = (
+            f"{agent_type} {verb} a temporary credential ({validated.display_name}, key {validated.credential_key}) "
+            f"for your account from a task file. It is set to be deleted automatically on "
+            f"{format_expiry_label(validated.expires_at)} ({validated.expires_at_iso})."
+        )
     return AccessNoticeV1(
         notice_id=notice_id,
         team_id=team_id,
@@ -477,14 +557,103 @@ def _read_secret_file(
     return secret_value, identity
 
 
-def _make_overwrite_guard(
+def _find_person_links_for_credential(
+    access_gate: BrokerAccessGate,
+    *,
+    team_id: str | None,
+    person_id: str,
+    credential_key: str,
+) -> tuple[AccountLinkV1, ...] | ToolResult:
+    """List the person's active account links pointing at ``credential_key``; fail closed on store errors."""
+
+    if access_gate.links is None or not team_id:
+        LOGGER.warning(
+            "Refusing credential.capture_file because the broker access store is unavailable to check account links. "
+            "event=credential_capture_links_check_unavailable credential_key=%s person_id=%s",
+            credential_key,
+            person_id,
+        )
+        return _refuse(
+            CAPTURE_LINKS_CHECK_UNAVAILABLE,
+            "The broker could not check whether your account links use this credential key because "
+            "the access store is unavailable.",
+            credential_key=credential_key,
+        )
+    try:
+        matched = active_links_for_credential(
+            access_gate.links,
+            team_id,
+            CredentialOwnerScope.user(person_id),
+            credential_key,
+        )
+    except Exception as exc:  # noqa: BLE001 - SQLite, PostgreSQL, or store failures fail closed, not HTTP 500
+        LOGGER.warning(
+            "Refusing credential.capture_file because checking account links failed. "
+            "event=credential_capture_links_check_failed credential_key=%s person_id=%s error=%s",
+            credential_key,
+            person_id,
+            type(exc).__name__,
+        )
+        return _refuse(
+            CAPTURE_LINKS_CHECK_UNAVAILABLE,
+            f"The broker could not check whether your account links use this credential key ({type(exc).__name__}).",
+            credential_key=credential_key,
+        )
+    return tuple(matched)
+
+
+def _check_existing_credential(
+    existing: CatalogCredential | None,
     *,
     credential_key: str,
     field_name: str,
     person_id: str,
+) -> ToolResult | None:
+    if existing is None:
+        return None
+    if credential_has_non_sealbox_source(existing):
+        return _refuse(
+            CAPTURE_EXTERNAL_SOURCE_KEY_REFUSED,
+            f"Credential '{credential_key}' uses an external (non-Sealbox) source and cannot be "
+            "replaced by credential.capture_file.",
+            credential_key=credential_key,
+        )
+    if not is_agent_captured_for_person(existing, person_id):
+        return _refuse(
+            CAPTURE_PERSON_CREDENTIAL_REFUSED,
+            f"Credential '{credential_key}' was not created by agent file capture for this person "
+            "and cannot be replaced by an agent.",
+            credential_key=credential_key,
+        )
+    existing_secret_fields = {
+        name for name, field in existing.fields.items() if field.is_secret()
+    }
+    if existing_secret_fields != {field_name}:
+        return _refuse(
+            CAPTURE_FIELD_NAME_MISMATCH,
+            f"Captured credential '{credential_key}' already uses field_name "
+            f"{sorted(existing_secret_fields)!r}, not {field_name!r}; use the same field_name or a "
+            "different credential_key.",
+            credential_key=credential_key,
+            existing_field_names=sorted(existing_secret_fields),
+            requested_field_name=field_name,
+        )
+    return None
+
+
+def _make_overwrite_guard(
+    *,
+    access_gate: BrokerAccessGate,
+    validated: _ValidatedCaptureParams,
+    person_id: str,
     team_id: str | None,
+    agent_type: str,
+    now: datetime,
+    plan_state: _CaptureNoticePlan,
 ) -> Callable[[CatalogCredential | None], ToolResult | None]:
     team_checked = False
+    credential_key = validated.credential_key
+    field_name = validated.field_name
 
     def _guard(existing: CatalogCredential | None) -> ToolResult | None:
         nonlocal team_checked
@@ -500,35 +669,47 @@ def _make_overwrite_guard(
                     "cannot be created or replaced by credential.capture_file.",
                     credential_key=credential_key,
                 )
-        if existing is None:
-            return None
-        if credential_has_non_sealbox_source(existing):
-            return _refuse(
-                CAPTURE_EXTERNAL_SOURCE_KEY_REFUSED,
-                f"Credential '{credential_key}' uses an external (non-Sealbox) source and cannot be "
-                "replaced by credential.capture_file.",
-                credential_key=credential_key,
-            )
-        if not is_agent_captured_for_person(existing, person_id):
-            return _refuse(
-                CAPTURE_PERSON_CREDENTIAL_REFUSED,
-                f"Credential '{credential_key}' was not created by agent file capture for this person "
-                "and cannot be replaced by an agent.",
-                credential_key=credential_key,
-            )
-        existing_secret_fields = {
-            name for name, field in existing.fields.items() if field.is_secret()
-        }
-        if existing_secret_fields != {field_name}:
-            return _refuse(
-                CAPTURE_FIELD_NAME_MISMATCH,
-                f"Captured credential '{credential_key}' already uses field_name "
-                f"{sorted(existing_secret_fields)!r}, not {field_name!r}; use the same field_name or a "
-                "different credential_key.",
-                credential_key=credential_key,
-                existing_field_names=sorted(existing_secret_fields),
-                requested_field_name=field_name,
-            )
+        existing_refusal = _check_existing_credential(
+            existing,
+            credential_key=credential_key,
+            field_name=field_name,
+            person_id=person_id,
+        )
+        if existing_refusal is not None:
+            return existing_refusal
+
+        # Read the person's active links on both Call 1 (pre-Sealbox-write: refuses before
+        # any secret write if links cannot be read) and Call 2 (post-Sealbox-write,
+        # pre-catalog-commit: narrows the window where a link is created during the Sealbox
+        # write, rolling back the new Sealbox record if the re-read fails; does not close
+        # a link created at the moment of catalog commit because create_link does not take
+        # the catalog lock). Applies to both first captures and replacements.
+        linked_accounts = _find_person_links_for_credential(
+            access_gate,
+            team_id=team_id,
+            person_id=person_id,
+            credential_key=credential_key,
+        )
+        if isinstance(linked_accounts, ToolResult):
+            return linked_accounts
+
+        replaced = existing is not None
+        planned_notice = _plan_capture_notice(
+            access_gate,
+            team_id=team_id or access_gate.team_id,
+            person_id=person_id,
+            agent_type=agent_type,
+            validated=validated,
+            now=now,
+            replaced=replaced,
+            linked_accounts=linked_accounts,
+        )
+        if isinstance(planned_notice, ToolResult):
+            return planned_notice
+
+        plan_state.replaced = replaced
+        plan_state.linked_tools = tuple(link.tool_id for link in linked_accounts)
+        plan_state.notice = planned_notice
         return None
 
     return _guard
@@ -632,22 +813,32 @@ def _deliver_capture_notice(
 def _plan_capture_notice(
     access_gate: BrokerAccessGate,
     *,
+    team_id: str,
     person_id: str,
     agent_type: str,
     validated: _ValidatedCaptureParams,
     now: datetime,
+    replaced: bool,
+    linked_accounts: Sequence[AccountLinkV1],
 ) -> AccessNoticeV1 | ToolResult | None:
-    """Build and validate the Inbox notice pre-write so metadata errors never follow a commit."""
+    """Build and validate the Inbox notice pre-write so metadata errors never follow a commit.
 
-    if not notify_on_agent_capture_enabled():
+    Captures affecting any of the person's active account links always produce a
+    notice, even when ``notify_on_agent_capture`` is off.
+    """
+
+    if not linked_accounts and not notify_on_agent_capture_enabled():
         return None
     try:
         return _build_capture_notice(
-            team_id=access_gate.team_id,
+            access_gate,
+            team_id=team_id,
             person_id=person_id,
             agent_type=agent_type,
             validated=validated,
             now=now,
+            replaced=replaced,
+            linked_accounts=linked_accounts,
         )
     except ValidationError as exc:
         return _refuse(
@@ -658,6 +849,7 @@ def _plan_capture_notice(
 
 
 def _store_captured_secret(
+    access_gate: BrokerAccessGate,
     validated: _ValidatedCaptureParams,
     secret_value: str,
     *,
@@ -665,6 +857,7 @@ def _store_captured_secret(
     team_id: str | None,
     agent_type: str,
     now: datetime,
+    plan_state: _CaptureNoticePlan,
 ) -> ToolResult:
     # Every capture writes to a fresh Sealbox record name so a failed or
     # refused re-capture never mutates the previous record's value or TTL in
@@ -703,10 +896,13 @@ def _store_captured_secret(
         allow_expiry_change=True,
         allow_drop_captured_for_person=person_id,
         overwrite_guard=_make_overwrite_guard(
-            credential_key=validated.credential_key,
-            field_name=validated.field_name,
+            access_gate=access_gate,
+            validated=validated,
             person_id=person_id,
             team_id=team_id,
+            agent_type=agent_type,
+            now=now,
+            plan_state=plan_state,
         ),
         approval=approval_record,
         now=now,
@@ -766,16 +962,6 @@ def capture_file_credential(
 
     team_id = str(access_gate.team_id or context.team_id or "").strip() or None
 
-    planned_notice = _plan_capture_notice(
-        access_gate,
-        person_id=person_id,
-        agent_type=agent_type,
-        validated=validated,
-        now=current_now,
-    )
-    if isinstance(planned_notice, ToolResult):
-        return planned_notice
-
     resolved_root = instance_root if instance_root is not None else os.getenv("TEAM_INSTANCE_ROOT")
     try:
         located = locate_task_file(
@@ -808,13 +994,16 @@ def capture_file_credential(
         return loaded
     secret_value, file_identity = loaded
 
+    notice_plan = _CaptureNoticePlan()
     store_result = _store_captured_secret(
+        access_gate,
         validated,
         secret_value,
         person_id=person_id,
         team_id=team_id,
         agent_type=agent_type,
         now=current_now,
+        plan_state=notice_plan,
     )
     if store_result.status != "success":
         return store_result
@@ -827,7 +1016,7 @@ def capture_file_credential(
     )
     notice_sent, notice_status = _deliver_capture_notice(
         access_gate,
-        planned_notice,
+        notice_plan.notice,
         credential_key=validated.credential_key,
         person_id=person_id,
     )
@@ -835,12 +1024,15 @@ def capture_file_credential(
     LOGGER.info(
         "Stored captured file credential. event=credential_file_captured "
         "credential_key=%s field_name=%s person_id=%s agent_type=%s expires_at=%s "
-        "source_file_deleted=%s source_file_status=%s notice_sent=%s notice_status=%s",
+        "replaced=%s linked_tools=%s source_file_deleted=%s source_file_status=%s "
+        "notice_sent=%s notice_status=%s",
         validated.credential_key,
         validated.field_name,
         person_id,
         agent_type,
         validated.expires_at_iso,
+        notice_plan.replaced,
+        ",".join(notice_plan.linked_tools) or "none",
         deleted,
         source_file_status,
         notice_sent,
@@ -855,6 +1047,8 @@ def capture_file_credential(
         "field_name": validated.field_name,
         "display_name": validated.display_name,
         "expires_at": validated.expires_at_iso,
+        "replaced": notice_plan.replaced,
+        "linked_tools": list(notice_plan.linked_tools),
         "write_source": store_result.content.get("write_source", "sealbox"),
         "stored_secret_fields": store_result.content.get("stored_secret_fields", [validated.field_name]),
         "metadata": store_result.content.get("metadata"),
@@ -884,6 +1078,7 @@ __all__ = [
     "CAPTURE_FOLDER_ACCESS_DENIED",
     "CAPTURE_FOLDER_CHECK_UNAVAILABLE",
     "CAPTURE_INVALID_PARAMS",
+    "CAPTURE_LINKS_CHECK_UNAVAILABLE",
     "CAPTURE_NOT_REGULAR_FILE",
     "CAPTURE_PATH_OUTSIDE_SCOPE",
     "CAPTURE_PERSON_CREDENTIAL_REFUSED",
