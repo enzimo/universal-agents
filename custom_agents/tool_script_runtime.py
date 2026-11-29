@@ -14,8 +14,9 @@ What a script can reach (ua-architecture ``plans/tool_index_and_scripts_plan.md`
 - **Nothing directly.** It runs in the Landlock sandbox
   (``custom_tools.code_sandbox``) with no task folders, no granted folders,
   TCP closed by Landlock, and ``socket``/``socketpair``/``io_uring_setup``
-  denied by a Linux seccomp-bpf filter (blocking UDP, TCP, and other sockets
-  even through ``ctypes``); its only way out is two inherited pipes. No
+  denied by a Linux seccomp-bpf filter, together with other system call ABIs
+  and x32 calls on x86_64 (blocking UDP, TCP, and other sockets even through
+  ``ctypes``); its only way out is two inherited pipes. No
   credential exists for it to read. When the operator turned the sandbox off,
   the kernel lacks Landlock network control, or the host cannot apply the
   seccomp socket filter, tool scripts are treated as off with one logged

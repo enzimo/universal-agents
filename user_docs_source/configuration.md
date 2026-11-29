@@ -221,8 +221,9 @@ applies.
   short Python script (`run_tool_script`) that chains read-only tool lookups in
   one step; the script runs in the code sandbox with no files, TCP closed by
   Landlock, and all socket creation (`socket`, `socketpair`, `io_uring_setup`,
-  covering both UDP and TCP even through `ctypes`) blocked by a Linux
-  seccomp-bpf filter. If the sandbox is off or a host cannot apply Landlock
+  covering both UDP and TCP even through `ctypes`, and the same calls made
+  through 32-bit or x32 system call forms) blocked by a Linux seccomp-bpf
+  filter. If the sandbox is off or a host cannot apply Landlock
   network control (ABI 4+) and the seccomp socket filter, tool scripts are
   treated as off automatically with one logged warning and agents use the tool
   index directly. Tools already in the agent's tool list and MCP server tools

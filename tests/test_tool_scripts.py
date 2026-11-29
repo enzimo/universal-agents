@@ -16,20 +16,27 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import platform
 import socket
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+# Fills the trusted tool table (custom_tools.tool_lookup) that check_call and run_script look functions
+# up in, so this file passes when run on its own and not only after another file imported the registry.
+import custom_tools.registry  # noqa: F401
 from access_catalog.catalog import load_catalog
 from custom_agents import access_runtime
 from custom_agents.tool_script_runtime import ScriptLimits, ScriptRefused, check_call, run_script, sandbox_refusal
+from custom_tools import code_sandbox_exec
 from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX, TOOL_PRESENTATION_INDEX_AND_SCRIPTS
 from tests.task_work_support import set_agent_ref
 
 CATALOG = load_catalog(None)
+X86_64 = platform.machine().lower() in {"x86_64", "amd64"}
 needs_sandbox = pytest.mark.skipif(sandbox_refusal() is not None, reason="needs Landlock with network control (ABI 4)")
 
 
@@ -163,6 +170,7 @@ except OSError as exc:
 def test_a_script_cannot_send_udp_or_open_sockets_via_ctypes(monkeypatch) -> None:
     """F2: seccomp socket filter blocks UDP, IPv6, and raw ctypes socket() calls in tool scripts."""
 
+    x32_socket = code_sandbox_exec.X32_SYSCALL_BIT | 41
     udp_listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp_listener.bind(("127.0.0.1", 0))
     udp_listener.settimeout(0.2)
@@ -189,6 +197,9 @@ for label, family, kind in (
 libc = ctypes.CDLL(None, use_errno=True)
 fd = libc.socket(socket.AF_INET, socket.SOCK_DGRAM, 0)
 outcomes["ctypes_udp"] = ("allowed", fd) if fd >= 0 else ("denied", ctypes.get_errno())
+if {X86_64!r}:
+    fd = libc.syscall(ctypes.c_long({x32_socket}), socket.AF_INET, socket.SOCK_DGRAM, 0)
+    outcomes["x32_udp"] = ("allowed", fd) if fd >= 0 else ("denied", ctypes.get_errno())
 return outcomes
 """
     try:
@@ -200,10 +211,52 @@ return outcomes
         for label in ("udp4", "tcp4", "udp6", "unix"):
             assert outcomes[label] == _errno.EPERM, (label, outcomes)
         assert outcomes["ctypes_udp"] == ["denied", _errno.EPERM]
+        if X86_64:
+            # The filter answers before the kernel looks at the call, so EPERM even where x32 is turned off.
+            assert outcomes["x32_udp"] == ["denied", _errno.EPERM]
         with pytest.raises(socket.timeout):
             udp_listener.recvfrom(64)
     finally:
         udp_listener.close()
+
+
+def run_bpf(program: bytes, arch: int, nr: int) -> int:
+    """Run the seccomp program on one call (only the loads, jumps and returns it uses)."""
+
+    data = {code_sandbox_exec._SECCOMP_DATA_ARCH_OFFSET: arch, code_sandbox_exec._SECCOMP_DATA_NR_OFFSET: nr}
+    ops = {code_sandbox_exec._BPF_JEQ: int.__eq__, code_sandbox_exec._BPF_JGE: int.__ge__}
+    pc, acc = 0, 0
+    while True:
+        code, jt, jf, k = struct.unpack_from("<HBBI", program, pc * 8)
+        pc += 1
+        if code & 0x07 == code_sandbox_exec._BPF_RET:
+            return k
+        if code & 0x07 == code_sandbox_exec._BPF_LD:
+            acc = data[k]
+            continue
+        pc += jt if ops[code & 0xF0](acc, k) else jf
+
+
+@pytest.mark.parametrize(
+    ("machine", "x32"),
+    [("x86_64", True), ("aarch64", False)],
+)
+def test_the_socket_filter_denies_socket_calls_other_abis_and_x32_calls(monkeypatch, machine, x32) -> None:
+    """C18: x32 calls carry AUDIT_ARCH_X86_64 with bit 0x40000000 set in the number, so they need their own deny."""
+
+    monkeypatch.setattr(code_sandbox_exec.platform, "machine", lambda: machine)
+    audit_arch, denied, _ = code_sandbox_exec._SOCKET_BLOCK_ARCH[machine]
+    program = code_sandbox_exec._socket_block_bpf()
+    deny = code_sandbox_exec._SECCOMP_RET_ERRNO | 1  # EPERM
+    allow = code_sandbox_exec._SECCOMP_RET_ALLOW
+    bit = code_sandbox_exec.X32_SYSCALL_BIT
+    for nr in denied:
+        assert run_bpf(program, audit_arch, nr) == deny
+    assert run_bpf(program, audit_arch, 0) == allow
+    assert run_bpf(program, audit_arch, denied[0] + 1000) == allow
+    assert run_bpf(program, 0x40000003, 41) == deny  # i386 socketcall-era ABI
+    assert run_bpf(program, audit_arch, bit | denied[0]) == (deny if x32 else allow)
+    assert run_bpf(program, audit_arch, bit | 0) == (deny if x32 else allow)
 
 
 @pytest.mark.parametrize(

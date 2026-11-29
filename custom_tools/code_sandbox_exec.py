@@ -21,7 +21,10 @@ launcher refuses to start such a command on an older kernel), and optional
 ``block_sockets``: when true (used by ``run_tool_script``), also installs a
 Linux seccomp-bpf filter that denies ``socket``, ``socketpair``, and
 ``io_uring_setup`` (blocking UDP, TCP, raw, and other sockets even through
-``ctypes``) as well as non-native syscall ABIs. Every rule path
+``ctypes``) as well as non-native syscall ABIs and, on x86_64, every x32-ABI
+call (x32 calls carry the native audit arch with bit ``0x40000000`` set in the
+call number, so they would otherwise slip past the per-call checks; libseccomp
+and Docker's default profile deny them the same way). Every rule path
 is walked from ``/`` one component at a time with ``O_PATH | O_CLOEXEC |
 O_NOFOLLOW`` and checked with ``fstat``: missing paths are skipped, and any
 symbolic link (final or intermediate) is refused with status 126 before the
@@ -61,6 +64,7 @@ _BPF_W = 0x00
 _BPF_ABS = 0x20
 _BPF_JMP = 0x05
 _BPF_JEQ = 0x10
+_BPF_JGE = 0x30
 _BPF_K = 0x00
 _BPF_RET = 0x06
 _SECCOMP_RET_ALLOW = 0x7FFF0000
@@ -68,12 +72,16 @@ _SECCOMP_RET_ERRNO = 0x00050000
 # Offsets inside struct seccomp_data { int nr; __u32 arch; __u64 ip; __u64 args[6]; }.
 _SECCOMP_DATA_NR_OFFSET = 0
 _SECCOMP_DATA_ARCH_OFFSET = 4
-# (AUDIT_ARCH_*, __NR_socket, __NR_socketpair, __NR_io_uring_setup) per 64-bit Linux arch.
-_SOCKET_BLOCK_ARCH: dict[str, tuple[int, int, int, int]] = {
-    "x86_64": (0xC000003E, 41, 53, 425),
-    "amd64": (0xC000003E, 41, 53, 425),
-    "aarch64": (0xC00000B7, 198, 199, 425),
-    "arm64": (0xC00000B7, 198, 199, 425),
+# x32-ABI calls on x86_64 share AUDIT_ARCH_X86_64 and set this bit in the call number.
+X32_SYSCALL_BIT = 0x40000000
+# (AUDIT_ARCH_*, (__NR_socket, __NR_socketpair, __NR_io_uring_setup), has an x32 ABI) per 64-bit Linux arch.
+_X86_64_SOCKET_BLOCK = (0xC000003E, (41, 53, 425), True)
+_AARCH64_SOCKET_BLOCK = (0xC00000B7, (198, 199, 425), False)
+_SOCKET_BLOCK_ARCH: dict[str, tuple[int, tuple[int, ...], bool]] = {
+    "x86_64": _X86_64_SOCKET_BLOCK,
+    "amd64": _X86_64_SOCKET_BLOCK,
+    "aarch64": _AARCH64_SOCKET_BLOCK,
+    "arm64": _AARCH64_SOCKET_BLOCK,
 }
 CHECK_SOCKET_BLOCK_ARG = "--check-socket-block"
 
@@ -279,25 +287,36 @@ def _bpf_stmt(code: int, k: int, jt: int = 0, jf: int = 0) -> bytes:
     return struct.pack("<HBBI", code, jt, jf, k)
 
 
-def _socket_block_bpf() -> bytes:
-    """Seccomp-BPF program returning EPERM for non-native ABIs, socket, socketpair, and io_uring_setup."""
-
+def _socket_block_spec() -> tuple[int, tuple[int, ...], bool]:
     arch = platform.machine().lower()
     spec = _SOCKET_BLOCK_ARCH.get(arch)
     if spec is None:
         _fail(f"seccomp socket filter is unsupported on architecture {arch!r}")
-    audit_arch, nr_socket, nr_socketpair, nr_io_uring_setup = spec
+    return spec
+
+
+def _socket_block_bpf() -> bytes:
+    """Seccomp-BPF program returning EPERM for non-native ABIs, x32 calls, socket, socketpair, and io_uring_setup.
+
+    Layout: load arch; wrong arch -> deny; load nr; each check jumps to deny on
+    a match; otherwise allow. Jump offsets count from the next instruction, so
+    they are computed from the number of checks rather than written by hand.
+    """
+
+    audit_arch, denied_numbers, has_x32 = _socket_block_spec()
+    # (jump op, constant) pairs; any match denies.
+    checks = [(_BPF_JGE, X32_SYSCALL_BIT)] if has_x32 else []
+    checks += [(_BPF_JEQ, nr) for nr in denied_numbers]
+    count = len(checks)
     deny = _SECCOMP_RET_ERRNO | errno.EPERM
     return b"".join(
         (
             # Reject any non-native syscall ABI (e.g. 32-bit int 0x80 on x86_64).
             _bpf_stmt(_BPF_LD | _BPF_W | _BPF_ABS, _SECCOMP_DATA_ARCH_OFFSET),
-            _bpf_stmt(_BPF_JMP | _BPF_JEQ | _BPF_K, audit_arch, 0, 5),
-            # Load syscall number and deny socket creation / io_uring_setup.
+            _bpf_stmt(_BPF_JMP | _BPF_JEQ | _BPF_K, audit_arch, 0, count + 2),
+            # Load the call number; deny x32 calls, socket creation and io_uring_setup.
             _bpf_stmt(_BPF_LD | _BPF_W | _BPF_ABS, _SECCOMP_DATA_NR_OFFSET),
-            _bpf_stmt(_BPF_JMP | _BPF_JEQ | _BPF_K, nr_socket, 3, 0),
-            _bpf_stmt(_BPF_JMP | _BPF_JEQ | _BPF_K, nr_socketpair, 2, 0),
-            _bpf_stmt(_BPF_JMP | _BPF_JEQ | _BPF_K, nr_io_uring_setup, 1, 0),
+            *(_bpf_stmt(_BPF_JMP | op | _BPF_K, k, count - index, 0) for index, (op, k) in enumerate(checks)),
             _bpf_stmt(_BPF_RET | _BPF_K, _SECCOMP_RET_ALLOW),
             _bpf_stmt(_BPF_RET | _BPF_K, deny),
         )
@@ -318,17 +337,35 @@ def _apply_socket_block(libc: ctypes.CDLL) -> None:
 
 
 def _check_socket_block(libc: ctypes.CDLL) -> None:
-    """Self-test mode: install the seccomp socket filter and verify a UDP socket is refused with EPERM."""
+    """Self-test mode: install the seccomp socket filter and verify UDP sockets are refused.
 
+    A native ``socket`` call must fail with EPERM. On x86_64 the x32 form of the
+    same call must fail too: EPERM from the filter, or ENOSYS where the kernel
+    has x32 turned off (both mean no socket was made).
+    """
+
+    _, denied_numbers, has_x32 = _socket_block_spec()
     _apply_socket_block(libc)
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     except OSError as exc:
-        if exc.errno == errno.EPERM:
-            return
-        _fail(f"seccomp socket filter returned unexpected errno {exc.errno}")
-    sock.close()
-    _fail("seccomp socket filter did not reject AF_INET UDP socket")
+        if exc.errno != errno.EPERM:
+            _fail(f"seccomp socket filter returned unexpected errno {exc.errno}")
+    else:
+        sock.close()
+        _fail("seccomp socket filter did not reject AF_INET UDP socket")
+    if has_x32:
+        _check_x32_socket_refused(libc, X32_SYSCALL_BIT | denied_numbers[0])
+
+
+def _check_x32_socket_refused(libc: ctypes.CDLL, x32_socket_nr: int) -> None:
+    fd = libc.syscall(ctypes.c_long(x32_socket_nr), socket.AF_INET, socket.SOCK_DGRAM, 0)
+    if fd >= 0:
+        os.close(fd)
+        _fail("seccomp socket filter did not reject the x32 AF_INET UDP socket call")
+    err = ctypes.get_errno()
+    if err not in (errno.EPERM, errno.ENOSYS):
+        _fail(f"seccomp socket filter returned unexpected errno {err} for the x32 socket call")
 
 
 def _restrict_self(libc: ctypes.CDLL, ruleset_fd: int) -> None:

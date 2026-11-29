@@ -5157,7 +5157,9 @@ to guess common optional fields like `query` (`knowledge_search`, `searxng`) or
 `run_tool_script` because scripts cannot pause on a Strands interrupt. Tool scripts
 (`custom_agents/tool_script_runtime.py`) run inside the Landlock sandbox with no
 folders, TCP closed, and a Linux seccomp-bpf filter (`custom_tools/code_sandbox_exec.py`)
-denying `socket`, `socketpair`, and `io_uring_setup` so UDP, TCP, and other sockets
+denying `socket`, `socketpair`, and `io_uring_setup`, every non-native system call
+ABI and, on x86_64, every x32 call (x32 calls share the native ABI tag and would
+otherwise skip the per-call checks), so UDP, TCP, and other sockets
 stay blocked even through `ctypes`; when a host cannot provide Landlock ABI 4 or
 the seccomp socket filter (or the operator turned the sandbox off), tool scripts are
 treated as off with one logged warning (`event=tool_scripts_unavailable`) and
