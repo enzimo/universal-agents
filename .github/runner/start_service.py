@@ -11,13 +11,41 @@ LABEL = "com.universalagents.ci.job"
 LOG = logging.getLogger("ua.ci.service")
 
 
-def docker(*args):
+def docker(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["rtk", "proxy", "docker", *args], text=True, capture_output=True, timeout=180
     )
 
 
-def start(service):
+def verify_binary(binary: Path) -> str:
+    result = subprocess.run(
+        [str(binary), "--version"], text=True, capture_output=True, timeout=30
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            result.stderr.strip()
+            or f"{binary} --version exited with status {result.returncode}"
+        )
+    return result.stdout.strip()
+
+
+def export_nats_server(container: str, cache_dir: Path) -> Path:
+    """Copy the static nats-server binary from the owned container into job cache."""
+    binary = cache_dir / "nats-server"
+    copied = docker("cp", "-L", f"{container}:/usr/local/bin/nats-server", str(binary))
+    if copied.returncode != 0:
+        raise RuntimeError(
+            copied.stderr.strip() or f"Failed to copy nats-server from {container}"
+        )
+    if not binary.is_file():
+        raise RuntimeError(f"Copied nats-server binary missing at {binary}")
+    binary.chmod(0o755)
+    version = verify_binary(binary)
+    LOG.info("Exported %s (%s)", binary, version)
+    return binary
+
+
+def start(service: str) -> None:
     job_id = os.environ["UA_CI_ID"]
     name = os.environ[
         "NATS_DOCKER_CONTAINER" if service == "nats" else "UA_CI_POSTGRES"
@@ -36,7 +64,8 @@ def start(service):
             "postgres:16-alpine",
         ]
     )
-    (Path(os.environ["UA_CI_CACHE"]) / "docker-used").touch()
+    cache_dir = Path(os.environ["UA_CI_CACHE"])
+    (cache_dir / "docker-used").touch()
     for attempt in range(5):
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
@@ -83,7 +112,12 @@ def start(service):
         )
     if service == "nats":
         endpoint = f"nats://127.0.0.1:{port}"
-        values = {"NATS_URL": endpoint, "NATS_SERVERS": endpoint}
+        binary = export_nats_server(name, cache_dir)
+        values = {
+            "NATS_URL": endpoint,
+            "NATS_SERVERS": endpoint,
+            "LIVE_TEST_NATS_SERVER": str(binary),
+        }
     else:
         dsn = f"postgresql://postgres:postgres@127.0.0.1:{port}/ua_live_tests"
         values = {"POSTGRES_DSN": dsn, "LIVE_TEST_POSTGRES_DSN": dsn}
