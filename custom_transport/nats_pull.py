@@ -86,7 +86,7 @@ ALREADY_SETTLED = "already_settled"
 def _is_connection_closed(exc: BaseException) -> bool:
     """Whether ``exc`` indicates the NATS client closed for good."""
 
-    if exc.__class__.__name__ == "ConnectionClosedError":
+    if exc.__class__.__name__ in {"ConnectionClosedError", "TransportClosedBeforeSendError"}:
         return True
     try:
         from nats.errors import ConnectionClosedError
@@ -110,6 +110,7 @@ async def return_or_end(
     *,
     max_deliver: int,
     set_aside: Optional[Callable[[], Awaitable[bool]]] = None,
+    is_disconnected: Optional[Callable[[], bool]] = None,
 ) -> str:
     """Give back a message that could not be handled, or end it on its last delivery.
 
@@ -124,25 +125,33 @@ async def return_or_end(
         return ALREADY_SETTLED
     delivered = delivery_count(message)
     if max_deliver > 0 and delivered is not None and delivered >= max_deliver:
+        stored = True
         if set_aside is not None:
-            # A failed copy is logged by set_aside; the message still ends, as
-            # JetStream would stop delivering it anyway.
-            with contextlib.suppress(Exception):
-                await set_aside()
+            # A failed copy is logged by set_aside; the message still ends when
+            # connected, as JetStream would stop delivering it anyway. When
+            # disconnected, skip buffering +TERM into nats-py's pending queue.
+            try:
+                stored = bool(await set_aside())
+            except Exception:
+                stored = False
+        if not stored and is_disconnected is not None and is_disconnected():
+            return RETURNED
         try:
             # What the failed handler recorded is on the disk before the message ends.
             await before_send()
         except Exception:
             # It is not: keep the message in its stream rather than end it
             # (JetStream delivers it no more after its last attempt either way).
-            with contextlib.suppress(Exception):
-                await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
+            if is_disconnected is None or not is_disconnected():
+                with contextlib.suppress(Exception):
+                    await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
             return RETURNED
         with contextlib.suppress(Exception):
             await message.term()
         return ENDED
-    with contextlib.suppress(Exception):
-        await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
+    if is_disconnected is None or not is_disconnected():
+        with contextlib.suppress(Exception):
+            await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
     return RETURNED
 
 
@@ -396,6 +405,8 @@ class PullRunner:
             failures = 0
             for message in messages:
                 await self._deliver(message)
+                if self._connection_closed_error is not None:
+                    return
 
     async def _deliver(self, message: Any) -> None:
         """Hand one fetched message to the callback, or give it back to the queue."""
@@ -416,6 +427,9 @@ class PullRunner:
         try:
             await self._callback(message)
         except Exception as exc:
+            if _is_connection_closed(exc):
+                self._stop_on_connection_closed(exc)
+                return
             # The handling failed outside its own error handling. Keep asking for
             # messages; give this one back (or end it on its last delivery).
             set_aside = self._set_aside
@@ -428,6 +442,7 @@ class PullRunner:
                     if set_aside is not None
                     else None
                 ),
+                is_disconnected=lambda: not self._is_connected(),
             )
             self._logger.error(
                 "A received message could not be handled; this receiver keeps "
@@ -489,6 +504,9 @@ class PullRunner:
         delay = _ERROR_BACKOFF_SECONDS[min(failures, len(_ERROR_BACKOFF_SECONDS)) - 1]
         if self._stopping or self._is_closing():
             return False
+        if _is_connection_closed(exc):
+            self._stop_on_connection_closed(exc)
+            return True
         name = type(exc).__name__
         consumer_gone = name in {"NotFoundError", "ServiceUnavailableError", "NoRespondersError"}
         expected = self._expired_while_quiet(consumer_gone, quiet)

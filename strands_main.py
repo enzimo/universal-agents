@@ -97,7 +97,7 @@ async def run_agent_with_signal_handlers(agent) -> None:
             logger,
             event="agent_nats_close",
             stop=agent.set_exit_flag,
-            extra_fields={"agent_id": getattr(agent, "id", "unknown")},
+            extra_fields={"agent_id": lambda: getattr(agent, "id", "unknown")},
         )
     )
 

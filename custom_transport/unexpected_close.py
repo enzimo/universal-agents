@@ -69,10 +69,17 @@ class UnexpectedCloseSignal:
     ) -> UnexpectedCloseHandler:
         """Build an at-most-once unexpected-close callback for one process entry point."""
 
-        suffix = ""
-        if extra_fields:
-            suffix = " " + " ".join(f"{key}={value}" for key, value in extra_fields.items())
         force_event = forced_exit_event or f"{event}_exit_forced"
+        field_items = tuple(extra_fields.items()) if extra_fields else ()
+
+        def _format_suffix() -> str:
+            if not field_items:
+                return ""
+            parts: list[str] = []
+            for key, value in field_items:
+                resolved = value() if callable(value) else value
+                parts.append(f"{key}={resolved}")
+            return " " + " ".join(parts)
 
         def _on_unexpected_close(exc: Optional[BaseException]) -> None:
             with self._lock:
@@ -80,6 +87,7 @@ class UnexpectedCloseSignal:
                     return
                 self.triggered = True
                 self.error = exc
+            suffix = _format_suffix()
             logger.error(
                 "The NATS connection closed unexpectedly and will not reconnect; stopping. "
                 "event=%s error=%s%s",

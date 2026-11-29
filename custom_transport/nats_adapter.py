@@ -26,6 +26,7 @@ from custom_transport.base import (
     InboundDelivery,
     SubscriptionDelivery,
     SubscriptionHandle,
+    TransportClosedBeforeSendError,
     TransportPublishOptions,
     TransportReconnectingError,
 )
@@ -516,7 +517,16 @@ class NatsTransportAdapter:
 
     @property
     def connected(self) -> bool:
-        return bool(self._nc and getattr(self._nc, "is_connected", False))
+        return bool(
+            self._nc
+            and not self._closing
+            and not self._lifecycle.aborting
+            and getattr(self._nc, "is_connected", False)
+        )
+
+    def _is_transport_disconnected(self) -> bool:
+        """Whether an active client is currently disconnected, aborting, or closing."""
+        return self._closing or self._lifecycle.aborting or (self._nc is not None and not self.connected)
 
     @property
     def nats_connection(self) -> Any:
@@ -585,7 +595,7 @@ class NatsTransportAdapter:
         lifecycle.connecting_client = nc
         try:
             await nc.connect(**kwargs)
-        except Exception:
+        except BaseException:
             lifecycle.deliberate_close = True
             with contextlib.suppress(Exception):
                 await nc.close()
@@ -609,8 +619,10 @@ class NatsTransportAdapter:
                     await self.reconcile_streams()
                 else:
                     await self.validate_streams()
-        except Exception:
-            await self.close()
+        except BaseException:
+            lifecycle.deliberate_close = True
+            with contextlib.suppress(Exception):
+                await self.close()
             raise
 
     async def _drop_dead_letter_subscription(self, durable: str) -> None:
@@ -634,9 +646,27 @@ class NatsTransportAdapter:
         lifecycle = self._lifecycle
         lifecycle.deliberate_close = True
         lifecycle.connected_event.set()
-        for bg_task in (lifecycle.validate_task, lifecycle.force_close_task):
-            if bg_task is not None and not bg_task.done():
-                bg_task.cancel()
+        current = asyncio.current_task()
+        validate_task = lifecycle.validate_task
+        if validate_task is not None and validate_task is not current:
+            if not validate_task.done():
+                validate_task.cancel()
+            with contextlib.suppress(BaseException):
+                await validate_task
+        force_close_task = lifecycle.force_close_task
+        if (
+            force_close_task is not None
+            and force_close_task is not current
+            and not force_close_task.done()
+        ):
+            # Let an in-flight abort close finish nc._close() instead of
+            # cancelling it mid-teardown and leaking sockets or subscriptions.
+            try:
+                await asyncio.wait_for(asyncio.shield(force_close_task), timeout=5.0)
+            except (asyncio.TimeoutError, Exception):
+                force_close_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await force_close_task
         nc = self._nc
         if nc is None:
             self._subscriptions.clear()
@@ -914,6 +944,7 @@ class NatsTransportAdapter:
             return
         lifecycle.aborting = True
         lifecycle.fatal_error = error
+        lifecycle.connected_event.set()
         options = getattr(nc, "options", None)
         if isinstance(options, dict):
             options["allow_reconnect"] = False
@@ -966,6 +997,13 @@ class NatsTransportAdapter:
         )
 
     async def _handle_nats_reconnected(self, lifecycle: _ConnectionLifecycle) -> None:
+        if (
+            self._lifecycle is not lifecycle
+            or lifecycle.aborting
+            or lifecycle.deliberate_close
+            or self._closing
+        ):
+            return
         nc = self._nc
         lifecycle.connected_event.set()
         lifecycle.reconnecting = False
@@ -1010,6 +1048,7 @@ class NatsTransportAdapter:
         for delay in (*_RECONNECT_VALIDATE_RETRY_DELAYS_SECONDS, None):
             if (
                 lifecycle.deliberate_close
+                or lifecycle.aborting
                 or self._closing
                 or self._nc is not nc
                 or not bool(getattr(nc, "is_connected", False))
@@ -1022,7 +1061,7 @@ class NatsTransportAdapter:
             except asyncio.CancelledError:
                 return
             except NatsTopologyMismatch as exc:
-                if lifecycle.deliberate_close or self._closing or self._nc is not nc:
+                if lifecycle.deliberate_close or lifecycle.aborting or self._closing or self._nc is not nc:
                     return
                 self._logger.error(
                     "JetStream streams are missing or changed after NATS reconnect; closing client "
@@ -1036,7 +1075,7 @@ class NatsTransportAdapter:
                 self._close_unexpectedly(lifecycle, nc, exc)
                 return
             except Exception as exc:
-                if lifecycle.deliberate_close or self._closing or self._nc is not nc:
+                if lifecycle.deliberate_close or lifecycle.aborting or self._closing or self._nc is not nc:
                     return
                 if delay is not None:
                     if not bool(getattr(nc, "is_connected", False)):
@@ -1136,34 +1175,56 @@ class NatsTransportAdapter:
         if self._js is not None:
             await self._topology().validate(self._js)
 
-    async def _wait_until_connected_for_publish(self) -> None:
+    async def _wait_until_connected_for_publish(self) -> tuple[Any, Any]:
         """Wait briefly for a transient reconnect before publishing, or fail fast.
 
         Handing a message to nats-py while disconnected places it in nats-py's
         outbound buffer and sends it when NATS eventually returns, even hours
         after the caller timed out. Waiting up to PUBLISH_RECONNECT_WAIT_SECONDS
         lets short blips succeed once while longer outages fail cleanly with
-        TransportReconnectingError and never queue late deliveries.
+        TransportReconnectingError and a pre-send close raises
+        TransportClosedBeforeSendError, so callers know zero bytes were sent.
+        Returns the live ``(nc, js)`` handles observed once connected.
         """
+        lifecycle = self._lifecycle
+        nc = self._nc
+        if (
+            self._closing
+            or lifecycle.aborting
+            or nc is None
+            or bool(getattr(nc, "is_closed", False))
+        ):
+            raise TransportClosedBeforeSendError()
         if self.connected:
-            return
-        from nats.errors import ConnectionClosedError
-
-        if self._closing or self._nc is None or bool(getattr(self._nc, "is_closed", False)):
-            raise ConnectionClosedError
-        event = self._lifecycle.connected_event
+            return nc, self._js
+        event = lifecycle.connected_event
         if not self.connected:
             event.clear()
+        nc = self._nc
+        if (
+            self._closing
+            or lifecycle.aborting
+            or nc is None
+            or bool(getattr(nc, "is_closed", False))
+        ):
+            raise TransportClosedBeforeSendError()
         if self.connected:
-            return
+            return nc, self._js
         try:
             await asyncio.wait_for(event.wait(), timeout=PUBLISH_RECONNECT_WAIT_SECONDS)
         except asyncio.TimeoutError:
             raise TransportReconnectingError() from None
-        if self._closing or self._nc is None or bool(getattr(self._nc, "is_closed", False)):
-            raise ConnectionClosedError
+        nc = self._nc
+        if (
+            self._closing
+            or lifecycle.aborting
+            or nc is None
+            or bool(getattr(nc, "is_closed", False))
+        ):
+            raise TransportClosedBeforeSendError()
         if not self.connected:
             raise TransportReconnectingError()
+        return nc, self._js
 
     async def publish(
         self,
@@ -1174,6 +1235,8 @@ class NatsTransportAdapter:
     ) -> Any:
         opts = options or TransportPublishOptions()
         if self._nc is None:
+            if self._closing or self._lifecycle.aborting:
+                raise TransportClosedBeforeSendError()
             await self.connect()
         if opts.operational:
             subject = self.mapper.operational_subject()
@@ -1190,22 +1253,26 @@ class NatsTransportAdapter:
         envelope: MessageEnvelope,
         options: Optional[TransportPublishOptions] = None,
     ) -> Any:
-        if self._nc is None:
-            await self.connect()
-        await self._wait_until_connected_for_publish()
         opts = options or TransportPublishOptions()
         body = encode_envelope(envelope)
         headers = self._headers_for(envelope, opts)
         # What the agent recorded before this message is on the disk first.
+        # Flush before checking connection and capturing local nc/js so a
+        # concurrent close() during fsync cannot clear self._nc before publish().
         await before_send()
+        if self._nc is None:
+            if self._closing or self._lifecycle.aborting:
+                raise TransportClosedBeforeSendError()
+            await self.connect()
+        nc, js = await self._wait_until_connected_for_publish()
         if (
             self.config.jetstream_enabled
-            and self._js is not None
+            and js is not None
             and opts.durable
             and not opts.operational
         ):
-            return await self._js.publish(subject, body, headers=headers)
-        await self._nc.publish(subject, body, headers=headers)
+            return await js.publish(subject, body, headers=headers)
+        await nc.publish(subject, body, headers=headers)
         return None
 
     # -- agents' own consumers ----------------------------------------------
@@ -1927,8 +1994,9 @@ class NatsTransportAdapter:
                             await msg.term()
                         outcome = ENDED
                 else:
-                    with contextlib.suppress(Exception):
-                        await msg.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
+                    if not self._is_transport_disconnected():
+                        with contextlib.suppress(Exception):
+                            await msg.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
                     outcome = RETURNED
             else:
                 outcome = (
@@ -1938,6 +2006,7 @@ class NatsTransportAdapter:
                         set_aside=lambda: self._set_aside(
                             msg, reason=REASON_UNDECODABLE, error=summary, subscription_name=subscription_name
                         ),
+                        is_disconnected=self._is_transport_disconnected,
                     )
                     if jetstream
                     else _DROPPED
@@ -2022,12 +2091,15 @@ class NatsTransportAdapter:
     ) -> None:
         from nats.errors import MaxPayloadError
 
-        if _nats_payload_size(payload, headers) > self._nc.max_payload:
+        await before_send()
+        nc, js = await self._wait_until_connected_for_publish()
+        if js is None:
+            raise RuntimeError("JetStream is not connected.")
+        if _nats_payload_size(payload, headers) > nc.max_payload:
             # Reject locally. An oversized HPUB closes the shared connection
             # before nats-py's body-only size check can protect the receivers.
             raise MaxPayloadError
-        await before_send()
-        await self._js.publish(subject, payload, headers=headers)
+        await js.publish(subject, payload, headers=headers)
 
     def _record_stopped_receiver(self, subscription: str, error: Optional[BaseException]) -> None:
         self._stopped_receivers[subscription] = StoppedReceiver(

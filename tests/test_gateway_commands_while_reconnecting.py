@@ -213,3 +213,78 @@ async def test_deferred_messages_released_while_reconnecting_are_delivered_once_
     assert second_pass == []
     assert len(output.events) == 1
     assert repository.get_due_deliveries() == []
+
+
+@pytest.mark.asyncio
+async def test_deferred_delivery_marks_all_items_before_receipts_and_skips_wait_when_disconnected(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F10: multi-item digest marks every item delivered before receipts, and skips publish when disconnected."""
+
+    import asyncio
+
+    repository = SqliteGatewayStateRepository(str(tmp_path / "state.db"), logger=logging.getLogger("test"))
+    repository.create_session(session_key="session_alpha", conversation_id="conv_alpha", manager_agent_id="manager_1")
+    for text in ("one", "two", "three"):
+        repository.add_deferred_delivery(
+            session_key="session_alpha",
+            origin_kind="notification",
+            payload=json.loads(_receiptable_notification(text)),
+            rendered_text=f"Deferred {text}",
+            available_after="2000-01-01T00:00:00+00:00",
+        )
+
+    due_at_first_receipt: list[int] = []
+
+    class _CancellingReceiptLead:
+        settings = SimpleNamespace(team_id="team_test")
+        manager_id = None
+        connected = True
+
+        async def publish_durable(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
+            del envelope, routing_key
+            due_at_first_receipt.append(len(repository.get_due_deliveries()))
+            raise asyncio.CancelledError
+
+    application = GatewayDeferredDeliveryApplication(
+        settings=GatewayDeferredDeliverySettings(instance_name="test", response_route="route"),
+        delivery=GatewayDeliveryService(repository=repository, unit_of_work_factory=repository),
+        sessions=repository,
+        manager=_CancellingReceiptLead(),  # type: ignore[arg-type]
+        event_output=_Output(),
+        clock=_Clock(),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await application.release_due()
+
+    # Every item in the emitted digest was already marked delivered before the first receipt ran.
+    assert due_at_first_receipt == [0]
+    assert repository.get_due_deliveries() == []
+
+    # When the manager client is disconnected, receipts are dropped immediately without calling publish_durable.
+    for text in ("four", "five"):
+        repository.add_deferred_delivery(
+            session_key="session_alpha",
+            origin_kind="notification",
+            payload=json.loads(_receiptable_notification(text)),
+            rendered_text=f"Deferred {text}",
+            available_after="2000-01-01T00:00:00+00:00",
+        )
+    disconnected_lead = _RefusingLead()
+    disconnected_lead.connected = False  # type: ignore[attr-defined]
+    disconnected_app = GatewayDeferredDeliveryApplication(
+        settings=GatewayDeferredDeliverySettings(instance_name="test", response_route="route"),
+        delivery=GatewayDeliveryService(repository=repository, unit_of_work_factory=repository),
+        sessions=repository,
+        manager=disconnected_lead,  # type: ignore[arg-type]
+        event_output=_Output(),
+        clock=_Clock(),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await disconnected_app.release_due()
+
+    assert repository.get_due_deliveries() == []
+    assert disconnected_lead.attempts == 0
+    assert caplog.text.count("event=gateway_delivery_receipt_not_sent") == 2

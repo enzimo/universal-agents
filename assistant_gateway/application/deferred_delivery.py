@@ -71,12 +71,16 @@ class GatewayDeferredDeliveryApplication:
             session = await asyncio.to_thread(self._sessions.get_session, session_key)
             await self._event_output.emit(self._delivery_event(session_key, digest, session))
             delivered_at = self._clock.now_utc().isoformat()
+            # Mark every emitted item delivered before sending best-effort receipts so
+            # shutdown during a receipt send never leaves later items unmarked and
+            # re-emitted after restart.
             for item in items:
                 await asyncio.to_thread(
                     self._delivery.mark_deferred_delivery_delivered,
                     delivery_id=item.delivery_id,
                     correlation_id=item.correlation_id,
                 )
+            for item in items:
                 envelope = self._restore_envelope(item)
                 if envelope is not None:
                     await self.send_receipt(
@@ -97,10 +101,12 @@ class GatewayDeferredDeliveryApplication:
     ) -> None:
         """Queue the receipt for the lead, including while discovery is pending.
 
-        A receipt only updates the conversation turn's delivery state. One the
-        message server refuses while it reconnects is logged and dropped: the
-        person already has the message, and raising here would stop the caller
-        from recording that delivery, so the message would be delivered again.
+        The receipt transitions the manager's turn record from ``pending_gateway``
+        to ``delivered`` so model conversation context can see the delivered turn.
+        If the message server is currently disconnected or refuses the publish
+        while reconnecting, this best-effort receipt is logged and dropped instead
+        of stalling other sessions' deliveries or re-emitting a message the person
+        already received.
         """
 
         if not is_receiptable_delivery(envelope):
@@ -119,22 +125,34 @@ class GatewayDeferredDeliveryApplication:
         )
         if receipt_envelope is None:
             return
+        if not getattr(self._manager, "connected", True):
+            self._log_dropped_receipt(envelope, delivery_state=delivery_state, delivery_via=delivery_via)
+            return
         try:
             await self._manager.publish_durable(
                 receipt_envelope,
                 routing_key=manager_id,
             )
         except GatewayMessageServerReconnecting:
-            meta = envelope.msg_meta
-            self._logger.warning(
-                "A delivery receipt was not sent because the message server is reconnecting; it is dropped. "
-                "event=gateway_delivery_receipt_not_sent correlation_id=%s conversation_id=%s "
-                "delivery_state=%s delivery_via=%s",
-                getattr(meta, "msg_correlation_id", None) or "-",
-                getattr(meta, "conversation_id", None) or "-",
-                delivery_state,
-                delivery_via,
-            )
+            self._log_dropped_receipt(envelope, delivery_state=delivery_state, delivery_via=delivery_via)
+
+    def _log_dropped_receipt(
+        self,
+        envelope: MessageEnvelope,
+        *,
+        delivery_state: str,
+        delivery_via: str,
+    ) -> None:
+        meta = envelope.msg_meta
+        self._logger.warning(
+            "A delivery receipt was not sent because the message server is reconnecting; it is dropped. "
+            "event=gateway_delivery_receipt_not_sent correlation_id=%s conversation_id=%s "
+            "delivery_state=%s delivery_via=%s",
+            getattr(meta, "msg_correlation_id", None) or "-",
+            getattr(meta, "conversation_id", None) or "-",
+            delivery_state,
+            delivery_via,
+        )
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """Poll deferred state until the gateway lifecycle requests shutdown."""

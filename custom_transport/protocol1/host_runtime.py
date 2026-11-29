@@ -60,6 +60,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 import rfc8785
+from nats.errors import ConnectionClosedError, ConnectionDrainingError
 from pydantic import ValidationError
 
 from custom_messages.wire.authority_bindings import token_issuer_lookup_bytes
@@ -915,7 +916,14 @@ class MessageHost:
             trust.cancel()
             await asyncio.gather(trust, return_exceptions=True)
         if drained():
-            await self.publish_liveness("drained")
+            try:
+                await self.publish_liveness("drained")
+            except (ConnectionClosedError, ConnectionDrainingError):
+                self.logger.debug(
+                    "Skipping drained host record because the NATS connection is already closed. "
+                    "event=protocol1_drained_record_skipped runtime=%s",
+                    self.profile.runtime,
+                )
 
     async def _liveness_loop(self, stop: asyncio.Event) -> None:
         while not await _stopped_within(stop, LIVENESS_INTERVAL):

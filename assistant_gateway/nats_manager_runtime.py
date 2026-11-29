@@ -14,8 +14,8 @@ from custom_transport.base import (
     DeliveryHandler,
     InboundDelivery,
     SubscriptionDelivery,
+    TransportMessageNotSentError,
     TransportPublishOptions,
-    TransportReconnectingError,
 )
 from custom_transport.nats_adapter import (
     JetStreamAccountUsage,
@@ -243,7 +243,7 @@ class NatsGatewayManagerRuntime:
                 logical_route=RoutingType.ALL_AGENTS_ROUTE.value,
                 delivery=SubscriptionDelivery.CORE,
             )
-        except Exception:
+        except BaseException:
             await self._adapter.close()
             raise
         self._connected = True
@@ -332,7 +332,7 @@ class NatsGatewayManagerRuntime:
                 routing_key=routing_key,
                 options=TransportPublishOptions(durable=True, idempotency_key=idempotency_key),
             )
-        except TransportReconnectingError as exc:
+        except TransportMessageNotSentError as exc:
             raise GatewayMessageServerReconnecting(str(exc)) from exc
         if getattr(ack, "duplicate", False):
             logger.warning(
@@ -362,7 +362,7 @@ class NatsGatewayManagerRuntime:
                     ),
                 ),
             )
-        except TransportReconnectingError as exc:
+        except TransportMessageNotSentError as exc:
             raise GatewayMessageServerReconnecting(str(exc)) from exc
 
     async def put_object(

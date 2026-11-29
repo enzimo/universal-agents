@@ -661,10 +661,13 @@ async def _restore_held_records(agent: Any, person_id: str, outcome: PersonWorkO
     """Move held memory and conversations back once the gateway restored the person (module docstring)."""
 
     store = departure_store(agent)
-    hold = await asyncio.to_thread(store.hold_of, str(agent.team_id), person_id)
+    team_id = str(agent.team_id)
+    hold = await asyncio.to_thread(store.hold_of, team_id, person_id)
     if hold is None or hold.restored_at is None or hold.purged_at is not None:
         return
-    restored = await asyncio.to_thread(store.restore_person_records, str(agent.team_id), person_id)
+    if not await asyncio.to_thread(store.held_row_count, team_id, person_id):
+        return
+    restored = await asyncio.to_thread(store.restore_person_records, team_id, person_id)
     outcome.restored_record_count += restored
     if restored:
         logger.info(
@@ -699,7 +702,7 @@ class DepartureSweep:
 
 
 async def settle_departed_people(agent: Any, *, now: datetime | None = None) -> DepartureSweep:
-    """Run ``settle_person`` for everyone disabled or removed, then purge expired holds (module docstring)."""
+    """Run ``settle_person`` for everyone disabled or removed, finish any unconfirmed restores, then purge expired holds."""
 
     directory = people_directory(agent)
     if not await asyncio.to_thread(directory.synced):
@@ -707,11 +710,22 @@ async def settle_departed_people(agent: Any, *, now: datetime | None = None) -> 
     sweep = DepartureSweep()
     people = await asyncio.to_thread(directory.people)
     for person_id, person in sorted(people.items()):
-        if person.standing not in _STANDING_WORDS:
-            continue
-        outcome = await settle_person(agent, person_id)
-        sweep.people += 1
-        sweep.problems.extend(f"{person_id}: {problem}" for problem in outcome.problems)
+        if person.standing in _STANDING_WORDS:
+            outcome = await settle_person(agent, person_id)
+            sweep.people += 1
+            sweep.problems.extend(f"{person_id}: {problem}" for problem in outcome.problems)
+        elif person.standing is PersonStanding.ACTIVE:
+            outcome = PersonWorkOutcomeV1(person_id=person_id, standing=PersonStanding.ACTIVE)
+            try:
+                await _restore_held_records(agent, person_id, outcome)
+            except Exception as exc:  # noqa: BLE001 - reported; retried on the next sweep
+                logger.exception(
+                    "Could not restore held records for an active restored person during sweep. "
+                    "event=person_restore_sweep_failed person_id=%s",
+                    person_id,
+                )
+                outcome.problems.append(f"Held records could not be restored yet ({exc}).")
+            sweep.problems.extend(f"{person_id}: {problem}" for problem in outcome.problems)
     sweep.purged = await asyncio.to_thread(purge_expired_holds, agent, now=now)
     return sweep
 

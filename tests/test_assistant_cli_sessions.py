@@ -3983,11 +3983,20 @@ async def test_run_gateway_services_exits_with_code_1_after_cleanup_when_nats_cl
 
     events: list[str] = []
     handlers: list = []
+    waiting_for_stop = asyncio.Event()
     config_fixture = SimpleNamespace(
         assistant=SimpleNamespace(manager_transition_notices_enabled=False),
         manager=SimpleNamespace(manager_agent_id="manager_1"),
         interactive_apps=SimpleNamespace(adapter_host=SimpleNamespace(enabled=False)),
     )
+
+    real_event_cls = asyncio.Event
+
+    class _ObservedStopEvent(real_event_cls):
+        async def wait(self) -> bool:
+            events.append("stop_event.wait")
+            waiting_for_stop.set()
+            return await super().wait()
 
     def for_gateway_service(config, *, on_unexpected_close):
         handlers.append(on_unexpected_close)
@@ -4000,8 +4009,6 @@ async def test_run_gateway_services_exits_with_code_1_after_cleanup_when_nats_cl
 
         async def connect(self):
             events.append("gateway.connect")
-            # The adapter calls the handler from its closed callback.
-            handlers[0](RuntimeError("nats: 'Authorization Violation'"))
 
         async def close(self):
             events.append("gateway.close")
@@ -4020,13 +4027,22 @@ async def test_run_gateway_services_exits_with_code_1_after_cleanup_when_nats_cl
     monkeypatch.setattr("assistant_cli.NatsGatewayManagerRuntime.for_gateway_service", for_gateway_service)
     monkeypatch.setattr("assistant_cli.UserGateway", FakeGateway)
     monkeypatch.setattr("assistant_cli.InteractiveAppManager", FakeAppManager)
+    monkeypatch.setattr("assistant_cli.asyncio.Event", _ObservedStopEvent)
     # The forced-exit watchdog would call os._exit in the test process after the grace.
     monkeypatch.setattr("assistant_cli.DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS", 0.0)
 
-    with pytest.raises(SystemExit) as exited:
-        await _run_gateway_services("instance_config.yaml", env_path=None, include_apps=None, disable_apps=True)
+    async def _fire_close_after_wait() -> None:
+        await asyncio.wait_for(waiting_for_stop.wait(), timeout=5.0)
+        handlers[0](RuntimeError("nats: 'Authorization Violation'"))
+
+    trigger = asyncio.create_task(_fire_close_after_wait())
+    try:
+        with pytest.raises(SystemExit) as exited:
+            await _run_gateway_services("instance_config.yaml", env_path=None, include_apps=None, disable_apps=True)
+    finally:
+        await trigger
 
     assert exited.value.code == 1
-    assert events == ["gateway.connect", "app.stop", "gateway.close"]
+    assert events == ["gateway.connect", "stop_event.wait", "app.stop", "gateway.close"]
     assert "event=gateway_nats_close" in caplog.text
     assert "Authorization Violation" in caplog.text

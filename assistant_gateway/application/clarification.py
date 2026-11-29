@@ -357,6 +357,7 @@ class GatewayClarificationCore:
                 idempotency_key=f"question_answer:{task_query.task_query_id}",
             ),
         )
+        await self._manager.publish_durable(envelope, routing_key=manager_id)
         self._requests.record(
             correlation_id=correlation_id,
             session_key=session.session_key,
@@ -366,7 +367,6 @@ class GatewayClarificationCore:
             followup_to_task_id=task_query.parent_task_id,
             status="responded",
         )
-        await self._manager.publish_durable(envelope, routing_key=manager_id)
 
 
 class GatewayClarificationApplication:

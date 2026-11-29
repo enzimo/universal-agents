@@ -228,10 +228,12 @@ class GatewayManagerClient:
     async def close(self) -> None:
         """Close the runtime connection, after stopping the passing on of leftovers."""
 
-        await self.stop_leftover_passes()
-        if self._runtime is not None:
-            await self._runtime.close()
-        self._lifecycle_connected = False
+        try:
+            await self.stop_leftover_passes()
+        finally:
+            self._lifecycle_connected = False
+            if self._runtime is not None:
+                await self._runtime.close()
 
     async def stop_leftover_passes(self) -> None:
         """Cancel passing on leftovers and refuse later ones (shutdown).

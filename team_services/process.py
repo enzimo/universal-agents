@@ -33,6 +33,8 @@ import signal
 from datetime import datetime
 from typing import Any, Callable, Optional, Sequence
 
+from nats.errors import BadSubscriptionError, ConnectionClosedError, ConnectionDrainingError
+
 from access_catalog.catalog import CatalogSource
 from access_control.cedar import CedarAccessClient
 from access_control.data_folders import folder_roots_provider
@@ -258,9 +260,11 @@ async def _serve_holding_lock(host: MessageHost, live: LiveHost, lock: SingleIns
         raise
     finally:
         try:
-            await subscription.unsubscribe()
+            with contextlib.suppress(ConnectionClosedError, BadSubscriptionError, ConnectionDrainingError):
+                await subscription.unsubscribe()
             if scheduler_subscription is not None:
-                await scheduler_subscription.unsubscribe()
+                with contextlib.suppress(ConnectionClosedError, BadSubscriptionError, ConnectionDrainingError):
+                    await scheduler_subscription.unsubscribe()
             # Requests already being handled finish and are answered before the lock is released: a change the
             # store commits after that could otherwise race the next instance, and its requester would see no answer.
             await _drain(live, host.logger)
@@ -503,5 +507,6 @@ async def run_team_services(config: GatewayInstanceConfig) -> None:
         _LOGGER.error("The team services stop. event=team_services_stopped reason=%s", lost)
         raise SystemExit(1) from None
     finally:
+        unexpected_close.cancel_deadline()
         with contextlib.suppress(Exception):
             await adapter.close()

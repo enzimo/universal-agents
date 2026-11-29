@@ -5,6 +5,7 @@ and unexpected-close handling against a real nats-server.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import shutil
 import signal
@@ -227,10 +228,11 @@ async def test_live_adapter_reconnects_after_outage_longer_than_old_window_and_r
 
 
 async def test_live_unexpected_close_on_auth_reload_calls_handler_once_and_deliberate_close_does_not(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """I2 + C07: live SIGHUP credential rotation closes the client once, invokes the handler once,
     stops PullRunner, and clears cached dead-letter subscriptions; deliberate close does not."""
+    caplog.set_level(logging.INFO)
     server = _RestartableNatsServer(tmp_path, user="agent", password="secret-1")
     unexpected_closes: list[Optional[BaseException]] = []
     deliberate_closes: list[Optional[BaseException]] = []
@@ -284,6 +286,7 @@ async def test_live_unexpected_close_on_auth_reload_calls_handler_once_and_delib
         runner_task = handle.raw_subscription.task
         assert runner_task is not None
         await asyncio.wait_for(runner_task, timeout=5.0)
+        assert "event=nats_pull_connection_closed" in caplog.text
 
         # Deliberate close on a healthy client must never invoke the handler.
         adapter2 = NatsTransportAdapter(

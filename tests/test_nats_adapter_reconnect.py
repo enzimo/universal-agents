@@ -22,6 +22,7 @@ import custom_transport.nats_adapter as nats_adapter_module
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_transport.base import (
     FetchPolicy,
+    TransportClosedBeforeSendError,
     TransportPublishOptions,
     TransportReconnectingError,
 )
@@ -477,7 +478,7 @@ async def test_publish_wakes_immediately_with_closed_error_if_client_closes_duri
         await fake_nc.close()
 
     closer = asyncio.create_task(close_soon())
-    with pytest.raises(ConnectionClosedError):
+    with pytest.raises(TransportClosedBeforeSendError):
         await asyncio.wait_for(
             adapter.publish_subject(
                 subject="team_1.ops",
@@ -866,3 +867,434 @@ def test_team_comms_gives_the_unexpected_close_handler_to_its_adapter_before_and
     assert adapter._on_unexpected_close is handler
     comms.set_unexpected_close_handler(other)
     assert adapter._on_unexpected_close is other
+
+
+@pytest.mark.asyncio
+async def test_connect_cancellation_closes_client_deliberately_in_adapter_and_gateway_runtime(
+    monkeypatch,
+) -> None:
+    """F4: CancelledError during connect()/validate_streams/subscribe_route closes with deliberate_close=True."""
+
+    from assistant_gateway.nats_manager_runtime import (
+        NatsGatewayManagerRuntime,
+        NatsGatewayManagerRuntimeSettings,
+    )
+
+    fake_nc = _FakeNatsClient()
+    unexpected: list[Optional[BaseException]] = []
+
+    import nats.aio.client as nats_client
+
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc)
+
+    adapter = NatsTransportAdapter(
+        config=NatsTransportConfig(name="cancel-1", jetstream_enabled=True),
+        mapper=NatsSubjectMapper(team_id="team_1"),
+        on_unexpected_close=lambda exc: unexpected.append(exc),
+    )
+
+    async def _cancel_validate() -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(adapter, "validate_streams", _cancel_validate)
+
+    with pytest.raises(asyncio.CancelledError):
+        await adapter.connect()
+
+    assert fake_nc.is_closed is True
+    assert adapter._lifecycle.deliberate_close is True
+    assert unexpected == []
+
+    # Gateway runtime connect() cancellation during subscribe_route also closes adapter deliberately.
+    fake_nc2 = _FakeNatsClient()
+    unexpected2: list[Optional[BaseException]] = []
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc2)
+    runtime = NatsGatewayManagerRuntime(
+        settings=NatsGatewayManagerRuntimeSettings(
+            instance_name="gw_cancel",
+            response_route="user_response_queue",
+            team_id="team_1",
+            servers=("nats://127.0.0.1:4222",),
+            name="gw_cancel-gateway",
+            subject_prefix="ua",
+            jetstream_enabled=True,
+            storage="file",
+            replicas=1,
+            ack_wait_seconds=3600.0,
+            max_deliver=5,
+            duplicate_window_seconds=600.0,
+            work_max_age_seconds=604800.0,
+            process_consumer_inactive_threshold_seconds=300.0,
+            user=None,
+            password=None,
+            credentials_file=None,
+        ),
+        on_unexpected_close=lambda exc: unexpected2.append(exc),
+    )
+    monkeypatch.setattr(runtime._adapter, "reconcile_streams", lambda: asyncio.sleep(0))
+
+    async def _cancel_subscribe(**_kwargs: Any) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(runtime._adapter, "subscribe_route", _cancel_subscribe)
+
+    with pytest.raises(asyncio.CancelledError):
+        await runtime.connect(on_response=lambda _e: asyncio.sleep(0), on_operational=lambda _e: asyncio.sleep(0))
+
+    assert fake_nc2.is_closed is True
+    assert runtime._adapter._lifecycle.deliberate_close is True
+    assert unexpected2 == []
+
+
+@pytest.mark.asyncio
+async def test_dead_letter_publish_waits_for_connection_and_pull_runner_deliver_handles_closed_and_disconnected(
+    monkeypatch,
+) -> None:
+    """F5: _publish_dead_letter uses _wait_until_connected_for_publish; PullRunner._deliver stops on
+    ConnectionClosedError and skips term() when set_aside fails while disconnected."""
+
+    fake_nc = _FakeNatsClient()
+    fake_js = _FakeJetStream()
+    fake_nc.jetstream = lambda: fake_js  # type: ignore[method-assign]
+    fake_nc.max_payload = 1024 * 1024
+
+    import nats.aio.client as nats_client
+
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc)
+    monkeypatch.setattr(nats_adapter_module, "PUBLISH_RECONNECT_WAIT_SECONDS", 0.05)
+
+    adapter = NatsTransportAdapter(
+        config=NatsTransportConfig(name="dlq-wait", jetstream_enabled=True),
+        mapper=NatsSubjectMapper(team_id="team_1"),
+    )
+    monkeypatch.setattr(adapter, "validate_streams", lambda: asyncio.sleep(0))
+    await adapter.connect()
+
+    # While disconnected for longer than the wait, _publish_dead_letter refuses without buffering raw record.
+    fake_nc.is_connected = False
+    fake_nc.is_reconnecting = True
+    await fake_nc._callbacks["disconnected_cb"]()
+    raw_msg = SimpleNamespace(
+        data=b"bad-bytes",
+        subject="team_1.agent.a.work",
+        headers={},
+        metadata=SimpleNamespace(num_delivered=5, sequence=SimpleNamespace(stream=9), stream="WORK"),
+        is_acked=False,
+    )
+    stored = await adapter._set_aside(raw_msg, reason="handler_failed", error="boom", subscription_name="sub")
+    assert stored is False
+    assert fake_js.published == []
+    await adapter.close()
+
+    # PullRunner._deliver: ConnectionClosedError stops runner cleanly without term/nak.
+    stopped: list[tuple[str, Optional[BaseException]]] = []
+    termed: list[bool] = []
+    naked: list[bool] = []
+
+    class _Msg:
+        def __init__(self, num_delivered: int) -> None:
+            self.is_acked = False
+            self.metadata = SimpleNamespace(num_delivered=num_delivered)
+
+        async def term(self) -> None:
+            termed.append(True)
+
+        async def nak(self, delay: Optional[float] = None) -> None:
+            del delay
+            naked.append(True)
+
+    async def _raise_closed(_msg: Any) -> None:
+        raise ConnectionClosedError
+
+    runner = PullRunner(
+        name="deliver-closed",
+        jetstream=None,
+        stream_name="WORK",
+        consumer_config=SimpleNamespace(durable_name="d_deliver", max_deliver=3),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=None,
+        callback=_raise_closed,
+        is_closing=lambda: False,
+        logger=logging.getLogger("tests.nats.deliver_closed"),
+        is_connected=lambda: True,
+        on_stopped=lambda name, exc: stopped.append((name, exc)),
+    )
+    await runner._deliver(_Msg(num_delivered=3))
+    assert isinstance(runner._connection_closed_error, ConnectionClosedError)
+    assert termed == [] and naked == []
+
+    # Final delivery whose set_aside fails while disconnected skips message.term().
+    async def _raise_reconnecting(_msg: Any) -> None:
+        raise TransportReconnectingError()
+
+    async def _failed_set_aside(_msg: Any, _reason: str, _error: str) -> bool:
+        return False
+
+    runner2 = PullRunner(
+        name="deliver-disconnected",
+        jetstream=None,
+        stream_name="WORK",
+        consumer_config=SimpleNamespace(durable_name="d_deliver2", max_deliver=3),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=None,
+        callback=_raise_reconnecting,
+        is_closing=lambda: False,
+        logger=logging.getLogger("tests.nats.deliver_disconnected"),
+        is_connected=lambda: False,
+        set_aside=_failed_set_aside,
+    )
+    await runner2._deliver(_Msg(num_delivered=3))
+    assert termed == [] and naked == []
+
+
+@pytest.mark.asyncio
+async def test_close_awaits_force_close_task_handles_self_close_and_aborting_blocks_reconnect_and_publish(
+    monkeypatch,
+) -> None:
+    """F6 & F7: close() awaits in-flight force_close_task (does not cancel mid-_close()), excludes
+    current_task when an async unexpected-close handler calls close(), aborting blocks reconnect/publish,
+    and concurrent close during before_send() raises TransportClosedBeforeSendError (not AttributeError)."""
+
+    from custom_transport import send_barrier
+
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+    close_completed = False
+
+    class _SlowCloseClient(_FakeNatsClient):
+        async def close(self) -> None:
+            nonlocal close_completed
+            close_started.set()
+            await release_close.wait()
+            close_completed = True
+            await super().close()
+
+    fake_nc = _SlowCloseClient()
+    import nats.aio.client as nats_client
+
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc)
+
+    adapter = NatsTransportAdapter(
+        config=NatsTransportConfig(name="abort-close", jetstream_enabled=False),
+        mapper=NatsSubjectMapper(team_id="team_1"),
+    )
+    await adapter.connect()
+
+    # Trigger unexpected abort close and verify aborting state is treated as disconnected and ignores reconnect.
+    adapter._close_unexpectedly(adapter._lifecycle, fake_nc, AuthorizationError())
+    assert adapter.connected is False
+    await adapter._handle_nats_reconnected(adapter._lifecycle)
+    assert adapter.connected is False
+
+    await asyncio.wait_for(close_started.wait(), timeout=2.0)
+    close_task = asyncio.create_task(adapter.close())
+    await asyncio.sleep(0.02)
+    assert not close_task.done()
+    release_close.set()
+    await asyncio.wait_for(close_task, timeout=2.0)
+    assert close_completed is True
+
+    # Async unexpected-close handler calling await adapter.close() from inside force_close_task must not self-cancel.
+    fake_nc2 = _FakeNatsClient()
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc2)
+    handler_finished = asyncio.Event()
+    adapter2: Optional[NatsTransportAdapter] = None
+
+    async def _async_close_handler(_exc: Optional[BaseException]) -> None:
+        assert adapter2 is not None
+        await adapter2.close()
+        handler_finished.set()
+
+    adapter2 = NatsTransportAdapter(
+        config=NatsTransportConfig(name="self-close", jetstream_enabled=False),
+        mapper=NatsSubjectMapper(team_id="team_1"),
+        on_unexpected_close=_async_close_handler,
+    )
+    await adapter2.connect()
+    adapter2._close_unexpectedly(adapter2._lifecycle, fake_nc2, AuthorizationError())
+    await asyncio.wait_for(handler_finished.wait(), timeout=2.0)
+
+    # F7: close() finishing while publish_subject is suspended inside before_send() raises TransportClosedBeforeSendError.
+    fake_nc3 = _FakeNatsClient()
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc3)
+    adapter3 = NatsTransportAdapter(
+        config=NatsTransportConfig(name="before-send-race", jetstream_enabled=False),
+        mapper=NatsSubjectMapper(team_id="team_1"),
+    )
+    await adapter3.connect()
+
+    async def _close_during_barrier() -> None:
+        await adapter3.close()
+
+    monkeypatch.setattr(send_barrier, "_BEFORE_SEND", _close_during_barrier)
+    with pytest.raises(TransportClosedBeforeSendError):
+        await adapter3.publish_subject(
+            subject="team_1.ops",
+            envelope=_sample_envelope(),
+            options=TransportPublishOptions(durable=False),
+        )
+
+
+def test_universal_agent_wires_unexpected_close_handler_and_evaluates_callable_extra_fields(caplog) -> None:
+    """F11 & F14: UniversalAgent.set_transport_closed_handler reaches TeamComms -> NatsTransportAdapter,
+    and UnexpectedCloseSignal.make_handler evaluates callable extra_fields at close time."""
+
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_tools.comms_tools import TeamComms
+
+    agent = UniversalAgent.model_construct(
+        id="temp_auto_id",
+        team_comms=TeamComms(team_id="team_wire"),
+    )
+
+    signal = UnexpectedCloseSignal(force_exit_after_seconds=0.0)
+    handler = signal.make_handler(
+        logging.getLogger("tests.nats.f14"),
+        event="agent_nats_close",
+        stop=lambda: None,
+        extra_fields={"agent_id": lambda: agent.id},
+    )
+    agent.set_transport_closed_handler(handler)
+    adapter = agent.team_comms._ensure_nats_adapter()
+    assert adapter._on_unexpected_close is handler
+
+    # Simulate assign_partition_agent_id updating agent.id after handler registration.
+    agent.id = "partitioned_worker_42"
+    with caplog.at_level(logging.ERROR):
+        handler(AuthorizationError())
+    assert "agent_id=partitioned_worker_42" in caplog.text
+    assert "temp_auto_id" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_gateway_manager_client_close_clears_lifecycle_connected_even_if_runtime_close_raises() -> None:
+    """F16: GatewayManagerClient.close() clears _lifecycle_connected even when _runtime.close() raises."""
+
+    from assistant_gateway.application.manager_client import (
+        GatewayManagerClient,
+        GatewayManagerClientSettings,
+    )
+
+    class _FailingCloseRuntime:
+        def __init__(self) -> None:
+            self.connected = False
+            self.publish_calls = 0
+
+        async def connect(self, **_kwargs: Any) -> None:
+            self.connected = True
+
+        async def close(self) -> None:
+            self.connected = False
+            raise RuntimeError("message_host close failed")
+
+        async def publish_durable(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
+            del envelope, routing_key
+            self.publish_calls += 1
+
+    runtime = _FailingCloseRuntime()
+    client = GatewayManagerClient(
+        settings=GatewayManagerClientSettings(
+            instance_name="inst_f16",
+            team_id="team_f16",
+            user_display_name="User",
+            manager_named_agent_type="TeamArchitect",
+            response_route="user_response_queue",
+            initial_manager_id="manager_1",
+        ),
+        id_generator=SimpleNamespace(new_correlation_id=lambda: "corr_1"),  # type: ignore[arg-type]
+        logger=logging.getLogger("tests.nats.f16"),
+    )
+    client.set_runtime(runtime, use_for_outbound=True)  # type: ignore[arg-type]
+    await client.connect()
+    assert client._lifecycle_connected is True
+
+    with pytest.raises(RuntimeError, match="message_host close failed"):
+        await client.close()
+
+    assert client._lifecycle_connected is False
+    with pytest.raises(RuntimeError, match="Gateway is not connected"):
+        await client.publish_durable(_sample_envelope(), routing_key="manager_1")
+    assert runtime.publish_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_f18_polish_pull_runner_recover_closed_consumer_info_unsubscribe_and_all_auth_markers() -> None:
+    """F18: _recover_from_fetch_error stops on ConnectionClosedError, fetch_dead_letters unsubscribes on
+    consumer_info error, and all three credential refusal markers are recognized."""
+
+    from custom_transport.nats_adapter import _CREDENTIAL_REFUSAL_MARKERS, _is_credential_refusal
+
+    # 1. All 3 credential refusal markers trigger _is_credential_refusal.
+    assert len(_CREDENTIAL_REFUSAL_MARKERS) == 3
+    for marker in _CREDENTIAL_REFUSAL_MARKERS:
+        assert _is_credential_refusal(NatsError(f"nats: '{marker}'")) is True
+    assert _is_credential_refusal(AuthorizationError()) is True
+    assert _is_credential_refusal(NatsError("temporary network reset")) is False
+
+    # 2. PullRunner._recover_from_fetch_error stops cleanly on ConnectionClosedError (directly and during recreate).
+    from nats.js.errors import NotFoundError
+    import custom_transport.nats_pull as nats_pull_module
+
+    class _ClosedRecreateJS:
+        async def consumer_info(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise ConnectionClosedError
+
+    runner = PullRunner(
+        name="recover-closed",
+        jetstream=_ClosedRecreateJS(),
+        stream_name="WORK",
+        consumer_config=SimpleNamespace(durable_name="d_recover", max_deliver=5),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=None,
+        callback=lambda _m: asyncio.sleep(0),
+        is_closing=lambda: False,
+        logger=logging.getLogger("tests.nats.recover_closed"),
+    )
+    assert await runner._recover_from_fetch_error(ConnectionClosedError(), failures=1, quiet=None) is True
+    assert isinstance(runner._connection_closed_error, ConnectionClosedError)
+
+    runner2 = PullRunner(
+        name="recover-recreate-closed",
+        jetstream=_ClosedRecreateJS(),
+        stream_name="WORK",
+        consumer_config=SimpleNamespace(durable_name="d_recover2", max_deliver=5),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=None,
+        callback=lambda _m: asyncio.sleep(0),
+        is_closing=lambda: False,
+        logger=logging.getLogger("tests.nats.recover_recreate_closed"),
+    )
+    orig_backoff = nats_pull_module._ERROR_BACKOFF_SECONDS
+    nats_pull_module._ERROR_BACKOFF_SECONDS = (0.0,)
+    try:
+        assert await runner2._recover_from_fetch_error(NotFoundError(), failures=1, quiet=None) is True
+    finally:
+        nats_pull_module._ERROR_BACKOFF_SECONDS = orig_backoff
+    assert isinstance(runner2._connection_closed_error, ConnectionClosedError)
+
+    # 3. fetch_dead_letters drops and unsubscribes cached subscription when consumer_info raises.
+    unsubscribed = False
+
+    class _CachedSub:
+        async def unsubscribe(self) -> None:
+            nonlocal unsubscribed
+            unsubscribed = True
+
+    class _FailingInfoJS:
+        async def consumer_info(self, stream: str, durable: str) -> Any:
+            del stream, durable
+            raise ConnectionClosedError
+
+    adapter = NatsTransportAdapter(
+        config=NatsTransportConfig(jetstream_enabled=True),
+        mapper=NatsSubjectMapper(team_id="team_1"),
+    )
+    adapter._js = _FailingInfoJS()
+    durable = adapter.mapper.durable_name("dead_letter_watch")
+    adapter._dead_letter_subscriptions[durable] = _CachedSub()
+
+    with pytest.raises(ConnectionClosedError):
+        await adapter.fetch_dead_letters(consumer_route="dead_letter_watch")
+
+    assert durable not in adapter._dead_letter_subscriptions
+    assert unsubscribed is True

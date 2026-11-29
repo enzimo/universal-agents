@@ -1210,7 +1210,10 @@ def instantiate_agent_type(
                     _logger,
                     event="worker_nats_close",
                     stop=agent.set_exit_flag,
-                    extra_fields={"agent_id": agent.id, "named_agent_type": named_agent_type},
+                    extra_fields={
+                        "agent_id": lambda: getattr(agent, "id", "unknown"),
+                        "named_agent_type": named_agent_type,
+                    },
                     forced_exit_event="worker_nats_close_run_cancelled",
                 )
             )
