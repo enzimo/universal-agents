@@ -277,7 +277,7 @@ from custom_transport.base import (
     SubscriptionDelivery,
     TransportPublishOptions,
 )
-from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE, TEAM_LEAD_CONSUMER_ROLE, NatsTransportAdapter
+from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE, NatsTransportAdapter
 from custom_transport.subjects import NatsSubjectMapper
 from custom_agents.task_runtime_coordinator import (
     RuntimeBatchInterrupted,
@@ -306,7 +306,7 @@ from custom_messages.contracts.credentials_v1 import (
     ToolSetupResultV1,
     SignupAutomationRequest,
 )
-from custom_messages.contracts.delivery_v1 import DeliveryReceipt
+from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import (
     CommsMessage,
     ContentType,
@@ -383,6 +383,28 @@ DEFAULT_TEAM_ID = AGENT_DEFAULTS.no_team_id.value
 _TURN_ACTION_ADAPTER = TypeAdapter(TurnAction)
 MARKDOWN_FENCE_PATTERN = re.compile(r"(?<!\\)```")
 MARKDOWN_INLINE_CODE_PATTERN = re.compile(r"(?<!\\)`")
+
+
+def _is_legacy_moved_gateway_delivery(msg_content: Any, msg_meta: Any) -> bool:
+    """True when a legacy NATS wrapper carries a gateway<->agent kind moved to protocol 1 (A3)."""
+
+    if isinstance(msg_content, UserNotification):
+        return True
+    requester_type = getattr(msg_meta, "requester_type", None)
+    if (
+        isinstance(msg_content, Task)
+        and msg_content.task_type == MessageMetaType.REQUEST
+        and msg_content.parent_task_id is None
+        and requester_type == RequesterType.USER_REQUESTER
+    ):
+        return True
+    if (
+        isinstance(msg_content, TaskQuery)
+        and msg_content.query_type == MessageMetaType.RESPONSE
+        and requester_type == RequesterType.USER_REQUESTER
+    ):
+        return True
+    return False
 MARKDOWN_BOLD_PATTERN = re.compile(r"(?<!\\)\*\*")
 MARKDOWN_SINGLE_STAR_PATTERN = re.compile(r"(?<!\\)\*")
 MARKDOWN_BULLET_PATTERN = re.compile(r"(?m)^\s*\*\s+")
@@ -2759,15 +2781,21 @@ class UniversalAgent(BaseModel):
         await send_rejection_claim(
             self, task=task_request, header=msg_header, meta=msg_meta, routing_key=routing_key,
         )
-        await self.team_comms.send_message(
-            message=MessageEnvelope(
-                msg_content=error_task, msg_meta=error_meta, msg_header=header
-            ),
-            routing_key=routing_key,
-            team_id=publish_team_id
-            if publish_team_id and publish_team_id != self.team_id
-            else None,
+        out_envelope = MessageEnvelope(
+            msg_content=error_task, msg_meta=error_meta, msg_header=header
         )
+        from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
+
+        if not await dispatch_gateway_protocol1_outbound(
+            self, envelope=out_envelope, routing_key=routing_key
+        ):
+            await self.team_comms.send_message(
+                message=out_envelope,
+                routing_key=routing_key,
+                team_id=publish_team_id
+                if publish_team_id and publish_team_id != self.team_id
+                else None,
+            )
 
     def _ensure_schedule_store(self) -> ScheduleStore:
         if self._schedule_store is None:
@@ -2983,12 +3011,18 @@ class UniversalAgent(BaseModel):
             agent_id=self.id,
             repair_recorder=self._record_runtime_repair_anomaly,
         )
-        await self.team_comms.send_message(
-            message=MessageEnvelope(
-                msg_content=query, msg_meta=outgoing_meta, msg_header=header
-            ),
-            routing_key=routing_key,
+        out_envelope = MessageEnvelope(
+            msg_content=query, msg_meta=outgoing_meta, msg_header=header
         )
+        from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
+
+        if not await dispatch_gateway_protocol1_outbound(
+            self, envelope=out_envelope, routing_key=routing_key
+        ):
+            await self.team_comms.send_message(
+                message=out_envelope,
+                routing_key=routing_key,
+            )
         return query
 
     async def _send_paused_subtask_response(
@@ -4104,10 +4138,6 @@ class UniversalAgent(BaseModel):
                 msg_header=msg_header,
                 msg_meta=msg_meta,
             )
-        elif isinstance(msg_content, DeliveryReceipt):
-            await self._handle_delivery_receipt(
-                receipt=msg_content, msg_header=msg_header, msg_meta=msg_meta
-            )
         elif isinstance(msg_content, Task):
             if msg_content.task_type is MessageMetaType.RESPONSE:
                 await self._handle_task_response(
@@ -4936,25 +4966,6 @@ class UniversalAgent(BaseModel):
                 # target the requesting agent id and are correlated in memory.
                 self._operational_queue_name = self.id
 
-                from custom_agents.contract_drain import drain_agent
-                from custom_agents.contract_drain_state import is_contract_draining
-
-                if self.is_team_lead and not is_contract_draining(self):
-                    await adapter.subscribe_route(
-                        name=f"{self.id}:lead",
-                        routing_key=self.team_id,
-                        handler=self.on_nats_delivery,
-                        durable_name=self._nats_mapper().durable_name(
-                            f"lead_{self.team_id}"
-                        ),
-                        consumer_role=TEAM_LEAD_CONSUMER_ROLE,
-                        owner_agent_id=self.id,
-                        ready=lambda: not is_contract_draining(self) and mailbox_has_room(self),
-                    )
-                    if is_contract_draining(self):
-                        await drain_agent(self, self._contract_drain.reason)
-
-
             if self.is_team_lead and self.named_agent_type:
                 # The lead is the only TeamArchitect; work addressed to its type
                 # (manager escalations) is admitted to its own queue like any
@@ -5145,6 +5156,20 @@ class UniversalAgent(BaseModel):
             await delivery.ack()
             return
 
+        if _is_legacy_moved_gateway_delivery(msg_content, msg_meta):
+            self._logger.warning(
+                "Refused an obsolete gateway wrapper message on the legacy agent queue; "
+                "this message kind moved to protocol 1. "
+                "event=agent_legacy_moved_kind_refused agent_id=%s message_class=%s "
+                "message_id=%s task_id=%s",
+                self.id,
+                type(msg_content).__name__,
+                msg_header.message_id,
+                getattr(msg_content, "task_id", None) or getattr(msg_content, "parent_task_id", None),
+            )
+            await delivery.ack()
+            return
+
         effective_to_routing_path = msg_header.to_routing_path or delivery.logical_route
         is_for_me = (
             effective_to_routing_path == self.id or delivery.logical_route == self.id
@@ -5153,17 +5178,11 @@ class UniversalAgent(BaseModel):
             effective_to_routing_path in self.named_agent_type_queue_map.values()
             or delivery.logical_route in self.named_agent_type_queue_map.values()
         )
-        # The durable lead subscription uses the team id, not a process id or
-        # named-type queue. Accept it only on that subscription for this lead.
-        is_for_team_lead = (
-            effective_to_routing_path == self.team_id
-            and delivery.logical_route == self.team_id
-            and self.is_team_lead
-        )
 
-        # Nothing is broadcast to every agent's mailbox any more (message contract step 7d):
-        # a delivery is this agent's, its type's, or the lead's.
-        should_process = is_for_me or is_for_my_type or is_for_team_lead
+        # Nothing is broadcast to every agent's mailbox any more (message contract step 7d),
+        # and the obsolete lead_<team> consumer is deleted in step 6a: a legacy delivery is
+        # only this agent's or its type's.
+        should_process = is_for_me or is_for_my_type
         if not should_process:
             self._logger.warning(
                 "NATS delivery does not target this agent. "
@@ -5426,11 +5445,6 @@ class UniversalAgent(BaseModel):
 
     async def _handle_task_request(self, *args, **kwargs):
         return await task_message_runtime._handle_task_request(self, *args, **kwargs)
-
-    async def _handle_delivery_receipt(self, *args, **kwargs):
-        return await task_message_runtime._handle_delivery_receipt(
-            self, *args, **kwargs
-        )
 
     async def _check_and_process_next_task(self, lane: str = MAIN_LANE):
         """Start the lane's next queued task; a parallel lane's worker already holds its lane."""

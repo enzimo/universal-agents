@@ -336,6 +336,8 @@ class RequestRepository(Protocol):
         query_text: str,
         query_payload_json: str | None = None,
         owner_canonical_user_id: str | None = None,
+        asking_agent_id: str | None = None,
+        asking_agent_role: str | None = None,
     ) -> PendingQueryAdded: ...
 
     def get_pending_query(self, task_query_id: str) -> PendingQueryRecord | None: ...

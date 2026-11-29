@@ -491,7 +491,6 @@ _ROUTES = {
     "agent id": ("worker_7", None, "team_303.agent.worker_7.work"),
     "type queue by map": ("team_303_WebResearchAgent", None, "team_303.type.WebResearchAgent.work"),
     "type queue by meta": ("team_303_CodeWritingAgent", "CodeWritingAgent", "team_303.type.CodeWritingAgent.work"),
-    "the lead": ("team_303", None, "team_303.lead.work"),
     "the gateway": ("team_303_gateway_response", None, "team_303.gateway.team_303_gateway_response.response"),
 }
 
@@ -538,3 +537,19 @@ def test_the_gateways_commands_to_the_lead_still_go_to_its_control_mailbox():
     assert NatsSubjectMapper(team_id="team_303").route_subject("manager_1", envelope=command) == (
         "team_303.agent.manager_1.control"
     )
+
+
+def test_routing_to_deleted_lead_work_subject_raises_value_error():
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+
+    envelope = MessageEnvelope(
+        msg_content=TaskSteering(
+            steering_type=TaskSteeringType.STATUS,
+            target_task_id="task_1",
+            guidance_text="status check",
+        ),
+        msg_header=MessageHeader(from_agent_id="manager", to_routing_path="team_303"),
+        msg_meta=MessageMeta(),
+    )
+    with pytest.raises(ValueError, match="deleted in step 6a"):
+        NatsSubjectMapper(team_id="team_303").route_subject("team_303", envelope=envelope)

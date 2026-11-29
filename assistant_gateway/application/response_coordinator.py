@@ -187,12 +187,15 @@ class GatewayResponseCoordinator:
             ):
                 rendered_query = render_task_query_text(content)
                 if query_handler is None:
+                    header = getattr(envelope, "msg_header", None)
                     arrival = self._questions.ask(
                         session_key=session_key,
                         correlation_id=correlation_id,
                         conversation_id=conversation_id,
                         query=content,
                         rendered_text=rendered_query,
+                        asking_agent_id=getattr(header, "from_agent_id", None),
+                        asking_agent_role=getattr(header, "asking_agent_role", None),
                     )
                     if arrival.display == QuestionDisplay.NOTHING:
                         continue  # a repeat of an ended question; keep waiting
@@ -212,6 +215,7 @@ class GatewayResponseCoordinator:
                 response_text = query_handler(content)
                 if inspect.isawaitable(response_text):
                     response_text = await response_text
+                header = getattr(envelope, "msg_header", None)
                 try:
                     await self._reply_to_task_query(
                         content,
@@ -219,6 +223,8 @@ class GatewayResponseCoordinator:
                         response_text=str(response_text),
                         session_key=session_key,
                         conversation_id=conversation_id,
+                        asking_agent_id=getattr(header, "from_agent_id", None),
+                        asking_agent_role=getattr(header, "asking_agent_role", None),
                     )
                 except GatewayAuthorityTokenUnavailable:
                     self._logger.warning(

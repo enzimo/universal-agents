@@ -144,16 +144,18 @@ async def test_actual_agent_failure_is_preserved_before_ending(adapter):
     agent._ensure_nats_transport_adapter = lambda: adapter
     agent._handle_task_request.side_effect = RuntimeError("task storage failed")
     durable = adapter.mapper.durable_name("actual_agent")
+    type_queue = f"{agent.team_id}_TeamArchitect"
+    agent.named_agent_type_queue_map = {"TeamArchitect": type_queue}
     await adapter.subscribe_route(
-        name="actual_agent", routing_key=agent.team_id,
+        name="actual_agent", routing_key=type_queue,
         handler=agent.on_nats_delivery, durable_name=durable,
     )
     payload = encode_envelope(MessageEnvelope(
-        msg_header=MessageHeader(from_agent_id="gateway", to_routing_path=agent.team_id),
+        msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path=type_queue),
         msg_meta=MessageMeta(to_named_agent_type="TeamArchitect"),
         msg_content=Task(task_type=MessageMetaType.REQUEST, problem_statement="failed request"),
     ))
-    await adapter._js.publish(adapter.mapper.lead_work_subject(), payload)
+    await adapter._js.publish(adapter.mapper.named_type_work_subject("TeamArchitect"), payload)
     assert await _wait_until(
         lambda: _consumer_settled(adapter._js, adapter.mapper.work_stream_name(), durable),
         timeout=10,
@@ -168,7 +170,7 @@ async def test_actual_agent_failure_is_preserved_before_ending(adapter):
 
     # The same production callback still handles ordinary subsequent work.
     agent._handle_task_request.side_effect = None
-    await adapter._js.publish(adapter.mapper.lead_work_subject(), payload)
+    await adapter._js.publish(adapter.mapper.named_type_work_subject("TeamArchitect"), payload)
     assert await _wait_until(
         lambda: _consumer_settled(adapter._js, adapter.mapper.work_stream_name(), durable),
         timeout=10,

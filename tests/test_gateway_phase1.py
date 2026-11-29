@@ -67,10 +67,10 @@ from custom_messages.contracts.credentials_v1 import (
     ToolSetupResultV1,
 )
 from custom_messages.contracts.delivery_v1 import (
-    DeliveryReceipt,
     UserNotification,
     UserNotificationAttachment,
 )
+from assistant_gateway.domain.protocol1_ports import GatewayDeliveryReceiptDispatch
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -5632,12 +5632,15 @@ async def test_gateway_delivers_urgent_user_notification_through_gateway_context
     config.delivery.urgent_keywords = []
     delivered_events: list[gateway_module.GatewayDeliveryEvent] = []
     manager_transport = _CaptureGatewayManagerTransport()
+    captured_receipts: list[GatewayDeliveryReceiptDispatch] = []
+    p1_work = SimpleNamespace(send_delivery_receipt=AsyncMock(side_effect=captured_receipts.append))
     gateway = UserGateway(
         config,
         output_sink=None,
         event_sink=lambda event: delivered_events.append(event),
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
         manager_transport=manager_transport,
+        protocol1_work_bridge=p1_work,
     )
     envelope = MessageEnvelope(
         msg_content=UserNotification(
@@ -5698,14 +5701,11 @@ async def test_gateway_delivers_urgent_user_notification_through_gateway_context
     assert delivered.read_bytes() == image_path.read_bytes()
     assert delivered_events[0].attachments[0].sha256 == hashlib.sha256(b"png-data").hexdigest()
     assert not gateway.state_store.list_pending_deliveries()
-    assert len(manager_transport.durable) == 1
-    published, routing_key = manager_transport.durable[0]
-    assert routing_key == config.gateway.team_id
-    assert isinstance(published.msg_content, DeliveryReceipt)
-    assert published.msg_content.task_id == "task_1"
-    assert published.msg_content.conversation_id == "conversation_1"
-    assert published.msg_content.correlation_id == "notify_corr_1"
-    assert published.msg_content.delivery_via == "immediate"
+    assert manager_transport.durable == []
+    assert len(captured_receipts) == 1
+    assert captured_receipts[0].task_id == "task_1"
+    assert captured_receipts[0].conversation_id == "conversation_1"
+    assert captured_receipts[0].via == "immediate"
 
 
 @pytest.mark.asyncio
@@ -5719,12 +5719,15 @@ async def test_gateway_delivers_current_thread_user_notification_during_quiet_ho
     config.delivery.quiet_hours.allow_urgent_delivery = False
     delivered_events: list[gateway_module.GatewayDeliveryEvent] = []
     manager_transport = _CaptureGatewayManagerTransport()
+    captured_receipts: list[GatewayDeliveryReceiptDispatch] = []
+    p1_work = SimpleNamespace(send_delivery_receipt=AsyncMock(side_effect=captured_receipts.append))
     gateway = UserGateway(
         config,
         output_sink=None,
         event_sink=lambda event: delivered_events.append(event),
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
         manager_transport=manager_transport,
+        protocol1_work_bridge=p1_work,
     )
     envelope = MessageEnvelope(
         msg_content=UserNotification(
@@ -5766,14 +5769,11 @@ async def test_gateway_delivers_current_thread_user_notification_during_quiet_ho
     assert delivered_events[0].chat_id == "-100999"
     assert delivered_events[0].thread_id == "99"
     assert not gateway.state_store.list_pending_deliveries()
-    assert len(manager_transport.durable) == 1
-    published, routing_key = manager_transport.durable[0]
-    assert routing_key == config.gateway.team_id
-    assert isinstance(published.msg_content, DeliveryReceipt)
-    assert published.msg_content.task_id == "task_1"
-    assert published.msg_content.conversation_id == "conversation_1"
-    assert published.msg_content.correlation_id == "notify_corr_current_thread"
-    assert published.msg_content.delivery_via == "immediate"
+    assert manager_transport.durable == []
+    assert len(captured_receipts) == 1
+    assert captured_receipts[0].task_id == "task_1"
+    assert captured_receipts[0].conversation_id == "conversation_1"
+    assert captured_receipts[0].via == "immediate"
 
 
 @pytest.mark.asyncio
@@ -6152,6 +6152,8 @@ async def test_gateway_unsolicited_timer_delivery_emits_receipt_immediately(
     config = _build_test_config(tmp_path)
     outputs: list[str] = []
     manager_transport = _CaptureGatewayManagerTransport()
+    captured_receipts: list[GatewayDeliveryReceiptDispatch] = []
+    p1_work = SimpleNamespace(send_delivery_receipt=AsyncMock(side_effect=captured_receipts.append))
     delivered_at = datetime(2026, 1, 2, 18, 0, tzinfo=timezone.utc)
     gateway = UserGateway(
         config,
@@ -6159,6 +6161,7 @@ async def test_gateway_unsolicited_timer_delivery_emits_receipt_immediately(
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
         manager_transport=manager_transport,
         clock=_FixedGatewayClock(delivered_at),
+        protocol1_work_bridge=p1_work,
     )
     gateway.state_store.create_session(
         session_key="session_sched1234",
@@ -6199,14 +6202,11 @@ async def test_gateway_unsolicited_timer_delivery_emits_receipt_immediately(
     request = gateway.state_store.get_request("schedule_corr_sched1234")
     assert request is not None
     assert request.status == "delivered"
-    assert len(manager_transport.durable) == 1
-    published, routing_key = manager_transport.durable[0]
-    assert routing_key == config.gateway.team_id
-    assert isinstance(published.msg_content, DeliveryReceipt)
-    assert published.msg_content.task_id == "task_id_reminder_fire"
-    assert published.msg_content.delivery_via == "immediate"
-    assert published.msg_content.scheduled_job_id == "sched_test1234"
-    assert published.msg_content.delivered_at == delivered_at.isoformat()
+    assert manager_transport.durable == []
+    assert len(captured_receipts) == 1
+    assert captured_receipts[0].task_id == "task_id_reminder_fire"
+    assert captured_receipts[0].via == "immediate"
+    assert captured_receipts[0].schedule_id == "sched_test1234"
 
 
 @pytest.mark.asyncio
@@ -6216,11 +6216,14 @@ async def test_gateway_deferred_timer_delivery_emits_receipt_on_digest_release(
     config = _build_test_config(tmp_path)
     outputs: list[str] = []
     manager_transport = _CaptureGatewayManagerTransport()
+    captured_receipts: list[GatewayDeliveryReceiptDispatch] = []
+    p1_work = SimpleNamespace(send_delivery_receipt=AsyncMock(side_effect=captured_receipts.append))
     gateway = UserGateway(
         config,
         output_sink=lambda text: outputs.append(text),
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
         manager_transport=manager_transport,
+        protocol1_work_bridge=p1_work,
     )
     gateway.state_store.create_session(
         session_key="session_sched1234",
@@ -6262,6 +6265,7 @@ async def test_gateway_deferred_timer_delivery_emits_receipt_on_digest_release(
     assert request is not None
     assert request.status == "deferred"
     assert manager_transport.durable == []
+    assert captured_receipts == []
 
     released = await gateway.application.release_due_deliveries()
 
@@ -6270,12 +6274,10 @@ async def test_gateway_deferred_timer_delivery_emits_receipt_on_digest_release(
     request = gateway.state_store.get_request("schedule_corr_sched1234")
     assert request is not None
     assert request.status == "delivered"
-    assert len(manager_transport.durable) == 1
-    published, routing_key = manager_transport.durable[0]
-    assert routing_key == config.gateway.team_id
-    assert isinstance(published.msg_content, DeliveryReceipt)
-    assert published.msg_content.task_id == "task_id_reminder_fire"
-    assert published.msg_content.delivery_via == "digest"
+    assert manager_transport.durable == []
+    assert len(captured_receipts) == 1
+    assert captured_receipts[0].task_id == "task_id_reminder_fire"
+    assert captured_receipts[0].via == "digest"
 
 
 @pytest.mark.asyncio
@@ -6285,11 +6287,14 @@ async def test_gateway_automation_reply_still_emits_delivery_receipt(
     config = _build_test_config(tmp_path)
     outputs: list[str] = []
     manager_transport = _CaptureGatewayManagerTransport()
+    captured_receipts: list[GatewayDeliveryReceiptDispatch] = []
+    p1_work = SimpleNamespace(send_delivery_receipt=AsyncMock(side_effect=captured_receipts.append))
     gateway = UserGateway(
         config,
         output_sink=lambda text: outputs.append(text),
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
         manager_transport=manager_transport,
+        protocol1_work_bridge=p1_work,
     )
     gateway.state_store.create_session(
         session_key="session_auto1234",
@@ -6345,12 +6350,10 @@ async def test_gateway_automation_reply_still_emits_delivery_receipt(
     request = gateway.state_store.get_request("automation_corr_1234")
     assert request is not None
     assert request.status == "delivered"
-    assert len(manager_transport.durable) == 1
-    published, routing_key = manager_transport.durable[0]
-    assert routing_key == config.gateway.team_id
-    assert isinstance(published.msg_content, DeliveryReceipt)
-    assert published.msg_content.task_id == "task_automation_reply_1234"
-    assert published.msg_content.delivery_via == "immediate"
+    assert manager_transport.durable == []
+    assert len(captured_receipts) == 1
+    assert captured_receipts[0].task_id == "task_automation_reply_1234"
+    assert captured_receipts[0].via == "immediate"
 
 
 def _manager_status(config, manager_id: str = "manager_live_123") -> AgentStatus:

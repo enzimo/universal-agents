@@ -21,6 +21,10 @@ from assistant_gateway.application.local_responses import (
 )
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayIdGenerator
+from assistant_gateway.domain.protocol1_ports import (
+    GatewayProtocol1WorkPort,
+    GatewayTaskRequestDispatch,
+)
 from assistant_gateway.application.request_context import (
     GatewayAdmissionDecision,
     GatewayAuthorityTokenUnavailable,
@@ -137,6 +141,7 @@ class GatewayInteractiveSubmissionService:
         transcript: GatewayTranscriptService,
         personal_setup: GatewayPersonalSetupGate,
         request_sent: Callable[[str], None] = lambda task_id: None,
+        protocol1_work: GatewayProtocol1WorkPort | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -155,6 +160,7 @@ class GatewayInteractiveSubmissionService:
         self._personal_setup = personal_setup
         # Told the request's task once the team lead has it (Web Chat's agent trail, request_agents_service).
         self._request_sent = request_sent
+        self._protocol1_work = protocol1_work
         self._logger = logger or logging.getLogger(__name__)
 
     async def submit(
@@ -610,7 +616,13 @@ class GatewayInteractiveSubmissionService:
                 manager_id,
                 len(request.attachments),
             )
-            await self._publish_request(envelope, routing_key=manager_id, correlation_id=correlation_id)
+            await self._publish_request(
+                envelope,
+                routing_key=manager_id,
+                correlation_id=correlation_id,
+                request_id=request_context_id(task),
+                parallel_thread=parallel_thread,
+            )
             # The team lead has the request and works on it first; the agent trail shows that at once.
             self._request_sent(task.task_id)
             self._logger.info(
@@ -635,8 +647,40 @@ class GatewayInteractiveSubmissionService:
         *,
         routing_key: str,
         correlation_id: str,
+        request_id: str,
+        parallel_thread: bool,
     ) -> None:
         try:
+            if self._protocol1_work is not None:
+                task = envelope.msg_content
+                meta = envelope.msg_meta
+                gw_ctx = meta.gateway_context if meta is not None else None
+                delivery_ref = getattr(gw_ctx, "delivery_ref", None)
+                token = getattr(gw_ctx, "task_context", None)
+                person_ref = getattr(token, "person", None)
+                if not delivery_ref or not person_ref or not isinstance(task, Task):
+                    raise RuntimeError(
+                        "Interactive protocol 1 task.request requires a delivery reference and signed person token."
+                    )
+                await self._protocol1_work.send_task_request(
+                    GatewayTaskRequestDispatch(
+                        task_id=task.task_id,
+                        manager_id=routing_key,
+                        instructions=str(task.problem_statement or ""),
+                        delivery_ref=delivery_ref,
+                        person_ref=person_ref,
+                        request_id=request_id,
+                        correlation_id=correlation_id,
+                        delivery_mode=DELIVERY_MODE_INTERACTIVE,
+                        origin="person_request",
+                        conversation_id=meta.conversation_id if meta is not None else None,
+                        follows_task_id=meta.followup_to_task_id if meta is not None else None,
+                        time_zone=meta.request_timezone if meta is not None else None,
+                        parallel_thread=parallel_thread,
+                        replied_message=task.replied_message,
+                    )
+                )
+                return
             await self._manager.publish_durable(envelope, routing_key=routing_key)
         except Exception:
             # A missing publication acknowledgment does not prove the broker

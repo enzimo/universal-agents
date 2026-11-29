@@ -482,10 +482,9 @@ class BlobService:
         ended_at: Optional[datetime] = None,
         sender_is_lead: bool = False,
         sender_is_team_services: bool = False,
-        sender_is_agent: bool = False,
         replay_admission: Optional[ReplayAdmission] = None,
     ) -> RequestTaskEndResult:
-        """Atomically verify sender authority, update request blob expiry, delete mapping, and record replay (C37).
+        """Atomically verify sender authority, update request blob expiry, delete mapping, and record replay (C37, C38).
 
         Never guesses ``task_id`` as ``request_id`` when no mapping exists: logs
         ``event=blob_request_end_unmapped`` and leaves all blob owners unchanged.
@@ -502,7 +501,6 @@ class BlobService:
                 expires_at_utc=expires_at,
                 sender_is_lead=sender_is_lead,
                 sender_is_team_services=sender_is_team_services,
-                sender_is_agent=sender_is_agent,
                 replay_admission=replay_admission,
             )
         if result.outcome == "updated" and result.owners_updated:

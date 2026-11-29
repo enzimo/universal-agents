@@ -10,7 +10,7 @@ import asyncio
 import dataclasses
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from access_control.ownership import answer_context_id
@@ -28,6 +28,11 @@ from assistant_gateway.application.pending_questions import (
     stored_task_query,
 )
 from assistant_gateway.application.ports import GatewayIdGenerator
+from assistant_gateway.domain.protocol1_ports import (
+    GatewayProtocol1WorkPort,
+    GatewayTaskAnswerDispatch,
+    TargetWorkerEndedError,
+)
 from assistant_gateway.application.request_context import (
     GatewayAuthorityTokenUnavailable,
     GatewayRequestContextService,
@@ -62,6 +67,7 @@ from custom_messages.enums import MessageMetaType, RequesterType
 
 # Shown after a refused answer when the next question is shown in its reply.
 NEXT_QUESTION_INTRO_TEXT = "This question is waiting for your answer:"
+WORKER_ENDED_TEXT = "That task is no longer running, so your answer could not be sent."
 
 
 @dataclass(frozen=True)
@@ -153,6 +159,8 @@ class GatewayClarificationCore:
         request_context: GatewayRequestContextService,
         manager: GatewayManagerClient,
         id_generator: GatewayIdGenerator,
+        protocol1_work: GatewayProtocol1WorkPort | None = None,
+        is_agent_live: Callable[[str], bool] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -163,6 +171,8 @@ class GatewayClarificationCore:
         self._request_context = request_context
         self._manager = manager
         self._id_generator = id_generator
+        self._protocol1_work = protocol1_work
+        self._is_agent_live = is_agent_live
         self._logger = logger or logging.getLogger(__name__)
 
     def expire_stale_on_startup(self) -> int:
@@ -279,6 +289,8 @@ class GatewayClarificationCore:
         conversation_id: str | None,
         replied_message: RepliedMessage | None = None,
         attachments: Sequence[UserTaskAttachment] = (),
+        asking_agent_id: str | None = None,
+        asking_agent_role: str | None = None,
     ) -> None:
         """Send the person's answer, with the files they sent with it, to the question's task.
 
@@ -320,6 +332,59 @@ class GatewayClarificationCore:
             ),
         )
         await self._request_context.ensure_signer_ready()
+        gateway_context = self._request_context.build_gateway_context(
+            session_key=session.session_key,
+            delivery_mode=DELIVERY_MODE_INTERACTIVE,
+            route=GatewayRequestRoute(
+                channel_name=session.channel_name,
+                user_id=session.user_id,
+                chat_id=session.chat_id,
+                thread_id=session.thread_id,
+                canonical_user_id=session.owner_canonical_user_id,
+            ),
+            manager_agent_id=manager_id,
+            root_task_id=task_query.parent_task_id,
+            conversation_id=conversation_id,
+            context_id=answer_context_id(answer),
+        )
+        if self._protocol1_work is not None:
+            stored = self._questions.get(task_query.task_query_id)
+            resolved_agent_id = asking_agent_id or (stored.asking_agent_id if stored is not None else None)
+            resolved_role = asking_agent_role or (stored.asking_agent_role if stored is not None else None)
+            if not resolved_role:
+                resolved_role = "lead" if (not resolved_agent_id or resolved_agent_id == manager_id) else "worker"
+            token = getattr(gateway_context, "task_context", None)
+            person_ref = getattr(token, "person", None)
+            if not person_ref or not task_query.parent_task_id:
+                raise RuntimeError("Protocol 1 task.answer requires a signed person token and parent task id.")
+            live_fn = self._is_agent_live or (lambda agent_id: agent_id == manager_id)
+            await self._protocol1_work.send_task_answer(
+                GatewayTaskAnswerDispatch(
+                    question_id=answer.task_query_id,
+                    task_id=task_query.parent_task_id,
+                    root_task_id=task_query.parent_task_id,
+                    person_ref=person_ref,
+                    request_id=answer_context_id(answer),
+                    correlation_id=correlation_id,
+                    asking_agent_id=resolved_agent_id,
+                    asking_agent_role=resolved_role,
+                    text=response_text,
+                    selected_choice_ids=tuple(answer.selected_choice_ids or ()),
+                    replied_message=replied_message,
+                ),
+                current_lead_id=manager_id,
+                is_agent_live=live_fn,
+            )
+            self._requests.record(
+                correlation_id=correlation_id,
+                session_key=session.session_key,
+                request_kind="interactive_query_response",
+                request_text=response_text,
+                conversation_id=conversation_id,
+                followup_to_task_id=task_query.parent_task_id,
+                status="responded",
+            )
+            return
         envelope = MessageEnvelope(
             msg_content=answer,
             msg_meta=MessageMeta(
@@ -329,21 +394,7 @@ class GatewayClarificationCore:
                 request_timezone=presentation.timezone,
                 requester_type=RequesterType.USER_REQUESTER,
                 is_response_requested=True,
-                gateway_context=self._request_context.build_gateway_context(
-                    session_key=session.session_key,
-                    delivery_mode=DELIVERY_MODE_INTERACTIVE,
-                    route=GatewayRequestRoute(
-                        channel_name=session.channel_name,
-                        user_id=session.user_id,
-                        chat_id=session.chat_id,
-                        thread_id=session.thread_id,
-                        canonical_user_id=session.owner_canonical_user_id,
-                    ),
-                    manager_agent_id=manager_id,
-                    root_task_id=task_query.parent_task_id,
-                    conversation_id=conversation_id,
-                    context_id=answer_context_id(answer),
-                ),
+                gateway_context=gateway_context,
             ),
             msg_header=MessageHeader(
                 from_agent_id=self._settings.response_route,
@@ -463,6 +514,8 @@ class GatewayClarificationApplication:
                     conversation_id=question.conversation_id,
                     replied_message=replied_message,
                     attachments=attachments,
+                    asking_agent_id=question.asking_agent_id,
+                    asking_agent_role=question.asking_agent_role,
                 )
                 published = True
                 self._logger.info(
@@ -484,20 +537,22 @@ class GatewayClarificationApplication:
                     query_handler=None,
                     response_task_id=question.parent_task_id,
                 )
-        except GatewayAuthorityTokenUnavailable:
-            if not published:
-                self._questions.release_answer(question)
-            self._logger.warning(
-                "Could not sign a person's answer to a question yet; leaving the question open. "
-                "event=gateway_question_answer_signer_unavailable task_query_id=%s session_key=%s",
-                task_query_id,
-                session_key,
-            )
+        except TargetWorkerEndedError:
             return not_sent(
-                self._local_responses.create(
-                    text=SIGNER_UNAVAILABLE_USER_MESSAGE,
+                await self._handle_worker_ended(
+                    question=question,
+                    published=published,
                     correlation_id=correlation_id,
-                    conversation_id=question.conversation_id,
+                    session_key=session_key,
+                )
+            )
+        except GatewayAuthorityTokenUnavailable:
+            return not_sent(
+                self._handle_signer_unavailable(
+                    question=question,
+                    published=published,
+                    correlation_id=correlation_id,
+                    session_key=session_key,
                 )
             )
         except BaseException:
@@ -506,6 +561,54 @@ class GatewayClarificationApplication:
             if not published:
                 self._questions.release_answer(question)
             raise
+
+    async def _handle_worker_ended(
+        self,
+        *,
+        question: PendingQueryRecord,
+        published: bool,
+        correlation_id: str,
+        session_key: str,
+    ) -> GatewayResponse:
+        if not published:
+            self._questions.release_answer(question)
+            self._questions.close(question, status=PendingQueryStatus.REQUEST_ENDED)
+        self._logger.warning(
+            "Closed question because its asking non-lead worker has ended; did not redirect answer to lead. "
+            "event=gateway_question_worker_ended task_query_id=%s asking_agent_id=%s session_key=%s",
+            question.task_query_id,
+            question.asking_agent_id or "-",
+            session_key,
+        )
+        await self._questions.show_next(session_key)
+        return self._local_responses.create(
+            text=WORKER_ENDED_TEXT,
+            message_type=NOTE_MESSAGE_TYPE,
+            correlation_id=correlation_id,
+            conversation_id=question.conversation_id,
+        )
+
+    def _handle_signer_unavailable(
+        self,
+        *,
+        question: PendingQueryRecord,
+        published: bool,
+        correlation_id: str,
+        session_key: str,
+    ) -> GatewayResponse:
+        if not published:
+            self._questions.release_answer(question)
+        self._logger.warning(
+            "Could not sign a person's answer to a question yet; leaving the question open. "
+            "event=gateway_question_answer_signer_unavailable task_query_id=%s session_key=%s",
+            question.task_query_id,
+            session_key,
+        )
+        return self._local_responses.create(
+            text=SIGNER_UNAVAILABLE_USER_MESSAGE,
+            correlation_id=correlation_id,
+            conversation_id=question.conversation_id,
+        )
 
     def _not_sent(self, question: PendingQueryRecord) -> GatewayResponse:
         """Refuse a message for a question that is no longer open.

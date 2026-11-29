@@ -218,12 +218,15 @@ async def publish_internal_improvement_schedule_ensure(agent: Any) -> bool:
         return False
 
     team_id = str(getattr(agent, "team_id", None) or "NO_TEAM")
+    lead_queue = f"{team_id}_{TEAM_ARCHITECT_AGENT_TYPE}"
+    meta = scheduled_message.payload_meta.model_copy(deep=True)
+    meta.to_named_agent_type = TEAM_ARCHITECT_AGENT_TYPE
     envelope = MessageEnvelope(
         msg_content=scheduled_message,
-        msg_meta=scheduled_message.payload_meta.model_copy(deep=True),
+        msg_meta=meta,
         msg_header=MessageHeader(
             from_agent_id=getattr(agent, "id", None),
-            to_routing_path=team_id,
+            to_routing_path=lead_queue,
             response_routing_key=getattr(agent, "id", None),
             agent_signature="",
             idempotency_key=(
@@ -232,7 +235,7 @@ async def publish_internal_improvement_schedule_ensure(agent: Any) -> bool:
         ),
     )
     try:
-        await agent.team_comms.send_message(message=envelope, routing_key=team_id)
+        await agent.team_comms.send_message(message=envelope, routing_key=lead_queue)
     except Exception:
         agent._logger.exception(
             "[%s] Failed to request the manager-owned internal improvement schedule. "

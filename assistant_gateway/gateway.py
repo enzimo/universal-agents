@@ -780,6 +780,136 @@ def _knowledge_blobs(runtime: object, *, team: str) -> Any:
     )
 
 
+def _resolve_admin_targets(
+    *,
+    config: GatewayInstanceConfig,
+    session_repository: SessionRepository,
+    identity_repository: IdentityRepository,
+) -> tuple[Any, ...]:
+    """Resolve one active chat session per active team administrator on this gateway (C33, C36)."""
+
+    from access_control.people import is_administrator
+    from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
+    from custom_messages.contracts.access_v2 import PersonStanding
+    from storage.access_repository import AccessRepository
+
+    admin_ids: list[str] = []
+    try:
+        people = AccessRepository(config.manager_storage_settings).team_people(config.manager.team_id)
+        for person in people:
+            if person.standing == PersonStanding.ACTIVE and is_administrator(person.roles):
+                admin_ids.append(person.person_id)
+    except Exception:  # noqa: BLE001 - fall back to no targets rather than failing the receiver
+        logger.warning(
+            "Could not list team administrators from access store for protocol 1 notice routing. "
+            "event=gateway_admin_targets_lookup_failed team=%s",
+            config.manager.team_id,
+            exc_info=True,
+        )
+    if not admin_ids and config.user.canonical_user_id:
+        user = identity_repository.get_user(config.user.canonical_user_id)
+        if user is not None and user.status == "active":
+            admin_ids.append(user.canonical_user_id)
+    targets: list[ResolvedProtocol1Delivery] = []
+    seen_sessions: set[str] = set()
+    for admin_id in dict.fromkeys(admin_ids):
+        sessions = session_repository.list_sessions(
+            limit=20,
+            status="active",
+            owner_canonical_user_id=admin_id,
+        )
+        if not sessions:
+            continue
+        session = sessions[0]
+        if session.session_key in seen_sessions:
+            continue
+        seen_sessions.add(session.session_key)
+        targets.append(
+            ResolvedProtocol1Delivery(
+                session_key=session.session_key,
+                session=session,
+                delivery_ref=None,
+                channel_name=session.channel_name,
+                user_id=session.user_id,
+                chat_id=session.chat_id,
+                thread_id=session.thread_id,
+                conversation_id=session.conversation_id,
+                canonical_user_id=admin_id,
+                correlation_id=None,
+                scheduled_job_id=None,
+                original_message_id=None,
+                request_record=None,
+            )
+        )
+    return tuple(targets)
+
+
+def _gateway_protocol1_work_bridge(
+    config: GatewayInstanceConfig,
+    *,
+    runtime: object,
+    state_storage_settings: StorageSettings,
+    projection: GatewayDeliveryProjection,
+    requests: GatewayRequestService,
+    manager_client: GatewayManagerClient,
+    session_repository: SessionRepository,
+    identity_repository: IdentityRepository,
+) -> Any:
+    """Build and attach ``GatewayProtocol1WorkBridge`` when this gateway runs a protocol 1 message host."""
+
+    message_host = getattr(runtime, "message_host", None)
+    if message_host is None:
+        return None
+    try:
+        edge_ids = message_host.edge_ids_for_team(config.manager.team_id)
+    except ValueError as exc:
+        logger.warning(
+            "Gateway protocol 1 work bridge not started because no valid edge id is configured for team %s: %s "
+            "event=gateway_protocol1_work_bridge_no_edges team=%s",
+            config.manager.team_id,
+            exc,
+            config.manager.team_id,
+        )
+        return None
+
+    from assistant_gateway.message_host import GatewayHostUnavailable
+    from assistant_gateway.protocol1_work import (
+        create_gateway_protocol1_work_bridge,
+        jetstream_provider_for_message_host,
+    )
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+
+    def _identity_provider() -> Any:
+        host = getattr(message_host, "host", None)
+        identity = getattr(host, "identity", None)
+        if identity is None or not getattr(message_host, "_joined", False):
+            raise GatewayHostUnavailable("The gateway has not joined the installation yet.")
+        return identity
+
+    scope = f"gateway:{message_host.runtime_id}:{config.manager.team_id}"
+    bridge = create_gateway_protocol1_work_bridge(
+        team_id=config.manager.team_id,
+        edge_ids=edge_ids,
+        outbox_repository=Protocol1DurableOutboxRepository(state_storage_settings),
+        replay_ledger=Protocol1ReplayLedger(state_storage_settings, receiver_scope=scope),
+        js=jetstream_provider_for_message_host(message_host),
+        owner_scope=scope,
+        projection=projection,
+        requests=requests,
+        manager_client=manager_client,
+        identity_provider=_identity_provider,
+        admin_targets_resolver=lambda: _resolve_admin_targets(
+            config=config,
+            session_repository=session_repository,
+            identity_repository=identity_repository,
+        ),
+        logger=logger,
+    )
+    message_host.attach_work_bridge(bridge)
+    return bridge
+
+
 def _gateway_service_tasks(gateway: "UserGateway") -> list[asyncio.Task[Any]]:
     """Start optional background loops owned by the gateway's application services."""
 
@@ -854,6 +984,7 @@ class UserGateway:
         activity_source: GatewayActivitySource | None = None,
         team_services: GatewayTeamServices | None = None,
         token_signer: Any = None,
+        protocol1_work_bridge: Any = None,
     ):
         self.config = config
         self._logger = logger
@@ -1078,6 +1209,20 @@ class UserGateway:
             write_manager_route=ConfigGatewayManagerRouteWriter(config),
             trace_enabled=lambda: is_reply_routing_trace_enabled(config.agent.debug),
         )
+        self.protocol1_work_bridge = (
+            protocol1_work_bridge
+            if protocol1_work_bridge is not None
+            else _gateway_protocol1_work_bridge(
+                config,
+                runtime=resolved_manager_runtime,
+                state_storage_settings=self._state_storage_settings,
+                projection=self._delivery_projection,
+                requests=self._request_service,
+                manager_client=self._manager_client,
+                session_repository=self.session_repository,
+                identity_repository=self.identity_repository,
+            )
+        )
         attachment_settings = config.interactive_apps.internal_website.attachments
         self.attachment_replication = GatewayAttachmentReplicationApplication(
             settings=GatewayAttachmentReplicationSettings(
@@ -1199,6 +1344,7 @@ class UserGateway:
             manager=self._manager_client,
             event_output=self._event_output,
             clock=self._clock,
+            protocol1_work=self.protocol1_work_bridge,
             logger=logger,
         )
         self._unsolicited_delivery = GatewayUnsolicitedDeliveryApplication(
@@ -1348,6 +1494,12 @@ class UserGateway:
             request_context=self._request_context_service,
             manager=self._manager_client,
             id_generator=self._id_generator,
+            protocol1_work=self.protocol1_work_bridge,
+            is_agent_live=(
+                (lambda agent_id: agent_id in self._team_view.live_ids())
+                if self._team_view is not None
+                else None
+            ),
             logger=logger,
         )
         self._credential_handoffs = ToolSetupHandoffs(
@@ -1447,6 +1599,7 @@ class UserGateway:
             # A newly added person's first-time setup (assistant_gateway.personal_setup).
             personal_setup=self.access_inbox.personal_setup,
             request_sent=self.request_agents.request_sent,
+            protocol1_work=self.protocol1_work_bridge,
             logger=logger,
         )
         self.automated_submission = GatewayAutomatedSubmissionApplication(
@@ -1464,6 +1617,7 @@ class UserGateway:
             clock=self._clock,
             id_generator=self._id_generator,
             refresh_delivery_preferences=self._delivery_preferences.refresh,
+            protocol1_work=self.protocol1_work_bridge,
         )
         # Disabling, removing and restoring people (assistant_gateway.person_departure).
         self._person_lifecycle = build_gateway_person_lifecycle(
@@ -1622,6 +1776,12 @@ class UserGateway:
                 jetstream_usage=resolved_manager_runtime.jetstream_usage,
                 queues=build_queue_capacity(config, storage=self.stored_data.capacity),
                 team_streams=lambda: resolved_manager_runtime.team_streams(config.manager.team_id),
+                admin_notify_no_target_events=(
+                    self.protocol1_work_bridge.admin_notify_no_target_events
+                    if self.protocol1_work_bridge is not None
+                    and hasattr(self.protocol1_work_bridge, "admin_notify_no_target_events")
+                    else (lambda: ())
+                ),
                 # Without a team view (command-line runs) the gateway does not judge the team (review F11).
                 **(
                     {"team_findings": self._team_view.team_findings, "agent_findings": self._team_view.agent_findings}

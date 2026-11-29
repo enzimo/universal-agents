@@ -66,8 +66,10 @@ from release_version import release_version
 
 _CONSUMER_DELETE_TIMEOUT_SECONDS = 3.0
 # Consumer roles. A worker queue is shared by every worker of one type.
-TEAM_LEAD_CONSUMER_ROLE = "team_lead"
 NAMED_WORKER_CONSUMER_ROLE = "named_worker"
+# Legacy gateway<->agent message classes moved to protocol 1 in step 6a: never published
+# to legacy gateway response subjects (AGENTS.md section 1, A3).
+_PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES = frozenset({"Task", "TaskQuery", "UserNotification"})
 # What happened to an unreadable Core NATS message: nothing can give it back.
 _DROPPED = "dropped"
 # Longest text taken from an unreadable message into a log line.
@@ -679,6 +681,17 @@ class NatsTransportAdapter:
             subject = self.mapper.operational_subject()
         else:
             subject = self.mapper.route_subject(routing_key, envelope=envelope)
+        if (
+            not opts.operational
+            and ".gateway." in subject
+            and subject.endswith(".response")
+            and getattr(envelope.msg_content, "message_class", None)
+            in _PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES
+        ):
+            raise RuntimeError(
+                f"{type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
+                f"published to legacy gateway response subject {subject!r}."
+            )
         return await self.publish_subject(
             subject=subject, envelope=envelope, options=opts
         )

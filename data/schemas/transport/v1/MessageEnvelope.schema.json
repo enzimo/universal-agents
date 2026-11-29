@@ -1255,114 +1255,6 @@
       "title": "DelegatedTaskClaimedV1",
       "type": "object"
     },
-    "DeliveryReceipt": {
-      "description": "Structured acknowledgement that the gateway actually delivered a message to the user.\n\nThis is separate from task completion: the manager may generate a response at one\ntime, but only the gateway knows whether it was shown immediately, deferred, or\nlater delivered in a digest.",
-      "properties": {
-        "conversation_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Conversation thread containing the delivered turn.",
-          "title": "Conversation Id"
-        },
-        "correlation_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Request-local correlation id associated with the delivered turn.",
-          "title": "Correlation Id"
-        },
-        "delivered_at": {
-          "description": "ISO 8601 UTC timestamp when user-visible delivery occurred.",
-          "title": "Delivered At",
-          "type": "string"
-        },
-        "delivery_state": {
-          "default": "delivered",
-          "description": "Delivery state observed by the gateway, for example delivered or deferred.",
-          "title": "Delivery State",
-          "type": "string"
-        },
-        "delivery_via": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "How the gateway delivered the content, for example immediate or digest.",
-          "title": "Delivery Via"
-        },
-        "message_class": {
-          "const": "DeliveryReceipt",
-          "default": "DeliveryReceipt",
-          "description": "Delivery Receipt",
-          "title": "Message Class",
-          "type": "string"
-        },
-        "receipt_id": {
-          "description": "Unique identifier for this delivery receipt.",
-          "title": "Receipt Id",
-          "type": "string"
-        },
-        "scheduled_job_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Scheduled job identifier when the delivered turn originated from scheduled work.",
-          "title": "Scheduled Job Id"
-        },
-        "session_key": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Gateway session key to which the content was delivered.",
-          "title": "Session Key"
-        },
-        "task_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Top-level task id whose user-visible response was delivered.",
-          "title": "Task Id"
-        }
-      },
-      "title": "DeliveryReceipt",
-      "type": "object"
-    },
     "DispatchedActionNoteV1": {
       "additionalProperties": false,
       "description": "One action an interrupted run had already sent before it was stopped.",
@@ -7100,7 +6992,6 @@
           "AgentStatus": "#/$defs/AgentStatus",
           "ControlInstruction": "#/$defs/ControlInstruction",
           "DelegatedTaskClaimedV1": "#/$defs/DelegatedTaskClaimedV1",
-          "DeliveryReceipt": "#/$defs/DeliveryReceipt",
           "Instruction": "#/$defs/Instruction",
           "ManagerKnowledgeCommand": "#/$defs/RetiredGatewayCommand",
           "ManagerMemoryCommand": "#/$defs/RetiredGatewayCommand",
@@ -7145,9 +7036,6 @@
         },
         {
           "$ref": "#/$defs/DelegatedTaskClaimedV1"
-        },
-        {
-          "$ref": "#/$defs/DeliveryReceipt"
         },
         {
           "$ref": "#/$defs/Instruction"

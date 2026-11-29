@@ -92,9 +92,12 @@ class NatsSubjectMapper:
         if route == RoutingType.ALL_AGENTS_ROUTE:
             # Nothing goes to every agent's mailbox (message contract step 7d); the only
             # all-agents subject left is the operational one, published with ``operational``.
-            raise ValueError("There is no all-agents mailbox; send to one agent, a type or the lead.")
+            raise ValueError("There is no all-agents mailbox; send to one agent or a type.")
         if route == self.team_id:
-            return self.lead_work_subject()
+            raise ValueError(
+                "The legacy team-lead work subject (lead_<team>) was deleted in step 6a; "
+                "send gateway work on protocol 1 or team-internal work to the named type queue."
+            )
         if route == self.user_queue_name:
             return self.gateway_response_subject(route)
         if route.startswith(f"{self.team_id}_") and (
@@ -144,9 +147,6 @@ class NatsSubjectMapper:
         """Return the durable mailbox for execution-slot-exempt manager control."""
 
         return f"{self.prefix}.agent.{encode_subject_token(agent_id)}.control"
-
-    def lead_work_subject(self) -> str:
-        return f"{self.prefix}.lead.work"
 
     def named_type_work_subject(self, named_agent_type: str) -> str:
         return f"{self.prefix}.type.{encode_subject_token(named_agent_type)}.work"

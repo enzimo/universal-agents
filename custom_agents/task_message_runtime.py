@@ -39,7 +39,6 @@ from custom_agents.conversation_attachments import (
     without_incoming_files_entries,
 )
 from custom_agents.sent_files_runtime import keep_escalation_result_files, keep_sent_files
-from custom_agents.conversation_delivery_runtime import handle_delivery_receipt
 from custom_agents.conversation_runtime import (
     ensure_task_conversation_context,
     finalize_conversation_turn,
@@ -85,7 +84,6 @@ from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionResult,
     SignupAutomationRequest,
 )
-from custom_messages.contracts.delivery_v1 import DeliveryReceipt
 from custom_messages.contracts.envelope_v1 import CommsMessage, MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering, TaskQuery
@@ -464,19 +462,25 @@ async def _publish_task_response(
         repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     publish_team_id = self._extract_team_id_from_routing_value(routing_key)
-    await self.team_comms.send_message(
-        message=MessageEnvelope(
-            msg_content=response_task,
-            msg_meta=response_meta,
-            msg_header=header,
-        ),
-        routing_key=routing_key,
-        team_id=(
-            publish_team_id
-            if publish_team_id and publish_team_id != self.team_id
-            else None
-        ),
+    out_envelope = MessageEnvelope(
+        msg_content=response_task,
+        msg_meta=response_meta,
+        msg_header=header,
     )
+    from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
+
+    if not await dispatch_gateway_protocol1_outbound(
+        self, envelope=out_envelope, routing_key=routing_key
+    ):
+        await self.team_comms.send_message(
+            message=out_envelope,
+            routing_key=routing_key,
+            team_id=(
+                publish_team_id
+                if publish_team_id and publish_team_id != self.team_id
+                else None
+            ),
+        )
     return response_task
 
 
@@ -1062,14 +1066,20 @@ async def _handle_task_query_for_parent(
                         self, "_record_runtime_repair_anomaly", None
                     ),
                 )
-                await self.team_comms.send_message(
-                    message=MessageEnvelope(
-                        msg_content=clarification,
-                        msg_meta=outgoing_meta,
-                        msg_header=header,
-                    ),
-                    routing_key=routing_key,
+                out_envelope = MessageEnvelope(
+                    msg_content=clarification,
+                    msg_meta=outgoing_meta,
+                    msg_header=header,
                 )
+                from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
+
+                if not await dispatch_gateway_protocol1_outbound(
+                    self, envelope=out_envelope, routing_key=routing_key
+                ):
+                    await self.team_comms.send_message(
+                        message=out_envelope,
+                        routing_key=routing_key,
+                    )
                 return
             if pending_pause is not None:
                 await self.task_manager.operations_runtime.run(
@@ -1578,21 +1588,6 @@ async def _admit_request_turn(
         await self._send_task_error_response(task_request, msg_header, msg_meta, str(exc))
         return None
     return request_files.task, meta
-
-
-async def _handle_delivery_receipt(
-    self,
-    *,
-    receipt: DeliveryReceipt,
-    msg_header: MessageHeader,
-    msg_meta: MessageMeta,
-) -> None:
-    await handle_delivery_receipt(
-        self,
-        receipt=receipt,
-        msg_header=msg_header,
-        msg_meta=msg_meta,
-    )
 
 
 @staticmethod

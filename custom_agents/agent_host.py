@@ -2223,8 +2223,31 @@ def attach_agent(agent: Any, adapter: Any) -> None:
     if host is None:
         return
     try:
+        work_bridge = getattr(agent, "_protocol1_work_bridge", None)
+        if work_bridge is None and getattr(agent, "task_manager", None) is not None and getattr(agent, "deferred_inbox", None) is not None:
+            from custom_agents.contract_drain_state import is_contract_draining
+            from custom_agents.pending_work_runtime import schedule_pending_work
+            from custom_agents.pool_intake import mailbox_has_room
+            from custom_agents.protocol1_work import (
+                build_agent_protocol1_work_bridge,
+                default_reply_edge_for_team,
+            )
+
+            gone_ids = tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
+            work_bridge = build_agent_protocol1_work_bridge(
+                agent,
+                host,
+                inbox_ready=lambda: not is_contract_draining(agent) and mailbox_has_room(agent),
+                on_admitted=lambda: schedule_pending_work(agent),
+                gone_agent_ids=gone_ids if getattr(agent, "is_team_lead", False) else (),
+            )
+            agent._protocol1_work_bridge = work_bridge
+            if not getattr(agent, "_protocol1_default_edge", None):
+                agent._protocol1_default_edge = default_reply_edge_for_team(
+                    host.layout, str(getattr(agent, "team_id", "") or host.team)
+                )
         host.attach(agent, agent_type=str(agent.named_agent_type), definition=agent_definition_sha256(agent),
-                    nc=adapter.nats_connection, state=agent_record_state(agent))
+                    nc=adapter.nats_connection, state=agent_record_state(agent), work_bridge=work_bridge)
     except Exception:
         host.logger.exception("An agent could not join this process's protocol 1 host. event=agent_host_attach_failed "
                               "agent=%s", getattr(agent, "id", None))

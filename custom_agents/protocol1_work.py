@@ -1404,6 +1404,224 @@ def create_agent_protocol1_work_bridge(
     )
 
 
+def default_reply_edge_for_team(layout: Any, team_id: str) -> Optional[str]:
+    """Return the first configured gateway edge id for ``team_id`` from ``trust/expected-hosts.json``."""
+
+    expected_path = getattr(layout, "trust_expected_hosts_path", None)
+    if expected_path is None:
+        return None
+    from installation_authority.expected_hosts import read_expected_hosts
+
+    hosts = read_expected_hosts(expected_path)
+    for host in hosts.values():
+        if "gateway" in host.roles:
+            edges = host.edges.get(team_id)
+            if edges:
+                return str(edges[0])
+    return None
+
+
+def _resolve_outbound_reply_edge(agent: Any, routing_key: Optional[str]) -> Optional[str]:
+    if isinstance(routing_key, str) and routing_key.startswith(_EDGE_ROUTE_PREFIX):
+        edge = routing_key[len(_EDGE_ROUTE_PREFIX) :].strip()
+        if edge:
+            return edge
+    configured = getattr(agent, "_protocol1_default_edge", None)
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
+    return None
+
+
+def _is_gateway_outbound_route(agent: Any, routing_key: Optional[str]) -> bool:
+    if not isinstance(routing_key, str) or not routing_key.strip():
+        return False
+    if routing_key.startswith(_EDGE_ROUTE_PREFIX):
+        return True
+    team_id = getattr(agent, "team_id", None)
+    user_postfix = getattr(agent, "user_queue_postfix", "user_queue")
+    return bool(team_id and routing_key == f"{team_id}_{user_postfix}")
+
+
+def _task_custody_version_for(agent: Any, task_id: str) -> int:
+    task_manager = getattr(agent, "task_manager", None)
+    if task_manager is None:
+        return 1
+    try:
+        info = task_manager.get_task_info(task_id)
+        version = getattr(info, "custody_version", None) if info is not None else None
+        if isinstance(version, int) and version >= 1:
+            return version
+    except Exception:  # noqa: BLE001 - default to minimum valid protocol 1 custody_token=1
+        pass
+    return 1
+
+
+async def dispatch_gateway_protocol1_outbound(
+    agent: Any,
+    *,
+    envelope: MessageEnvelope,
+    routing_key: Optional[str],
+) -> bool:
+    """Route gateway-bound ``Task`` responses, ``TaskQuery`` requests, and ``UserNotification`` over protocol 1.
+
+    Returns ``True`` when the frame was enqueued on ``agent._protocol1_work_bridge`` and
+    ``False`` when the message belongs to a non-moved agent-to-agent / step-6b/7/8 path
+    (or when no protocol 1 bridge is attached in an isolated non-NATS unit test).
+    """
+
+    content = envelope.msg_content
+    meta = envelope.msg_meta or MessageMeta()
+    gateway_target = _is_gateway_outbound_route(agent, routing_key)
+
+    is_gateway_result = (
+        isinstance(content, Task)
+        and content.task_type == MessageMetaType.RESPONSE
+        and content.parent_task_id is None
+        and gateway_target
+    )
+    is_gateway_question = (
+        isinstance(content, TaskQuery)
+        and content.query_type == MessageMetaType.REQUEST
+        and gateway_target
+    )
+    is_gateway_notify = isinstance(content, UserNotification)
+
+    if not (is_gateway_result or is_gateway_question or is_gateway_notify):
+        return False
+
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    if bridge is None:
+        return False
+
+    reply_edge = _resolve_outbound_reply_edge(agent, routing_key)
+    if not reply_edge:
+        raise RuntimeError(
+            f"Cannot send protocol 1 {type(content).__name__} for agent {getattr(agent, 'id', '-')} "
+            f"without a configured gateway reply edge."
+        )
+    gw_ctx = getattr(meta, "gateway_context", None)
+    delivery_ref = getattr(gw_ctx, "delivery_ref", None)
+    conversation_id = getattr(meta, "conversation_id", None)
+
+    if is_gateway_result:
+        assert isinstance(content, Task)
+        if not delivery_ref:
+            raise RuntimeError(
+                f"Cannot send protocol 1 task.result for task {content.task_id} without a delivery_ref."
+            )
+        await bridge.send_task_result(
+            task=content,
+            reply_edge=reply_edge,
+            delivery_ref=delivery_ref,
+            conversation_id=conversation_id,
+            custody_version=_task_custody_version_for(agent, content.task_id),
+        )
+        return True
+
+    if is_gateway_question:
+        assert isinstance(content, TaskQuery)
+        if not delivery_ref:
+            raise RuntimeError(
+                f"Cannot send protocol 1 task.question {content.task_query_id} without a delivery_ref."
+            )
+        await bridge.send_task_question(
+            query=content,
+            reply_edge=reply_edge,
+            delivery_ref=delivery_ref,
+            task_id=content.parent_task_id,
+            conversation_id=conversation_id,
+        )
+        return True
+
+    assert isinstance(content, UserNotification)
+    token = getattr(gw_ctx, "task_context", None)
+    authority = token.model_dump(mode="json", exclude_none=True) if isinstance(token, AuthorityTokenRecord) else None
+    await bridge.send_person_notify(
+        notification=content,
+        reply_edge=reply_edge,
+        delivery_ref=delivery_ref,
+        conversation_id=conversation_id,
+        authority=authority,
+    )
+    return True
+
+
+def build_agent_protocol1_work_bridge(
+    agent: Any,
+    host: Any,
+    *,
+    inbox_ready: Callable[[], Any],
+    on_admitted: Callable[[], None],
+    gone_agent_ids: Sequence[str] = (),
+) -> AgentProtocol1WorkBridge:
+    """Build an ``AgentProtocol1WorkBridge`` wired to ``agent``'s durable inbox and ``host``'s identity."""
+
+    from storage.access_repository import AccessRepository
+
+    team_id = str(getattr(agent, "team_id", "") or host.team)
+    agent_id = str(agent.id)
+    storage_settings = agent.task_manager.storage_settings
+    access_repo = AccessRepository(storage_settings)
+
+    def _identity_provider() -> HostIdentity:
+        msg_host = getattr(host, "host", None)
+        identity = getattr(msg_host, "identity", None)
+        if not isinstance(identity, HostIdentity):
+            raise RuntimeError(f"Agent process host {host.profile.runtime!r} has not joined yet.")
+        return identity
+
+    def _js_provider() -> Any:
+        msg_host = getattr(host, "host", None)
+        if msg_host is None or getattr(msg_host, "nc", None) is None:
+            return None
+        return jetstream_for_host(msg_host)
+
+    def _person_resolver(person_ref: str) -> Optional[str]:
+        person = access_repo.team_person_by_ref(team_id, person_ref)
+        return person.person_id if person is not None else None
+
+    async def _admit_request(
+        decoded: DecodedProtocol1TaskRequest,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
+            decoded.envelope,
+            replay_admission=replay_admission,
+        )
+        if status is ReplayStatus.NEW:
+            on_admitted()
+        return status
+
+    async def _admit_answer(
+        decoded: DecodedProtocol1TaskAnswer,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
+            decoded.envelope,
+            replay_admission=replay_admission,
+        )
+        if status is ReplayStatus.NEW:
+            on_admitted()
+        return status
+
+    scope = f"agent:{team_id}:{agent_id}"
+    return create_agent_protocol1_work_bridge(
+        team_id=team_id,
+        agent_id=agent_id,
+        outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
+        replay_ledger=Protocol1ReplayLedger(storage_settings, receiver_scope=scope),
+        js=_js_provider,
+        owner_scope=scope,
+        identity_provider=_identity_provider,
+        on_task_request=_admit_request,
+        on_task_answer=_admit_answer,
+        inbox_ready=inbox_ready,
+        person_resolver=_person_resolver,
+        gone_agent_ids=gone_agent_ids,
+        logger=getattr(agent, "_logger", _LOGGER),
+    )
+
+
 __all__ = [
     "AgentLoopRunner",
     "AgentProtocol1WorkBridge",
@@ -1414,10 +1632,13 @@ __all__ = [
     "TaskAnswerAdmissionHandler",
     "TaskRequestAdmissionHandler",
     "UnknownPersonRefError",
+    "build_agent_protocol1_work_bridge",
     "build_person_notify_body",
     "build_task_question_body",
     "build_task_result_body",
     "create_agent_protocol1_work_bridge",
     "decode_task_answer_envelope",
     "decode_task_request_envelope",
+    "default_reply_edge_for_team",
+    "dispatch_gateway_protocol1_outbound",
 ]

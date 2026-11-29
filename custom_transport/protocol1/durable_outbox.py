@@ -701,6 +701,12 @@ class Protocol1DurableOutbox:
         published_entry = self._repo.mark_published(entry.message_id, published_at_utc=self._clock()) or entry
         return PublishAttemptResult(entry=published_entry, status=STATUS_PUBLISHED, published=True)
 
+    def _resolve_js(self) -> Any:
+        js = self._js() if callable(self._js) else self._js
+        if js is None:
+            raise RuntimeError("Protocol 1 JetStream handle is not connected yet")
+        return js
+
     async def _send_saved_frame(
         self,
         *,
@@ -712,7 +718,8 @@ class Protocol1DurableOutbox:
     ) -> Optional[PublishAttemptResult]:
         try:
             await before_send()
-            await self._js.publish(
+            js = self._resolve_js()
+            await js.publish(
                 subject,
                 payload,
                 headers=dict(headers),

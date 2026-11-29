@@ -56,7 +56,6 @@ from functools import partial
 from typing import Any
 
 from custom_agents.contract_drain_state import ContractDrain, is_pool_worker
-from custom_transport.nats_adapter import TEAM_LEAD_CONSUMER_ROLE
 
 # How often a pool worker checks whether its running turns ended before it winds down.
 TURN_POLL_SECONDS = 1.0
@@ -93,10 +92,7 @@ async def _leave_shared_queues(agent: Any) -> int:
     from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE
 
     adapter = agent._ensure_nats_transport_adapter()
-    stopped = 0
-    for role in (NAMED_WORKER_CONSUMER_ROLE, TEAM_LEAD_CONSUMER_ROLE):
-        stopped += int(await adapter.unsubscribe_consumer_role(role))
-    return stopped
+    return int(await adapter.unsubscribe_consumer_role(NAMED_WORKER_CONSUMER_ROLE))
 
 
 async def _wind_down_after_running_turns(agent: Any, state: ContractDrain) -> None:

@@ -1882,3 +1882,205 @@ def test_c35_notify_reason_codes_derived_from_generated_contract_model() -> None
     expected = frozenset(get_args(PersonNotifyBodyReasonCode.model_fields["code"].annotation))
     assert expected
     assert PROTOCOL1_NOTIFY_REASON_CODES == expected
+
+
+def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_refusal(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """cp12: DeferredMessageInbox.admit_with_replay is atomic with protocol1_replay_ledger,
+    dispatch_gateway_protocol1_outbound routes only moved gateway kinds, legacy NATS refuses
+    moved kinds and deleted lead_<team>, and manager_control_runtime matches by delivery_ref."""
+
+    import logging
+    from unittest.mock import AsyncMock
+
+    from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
+    from custom_agents.manager_control_runtime import _runtime_work_scope_matches, _task_owner_matches
+    from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
+    from custom_agents.strands_agent import _is_legacy_moved_gateway_delivery
+    from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
+    from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
+    from custom_messages.contracts.delivery_v1 import UserNotification
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskProgressStatus, TaskQuery
+    from custom_messages.enums import MessageMetaType, RequesterType
+    from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
+    from custom_transport.subjects import NatsSubjectMapper
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+    from storage.runtime_state_repository import SqliteRuntimeStateRepository
+
+    # 1. DeferredMessageInbox.admit_with_replay commits deferred row + replay row atomically and deduplicates.
+    db_path = str(tmp_path / "agent_cp12.db")
+    runtime_repo = SqliteRuntimeStateRepository(db_path=db_path, logger=logging.getLogger("test"))
+    inbox = DeferredMessageInbox(
+        owner=DeferredInboxOwner(
+            agent_id="lead_1",
+            agent_name="TeamLead",
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+        ),
+        repository=runtime_repo,
+        is_execution_cancelled=AsyncMock(return_value=False),
+        logger=logging.getLogger("test"),
+    )
+    req_env = MessageEnvelope(
+        msg_content=Task(task_id="task_cp12_1", task_type=MessageMetaType.REQUEST, problem_statement="hi"),
+        msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        msg_header=MessageHeader(message_id="msg_cp12_1", from_agent_id="gateway", to_routing_path="lead_1"),
+    )
+    admission = ReplayAdmission(
+        receiver_scope=f"agent:{TEAM}:lead_1",
+        installation=INSTALLATION,
+        runtime="gateway-1",
+        membership_epoch=1,
+        message_id="msg_cp12_1",
+        kind="task.request",
+        frame_digest="a" * 64,
+        idempotency_key="task_cp12_1:msg_cp12_1",
+        admitted_at_utc=datetime(2026, 11, 29, 4, 0, tzinfo=timezone.utc),
+        keep_until_utc=datetime(2026, 11, 30, 4, 0, tzinfo=timezone.utc),
+    )
+    status1 = asyncio.run(inbox.admit_with_replay(req_env, replay_admission=admission))
+    status2 = asyncio.run(inbox.admit_with_replay(req_env, replay_admission=admission))
+    assert status1 is ReplayStatus.NEW
+    assert status2 is ReplayStatus.DUPLICATE
+    assert len(inbox.messages) == 1
+    ledger = Protocol1ReplayLedger(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=db_path)),
+        receiver_scope=f"agent:{TEAM}:lead_1",
+    )
+    assert ledger.lookup(admission.replay_key) is not None
+
+    # 2. dispatch_gateway_protocol1_outbound routes gateway Task response, TaskQuery, UserNotification;
+    #    leaves delegated subtasks and step 6b forms on legacy path.
+    mock_bridge = SimpleNamespace(
+        send_task_result=AsyncMock(),
+        send_task_question=AsyncMock(),
+        send_person_notify=AsyncMock(),
+    )
+    fake_agent = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        user_queue_postfix="user_queue",
+        _protocol1_work_bridge=mock_bridge,
+        _protocol1_default_edge="web",
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_version=3)),
+    )
+    dref = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789").ref("web:alice:main")
+    gw_ctx = GatewayContext(delivery_ref=dref, delivery_mode="interactive")
+
+    res_env = MessageEnvelope(
+        msg_content=Task(task_id="task_root_1", task_type=MessageMetaType.RESPONSE, answer=TaskAnswer(answer="done")),
+        msg_meta=MessageMeta(conversation_id="conv_1", gateway_context=gw_ctx),
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="edge:web"),
+    )
+    assert asyncio.run(dispatch_gateway_protocol1_outbound(fake_agent, envelope=res_env, routing_key="edge:web")) is True
+    assert mock_bridge.send_task_result.await_count == 1
+    assert mock_bridge.send_task_result.await_args.kwargs["custody_version"] == 3
+    assert mock_bridge.send_task_result.await_args.kwargs["reply_edge"] == "web"
+
+    q_env = MessageEnvelope(
+        msg_content=TaskQuery(
+            task_query_id="q_1",
+            query_type=MessageMetaType.REQUEST,
+            message="Which file?",
+            parent_task_id="task_root_1",
+        ),
+        msg_meta=MessageMeta(conversation_id="conv_1", gateway_context=gw_ctx),
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="edge:web"),
+    )
+    assert asyncio.run(dispatch_gateway_protocol1_outbound(fake_agent, envelope=q_env, routing_key="edge:web")) is True
+    assert mock_bridge.send_task_question.await_count == 1
+
+    n_env = MessageEnvelope(
+        msg_content=UserNotification(notification_id="n_1", text="Progress update", urgency="normal"),
+        msg_meta=MessageMeta(conversation_id="conv_1", gateway_context=gw_ctx),
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_user_queue"),
+    )
+    assert (
+        asyncio.run(dispatch_gateway_protocol1_outbound(fake_agent, envelope=n_env, routing_key=f"{TEAM}_user_queue"))
+        is True
+    )
+    assert mock_bridge.send_person_notify.await_count == 1
+
+    # Delegated subtask response (parent_task_id set) and 6b form stay on legacy path.
+    sub_env = MessageEnvelope(
+        msg_content=Task(
+            task_id="sub_1",
+            parent_task_id="task_root_1",
+            task_type=MessageMetaType.RESPONSE,
+            answer=TaskAnswer(answer="sub done"),
+        ),
+        msg_meta=MessageMeta(conversation_id="conv_1", gateway_context=gw_ctx),
+        msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="lead_1"),
+    )
+    assert asyncio.run(dispatch_gateway_protocol1_outbound(fake_agent, envelope=sub_env, routing_key="lead_1")) is False
+
+    form_env = MessageEnvelope(
+        msg_content=SecureCredentialCollectionRequest(
+            credential_request_id="c_1",
+            service_name="github",
+            credential_key="token",
+            purpose="GitHub access",
+            parent_task_id="task_root_1",
+        ),
+        msg_meta=MessageMeta(conversation_id="conv_1", gateway_context=gw_ctx),
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_user_queue"),
+    )
+    assert (
+        asyncio.run(dispatch_gateway_protocol1_outbound(fake_agent, envelope=form_env, routing_key=f"{TEAM}_user_queue"))
+        is False
+    )
+
+    # 3. Legacy agent receiver classification refuses moved gateway kinds and keeps delegation/forms.
+    assert _is_legacy_moved_gateway_delivery(
+        Task(task_type=MessageMetaType.REQUEST, problem_statement="hi"),
+        MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+    )
+    assert _is_legacy_moved_gateway_delivery(
+        TaskQuery(query_type=MessageMetaType.RESPONSE, message="yes"),
+        MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+    )
+    assert _is_legacy_moved_gateway_delivery(UserNotification(text="hi"), MessageMeta())
+    assert not _is_legacy_moved_gateway_delivery(
+        Task(task_type=MessageMetaType.REQUEST, parent_task_id="root_1", problem_statement="subtask"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+
+    # 4. NatsSubjectMapper refuses deleted lead_<team> route; NatsTransportAdapter refuses moved kinds to gateway response.
+    mapper = NatsSubjectMapper(team_id=TEAM, subject_prefix=TEAM, user_queue_name=f"{TEAM}_user_queue")
+    with pytest.raises(ValueError, match="deleted in step 6a"):
+        mapper.route_subject(TEAM)
+    adapter = NatsTransportAdapter(config=NatsTransportConfig(servers=["nats://127.0.0.1:4222"]), mapper=mapper)
+    adapter._nc = SimpleNamespace()  # avoid connecting
+    with pytest.raises(RuntimeError, match="moved to protocol 1"):
+        asyncio.run(adapter.publish(envelope=n_env, routing_key=f"{TEAM}_user_queue"))
+
+    # 5. Step 8 manager_control_runtime matches protocol 1 tasks by delivery_ref when session_key is absent.
+    p1_task_info = SimpleNamespace(
+        owner_person_id="alice",
+        task=SimpleNamespace(task_id="task_root_1"),
+        meta=MessageMeta(
+            conversation_id="conv_1",
+            gateway_context=GatewayContext(delivery_ref=dref, delivery_mode="interactive"),
+        ),
+    )
+    progress_req = TaskProgressStatus(
+        status_type=MessageMetaType.REQUEST,
+        canonical_user_id="alice",
+        session_key="web:alice:main",
+        conversation_id="conv_1",
+    )
+    assert _task_owner_matches(p1_task_info, progress_req, request_delivery_ref=dref) is True
+    assert _task_owner_matches(p1_task_info, progress_req, request_delivery_ref="dr_other") is False
+
+    work_cmd = ManagerRuntimeWorkCommand(
+        action="cancel",
+        scope="session",
+        session_key="web:alice:main",
+        canonical_user_id="alice",
+    )
+    assert _runtime_work_scope_matches(p1_task_info, work_cmd, command_delivery_ref=dref) is True
+    assert _runtime_work_scope_matches(p1_task_info, work_cmd, command_delivery_ref="dr_other") is False

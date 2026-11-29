@@ -45,12 +45,12 @@ from storage.sqlite_connection import connect_sqlite
 
 BlobOwnerKind = Literal["request", "agent"]
 PendingDeleteReason = Literal["expired", "person_departed"]
-AllowedRequestHolderRole = Literal["lead", "any_agent"]
+AllowedRequestHolderRole = Literal["lead"]
 RequestTaskEndOutcome = Literal["updated", "unmapped", "unauthorized", "duplicate", "conflict"]
 
 _VALID_OWNER_KINDS = frozenset({"request", "agent"})
 _VALID_DELETE_REASONS = frozenset({"expired", "person_departed"})
-_VALID_HOLDER_ROLES = frozenset({"lead", "any_agent"})
+_VALID_HOLDER_ROLES = frozenset({"lead"})
 
 
 class BlobSizeMismatch(ValueError):
@@ -399,14 +399,11 @@ class BlobIndexRepository:
         *,
         sender_is_lead: bool,
         sender_is_team_services: bool,
-        sender_is_agent: bool,
     ) -> bool:
         if sender_is_team_services:
             return True
         if allowed_holder_role == "lead":
             return sender_is_lead
-        if allowed_holder_role == "any_agent":
-            return sender_is_agent
         return False
 
     def end_request_for_task(
@@ -417,10 +414,9 @@ class BlobIndexRepository:
         expires_at_utc: datetime,
         sender_is_lead: bool,
         sender_is_team_services: bool,
-        sender_is_agent: bool,
         replay_admission: Optional[ReplayAdmission] = None,
     ) -> RequestTaskEndResult:
-        """Atomically look up mapping, verify sender role, update expiry, delete mapping, and record replay (C37)."""
+        """Atomically look up mapping, verify sender role, update expiry, delete mapping, and record replay (C37, C38)."""
 
         clean_task = str(root_task_id or "").strip()
         p = self.dialect.bind
@@ -446,7 +442,6 @@ class BlobIndexRepository:
                 allowed_role,
                 sender_is_lead=sender_is_lead,
                 sender_is_team_services=sender_is_team_services,
-                sender_is_agent=sender_is_agent,
             ):
                 outcome = "unauthorized"
                 matched_request_id = req_id

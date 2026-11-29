@@ -58,27 +58,28 @@ _TERMINAL_OUTCOME_STATES = frozenset({"completed", "partial", "failed", "cancell
 
 def _allowed_holder_role_for_request_copy(
     verified: Any,
-    work: Mapping[str, Any],
 ) -> Optional[AllowedRequestHolderRole]:
-    """Return the holder role allowed to end a root request from this ``task.request`` copy (C37)."""
+    """Return the holder role allowed to end a root request from this ``task.request`` copy (C37, C38).
+
+    Only gateway-originated root requests record a ``lead`` holder mapping in step 6a.
+    Scheduler copies record no mapping until scheduled runs move to protocol 1 with custody
+    records (step 7), so blobs keep their upload-time expiry and nothing broader is trusted.
+    """
 
     cert_roles = set(verified.certificate.roles) if verified.certificate is not None else set()
     if "gateway" in cert_roles:
         return "lead"
-    if "scheduler" in cert_roles:
-        return "any_agent" if str(work.get("origin") or "") == "schedule_run" else "lead"
     return None
 
 
-def _task_result_sender_flags(verified: Any) -> tuple[bool, bool, bool]:
-    """Derive ``(sender_is_lead, sender_is_team_services, sender_is_agent)`` from verified cert + session (C37)."""
+def _task_result_sender_flags(verified: Any) -> tuple[bool, bool]:
+    """Derive ``(sender_is_lead, sender_is_team_services)`` from verified cert + session (C37, C38)."""
 
     cert_roles = set(verified.certificate.roles) if verified.certificate is not None else set()
     session = verified.session
     sender_is_team_services = "team_services" in cert_roles and verified.frame.issuer.agent is None
     sender_is_lead = "lead_host" in cert_roles and session is not None and session.agent_role == "lead"
-    sender_is_agent = session is not None and bool(cert_roles & {"lead_host", "worker_host"})
-    return sender_is_lead, sender_is_team_services, sender_is_agent
+    return sender_is_lead, sender_is_team_services
 
 
 def team_work_consumer(team_id: str) -> QueueConsumer:
@@ -197,7 +198,7 @@ class TeamWorkInbox:
             root_task_id = str(work.get("root_task_id") or "") if isinstance(work, Mapping) else ""
             bound_to = getattr(verified.authority.token, "bound_to", None)
             request_id = getattr(bound_to, "request_id", None)
-            allowed_role = _allowed_holder_role_for_request_copy(verified, work) if isinstance(work, Mapping) else None
+            allowed_role = _allowed_holder_role_for_request_copy(verified) if isinstance(work, Mapping) else None
             if (
                 allowed_role is not None
                 and task_id
@@ -229,14 +230,13 @@ class TeamWorkInbox:
             outcome = body.get("outcome")
             state = str(outcome.get("state") or "") if isinstance(outcome, Mapping) else ""
             if task_id and state in _TERMINAL_OUTCOME_STATES:
-                sender_is_lead, sender_is_team_services, sender_is_agent = _task_result_sender_flags(verified)
+                sender_is_lead, sender_is_team_services = _task_result_sender_flags(verified)
                 if self._blobs.shares_storage(self._replay_ledger.settings):
                     result = await self._blobs.mark_request_ended_for_task(
                         task_id,
                         ended_at=delivery.stored_at,
                         sender_is_lead=sender_is_lead,
                         sender_is_team_services=sender_is_team_services,
-                        sender_is_agent=sender_is_agent,
                         replay_admission=delivery.admission,
                     )
                     return result.replay_status
@@ -245,7 +245,6 @@ class TeamWorkInbox:
                     ended_at=delivery.stored_at,
                     sender_is_lead=sender_is_lead,
                     sender_is_team_services=sender_is_team_services,
-                    sender_is_agent=sender_is_agent,
                 )
         return self._replay_ledger.record_standalone(delivery.admission)
 

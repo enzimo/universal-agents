@@ -10,9 +10,10 @@ from assistant_gateway.application.delivery_service import GatewayDeliveryServic
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayClock, GatewayEventOutput
+from assistant_gateway.domain.protocol1_ports import GatewayProtocol1WorkPort
 from assistant_gateway.delivery import summarize_delivery_batch
 from assistant_gateway.delivery_receipts import (
-    build_delivery_receipt_envelope,
+    build_protocol1_delivery_receipt_dispatch,
     is_receiptable_delivery,
 )
 from assistant_gateway.domain.delivery import DeliveryRecord
@@ -42,6 +43,7 @@ class GatewayDeferredDeliveryApplication:
         manager: GatewayManagerClient,
         event_output: GatewayEventOutput,
         clock: GatewayClock,
+        protocol1_work: GatewayProtocol1WorkPort | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -50,6 +52,7 @@ class GatewayDeferredDeliveryApplication:
         self._manager = manager
         self._event_output = event_output
         self._clock = clock
+        self._protocol1_work = protocol1_work
         self._logger = logger or logging.getLogger(__name__)
 
     async def release_due(self) -> list[str]:
@@ -94,27 +97,27 @@ class GatewayDeferredDeliveryApplication:
         delivery_via: str,
         delivered_at: str,
     ) -> None:
-        """Queue the receipt for the lead, including while discovery is pending."""
+        """Queue a protocol 1 ``delivery.receipt`` to ``work.team`` (parity row 12)."""
 
+        del delivered_at
         if not is_receiptable_delivery(envelope):
             return
-        # The team route survives lead replacement and needs no live presence.
-        # JetStream retains the receipt until a lead can consume it.
-        manager_id = self._manager.settings.team_id
-        receipt_envelope = build_delivery_receipt_envelope(
+        dispatch = build_protocol1_delivery_receipt_dispatch(
             envelope=envelope,
-            instance_name=self._settings.instance_name,
-            response_queue_name=self._settings.response_route,
-            manager_agent_id=manager_id,
             delivery_state=delivery_state,
             delivery_via=delivery_via,
-            delivered_at=delivered_at,
         )
-        if receipt_envelope is not None:
-            await self._manager.publish_durable(
-                receipt_envelope,
-                routing_key=manager_id,
+        if dispatch is None:
+            return
+        if self._protocol1_work is None:
+            self._logger.debug(
+                "Skipping protocol 1 delivery.receipt because no protocol 1 work bridge is attached. "
+                "event=gateway_delivery_receipt_no_bridge receipt_id=%s task_id=%s",
+                dispatch.receipt_id,
+                dispatch.task_id,
             )
+            return
+        await self._protocol1_work.send_delivery_receipt(dispatch)
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """Poll deferred state until the gateway lifecycle requests shutdown."""

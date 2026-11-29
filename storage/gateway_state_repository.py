@@ -572,6 +572,8 @@ class GatewayStateRepository(
         query_text: str,
         query_payload_json: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
+        asking_agent_id: Optional[str] = None,
+        asking_agent_role: Optional[str] = None,
     ) -> PendingQueryAdded: ...
 
     def get_pending_query(self, task_query_id: str) -> Optional[PendingQueryRecord]: ...
@@ -1426,10 +1428,14 @@ class _RelationalGatewayStateRepository:
                     queued_at TEXT NOT NULL,
                     shown_at TEXT,
                     status TEXT NOT NULL,
-                    closed_at TEXT
+                    closed_at TEXT,
+                    asking_agent_id TEXT,
+                    asking_agent_role TEXT
                 )
                 """
             )
+            ensure_column(conn, "gateway_questions", "asking_agent_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "gateway_questions", "asking_agent_role", "TEXT", logger=self._logger)
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_gateway_questions_session
@@ -3664,7 +3670,7 @@ class _RelationalGatewayStateRepository:
     _QUESTION_COLUMNS = (
         "task_query_id, session_key, correlation_id, parent_task_id, conversation_id, "
         "owner_canonical_user_id, query_text, query_payload_json, created_at, queued_at, "
-        "shown_at, status, closed_at"
+        "shown_at, status, closed_at, asking_agent_id, asking_agent_role"
     )
 
     def _question_rows(
@@ -3688,6 +3694,8 @@ class _RelationalGatewayStateRepository:
         query_text: str,
         query_payload_json: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
+        asking_agent_id: Optional[str] = None,
+        asking_agent_role: Optional[str] = None,
     ) -> PendingQueryAdded:
         """Keep one arriving question behind the session's earlier open ones.
 
@@ -3725,11 +3733,13 @@ class _RelationalGatewayStateRepository:
                 status=PendingQueryStatus.OPEN.value,
                 query_payload_json=query_payload_json,
                 owner_canonical_user_id=owner,
+                asking_agent_id=asking_agent_id,
+                asking_agent_role=asking_agent_role,
             )
             cursor = conn.execute(
                 f"""
                 INSERT INTO gateway_questions ({self._QUESTION_COLUMNS})
-                VALUES ({", ".join([bind] * 13)})
+                VALUES ({", ".join([bind] * 15)})
                 ON CONFLICT(task_query_id) DO NOTHING
                 """,
                 (
@@ -3746,6 +3756,8 @@ class _RelationalGatewayStateRepository:
                     record.shown_at,
                     record.status,
                     record.closed_at,
+                    record.asking_agent_id,
+                    record.asking_agent_role,
                 ),
             )
             if cursor.rowcount <= 0:

@@ -27,10 +27,8 @@ scheduled targets, and ``GatewayManagerClient``) and protocol 1 durable frames:
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 from collections import deque
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, get_args
 
@@ -41,6 +39,13 @@ from assistant_gateway.application.delivery_projection import (
     UnknownDeliveryRefError,
 )
 from assistant_gateway.application.manager_client import GatewayManagerClient
+from assistant_gateway.domain.protocol1_ports import (
+    AdminNotifyNoTarget,
+    GatewayDeliveryReceiptDispatch,
+    GatewayTaskAnswerDispatch,
+    GatewayTaskRequestDispatch,
+    TargetWorkerEndedError,
+)
 from assistant_gateway.application.request_service import GatewayRequestService
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -524,6 +529,11 @@ def decode_task_question_envelope(
     requester_type, delivery_mode = _resolve_envelope_origin(resolved)
     gateway_context = _gateway_context_for_resolved(resolved, delivery_mode=delivery_mode)
     sender_id = _sender_id_from_frame(verified)
+    asking_agent_role = (
+        str(verified.session.agent_role)
+        if verified.session is not None and getattr(verified.session, "agent_role", None)
+        else None
+    )
     return MessageEnvelope(
         msg_content=query,
         msg_header=MessageHeader(
@@ -532,6 +542,7 @@ def decode_task_question_envelope(
             from_agent_id=sender_id,
             to_routing_path=resolved.session_key,
             agent_signature="",
+            asking_agent_role=asking_agent_role,
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
@@ -683,78 +694,6 @@ def build_delivery_receipt_body(
     return body
 
 
-class TargetWorkerEndedError(RuntimeError):
-    """Raised when answering a question from a non-lead worker that has already ended (C06)."""
-
-
-@dataclass(frozen=True)
-class AdminNotifyNoTarget:
-    """Recorded when an administrator ``person.notify`` arrives on an edge with no admin session (C36)."""
-
-    team_id: str
-    edge_id: str
-    notice_id: str
-    message_id: str
-    reason: Optional[str]
-    text: str
-    observed_at_utc: datetime
-
-
-@dataclass(frozen=True)
-class GatewayDeliveryReceiptDispatch:
-    """Inputs for one protocol 1 ``delivery.receipt`` dispatch to ``work.team``."""
-
-    receipt_id: str
-    delivered_message_id: str
-    task_id: str
-    conversation_id: str
-    via: str
-    schedule_id: Optional[str] = None
-
-
-@dataclass(frozen=True)
-class GatewayTaskRequestDispatch:
-    """Inputs for one protocol 1 ``task.request`` dispatch from the gateway to the team lead."""
-
-    task_id: str
-    manager_id: str
-    instructions: str
-    delivery_ref: str
-    person_ref: str
-    request_id: str
-    correlation_id: str
-    delivery_mode: str = DELIVERY_MODE_INTERACTIVE
-    origin: Optional[str] = None
-    conversation_id: Optional[str] = None
-    follows_task_id: Optional[str] = None
-    time_zone: Optional[str] = None
-    parallel_thread: bool = False
-    replied_message: Optional[RepliedMessage] = None
-    attachments: Sequence[Mapping[str, Any]] = ()
-    reply_edge: Optional[str] = None
-    root_request_blob: Optional[Mapping[str, Any]] = None
-
-
-@dataclass(frozen=True)
-class GatewayTaskAnswerDispatch:
-    """Inputs for one protocol 1 ``task.answer`` dispatch from the gateway to the asking agent (C35)."""
-
-    question_id: str
-    task_id: str
-    root_task_id: str
-    person_ref: str
-    request_id: str
-    correlation_id: str
-    asking_agent_id: Optional[str]
-    asking_agent_role: str
-    text: Optional[str] = None
-    text_file: Optional[Mapping[str, Any]] = None
-    attachments: Sequence[Mapping[str, Any]] = ()
-    selected_choice_ids: Sequence[str] = ()
-    decision: Optional[str] = None
-    replied_message: Optional[RepliedMessage] = None
-
-
 class GatewayProtocol1WorkBridge:
     """Own protocol 1 durable ``task.request`` sending and ``edge~<team>~<edge>`` receiving."""
 
@@ -770,7 +709,6 @@ class GatewayProtocol1WorkBridge:
         manager_client: GatewayManagerClient,
         identity_provider: Callable[[], HostIdentity],
         admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
-        on_admin_notify_no_target: Optional[Callable[[AdminNotifyNoTarget], Any]] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -787,7 +725,6 @@ class GatewayProtocol1WorkBridge:
         self._manager_client = manager_client
         self._identity_provider = identity_provider
         self._admin_targets_resolver = admin_targets_resolver
-        self._on_admin_notify_no_target = on_admin_notify_no_target
         self._clock = clock
         self._logger = logger
         # Keys of frames whose chat delivery already succeeded while the subsequent
@@ -1134,27 +1071,13 @@ class GatewayProtocol1WorkBridge:
         self._admin_notify_no_target_events.append(event)
         self._logger.error(
             "Gateway received an administrator person.notify with no resolvable administrator session on "
-            "this edge; recording Status/Inbox event and acknowledging without setting aside. "
+            "this edge; recording Status event and acknowledging without setting aside. "
             "event=gateway_admin_notify_no_target team=%s edge_id=%s notice_id=%s message_id=%s",
             self.team_id,
             edge_id,
             notice_id,
             delivery.verified.frame.message_id,
         )
-        if self._on_admin_notify_no_target is not None:
-            try:
-                outcome = self._on_admin_notify_no_target(event)
-                if inspect.isawaitable(outcome):
-                    await outcome
-            except Exception as exc:  # noqa: BLE001 - still acknowledge so admin notices never loop to DLQ
-                self._logger.error(
-                    "Failed to record no-target administrator notice callback; acknowledging anyway to prevent DLQ loop. "
-                    "event=gateway_admin_notify_no_target_callback_failed team=%s edge_id=%s notice_id=%s error=%s",
-                    self.team_id,
-                    edge_id,
-                    notice_id,
-                    exc,
-                )
         return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=None)
 
     async def _deliver_admin_notify(
@@ -1271,6 +1194,18 @@ class GatewayProtocol1WorkBridge:
                 await receiver.stop()
 
 
+def jetstream_provider_for_message_host(message_host: Any) -> Callable[[], Any]:
+    """Return a lazy JetStream resolver for a gateway's ``GatewayMessageHost``."""
+
+    def _js_provider() -> Any:
+        host = getattr(message_host, "host", None)
+        if host is None or getattr(host, "nc", None) is None:
+            return None
+        return jetstream_for_host(host)
+
+    return _js_provider
+
+
 def create_gateway_protocol1_work_bridge(
     *,
     team_id: str,
@@ -1284,7 +1219,6 @@ def create_gateway_protocol1_work_bridge(
     manager_client: GatewayManagerClient,
     identity_provider: Callable[[], HostIdentity],
     admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
-    on_admin_notify_no_target: Optional[Callable[[AdminNotifyNoTarget], Any]] = None,
     partitions: Optional[int] = None,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
@@ -1310,7 +1244,6 @@ def create_gateway_protocol1_work_bridge(
         manager_client=manager_client,
         identity_provider=identity_provider,
         admin_targets_resolver=admin_targets_resolver,
-        on_admin_notify_no_target=on_admin_notify_no_target,
         clock=clock,
         logger=logger,
     )
@@ -1335,5 +1268,6 @@ __all__ = [
     "decode_task_question_envelope",
     "decode_task_result_envelope",
     "default_origin_for_delivery_mode",
+    "jetstream_provider_for_message_host",
     "render_task_result_outcome",
 ]

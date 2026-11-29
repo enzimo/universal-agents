@@ -239,11 +239,14 @@ class GatewayUnsolicitedDeliveryApplication:
                 isinstance(content, TaskQuery)
                 and content.query_type == MessageMetaType.REQUEST
             ):
+                header = getattr(envelope, "msg_header", None)
                 shown = self._question_event(
                     content,
                     delivery_event=delivery_event,
                     correlation_id=prepared.correlation_id,
                     rendered_text=rendered_text,
+                    asking_agent_id=getattr(header, "from_agent_id", None),
+                    asking_agent_role=getattr(header, "asking_agent_role", None),
                 )
                 if shown is None:
                     return
@@ -304,6 +307,8 @@ class GatewayUnsolicitedDeliveryApplication:
         delivery_event: GatewayDeliveryEvent,
         correlation_id: str | None,
         rendered_text: str,
+        asking_agent_id: str | None = None,
+        asking_agent_role: str | None = None,
     ) -> GatewayDeliveryEvent | None:
         """Keep an arriving question and return what the chat shows, if anything.
 
@@ -325,6 +330,8 @@ class GatewayUnsolicitedDeliveryApplication:
             conversation_id=delivery_event.conversation_id,
             query=content,
             rendered_text=rendered_text,
+            asking_agent_id=asking_agent_id,
+            asking_agent_role=asking_agent_role,
         )
         if arrival.display == QuestionDisplay.QUESTION:
             return delivery_event

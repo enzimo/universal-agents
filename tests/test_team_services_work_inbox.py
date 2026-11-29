@@ -718,3 +718,35 @@ def test_c37_blob_request_end_trust_no_guessing_atomic_rollback_and_pruning(
     asyncio.run(blobs.expire_blobs())
     assert not blob_repo.has_owners(TEAM, sha_unmapped)
     assert not blob_repo.has_request_task(TEAM, "task_c37_never_ended")
+
+
+def test_c38_scheduler_request_copy_records_no_mapping_and_refuses_any_agent_role(
+    tmp_path: Path,
+) -> None:
+    """C38: scheduler task.request copies record no request-task mapping in step 6a (blobs keep upload-time
+    expiry and workers cannot shorten retention), and BlobIndexRepository refuses any_agent."""
+
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from team_services.work_inbox import _allowed_holder_role_for_request_copy
+
+    scheduler_verified = SimpleNamespace(certificate=SimpleNamespace(roles=("scheduler",)))
+    gateway_verified = SimpleNamespace(certificate=SimpleNamespace(roles=("gateway",)))
+    worker_verified = SimpleNamespace(certificate=SimpleNamespace(roles=("worker_host",)))
+
+    assert _allowed_holder_role_for_request_copy(scheduler_verified) is None
+    assert _allowed_holder_role_for_request_copy(worker_verified) is None
+    assert _allowed_holder_role_for_request_copy(gateway_verified) == "lead"
+
+    repo = BlobIndexRepository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c38.db")))
+    )
+    with pytest.raises(ValueError, match="invalid allowed_holder_role"):
+        repo.record_request_task(
+            TEAM,
+            root_task_id="task_sched_1",
+            request_id="req_sched_1",
+            allowed_holder_role="any_agent",  # type: ignore[arg-type]
+            recorded_at_utc=datetime(2026, 11, 29, 4, 0, tzinfo=timezone.utc),
+        )
+    assert not repo.has_request_task(TEAM, "task_sched_1")

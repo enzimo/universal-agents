@@ -192,14 +192,38 @@ async def _send_durable_response(
     await agent.team_comms.send_message(message=envelope, routing_key=response_key)
 
 
-def _task_owner_matches(task_info: Any, request: TaskProgressStatus) -> bool:
+def _task_session_matches(
+    task_gateway_context: Any,
+    *,
+    session_key: Optional[str],
+    delivery_ref: Optional[str] = None,
+) -> bool:
+    """Match a task's chat target by ``delivery_ref`` (protocol 1) or legacy ``session_key``."""
+
+    task_ref = getattr(task_gateway_context, "delivery_ref", None)
+    if delivery_ref and task_ref:
+        return task_ref == delivery_ref
+    task_session = getattr(task_gateway_context, "session_key", None)
+    return bool(session_key and task_session == session_key)
+
+
+def _task_owner_matches(
+    task_info: Any,
+    request: TaskProgressStatus,
+    *,
+    request_delivery_ref: Optional[str] = None,
+) -> bool:
     """Whether the task's owner (recorded at admission) is the person the request names, in the same chat session."""
     meta = getattr(task_info, "meta", None)
     gateway_context = getattr(meta, "gateway_context", None)
     return bool(
         gateway_context
         and task_info.owner_person_id == request.canonical_user_id
-        and getattr(gateway_context, "session_key", None) == request.session_key
+        and _task_session_matches(
+            gateway_context,
+            session_key=request.session_key,
+            delivery_ref=request_delivery_ref,
+        )
         and getattr(meta, "conversation_id", None) == request.conversation_id
     )
 
@@ -238,12 +262,13 @@ async def build_task_progress_response(
         response.status = "unauthorized"
         return response
 
+    request_delivery_ref = getattr(gateway_context, "delivery_ref", None)
     roots = [
         task_info
         for task_info in await agent.task_manager.operations_runtime.run(
             agent.task_manager.get_top_level_task_infos,
         )
-        if _task_owner_matches(task_info, request)
+        if _task_owner_matches(task_info, request, request_delivery_ref=request_delivery_ref)
     ]
     if not roots:
         response.status = "idle"
@@ -877,15 +902,18 @@ async def _finish_objective_deletion(
 def _runtime_work_scope_matches(
     root: Any,
     command: ManagerRuntimeWorkCommand,
+    *,
+    command_delivery_ref: Optional[str] = None,
 ) -> bool:
     root_meta = getattr(root, "meta", None)
     gateway_context = getattr(root_meta, "gateway_context", None)
     if command.scope == "user":
         return True
     if command.scope == "session":
-        return bool(
-            command.session_key
-            and getattr(gateway_context, "session_key", None) == command.session_key
+        return _task_session_matches(
+            gateway_context,
+            session_key=command.session_key,
+            delivery_ref=command_delivery_ref,
         )
     if command.scope == "conversation":
         return bool(
@@ -946,9 +974,14 @@ async def _select_runtime_work_roots(
     *,
     roots: list[Any],
     command: ManagerRuntimeWorkCommand,
+    command_delivery_ref: Optional[str] = None,
 ) -> list[Any]:
     if command.scope != "task":
-        return [root for root in roots if _runtime_work_scope_matches(root, command)]
+        return [
+            root
+            for root in roots
+            if _runtime_work_scope_matches(root, command, command_delivery_ref=command_delivery_ref)
+        ]
     selected: list[Any] = []
     for root in roots:
         graph_ids = {
@@ -1212,6 +1245,7 @@ async def handle_manager_runtime_work_command(
         agent,
         roots=roots,
         command=command,
+        command_delivery_ref=getattr(getattr(msg_meta, "gateway_context", None), "delivery_ref", None),
     )
     if not selected_roots:
         response.success = False

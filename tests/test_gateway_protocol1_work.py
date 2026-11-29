@@ -49,7 +49,6 @@ from assistant_gateway.delivery_receipts import is_receiptable_delivery
 from assistant_gateway.domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
 from assistant_gateway.message_host import GatewayMessageHost, prepared_gateway_host
 from assistant_gateway.protocol1_work import (
-    AdminNotifyNoTarget,
     GatewayDeliveryReceiptDispatch,
     GatewayProtocol1WorkBridge,
     GatewayTaskAnswerDispatch,
@@ -1468,8 +1467,6 @@ def test_c33_c36_admin_notify_per_target_tracking_and_no_target_acknowledgement(
     state_repo = env["state_repo"]
     delivery_refs: DeliveryRefs = env["delivery_refs"]
     bridge: GatewayProtocol1WorkBridge = env["bridge"]
-    no_target_recorded: list[AdminNotifyNoTarget] = []
-    bridge._on_admin_notify_no_target = no_target_recorded.append
 
     # admin_targets_resolver is required (omitting it raises TypeError).
     with pytest.raises(TypeError):
@@ -1568,10 +1565,10 @@ def test_c33_c36_admin_notify_per_target_tracking_and_no_target_acknowledgement(
     assert no_target_msg.is_acked
     assert not no_target_msg.nak_calls
     assert "event=gateway_admin_notify_no_target" in caplog.text
-    assert len(no_target_recorded) == 1
-    assert no_target_recorded[0].notice_id == "notice_no_admin"
-    assert no_target_recorded[0].edge_id == "web"
-    assert len(bridge.admin_notify_no_target_events()) == 1
+    recorded_events = bridge.admin_notify_no_target_events()
+    assert len(recorded_events) == 1
+    assert recorded_events[0].notice_id == "notice_no_admin"
+    assert recorded_events[0].edge_id == "web"
     assert not env["gw_live"].nc.dlq_publishes
     assert env["replay_ledger"].lookup(
         verify_frame(
@@ -1793,8 +1790,6 @@ def test_c36_two_edge_admin_notice_delivers_on_admin_edge_and_acks_without_dlq_o
     )
     web_env["bridge"]._admin_targets_resolver = lambda: (web_admin_target,)
     slack_env["bridge"]._admin_targets_resolver = lambda: ()
-    slack_no_targets: list[AdminNotifyNoTarget] = []
-    slack_env["bridge"]._on_admin_notify_no_target = slack_no_targets.append
 
     # team_services fans out a dead-letter admin notice to both edges ("web", "slack").
     ts_js = _BindOnlyFakeJetStream()
@@ -1877,8 +1872,275 @@ def test_c36_two_edge_admin_notice_delivers_on_admin_edge_and_acks_without_dlq_o
     assert slack_msg.is_acked
     assert not slack_msg.nak_calls
     assert "event=gateway_admin_notify_no_target" in caplog.text
+    slack_no_targets = slack_env["bridge"].admin_notify_no_target_events()
     assert len(slack_no_targets) == 1
     assert slack_no_targets[0].edge_id == "slack"
     assert slack_no_targets[0].reason == "messages_set_aside"
     assert not slack_env["unsolicited"]
     assert not slack_env["gw_live"].nc.dlq_publishes
+
+
+def test_c39_admin_notify_no_target_surfaces_on_status_page_and_access_inbox(
+    tmp_path: Path,
+) -> None:
+    """C39: StatusPage reads GatewayProtocol1WorkBridge.admin_notify_no_target_events() and notifies admins once."""
+
+    from assistant_gateway.status_page import StatusPage
+    from custom_messages.contracts.status_v1 import StatusSeverity
+    from tests.test_gateway_phase1 import _build_test_config
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock, edge_ids=("slack",))
+    bridge: GatewayProtocol1WorkBridge = env["bridge"]
+    bridge._admin_targets_resolver = lambda: ()
+
+    signed = sign_durable_frame(
+        identity=env["lead_id"],
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "notice_c39_1",
+            "recipient": {"type": "administrators"},
+            "text": "1 message was set aside.",
+            "urgency": "normal",
+            "reason": {"source": "code", "code": "messages_set_aside"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "slack"},
+        agent="lead",
+        issued_at=clock.now,
+    )
+    (edge_rx,) = bridge.build_edge_receivers(
+        js=env["js"],
+        live=env["gw_live"],
+        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
+        installation=INSTALLATION,
+        runtime_id=env["gw_id"].runtime,
+    )
+    msg = _FakeJetStreamMsg(
+        subject=signed.subject,
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=edge_rx.spec.stream,
+        seq=1,
+        timestamp=clock.now,
+    )
+    asyncio.run(edge_rx._handle_message(msg))
+    assert msg.is_acked
+
+    config = _build_test_config(tmp_path / "gw_cfg")
+    sent_notices: list[Any] = []
+    seen_notice_ids: set[str] = set()
+
+    def _send_notice_once(notice: Any) -> bool:
+        if notice.notice_id in seen_notice_ids:
+            return False
+        seen_notice_ids.add(notice.notice_id)
+        sent_notices.append(notice)
+        return True
+
+    async def _ok_keys() -> dict[str, Any]:
+        return {"endpoints": []}
+
+    page = StatusPage(
+        config=config,
+        model_key_status=_ok_keys,
+        send_notice_once=_send_notice_once,
+        now=clock,
+        admin_notify_no_target_events=bridge.admin_notify_no_target_events,
+    )
+    report = asyncio.run(page.report())
+    matching = [f for f in report.findings if f.finding_id == "admin_notify_no_target:slack"]
+    assert len(matching) == 1
+    assert matching[0].severity == StatusSeverity.PROBLEM
+    assert "slack" in matching[0].title
+    assert "notice_c39_1" in (matching[0].details or "")
+
+    asyncio.run(page.notify_new_problems())
+    asyncio.run(page.notify_new_problems())
+    assert len(sent_notices) == 1
+    assert "admin_notify_no_target" in sent_notices[0].summary or "slack" in sent_notices[0].summary
+
+
+def test_cp12_live_gateway_wires_protocol1_bridge_refuses_legacy_and_handles_ended_worker(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """cp12: UserGateway attaches GatewayProtocol1WorkBridge to GatewayMessageHost, sends task.request and
+    task.answer via protocol 1, refuses moved kinds on NatsGatewayManagerRuntime, and closes ended-worker questions."""
+
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from assistant_gateway.application.clarification import WORKER_ENDED_TEXT
+    from assistant_gateway.application.interactive_submission import GatewayInteractiveSubmissionRequest
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from assistant_gateway.domain.request_state import PendingQueryStatus
+    from assistant_gateway.gateway import UserGateway
+    from assistant_gateway.message_host import GatewayMessageHost
+    from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
+    from assistant_gateway.store import GatewayStateStore
+    from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
+    from custom_messages.contracts.delivery_v1 import UserNotification
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task, TaskQuery
+    from custom_messages.enums import MessageMetaType
+    from runtime_settings.instance_layout import InstanceLayout
+    from tests.test_gateway_phase1 import _build_test_config
+
+    config = _build_test_config(tmp_path / "live_gw")
+    config.gateway.team_id = TEAM
+    config.manager.team_id = TEAM
+    config.delivery.quiet_hours.enabled = False
+    from custom_transport.protocol1.delivery_refs import ensure_delivery_ref_key
+
+    ensure_delivery_ref_key(config.layout)
+    layout = InstanceLayout.at(tmp_path / "live_gw_host")
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path / "p1_stack", clock, edge_ids=("web",))
+
+    gw_host = GatewayMessageHost(
+        layout=layout,
+        team=TEAM,
+        runtime_id=env["gw_id"].runtime,
+        edges={TEAM: ("web",)},
+    )
+    gw_host.host = SimpleNamespace(
+        identity=env["gw_id"],
+        clock=clock,
+        nc=env["gw_live"].nc,
+    )
+    gw_host._joined = True
+    gw_host._ready.set()
+
+    runtime = NatsGatewayManagerRuntime.from_gateway_config(config, message_host=gw_host)
+    gateway = UserGateway(
+        config,
+        output_sink=None,
+        state_store=GatewayStateStore(str(tmp_path / "live_gw_state.db")),
+        manager_runtime=runtime,
+    )
+    # 1. Bridge is automatically built, attached to GatewayMessageHost, and wired into StatusPage.
+    assert gateway.protocol1_work_bridge is not None
+    assert gw_host.work_bridge is gateway.protocol1_work_bridge
+    assert gateway.protocol1_work_bridge.edge_ids == ("web",)
+
+    # 2. NatsGatewayManagerRuntime.publish_durable unconditionally refuses moved kinds.
+    for moved in (
+        Task(task_type=MessageMetaType.REQUEST, problem_statement="old"),
+        TaskQuery(query_type=MessageMetaType.RESPONSE, message="old"),
+        UserNotification(text="old"),
+    ):
+        env_moved = MessageEnvelope(
+            msg_content=moved,
+            msg_meta=MessageMeta(),
+            msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead"),
+        )
+        with pytest.raises(RuntimeError, match="moved to protocol 1"):
+            asyncio.run(runtime.publish_durable(env_moved, routing_key="lead"))
+
+    # 3. NatsGatewayManagerRuntime legacy gateway_response handler refuses moved kinds but allows 6b forms.
+    seen_envelopes: list[MessageEnvelope] = []
+
+    async def _on_resp(envelope: MessageEnvelope) -> None:
+        seen_envelopes.append(envelope)
+
+    legacy_handler = runtime._delivery_handler(_on_resp, reject_moved_kinds=True)
+    moved_delivery = SimpleNamespace(
+        envelope=MessageEnvelope(
+            msg_content=Task(task_type=MessageMetaType.RESPONSE, problem_statement="", answer="legacy"),
+            msg_meta=MessageMeta(msg_correlation_id="corr_legacy_1"),
+            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
+        ),
+        ack=AsyncMock(),
+    )
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(legacy_handler(moved_delivery))
+    assert moved_delivery.ack.await_count == 1
+    assert seen_envelopes == []
+    assert "event=gateway_legacy_response_moved_kind_refused" in caplog.text
+
+    form_delivery = SimpleNamespace(
+        envelope=MessageEnvelope(
+            msg_content=SecureCredentialCollectionRequest(
+                credential_request_id="cred_6b_1",
+                service_name="github",
+                credential_key="token",
+                purpose="GitHub access",
+                parent_task_id="task_1",
+            ),
+            msg_meta=MessageMeta(msg_correlation_id="corr_form_1"),
+            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
+        ),
+        ack=AsyncMock(),
+    )
+    asyncio.run(legacy_handler(form_delivery))
+    assert form_delivery.ack.await_count == 1
+    assert len(seen_envelopes) == 1
+
+    # 4. PendingQueryRecord persists asking_agent_id and asking_agent_role across store reload,
+    #    and answering a question from an ended non-lead worker closes it instead of routing to lead (C06).
+    session = gateway.application.start_new_session(
+        channel_name="web",
+        user_id="alice",
+        chat_id="chat_alice",
+        canonical_user_id=config.user.canonical_user_id,
+    )
+    added = gateway.state_store.add_pending_query(
+        session_key=session.session_key,
+        correlation_id="corr_worker_q",
+        task_query_id="q_worker_ended_1",
+        parent_task_id="task_sched_worker_1",
+        conversation_id=session.conversation_id,
+        query_text="Which branch?",
+        asking_agent_id="worker_sched_99",
+        asking_agent_role="worker",
+    )
+    assert added.stored.asking_agent_id == "worker_sched_99"
+    assert added.stored.asking_agent_role == "worker"
+    gateway.state_store.mark_pending_query_shown("q_worker_ended_1")
+    reloaded = GatewayStateStore(str(tmp_path / "live_gw_state.db")).get_pending_query("q_worker_ended_1")
+    assert reloaded is not None
+    assert reloaded.asking_agent_id == "worker_sched_99"
+    assert reloaded.asking_agent_role == "worker"
+
+    gateway._manager_client._manager_id = "lead_live_1"
+    gateway._clarification_core._is_agent_live = lambda agent_id: agent_id == "lead_live_1"
+    reply_resp = asyncio.run(
+        gateway._clarification_application.reply(
+            session_key=session.session_key,
+            task_query_id="q_worker_ended_1",
+            response_text="release/0.10",
+        )
+    )
+    assert reply_resp.text == WORKER_ENDED_TEXT
+    closed = gateway.state_store.get_pending_query("q_worker_ended_1")
+    assert closed is not None
+    assert closed.status == PendingQueryStatus.REQUEST_ENDED.value
+
+    # 5. Interactive submission dispatches via protocol1_work_bridge (never legacy publish_durable).
+    dispatched_requests: list[Any] = []
+    gateway._interactive_submission_service._protocol1_work = SimpleNamespace(
+        send_task_request=AsyncMock(side_effect=dispatched_requests.append)
+    )
+    gateway._response_coordinator.await_terminal_response = AsyncMock(
+        return_value=SimpleNamespace(text="ok", message_type="task", correlation_id="c1")
+    )
+    asyncio.run(
+        gateway._interactive_submission_service.submit(
+            GatewayInteractiveSubmissionRequest(
+                text="Hello via protocol 1",
+                session_key=session.session_key,
+                route=GatewayRequestRoute(
+                    channel_name="web",
+                    user_id="alice",
+                    chat_id="chat_alice",
+                    canonical_user_id=config.user.canonical_user_id,
+                ),
+            )
+        )
+    )
+    assert len(dispatched_requests) == 1
+    assert dispatched_requests[0].instructions == "Hello via protocol 1"
+    assert dispatched_requests[0].delivery_ref.startswith("dr_")
+    assert dispatched_requests[0].manager_id == "lead_live_1"

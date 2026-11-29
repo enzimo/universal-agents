@@ -1,65 +1,11 @@
 """delivery v1 contracts, independent of runtime hosts and SDKs."""
 
-from datetime import datetime
-from datetime import timezone
 from id_generation import new_id
 from pydantic import BaseModel
 from pydantic import Field
 from typing import List
 from typing import Literal
 from typing import Optional
-
-
-class DeliveryReceipt(BaseModel):
-    """
-    Structured acknowledgement that the gateway actually delivered a message to the user.
-
-    This is separate from task completion: the manager may generate a response at one
-    time, but only the gateway knows whether it was shown immediately, deferred, or
-    later delivered in a digest.
-    """
-
-    receipt_id: str = Field(
-        default_factory=lambda: new_id("deliv_rcpt"),
-        description="Unique identifier for this delivery receipt.",
-    )
-    message_class: Literal["DeliveryReceipt"] = Field(
-        default="DeliveryReceipt", description="Delivery Receipt"
-    )
-    task_id: Optional[str] = Field(
-        default=None,
-        description="Top-level task id whose user-visible response was delivered.",
-    )
-    conversation_id: Optional[str] = Field(
-        default=None, description="Conversation thread containing the delivered turn."
-    )
-    correlation_id: Optional[str] = Field(
-        default=None,
-        description="Request-local correlation id associated with the delivered turn.",
-    )
-    scheduled_job_id: Optional[str] = Field(
-        default=None,
-        description="Scheduled job identifier when the delivered turn originated from scheduled work.",
-    )
-    session_key: Optional[str] = Field(
-        default=None,
-        description="Gateway session key to which the content was delivered.",
-    )
-    delivery_state: str = Field(
-        default="delivered",
-        description="Delivery state observed by the gateway, for example delivered or deferred.",
-    )
-    delivery_via: Optional[str] = Field(
-        default=None,
-        description="How the gateway delivered the content, for example immediate or digest.",
-    )
-    delivered_at: str = Field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat(),
-        description="ISO 8601 UTC timestamp when user-visible delivery occurred.",
-    )
-
-    def get_id(self) -> str:
-        return self.receipt_id
 
 
 class UserNotificationAttachment(BaseModel):

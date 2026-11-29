@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, Any
 
 from assistant_gateway.application.ports import GatewayManagerEnvelopeHandler
 from assistant_gateway.config import GatewayInstanceConfig
+from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import RoutingType
 from custom_transport.base import (
     DeliveryHandler,
@@ -29,6 +31,11 @@ if TYPE_CHECKING:
     from assistant_gateway.message_host import GatewayMessageHost
 
 logger = logging.getLogger(__name__)
+
+# Gateway<->agent work kinds moved to protocol 1 in step 6a. The legacy gateway_response
+# consumer stays alive strictly for step 6b forms/setup and step 7/8 steering/control, and
+# must never send or accept moved kinds on the old wrapper (AGENTS.md section 1, A3).
+_PROTOCOL1_MOVED_GATEWAY_KINDS = (Task, TaskQuery, UserNotification)
 
 # How long the response receiver waits before it offers again a message whose
 # handling failed. A message left on a closed reply wait is retried on the same
@@ -207,7 +214,7 @@ class NatsGatewayManagerRuntime:
             await self._adapter.subscribe_route(
                 name=f"{self.settings.instance_name}:gateway_response",
                 routing_key=response_route,
-                handler=self._delivery_handler(on_response),
+                handler=self._delivery_handler(on_response, reject_moved_kinds=True),
                 durable_name=self._mapper.durable_name(
                     f"gateway_{response_route}"
                 ),
@@ -281,8 +288,24 @@ class NatsGatewayManagerRuntime:
     @staticmethod
     def _delivery_handler(
         handler: GatewayManagerEnvelopeHandler,
+        *,
+        reject_moved_kinds: bool = False,
     ) -> DeliveryHandler:
         async def _handle(delivery: InboundDelivery) -> None:
+            if reject_moved_kinds and isinstance(
+                delivery.envelope.msg_content, _PROTOCOL1_MOVED_GATEWAY_KINDS
+            ):
+                logger.warning(
+                    "Refused an obsolete wrapper message on legacy gateway_response; "
+                    "this message kind moved to protocol 1. "
+                    "event=gateway_legacy_response_moved_kind_refused message_class=%s "
+                    "message_id=%s correlation_id=%s",
+                    type(delivery.envelope.msg_content).__name__,
+                    getattr(delivery.envelope.msg_header, "message_id", None),
+                    getattr(delivery.envelope.msg_meta, "msg_correlation_id", None),
+                )
+                await delivery.ack()
+                return
             await handler(delivery.envelope)
             await delivery.ack()
 
@@ -294,7 +317,7 @@ class NatsGatewayManagerRuntime:
         *,
         routing_key: str,
     ) -> None:
-        """Publish to the work stream; a message NATS already holds under the same id is logged, not stored again.
+        """Publish to the legacy work stream; refuses message kinds that moved to protocol 1.
 
         The work stream drops a repeated message id within its duplicate
         window, and the publish still succeeds. That is how a retry after a
@@ -302,6 +325,11 @@ class NatsGatewayManagerRuntime:
         reused an id by mistake, so every such answer is logged.
         """
 
+        if isinstance(envelope.msg_content, _PROTOCOL1_MOVED_GATEWAY_KINDS):
+            raise RuntimeError(
+                f"{type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
+                "published on the legacy work stream."
+            )
         idempotency_key = envelope.msg_header.idempotency_key or envelope.msg_header.message_id
         ack = await self._adapter.publish(
             envelope=envelope,

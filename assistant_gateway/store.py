@@ -589,6 +589,8 @@ class GatewayStateStore:
         query_text: str,
         query_payload_json: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
+        asking_agent_id: Optional[str] = None,
+        asking_agent_role: Optional[str] = None,
     ) -> PendingQueryAdded:
         return self._repository.add_pending_query(
             session_key=session_key,
@@ -599,6 +601,8 @@ class GatewayStateStore:
             query_text=query_text,
             query_payload_json=query_payload_json,
             owner_canonical_user_id=owner_canonical_user_id,
+            asking_agent_id=asking_agent_id,
+            asking_agent_role=asking_agent_role,
         )
 
     def get_pending_query(self, task_query_id: str) -> Optional[PendingQueryRecord]:

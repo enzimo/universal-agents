@@ -220,6 +220,8 @@ class PendingQueryRecord:
     owner_canonical_user_id: str | None = None
     shown_at: str | None = None
     closed_at: str | None = None
+    asking_agent_id: str | None = None
+    asking_agent_role: str | None = None
 
     @property
     def is_open(self) -> bool:

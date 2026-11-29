@@ -545,10 +545,15 @@ def notify_user(
     )
 
     try:
-        _run_agent_coroutine(
-            agent,
-            agent.team_comms.send_message(message=envelope, routing_key=routing_key),
-        )
+        from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
+
+        async def _send_notify() -> None:
+            if not await dispatch_gateway_protocol1_outbound(
+                agent, envelope=envelope, routing_key=routing_key
+            ):
+                await agent.team_comms.send_message(message=envelope, routing_key=routing_key)
+
+        _run_agent_coroutine(agent, _send_notify())
     except Exception as exc:
         return {
             "status": "error",
