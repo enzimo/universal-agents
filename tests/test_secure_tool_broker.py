@@ -4911,11 +4911,15 @@ def test_check_command_line_shares_gh_api_level_and_method_parser() -> None:
         check_command_line,
     )
 
+    def open_decider(_target_id: str, *, is_file: bool, level: AccessLevel, consume: bool = True):
+        return None
+
     read_checked = check_command_line(
         "gh",
         ["api", "-X", "GET", "search/issues", "-f", "q=repo:o/r is:open"],
         instance_root=None,
         person_id=TEST_CANONICAL_USER_ID,
+        decide_folder=open_decider,
     )
     assert read_checked.level is AccessLevel.READ
 
@@ -4924,6 +4928,7 @@ def test_check_command_line_shares_gh_api_level_and_method_parser() -> None:
         ["api", "repos/o/r/issues", "--template", "--method=GET", "-f", "title=x"],
         instance_root=None,
         person_id=TEST_CANONICAL_USER_ID,
+        decide_folder=open_decider,
     )
     assert hidden_post.level is AccessLevel.FULL
 
@@ -4933,6 +4938,7 @@ def test_check_command_line_shares_gh_api_level_and_method_parser() -> None:
             ["api", "repos/o/r", "-X", "GET", "-X", "DELETE"],
             instance_root=None,
             person_id=TEST_CANONICAL_USER_ID,
+            decide_folder=open_decider,
         )
     assert caught.value.reason_code == REASON_COMMAND_LINE_REJECTED
 

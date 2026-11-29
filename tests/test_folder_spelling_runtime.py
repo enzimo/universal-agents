@@ -450,7 +450,11 @@ def test_gateway_attachments_and_broker_task_files_refuse_misspelled_paths(
     assert ok_errors == [] and len(ok_accepted) == 1
 
     # Broker TaskFileStage refuses misspelled input and output paths, accepts new file in exact folder.
-    stage = TaskFileStage.create(instance_root=str(layout.root), person_id="alice")
+    stage = TaskFileStage.create(
+        instance_root=str(layout.root),
+        person_id="alice",
+        decide_folder=lambda _target_id, *, is_file, level, consume=True: None,
+    )
     try:
         with pytest.raises(TaskFileRejected, match="users/alice/report.pdf"):
             stage.input_file("REPORT.PDF")
