@@ -210,12 +210,14 @@ operator).
   `/access grant`, `assistant_cli access grant`, and approval apply steps
   refuse a folder grant whose path names an existing file and tell you to grant
   the containing folder instead (or `/share` for a person's own file). Blocks
-  and private person folders are refused before disk checks, while
-  `request_access` and `propose_access_change` still check registered data
-  folders on disk when asked—revealing an existing path's on-disk spelling up to
-  its first mismatched component and whether a path is an existing file—even
-  without prior read access to the folder. Blocks on file paths and `/share`
-  single-file shares remain allowed.
+  and private person folders are refused before disk checks. `request_access`
+  and `propose_access_change` refuse a file path or misspelling at once only
+  when you can already read the folder holding the path; otherwise the request
+  goes to review unchanged and the same check runs when it is applied. A
+  request refused when applied comes back with status `refused` and a reason
+  (for example, that the path is a file): nothing was granted, so ask again
+  only with the corrected target the reason names. Blocks on file paths and
+  `/share` single-file shares remain allowed.
 
 ## Platform changes
 
