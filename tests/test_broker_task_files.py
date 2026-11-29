@@ -1081,6 +1081,73 @@ async def test_missing_google_sign_in_leaves_one_time_input_grant_unspent(layout
 
 @needs_cedar
 @pytest.mark.asyncio
+async def test_a_one_time_input_use_spent_after_staging_stops_the_cli_from_starting(layout, tmp_path, monkeypatch):
+    """C06: when the start-time spend is refused (a parallel call spent the use), gog never starts.
+
+    Staging checks the one-time READ grant without spending it. Another call in
+    the same task spends the only use while this call prepares the Google
+    sign-in, so consume_inputs() is refused right before the start: the CLI
+    must not run, and the reply carries the refusal's code and next step.
+    """
+
+    reports = layout.team_dir / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    file_a = reports / "a.pdf"
+    file_a.write_bytes(b"pdf-a")
+
+    with _cedar_broker(
+        layout, tmp_path, monkeypatch, omit_standard_grant_ids=frozenset({"std-worker-folder-team"})
+    ) as (store, access, _gate, service, owner, now_utc):
+        tok = signed_task_context("alice", team_id=TEST_TEAM, roles=("owner",))
+        work_id = tok["bound_to"]["request_id"]
+        ctx = agent_context(person_id="alice", roles=("owner",), task_context=tok)
+        read_grant = access.grant_by_person(
+            owner,
+            _grant(
+                _worker_subject(),
+                TargetRefV1(kind=TargetKind.FOLDER, id="team/reports"),
+                AccessLevel.READ,
+                now_utc,
+                lifetime=GrantLifetime.ONE_TIME,
+                uses_remaining=1,
+                task_id=work_id,
+                for_person_id="alice",
+            ),
+        )
+
+        @contextlib.contextmanager
+        def google_sign_in_while_a_parallel_call_spends_the_use(*_args, **_kwargs):
+            # Staging is done and left the use; the parallel call spends it now.
+            assert store.consume(read_grant.grant_id, at=datetime.now(timezone.utc)) is True
+            yield {}
+
+        monkeypatch.setattr(
+            "secure_tool_broker.executors.signed_in_google", google_sign_in_while_a_parallel_call_spends_the_use
+        )
+        commands_run: list[list[str]] = []
+        monkeypatch.setattr(
+            "secure_tool_broker.executors.subprocess.run",
+            lambda command, **kwargs: (commands_run.append(list(command)), Completed())[1],
+        )
+
+        async with TestClient(TestServer(service.build_app())) as client:
+            refused = await _post_gog(
+                client, ["gmail", "send", "--to", "x@example.com", "--attach", str(file_a)], context=ctx
+            )
+
+        assert commands_run == [], "the CLI must not start after a refused spend"
+        assert refused["status"] == "error", refused
+        assert "The command did not run" in refused["error"], refused
+        assert refused["content"]["error_code"] == REASON_ACCESS_DENIED, refused
+        assert refused["content"].get("next_step"), refused
+        assert refused["content"]["folder_id"] == "team/reports/a.pdf", refused
+        assert "local_files_written" not in refused["content"], refused
+        grant = store.get(read_grant.grant_id)
+        assert grant is not None and grant.uses_remaining == 0
+
+
+@needs_cedar
+@pytest.mark.asyncio
 async def test_mid_run_block_refuses_publish_writes_no_file_and_spends_no_use(layout, tmp_path, monkeypatch):
     """C04(d): a block added while the CLI runs refuses publish atomically with zero files written and no use spent."""
 
