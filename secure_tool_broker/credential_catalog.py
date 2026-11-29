@@ -69,6 +69,7 @@ from secure_tool_broker.credential_catalog_store import (
     DROPPED_DELETE_QUEUED_BY_FORM,
     CredentialCatalogStore,
     CredentialOwnerScope,
+    PendingCaptureNotice,
     PendingDroppedSealboxDelete,
     load_credential_readonly,
     load_scope_readonly,
@@ -476,6 +477,7 @@ def _save_catalog_credential(
     scope: CredentialOwnerScope,
     dropped_sealbox_targets: Sequence[tuple[str, str]] = (),
     queued_by: str = DROPPED_DELETE_QUEUED_BY_FORM,
+    pending_capture_notice: PendingCaptureNotice | None = None,
 ) -> Path:
     store = CredentialCatalogStore(resolve_catalog_db_path())
     payload = credential.model_dump(mode="json", exclude_none=True)
@@ -485,6 +487,7 @@ def _save_catalog_credential(
         payload,
         dropped_sealbox_targets=dropped_sealbox_targets,
         queued_by=queued_by,
+        pending_capture_notice=pending_capture_notice,
     )
     return store.path
 
@@ -2120,6 +2123,7 @@ def collect_credential(
     allow_drop_captured_for_person: str | None = None,
     allow_submitted_secrets: bool = True,
     overwrite_guard: Callable[[CatalogCredential | None], ToolResult | None] | None = None,
+    pending_capture_notice: Callable[[], PendingCaptureNotice | None] | PendingCaptureNotice | None = None,
     approval: Mapping[str, Any] | None = None,
     now: datetime | None = None,
 ) -> ToolResult:
@@ -2700,12 +2704,18 @@ def collect_credential(
                                 if allow_drop_stored_records
                                 else DROPPED_DELETE_QUEUED_BY_AGENT_CAPTURE
                             )
+                            resolved_pending_notice = (
+                                pending_capture_notice()
+                                if callable(pending_capture_notice)
+                                else pending_capture_notice
+                            )
                             _save_catalog_credential(
                                 credential_key,
                                 credential,
                                 scope=resolved_scope,
                                 dropped_sealbox_targets=dropped_targets,
                                 queued_by=queued_by,
+                                pending_capture_notice=resolved_pending_notice,
                             )
                             committed = True
                             _SECRET_CACHE.clear()
