@@ -1123,9 +1123,11 @@ Branch on the `request_access` result:
 - `granted`: retry the original call. Read `message` first; an approval for
   reading only or for this task only may not cover what you planned next.
 - `denied`: do not retry. Find another way or tell the person.
-- `refused`: a person approved, but the request could not be applied (its
-  `reason` says why, for example the path is a file or misspelled) and nothing
-  was granted. Ask again only with the corrected target the reason names.
+- `refused`: nothing was granted, and `reason` says why. Either the request
+  could not be made (for example, a block covers the target: do not ask again)
+  or a person approved it but it could not be applied (it then has a
+  `request_id`; for example, the path is a file or misspelled). Ask again only
+  with the corrected target the reason names.
 - `already_held`: you already hold that access; retry the call.
 - `withdrawn`: the task ended before a person decided.
 
