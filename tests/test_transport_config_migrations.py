@@ -21,7 +21,7 @@ from config_loader import (
 
 def test_public_config_schema_versions_are_current() -> None:
     assert CONFIG_SCHEMA_VERSION == 13
-    assert INSTANCE_CONFIG_SCHEMA_VERSION == 15
+    assert INSTANCE_CONFIG_SCHEMA_VERSION == 16
 
 
 @pytest.mark.parametrize(
@@ -566,6 +566,9 @@ def test_current_files_reject_the_retired_concurrency_setting(tmp_path):
 # -- the protocol 1 partition count (message contract phase 3, step 2a) ----------------------
 
 
+UA_ATTACHMENTS_STEP = "15 -> 16: remove retired ua_attachments object-store settings replaced by UA1_BLOBS"
+
+
 @pytest.mark.parametrize(("transport", "expected"), [
     (None, {"queues": {"partitions": 96}}),
     ({"max_deliver": 5}, {"max_deliver": 5, "queues": {"partitions": 96}}),
@@ -581,8 +584,8 @@ def test_the_partition_count_upgrade_writes_the_default_into_a_file_without_one(
 
     upgraded, steps = _migrate_instance_config_dict(source, source_path=tmp_path / "instance_config.yaml")
 
-    assert upgraded == {"schema_version": 15, "transport": expected}
-    assert steps == (PARTITION_COUNT_STEP,)
+    assert upgraded == {"schema_version": 16, "transport": expected}
+    assert steps == (PARTITION_COUNT_STEP, UA_ATTACHMENTS_STEP)
     assert yaml.safe_dump(source) == before, "the caller's mapping is not changed"
 
 
@@ -591,7 +594,7 @@ def test_the_partition_count_upgrade_writes_the_default_into_a_file_without_one(
 
 @pytest.mark.parametrize(("migrate", "previous", "current", "step", "later"), [
     (_migrate_config_dict, 12, 13, "12 -> 13: transport.replicas is 1 to 5", {}),
-    (_migrate_instance_config_dict, 14, 15, "14 -> 15: store the protocol 1 partition count; "
+    (_migrate_instance_config_dict, 14, 16, "14 -> 15: store the protocol 1 partition count; "
      "transport.queues.partitions set to 96", {"queues": {"partitions": 96}}),
 ])
 @pytest.mark.parametrize(("replicas", "upgraded_replicas"), [
@@ -611,7 +614,8 @@ def test_a_saved_replica_count_is_written_as_the_whole_number_earlier_releases_r
 
     assert upgraded == {"schema_version": current, "transport": {"replicas": upgraded_replicas, **later}}
     written = type(upgraded_replicas) is int and not (type(replicas) is int and replicas == upgraded_replicas)
-    assert steps[-1] == step + (f"; transport.replicas {replicas!r} set to {upgraded_replicas}" if written else "")
+    expected_step = step + (f"; transport.replicas {replicas!r} set to {upgraded_replicas}" if written else "")
+    assert expected_step in steps
     assert yaml.safe_dump(source) == before, "the caller's mapping is not changed"
 
 
@@ -631,5 +635,5 @@ def test_the_partition_count_upgrade_keeps_a_stored_count_and_leaves_a_wrong_val
     upgraded, steps = _migrate_instance_config_dict({"schema_version": 14, "transport": transport},
                                                     source_path=tmp_path / "instance_config.yaml")
 
-    assert upgraded == {"schema_version": 15, "transport": transport}
-    assert steps == ("14 -> 15: store the protocol 1 partition count",)
+    assert upgraded == {"schema_version": 16, "transport": transport}
+    assert steps == ("14 -> 15: store the protocol 1 partition count", UA_ATTACHMENTS_STEP)
