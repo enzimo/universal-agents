@@ -582,25 +582,45 @@ def decode_person_notify_envelope(
         source_agent_id=sender_id,
         source_agent_name=sender_id,
     )
+    targets_other_session = (
+        resolved.request_record is not None
+        and bool(resolved.request_record.session_key)
+        and resolved.session_key != resolved.request_record.session_key
+    )
+    effective_resolved = (
+        ResolvedProtocol1Delivery(
+            session_key=resolved.session_key,
+            session=resolved.session,
+            delivery_ref=resolved.delivery_ref,
+            conversation_id=resolved.session.conversation_id,
+            correlation_id=None,
+            scheduled_job_id=None,
+            original_message_id=None,
+            owner_canonical_user_id=resolved.owner_canonical_user_id,
+            request_record=None,
+        )
+        if targets_other_session
+        else resolved
+    )
     requester_type, delivery_mode = (
-        _resolve_envelope_origin(resolved)
-        if resolved.request_record is not None or resolved.scheduled_job_id
+        _resolve_envelope_origin(effective_resolved)
+        if effective_resolved.request_record is not None or effective_resolved.scheduled_job_id
         else (RequesterType.AGENT_REQUESTER, "agent_notification")
     )
-    gateway_context = _gateway_context_for_resolved(resolved, delivery_mode=delivery_mode)
+    gateway_context = _gateway_context_for_resolved(effective_resolved, delivery_mode=delivery_mode)
     return MessageEnvelope(
         msg_content=notification,
         msg_header=MessageHeader(
             message_id=verified.frame.message_id,
             idempotency_key=verified.frame.idempotency_key,
             from_agent_id=sender_id,
-            to_routing_path=resolved.session_key,
+            to_routing_path=effective_resolved.session_key,
             agent_signature="",
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
-            msg_correlation_id=resolved.correlation_id or str(body["notice_id"]),
-            conversation_id=resolved.conversation_id,
+            msg_correlation_id=effective_resolved.correlation_id or str(body["notice_id"]),
+            conversation_id=effective_resolved.conversation_id,
             requester_type=requester_type,
             is_response_requested=False,
             gateway_context=gateway_context,
@@ -991,6 +1011,7 @@ class GatewayProtocol1WorkBridge:
         task_id: Optional[str],
         conversation_id: Optional[str],
         message_id: str,
+        require_request_session_match: bool = True,
     ) -> ResolvedProtocol1Delivery:
         request_record = self._requests.get_by_task_id(task_id) if task_id else None
         try:
@@ -1000,6 +1021,7 @@ class GatewayProtocol1WorkBridge:
                 conversation_id=conversation_id,
                 request_record=request_record,
                 message_id=message_id,
+                require_request_session_match=require_request_session_match,
             )
         except (UnknownDeliveryRefError, DeliveryPersonMismatch) as exc:
             self._logger.warning(
@@ -1158,6 +1180,7 @@ class GatewayProtocol1WorkBridge:
             task_id=task_id or None,
             conversation_id=str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None,
             message_id=verified.frame.message_id,
+            require_request_session_match=False,
         )
         envelope = decode_person_notify_envelope(verified, resolved=resolved)
         await self._manager_client.handle_response(envelope)

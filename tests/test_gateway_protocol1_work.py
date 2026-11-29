@@ -2322,3 +2322,378 @@ def test_cp12_live_gateway_wires_protocol1_bridge_refuses_legacy_and_handles_end
     assert dispatched_requests[0].instructions == "Hello via protocol 1"
     assert dispatched_requests[0].delivery_ref.startswith("dr_")
     assert dispatched_requests[0].manager_id == "lead_live_1"
+
+
+@pytest.mark.asyncio
+async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices(
+    tmp_path: Path,
+) -> None:
+    """C48 end-to-end round-trip over AgentProtocol1WorkBridge -> GatewayProtocol1WorkBridge:
+    (1) notify_user(target='default') during an interactive Web Chat task routes to the owner's
+        configured default target (Telegram), not the active interactive Web Chat thread;
+    (2) notify_user with no active task delivers to the owner's default target without ValueError;
+    (3) dead_letter_watch emits person.notify with recipient={'type': 'administrators'};
+    (4) configured_owner_route fallback (stuck_tasks/stuck_schedules/task_queue_notifications)
+        delivers via the owner's opaque default delivery_ref;
+    (5) another person's task cannot deliver a person.notify to the owner's default target."""
+
+    import json
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from access_control.people import PERSON_ROLE_ADMIN
+    from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
+    from assistant_gateway.gateway import UserGateway
+    from assistant_gateway.message_host import GatewayMessageHost
+    from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
+    from assistant_gateway.store import GatewayStateStore
+    from custom_agents.dead_letter_watch import DeadLetterWatchState, report_dead_letters
+    from custom_agents.instance_delivery_context import configured_owner_route
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_agents.stuck_work import ChatRoute, StuckMessage, send_chat_notice
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.wire.frame import verify_frame
+    from custom_tools.providers.communication import notify_user
+    from custom_tools.runtime_context import _agent_ctx
+    from custom_transport.dead_letters import (
+        HEADER_COPY_ID,
+        HEADER_MESSAGE_CLASS,
+        HEADER_REASON,
+        HEADER_RECEIVER,
+        REASON_UNDECODABLE,
+        DeadLetterRecord,
+    )
+    from custom_transport.subjects import NatsSubjectMapper
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
+    from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+    from runtime_settings.instance_layout import InstanceLayout
+    from storage.access_repository import AccessRepository
+    from storage.protocol1_replay_ledger import ReplayAdmission
+    from tests.task_work_support import set_agent_ref
+    from tests.test_gateway_phase1 import _build_test_config
+
+    config = _build_test_config(tmp_path / "c48_gw")
+    config.gateway.team_id = TEAM
+    config.manager.team_id = TEAM
+    config.user.canonical_user_id = "usr_owner"
+    config.user.default_session_key = "owner_default_session"
+    config.delivery.quiet_hours.enabled = False
+    config.delivery.default_target.channel_name = "telegram"
+    config.delivery.default_target.chat_id = "-100777"
+    config.delivery.default_target.thread_id = "42"
+    config_path = config.save()
+    ensure_delivery_ref_key(config.layout)
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path / "c48_stack", clock, edge_ids=("web",))
+    gw_host = GatewayMessageHost(
+        layout=InstanceLayout.at(tmp_path / "c48_gw_host"),
+        team=TEAM,
+        runtime_id=env["gw_id"].runtime,
+        edges={TEAM: ("web",)},
+    )
+    gw_host.host = SimpleNamespace(identity=env["gw_id"], clock=clock, nc=env["gw_live"].nc)
+    gw_host._joined = True
+    gw_host._ready.set()
+
+    delivered_events: list[GatewayDeliveryEvent] = []
+
+    async def _capture_event(event: GatewayDeliveryEvent) -> None:
+        delivered_events.append(event)
+
+    runtime = NatsGatewayManagerRuntime.from_gateway_config(config, message_host=gw_host)
+    gateway = UserGateway(
+        config,
+        output_sink=None,
+        event_sink=_capture_event,
+        state_store=GatewayStateStore(str(tmp_path / "c48_gw_state.db")),
+        manager_runtime=runtime,
+    )
+    assert gateway.protocol1_work_bridge is not None
+
+    # Verify runtime/default-delivery-ref.json was published with opaque delivery_ref only (no session_key).
+    ref_file = config.layout.default_delivery_ref_path
+    assert ref_file.exists()
+    ref_doc = json.loads(ref_file.read_text(encoding="utf-8"))
+    assert "owner_default_session" not in ref_file.read_text(encoding="utf-8")
+    owner_refs = DeliveryRefs.load(config.layout, TEAM)
+    expected_default_ref = owner_refs.ref("owner_default_session")
+    assert ref_doc["delivery_ref"] == expected_default_ref
+
+    # Record owner as active admin so dead_letter_watch and admin delivery work.
+    AccessRepository(config.manager_storage_settings).record_person(
+        TeamPersonV1(
+            person_ref=new_person_ref(),
+            team_id=TEAM,
+            person_id="usr_owner",
+            roles=(PERSON_ROLE_ADMIN,),
+            standing=PersonStanding.ACTIVE,
+            changed_at_utc=datetime.now(timezone.utc),
+        )
+    )
+
+    # Create an active interactive Web Chat session for the owner AND an active request wait on it.
+    web_session = gateway.application.start_new_session(
+        channel_name="web",
+        user_id="usr_owner",
+        chat_id="web_chat_1",
+        canonical_user_id="usr_owner",
+    )
+    web_ref = owner_refs.ref(web_session.session_key)
+    gateway.state_store.record_request(
+        correlation_id="corr_interactive_1",
+        active_task_id="task_interactive_1",
+        session_key=web_session.session_key,
+        conversation_id=web_session.conversation_id,
+        request_kind="interactive",
+        request_text="Work on this",
+        followup_to_task_id=None,
+        owner_canonical_user_id="usr_owner",
+    )
+    interactive_wait = gateway._manager_client.register_response_channel(
+        "corr_interactive_1",
+        task_id="task_interactive_1",
+    )
+
+    # Build a real AgentProtocol1WorkBridge backed by a fake JetStream capturing outbound frames.
+    agent_js = _BindOnlyFakeJetStream()
+    agent_outbox_repo = Protocol1DurableOutboxRepository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "agent_outbox.db")))
+    )
+    agent_outbox = Protocol1DurableOutbox(
+        agent_outbox_repo,
+        agent_js,
+        owner_scope=f"agent:{TEAM}:lead",
+        identity_provider=lambda: env["lead_id"],
+        clock=clock,
+        partitions=8,
+    )
+    agent_replay_ledger = Protocol1ReplayLedger(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "agent_outbox.db"))),
+        receiver_scope=f"agent:{TEAM}:lead",
+    )
+    agent_bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead",
+        outbox=agent_outbox,
+        replay_ledger=agent_replay_ledger,
+        identity_provider=lambda: env["lead_id"],
+        on_task_request=AsyncMock(),
+        on_task_answer=AsyncMock(),
+        clock=clock,
+    )
+
+    async def _pump_last_edge_frame() -> dict[str, Any]:
+        subject, raw_bytes, headers = agent_js.published[-1]
+        assert subject.endswith(".work.edge.web")
+        verified = verify_frame(
+            raw_bytes,
+            arrived_on=subject,
+            receiver=Receiver(INSTALLATION, TEAM, "edge", "web", env["gw_id"].runtime),
+            trust=env["trust"],
+            now=clock.now,
+            replay=lambda _key: None,
+            headers=headers,
+            stored_at=clock.now,
+        )
+        admission = ReplayAdmission.from_verified(
+            f"gateway:{TEAM}",
+            verified,
+            now=clock.now,
+        )
+        await gateway.protocol1_work_bridge.handle_edge_delivery(
+            DurableDelivery(
+                verified=verified,
+                admission=admission,
+                message=None,
+                stored_at=clock.now,
+                arrived_on=subject,
+            )
+        )
+        return dict(verified.raw["body"])
+
+    # Prepare a realistic fake lead agent wired to agent_bridge.
+    manager = TaskManager(storage_settings=config.manager_storage_settings)
+    manager.set_owner_identity(agent_id="lead", agent_name="TeamLead", team_id=TEAM, named_agent_type="TeamArchitect")
+    active_meta = MessageMeta(
+        conversation_id=web_session.conversation_id,
+        gateway_context=GatewayContext(
+            gateway_instance_name=config.instance_name,
+            delivery_ref=web_ref,
+            canonical_user_id="usr_owner",
+            delivery_mode="interactive",
+        ),
+    )
+    active_task_holder: dict[str, Any] = {
+        "current_task_id": "task_interactive_1",
+        "meta": active_meta,
+    }
+    fake_task_manager = SimpleNamespace(
+        storage_settings=config.manager_storage_settings,
+        operations_runtime=manager.operations_runtime,
+        get_task_info=lambda tid: (
+            SimpleNamespace(meta=active_task_holder["meta"], owner_person_id="usr_owner")
+            if tid and tid == active_task_holder["current_task_id"]
+            else None
+        ),
+        append_history_entry=lambda *a, **kw: None,
+    )
+    lead = SimpleNamespace(
+        id="lead",
+        name="TeamLead",
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        is_team_lead=True,
+        instance_config_path=str(config_path),
+        workspace_dir=str(config.layout.workspaces_dir),
+        task_manager=fake_task_manager,
+        team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=AssertionError("must use protocol 1 bridge"))),
+        _protocol1_work_bridge=agent_bridge,
+        _protocol1_default_edge="web",
+        _runtime_loop=asyncio.get_running_loop(),
+        _should_exit=asyncio.Event(),
+        _owned_tasks=set(),
+        _dead_letter_watch=DeadLetterWatchState(),
+        _logger=logging.getLogger("test.c48.lead"),
+    )
+
+    # 1. notify_user(target='default') during active interactive Web Chat task -> Telegram default target.
+    lead.test_task_id = "task_interactive_1"
+    def _call_notify(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        set_agent_ref(lead)
+        try:
+            return notify_user(*args, **kwargs)
+        finally:
+            _agent_ctx.set(None)
+
+    res_default = await asyncio.to_thread(
+        _call_notify,
+        "Memory saved to default target.",
+        urgency="normal",
+        reason="memory_saved",
+        target="default",
+    )
+    assert res_default["status"] == "success", res_default
+    body1 = await _pump_last_edge_frame()
+    assert body1["recipient"] == {"type": "person", "delivery_ref": expected_default_ref}
+    assert interactive_wait.empty(), "default-target notice must not be swallowed into interactive Web Chat wait"
+    assert len(delivered_events) == 1
+    assert (delivered_events[-1].channel_name, delivered_events[-1].chat_id, delivered_events[-1].thread_id) == (
+        "telegram",
+        "-100777",
+        "42",
+    )
+
+    # 2. notify_user with no active task -> delivers to owner default target without ValueError.
+    active_task_holder["current_task_id"] = None
+    lead.test_task_id = None
+    res_proactive = await asyncio.to_thread(
+        _call_notify,
+        "Proactive status update.",
+        urgency="normal",
+        reason="proactive_update",
+        target="auto",
+    )
+    assert res_proactive["status"] == "success", res_proactive
+    body2 = await _pump_last_edge_frame()
+    assert body2["recipient"] == {"type": "person", "delivery_ref": expected_default_ref}
+    assert len(delivered_events) == 2
+    assert (delivered_events[-1].channel_name, delivered_events[-1].chat_id, delivered_events[-1].thread_id) == (
+        "telegram",
+        "-100777",
+        "42",
+    )
+
+    # 3. dead_letter_watch admin notice -> person.notify with recipient={'type': 'administrators'}.
+    acked: list[int] = []
+
+    async def _ack_copy() -> None:
+        acked.append(1)
+
+    dlq_record = DeadLetterRecord.from_headers(
+        {
+            HEADER_COPY_ID: "copy-c48-1",
+            HEADER_REASON: REASON_UNDECODABLE,
+            HEADER_MESSAGE_CLASS: "FutureMessageV9",
+            HEADER_RECEIVER: "mailbox",
+            "UA-Release": "0.10.0",
+            "UA-Dead-Lettered-At": "2026-11-29T00:00:00+00:00",
+            "message_id": "m-c48-1",
+        },
+        stream_sequence=1,
+        ack=_ack_copy,
+        waiting_after=0,
+    )
+    dlq_adapter = SimpleNamespace(
+        connected=True,
+        fetch_dead_letters=AsyncMock(return_value=[dlq_record]),
+        mapper=NatsSubjectMapper(team_id=TEAM),
+    )
+    lead._ensure_nats_transport_adapter = lambda: dlq_adapter
+    await report_dead_letters(lead)
+    assert acked == [1]
+    body3 = await _pump_last_edge_frame()
+    assert body3["recipient"] == {"type": "administrators"}
+    assert body3["reason"] == {"source": "code", "code": "messages_set_aside"}
+    assert len(delivered_events) >= 3
+
+    # 4. configured_owner_route fallback (stuck_tasks/stuck_schedules/task_queue_notifications).
+    configured = configured_owner_route(config_path, "usr_owner")
+    assert configured is not None
+    route_key, fallback_ctx = configured
+    assert fallback_ctx.delivery_ref == expected_default_ref
+    sent_ok = await send_chat_notice(
+        lead,
+        ChatRoute(route_key, fallback_ctx),
+        StuckMessage(title="Work is stuck", text="A scheduled run waited too long."),
+        reason="work_stuck",
+        correlation_id="stuck_c48_1",
+        source_task_id=None,
+    )
+    assert sent_ok is True
+    body4 = await _pump_last_edge_frame()
+    assert body4["recipient"] == {"type": "person", "delivery_ref": expected_default_ref}
+    assert (delivered_events[-1].channel_name, delivered_events[-1].chat_id, delivered_events[-1].thread_id) == (
+        "telegram",
+        "-100777",
+        "42",
+    )
+
+    # 5. Another person's task cannot route a person.notify to the owner's default target.
+    bob_session = gateway.application.start_new_session(
+        channel_name="web",
+        user_id="usr_bob",
+        chat_id="web_bob_1",
+        canonical_user_id="usr_bob",
+    )
+    gateway.state_store.record_request(
+        correlation_id="corr_bob_1",
+        active_task_id="task_bob_1",
+        session_key=bob_session.session_key,
+        conversation_id=bob_session.conversation_id,
+        request_kind="interactive",
+        request_text="Bob work",
+        followup_to_task_id=None,
+        owner_canonical_user_id="usr_bob",
+    )
+    from custom_messages.contracts.delivery_v1 import UserNotification
+
+    await agent_bridge.send_person_notify(
+        notification=UserNotification(
+            text="Should not reach owner",
+            urgency="normal",
+            reason="cross_person_probe",
+            source_task_id="task_bob_1",
+            source_agent_id="lead",
+        ),
+        reply_edge="web",
+        delivery_ref=expected_default_ref,
+        conversation_id=bob_session.conversation_id,
+    )
+    with pytest.raises(DeliveryRefused) as refused_exc:
+        await _pump_last_edge_frame()
+    assert refused_exc.value.reason == "task_unknown"
+    gateway._manager_client.unregister_response_channel("corr_interactive_1", task_id="task_interactive_1")

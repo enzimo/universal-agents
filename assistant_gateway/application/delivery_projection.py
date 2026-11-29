@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -109,6 +110,7 @@ class GatewayDeliveryProjection:
         presentation: GatewayDeliveryPresentation,
         attachments: GatewayDeliveryAttachmentResolver,
         delivery_refs: GatewayDeliveryRefResolver | None = None,
+        resolve_default_target_session: Callable[[], SessionRecord | None] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -117,6 +119,7 @@ class GatewayDeliveryProjection:
         self._presentation = presentation
         self._attachments = attachments
         self._delivery_refs = delivery_refs
+        self._resolve_default_target_session = resolve_default_target_session
         self._logger = logger or logging.getLogger(__name__)
 
     def project(
@@ -491,6 +494,7 @@ class GatewayDeliveryProjection:
         scheduled_job_id: str | None = None,
         person_id: str | None = None,
         message_id: str | None = None,
+        require_request_session_match: bool = True,
     ) -> ResolvedProtocol1Delivery:
         """Resolve a protocol 1 edge delivery strictly from gateway-owned records (A2).
 
@@ -538,6 +542,7 @@ class GatewayDeliveryProjection:
             task_id=task_id,
             conversation_id=conversation_id,
             message_id=message_id,
+            require_request_session_match=require_request_session_match,
         )
         resolved_job_id = self._resolve_protocol1_scheduled_job_id(
             scheduled_job_id=scheduled_job_id,
@@ -662,6 +667,8 @@ class GatewayDeliveryProjection:
             scheduled_job_id=scheduled_job_id,
         )
         if session is None:
+            session = self._match_default_target_session_ref(delivery_ref)
+        if session is None:
             session = self._scan_sessions_for_delivery_ref(
                 delivery_ref=delivery_ref,
                 expected_owner=expected_owner,
@@ -694,6 +701,20 @@ class GatewayDeliveryProjection:
         if not hmac.compare_digest(self._delivery_refs.ref(session_key), delivery_ref):
             return None
         return self._sessions.get_session(session_key)
+
+    def _match_default_target_session_ref(self, delivery_ref: str) -> SessionRecord | None:
+        """Resolve the owner's configured default target ONLY when ``delivery_ref`` matches its exact HMAC."""
+
+        if self._delivery_refs is None or not self._settings.default_session_key:
+            return None
+        if not hmac.compare_digest(
+            self._delivery_refs.ref(self._settings.default_session_key),
+            delivery_ref,
+        ):
+            return None
+        if self._resolve_default_target_session is not None:
+            return self._resolve_default_target_session()
+        return self._sessions.get_session(self._settings.default_session_key)
 
     def _match_direct_session_ref(
         self,
@@ -756,6 +777,7 @@ class GatewayDeliveryProjection:
         task_id: str | None,
         conversation_id: str | None,
         message_id: str | None,
+        require_request_session_match: bool = True,
     ) -> None:
         if expected_owner and session.owner_canonical_user_id and session.owner_canonical_user_id != expected_owner:
             self._logger.error(
@@ -767,7 +789,12 @@ class GatewayDeliveryProjection:
                 message_id or "-",
             )
             raise DeliveryPersonMismatch(expected_owner)
-        if request_record is not None and request_record.session_key and session.session_key != request_record.session_key:
+        if (
+            require_request_session_match
+            and request_record is not None
+            and request_record.session_key
+            and session.session_key != request_record.session_key
+        ):
             self._logger.error(
                 "Protocol 1 delivery_ref disagreed with the gateway's stored request session; refusing delivery. "
                 "event=gateway_delivery_ref_request_mismatch delivery_ref=%s task_id=%s "

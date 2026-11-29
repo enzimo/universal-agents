@@ -358,12 +358,12 @@ def test_a_maintenance_run_carries_the_permit_for_no_person(world) -> None:
     record_ann(world, ACTIVE, ("admin", "owner"))
     _save_maintenance(world)
     _issue(world)
-    meta = MessageMeta(gateway_context=GatewayContext(canonical_user_id=ANN, session_key="ann-chat"))
+    meta = MessageMeta(gateway_context=GatewayContext(canonical_user_id=ANN, delivery_ref="dr_ann_chat"))
 
     assert sign_system_run(world.manager, meta, schedule_id=MAINTENANCE_ID) is True
 
     gateway = meta.gateway_context
-    assert (gateway.canonical_user_id, gateway.session_key, gateway.task_context) == (None, None, None)
+    assert (gateway.canonical_user_id, gateway.delivery_ref, gateway.task_context) == (None, None, None)
     context = _resolve(world, schedule_run=gateway.schedule_run)
     assert (context.person_id, context.person_roles, context.schedule_id) == (None, (), MAINTENANCE_ID)
 

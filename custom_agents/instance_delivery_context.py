@@ -13,11 +13,28 @@ from custom_messages.contracts.routing_v1 import GatewayContext
 def default_notification_gateway_context(config: GatewayInstanceConfig) -> GatewayContext:
     """Build the configured owner's proactive route for tools and runtime notices.
 
-    Carries no chat fields (session key, channel, external user id, chat id or thread);
-    the gateway resolves the person's target from its own records (plan 13C.6).
+    Carries only the opaque default ``delivery_ref`` published by the launcher or
+    gateway in ``runtime/default-delivery-ref.json`` (never reading ``default_session_key``
+    or any chat fields); the gateway resolves the person's target strictly from its own
+    records (plan 13C.6).
     """
+    from custom_transport.protocol1.delivery_refs import read_owner_default_delivery_ref
+
+    layout = getattr(config, "layout", None)
+    team_id = str(getattr(getattr(config, "manager", None), "team_id", "") or "").strip()
+    owner_id = str(getattr(getattr(config, "user", None), "canonical_user_id", "") or "").strip()
+    delivery_ref = (
+        read_owner_default_delivery_ref(
+            layout,
+            team_id=team_id,
+            owner_canonical_user_id=owner_id,
+        )
+        if layout is not None and team_id and owner_id
+        else None
+    )
     return GatewayContext(
         gateway_instance_name=config.instance_name,
+        delivery_ref=delivery_ref,
         canonical_user_id=config.user.canonical_user_id,
         delivery_mode="agent_notification",
         schedule_owner_agent_id=config.manager.manager_agent_id,

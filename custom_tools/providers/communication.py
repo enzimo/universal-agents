@@ -242,11 +242,12 @@ def _current_thread_context(config: Any, active_context: Any) -> GatewayContext:
 def _default_context(config: Any, active_context: Any, person_id: str | None) -> GatewayContext:
     """The default destination of the person the task works for.
 
-    For any person whose active task carries an opaque ``delivery_ref`` or
-    ``scheduled_job_id``, the notice keeps that delivery reference so the
-    gateway resolves the chat strictly from its own records. For the configured
-    owner with no active task route, it falls back to the owner's default
-    notification context. For anyone else with no route, it is refused rather
+    The configured default target is the configured user's opaque default
+    ``delivery_ref`` (published by the launcher/gateway), so it serves only
+    their work and work for no person and never copies an active interactive
+    thread's ``delivery_ref``. For anyone else the notice goes through their
+    own task's route (its opaque ``delivery_ref`` or its schedule's delivery
+    target, as for their memory reviews); with none, it is refused rather
     than sent to someone else's chat.
     """
 
@@ -256,15 +257,12 @@ def _default_context(config: Any, active_context: Any, person_id: str | None) ->
     if not person_id or person_id == config.user.canonical_user_id:
         base = default_notification_gateway_context(config)
         if active_context is not None and (not active_person or active_person == config.user.canonical_user_id):
-            if active_ref or active_schedule:
-                return base.model_copy(
-                    update={
-                        "delivery_ref": active_ref or None,
-                        "scheduled_job_id": active_schedule,
-                        "task_context": getattr(active_context, "task_context", None),
-                        "schedule_run": getattr(active_context, "schedule_run", None),
-                    }
-                )
+            return base.model_copy(
+                update={
+                    "task_context": getattr(active_context, "task_context", None),
+                    "schedule_run": getattr(active_context, "schedule_run", None),
+                }
+            )
         return base
     routed = active_context is not None and active_person == person_id and bool(active_ref or active_schedule)
     if not routed:

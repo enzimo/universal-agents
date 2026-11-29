@@ -185,6 +185,7 @@ async def _send_chat(agent: Any, message: StuckMessage, notice_id: str) -> bool:
             reason=DEAD_LETTER_NOTICE_REASON,
             correlation_id=notice_id,
             source_task_id=None,
+            for_administrators=True,
         )
     except Exception:
         agent._logger.exception(

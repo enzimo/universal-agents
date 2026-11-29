@@ -71,9 +71,7 @@ def add_schedule(lead, schedule_id="nightly", *, due=NOW - 2 * HOUR, route=True,
         payload_meta=MessageMeta(
             gateway_context=GatewayContext(
                 canonical_user_id="jordan",
-                session_key="telegram:jordan",
-                channel_name="telegram",
-                chat_id="42",
+                delivery_ref="dr_telegram_jordan",
                 scheduled_job_id=schedule_id,
                 delivery_mode="scheduled",
             )
@@ -119,7 +117,11 @@ async def test_owner_is_told_once_after_the_wait_and_again_when_it_runs(tmp_path
     assert isinstance(envelope.msg_content, UserNotification)
     assert envelope.msg_content.reason == "work_stuck"
     context = envelope.msg_meta.gateway_context
-    assert (context.session_key, context.chat_id, context.delivery_mode) == ("telegram:jordan", "42", "autonomous")
+    assert (context.delivery_ref, context.canonical_user_id, context.delivery_mode) == (
+        "dr_telegram_jordan",
+        "jordan",
+        "autonomous",
+    )
     assert context.scheduled_job_id is None  # not a scheduled run's result
 
     ran = lead._schedule_store.get_scheduled_message("nightly")

@@ -780,6 +780,82 @@ def _knowledge_blobs(runtime: object, *, team: str) -> Any:
     )
 
 
+def _build_delivery_projection(
+    *,
+    config: GatewayInstanceConfig,
+    sessions: SessionRepository,
+    session_service: GatewaySessionService,
+    delivery: GatewayDeliveryService,
+    presentation: GatewayDeliveryPresentation,
+    attachments: ConfigGatewayDeliveryAttachmentResolver,
+    delivery_preferences: ConfigGatewayDeliveryPreferences,
+    delivery_refs: Any,
+    users_enabled: bool,
+    manager_id_provider: Callable[[], str | None],
+) -> GatewayDeliveryProjection:
+    """Compose ``GatewayDeliveryProjection`` and publish the owner's opaque default delivery_ref."""
+
+    if delivery_refs is not None and config.user.default_session_key:
+        from custom_transport.protocol1.delivery_refs import write_owner_default_delivery_ref
+
+        try:
+            write_owner_default_delivery_ref(
+                config.layout,
+                team_id=config.manager.team_id,
+                owner_canonical_user_id=config.user.canonical_user_id,
+                default_session_key=config.user.default_session_key,
+                delivery_refs=delivery_refs,
+            )
+        except OSError as exc:
+            logger.warning(
+                "Could not publish owner default delivery_ref on gateway startup. "
+                "event=gateway_default_delivery_ref_write_failed team=%s error=%s",
+                config.manager.team_id,
+                exc,
+            )
+
+    def _resolve_default_target_session() -> Any:
+        from assistant_gateway.application.session_service import GatewaySessionRoute
+
+        owner = config.user.canonical_user_id
+        target = delivery_preferences.current_proactive_target()
+        if target.channel_name != "cli" and target.chat_id:
+            route = GatewaySessionRoute(
+                channel_name=target.channel_name,
+                user_id=owner,
+                chat_id=target.chat_id,
+                thread_id=target.thread_id,
+            )
+        else:
+            route = GatewaySessionRoute(
+                channel_name="cli",
+                user_id=owner,
+                chat_id=f"cli:{config.instance_name}",
+            )
+        return session_service.resolve_session(
+            requested_session_key=config.user.default_session_key,
+            default_session_key=config.user.default_session_key,
+            manager_agent_id=manager_id_provider(),
+            owner_canonical_user_id=owner,
+            default_owner_canonical_user_id=owner,
+            route=route,
+            enforce_owner_scope=users_enabled,
+        )
+
+    return GatewayDeliveryProjection(
+        settings=GatewayDeliveryProjectionSettings(
+            default_session_key=config.user.default_session_key,
+        ),
+        sessions=sessions,
+        delivery=delivery,
+        presentation=presentation,
+        attachments=attachments,
+        delivery_refs=delivery_refs,
+        resolve_default_target_session=_resolve_default_target_session,
+        logger=logger,
+    )
+
+
 def _resolve_admin_targets(
     *,
     config: GatewayInstanceConfig,
@@ -1184,16 +1260,19 @@ class UserGateway:
             config=config,
             logger=logger,
         )
-        self._delivery_projection = GatewayDeliveryProjection(
-            settings=GatewayDeliveryProjectionSettings(
-                default_session_key=config.user.default_session_key,
-            ),
+        self._delivery_projection = _build_delivery_projection(
+            config=config,
             sessions=self.session_repository,
+            session_service=self._session_service,
             delivery=self._delivery_service,
             presentation=self._delivery_presentation,
             attachments=self._delivery_attachments,
+            delivery_preferences=self._delivery_preferences,
             delivery_refs=schedule_delivery_refs,
-            logger=logger,
+            users_enabled=identity_users.enabled,
+            manager_id_provider=lambda: getattr(self, "_manager_client", None).manager_id
+            if getattr(self, "_manager_client", None) is not None
+            else config.manager.manager_agent_id,
         )
         self._manager_client = GatewayManagerClient(
             settings=GatewayManagerClientSettings(

@@ -42,6 +42,11 @@ def _write_config(
     chat_id: str = "-100123",
     notification_routing_mode: str = "source_thread_or_default",
 ) -> Path:
+    from custom_transport.protocol1.delivery_refs import (
+        ensure_delivery_ref_key,
+        write_owner_default_delivery_ref,
+    )
+
     instance_root = tmp_path / "instance"
     config = GatewayInstanceConfig.create(
         instance_name="test-instance",
@@ -56,7 +61,22 @@ def _write_config(
     config.user.canonical_user_id = "test_user"
     config.user.default_session_key = "preferred_session"
     config.manager.manager_agent_id = "manager_agent_1"
-    return config.save(instance_root / "instance_config.yaml")
+    saved = config.save(instance_root / "instance_config.yaml")
+    ensure_delivery_ref_key(config.layout)
+    write_owner_default_delivery_ref(
+        config.layout,
+        team_id=config.manager.team_id,
+        owner_canonical_user_id=config.user.canonical_user_id,
+        default_session_key=config.user.default_session_key,
+    )
+    return saved
+
+
+def _expected_default_delivery_ref(config_path: Path) -> str:
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
+
+    config = GatewayInstanceConfig.load(config_path)
+    return DeliveryRefs.load(config.layout, config.manager.team_id).ref(config.user.default_session_key)
 
 
 def _fake_agent(
@@ -377,6 +397,8 @@ def test_notify_user_explicit_default_uses_preferred_target_during_interactive_t
     team_comms.send_message.assert_awaited_once()
     envelope = team_comms.send_message.await_args.kwargs["message"]
     assert envelope.msg_meta.gateway_context.delivery_mode == "agent_notification"
+    assert envelope.msg_meta.gateway_context.delivery_ref == _expected_default_delivery_ref(config_path)
+    assert envelope.msg_meta.gateway_context.delivery_ref != "dr_web_browser_1"
 
 
 def test_notify_user_memory_class_forces_memory_notification_target(
@@ -417,6 +439,8 @@ def test_notify_user_memory_class_forces_memory_notification_target(
     team_comms.send_message.assert_awaited_once()
     envelope = team_comms.send_message.await_args.kwargs["message"]
     assert envelope.msg_meta.gateway_context.delivery_mode == "agent_notification"
+    assert envelope.msg_meta.gateway_context.delivery_ref == _expected_default_delivery_ref(config_path)
+    assert envelope.msg_meta.gateway_context.delivery_ref != "dr_discord_thread_1"
     history_details = agent.task_manager.append_history_entry.call_args.kwargs[
         "details"
     ]
@@ -454,6 +478,8 @@ def test_notify_user_auto_can_be_forced_to_preferred_target_during_interactive_t
     team_comms.send_message.assert_awaited_once()
     envelope = team_comms.send_message.await_args.kwargs["message"]
     assert envelope.msg_meta.gateway_context.delivery_mode == "agent_notification"
+    assert envelope.msg_meta.gateway_context.delivery_ref == _expected_default_delivery_ref(config_path)
+    assert envelope.msg_meta.gateway_context.delivery_ref != "dr_web_browser_1"
 
 
 def test_notify_user_current_thread_requires_gateway_context(tmp_path: Path) -> None:

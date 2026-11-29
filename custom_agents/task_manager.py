@@ -2938,6 +2938,8 @@ class TaskManager(
         handled_queue_name: Optional[str] = None,
         schedule_admission: "ScheduleOccurrenceV1 | None" = None,
         custody_takeover_from: Optional[str] = None,
+        replay_admission: Any = None,
+        _replay_status_out: Optional[list[Any]] = None,
     ) -> bool:
         """
         Adds a new task to be managed.
@@ -2951,61 +2953,11 @@ class TaskManager(
         (``storage.task_custody_repository``). It raises
         ``TaskCustodyConflict`` when another agent holds the task, unless
         ``custody_takeover_from`` names that holder (``custom_agents.task_custody``
-        decided it may be replaced).
+        decided it may be replaced). When ``replay_admission`` is supplied, the
+        protocol 1 replay ledger entry is recorded in the same transaction and
+        the resulting ``ReplayStatus`` is appended to ``replay_status_out`` if
+        provided (C41).
         """
-        admitted, _ = self._add_task_impl(
-            task,
-            header,
-            meta,
-            owner_person_id=owner_person_id,
-            handled_at=handled_at,
-            handled_queue_name=handled_queue_name,
-            schedule_admission=schedule_admission,
-            custody_takeover_from=custody_takeover_from,
-            replay_admission=None,
-        )
-        return admitted
-
-    def add_task_with_replay(
-        self,
-        task: Task,
-        header: MessageHeader,
-        meta: MessageMeta,
-        *,
-        owner_person_id: Optional[str],
-        handled_at: Optional[str] = None,
-        handled_queue_name: Optional[str] = None,
-        schedule_admission: "ScheduleOccurrenceV1 | None" = None,
-        custody_takeover_from: Optional[str] = None,
-        replay_admission: Any = None,
-    ) -> tuple[bool, Any]:
-        """Atomically admit a protocol 1 task and record its ``ReplayAdmission`` (C41)."""
-
-        return self._add_task_impl(
-            task,
-            header,
-            meta,
-            owner_person_id=owner_person_id,
-            handled_at=handled_at,
-            handled_queue_name=handled_queue_name,
-            schedule_admission=schedule_admission,
-            custody_takeover_from=custody_takeover_from,
-            replay_admission=replay_admission,
-        )
-
-    def _add_task_impl(
-        self,
-        task: Task,
-        header: MessageHeader,
-        meta: MessageMeta,
-        *,
-        owner_person_id: Optional[str],
-        handled_at: Optional[str] = None,
-        handled_queue_name: Optional[str] = None,
-        schedule_admission: "ScheduleOccurrenceV1 | None" = None,
-        custody_takeover_from: Optional[str] = None,
-        replay_admission: Any = None,
-    ) -> tuple[bool, Any]:
         from storage.protocol1_replay_ledger import ReplayStatus
 
         if self.is_execution_cancelled(task.task_id):
@@ -3016,18 +2968,18 @@ class TaskManager(
                 self.resolve_root_task_id(task.task_id),
                 self.identity.team_id,
             )
-            return False, None
+            return False
         if self.is_buffer_full():
             self._logger.warning(
                 f"Top-level task capacity full ({self._max_queued_top_level_tasks}). "
                 f"Cannot add task {task.task_id}."
             )
-            return False, None
+            return False
         if task.task_id in self.task_state.tasks:
             self._logger.warning(
                 f"Task {task.task_id} already exists. Ignoring add request."
             )
-            return False, None
+            return False
 
         task_info = TaskInfo(task, header, meta, owner_person_id=owner_person_id)
         self.task_state.tasks[task.task_id] = task_info
@@ -3048,11 +3000,13 @@ class TaskManager(
                 ),
                 replay_admission=replay_admission,
             )
+            if _replay_status_out is not None:
+                _replay_status_out.append(replay_status)
             if replay_admission is not None and replay_status is not ReplayStatus.NEW:
                 del self.task_state.tasks[task.task_id]
                 self.task_state.task_queue.remove(task.task_id)
                 del self.task_state.task_to_taskquery_list[task.task_id]
-                return False, replay_status
+                return False
         except Exception as error:
             if _task_row_taken_over(error):
                 # Another agent took this agent's task row over: the snapshot
@@ -3156,7 +3110,7 @@ class TaskManager(
         self._check_queue_backlog_warning()
         self._sync_plan_from_task(task.task_id, create=False)
         self._persist_runtime_state()
-        return True, replay_status
+        return True
 
     @staticmethod
     def _coerce_state_value(state: Any) -> str:
@@ -4232,3 +4186,34 @@ class TaskManager(
                 md += "\n"
 
         return md
+
+
+def admit_task_with_replay(
+    task_manager: TaskManager,
+    task: Task,
+    header: MessageHeader,
+    meta: MessageMeta,
+    *,
+    owner_person_id: Optional[str],
+    handled_at: Optional[str] = None,
+    handled_queue_name: Optional[str] = None,
+    schedule_admission: "ScheduleOccurrenceV1 | None" = None,
+    custody_takeover_from: Optional[str] = None,
+    replay_admission: Any = None,
+) -> tuple[bool, Any]:
+    """Run ``TaskManager.add_task`` and return ``(admitted, ReplayStatus)`` by value across the operations lane (C41)."""
+
+    box: list[Any] = []
+    admitted = task_manager.add_task(
+        task,
+        header,
+        meta,
+        owner_person_id=owner_person_id,
+        handled_at=handled_at,
+        handled_queue_name=handled_queue_name,
+        schedule_admission=schedule_admission,
+        custody_takeover_from=custody_takeover_from,
+        replay_admission=replay_admission,
+        _replay_status_out=box,
+    )
+    return admitted, (box[-1] if box else None)

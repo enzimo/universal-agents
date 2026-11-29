@@ -1626,6 +1626,7 @@ async def dispatch_gateway_protocol1_outbound(
     *,
     envelope: MessageEnvelope,
     routing_key: Optional[str],
+    for_administrators: bool = False,
 ) -> bool:
     """Route gateway-bound ``Task`` responses, ``TaskQuery`` requests, and ``UserNotification`` over protocol 1.
 
@@ -1704,7 +1705,8 @@ async def dispatch_gateway_protocol1_outbound(
     await bridge.send_person_notify(
         notification=content,
         reply_edge=reply_edge,
-        delivery_ref=delivery_ref,
+        delivery_ref=None if for_administrators else delivery_ref,
+        for_administrators=for_administrators,
         conversation_id=conversation_id,
         authority=authority,
     )
@@ -1714,19 +1716,22 @@ async def dispatch_gateway_protocol1_outbound(
 async def send_agent_outbound(
     agent: Any,
     *,
-    message: MessageEnvelope,
+    message: Any,
     routing_key: Optional[str] = None,
     message_exchange: Any = None,
     team_id: Optional[str] = None,
     ttl_seconds: Optional[float] = None,
+    for_administrators: bool = False,
 ) -> Optional[int]:
     """Shared agent outbound send boundary: protocol 1 for moved gateway kinds, ``team_comms`` otherwise (C40)."""
 
-    effective_route = routing_key or getattr(message.msg_header, "to_routing_path", None)
-    if await dispatch_gateway_protocol1_outbound(
+    msg_header = getattr(message, "msg_header", None)
+    effective_route = routing_key or getattr(msg_header, "to_routing_path", None)
+    if isinstance(message, MessageEnvelope) and await dispatch_gateway_protocol1_outbound(
         agent,
         envelope=message,
         routing_key=str(effective_route) if effective_route else None,
+        for_administrators=for_administrators,
     ):
         return None
     team_comms = getattr(agent, "team_comms", None)

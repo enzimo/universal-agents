@@ -403,3 +403,82 @@ def test_worker_setup_heartbeat_and_pool_sizes(moved: Any) -> None:
 
     assert _outcome(outcomes, "execution_job/exec_job_1") is RecordOutcome.REFUSED
     assert "not carried by the team transfer yet" in outcomes["execution_job/exec_job_1"].reason
+
+
+def test_c50_v6_schedule_archive_without_scheduled_target_preserves_chat_route_and_delivery_ref(
+    tmp_path: Path,
+) -> None:
+    """C50: importing a v6 schedules section whose schedule carries gateway_context.session_key
+    without a separate scheduled_target synthesizes scheduled_target before stripping chat fields,
+    populating both gateway_scheduled_targets and ScheduleStore.delivery_ref_of()."""
+
+    import yaml
+    from assistant_gateway.config import GatewayInstanceConfig
+    from team_transfer.schedule_markdown import _BLOCK
+    from team_transfer.schedules import SchedulesSection
+
+    class SchedulesAsV6(SchedulesSection):
+        schema_version = 6
+
+        def export(self, source: Any, files: Any) -> Any:
+            exported = super().export(source, files)
+            v6_records = []
+            for rec in exported.records:
+                if rec.get("kind") == "scheduled_target" and rec.get("record_id") == "sched_daily":
+                    # Simulate a pre-v7 archive that carried session_key only inside schedule YAML.
+                    continue
+                if rec.get("kind") == "schedule" and rec.get("record_id") == "sched_daily":
+                    md = rec["schedule"]["markdown"]
+                    match = _BLOCK.search(md)
+                    assert match is not None
+                    parsed = yaml.safe_load(match.group(1))
+                    parsed["payload_meta"]["conversation_id"] = "conv_v6_legacy"
+                    gw = parsed["payload_meta"]["gateway_context"]
+                    gw["session_key"] = "sess_ana"
+                    gw["channel_name"] = "telegram"
+                    gw["user_id"] = "tg-1"
+                    gw["chat_id"] = "42"
+                    gw["thread_id"] = "7"
+                    dumped = yaml.safe_dump(parsed, sort_keys=False, allow_unicode=True)
+                    new_md = md[: match.start()] + "```yaml\n" + dumped + "```" + md[match.end() :]
+                    rec = {**rec, "schedule": {**rec["schedule"], "markdown": new_md}}
+                v6_records.append(rec)
+            from dataclasses import replace as _replace_export
+
+            return _replace_export(exported, records=v6_records)
+
+    config_path, _old_store = _old_instance(tmp_path / "old")
+    v6_archive = tmp_path / "v6.uatransfer"
+    v6_sections = tuple(SchedulesAsV6() if s.name == "schedules" else s for s in SECTIONS)
+    export_team(
+        export_source(config_path),
+        v6_archive,
+        PASSPHRASE,
+        owner_person_id="usr_ana",
+        sections=v6_sections,
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+
+    with TransferReader.open(v6_archive, PASSPHRASE) as reader:
+        plan = import_team(reader, tmp_path / "new", dry_run=False, sections=SECTIONS)
+
+    outcomes = {r.key: r for r in plan.records if r.section == "schedules"}
+    assert outcomes["schedule/sched_daily"].outcome is RecordOutcome.IMPORT
+    assert outcomes["scheduled_target/sched_daily"].outcome is RecordOutcome.IMPORT
+
+    new_config = GatewayInstanceConfig.load(tmp_path / "new" / "instance_config.yaml")
+    new_repo = create_gateway_state_repository(new_config.state_storage_settings)
+    target = new_repo.get_scheduled_target("sched_daily")
+    assert target is not None
+    assert (target.session_key, target.conversation_id, target.owner_canonical_user_id) == (
+        "sess_ana",
+        "conv_v6_legacy",
+        "usr_ana",
+    )
+
+    new_store = ScheduleStore(storage_settings=new_config.manager_storage_settings, default_cron_timezone="UTC")
+    expected_ref = DeliveryRefs.load(new_config.layout, TEAM).ref("sess_ana")
+    assert new_store.delivery_ref_of("sched_daily") == expected_ref
+    imported_sched = new_store.get_scheduled_message("sched_daily")
+    assert imported_sched is not None
+    assert imported_sched.payload_meta.gateway_context.delivery_ref == expected_ref

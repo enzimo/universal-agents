@@ -154,7 +154,6 @@ def submit_access_workflow(proposal: dict[str, Any], idempotency_key: str) -> st
         agent = _agent()
         requester, task_id = _requester(agent)
         _task, meta = active_task_context(agent)
-        gateway = getattr(meta, "gateway_context", None)
         record = _service(agent).submit(
             WorkflowProposalV2.model_validate(proposal),
             requester=requester,
@@ -163,7 +162,6 @@ def submit_access_workflow(proposal: dict[str, Any], idempotency_key: str) -> st
             catalog=_catalog(agent),
             conversation_id=getattr(meta, "conversation_id", None),
             correlation_id=getattr(meta, "msg_correlation_id", None),
-            session_key=getattr(gateway, "session_key", None),
         )
         return _json(
             {

@@ -504,8 +504,8 @@ def create_focused_conversation(
                 "context_epoch_id": epoch.get("context_epoch_id"),
                 "thread": thread,
                 "next_step_hint": (
-                    "Use this conversation_id in the generated site spec when publishing a website. "
-                    "Keep the original gateway session_key so browser chat can attach this focused thread to the user session."
+                    "Use this conversation_id in the generated site spec when publishing a website "
+                    "so browser chat attaches to this focused thread."
                 ),
             },
             default=str,

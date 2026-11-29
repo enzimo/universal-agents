@@ -225,6 +225,7 @@ async def send_chat_notice(
     reason: str,
     correlation_id: str,
     source_task_id: str | None,
+    for_administrators: bool = False,
 ) -> bool:
     """Send one notice to a person's chat through the gateway; False without a route."""
     if route is None:
@@ -264,7 +265,12 @@ async def send_chat_notice(
     )
     from custom_agents.protocol1_work import send_agent_outbound
 
-    await send_agent_outbound(agent, message=envelope, routing_key=route.routing_key)
+    await send_agent_outbound(
+        agent,
+        message=envelope,
+        routing_key=route.routing_key,
+        for_administrators=for_administrators,
+    )
     return True
 
 

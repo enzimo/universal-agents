@@ -1414,7 +1414,7 @@ async def _handle_task_request(
 
     When ``replay_admission`` is supplied (protocol 1 ``task.request``, C41),
     task custody and the replay ledger entry commit atomically in one
-    transaction via ``add_task_with_replay`` -> ``admit_protocol1_task_runtime``,
+    transaction via ``add_task`` -> ``admit_protocol1_task_runtime``,
     and rejections/duplicates record standalone replay before returning the
     resulting ``ReplayStatus``.
 
@@ -1505,8 +1505,10 @@ async def _handle_task_request(
 
     async def admit(takeover_from: Optional[str]) -> bool:
         if replay_admission is not None:
+            from custom_agents.task_manager import admit_task_with_replay
+
             added, status = await self.task_manager.operations_runtime.run(
-                self.task_manager.add_task_with_replay,
+                partial(admit_task_with_replay, self.task_manager),
                 task_request,
                 msg_header,
                 normalized_meta,

@@ -906,8 +906,8 @@ class ScheduleStore:
             elif (row.get("owner_canonical_user_id") or None) != columns.get("owner_canonical_user_id"):
                 # Owner changed without an explicit vouching decision: never inherit the previous owner's vouch.
                 columns["owner_vouched"] = 0
-            if delivery_ref is not None:
-                columns["delivery_ref"] = delivery_ref
+            if effective_delivery_ref is not None:
+                columns["delivery_ref"] = effective_delivery_ref
             return RowWrite(columns=columns, result=SCHEDULE_REPLACED)
 
         try:
@@ -950,13 +950,18 @@ class ScheduleStore:
             claim_team_id=team_id,
             default_cron_timezone=self.default_cron_timezone,
         )
+        effective_delivery_ref = (
+            delivery_ref
+            if delivery_ref is not None
+            else getattr(getattr(msg.payload_meta, "gateway_context", None), "delivery_ref", None)
+        )
 
         def _insert_new() -> RowWrite:
             columns = _definition_columns(msg, remaining_count=msg.repeat_count)
             columns["owner_vouched"] = 1 if owner_vouched else 0
             columns["run_permit_refusal"] = None
-            if delivery_ref is not None:
-                columns["delivery_ref"] = delivery_ref
+            if effective_delivery_ref is not None:
+                columns["delivery_ref"] = effective_delivery_ref
             digest = schedule_record_digest(msg)
             return RowWrite(
                 columns=columns,
@@ -1060,8 +1065,8 @@ class ScheduleStore:
                     columns["run_permit_json"] = None
                     columns["owner_permit_json"] = None
                     columns["run_permit_recheck_at"] = None
-                if delivery_ref is not None:
-                    columns["delivery_ref"] = delivery_ref
+                if effective_delivery_ref is not None:
+                    columns["delivery_ref"] = effective_delivery_ref
                 if existing_owner != owner_id:
                     columns["run_permit_recheck_at"] = None
                 new_digest = schedule_record_digest(written)

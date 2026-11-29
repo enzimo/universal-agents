@@ -259,13 +259,46 @@ def test_gateway_projection_resolves_delivery_ref_and_refuses_unknown_ref(
     assert "event=gateway_unknown_delivery_ref" in caplog.text
 
 
+def test_agent_packages_never_getattr_removed_chat_fields_from_gateway_context() -> None:
+    """AST scan confirms custom_agents and custom_tools never getattr removed chat fields from gateway_context (C51)."""
+
+    violations: list[str] = []
+    for package in ("custom_agents", "custom_tools"):
+        pkg_dir = REPO_ROOT / package
+        if not pkg_dir.is_dir():
+            continue
+        for py_file in sorted(pkg_dir.rglob("*.py")):
+            source = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(py_file))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                if not (isinstance(node.func, ast.Name) and node.func.id == "getattr"):
+                    continue
+                if len(node.args) < 2:
+                    continue
+                attr_arg = node.args[1]
+                if not (isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)):
+                    continue
+                if attr_arg.value not in FORBIDDEN_CHAT_FIELDS:
+                    continue
+                target_text = ast.unparse(node.args[0]).lower()
+                if "gateway" in target_text or "gw_ctx" in target_text or "active_context" in target_text:
+                    rel = py_file.relative_to(REPO_ROOT)
+                    violations.append(f"{rel}:{node.lineno} getattr({ast.unparse(node.args[0])}, {attr_arg.value!r})")
+    assert violations == [], f"Agent packages still getattr removed chat fields from gateway_context: {violations}"
+
+    context_memory_source = (REPO_ROOT / "custom_tools/providers/context_memory.py").read_text(encoding="utf-8")
+    assert "session_key" not in context_memory_source
+
+
 def test_team_transfer_schedules_v8_strips_legacy_chat_fields() -> None:
-    """SchedulesSection v8 conversion strips legacy chat fields from pre-v8 schedule YAML."""
+    """SchedulesSection v8 conversion strips legacy chat fields and synthesizes missing scheduled_target (C50)."""
 
     assert SchedulesSection.schema_version == 8
     legacy_record = {
         "kind": "schedule",
-        "key": "schedule/sched_legacy",
+        "record_id": "sched_legacy",
         "schedule": {
             "remaining_count": None,
             "owner_vouched": True,
@@ -274,6 +307,7 @@ def test_team_transfer_schedules_v8_strips_legacy_chat_fields() -> None:
                 "```yaml\n"
                 "schedule_id: sched_legacy\n"
                 "payload_meta:\n"
+                "  conversation_id: conv_legacy\n"
                 "  gateway_context:\n"
                 "    canonical_user_id: usr_alice\n"
                 "    session_key: telegram:alice:old\n"
@@ -286,9 +320,35 @@ def test_team_transfer_schedules_v8_strips_legacy_chat_fields() -> None:
             ),
         },
     }
-    [upgraded] = _upgrade_schedules_to_v8([legacy_record])
+    upgraded_records = _upgrade_schedules_to_v8([legacy_record])
+    assert len(upgraded_records) == 2
+    upgraded, synthesized = upgraded_records
     md = upgraded["schedule"]["markdown"]
     for forbidden in ("session_key", "channel_name", "user_id: tg_alice", "chat_id", "thread_id"):
         assert forbidden not in md
     assert "delivery_mode: cron" in md
     assert "canonical_user_id: usr_alice" in md
+    assert synthesized["kind"] == "scheduled_target"
+    assert synthesized["record_id"] == "sched_legacy"
+    assert synthesized["target"] == {
+        "schedule_id": "sched_legacy",
+        "session_key": "telegram:alice:old",
+        "conversation_id": "conv_legacy",
+        "owner_person_id": "usr_alice",
+    }
+
+    # If a scheduled_target already exists for sched_legacy, do not synthesize a duplicate.
+    existing_target = {
+        "kind": "scheduled_target",
+        "record_id": "sched_legacy",
+        "target": {
+            "schedule_id": "sched_legacy",
+            "session_key": "telegram:alice:explicit",
+            "conversation_id": "conv_explicit",
+            "owner_person_id": "usr_alice",
+        },
+    }
+    with_existing = _upgrade_schedules_to_v8([legacy_record, existing_target])
+    targets = [r for r in with_existing if r["kind"] == "scheduled_target"]
+    assert len(targets) == 1
+    assert targets[0]["target"]["session_key"] == "telegram:alice:explicit"

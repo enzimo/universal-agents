@@ -139,6 +139,7 @@ ENVIRONMENT_OVERRIDES_FILENAME = "environment_overrides.json"
 PROCESS_RUN_LOCK_FILENAME = "process_run.lock"
 # Written by the team services once they serve; the launcher waits for it (team_services.serving).
 TEAM_SERVICES_SERVING_FILENAME = "team-services-serving.json"
+DEFAULT_DELIVERY_REF_FILENAME = "default-delivery-ref.json"
 INSTALLED_SKILLS_DIRNAME = "installed"
 # Team import (``team_transfer``): reports, and a marker that stays while an
 # import is unfinished so a half-imported team never starts.
@@ -539,6 +540,19 @@ class InstanceLayout:
         """
 
         return self.runtime_dir / TEAM_SERVICES_SERVING_FILENAME
+
+    @property
+    def default_delivery_ref_path(self) -> Path:
+        """Opaque delivery reference for the configured owner's default notification target.
+
+        Written by the launcher or gateway from ``default_session_key`` and the instance's
+        delivery-reference key (``custom_transport.protocol1.delivery_refs``). Holds only
+        the opaque ``dr_`` reference, team id, and owner id — never the raw session key or
+        key material — so agent runtimes can address default-target notices on protocol 1
+        without seeing chat details.
+        """
+
+        return self.runtime_dir / DEFAULT_DELIVERY_REF_FILENAME
 
     # Team import
     @property

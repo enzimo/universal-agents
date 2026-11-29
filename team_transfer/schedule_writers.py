@@ -168,19 +168,18 @@ class ScheduleWriter:
             # Computed from now by the store, so runs missed during the move are skipped.
             schedule.next_fire_at = None
         gateway_context = getattr(schedule.payload_meta, "gateway_context", None)
-        delivery_ref: Optional[str] = None
         if gateway_context is not None:
             # Credentials and source-instance delivery_ref never carry across instances;
             # vouching travels in owner_vouched and team_services issues fresh permits on start.
+            # Schedule chat routes travel in ScheduledTargetV1 records and populate delivery_ref in _target().
             gateway_context.task_context = None
             gateway_context.schedule_run = None
             gateway_context.delivery_ref = None
-            delivery_ref = self._delivery_ref_for(getattr(gateway_context, "session_key", None))
         self.store.add(
             schedule,
             remaining_count_override=entry.remaining_count,
             owner_vouched=entry.owner_vouched,
-            delivery_ref=delivery_ref,
+            delivery_ref=None,
         )
 
     # -- heartbeat list -----------------------------------------------------------------

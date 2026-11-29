@@ -549,7 +549,7 @@
       "type": "string"
     },
     "GatewayContext": {
-      "description": "Optional gateway-specific metadata that should survive task scheduling and replies.\n\nThis keeps channel/session/delivery information grouped under one stable\nsub-object instead of spreading many transport-specific fields across\nMessageMeta.",
+      "description": "Optional gateway-specific metadata that should survive task scheduling and replies.\n\nChat coordinates (session key, channel, external user id, chat id, thread id) never\ntravel on ``GatewayContext`` or any agent-side record (plan 13C.6, principle 9); the\ngateway carries only the opaque ``delivery_ref`` and ``delivery_mode`` and resolves\n``delivery_ref`` back to a chat from its own session records.",
       "properties": {
         "canonical_user_id": {
           "anyOf": [
@@ -563,32 +563,6 @@
           "default": null,
           "description": "Stable gateway-owned user identifier used for usermem ownership.",
           "title": "Canonical User Id"
-        },
-        "channel_name": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Logical channel name such as telegram or local.",
-          "title": "Channel Name"
-        },
-        "chat_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Channel conversation identifier.",
-          "title": "Chat Id"
         },
         "delivery_mode": {
           "anyOf": [
@@ -613,7 +587,7 @@
             }
           ],
           "default": null,
-          "description": "Opaque keyed delivery reference (dr_<hmac>) for the gateway session. Safe to travel on protocol 1 frames such as schedules.install and resolved back to the session only by the gateway.",
+          "description": "Opaque keyed delivery reference (dr_<hmac>) for the gateway session. Safe to travel on protocol 1 frames and resolved back to the session only by the gateway.",
           "title": "Delivery Ref"
         },
         "gateway_instance_name": {
@@ -706,19 +680,6 @@
           "description": "Stable scheduled job identifier when the task originated from scheduled work.",
           "title": "Scheduled Job Id"
         },
-        "session_key": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Gateway session key used to group user interactions.",
-          "title": "Session Key"
-        },
         "task_context": {
           "anyOf": [
             {
@@ -730,32 +691,6 @@
           ],
           "default": null,
           "description": "Protocol 1 authority token proving who this work acts for, signed by the gateway or scheduler host certificate (access_control.authority_verifier). Copied unchanged onto delegated tasks; enforcement points trust only this, not canonical_user_id."
-        },
-        "thread_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional channel thread or topic identifier scoped within chat_id.",
-          "title": "Thread Id"
-        },
-        "user_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Gateway/user identifier from the channel layer.",
-          "title": "User Id"
         }
       },
       "title": "GatewayContext",
@@ -990,6 +925,20 @@
           "default": null,
           "description": "(optional) Direct request to send responses to this message to a specific routing path. Defaults to None if no specific response routing is required.",
           "title": "Response Routing Key"
+        },
+        "stored_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional transport-verified storage timestamp preserved across deferred queuing (decision 52).",
+          "title": "Stored At"
         },
         "timestamp": {
           "description": "Timestamp of when the message envelope was created.",

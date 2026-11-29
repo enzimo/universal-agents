@@ -17,9 +17,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
+import os
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from custom_transport.protocol1.host_keys import _KEY_FILE_VERSION, _read_private, _write_exclusively
 from runtime_settings.instance_layout import InstanceLayout
@@ -28,6 +31,7 @@ DELIVERY_REF_PREFIX = "dr_"
 # Maximum delivery_refs carried by one team.delete_person_data request (matches schema maxItems).
 MAX_DELIVERY_REFS_PER_REQUEST = 1000
 _DOMAIN = b"universal-agents/delivery-ref/v1\n"
+_OWNER_DEFAULT_REF_VERSION = 1
 
 
 def ensure_delivery_ref_key(layout: InstanceLayout) -> bool:
@@ -59,3 +63,74 @@ class DeliveryRefs:
 
         digest = hmac.new(self.key, _DOMAIN + f"{self.team}\n{session_key}".encode(), hashlib.sha256).digest()
         return DELIVERY_REF_PREFIX + base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+
+
+def write_owner_default_delivery_ref(
+    layout: InstanceLayout,
+    *,
+    team_id: str,
+    owner_canonical_user_id: str,
+    default_session_key: str,
+    delivery_refs: Optional[DeliveryRefs] = None,
+) -> str:
+    """Compute and publish the configured owner's opaque default delivery reference.
+
+    Called only by trusted gateway/launcher code that already owns ``default_session_key``
+    and ``trust/delivery-ref-key.json``. Persists only the opaque ``dr_`` reference (never
+    the raw session key or key material) to ``layout.default_delivery_ref_path`` so agent
+    runtimes can route default-target and fallback owner notices on protocol 1.
+    """
+
+    refs = delivery_refs if delivery_refs is not None else DeliveryRefs.load(layout, team_id)
+    owner_ref = refs.ref(default_session_key)
+    path = layout.default_delivery_ref_path
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload = json.dumps(
+        {
+            "version": _OWNER_DEFAULT_REF_VERSION,
+            "team_id": team_id,
+            "owner_canonical_user_id": owner_canonical_user_id,
+            "delivery_ref": owner_ref,
+        },
+        sort_keys=True,
+    ) + "\n"
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return owner_ref
+
+
+def read_owner_default_delivery_ref(
+    layout: InstanceLayout,
+    *,
+    team_id: str,
+    owner_canonical_user_id: str,
+) -> Optional[str]:
+    """Read the owner's opaque default delivery reference if published for this team and owner."""
+
+    path = getattr(layout, "default_delivery_ref_path", None)
+    if path is None or not isinstance(path, Path) or not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("team_id") != team_id or raw.get("owner_canonical_user_id") != owner_canonical_user_id:
+        return None
+    value = raw.get("delivery_ref")
+    if isinstance(value, str) and value.startswith(DELIVERY_REF_PREFIX) and len(value) > len(DELIVERY_REF_PREFIX):
+        return value
+    return None

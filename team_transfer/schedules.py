@@ -683,15 +683,6 @@ def _plan_schedule(record: ScheduleTransferRecordV2, known: _Known) -> _Outcome:
     problem = _schedule_problem(schedule, known)
     if problem:
         return _refused(problem)
-    context = getattr(schedule.payload_meta, "gateway_context", None)
-    session_key = getattr(context, "session_key", None)
-    if (
-        session_key
-        and record_key(ScheduleRecordKind.SESSION, session_key) not in known.accepted
-    ):
-        return _refused(
-            f"its chat session {session_key} is not selected or present in the target"
-        )
     known.schedules[schedule.schedule_id] = schedule
     return _attention(_schedule_attention(schedule, entry, known))
 
@@ -959,37 +950,64 @@ class SchedulesSection:
 __all__ = ["SchedulesSection"]
 
 
-def _strip_legacy_schedule_credentials(record: dict[str, Any]) -> dict[str, Any]:
-    """Drop pre-v7 signed task contexts / schedule runs from a schedule's Markdown YAML.
+def _strip_legacy_schedule_credentials(
+    record: dict[str, Any],
+    *,
+    existing_target_ids: set[str],
+) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+    """Drop pre-v8 signed contexts, delivery_ref, and chat fields from a schedule's Markdown YAML.
 
     Vouching is already carried in ``schedule.owner_vouched``; the old 0.9
     ``SignedTaskContextV1`` shape does not validate against protocol 1 ``AuthorityToken``.
-    Records whose ``gateway_context`` already has no non-null credentials stay untouched.
+    When a pre-v8 schedule carried ``payload_meta.gateway_context.session_key`` without a
+    matching ``scheduled_target`` record, synthesize that ``scheduled_target`` record before
+    removing the legacy chat fields so the schedule's chat route is preserved on import (C50).
     """
 
     import yaml
     from team_transfer.schedule_markdown import _BLOCK
 
     if record.get("kind") != ScheduleRecordKind.SCHEDULE.value:
-        return record
+        return record, None
     entry = record.get("schedule")
     if not isinstance(entry, dict) or not isinstance(entry.get("markdown"), str):
-        return record
+        return record, None
     markdown = entry["markdown"]
     matches = list(_BLOCK.finditer(markdown))
     if len(matches) != 1:
-        return record
+        return record, None
     match = matches[0]
     try:
         doc = yaml.safe_load(match.group(1))
     except yaml.YAMLError:
-        return record
+        return record, None
     if not isinstance(doc, dict):
-        return record
+        return record, None
     meta = doc.get("payload_meta")
     gw = meta.get("gateway_context") if isinstance(meta, dict) else None
     if not isinstance(gw, dict):
-        return record
+        return record, None
+
+    synthesized_target: Optional[dict[str, Any]] = None
+    legacy_session_key = str(gw.get("session_key") or "").strip()
+    schedule_id = str(doc.get("schedule_id") or record.get("record_id") or "").strip()
+    if legacy_session_key and schedule_id and schedule_id not in existing_target_ids:
+        raw_conv = meta.get("conversation_id") if isinstance(meta, dict) else None
+        conversation_id = str(raw_conv).strip() if isinstance(raw_conv, str) and raw_conv.strip() else None
+        raw_owner = gw.get("canonical_user_id") or doc.get("owner_canonical_user_id")
+        owner_person_id = str(raw_owner).strip() if isinstance(raw_owner, str) and raw_owner.strip() else None
+        synthesized_target = _record(
+            ScheduleRecordKind.SCHEDULED_TARGET,
+            schedule_id,
+            target=ScheduledTargetV1(
+                schedule_id=schedule_id,
+                session_key=legacy_session_key,
+                conversation_id=conversation_id,
+                owner_person_id=owner_person_id,
+            ),
+        )
+        existing_target_ids.add(schedule_id)
+
     changed = False
     for key in ("task_context", "schedule_run", "delivery_ref"):
         if gw.get(key) is not None:
@@ -1000,16 +1018,35 @@ def _strip_legacy_schedule_credentials(record: dict[str, Any]) -> dict[str, Any]
             gw.pop(legacy_chat_key, None)
             changed = True
     if not changed:
-        return record
+        return record, synthesized_target
     dumped = yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
     updated_markdown = (
         markdown[: match.start()] + "```yaml\n" + dumped + "```" + markdown[match.end() :]
     )
-    return {**record, "schedule": {**entry, "markdown": updated_markdown}}
+    return {**record, "schedule": {**entry, "markdown": updated_markdown}}, synthesized_target
 
 
 def _upgrade_schedules_to_v8(records: SectionRecords) -> SectionRecords:
-    return [_strip_legacy_schedule_credentials(record) for record in records]
+    existing_target_ids: set[str] = set()
+    for record in records:
+        if record.get("kind") != ScheduleRecordKind.SCHEDULED_TARGET.value:
+            continue
+        target = record.get("target")
+        target_schedule_id = (
+            target.get("schedule_id") if isinstance(target, dict) else None
+        ) or record.get("record_id")
+        if isinstance(target_schedule_id, str) and target_schedule_id.strip():
+            existing_target_ids.add(target_schedule_id.strip())
+    upgraded: list[dict[str, Any]] = []
+    synthesized_targets: list[dict[str, Any]] = []
+    for record in records:
+        updated, synthesized = _strip_legacy_schedule_credentials(
+            record, existing_target_ids=existing_target_ids
+        )
+        upgraded.append(updated)
+        if synthesized is not None:
+            synthesized_targets.append(synthesized)
+    return upgraded + synthesized_targets
 
 
 # V4 added optional Task.replied_message, V5 added timing_revision (initial value 0),
