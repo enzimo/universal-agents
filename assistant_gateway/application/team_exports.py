@@ -34,7 +34,7 @@ from assistant_gateway.application.broker_session_watch import (
 )
 from secure_tools.chat_commands import UPGRADE_COMMAND
 from size_presentation import size_words
-from team_transfer.export_requests import (
+from transfer_codec.export_requests import (
     EXPORT_PAGE_CLOSED,
     EXPORT_PAGE_FAILED,
     EXPORT_PAGE_FINAL_STATUSES,

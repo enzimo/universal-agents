@@ -58,14 +58,15 @@ from typing import Callable, Final, Literal, Mapping
 from pydantic import ConfigDict, Field, ValidationError
 
 from size_presentation import size_words
-from team_transfer.format import (
+from transfer_codec.format import (
     TransferManifestV1,
     TransferModel,
+    encrypted_member,
     section_files_prefix,
     section_member,
 )
-from team_transfer.private_files import write_private_json
-from team_transfer.sections import encrypted_member
+from transfer_codec.private_files import write_private_json
+from transfer_codec.section_catalog import section_title
 
 logger = logging.getLogger(__name__)
 
@@ -263,8 +264,6 @@ def export_file_name(instance_name: str, when: datetime) -> str:
 def section_lines(result: TeamExportResultV1) -> tuple[str, ...]:
     """One readable line per part: ``People: 3 records, 4 KB (encrypted)``."""
 
-    from team_transfer.titles import section_title
-
     lines = []
     for section in result.sections:
         records = "1 record" if section.records == 1 else f"{section.records} records"
@@ -404,15 +403,16 @@ __all__ = [
     "EXPORT_PAGE_FAILED",
     "EXPORT_PAGE_FINAL_STATUSES",
     "EXPORT_PAGE_RESTARTED",
-    "EXPORT_PASSPHRASE_MAX_CHARS",
     "EXPORT_PAGE_SUCCESS",
+    "EXPORT_PASSPHRASE_MAX_CHARS",
     "EXPORT_REQUESTS_BY_SUPERVISOR",
     "EXPORT_REQUESTS_ENV",
     "NEXT_STEPS",
+    "NOTE_MAX_CHARS",
     "PROCESS_ENDED_MESSAGE",
     "PROCESS_ENDED_UNCOLLECTED_MESSAGE",
-    "RepeatedProblemLog",
     "RESULT_UNCONFIRMED",
+    "RepeatedProblemLog",
     "TEAM_EXPORT_PAGE_METHOD",
     "TEAM_EXPORT_PAGE_PROVIDER",
     "TeamExportPassphraseRequestV1",

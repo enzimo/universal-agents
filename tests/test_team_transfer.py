@@ -20,9 +20,9 @@ import pytest
 
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from team_transfer import sections as transfer_sections
-from team_transfer.container import TransferFileError, TransferReader, check_member_name
-from team_transfer.crypto import TransferKeyError, decrypt, new_key_derivation
-from team_transfer.format import MANIFEST_MEMBER, SectionDocumentV1
+from transfer_codec.container import TransferFileError, TransferReader, check_member_name
+from transfer_codec.crypto import TransferKeyError, decrypt, new_key_derivation
+from transfer_codec.format import MANIFEST_MEMBER, SectionDocumentV1
 from team_transfer.sections import (
     ExportSource,
     ImportContext,
@@ -32,11 +32,11 @@ from team_transfer.sections import (
     SectionFiles,
     encrypt_section,
 )
+from transfer_codec.errors import TransferError
+from transfer_codec.runtime_guard import require_finished_import
 from team_transfer.service import (
-    TransferError,
     export_team,
     import_team,
-    require_finished_import,
 )
 from tests.pinned_memory_support import new_instance
 
@@ -367,7 +367,7 @@ def _owner_instance(tmp_path: Path) -> tuple[Path, Any]:
 
 def test_cli_exports_inspects_and_dry_runs_an_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     import team_transfer.registry as registry
-    from team_transfer import crypto
+    from transfer_codec import crypto
 
     monkeypatch.setattr(registry, "TRANSFER_SECTIONS", (NotesSection(["a"]),))
     monkeypatch.setattr(crypto, "DEFAULT_OPSLIMIT", 1)
@@ -397,7 +397,7 @@ def test_cli_export_prints_report_notes_for_non_carried_settings(
     import yaml
 
     import team_transfer.registry as registry
-    from team_transfer import crypto
+    from transfer_codec import crypto
     from team_transfer.settings import SettingsSection
 
     monkeypatch.setattr(registry, "TRANSFER_SECTIONS", (SettingsSection(),))

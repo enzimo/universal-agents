@@ -6,12 +6,12 @@
     {
       "filename": "TransferManifestV1.schema.json",
       "model": "TransferManifestV1",
-      "sha256": "352861276fb73bc205e6d9a0f5bad0267fc9b3c5567b0df79d7572ad3b9a85f9"
+      "sha256": "a0cdf12f0ce49d6e1ce814ec2fd943e4926dc4988f08bdb7a785cbca3bfb5ddb"
     },
     {
       "filename": "SectionDocumentV1.schema.json",
       "model": "SectionDocumentV1",
-      "sha256": "1521965ae8d477ff71ed419a534b9248ff3ee2f97566b66c7174bb58d8d9ea32"
+      "sha256": "df68d9f790bf994c47814de5c62cfb012c793ae95561c992bf8cb20e78c8718f"
     },
     {
       "filename": "ImportReviewV1.schema.json",

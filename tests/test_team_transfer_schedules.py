@@ -43,8 +43,8 @@ from runtime_hosting.execution_contracts import (
 from storage.execution_control_repository import create_execution_control_repository
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.worker_pool_repository import WorkerPoolRepository
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from transfer_codec.container import TransferReader
+from transfer_codec.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.schedules import SchedulesSection
 from team_transfer.sections import RecordOutcome

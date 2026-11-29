@@ -32,7 +32,8 @@ from typing import Any, ClassVar, Mapping
 
 from pydantic import BaseModel
 
-from team_transfer.errors import TransferError
+from transfer_codec.errors import TransferError
+from transfer_codec.format import encrypted_member
 from team_transfer.sections import (
     ExportSource,
     ImportContext,
@@ -40,7 +41,6 @@ from team_transfer.sections import (
     SectionExport,
     SectionFiles,
     SectionRecords,
-    encrypted_member,
 )
 
 logger = logging.getLogger(__name__)
@@ -294,7 +294,7 @@ def import_credential_bundle(
                     bundle, config, selected_keys=selected_keys, dry_run=True
                 )
         from team_transfer.batches import import_lock, previous_records
-        from team_transfer.private_files import write_private_json
+        from transfer_codec.private_files import write_private_json
 
         with import_lock(config.layout):
             previous = previous_records(context)

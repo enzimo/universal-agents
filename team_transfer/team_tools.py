@@ -29,8 +29,8 @@ from typing import Any, ClassVar, Final, Optional
 import yaml
 from pydantic import BaseModel, Field
 
-from team_transfer.container import TransferFileError
-from team_transfer.format import TransferModel
+from transfer_codec.container import TransferFileError
+from transfer_codec.format import TransferModel
 from team_transfer.sections import (
     ExportSource,
     ImportContext,

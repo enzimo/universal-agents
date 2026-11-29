@@ -21,7 +21,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from access_control.caller_tokens import CALLER_GATEWAY, CALLER_MANAGER, CALLER_OPERATOR, agent_caller_label
 from secure_tool_broker.defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE, CREDENTIAL_TRANSFER_IMPORT_ROUTE
 from secure_tool_broker.service import SecureToolBrokerService
-from team_transfer.crypto import new_key_derivation, derive_keys
+from transfer_codec.crypto import new_key_derivation, derive_keys
 from tests.broker_access_support import BROKER_ROOT, TEST_TEAM, caller_token, open_gate
 
 KEY = derive_keys("correct horse battery staple", new_key_derivation(opslimit=1, memlimit=8192)).encryption_key
@@ -277,9 +277,8 @@ async def test_large_credential_export_can_be_imported_with_individual_selection
 
 def test_previous_credential_schema_is_converted_inside_the_broker(monkeypatch):
     from secure_tool_broker import credential_transfer_api as api
-    from team_transfer.crypto import canonical_json, encrypt_with_key
-    from team_transfer.format import SectionDocumentV1
-    from team_transfer.sections import SECTION_UPGRADES
+    from transfer_codec.crypto import canonical_json, encrypt_with_key
+    from transfer_codec.format import SectionDocumentV1
 
     document = SectionDocumentV1(section="broker_credentials", schema_version=1, records=[{
         "kind": "stored_value", "owner": {"kind": "team", "owner_id": TEST_TEAM},
@@ -291,11 +290,34 @@ def test_previous_credential_schema_is_converted_inside_the_broker(monkeypatch):
         called.append(True)
         return [{**record, "name": "github.sign_in"} for record in records]
 
-    monkeypatch.setitem(SECTION_UPGRADES, ("broker_credentials", 1, api.BROKER_CREDENTIALS_SCHEMA_VERSION), upgrade)
+    monkeypatch.setitem(api.BROKER_CREDENTIALS_UPGRADES, (1, api.BROKER_CREDENTIALS_SCHEMA_VERSION), upgrade)
     request = api.CredentialImportRequestV1(team_id=TEST_TEAM, encryption_key_b64=KEY_B64,
         ciphertext_b64=base64.b64encode(encrypt_with_key(canonical_json(document.model_dump(mode="json")), KEY)).decode())
     converted = api.decrypt_records(request)
     assert called == [True] and converted[0]["name"] == "github.sign_in"
+
+
+def test_import_manifest_check_reads_broker_credentials_upgrades(monkeypatch):
+    from types import SimpleNamespace
+    from secure_tool_broker import credential_transfer_api as api
+    from team_transfer.broker_credentials import BrokerCredentialsSection
+    from team_transfer.service import _check_later_section
+    from transfer_codec.errors import TransferError
+
+    manifest = SimpleNamespace(
+        application_version="0.9.2",
+        section=lambda _name: SimpleNamespace(schema_version=1),
+    )
+    reader = SimpleNamespace(manifest=manifest)
+    with pytest.raises(TransferError, match="broker_credentials section is version 1"):
+        _check_later_section(BrokerCredentialsSection(), reader)
+
+    monkeypatch.setitem(
+        api.BROKER_CREDENTIALS_UPGRADES,
+        (1, api.BROKER_CREDENTIALS_SCHEMA_VERSION),
+        lambda records: records,
+    )
+    _check_later_section(BrokerCredentialsSection(), reader)
 
 
 @pytest.mark.asyncio

@@ -46,7 +46,7 @@ import yaml
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
 from runtime_settings.timed_waits import WITH_APPROVAL_PATH, WITHOUT_APPROVAL_PATH
-from team_transfer.format import TransferModel
+from transfer_codec.format import TransferModel
 from team_transfer.sections import (
     SECTION_UPGRADES,
     ExportSource,
@@ -299,7 +299,7 @@ def _valid_candidate(
             break
         blamed = _blame(failure, settings, refused)
         if not blamed:
-            from team_transfer.errors import TransferError
+            from transfer_codec.errors import TransferError
 
             raise TransferError(
                 "The carried settings cannot form a valid configuration for this version, and the problem is "
@@ -610,7 +610,7 @@ def _require_storage_connection(
 
     from internal_credentials import parse_env_file
     from env_secrets import get_env_with_file_fallback
-    from team_transfer.errors import TransferError
+    from transfer_codec.errors import TransferError
 
     backends = {
         str(
@@ -692,7 +692,7 @@ def require_empty_postgres(context: ImportContext) -> None:
 def _require_empty_postgres_database(dsn: str) -> None:
     from storage.postgres_connection import connect_postgres
     from storage.read_only import read_only_repositories
-    from team_transfer.errors import TransferError
+    from transfer_codec.errors import TransferError
 
     try:
         with read_only_repositories(), connect_postgres(dsn) as connection:
@@ -726,7 +726,7 @@ def planned_config(context: ImportContext) -> "GatewayInstanceConfig":
 
     config = context.scratch.get(_CONFIG_KEY)
     if not isinstance(config, GatewayInstanceConfig):
-        from team_transfer.errors import TransferError
+        from transfer_codec.errors import TransferError
 
         raise TransferError(
             "The settings section must be part of the import and come before this one."

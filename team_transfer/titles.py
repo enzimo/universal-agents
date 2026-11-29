@@ -14,23 +14,6 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Final, Mapping
 
-SECTION_TITLES: Final[dict[str, str]] = {
-    "settings": "Settings",
-    "operator_secrets": "Secrets from team.env",
-    "control": "Team files and agent types",
-    "skills": "Skills",
-    "team_tools": "Added tools",
-    "mcp": "MCP connections",
-    "procedures": "Installed procedures",
-    "people": "People",
-    "access": "Access",
-    "objectives": "Objectives",
-    "schedules": "Schedules",
-    "pinned_memory": "Pinned memories",
-    "knowledge": "Knowledge pages",
-    "broker_credentials": "Stored sign-ins and keys",
-}
-
 _SCHEDULE_KINDS: Final[dict[str, str]] = {
     "session": "Chat session",
     "scheduled_target": "Delivery target",
@@ -44,10 +27,6 @@ _SCHEDULE_KINDS: Final[dict[str, str]] = {
 _SCHEDULE_NAME = re.compile(r"^schedule_name:\s*(.+?)\s*$", re.MULTILINE)
 _MAX_TITLE_CHARS: Final = 120
 Archive = Mapping[str, Mapping[str, Mapping[str, Any]]]
-
-
-def section_title(section: str) -> str:
-    return SECTION_TITLES.get(section, section)
 
 
 def record_title(section: str, key: str, raw: Mapping[str, Any], archive: Archive) -> str:
@@ -180,4 +159,4 @@ _TITLES: dict[str, Callable[[str, Mapping[str, Any], Archive], str]] = {
     "operator_secrets": _operator_secrets,
 }
 
-__all__ = ["SECTION_TITLES", "record_title", "section_title"]
+__all__ = ["record_title"]

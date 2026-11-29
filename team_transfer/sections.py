@@ -31,29 +31,33 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from pydantic import BaseModel
 
-from team_transfer.container import (
+from transfer_codec.container import (
     TransferFileError,
     TransferReader,
     TransferWriter,
     check_member_name,
 )
-from team_transfer.crypto import TransferKeys, canonical_json, decrypt, encrypt
-from team_transfer.format import (
-    CREDENTIALS_DIR,
+from transfer_codec.crypto import TransferKeys, canonical_json, decrypt, encrypt
+from transfer_codec.format import (
     SectionDocumentV1,
+    encrypted_member,
     section_files_prefix,
 )
+from transfer_codec.versioning import (
+    RecordUpgrade as SectionUpgrade,
+    readable_version_problem as _readable_version_problem,
+    upgrade_section_records,
+)
+
+SectionRecords = list[dict[str, Any]]
 
 if TYPE_CHECKING:
     from assistant_gateway.config import GatewayInstanceConfig
     from runtime_settings.instance_layout import InstanceLayout
-
-SectionRecords = list[dict[str, Any]]
-SectionUpgrade = Callable[[SectionRecords], SectionRecords]
 
 # (section name, source version, target version) -> one explicit conversion. Keep only the steps
 # from the previous release's versions; delete older ones. Empty while no
@@ -219,10 +223,6 @@ class TransferSection(Protocol):
     ) -> None: ...
 
 
-def encrypted_member(section: str) -> str:
-    return f"{CREDENTIALS_DIR}/{section}.enc"
-
-
 def encrypt_section(
     section: str, schema_version: int, records: SectionRecords, keys: TransferKeys
 ) -> bytes:
@@ -288,48 +288,32 @@ def upgrade_records(
     refusal when the file is too old or too new.
     """
 
-    stored = document.schema_version
-    problem = readable_version_problem(
-        document.section, stored, version, exported_by=exported_by
+    upgrades = {
+        (source, target): converter
+        for (name, source, target), converter in SECTION_UPGRADES.items()
+        if name == document.section
+    }
+    return upgrade_section_records(
+        document, version, upgrades, exported_by=exported_by
     )
-    if problem:
-        raise TransferFileError(problem)
-    if stored == version:
-        return list(document.records)
-    return SECTION_UPGRADES[(document.section, stored, version)](list(document.records))
 
 
 def readable_version_problem(
     section: str, stored: int, version: int, *, exported_by: str | None = None
 ) -> str:
-    """Why this version cannot read ``section`` at ``stored``, or empty when it can.
+    """Why this version cannot read ``section`` at ``stored``, or empty when it can."""
 
-    It reads ``version`` and the older source versions with explicit conversion
-    steps. A release can change the same section more than once, so a previous
-    release's source version need not be numerically adjacent to this one.
-    One message for every section, plain and encrypted, so the operator always
-    learns how to continue. Older exports may need several intermediate
-    releases; the transfer guide owns the release-specific paths.
-    """
-
-    if stored == version or (stored < version and (section, stored, version) in SECTION_UPGRADES):
-        return ""
-    accepted = sorted({version, *(source for name, source, target in SECTION_UPGRADES
-                                  if name == section and source < version and target == version)})
-    readable = f"version {version} only"
-    if len(accepted) > 1:
-        readable = "versions " + ", ".join(str(source) for source in accepted[:-1]) + f" and {accepted[-1]}"
-    found = (
-        f"This file's {section} section is version {stored}, but this version of Universal Agents reads "
-        f"{readable}."
-    )
-    release = f" ({exported_by})" if exported_by else ""
-    if stored > version:
-        return f"{found} The file was exported by a newer release{release}: import it with that release or a later one."
-    return (
-        f"{found} The file was exported by an older release{release}: import it into a newer release that can read it "
-        "and export the team again there. Repeat with newer releases until this release can read the file. "
-        "See the 'Moving a team to a new version' guide for the required releases."
+    supported = {
+        source
+        for name, source, target in SECTION_UPGRADES
+        if name == section and target == version
+    }
+    return _readable_version_problem(
+        section,
+        stored,
+        version,
+        supported_sources=supported,
+        exported_by=exported_by,
     )
 
 
@@ -345,7 +329,6 @@ __all__ = [
     "SectionRecords",
     "TransferSection",
     "encrypt_section",
-    "encrypted_member",
     "read_section_records",
     "readable_version_problem",
     "upgrade_records",

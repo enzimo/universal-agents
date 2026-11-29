@@ -36,7 +36,7 @@ from custom_messages.contracts.model_keys_v1 import (
     TEAM_MODEL_KEY_METHOD,
 )
 from secure_tools.auth_methods import TEAM_CLIENT_METHOD
-from team_transfer.export_requests import TEAM_EXPORT_PAGE_METHOD, TEAM_EXPORT_PAGE_PROVIDER
+from transfer_codec.export_requests import TEAM_EXPORT_PAGE_METHOD, TEAM_EXPORT_PAGE_PROVIDER
 
 LOGGER = logging.getLogger(__name__)
 

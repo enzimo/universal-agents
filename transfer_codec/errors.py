@@ -1,4 +1,4 @@
-"""Errors of the team transfer, in a module with no dependencies so every part can raise them."""
+"""Errors of the team transfer, in a leaf module with no dependencies so every part can raise them."""
 
 from __future__ import annotations
 

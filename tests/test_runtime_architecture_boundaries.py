@@ -310,6 +310,7 @@ forbidden_prefixes = (
     "custom_agents",
     "custom_tools",
     "strands",
+    "team_transfer",
 )
 loaded = sorted(
     name
@@ -402,7 +403,7 @@ def test_standalone_capability_canaries_load_catalog_composition_root() -> None:
 
 
 def test_broker_does_not_import_agent_gateway_or_strands_runtimes() -> None:
-    forbidden_prefixes = ("assistant_gateway", "custom_agents", "strands")
+    forbidden_prefixes = ("assistant_gateway", "custom_agents", "strands", "team_transfer")
     violations: list[tuple[str, str]] = []
     for path in (REPO_ROOT / "secure_tool_broker").rglob("*.py"):
         for imported in _imports(path):
@@ -411,6 +412,42 @@ def test_broker_does_not_import_agent_gateway_or_strands_runtimes() -> None:
                 violations.append((relative_path, imported))
 
     assert violations == []
+
+
+def test_transfer_codec_is_a_zero_runtime_host_leaf_package() -> None:
+    forbidden_prefixes = (
+        "access_catalog",
+        "access_control",
+        "assistant_gateway",
+        "custom_agents",
+        "custom_messages",
+        "custom_tools",
+        "custom_transport",
+        "mcp_control",
+        "model_providers",
+        "runtime_hosting",
+        "runtime_settings",
+        "secure_tool_broker",
+        "storage",
+        "strands",
+        "team_transfer",
+    )
+    violations: list[tuple[str, str]] = []
+    for path in (REPO_ROOT / "transfer_codec").rglob("*.py"):
+        for imported in _imports(path):
+            if imported.startswith(forbidden_prefixes):
+                violations.append((str(path.relative_to(REPO_ROOT)), imported))
+
+    assert violations == []
+
+
+def test_transfer_section_catalog_matches_registry() -> None:
+    from team_transfer.registry import TRANSFER_SECTIONS
+    from transfer_codec.section_catalog import TRANSFER_SECTION_CATALOG
+
+    assert [(entry.name, entry.encrypted) for entry in TRANSFER_SECTION_CATALOG] == [
+        (section.name, section.encrypted) for section in TRANSFER_SECTIONS
+    ]
 
 
 def test_mcp_control_plane_is_runtime_neutral() -> None:

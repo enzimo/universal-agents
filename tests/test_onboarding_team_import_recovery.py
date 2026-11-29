@@ -13,7 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from access_control import safe_open
 from assistant_gateway.onboarding_web.server import OnboardingWebService, OnboardingWebSettings
 from runtime_settings.instance_layout import InstanceLayout
-from team_transfer.container import TransferReader
+from transfer_codec.container import TransferReader
 from team_transfer.review import prepare_review, text_digest
 from tests.test_team_transfer_review import PASSPHRASE, backup as backup
 

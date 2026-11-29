@@ -27,8 +27,8 @@ from storage.gateway_state_repository import create_gateway_state_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from team_transfer.broker_credentials import BrokerCredentialsSection
 from team_transfer.credential_handover import import_handed_over_credentials
-from team_transfer.crypto import new_key_derivation
-from team_transfer.errors import TransferError
+from transfer_codec.crypto import new_key_derivation
+from transfer_codec.errors import TransferError
 from team_transfer.people import PeopleSection
 from team_transfer.pinned_memory import PinnedMemorySection
 from team_transfer.schedules import SchedulesSection
@@ -327,7 +327,7 @@ async def test_no_export_opens_while_an_import_runs(tmp_path: Path, monkeypatch:
     release = asyncio.Event()
 
     async def slow_apply(self, payload):
-        from team_transfer.errors import TransferError
+        from transfer_codec.errors import TransferError
 
         await release.wait()
         raise TransferError("stopped by the test")

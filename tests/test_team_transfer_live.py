@@ -145,7 +145,7 @@ def run(base: Path) -> None:
     dry = cli("team", "import", "--in", str(out), "--instance-root", str(new_root), "--dry-run", "--passphrase-file", str(passfile), env=clean_env)
     assert dry.returncode == 0 and "Nothing was written (dry run)." in dry.stdout
     assert not new_root.exists()
-    from team_transfer.container import TransferReader
+    from transfer_codec.container import TransferReader
     from team_transfer.review import prepare_review
 
     review_dir = BASE / "review"

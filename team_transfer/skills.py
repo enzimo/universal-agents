@@ -35,8 +35,8 @@ from typing import Any, ClassVar, Final, Optional
 from pydantic import BaseModel, Field, JsonValue
 
 from runtime_settings.instance_layout import SKILLS_DIRNAME
-from team_transfer.container import TransferFileError, iter_files
-from team_transfer.format import TransferModel
+from transfer_codec.container import TransferFileError, iter_files
+from transfer_codec.format import TransferModel
 from team_transfer.sections import (
     ExportSource,
     ImportContext,

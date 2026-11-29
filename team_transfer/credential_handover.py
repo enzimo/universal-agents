@@ -51,10 +51,10 @@ from team_transfer.broker_credentials import (
     CredentialImportReport,
     import_credential_bundle,
 )
-from team_transfer.errors import TransferError
-from team_transfer.format import TransferManifestV1, TransferModel
-from team_transfer.private_files import write_private_json
-from team_transfer.sections import encrypted_member
+from transfer_codec.errors import TransferError
+from transfer_codec.format import TransferManifestV1, TransferModel
+from transfer_codec.private_files import write_private_json
+from transfer_codec.format import encrypted_member
 
 logger = logging.getLogger(__name__)
 

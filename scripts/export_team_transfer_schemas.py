@@ -24,7 +24,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.contract_schema_export import render_contract_schema_files  # noqa: E402
-from team_transfer.format import SectionDocumentV1, TransferManifestV1  # noqa: E402
+from transfer_codec.format import SectionDocumentV1, TransferManifestV1  # noqa: E402
 from team_transfer.registry import TRANSFER_SECTIONS  # noqa: E402
 from team_transfer.review import ImportReviewV1  # noqa: E402
 

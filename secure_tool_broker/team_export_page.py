@@ -76,7 +76,8 @@ from secure_tool_broker.model_key_page import NOT_ACTIVE_MESSAGE, current_person
 from secure_tool_broker.sign_in_pages import SESSION_RESTORED_AFTER_RESTART
 from secure_tools.chat_commands import UPGRADE_COMMAND
 from size_presentation import size_words
-from team_transfer.export_requests import (
+from transfer_codec.crypto import TransferKeyError, check_passphrase
+from transfer_codec.export_requests import (
     EXPORT_PAGE_CLOSED,
     EXPORT_PAGE_CREATED,
     EXPORT_PAGE_EXPORTING,
@@ -100,7 +101,7 @@ from team_transfer.export_requests import (
     supervisor_runs_exports,
     write_export_request,
 )
-from team_transfer.titles import section_title
+from transfer_codec import section_catalog
 
 LOGGER = logging.getLogger(__name__)
 
@@ -473,8 +474,6 @@ def _stop_if_restored(session: Any) -> None:
 def _submission_problem(session: Any, form: Mapping[str, Any]) -> str:
     """Why this submission cannot start an export, or "" when it can."""
 
-    from team_transfer.crypto import TransferKeyError, check_passphrase
-
     person = current_person(str(session.owner_canonical_user_id or ""))
     if person is not None and not person.active:
         return NOT_ACTIVE_MESSAGE
@@ -557,13 +556,11 @@ def _close_form() -> str:
 
 
 def _section_items() -> str:
-    """What the file holds, from the sections the export writes (``team_transfer.registry``)."""
-
-    from team_transfer.registry import TRANSFER_SECTIONS
+    """What the file holds, from the static section catalog (``transfer_codec.section_catalog``)."""
 
     return "".join(
-        f"<li>{_e(section_title(section.name))}{' (encrypted)' if section.encrypted else ''}</li>"
-        for section in TRANSFER_SECTIONS
+        f"<li>{_e(section.title)}{' (encrypted)' if section.encrypted else ''}</li>"
+        for section in section_catalog.TRANSFER_SECTION_CATALOG
     )
 
 

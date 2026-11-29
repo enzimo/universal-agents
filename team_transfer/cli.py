@@ -16,13 +16,13 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from team_transfer.container import TransferFileError, TransferReader
-from team_transfer.crypto import TransferKeyError
-from team_transfer.format import TransferManifestV1
+from transfer_codec.container import TransferFileError, TransferReader
+from transfer_codec.crypto import TransferKeyError
+from transfer_codec.errors import TransferError
+from transfer_codec.format import TransferManifestV1
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import (
     ImportPlan,
-    TransferError,
     default_sections,
     export_source,
     export_team,
@@ -222,7 +222,7 @@ def _export(args: argparse.Namespace) -> None:
 
 
 def _export_requested(args: argparse.Namespace) -> None:
-    from team_transfer.export_requests import section_lines
+    from transfer_codec.export_requests import section_lines
     from team_transfer.requested_export import run_requested_export, stop_on_signal
 
     stop_on_signal()

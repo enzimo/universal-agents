@@ -51,10 +51,10 @@ from pydantic import Field, ValidationError
 
 from runtime_settings.instance_layout import InstanceLayout
 from runtime_settings.secrets_source import SECRETS_SOURCE_ENV_FILE, normalize_secrets_source
-from team_transfer.container import TransferFileError, TransferReader
-from team_transfer.crypto import TransferKeyError
-from team_transfer.errors import TransferError
-from team_transfer.format import TransferModel
+from transfer_codec.container import TransferFileError, TransferReader
+from transfer_codec.crypto import TransferKeyError
+from transfer_codec.errors import TransferError
+from transfer_codec.format import TransferModel
 from team_transfer.review_session import ReviewApplyV1, ReviewSession, ReviewUpdateV1
 from team_transfer.sections import DestinationChoices
 

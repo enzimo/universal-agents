@@ -22,27 +22,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
-from team_transfer.container import TransferFileError, TransferReader, TransferWriter
-from team_transfer.errors import TransferError
-from team_transfer.crypto import (
+from transfer_codec.container import TransferReader, TransferWriter
+from transfer_codec.crypto import (
     TransferKeys,
     check_passphrase,
     derive_keys,
     new_key_derivation,
 )
-from team_transfer.format import (
+from transfer_codec.errors import TransferError
+from transfer_codec.format import (
     ExporterV1,
     KeyDerivationV1,
     SectionDocumentV1,
     SectionEntryV1,
     TransferManifestV1,
+    encrypted_member,
 )
-from team_transfer.private_files import write_private_json
-from team_transfer.runtime_guard import import_writer, require_finished_import
+from transfer_codec.private_files import write_private_json
+from transfer_codec.runtime_guard import import_writer, require_finished_import
 from team_transfer.sections import (
     DestinationChoices,
     ExportSource,
-    encrypted_member,
     ImportContext,
     PlannedRecord,
     RecordOutcome,
@@ -331,14 +331,31 @@ def _import_context(reader, target_root, sections, allow_existing):
 def _check_later_section(section, reader):
     """An encrypted section imported after the first start must be readable now, before anything is written."""
 
+    from team_transfer.broker_credentials import SECTION_NAME as BROKER_CREDENTIALS_SECTION
     from team_transfer.sections import readable_version_problem
 
-    problem = readable_version_problem(
-        section.name,
-        reader.manifest.section(section.name).schema_version,
-        section.schema_version,
-        exported_by=reader.manifest.application_version,
-    )
+    stored = reader.manifest.section(section.name).schema_version
+    if section.name == BROKER_CREDENTIALS_SECTION:
+        from secure_tool_broker.credential_transfer_api import BROKER_CREDENTIALS_UPGRADES
+        from transfer_codec.versioning import readable_version_problem as codec_version_problem
+
+        supported = {
+            source for source, target in BROKER_CREDENTIALS_UPGRADES if target == section.schema_version
+        }
+        problem = codec_version_problem(
+            section.name,
+            stored,
+            section.schema_version,
+            supported_sources=supported,
+            exported_by=reader.manifest.application_version,
+        )
+    else:
+        problem = readable_version_problem(
+            section.name,
+            stored,
+            section.schema_version,
+            exported_by=reader.manifest.application_version,
+        )
     if problem:
         raise TransferError(problem)
 
@@ -578,15 +595,12 @@ __all__ = [
     "DestinationChoices",
     "ExportReport",
     "ImportPlan",
-    "TransferError",
-    "TransferFileError",
+    "active_owner_problem",
     "application_version",
     "export_source",
     "export_team",
     "import_team",
     "plan_import",
-    "active_owner_problem",
     "require_active_owner",
-    "require_finished_import",
     "require_fresh_target",
 ]

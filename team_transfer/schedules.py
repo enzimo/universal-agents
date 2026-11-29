@@ -253,7 +253,7 @@ class _Export:
 
     def schedules(self) -> list[str]:
         from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
-        from team_transfer.errors import TransferError
+        from transfer_codec.errors import TransferError
 
         store = _schedule_store(self.source.config)
         verifier = _old_verifier(self.source)

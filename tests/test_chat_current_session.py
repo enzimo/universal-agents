@@ -38,8 +38,8 @@ from custom_messages.contracts.task_v1 import Task, TaskAnswer
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.gateway_state_repository import create_gateway_state_repository
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from transfer_codec.container import TransferReader
+from transfer_codec.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.schedules import SchedulesSection
 from team_transfer.sections import RecordOutcome

@@ -2491,7 +2491,7 @@ class GatewayInstanceConfig(BaseModel):
         """
 
         from assistant_gateway.deployment_environment import apply_deployment_environment
-        from team_transfer.runtime_guard import require_finished_import
+        from transfer_codec.runtime_guard import require_finished_import
 
         saved = cls.load_saved(path)
         require_finished_import(saved.layout)

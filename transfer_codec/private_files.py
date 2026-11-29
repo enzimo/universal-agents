@@ -1,4 +1,6 @@
-"""Atomic, private operator reports and import receipts."""
+"""Atomic, private operator reports, export requests, and import receipts."""
+
+from __future__ import annotations
 
 import json
 import os
@@ -23,3 +25,6 @@ def write_private_json(path: Path, value: dict[str, Any]) -> None:
         os.fsync(directory)
     finally:
         os.close(directory)
+
+
+__all__ = ["write_private_json"]

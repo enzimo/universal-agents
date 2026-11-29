@@ -41,7 +41,7 @@ from assistant_gateway.interactive_apps.website_support import _WEB_CHAT_ALLOWED
 from assistant_gateway.runtime_ports import SystemGatewayClock
 from secure_tool_broker.service import SecureToolBrokerService
 from secure_tool_broker.defaults import TEAM_EXPORT_PASSPHRASE_ROUTE, TEAM_EXPORT_RESULT_ROUTE
-from team_transfer.export_requests import (
+from transfer_codec.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
     take_export_request,
