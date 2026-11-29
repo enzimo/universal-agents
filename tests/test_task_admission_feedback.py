@@ -1,6 +1,6 @@
 """A rejected request must reach the requester without needing a model turn."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -41,6 +41,115 @@ def _request(task_id):
     )
 
 
+def _protocol1_task_request_delivery(
+    agent,
+    *,
+    task_id: str,
+    token_dict: dict,
+    conversation_id: str | None = None,
+    stored_at: datetime | None = None,
+    message_id: str = "msg_p1_admission",
+    parallel_thread: bool = False,
+):
+    import json
+
+    from custom_messages.wire.frame import (
+        ReplayKey,
+        VerifiedAuthority,
+        VerifiedFrame,
+        frame_digest,
+    )
+    from custom_messages.wire.models import AuthorityToken, Frame
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from storage.protocol1_replay_ledger import ReplayAdmission
+    from tests.broker_access_support import broker_gateway_identity
+
+    _ = message_id
+    now = stored_at or datetime.now(timezone.utc)
+    gw_identity = broker_gateway_identity(agent.team_id)
+    signed = sign_durable_frame(
+        identity=gw_identity,
+        kind="task.request",
+        team=agent.team_id,
+        body={
+            "task_id": task_id,
+            "instructions": "Run this.",
+            "work": {
+                "origin": "person_request",
+                "topology": "hub_and_spoke",
+                "root_task_id": task_id,
+                "reply_to": {"target": "edge", "id": "web"},
+                "delivery_ref": "dr_0123456789abcdef",
+                "delivery_mode": "interactive",
+                "parallel_thread": parallel_thread,
+                **({"conversation_id": conversation_id} if conversation_id else {}),
+            },
+        },
+        audience={
+            "installation": gw_identity.installation,
+            "team": agent.team_id,
+            "target": "agent",
+            "id": agent.id,
+        },
+        authority=token_dict,
+        issued_at=now,
+    )
+    raw = json.loads(signed.frame_bytes.decode("utf-8"))
+    frame = Frame.model_validate(raw)
+    parsed_token = AuthorityToken.model_validate(token_dict)
+    verified = VerifiedFrame(
+        frame=frame,
+        body=raw["body"],
+        certificate=None,
+        session=None,
+        authority=VerifiedAuthority(
+            token=parsed_token,
+            certificate=None,  # type: ignore[arg-type]
+        ),
+        replay_key=ReplayKey(
+            installation=frame.issuer.installation,
+            runtime=frame.issuer.runtime,
+            membership_epoch=int(frame.issuer.membership_epoch),
+            message_id=frame.message_id,
+        ),
+        frame_digest=frame_digest(raw),
+        raw=raw,
+    )
+    admission = ReplayAdmission.from_verified(
+        f"agent:{agent.team_id}:{agent.id}",
+        verified,
+        now=now,
+    )
+    return DurableDelivery(
+        verified=verified,
+        admission=admission,
+        message=None,
+        stored_at=now,
+        arrived_on=signed.subject,
+    )
+
+
+def _protocol1_bridge_for_agent(agent, *, person_id: str | None = None, person_ref: str | None = None):
+    from custom_agents.pending_work_runtime import schedule_pending_work
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+
+    fake_host = SimpleNamespace(
+        team=agent.team_id,
+        profile=SimpleNamespace(runtime="host-test"),
+        host=None,
+    )
+    bridge = build_agent_protocol1_work_bridge(
+        agent,
+        fake_host,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: schedule_pending_work(agent),
+    )
+    if person_id is not None and person_ref is not None:
+        bridge._person_resolver = lambda ref: person_id if ref == person_ref else None
+    return bridge
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("paused", [False, True], ids=["busy", "paused"])
 async def test_new_thread_is_visible_and_durable_before_the_active_turn_finishes(
@@ -48,7 +157,7 @@ async def test_new_thread_is_visible_and_durable_before_the_active_turn_finishes
 ):
     from custom_agents.manager_control_runtime import _runtime_work_roots
     from custom_agents.pending_work_runtime import close_pending_work
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from storage.protocol1_replay_ledger import ReplayStatus
     from tests.broker_access_support import signed_task_token
     from tests.change_approval_support import use_signed_contexts
 
@@ -56,33 +165,31 @@ async def test_new_thread_is_visible_and_durable_before_the_active_turn_finishes
     agent = _make_agent(tmp_path)
     agent.paused = paused
     monkeypatch.setattr(agent, "_refresh_self_agent_state", AsyncMock())
-    task, header, meta = _request("new-thread")
-    meta.gateway_context.task_context = signed_task_token(
-        "alice", team_id=agent.team_id, roles=("member",), root_task_id=task.task_id,
+    token = signed_task_token(
+        "alice", team_id=agent.team_id, roles=("member",), root_task_id="new-thread",
     )
-    header.to_routing_path = agent.id
-    envelope = MessageEnvelope(msg_content=task, msg_header=header, msg_meta=meta)
-    delivery = SimpleNamespace(
-        envelope=envelope, logical_route=agent.id, source_queue_name=agent.id,
-        transport_subject="test.requests", redelivery_count=0, max_deliver=5,
-        stored_at=None,
-        ack=AsyncMock(), nak=AsyncMock(),
+    token_dict = token.model_dump(mode="json", exclude_none=True)
+    bridge = _protocol1_bridge_for_agent(agent, person_id="alice", person_ref=token.person)
+    delivery = _protocol1_task_request_delivery(
+        agent,
+        task_id="new-thread",
+        token_dict=token_dict,
     )
     try:
         async with agent._execution_lanes.hold():
-            await asyncio.wait_for(agent.on_nats_delivery(delivery), 5)
+            status = await asyncio.wait_for(bridge._handle_task_request(delivery), 5)
+            assert status is ReplayStatus.NEW
             roots = await _runtime_work_roots(agent, "alice")
-            assert [root.task.task_id for root in roots] == [task.task_id]
+            assert [root.task.task_id for root in roots] == ["new-thread"]
             assert not await _runtime_work_roots(agent, "someone_else")
             assert not agent.deferred_inbox.messages
             assert agent.task_manager.current_task_id is None
-            assert list(agent.task_manager.task_state.task_queue) == [task.task_id]
+            assert list(agent.task_manager.task_state.task_queue) == ["new-thread"]
             assert agent.task_manager.runtime_state_store.load_task_runtime_by_owner(agent.id)
             # Redelivery must not create another queue entry while execution waits.
-            await asyncio.wait_for(agent.on_nats_delivery(delivery), 5)
-            assert list(agent.task_manager.task_state.task_queue) == [task.task_id]
-            delivery.nak.assert_not_awaited()
-            assert delivery.ack.await_count == 2
+            dup_status = await asyncio.wait_for(bridge._handle_task_request(delivery), 5)
+            assert dup_status is ReplayStatus.DUPLICATE
+            assert list(agent.task_manager.task_state.task_queue) == ["new-thread"]
     finally:
         await close_pending_work(agent)
 
@@ -220,12 +327,9 @@ async def test_decision_52_admission_accepts_token_valid_at_stored_at_even_when_
 ):
     """F10 (EA-2): real on_nats_delivery -> _handle_task_request admits a queued task whose
     token was valid at JetStream stored_at even though it has already expired at arrival time."""
-    from datetime import timedelta
-
     from custom_agents.pending_work_runtime import close_pending_work
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.wire.authority_bindings import AuthorityTokenRecord
     from custom_transport.protocol1.authority_tokens import root_task_token
+    from storage.protocol1_replay_ledger import ReplayStatus
     from tests.broker_access_support import broker_gateway_identity, broker_people_store
     from tests.change_approval_support import use_signed_contexts
 
@@ -252,39 +356,33 @@ async def test_decision_52_admission_accepts_token_valid_at_stored_at_even_when_
     issued = now - timedelta(minutes=4)
     stored_at = now - timedelta(minutes=3, seconds=30)
 
-    task, header, meta = _request("task_d52_valid_at_store")
-    meta.conversation_id = "conv_d52_ok"
+    task_id = "task_d52_valid_at_store"
     token_dict = root_task_token(
         broker_gateway_identity(agent.team_id),
         team=agent.team_id,
-        root_task_id=task.task_id,
+        root_task_id=task_id,
         request_id="task_context_d52_ok",
         person_ref=person.person_ref,
         issued=issued,
         lifetime_seconds=60,
     )
-    meta.gateway_context.task_context = AuthorityTokenRecord.model_validate(token_dict)
-    header.to_routing_path = agent.id
-    delivery = SimpleNamespace(
-        envelope=MessageEnvelope(msg_content=task, msg_header=header, msg_meta=meta),
-        logical_route=agent.id,
-        source_queue_name=agent.id,
-        transport_subject="test.requests",
-        redelivery_count=0,
-        max_deliver=5,
+    bridge = _protocol1_bridge_for_agent(agent, person_id="alice", person_ref=person.person_ref)
+    delivery = _protocol1_task_request_delivery(
+        agent,
+        task_id=task_id,
+        token_dict=token_dict,
+        conversation_id="conv_d52_ok",
         stored_at=stored_at,
-        ack=AsyncMock(),
-        nak=AsyncMock(),
+        message_id="msg_d52_ok",
     )
     try:
         async with agent._execution_lanes.hold():
-            await asyncio.wait_for(agent.on_nats_delivery(delivery), 5)
-            info = agent.task_manager.get_task_info(task.task_id)
+            status = await asyncio.wait_for(bridge._handle_task_request(delivery), 5)
+            assert status is ReplayStatus.NEW
+            info = agent.task_manager.get_task_info(task_id)
             assert info is not None, "task whose token was valid at stored_at must be admitted"
             assert info.owner_person_id == "alice"
-            assert task.task_id in agent.task_manager.task_state.task_queue
-            delivery.ack.assert_awaited_once()
-            delivery.nak.assert_not_awaited()
+            assert task_id in agent.task_manager.task_state.task_queue
     finally:
         await close_pending_work(agent)
 
@@ -293,14 +391,11 @@ async def test_decision_52_admission_accepts_token_valid_at_stored_at_even_when_
 async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
     tmp_path, monkeypatch
 ):
-    """F10 (EA-2): real on_nats_delivery -> _handle_task_request refuses a queued task whose
+    """F10 (EA-2): real protocol 1 bridge -> _handle_task_request refuses a queued task whose
     token had already expired before JetStream stored_at."""
-    from datetime import timedelta
-
     from custom_agents.pending_work_runtime import close_pending_work
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.wire.authority_bindings import AuthorityTokenRecord
     from custom_transport.protocol1.authority_tokens import root_task_token
+    from storage.protocol1_replay_ledger import ReplayStatus
     from tests.broker_access_support import broker_gateway_identity, broker_people_store
     from tests.change_approval_support import use_signed_contexts
 
@@ -326,39 +421,33 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
     issued = now - timedelta(minutes=4)
     stored_at = now - timedelta(minutes=1)
 
-    task, header, meta = _request("task_d52_expired_at_store")
-    meta.conversation_id = "conv_d52_expired"
+    task_id = "task_d52_expired_at_store"
     token_dict = root_task_token(
         broker_gateway_identity(agent.team_id),
         team=agent.team_id,
-        root_task_id=task.task_id,
+        root_task_id=task_id,
         request_id="task_context_d52_expired",
         person_ref=person.person_ref,
         issued=issued,
         lifetime_seconds=60,
     )
-    meta.gateway_context.task_context = AuthorityTokenRecord.model_validate(token_dict)
-    header.to_routing_path = agent.id
-    delivery = SimpleNamespace(
-        envelope=MessageEnvelope(msg_content=task, msg_header=header, msg_meta=meta),
-        logical_route=agent.id,
-        source_queue_name=agent.id,
-        transport_subject="test.requests",
-        redelivery_count=0,
-        max_deliver=5,
+    bridge = _protocol1_bridge_for_agent(agent, person_id="alice", person_ref=person.person_ref)
+    delivery = _protocol1_task_request_delivery(
+        agent,
+        task_id=task_id,
+        token_dict=token_dict,
+        conversation_id="conv_d52_expired",
         stored_at=stored_at,
-        ack=AsyncMock(),
-        nak=AsyncMock(),
+        message_id="msg_d52_expired",
     )
     try:
         async with agent._execution_lanes.hold():
-            await asyncio.wait_for(agent.on_nats_delivery(delivery), 5)
+            status = await asyncio.wait_for(bridge._handle_task_request(delivery), 5)
+            assert status is ReplayStatus.NEW
             # Token was expired at stored_at -> owner_person_id resolved to None -> joining
             # Alice's conversation is refused and the task is never queued.
-            assert agent.task_manager.get_task_info(task.task_id) is None
-            assert task.task_id not in agent.task_manager.task_state.task_queue
+            assert agent.task_manager.get_task_info(task_id) is None
+            assert task_id not in agent.task_manager.task_state.task_queue
             agent.team_comms.send_message.assert_awaited()
-            delivery.ack.assert_awaited_once()
-            delivery.nak.assert_not_awaited()
     finally:
         await close_pending_work(agent)

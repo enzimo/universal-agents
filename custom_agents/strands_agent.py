@@ -2784,18 +2784,16 @@ class UniversalAgent(BaseModel):
         out_envelope = MessageEnvelope(
             msg_content=error_task, msg_meta=error_meta, msg_header=header
         )
-        from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
+        from custom_agents.protocol1_work import send_agent_outbound
 
-        if not await dispatch_gateway_protocol1_outbound(
-            self, envelope=out_envelope, routing_key=routing_key
-        ):
-            await self.team_comms.send_message(
-                message=out_envelope,
-                routing_key=routing_key,
-                team_id=publish_team_id
-                if publish_team_id and publish_team_id != self.team_id
-                else None,
-            )
+        await send_agent_outbound(
+            self,
+            message=out_envelope,
+            routing_key=routing_key,
+            team_id=publish_team_id
+            if publish_team_id and publish_team_id != self.team_id
+            else None,
+        )
 
     def _ensure_schedule_store(self) -> ScheduleStore:
         if self._schedule_store is None:
@@ -3014,15 +3012,13 @@ class UniversalAgent(BaseModel):
         out_envelope = MessageEnvelope(
             msg_content=query, msg_meta=outgoing_meta, msg_header=header
         )
-        from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
+        from custom_agents.protocol1_work import send_agent_outbound
 
-        if not await dispatch_gateway_protocol1_outbound(
-            self, envelope=out_envelope, routing_key=routing_key
-        ):
-            await self.team_comms.send_message(
-                message=out_envelope,
-                routing_key=routing_key,
-            )
+        await send_agent_outbound(
+            self,
+            message=out_envelope,
+            routing_key=routing_key,
+        )
         return query
 
     async def _send_paused_subtask_response(
@@ -4602,6 +4598,7 @@ class UniversalAgent(BaseModel):
                 msg_meta=envelope.msg_meta,
                 message_handled_at=datetime.now(timezone.utc).isoformat(),
                 source_queue_name="deferred",
+                message_stored_at=envelope.msg_header.stored_at,
             )
 
     def _can_continue_pending_work(self) -> bool:
@@ -5859,10 +5856,15 @@ class UniversalAgent(BaseModel):
                         )
                     ),
                     transform_result=self._transform_turn_result,
-                    publish=lambda **kwargs: self.team_comms.send_message(**kwargs),
+                    publish=self._publish_turn_outbound,
                 ),
             )
         return self._llm_turn_executor
+
+    async def _publish_turn_outbound(self, **kwargs: Any) -> Optional[int]:
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        return await send_agent_outbound(self, **kwargs)
 
     def _turn_runtime_settings(self) -> TurnRuntimeSettings:
         # A person's own model shows in the turn's settings while it is in use.

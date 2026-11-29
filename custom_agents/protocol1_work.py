@@ -125,6 +125,7 @@ class DecodedProtocol1TaskRequest:
     person_ref: Optional[str]
     canonical_user_id: Optional[str]
     taken_over_from_agent_id: Optional[str] = None
+    stored_at: Optional[datetime] = None
 
     @property
     def reply_edge(self) -> Optional[str]:
@@ -146,6 +147,7 @@ class DecodedProtocol1TaskAnswer:
     person_ref: Optional[str]
     canonical_user_id: Optional[str]
     taken_over_from_agent_id: Optional[str] = None
+    stored_at: Optional[datetime] = None
 
 
 def _decode_replied_message(raw: Any) -> Optional[RepliedMessage]:
@@ -230,6 +232,7 @@ def decode_task_request_envelope(
     receiver_agent_id: str,
     person_resolver: Optional[Callable[[str], Optional[str]]] = None,
     taken_over_from_agent_id: Optional[str] = None,
+    stored_at: Optional[datetime] = None,
 ) -> DecodedProtocol1TaskRequest:
     """Translate a verified protocol 1 ``task.request`` into an agent-internal ``MessageEnvelope``.
 
@@ -291,6 +294,7 @@ def decode_task_request_envelope(
             to_routing_path=receiver_agent_id,
             response_routing_key=response_routing,
             agent_signature="",
+            stored_at=stored_at,
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
@@ -316,6 +320,7 @@ def decode_task_request_envelope(
         person_ref=person_ref,
         canonical_user_id=canonical_user_id,
         taken_over_from_agent_id=taken_over_from_agent_id,
+        stored_at=stored_at,
     )
 
 
@@ -611,6 +616,7 @@ def decode_task_answer_envelope(
     person_resolver: Optional[Callable[[str], Optional[str]]] = None,
     taken_over_from_agent_id: Optional[str] = None,
     answer_text_override: Optional[str] = None,
+    stored_at: Optional[datetime] = None,
 ) -> DecodedProtocol1TaskAnswer:
     """Translate a verified protocol 1 ``task.answer`` into an agent-internal ``MessageEnvelope``.
 
@@ -666,6 +672,7 @@ def decode_task_answer_envelope(
             from_agent_id=sender_id,
             to_routing_path=receiver_agent_id,
             agent_signature="",
+            stored_at=stored_at,
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
@@ -686,6 +693,7 @@ def decode_task_answer_envelope(
         person_ref=person_ref,
         canonical_user_id=canonical_user_id,
         taken_over_from_agent_id=taken_over_from_agent_id,
+        stored_at=stored_at,
     )
 
 
@@ -800,6 +808,8 @@ class AgentProtocol1WorkBridge:
         self._gone_agent_ids = tuple(
             aid for aid in dict.fromkeys(gone_agent_ids) if aid and aid != agent_id
         )
+        self._started_gone_drains: set[str] = set()
+        self._active_drain_ctx: Optional[dict[str, Any]] = None
         self._partition_count_provider = partition_count_provider
         self._run_on_agent_loop = run_on_agent_loop
         self._host_accepting_work = host_accepting_work
@@ -920,6 +930,7 @@ class AgentProtocol1WorkBridge:
                 receiver_agent_id=self.agent_id,
                 person_resolver=self._person_resolver,
                 taken_over_from_agent_id=taken_over_from_agent_id,
+                stored_at=delivery.stored_at,
             )
         except (ValueError, UnknownPersonRefError) as exc:
             self._logger.warning(
@@ -951,6 +962,7 @@ class AgentProtocol1WorkBridge:
                 receiver_agent_id=self.agent_id,
                 person_resolver=self._person_resolver,
                 taken_over_from_agent_id=taken_over_from_agent_id,
+                stored_at=delivery.stored_at,
             )
         except (ValueError, UnknownPersonRefError) as exc:
             self._logger.warning(
@@ -1259,9 +1271,14 @@ class AgentProtocol1WorkBridge:
         runtime_id: str,
         partition_count: int,
         stop: asyncio.Event,
+        agent_ids: Optional[Sequence[str]] = None,
     ) -> list[asyncio.Task[None]]:
+        targets = self._gone_agent_ids if agent_ids is None else agent_ids
         tasks: list[asyncio.Task[None]] = []
-        for old_agent_id in self._gone_agent_ids:
+        for old_agent_id in targets:
+            if not old_agent_id or old_agent_id == self.agent_id or old_agent_id in self._started_gone_drains:
+                continue
+            self._started_gone_drains.add(old_agent_id)
             tasks.append(
                 asyncio.create_task(
                     self.drain_gone_agent_consumers(
@@ -1278,6 +1295,56 @@ class AgentProtocol1WorkBridge:
                 )
             )
         return tasks
+
+    def request_gone_agent_drains(self, gone_agent_ids: Sequence[str]) -> tuple[str, ...]:
+        """Record gone lead IDs recovered after attach and trigger their consumer drains (C42).
+
+        Safe to call from any thread/event loop before or after ``run()`` has started.
+        Returns the newly scheduled gone agent IDs.
+        """
+
+        cleaned = tuple(
+            aid for aid in dict.fromkeys(gone_agent_ids) if aid and aid != self.agent_id
+        )
+        if not cleaned:
+            return ()
+        existing = set(self._gone_agent_ids)
+        added = tuple(aid for aid in cleaned if aid not in existing)
+        if added:
+            self._gone_agent_ids = (*self._gone_agent_ids, *added)
+        ctx = self._active_drain_ctx
+        if ctx is None:
+            return added
+        pending = tuple(aid for aid in cleaned if aid not in self._started_gone_drains)
+        if not pending:
+            return added
+
+        def _spawn_on_host_loop() -> None:
+            live_ctx = self._active_drain_ctx
+            if live_ctx is None or live_ctx["stop"].is_set():
+                return
+            spawned = self._spawn_gone_agent_drains(
+                js=live_ctx["js"],
+                live=live_ctx["live"],
+                dead_letter_setter=live_ctx["setter"],
+                installation=live_ctx["installation"],
+                runtime_id=live_ctx["runtime_id"],
+                partition_count=live_ctx["partition_count"],
+                stop=live_ctx["stop"],
+                agent_ids=pending,
+            )
+            live_ctx["gone_tasks"].extend(spawned)
+
+        host_loop: asyncio.AbstractEventLoop = ctx["loop"]
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is host_loop:
+            _spawn_on_host_loop()
+        elif not host_loop.is_closed():
+            host_loop.call_soon_threadsafe(_spawn_on_host_loop)
+        return added
 
     async def run(
         self,
@@ -1318,6 +1385,7 @@ class AgentProtocol1WorkBridge:
         started_control = False
         started_inbox = False
         gone_tasks: list[asyncio.Task[None]] = []
+        self._started_gone_drains.clear()
         try:
             if not stop.is_set():
                 # Decision 54 & C30: start own control queue FIRST, then own inbox, then gone-lead drains.
@@ -1325,17 +1393,31 @@ class AgentProtocol1WorkBridge:
                 started_control = True
                 await inbox_rx.start()
                 started_inbox = True
-                gone_tasks = self._spawn_gone_agent_drains(
-                    js=js,
-                    live=host.live,
-                    dead_letter_setter=setter,
-                    installation=installation,
-                    runtime_id=runtime_id,
-                    partition_count=partition_count,
-                    stop=stop,
+                self._active_drain_ctx = {
+                    "loop": asyncio.get_running_loop(),
+                    "js": js,
+                    "live": host.live,
+                    "setter": setter,
+                    "installation": installation,
+                    "runtime_id": runtime_id,
+                    "partition_count": partition_count,
+                    "stop": stop,
+                    "gone_tasks": gone_tasks,
+                }
+                gone_tasks.extend(
+                    self._spawn_gone_agent_drains(
+                        js=js,
+                        live=host.live,
+                        dead_letter_setter=setter,
+                        installation=installation,
+                        runtime_id=runtime_id,
+                        partition_count=partition_count,
+                        stop=stop,
+                    )
                 )
                 await stop.wait()
         finally:
+            self._active_drain_ctx = None
             if gone_tasks:
                 for task in gone_tasks:
                     task.cancel()
@@ -1432,14 +1514,59 @@ def _resolve_outbound_reply_edge(agent: Any, routing_key: Optional[str]) -> Opti
     return None
 
 
+def _configured_gateway_response_route(agent: Any) -> Optional[str]:
+    direct = getattr(agent, "gateway_response_queue_name", None)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    config_path = str(getattr(agent, "instance_config_path", "") or "").strip()
+    if not config_path:
+        return None
+    cache = getattr(agent, "_protocol1_gateway_route_cache", None)
+    if isinstance(cache, tuple) and len(cache) == 2 and cache[0] == config_path:
+        cached_route = cache[1]
+        return cached_route if isinstance(cached_route, str) else None
+    try:
+        from assistant_gateway.config import GatewayInstanceConfig
+
+        cfg = GatewayInstanceConfig.load_for_process(config_path)
+        route = str(cfg.manager.response_queue_name or "").strip() or None
+    except Exception:  # noqa: BLE001 - fall back to pattern matching when config is unavailable
+        route = None
+    try:
+        agent._protocol1_gateway_route_cache = (config_path, route)
+    except Exception:  # noqa: BLE001
+        pass
+    return route
+
+
 def _is_gateway_outbound_route(agent: Any, routing_key: Optional[str]) -> bool:
-    if not isinstance(routing_key, str) or not routing_key.strip():
+    """Match the same gateway response routes recognized by ``NatsSubjectMapper.route_subject`` (C40)."""
+
+    if not isinstance(routing_key, str):
         return False
-    if routing_key.startswith(_EDGE_ROUTE_PREFIX):
+    route = routing_key.strip()
+    if not route:
+        return False
+    if route.startswith(_EDGE_ROUTE_PREFIX):
         return True
-    team_id = getattr(agent, "team_id", None)
-    user_postfix = getattr(agent, "user_queue_postfix", "user_queue")
-    return bool(team_id and routing_key == f"{team_id}_{user_postfix}")
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    user_postfix = str(getattr(agent, "user_queue_postfix", "") or "").strip() or "user_queue"
+    if team_id and route in (f"{team_id}_{user_postfix}", f"{team_id}_user_queue"):
+        return True
+    if team_id and route.startswith(f"{team_id}_") and (
+        "gateway" in route or "_user_interact_queue" in route
+    ):
+        return True
+    configured = _configured_gateway_response_route(agent)
+    if configured and route == configured:
+        return True
+    team_comms = getattr(agent, "team_comms", None)
+    adapter = getattr(team_comms, "nats_adapter", None)
+    mapper = getattr(adapter, "mapper", None)
+    mapper_user_queue = getattr(mapper, "user_queue_name", None)
+    if isinstance(mapper_user_queue, str) and mapper_user_queue.strip() and route == mapper_user_queue.strip():
+        return True
+    return False
 
 
 def _task_custody_version_for(agent: Any, task_id: str) -> int:
@@ -1546,6 +1673,39 @@ async def dispatch_gateway_protocol1_outbound(
     return True
 
 
+async def send_agent_outbound(
+    agent: Any,
+    *,
+    message: MessageEnvelope,
+    routing_key: Optional[str] = None,
+    message_exchange: Any = None,
+    team_id: Optional[str] = None,
+    ttl_seconds: Optional[float] = None,
+) -> Optional[int]:
+    """Shared agent outbound send boundary: protocol 1 for moved gateway kinds, ``team_comms`` otherwise (C40)."""
+
+    effective_route = routing_key or getattr(message.msg_header, "to_routing_path", None)
+    if await dispatch_gateway_protocol1_outbound(
+        agent,
+        envelope=message,
+        routing_key=str(effective_route) if effective_route else None,
+    ):
+        return None
+    team_comms = getattr(agent, "team_comms", None)
+    send_message = getattr(team_comms, "send_message", None)
+    if not callable(send_message):
+        return None
+    kwargs: dict[str, Any] = {"message": message, "routing_key": routing_key}
+    if message_exchange is not None:
+        kwargs["message_exchange"] = message_exchange
+    if team_id is not None:
+        kwargs["team_id"] = team_id
+    if ttl_seconds is not None:
+        kwargs["ttl_seconds"] = ttl_seconds
+    result = await send_message(**kwargs)
+    return int(result) if isinstance(result, int) else None
+
+
 def build_agent_protocol1_work_bridge(
     agent: Any,
     host: Any,
@@ -1554,7 +1714,7 @@ def build_agent_protocol1_work_bridge(
     on_admitted: Callable[[], None],
     gone_agent_ids: Sequence[str] = (),
 ) -> AgentProtocol1WorkBridge:
-    """Build an ``AgentProtocol1WorkBridge`` wired to ``agent``'s durable inbox and ``host``'s identity."""
+    """Build an ``AgentProtocol1WorkBridge`` wired to ``agent``'s direct task admission and ``host``'s identity."""
 
     from storage.access_repository import AccessRepository
 
@@ -1562,6 +1722,8 @@ def build_agent_protocol1_work_bridge(
     agent_id = str(agent.id)
     storage_settings = agent.task_manager.storage_settings
     access_repo = AccessRepository(storage_settings)
+    scope = f"agent:{team_id}:{agent_id}"
+    replay_ledger = Protocol1ReplayLedger(storage_settings, receiver_scope=scope)
 
     def _identity_provider() -> HostIdentity:
         msg_host = getattr(host, "host", None)
@@ -1584,13 +1746,35 @@ def build_agent_protocol1_work_bridge(
         decoded: DecodedProtocol1TaskRequest,
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
-        status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
-            decoded.envelope,
+        """Admit protocol 1 ``task.request`` directly into ``TaskManager`` (C41).
+
+        Avoids routing new requests through ``deferred_inbox`` so parallel lanes,
+        busy/paused visibility in ``active_task_runtime``, full-queue rejection
+        before acknowledgement, and decision 52 ``stored_at`` verification all hold.
+        """
+
+        envelope = decoded.envelope
+        task_request = envelope.msg_content
+        assert isinstance(task_request, Task)
+        msg_meta = envelope.msg_meta or MessageMeta()
+        source_queue = f"protocol1:{decoded.reply_edge or 'inbox'}"
+        status = await agent._handle_task_request(
+            task_request=task_request,
+            msg_header=envelope.msg_header,
+            msg_meta=msg_meta,
+            message_handled_at=utc_now().isoformat(),
+            source_queue_name=source_queue,
+            message_stored_at=decoded.stored_at,
             replay_admission=replay_admission,
+            replay_ledger=replay_ledger,
         )
+        refresh = getattr(agent, "_refresh_self_agent_state", None)
+        if callable(refresh):
+            should_exit = getattr(agent, "_should_exit", None)
+            await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
         if status is ReplayStatus.NEW:
             on_admitted()
-        return status
+        return status if isinstance(status, ReplayStatus) else ReplayStatus.NEW
 
     async def _admit_answer(
         decoded: DecodedProtocol1TaskAnswer,
@@ -1604,12 +1788,11 @@ def build_agent_protocol1_work_bridge(
             on_admitted()
         return status
 
-    scope = f"agent:{team_id}:{agent_id}"
     return create_agent_protocol1_work_bridge(
         team_id=team_id,
         agent_id=agent_id,
         outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
-        replay_ledger=Protocol1ReplayLedger(storage_settings, receiver_scope=scope),
+        replay_ledger=replay_ledger,
         js=_js_provider,
         owner_scope=scope,
         identity_provider=_identity_provider,
@@ -1641,4 +1824,5 @@ __all__ = [
     "decode_task_request_envelope",
     "default_reply_edge_for_team",
     "dispatch_gateway_protocol1_outbound",
+    "send_agent_outbound",
 ]

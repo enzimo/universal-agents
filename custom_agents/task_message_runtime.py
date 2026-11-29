@@ -467,20 +467,18 @@ async def _publish_task_response(
         msg_meta=response_meta,
         msg_header=header,
     )
-    from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
+    from custom_agents.protocol1_work import send_agent_outbound
 
-    if not await dispatch_gateway_protocol1_outbound(
-        self, envelope=out_envelope, routing_key=routing_key
-    ):
-        await self.team_comms.send_message(
-            message=out_envelope,
-            routing_key=routing_key,
-            team_id=(
-                publish_team_id
-                if publish_team_id and publish_team_id != self.team_id
-                else None
-            ),
-        )
+    await send_agent_outbound(
+        self,
+        message=out_envelope,
+        routing_key=routing_key,
+        team_id=(
+            publish_team_id
+            if publish_team_id and publish_team_id != self.team_id
+            else None
+        ),
+    )
     return response_task
 
 
@@ -1071,15 +1069,13 @@ async def _handle_task_query_for_parent(
                     msg_meta=outgoing_meta,
                     msg_header=header,
                 )
-                from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
+                from custom_agents.protocol1_work import send_agent_outbound
 
-                if not await dispatch_gateway_protocol1_outbound(
-                    self, envelope=out_envelope, routing_key=routing_key
-                ):
-                    await self.team_comms.send_message(
-                        message=out_envelope,
-                        routing_key=routing_key,
-                    )
+                await send_agent_outbound(
+                    self,
+                    message=out_envelope,
+                    routing_key=routing_key,
+                )
                 return
             if pending_pause is not None:
                 await self.task_manager.operations_runtime.run(
@@ -1395,6 +1391,12 @@ async def _drop_finished_copy(
         log_dropped_copy(self, finished.task_id, CUSTODY_FINISHED_MEANWHILE, finished.finished_by)
 
 
+async def _record_standalone_replay(replay_ledger: Any, replay_admission: Any) -> Any:
+    if replay_admission is None or replay_ledger is None:
+        return None
+    return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+
+
 async def _handle_task_request(
     self,
     task_request: Task,
@@ -1404,9 +1406,17 @@ async def _handle_task_request(
     message_handled_at: Optional[str] = None,
     source_queue_name: Optional[str] = None,
     message_stored_at: Optional[datetime] = None,
-) -> None:
+    replay_admission: Any = None,
+    replay_ledger: Any = None,
+) -> Any:
     """
     Handles a new incoming task request using the TaskManager.
+
+    When ``replay_admission`` is supplied (protocol 1 ``task.request``, C41),
+    task custody and the replay ledger entry commit atomically in one
+    transaction via ``add_task_with_replay`` -> ``admit_protocol1_task_runtime``,
+    and rejections/duplicates record standalone replay before returning the
+    resulting ``ReplayStatus``.
 
     Args:
         task_request (Task): The incoming Task object representing the request.
@@ -1421,7 +1431,21 @@ async def _handle_task_request(
         self._logger.error(
             f"Invalid task request content type: {type(task_request)}. Discarding."
         )
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
+
+    if replay_admission is not None and replay_ledger is not None:
+        from storage.protocol1_replay_ledger import ReplayStatus
+
+        stored_digest = await asyncio.to_thread(
+            replay_ledger.lookup, replay_admission.replay_key
+        )
+        if stored_digest is not None:
+            return (
+                ReplayStatus.DUPLICATE
+                if stored_digest == replay_admission.frame_digest
+                else ReplayStatus.CONFLICT
+            )
+
     # Files entries are this runtime's own records (conversation_attachments).
     task_request = without_incoming_files_entries(task_request)
 
@@ -1438,14 +1462,14 @@ async def _handle_task_request(
             getattr(msg_header, "message_id", None),
             source_queue_name,
         )
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
     custody = await _custody_for_new_task(self, task_request, msg_header, msg_meta, source_queue_name)
     if custody is None:
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
 
     if await self.task_manager.operations_runtime.run(self.task_manager.is_buffer_full):
         await report_failed_admission(self, task_request, msg_header, msg_meta)
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
 
     # A maintenance run's escalation works for the maintenance schedule's owner,
     # so its findings reach a person (task_context_runtime).
@@ -1474,10 +1498,26 @@ async def _handle_task_request(
             message_stored_at=message_stored_at,
         )
         if admitted_request is None:
-            return
+            return await _record_standalone_replay(replay_ledger, replay_admission)
         task_request, normalized_meta = admitted_request
 
+    replay_status_box: list[Any] = []
+
     async def admit(takeover_from: Optional[str]) -> bool:
+        if replay_admission is not None:
+            added, status = await self.task_manager.operations_runtime.run(
+                self.task_manager.add_task_with_replay,
+                task_request,
+                msg_header,
+                normalized_meta,
+                owner_person_id=owner_person_id,
+                handled_at=message_handled_at,
+                handled_queue_name=source_queue_name,
+                custody_takeover_from=takeover_from,
+                replay_admission=replay_admission,
+            )
+            replay_status_box.append(status)
+            return added
         return await self.task_manager.operations_runtime.run(
             self.task_manager.add_task,
             task_request,
@@ -1492,15 +1532,21 @@ async def _handle_task_request(
     admitted = await _admit_with_custody(
         self, custody, admit, task_request.task_id, msg_header, source_queue_name
     )
+    if replay_admission is not None and replay_status_box:
+        from storage.protocol1_replay_ledger import ReplayStatus
+
+        recorded_status = replay_status_box[-1]
+        if recorded_status in (ReplayStatus.DUPLICATE, ReplayStatus.CONFLICT):
+            return recorded_status
     if admitted is None:
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
     if not admitted:
         await report_failed_admission(
             self, task_request, msg_header, normalized_meta, conversation_admitted=True,
         )
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
     if not await apply_redispatch_notice(self, task_request.task_id, normalized_meta):
-        return
+        return replay_status_box[-1] if replay_status_box else None
     # Delegated work: tell the requester this worker holds the task, so it
     # checks this worker and counts a move if the task changes workers.
     await send_task_claim(
@@ -1524,6 +1570,7 @@ async def _handle_task_request(
 
     await check_queue_pressure(self)
     schedule_pending_work(self)
+    return replay_status_box[-1] if replay_status_box else None
 
 
 async def _admit_request_turn(

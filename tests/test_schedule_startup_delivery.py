@@ -50,10 +50,14 @@ def startup_probe(tmp_path):
     agent.on_nats_operational_delivery = AsyncMock()
     agent._cleanup_nats_runtime_on_exit = AsyncMock()
     agent._bind_task_manager_authority_verifier = lambda: None
-    agent._nats_mapper = lambda: NatsSubjectMapper(team_id=agent.team_id)
+    agent._nats_mapper = lambda: NatsSubjectMapper(
+        team_id=agent.team_id,
+        named_agent_type_queue_map={agent.named_agent_type: f"{agent.team_id}_{agent.named_agent_type}"},
+    )
     for method in (
         "_ensure_schedule_store",
         "_handle_scheduled_message",
+        "_subscribe_type_queue",
         "_connect_nats",
     ):
         setattr(agent, method, MethodType(getattr(UniversalAgent, method), agent))
@@ -101,15 +105,15 @@ async def test_startup_persists_schedule_before_subscription_returns(
 
     agent = startup_probe(tmp_path)
     original_store = agent._ensure_schedule_store() if preopened_store else None
-    route = agent.id if route_kind == "direct" else agent.team_id
+    route = agent.id if route_kind == "direct" else f"{agent.team_id}_{agent.named_agent_type}"
     ack, nak = AsyncMock(), AsyncMock()
     wake_events = []
 
-    async def subscribe_route(**kwargs):
-        if kwargs["routing_key"] != route:
+    async def _deliver_for_route(handler, logical_route):
+        if logical_route != route:
             return
-        # NATS may run this callback before subscribe_route returns to startup.
-        await kwargs["handler"](
+        # NATS may run this callback before subscribe returns to startup.
+        await handler(
             InboundDelivery(
                 envelope=schedule_envelope(route, agent.team_id),
                 logical_route=route,
@@ -121,10 +125,17 @@ async def test_startup_persists_schedule_before_subscription_returns(
         wake_events.append(agent._scheduler_wake)
         raise SubscriptionProbeComplete()
 
+    async def subscribe_route(**kwargs):
+        await _deliver_for_route(kwargs["handler"], kwargs["routing_key"])
+
+    async def subscribe_subject(**kwargs):
+        await _deliver_for_route(kwargs["handler"], kwargs.get("logical_route"))
+
     adapter = SimpleNamespace(
         connect=AsyncMock(),
         subscribe_route=subscribe_route,
-        subscribe_subject=AsyncMock(),
+        subscribe_subject=subscribe_subject,
+        worker_queue_durable_name=lambda named_type: f"type_{named_type}",
         keepalive_while=AsyncMock(),
     )
     agent._ensure_nats_transport_adapter = lambda: adapter
@@ -275,9 +286,11 @@ async def test_live_backlogged_schedule_is_persisted_during_startup(
     tmp_path, route_kind, monkeypatch, caplog
 ):
     agent = startup_probe(tmp_path)
-    route = agent.id if route_kind == "direct" else agent.team_id
+    route = agent.id if route_kind == "direct" else f"{agent.team_id}_{agent.named_agent_type}"
     mapper = NatsSubjectMapper(
-        team_id=agent.team_id, subject_prefix=new_id("startup_test")
+        team_id=agent.team_id,
+        subject_prefix=new_id("startup_test"),
+        named_agent_type_queue_map={agent.named_agent_type: f"{agent.team_id}_{agent.named_agent_type}"},
     )
     # The live NATS address and credentials, resolved as every live test does.
     config = nats_transport_config_from_env()

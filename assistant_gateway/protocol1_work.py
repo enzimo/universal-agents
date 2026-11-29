@@ -735,9 +735,29 @@ class GatewayProtocol1WorkBridge:
         # Bounded recent record of admin notices arriving on an edge with no admin session (C36).
         self._admin_notify_no_target_events: deque[AdminNotifyNoTarget] = deque(maxlen=64)
 
-    def admin_notify_no_target_events(self) -> tuple[AdminNotifyNoTarget, ...]:
-        """Recent administrator notices acknowledged on an edge with no admin session (Status/Inbox, C36)."""
+    def _clear_admin_notify_no_target(self, edge_id: Optional[str] = None) -> None:
+        """Remove recorded AdminNotifyNoTarget events once admin targets exist or deliver (C44)."""
 
+        if not self._admin_notify_no_target_events:
+            return
+        if edge_id is None:
+            self._admin_notify_no_target_events.clear()
+            return
+        remaining = [
+            event for event in self._admin_notify_no_target_events if event.edge_id != edge_id
+        ]
+        self._admin_notify_no_target_events.clear()
+        self._admin_notify_no_target_events.extend(remaining)
+
+    def admin_notify_no_target_events(self) -> tuple[AdminNotifyNoTarget, ...]:
+        """Recent administrator notices acknowledged on an edge with no admin session (Status/Inbox, C36, C44)."""
+
+        if self._admin_notify_no_target_events:
+            try:
+                if tuple(self._admin_targets_resolver()):
+                    self._admin_notify_no_target_events.clear()
+            except Exception:  # noqa: BLE001 - keep existing events visible if admin lookup fails
+                pass
         return tuple(self._admin_notify_no_target_events)
 
     @property
@@ -1104,6 +1124,8 @@ class GatewayProtocol1WorkBridge:
             envelope = decode_person_notify_envelope(delivery.verified, resolved=target)
             await self._manager_client.handle_response(envelope)
             already_sent.add(target.session_key)
+        edge_id = str(delivery.verified.frame.audience.id or self.primary_edge)
+        self._clear_admin_notify_no_target(edge_id)
         return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=None)
 
     async def _handle_person_notify(self, delivery: DurableDelivery) -> ReplayStatus:

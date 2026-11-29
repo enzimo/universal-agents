@@ -33,9 +33,15 @@ async def test_receipt_uses_durable_lead_route_before_discovery():
         settings=SimpleNamespace(team_id="team"),
         publish_durable=AsyncMock(),
     )
+    protocol1_work = SimpleNamespace(send_delivery_receipt=AsyncMock())
     application = GatewayDeferredDeliveryApplication(
         settings=GatewayDeferredDeliverySettings(instance_name="example", response_route="gateway_response"),
-        delivery=None, sessions=None, manager=manager, event_output=None, clock=None,
+        delivery=None,
+        sessions=None,
+        manager=manager,
+        event_output=None,
+        clock=None,
+        protocol1_work=protocol1_work,
     )
     envelope = MessageEnvelope(
         msg_content=Task(task_id="result", task_type=MessageMetaType.RESPONSE),
@@ -45,11 +51,13 @@ async def test_receipt_uses_durable_lead_route_before_discovery():
     kwargs = dict(envelope=envelope, delivery_state="delivered", delivery_via="digest", delivered_at=datetime.now(timezone.utc).isoformat())
     await application.send_receipt(**kwargs)
     await application.send_receipt(**kwargs)
-    assert manager.publish_durable.await_count == 2
-    first, second = manager.publish_durable.await_args_list
-    assert first.kwargs["routing_key"] == "team"
-    assert first.args[0].msg_header.idempotency_key
-    assert first.args[0].msg_header.idempotency_key == second.args[0].msg_header.idempotency_key
+    manager.publish_durable.assert_not_awaited()
+    assert protocol1_work.send_delivery_receipt.await_count == 2
+    first, second = protocol1_work.send_delivery_receipt.await_args_list
+    assert first.args[0].receipt_id
+    assert first.args[0].receipt_id == second.args[0].receipt_id
+    assert first.args[0].task_id == "result"
+    assert first.args[0].via == "digest"
 
 
 @pytest.mark.asyncio

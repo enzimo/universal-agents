@@ -799,17 +799,16 @@ def _resolve_admin_targets(
         for person in people:
             if person.standing == PersonStanding.ACTIVE and is_administrator(person.roles):
                 admin_ids.append(person.person_id)
-    except Exception:  # noqa: BLE001 - fall back to no targets rather than failing the receiver
+    except Exception:  # noqa: BLE001 - fail closed to no targets so C36/C39 records AdminNotifyNoTarget
         logger.warning(
             "Could not list team administrators from access store for protocol 1 notice routing. "
             "event=gateway_admin_targets_lookup_failed team=%s",
             config.manager.team_id,
             exc_info=True,
         )
-    if not admin_ids and config.user.canonical_user_id:
-        user = identity_repository.get_user(config.user.canonical_user_id)
-        if user is not None and user.status == "active":
-            admin_ids.append(user.canonical_user_id)
+    # Administrator standing is decided solely by access_control.people.is_administrator (C43).
+    # Never fall back to config.user.canonical_user_id without verifying administrator roles.
+    _ = identity_repository
     targets: list[ResolvedProtocol1Delivery] = []
     seen_sessions: set[str] = set()
     for admin_id in dict.fromkeys(admin_ids):
@@ -828,16 +827,12 @@ def _resolve_admin_targets(
             ResolvedProtocol1Delivery(
                 session_key=session.session_key,
                 session=session,
-                delivery_ref=None,
-                channel_name=session.channel_name,
-                user_id=session.user_id,
-                chat_id=session.chat_id,
-                thread_id=session.thread_id,
+                delivery_ref="",
                 conversation_id=session.conversation_id,
-                canonical_user_id=admin_id,
                 correlation_id=None,
                 scheduled_job_id=None,
                 original_message_id=None,
+                owner_canonical_user_id=admin_id,
                 request_record=None,
             )
         )
@@ -860,8 +855,11 @@ def _gateway_protocol1_work_bridge(
     message_host = getattr(runtime, "message_host", None)
     if message_host is None:
         return None
+    edge_ids_for_team = getattr(message_host, "edge_ids_for_team", None)
+    if not callable(edge_ids_for_team):
+        return None
     try:
-        edge_ids = message_host.edge_ids_for_team(config.manager.team_id)
+        edge_ids = edge_ids_for_team(config.manager.team_id)
     except ValueError as exc:
         logger.warning(
             "Gateway protocol 1 work bridge not started because no valid edge id is configured for team %s: %s "

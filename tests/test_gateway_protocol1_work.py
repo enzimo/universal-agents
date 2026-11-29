@@ -1960,6 +1960,158 @@ def test_c39_admin_notify_no_target_surfaces_on_status_page_and_access_inbox(
     assert len(sent_notices) == 1
     assert "admin_notify_no_target" in sent_notices[0].summary or "slack" in sent_notices[0].summary
 
+    # C44: Once an administrator signs in and notices deliver on that edge, the Status finding clears.
+    from types import SimpleNamespace
+
+    admin_session = SimpleNamespace(
+        session_key="web:admin:main",
+        channel_name="web",
+        user_id="admin",
+        chat_id="chat_admin",
+        thread_id=None,
+        conversation_id="conv_admin",
+    )
+    bridge._admin_targets_resolver = lambda: (
+        ResolvedProtocol1Delivery(
+            session_key=admin_session.session_key,
+            session=admin_session,
+            delivery_ref="",
+            conversation_id=admin_session.conversation_id,
+            correlation_id=None,
+            scheduled_job_id=None,
+            original_message_id=None,
+            owner_canonical_user_id="user_admin",
+            request_record=None,
+        ),
+    )
+    signed2 = sign_durable_frame(
+        identity=env["lead_id"],
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "notice_c39_2",
+            "recipient": {"type": "administrators"},
+            "text": "2nd admin notice delivered.",
+            "urgency": "normal",
+            "reason": {"source": "code", "code": "messages_set_aside"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "slack"},
+        agent="lead",
+        issued_at=clock.now,
+    )
+    msg2 = _FakeJetStreamMsg(
+        subject=signed2.subject,
+        data=signed2.frame_bytes,
+        headers=signed2.headers,
+        stream=edge_rx.spec.stream,
+        seq=2,
+        timestamp=clock.now,
+    )
+    asyncio.run(edge_rx._handle_message(msg2))
+    assert msg2.is_acked
+    assert bridge.admin_notify_no_target_events() == ()
+    cleared_report = asyncio.run(page.report())
+    assert not [f for f in cleared_report.findings if f.finding_id == "admin_notify_no_target:slack"]
+
+
+def test_c43_resolve_admin_targets_refuses_non_admin_config_user_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C43: _resolve_admin_targets fails closed and never falls back to a non-admin config.user.canonical_user_id."""
+
+    from datetime import datetime, timezone
+
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+    from assistant_gateway.gateway import _resolve_admin_targets
+    from assistant_gateway.store import GatewayStateStore
+    from storage.access_repository import AccessRepository
+    from tests.test_gateway_phase1 import _build_test_config
+
+    config = _build_test_config(tmp_path / "c43_cfg")
+    state_store = GatewayStateStore(str(tmp_path / "c43_state.db"))
+    # Create an active identity and active chat session for config.user.canonical_user_id,
+    # who is only a regular member (NOT an administrator) in the access repository.
+    config_uid = config.user.canonical_user_id
+    state_store.create_gateway_user(
+        canonical_user_id=config_uid,
+        display_name="Regular Member",
+        timezone="UTC",
+    )
+    state_store.upsert_session(
+        session_key="web:member:main",
+        channel_name="web",
+        user_id="member",
+        chat_id="chat_member",
+        conversation_id="conv_member",
+        last_task_id=None,
+        manager_agent_id=None,
+        owner_canonical_user_id=config_uid,
+    )
+    access_repo = AccessRepository(config.manager_storage_settings)
+    now_utc = datetime.now(timezone.utc)
+    access_repo.record_person(
+        TeamPersonV1(
+            team_id=config.manager.team_id,
+            person_id=config_uid,
+            person_ref="p-member0123456789abcdef",
+            roles=("member",),
+            standing=PersonStanding.ACTIVE,
+            changed_at_utc=now_utc,
+        )
+    )
+
+    # 1. Active non-admin config.user.canonical_user_id must NOT receive admin notices.
+    targets = _resolve_admin_targets(
+        config=config,
+        session_repository=state_store.session_repository,
+        identity_repository=state_store.identity_repository,
+    )
+    assert targets == ()
+
+    # 2. Lookup error must also fail closed to () rather than falling back to config.user.
+    monkeypatch.setattr(
+        AccessRepository,
+        "team_people",
+        lambda self, team_id: (_ for _ in ()).throw(RuntimeError("access db unavailable")),
+    )
+    targets_on_error = _resolve_admin_targets(
+        config=config,
+        session_repository=state_store.session_repository,
+        identity_repository=state_store.identity_repository,
+    )
+    assert targets_on_error == ()
+    monkeypatch.undo()
+
+    # 3. An actual active administrator with an active session DOES receive admin notices.
+    access_repo.record_person(
+        TeamPersonV1(
+            team_id=config.manager.team_id,
+            person_id="user_real_admin",
+            person_ref="p-admin0123456789abcdefg",
+            roles=("admin",),
+            standing=PersonStanding.ACTIVE,
+            changed_at_utc=now_utc,
+        )
+    )
+    state_store.upsert_session(
+        session_key="web:admin:main",
+        channel_name="web",
+        user_id="admin",
+        chat_id="chat_admin",
+        conversation_id="conv_admin",
+        last_task_id=None,
+        manager_agent_id=None,
+        owner_canonical_user_id="user_real_admin",
+    )
+    admin_targets = _resolve_admin_targets(
+        config=config,
+        session_repository=state_store.session_repository,
+        identity_repository=state_store.identity_repository,
+    )
+    assert [t.owner_canonical_user_id for t in admin_targets] == ["user_real_admin"]
+    assert [t.session_key for t in admin_targets] == ["web:admin:main"]
+
 
 def test_cp12_live_gateway_wires_protocol1_bridge_refuses_legacy_and_handles_ended_worker(
     tmp_path: Path,

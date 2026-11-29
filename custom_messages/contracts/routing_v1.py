@@ -87,6 +87,10 @@ class MessageHeader(BaseModel):
         default=None,
         description="Optional logical idempotency key for at-least-once delivery handling.",
     )
+    stored_at: Optional[datetime] = Field(
+        default=None,
+        description="Optional transport-verified storage timestamp preserved across deferred queuing (decision 52).",
+    )
 
     model_config = ConfigDict(extra="allow")
 

@@ -132,7 +132,9 @@ async def _notify_safety_changes(agent: Any) -> None:
                 idempotency_key=notice_id,
             ),
         )
-        await agent.team_comms.send_message(message=envelope, routing_key=route)
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        await send_agent_outbound(agent, message=envelope, routing_key=route)
         await agent.task_manager.operations_runtime.run(
             agent.task_manager.append_history_entry,
             info.task.task_id,
@@ -197,7 +199,9 @@ async def _send_warning(
             response_routing_key=agent.id,
         ),
     )
-    await agent.team_comms.send_message(message=envelope, routing_key=route)
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    await send_agent_outbound(agent, message=envelope, routing_key=route)
     agent._logger.warning(
         "Task queue capacity warning sent. event=task_queue_near_capacity agent_id=%s tracked=%s limit=%s waiting=%s",
         agent.id,

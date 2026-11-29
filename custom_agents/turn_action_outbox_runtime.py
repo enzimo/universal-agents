@@ -587,12 +587,9 @@ async def _notify_user_delegated_work_started(
         ),
     )
     try:
-        from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
+        from custom_agents.protocol1_work import send_agent_outbound
 
-        if not await dispatch_gateway_protocol1_outbound(
-            self, envelope=envelope, routing_key=routing_key
-        ):
-            await self.team_comms.send_message(message=envelope, routing_key=routing_key)
+        await send_agent_outbound(self, message=envelope, routing_key=routing_key)
     except Exception as exc:
         self._logger.warning(
             "[%s] event=delegation_wait_notification_failed parent_task_id=%s "
@@ -1823,14 +1820,11 @@ async def _execute_turn_action_record(
                 )
         await _record_delegation_before_publish(self, content, meta, delegated_target_type)
         out_env = MessageEnvelope(msg_content=content, msg_meta=meta, msg_header=header)
-        from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
+        from custom_agents.protocol1_work import send_agent_outbound
 
-        if not await dispatch_gateway_protocol1_outbound(
-            self, envelope=out_env, routing_key=routing_key
-        ):
-            publish_sequence = await self.team_comms.send_message(
-                message=out_env, routing_key=routing_key
-            )
+        publish_sequence = await send_agent_outbound(
+            self, message=out_env, routing_key=routing_key
+        )
     await self.task_manager.operations_runtime.run(
         self.task_manager.mark_turn_action_record,
         record_id,

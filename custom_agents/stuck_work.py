@@ -262,7 +262,9 @@ async def send_chat_notice(
             idempotency_key=correlation_id,
         ),
     )
-    await agent.team_comms.send_message(message=envelope, routing_key=route.routing_key)
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    await send_agent_outbound(agent, message=envelope, routing_key=route.routing_key)
     return True
 
 

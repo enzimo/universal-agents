@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
@@ -50,6 +50,17 @@ class TeamComms(BaseModel):
     nats_credentials_file: Optional[str] = Field(default=TRANSPORT_DEFAULTS.credentials_file.value)
     nats_adapter: Optional[NatsTransportAdapter] = None
     _logger: logging.Logger = PrivateAttr(default_factory=lambda: logging.getLogger(__name__))
+    _protocol1_outbound_dispatcher: Optional[
+        Callable[[MessageEnvelope, Optional[str]], Awaitable[bool]]
+    ] = PrivateAttr(default=None)
+
+    def set_protocol1_outbound_dispatcher(
+        self,
+        dispatcher: Optional[Callable[[MessageEnvelope, Optional[str]], Awaitable[bool]]],
+    ) -> None:
+        """Install the shared protocol 1 outbound boundary for gateway-bound moved kinds (C40)."""
+
+        self._protocol1_outbound_dispatcher = dispatcher
 
     def configure_transport(
         self,
@@ -147,6 +158,9 @@ class TeamComms(BaseModel):
         _ = message_exchange
         if not routing_key:
             routing_key = message.msg_header.to_routing_path
+        dispatcher = self._protocol1_outbound_dispatcher
+        if dispatcher is not None and await dispatcher(message, str(routing_key) if routing_key else None):
+            return None
         adapter = self._ensure_nats_adapter()
         previous_mapper = adapter.mapper
         if team_id and team_id != self.team_id:

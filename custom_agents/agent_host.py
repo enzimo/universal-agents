@@ -2231,6 +2231,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
             from custom_agents.protocol1_work import (
                 build_agent_protocol1_work_bridge,
                 default_reply_edge_for_team,
+                dispatch_gateway_protocol1_outbound,
             )
 
             gone_ids = tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
@@ -2245,6 +2246,15 @@ def attach_agent(agent: Any, adapter: Any) -> None:
             if not getattr(agent, "_protocol1_default_edge", None):
                 agent._protocol1_default_edge = default_reply_edge_for_team(
                     host.layout, str(getattr(agent, "team_id", "") or host.team)
+                )
+            set_dispatcher = getattr(
+                getattr(agent, "team_comms", None), "set_protocol1_outbound_dispatcher", None
+            )
+            if callable(set_dispatcher):
+                set_dispatcher(
+                    lambda env, route: dispatch_gateway_protocol1_outbound(
+                        agent, envelope=env, routing_key=route
+                    )
                 )
         host.attach(agent, agent_type=str(agent.named_agent_type), definition=agent_definition_sha256(agent),
                     nc=adapter.nats_connection, state=agent_record_state(agent), work_bridge=work_bridge)

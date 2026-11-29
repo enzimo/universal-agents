@@ -2084,3 +2084,486 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
     )
     assert _runtime_work_scope_matches(p1_task_info, work_cmd, command_delivery_ref=dref) is True
     assert _runtime_work_scope_matches(p1_task_info, work_cmd, command_delivery_ref="dr_other") is False
+
+
+def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_all_callers(
+    tmp_path: Path,
+) -> None:
+    """C40: real gateway queue routes, two-edge TaskQuery preservation, step 6b form routing, and all 7 callers."""
+
+    from unittest.mock import AsyncMock
+
+    from custom_agents.delegation_wake import _progress_envelope
+    from custom_agents.message_routing import requester_bound_primary_route
+    from custom_agents.protocol1_work import (
+        _is_gateway_outbound_route,
+        dispatch_gateway_protocol1_outbound,
+        send_agent_outbound,
+    )
+    from custom_agents.scheduled_runtime import _notify_user_of_coalesced_scheduled_fire
+    from custom_agents.stuck_work import ChatRoute, StuckMessage, send_chat_notice
+    from custom_agents.task_queue_notifications import _send_warning
+    from custom_messages.contracts.credentials_v1 import (
+        SecureCredentialCollectionRequest,
+        ToolSetupRequestV1,
+    )
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.enums import RequesterType
+    from custom_tools.comms_tools import TeamComms
+    from custom_transport.subjects import NatsSubjectMapper
+
+    from tests.test_gateway_phase1 import _build_test_config
+
+    cfg = _build_test_config(tmp_path / "inst")
+    cfg_path = tmp_path / "inst" / "instance_config.yaml"
+    cfg.save(cfg_path)
+    cfg_team = cfg.manager.team_id
+    real_gateway_queue = cfg.manager.response_queue_name
+    assert real_gateway_queue == f"{cfg_team}_{cfg.instance_name}_user_gateway"
+
+    mock_bridge = SimpleNamespace(
+        send_task_result=AsyncMock(),
+        send_task_question=AsyncMock(),
+        send_person_notify=AsyncMock(),
+    )
+    legacy_send = AsyncMock()
+    dref = "dr_c40_0123456789abcdef"
+    gw_ctx = GatewayContext(delivery_ref=dref, delivery_mode="interactive", canonical_user_id="alice")
+    fake_agent = SimpleNamespace(
+        id="lead_c40",
+        name="Lead",
+        team_id=cfg_team,
+        user_queue_postfix="user_interact_queue",
+        instance_config_path=str(cfg_path),
+        _protocol1_work_bridge=mock_bridge,
+        _protocol1_default_edge="web",
+        _logger=SimpleNamespace(warning=lambda *a, **kw: None, info=lambda *a, **kw: None),
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_version=2)),
+        team_comms=SimpleNamespace(send_message=legacy_send),
+    )
+
+    # 1. Real '{team}_{instance}_user_gateway' and '{team}_user_interact_queue' routes are recognized.
+    assert _is_gateway_outbound_route(fake_agent, real_gateway_queue) is True
+    assert _is_gateway_outbound_route(fake_agent, f"{cfg_team}_user_interact_queue") is True
+    assert _is_gateway_outbound_route(fake_agent, "edge:slack") is True
+    assert _is_gateway_outbound_route(fake_agent, "worker_1") is False
+
+    res_env = MessageEnvelope(
+        msg_content=Task(
+            task_id="task_c40_root",
+            task_type=MessageMetaType.RESPONSE,
+            answer=TaskAnswer(answer="Done"),
+        ),
+        msg_meta=MessageMeta(conversation_id="conv_c40", gateway_context=gw_ctx),
+        msg_header=MessageHeader(from_agent_id="lead_c40", to_routing_path=real_gateway_queue),
+    )
+    asyncio.run(send_agent_outbound(fake_agent, message=res_env, routing_key=real_gateway_queue))
+    assert mock_bridge.send_task_result.await_count == 1
+    assert mock_bridge.send_task_result.await_args.kwargs["reply_edge"] == "web"
+    legacy_send.assert_not_awaited()
+
+    # TeamComms outbound hook also intercepts direct send_message calls for moved gateway kinds.
+    comms = TeamComms(team_id=cfg_team)
+    comms.set_protocol1_outbound_dispatcher(
+        lambda env, route: dispatch_gateway_protocol1_outbound(fake_agent, envelope=env, routing_key=route)
+    )
+    asyncio.run(comms.send_message(message=res_env, routing_key=real_gateway_queue))
+    assert mock_bridge.send_task_result.await_count == 2
+
+    # 2. Two-edge TaskQuery round-trip: incoming 'edge:<edge>' survives even with instance_config_path set.
+    for edge in ("slack", "web"):
+        q = TaskQuery(
+            task_query_id=f"q_{edge}",
+            query_type=MessageMetaType.REQUEST,
+            message=f"Question for {edge}?",
+            parent_task_id="task_c40_root",
+        )
+        route = requester_bound_primary_route(
+            q,
+            MessageHeader(from_agent_id="gw", response_routing_key=f"edge:{edge}"),
+            instance_config_path=str(cfg_path),
+            team_id=cfg_team,
+            requester_type=RequesterType.USER_REQUESTER,
+            sender_is_team_lead=True,
+        )
+        assert route == f"edge:{edge}"
+        q_env = MessageEnvelope(
+            msg_content=q,
+            msg_meta=MessageMeta(conversation_id="conv_c40", gateway_context=gw_ctx),
+            msg_header=MessageHeader(from_agent_id="lead_c40", to_routing_path=route),
+        )
+        asyncio.run(send_agent_outbound(fake_agent, message=q_env, routing_key=route))
+    sent_edges = [call.kwargs["reply_edge"] for call in mock_bridge.send_task_question.await_args_list]
+    assert sent_edges == ["slack", "web"]
+    legacy_send.assert_not_awaited()
+
+    # 3. Step 6b forms on a protocol 1 task route to legacy gateway response queue, never agent.edge_3a*.work.
+    mapper = NatsSubjectMapper(team_id=cfg_team, subject_prefix=cfg_team, user_queue_name=real_gateway_queue)
+    cred_req = SecureCredentialCollectionRequest(
+        credential_request_id="cred_c40",
+        service_name="github",
+        credential_key="token",
+        purpose="Access repo",
+        parent_task_id="task_c40_root",
+    )
+    setup_req = ToolSetupRequestV1(
+        setup_request_id="setup_c40",
+        tool_id="cli:github",
+        kind="account_link",
+        owner="person",
+        reason="Connect GitHub",
+        parent_task_id="task_c40_root",
+    )
+    p1_header = MessageHeader(from_agent_id="gw", response_routing_key="edge:slack")
+    for form in (cred_req, setup_req):
+        route_with_cfg = requester_bound_primary_route(
+            form,
+            p1_header,
+            instance_config_path=str(cfg_path),
+            team_id=cfg_team,
+            requester_type=RequesterType.USER_REQUESTER,
+            sender_is_team_lead=True,
+        )
+        assert route_with_cfg == real_gateway_queue
+        assert ".gateway." in mapper.route_subject(route_with_cfg) and mapper.route_subject(route_with_cfg).endswith(".response")
+        route_no_cfg = requester_bound_primary_route(
+            form,
+            p1_header,
+            instance_config_path=None,
+            team_id=cfg_team,
+            requester_type=RequesterType.USER_REQUESTER,
+            sender_is_team_lead=True,
+        )
+        assert route_no_cfg == f"{cfg_team}_user_interact_queue"
+        subj_no_cfg = mapper.route_subject(route_no_cfg)
+        assert ".gateway." in subj_no_cfg and subj_no_cfg.endswith(".response")
+        assert ".agent.edge" not in subj_no_cfg
+
+    # 4. Callers that send UserNotification route via protocol 1 instead of legacy team_comms.send_message.
+    asyncio.run(
+        _send_warning(
+            fake_agent,
+            real_gateway_queue,
+            gw_ctx,
+            count=8,
+            limit=10,
+            waiting=2,
+        )
+    )
+    asyncio.run(
+        send_chat_notice(
+            fake_agent,
+            ChatRoute(routing_key="edge:slack", gateway_context=gw_ctx),
+            StuckMessage(title="Work stalled", text="Needs review."),
+            reason="stuck_work",
+            correlation_id="corr_stuck_1",
+            source_task_id="task_c40_root",
+        )
+    )
+    asyncio.run(
+        _notify_user_of_coalesced_scheduled_fire(
+            fake_agent,
+            active_task_info=SimpleNamespace(
+                task=SimpleNamespace(task_id="task_c40_root"),
+                history=[],
+            ),
+            schedule_id="sched_1",
+            scheduled_job_id="job_1",
+            schedule_name="Hourly Check",
+            notification_header=MessageHeader(from_agent_id="gw", response_routing_key="edge:slack"),
+            notification_meta=MessageMeta(conversation_id="conv_c40", gateway_context=gw_ctx),
+        )
+    )
+    progress_env = _progress_envelope(
+        fake_agent,
+        SimpleNamespace(
+            task=SimpleNamespace(task_id="task_c40_root"),
+            meta=MessageMeta(conversation_id="conv_c40", gateway_context=gw_ctx),
+        ),
+        "edge:slack",
+        gw_ctx,
+        "2 subtasks running.",
+        datetime.now(timezone.utc),
+    )
+    asyncio.run(send_agent_outbound(fake_agent, message=progress_env, routing_key="edge:slack"))
+    assert mock_bridge.send_person_notify.await_count == 4
+    notify_edges = [call.kwargs["reply_edge"] for call in mock_bridge.send_person_notify.await_args_list]
+    assert notify_edges == ["web", "slack", "slack", "slack"]
+    legacy_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_answer_stored_at(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C41: direct protocol 1 admission preserves parallel lanes, full-queue rejection, and deferred answer stored_at."""
+
+    from unittest.mock import AsyncMock
+
+    from custom_agents.execution_lanes import MAIN_LANE, lane_for_task
+    from custom_agents.pending_work_runtime import close_pending_work, schedule_pending_work
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.wire.frame import ReplayKey, VerifiedAuthority, VerifiedFrame, frame_digest
+    from custom_messages.wire.models import AuthorityToken, Frame
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from tests.broker_access_support import broker_gateway_identity, signed_task_token
+    from tests.change_approval_support import use_signed_contexts
+    from tests.test_task_admission_feedback import _protocol1_task_request_delivery
+    from tests.test_turn_action_outbox import _make_agent
+
+    use_signed_contexts(monkeypatch)
+    tm = TaskManager(db_path=str(tmp_path / "c41_tasks.db"), max_queued_top_level_tasks=1)
+    tm.set_owner_identity("lead_c41", "Lead", "test_team", "TeamArchitect")
+    agent = _make_agent(tmp_path, task_manager=tm)
+    agent.id = "lead_c41"
+    monkeypatch.setattr(agent, "_refresh_self_agent_state", AsyncMock())
+    mock_outbound_bridge = SimpleNamespace(
+        send_task_result=AsyncMock(),
+        send_task_question=AsyncMock(),
+        send_person_notify=AsyncMock(),
+    )
+    fake_host = SimpleNamespace(team=agent.team_id, profile=SimpleNamespace(runtime="host-c41"), host=None)
+    bridge = build_agent_protocol1_work_bridge(
+        agent,
+        fake_host,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: schedule_pending_work(agent),
+    )
+
+    token = signed_task_token("alice", team_id=agent.team_id, roles=("member",), root_task_id="task_par_1")
+    token_dict = token.model_dump(mode="json", exclude_none=True)
+    bridge._person_resolver = lambda ref: "alice" if ref == token.person else None
+
+    started_parallel = asyncio.Event()
+
+    async def _fake_start_parallel() -> None:
+        started_parallel.set()
+
+    monkeypatch.setattr(agent, "_start_parallel_lanes", _fake_start_parallel)
+
+    # 1. While main lane is held, a parallel_thread=True task.request is admitted directly into
+    #    TaskManager (not deferred_inbox), gets a non-main lane, and triggers parallel lane start.
+    par_delivery = _protocol1_task_request_delivery(
+        agent,
+        task_id="task_par_1",
+        token_dict=token_dict,
+        parallel_thread=True,
+    )
+    try:
+        async with agent._execution_lanes.hold():
+            status = await bridge._handle_task_request(par_delivery)
+            assert status is ReplayStatus.NEW
+            assert not agent.deferred_inbox.messages
+            assert agent.task_manager.get_task_info("task_par_1") is not None
+            assert lane_for_task(agent.task_manager, "task_par_1") != MAIN_LANE
+            await asyncio.wait_for(started_parallel.wait(), timeout=2.0)
+
+            # 2. Full queue (limit=1, task_par_1 occupies the slot): second request is rejected
+            #    with an error task.result via protocol 1 BEFORE acknowledgement.
+            agent._protocol1_work_bridge = mock_outbound_bridge
+            token2 = signed_task_token("alice", team_id=agent.team_id, roles=("member",), root_task_id="task_overflow")
+            bridge._person_resolver = lambda ref: "alice" if ref in {token.person, token2.person} else None
+            overflow_delivery = _protocol1_task_request_delivery(
+                agent,
+                task_id="task_overflow",
+                token_dict=token2.model_dump(mode="json", exclude_none=True),
+            )
+            overflow_status = await bridge._handle_task_request(overflow_delivery)
+            assert overflow_status is ReplayStatus.NEW
+            assert agent.task_manager.get_task_info("task_overflow") is None
+            assert not agent.deferred_inbox.messages
+            assert mock_outbound_bridge.send_task_result.await_count == 1
+            assert mock_outbound_bridge.send_task_result.await_args.kwargs["task"].task_id == "task_overflow"
+
+        # 3. task.answer queued in deferred_inbox persists stored_at and forwards it to _dispatch_message.
+        gw_identity = broker_gateway_identity(agent.team_id)
+        answer_stored_at = datetime.now(timezone.utc) - timedelta(minutes=3)
+        answer_signed = sign_durable_frame(
+            identity=gw_identity,
+            kind="task.answer",
+            team=agent.team_id,
+            body={
+                "question_id": "q_c41_1",
+                "task_id": "task_par_1",
+                "text": "Proceed.",
+            },
+            audience={
+                "installation": gw_identity.installation,
+                "team": agent.team_id,
+                "target": "agent",
+                "id": agent.id,
+            },
+            authority=token_dict,
+            issued_at=answer_stored_at,
+        )
+        ans_raw = json.loads(answer_signed.frame_bytes.decode("utf-8"))
+        ans_frame = Frame.model_validate(ans_raw)
+        ans_verified = VerifiedFrame(
+            frame=ans_frame,
+            body=ans_raw["body"],
+            certificate=None,
+            session=None,
+            authority=VerifiedAuthority(token=AuthorityToken.model_validate(token_dict), certificate=None),  # type: ignore[arg-type]
+            replay_key=ReplayKey(
+                installation=ans_frame.issuer.installation,
+                runtime=ans_frame.issuer.runtime,
+                membership_epoch=int(ans_frame.issuer.membership_epoch),
+                message_id=ans_frame.message_id,
+            ),
+            frame_digest=frame_digest(ans_raw),
+            raw=ans_raw,
+        )
+        ans_delivery = DurableDelivery(
+            verified=ans_verified,
+            admission=ReplayAdmission.from_verified(
+                f"agent:{agent.team_id}:{agent.id}",
+                ans_verified,
+                now=answer_stored_at,
+            ),
+            message=None,
+            stored_at=answer_stored_at,
+            arrived_on=answer_signed.subject,
+        )
+        agent.paused = True
+        ans_status = await bridge._handle_task_answer(ans_delivery)
+        assert ans_status is ReplayStatus.NEW
+        assert len(agent.deferred_inbox.messages) == 1
+        assert agent.deferred_inbox.messages[0].msg_header.stored_at == answer_stored_at
+
+        seen_stored_at: list[Any] = []
+
+        async def _capture_dispatch(**kwargs: Any) -> None:
+            seen_stored_at.append(kwargs.get("message_stored_at"))
+
+        monkeypatch.setattr(agent, "_dispatch_message", _capture_dispatch)
+        await agent._dispatch_deferred_envelope(agent.deferred_inbox.messages[0])
+        assert seen_stored_at == [answer_stored_at]
+    finally:
+        await close_pending_work(agent)
+
+
+@pytest.mark.asyncio
+async def test_c42_replacement_lead_drains_gone_lead_protocol1_inbox_after_startup_recovery(
+    tmp_path: Path,
+) -> None:
+    """C42: recover_runtime_after_restart discovers a gone lead and triggers protocol 1 drain on the attached bridge."""
+
+    from custom_agents.agent_state_store import AgentStateStore
+    from custom_agents.runtime_recovery import recover_runtime_after_restart
+    from custom_messages.contracts.control_v1 import AgentStatus
+    from tests.test_turn_action_outbox import _make_agent
+
+    clock = _FakeClock()
+    _trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(
+        tmp_path, clock, partition_count=8
+    )
+    delivery_refs = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789")
+    dref = delivery_refs.ref("web:alice:c42")
+    old_lead_id = "lead_old_c42"
+
+    signed = _sign_gateway_task_request(
+        gw_id=gw_id,
+        target_agent_id=old_lead_id,
+        clock=clock,
+        task_id="task_for_gone_lead",
+        delivery_ref=dref,
+    )
+    msg_1 = _FakeJetStreamMsg(
+        subject=arrival_subject(signed.subject, 8),
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=f"UA1_PART_{TEAM}~0",
+        seq=1,
+        timestamp=clock.now,
+    )
+    js = _OrderedBindJetStream(
+        batches_by_consumer={
+            f"control~{old_lead_id}": [],
+            f"agent~{old_lead_id}": [[msg_1]],
+        },
+        nak_redeliver_delay=0.04,
+    )
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c42.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:lead")
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"agent:{TEAM}:lead",
+        identity_provider=lambda: lead_id,
+        clock=clock,
+        partitions=8,
+    )
+
+    admitted_requests: list[DecodedProtocol1TaskRequest] = []
+
+    async def on_task(decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
+        admitted_requests.append(decoded)
+        return replay_ledger.record_standalone(admission)
+
+    # Start the replacement lead's bridge BEFORE recovery with empty gone_agent_ids (matching _connect_nats ordering).
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead",
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: lead_id,
+        on_task_request=on_task,
+        inbox_ready=lambda: True,
+        person_resolver={PERSON_REF_ALICE: "alice"}.get,
+        gone_agent_ids=(),
+        partition_count_provider=lambda: 8,
+        drain_poll_interval=0.02,
+        clock=clock,
+    )
+    fake_host = SimpleNamespace(
+        live=lead_live,
+        identity=lead_id,
+        nc=SimpleNamespace(jetstream=lambda: js),
+    )
+    stop = asyncio.Event()
+    run_task = asyncio.create_task(bridge.run(fake_host, stop))
+    await asyncio.sleep(0.05)
+
+    # Seed an old dead lead record in AgentStateStore so recovery identifies old_lead_id as gone.
+    replacement_lead = _make_agent(tmp_path / "lead_rt")
+    replacement_lead.id = "lead"
+    replacement_lead.team_id = TEAM
+    replacement_lead.is_team_lead = True
+    replacement_lead.named_agent_type = "TeamArchitect"
+    replacement_lead._protocol1_work_bridge = bridge
+    state_store = AgentStateStore(
+        db_path=replacement_lead.task_manager._db_path,
+        storage_settings=replacement_lead.task_manager.storage_settings,
+    )
+    stale_seen = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    state_store.upsert(
+        AgentStatus(
+            self_id=old_lead_id,
+            team_id=TEAM,
+            name="Old Lead",
+            agent_role="Manager",
+            named_agent_type="TeamArchitect",
+            status_type=MessageMetaType.RESPONSE,
+            is_paused=False,
+            last_seen_at=stale_seen,
+        )
+    )
+    replacement_lead._agent_state_store = state_store
+
+    try:
+        await recover_runtime_after_restart(replacement_lead)
+        assert old_lead_id in getattr(replacement_lead, "_recovered_previous_agent_ids", ())
+        # Wait briefly for the dynamically spawned gone-lead drain to deliver the queued frame.
+        deadline = asyncio.get_running_loop().time() + 3.0
+        while not admitted_requests and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
+        assert [req.task_id for req in admitted_requests] == ["task_for_gone_lead"]
+        assert admitted_requests[0].taken_over_from_agent_id == old_lead_id
+    finally:
+        stop.set()
+        await asyncio.wait_for(run_task, timeout=3.0)
