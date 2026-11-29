@@ -1513,3 +1513,426 @@ async def test_unit9_part2_local_path_and_ua_attachments_gone_and_agent_tools_re
         assert bad_payload["reason"] == "corrupted"
     finally:
         set_process_verifier(prev_verifier)
+
+
+@pytest.mark.asyncio
+async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(tmp_path: Path) -> None:
+    """C61: GatewayThreadGuidance uploads steering attachments to UA1_BLOBS (holding on failure) so agents read from UA1_BLOBS."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from access_control.authority_verifier import (
+        AuthorityTokenVerifier,
+        get_process_verifier,
+        set_process_verifier,
+    )
+    from access_control.ownership import steering_context_id
+    from assistant_gateway.application.local_responses import (
+        GatewayLocalResponseFactory,
+        GatewayLocalResponseSettings,
+    )
+    from assistant_gateway.runtime_ports import SystemGatewayClock
+    from assistant_gateway.application.request_context import (
+        GatewayRequestContextService,
+        GatewayRequestContextSettings,
+    )
+    from assistant_gateway.application.thread_guidance import (
+        UNCONFIRMED_TEXT,
+        GatewayThreadGuidance,
+        GatewayThreadGuidanceSettings,
+    )
+    from assistant_gateway.domain.request_state import RUN_STATE_RUNNING
+    from assistant_gateway.inbound_attachments import store_inbound_attachment_bytes
+    from custom_agents import task_steering_runtime
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task, TaskSteering
+    from custom_messages.enums import MessageMetaType, TaskSteeringStatus, TaskSteeringType
+    from custom_messages.transport_codec import decode_envelope, encode_envelope
+    from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+    from custom_tools.user_attachment_tools import inspect_user_attachment
+    from custom_transport.protocol1.authority_tokens import root_task_token
+    from custom_transport.protocol1.blobs import HEADER_PERSON, HEADER_REQUEST, stat_blob
+    from custom_transport.protocol1.work_blobs import sha256_unpadded
+    from tests.task_work_support import use_agent
+    from tests.test_conversation_attachments_regression import _lead
+
+    h = _make_harness(tmp_path)
+    gw_requests = h["gw_requests"]
+    gw_requests.record(
+        correlation_id="corr_root_c61",
+        session_key=h["session_key"],
+        request_kind="interactive",
+        request_text="Start working",
+        conversation_id="conv_c61",
+        followup_to_task_id=None,
+        status="running",
+        active_task_id="task_root_c61",
+        run_state=RUN_STATE_RUNNING,
+    )
+    running = gw_requests.get("corr_root_c61")
+    assert running is not None
+
+    guidance_bytes = b"Follow-up guidance specification line 1\nLine 2\n"
+    stored = store_inbound_attachment_bytes(
+        data=guidance_bytes,
+        filename="followup.txt",
+        content_type="text/plain",
+        config=h["config"],
+        session_key=h["session_key"],
+        conversation_id="conv_c61",
+        origin="web_chat",
+    )
+    guidance_att = h["register_upload"](stored)
+    expected_digest = sha256_unpadded(guidance_bytes)
+
+    class _TokenSigner:
+        def sign_root_task_token(
+            self, *, person_ref: str, root_task_id: str, request_id: str, team: str
+        ) -> AuthorityTokenRecord:
+            return AuthorityTokenRecord.model_validate(
+                root_task_token(
+                    h["gw_id"],
+                    team=team,
+                    person_ref=person_ref,
+                    root_task_id=root_task_id,
+                    request_id=request_id,
+                    issued=h["clock"](),
+                )
+            )
+
+    class _IdentityStub:
+        def resolve_canonical_user(self, **_kwargs: Any) -> Any:
+            return None
+
+        def resolve_user_by_id(self, _user_id: str) -> Any:
+            return None
+
+        def lookup_bound_user(self, **_kwargs: Any) -> tuple[Any, Any]:
+            return None, None
+
+    request_ctx = GatewayRequestContextService(
+        settings=GatewayRequestContextSettings(
+            instance_name="inst_c61",
+            team_id=TEAM,
+            users_enabled=False,
+            default_canonical_user_id=ALICE_ID,
+            default_display_name="Alice",
+            default_timezone="UTC",
+            heartbeat_source_id="hb_c61",
+        ),
+        identity=_IdentityStub(),
+        delivery_refs=h["projection"]._delivery_refs,
+        token_signer=_TokenSigner(),
+        person_ref_resolver=lambda _uid: ALICE_REF,
+    )
+
+    published_operational: list[MessageEnvelope] = []
+    reply_queues: dict[str, asyncio.Queue[MessageEnvelope]] = {}
+
+    class _ManagerStub:
+        manager_id = LEAD_ID
+
+        @asynccontextmanager
+        async def response_channel(self, correlation_id: str):
+            q: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
+            reply_queues[correlation_id] = q
+            try:
+                yield q
+            finally:
+                reply_queues.pop(correlation_id, None)
+
+        async def publish_operational(self, envelope: MessageEnvelope) -> None:
+            published_operational.append(decode_envelope(encode_envelope(envelope)))
+            corr = envelope.msg_meta.msg_correlation_id if envelope.msg_meta else ""
+            q = reply_queues.get(corr or "")
+            if q is not None:
+                status_env = MessageEnvelope(
+                    msg_header=MessageHeader(from_agent_id=LEAD_ID, to_routing_path="gw_resp"),
+                    msg_meta=MessageMeta(msg_correlation_id=corr, conversation_id="conv_c61"),
+                    msg_content=TaskSteering(
+                        steering_type=TaskSteeringType.STATUS,
+                        target_task_id="task_root_c61",
+                        conversation_id="conv_c61",
+                        status=TaskSteeringStatus.ACCEPTED,
+                    ),
+                )
+                await q.put(status_env)
+
+    class _EventOutputStub:
+        async def emit(self, _event: Any) -> None:
+            return None
+
+    class _IdGen:
+        def next_id(self, prefix: str = "id") -> str:
+            return f"{prefix}_c61"
+
+    guidance = GatewayThreadGuidance(
+        settings=GatewayThreadGuidanceSettings(response_route="gw_resp", status_timeout_seconds=2.0),
+        requests=gw_requests,
+        sessions=h["projection"]._sessions,
+        manager=_ManagerStub(),
+        request_context=request_ctx,
+        local_responses=GatewayLocalResponseFactory(
+            settings=GatewayLocalResponseSettings(instance_name="inst_c61", response_route="gw_resp"),
+            id_generator=_IdGen(),
+        ),
+        render_envelope=lambda _env: "accepted",
+        event_output=_EventOutputStub(),
+        clock=SystemGatewayClock(),
+        protocol1_work=h["gw_bridge"],
+    )
+
+    held = guidance.held_record(
+        correlation_id="corr_guide_c61",
+        running=running,
+        text="Please also use followup.txt",
+        attachments=(guidance_att,),
+        replied_message=None,
+    )
+    gw_requests.record_guidance(
+        correlation_id="corr_guide_c61",
+        session_key=h["session_key"],
+        request_text="Please also use followup.txt",
+        conversation_id="conv_c61",
+        target=running,
+        held=held,
+    )
+
+    # 1. If UA1_BLOBS upload fails, guidance stays held and publish_operational is NOT called.
+    real_blob_store = h["gw_bridge"]._blob_store
+
+    class _FailingBlobStore:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        async def put(self, *_args: Any, **_kwargs: Any) -> Any:
+            self.attempts += 1
+            raise RuntimeError("NATS disconnected")
+
+    failing_store = _FailingBlobStore()
+    h["gw_bridge"]._blob_store = failing_store
+    fail_reply = await guidance.deliver("corr_guide_c61")
+    assert failing_store.attempts == 1
+    assert fail_reply.text == UNCONFIRMED_TEXT
+    assert published_operational == []
+    assert gw_requests.get_held_guidance("corr_guide_c61") is not None
+    assert await stat_blob(h["blob_js"], TEAM, expected_digest) is None
+
+    # 2. Restore real FakeJetStream UA1_BLOBS store and retry_held(): blob uploads with owner headers and agent reads it!
+    h["gw_bridge"]._blob_store = real_blob_store
+    await guidance.retry_held()
+    assert gw_requests.get_held_guidance("corr_guide_c61") is None
+    assert len(published_operational) == 1
+    sent_env = published_operational[0]
+    sent_steering = sent_env.msg_content
+    assert isinstance(sent_steering, TaskSteering)
+    expected_req_id = steering_context_id(sent_steering)
+
+    meta = await stat_blob(h["blob_js"], TEAM, expected_digest)
+    assert meta is not None and not meta.deleted
+    assert meta.headers[HEADER_PERSON] == [ALICE_REF]
+    assert meta.headers[HEADER_REQUEST] == [expected_req_id]
+    owners = h["blob_repo"].list_owners(TEAM, expected_digest)
+    assert len(owners) == 1
+    assert owners[0].person_ref == ALICE_REF
+    assert owners[0].owner_id == expected_req_id
+
+    # Agent receives TaskSteering and reads the attachment purely from FakeJetStream UA1_BLOBS (no disk scanning).
+    prev_verifier = get_process_verifier()
+    set_process_verifier(
+        AuthorityTokenVerifier(
+            lambda: h["trust_store"],
+            people=lambda: h["access_repo"],
+            installation=h["installation"],
+            clock=h["clock"],
+        )
+    )
+    try:
+        lead = _lead(tmp_path / "lead_c61", h["config"].layout)
+        lead.team_id = TEAM
+        lead.task_manager.set_owner_identity(LEAD_ID, "Lead", TEAM, "TeamArchitect")
+        # Strictly FakeJetStream UA1_BLOBS store — never _TestUploadDirBlobStore!
+        lead._blob_store = h["blob_store"]
+        root_token = AuthorityTokenRecord.model_validate(
+            root_task_token(
+                h["gw_id"],
+                team=TEAM,
+                person_ref=ALICE_REF,
+                root_task_id="task_root_c61",
+                request_id="req_root_c61",
+                issued=h["clock"](),
+            )
+        )
+        lead.task_manager.add_task(
+            Task(task_id="task_root_c61", task_type=MessageMetaType.REQUEST, problem_statement="Start working"),
+            MessageHeader(from_agent_id="gw_resp", to_routing_path=LEAD_ID),
+            MessageMeta(
+                conversation_id="conv_c61",
+                gateway_context=GatewayContext(
+                    delivery_ref=h["alice_delivery_ref"],
+                    canonical_user_id=ALICE_ID,
+                    task_context=root_token,
+                ),
+            ),
+            owner_person_id=ALICE_ID,
+        )
+        await task_steering_runtime.handle_task_steering_message(
+            lead,
+            sent_steering,
+            sent_env.msg_header,
+            sent_env.msg_meta,
+        )
+        # Remove the gateway's local upload file to prove the agent reads strictly from UA1_BLOBS.
+        stored.local_path.unlink()
+        use_agent(lead, "task_root_c61")
+        res = inspect_user_attachment._tool_func(attachment_id=guidance_att.attachment_id)
+        assert res["status"] == "success"
+        payload = json.loads(res["content"][0]["text"])
+        assert "Follow-up guidance specification line 1" in json.dumps(payload["inspection"])
+    finally:
+        set_process_verifier(prev_verifier)
+
+
+@pytest.mark.asyncio
+async def test_c63_transient_blob_read_errors_wrap_as_blob_error_without_crashing(tmp_path: Path) -> None:
+    """C63: Transient NATS/JetStream/host/timeout errors wrap in BlobError so tools and direct image input fail gracefully."""
+    import asyncio
+    import hashlib
+
+    import nats.errors
+    import nats.js.errors
+
+    from custom_agents.conversation_attachments import (
+        LocatedUpload,
+        UPLOAD_UNREADABLE,
+        _run_blob_coro_sync,
+    )
+    from custom_agents.sdk.strands.turn import _direct_image_input
+    from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from custom_tools.local_media_context_tool import load_local_media_for_model_context
+    from custom_tools.task_uploads import RESULT_UPLOAD_UNAVAILABLE
+    from custom_tools.user_attachment_tools import inspect_user_attachment
+    from custom_transport.protocol1.blobs import (
+        BlobCorrupted,
+        BlobDeleted,
+        BlobError,
+        BlobNotFound,
+        BlobTooLarge,
+    )
+    from custom_agents.agent_requests import AgentUnreachable
+    from custom_transport.protocol1.work_blobs import sha256_unpadded
+    from tests.task_work_support import use_agent
+    from tests.test_conversation_attachments_regression import _lead
+
+    h = _make_harness(tmp_path)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    digest_hex = hashlib.sha256(png_bytes).hexdigest()
+    digest_b64 = sha256_unpadded(png_bytes)
+    att = UserTaskAttachment(
+        attachment_id="att_c63_1",
+        filename="diagram.png",
+        content_type="image/png",
+        kind="image",
+        size_bytes=len(png_bytes),
+        sha256=digest_hex,
+    ).to_blob_attachment()
+    txt_bytes = b"Transient read check\n"
+    txt_att = UserTaskAttachment(
+        attachment_id="att_c63_txt",
+        filename="notes.txt",
+        content_type="text/plain",
+        kind="document",
+        size_bytes=len(txt_bytes),
+        sha256=hashlib.sha256(txt_bytes).hexdigest(),
+    ).to_blob_attachment()
+
+    class _RaisingStore:
+        def __init__(self, exc: BaseException) -> None:
+            self._exc = exc
+
+        async def get(self, _ref: Any, *, max_bytes: int = 0) -> bytes:
+            del max_bytes
+            raise self._exc
+
+    # 1. Specific BlobError subclasses are preserved verbatim.
+    for blob_exc in (
+        BlobNotFound("missing"),
+        BlobDeleted("deleted"),
+        BlobCorrupted("bad"),
+        BlobTooLarge("huge"),
+    ):
+        located = LocatedUpload(
+            path=Path("diagram.png"),
+            size_bytes=len(png_bytes),
+            blob_ref={"sha256": digest_b64, "size": len(png_bytes), "media_type": "image/png"},
+            expected_sha256_b64=digest_b64,
+            blob_store=_RaisingStore(blob_exc),
+        )
+        with pytest.raises(type(blob_exc)):
+            await located.read_bytes_async(max_bytes=1024 * 1024)
+
+    # 2. Transient NATS, JetStream, host-unreachable, and TimeoutError wrap into BlobError.
+    transient_errors: list[BaseException] = [
+        AgentUnreachable("team-services down"),
+        nats.errors.ConnectionClosedError(),
+        nats.errors.NoRespondersError(),
+        nats.js.errors.APIError(code=503, err_code=10008, description="unavailable"),
+        TimeoutError(),
+    ]
+    lead = _lead(tmp_path / "lead_c63", h["config"].layout)
+    lead.team_id = TEAM
+    lead.task_manager.set_owner_identity(LEAD_ID, "Lead", TEAM, "TeamArchitect")
+    lead.task_manager.add_task(
+        Task(
+            task_id="task_c63_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Look at diagram.png",
+            attachments=[att, txt_att],
+        ),
+        MessageHeader(from_agent_id="gw_resp", to_routing_path=LEAD_ID),
+        MessageMeta(conversation_id="conv_c63"),
+        owner_person_id=ALICE_ID,
+    )
+    use_agent(lead, "task_c63_1")
+
+    for exc in transient_errors:
+        store = _RaisingStore(exc)
+        lead._blob_store = store
+
+        # _direct_image_input skips the image gracefully instead of crashing the turn.
+        blocks, audit = await _direct_image_input(
+            att,
+            upload_folder=None,
+            task_id="task_c63_1",
+            conversation_id="conv_c63",
+            blob_store=store,
+        )
+        assert blocks == []
+        assert audit["status"] == "skipped"
+        assert audit["reason"] == "read_refused"
+
+        # inspect_user_attachment returns upload_unavailable / unreadable cleanly.
+        inspect_res = inspect_user_attachment._tool_func(attachment_id="att_c63_txt")
+        assert inspect_res["status"] == "error"
+        inspect_payload = json.loads(inspect_res["content"][0]["text"])
+        assert inspect_payload["result"] == RESULT_UPLOAD_UNAVAILABLE
+        assert inspect_payload["reason"] == UPLOAD_UNREADABLE
+
+        # load_local_media_for_model_context returns upload_unavailable / unreadable cleanly.
+        media_res = load_local_media_for_model_context._tool_func(attachment_id="att_c63_1")
+        assert media_res["status"] == "error"
+        media_payload = json.loads(media_res["content"][0]["text"])
+        assert media_payload["result"] == RESULT_UPLOAD_UNAVAILABLE
+        assert media_payload["reason"] == UPLOAD_UNREADABLE
+
+    # 3. _run_blob_coro_sync timeout wraps concurrent.futures.TimeoutError in BlobError.
+    async def _hang() -> bytes:
+        await asyncio.sleep(5.0)
+        return b""
+
+    with pytest.raises(BlobError, match="Timed out reading attachment"):
+        _run_blob_coro_sync(_hang(), timeout=0.05)

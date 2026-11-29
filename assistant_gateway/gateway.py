@@ -1504,6 +1504,7 @@ class UserGateway:
             render_envelope=self._delivery_presentation.render_envelope,
             event_output=self._event_output,
             clock=self._clock,
+            protocol1_work=self.protocol1_work_bridge,
             logger=logger,
         )
         signed_in = SignedInPerson(sessions=self.session_repository, request_context=self._request_context_service)

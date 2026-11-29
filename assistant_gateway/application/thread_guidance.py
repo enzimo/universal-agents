@@ -57,6 +57,7 @@ from assistant_gateway.application.request_context import (
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_models import GatewayResponse
 from assistant_gateway.domain.message_types import TASK_STEERING_MESSAGE_TYPE
+from assistant_gateway.domain.protocol1_ports import GatewayProtocol1WorkPort
 from assistant_gateway.domain.request_state import (
     GUIDANCE_STATUS_REQUEST_FINISHED,
     REQUEST_KIND_TASK_STEERING,
@@ -151,6 +152,7 @@ class GatewayThreadGuidance:
         render_envelope: Callable[[MessageEnvelope], str],
         event_output: GatewayEventOutput,
         clock: GatewayClock,
+        protocol1_work: GatewayProtocol1WorkPort | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -162,6 +164,7 @@ class GatewayThreadGuidance:
         self._render_envelope = render_envelope
         self._event_output = event_output
         self._clock = clock
+        self._protocol1_work = protocol1_work
         self._logger = logger or logging.getLogger(__name__)
         self._wake = asyncio.Event()
         # One sending attempt per guidance at a time in this process; a second
@@ -278,6 +281,37 @@ class GatewayThreadGuidance:
             return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
         if envelope is None:
             return _Attempt(GuidanceDelivery.REQUEST_FINISHED)
+        steering = envelope.msg_content
+        assert isinstance(steering, TaskSteering)
+        if steering.attachments and self._protocol1_work is not None:
+            gateway_ctx = envelope.msg_meta.gateway_context if envelope.msg_meta else None
+            token = getattr(gateway_ctx, "task_context", None)
+            person_ref = getattr(token, "person", None)
+            if not person_ref:
+                self._logger.warning(
+                    "Held guidance attachments could not be uploaded to UA1_BLOBS because no signed "
+                    "person_ref was available; keeping guidance held. "
+                    "event=gateway_held_guidance_blob_owner_missing correlation_id=%s target_task_id=%s",
+                    held.correlation_id,
+                    target.active_task_id or "-",
+                )
+                return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
+            try:
+                await self._protocol1_work.upload_guidance_attachments(
+                    steering.attachments,
+                    request_id=steering_context_id(steering),
+                    person_ref=str(person_ref),
+                )
+            except Exception as exc:  # noqa: BLE001 - keep the guidance held for retry_held()
+                self._logger.warning(
+                    "Held guidance attachments could not be uploaded to UA1_BLOBS; keeping guidance held. "
+                    "event=gateway_held_guidance_blob_upload_failed correlation_id=%s target_task_id=%s "
+                    "error_type=%s",
+                    held.correlation_id,
+                    target.active_task_id or "-",
+                    type(exc).__name__,
+                )
+                return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
         status_envelope = await self._publish_and_wait(held, envelope, target)
         if status_envelope is None:
             return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)

@@ -5,7 +5,7 @@
 # Do not store secrets in this file. API keys, passwords, and DSNs should live
 # in environment variables or Docker-style *_FILE secret variables.
 
-schema_version: 13                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
+schema_version: 14                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
 
 # Where an onboarded instance's secrets come from. Onboarding copies this into
 # instance_config.yaml (launch.secrets_source); later onboarding runs and
@@ -939,10 +939,6 @@ interactive_apps:
           - document
           - audio
           - video
-          nats_object_bucket: "ua_attachments"  # NATS Object Store bucket for team-lead-coordinated remote copies.
-          nats_object_ttl_seconds: 86400        # Retention seconds for NATS Object Store attachment copies.
-          nats_object_max_bytes: null           # Optional max bytes for the attachment Object Store bucket.
-          remote_copy_enabled: true             # Allow gateway-owned on-demand mirroring to NATS Object Store.
     builtin.discord:                        # Discord settings.
       execution: "in_process"                   # Use "adapter_host" to run this channel adapter in the external host.
       adapter_instance_id: null                 # Stable adapter instance id; null derives one from instance and plugin ids.

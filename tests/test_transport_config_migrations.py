@@ -20,7 +20,7 @@ from config_loader import (
 
 
 def test_public_config_schema_versions_are_current() -> None:
-    assert CONFIG_SCHEMA_VERSION == 13
+    assert CONFIG_SCHEMA_VERSION == 14
     assert INSTANCE_CONFIG_SCHEMA_VERSION == 16
 
 
@@ -593,7 +593,7 @@ def test_the_partition_count_upgrade_writes_the_default_into_a_file_without_one(
 
 
 @pytest.mark.parametrize(("migrate", "previous", "current", "step", "later"), [
-    (_migrate_config_dict, 12, 13, "12 -> 13: transport.replicas is 1 to 5", {}),
+    (_migrate_config_dict, 12, 14, "12 -> 13: transport.replicas is 1 to 5", {}),
     (_migrate_instance_config_dict, 14, 16, "14 -> 15: store the protocol 1 partition count; "
      "transport.queues.partitions set to 96", {"queues": {"partitions": 96}}),
 ])
@@ -637,3 +637,34 @@ def test_the_partition_count_upgrade_keeps_a_stored_count_and_leaves_a_wrong_val
 
     assert upgraded == {"schema_version": 16, "transport": transport}
     assert steps == ("14 -> 15: store the protocol 1 partition count", UA_ATTACHMENTS_STEP)
+
+
+def test_c62_config_yaml_13_to_14_drops_retired_ua_attachments_settings(tmp_path: Path) -> None:
+    """C62: config.yaml migration 13 -> 14 removes the four retired ua_attachments keys."""
+    source = {
+        "schema_version": 13,
+        "interactive_apps": {
+            "plugins": {
+                "builtin.internal_website": {
+                    "settings": {
+                        "attachments": {
+                            "enabled": True,
+                            "max_file_bytes": 31457280,
+                            "nats_object_bucket": "ua_attachments",
+                            "nats_object_ttl_seconds": 86400,
+                            "nats_object_max_bytes": None,
+                            "remote_copy_enabled": True,
+                        }
+                    }
+                }
+            }
+        },
+    }
+    upgraded, steps = _migrate_config_dict(source, source_path=tmp_path / "config.yaml")
+
+    assert upgraded["schema_version"] == 14
+    attachments = upgraded["interactive_apps"]["plugins"]["builtin.internal_website"]["settings"]["attachments"]
+    assert attachments == {"enabled": True, "max_file_bytes": 31457280}
+    assert any("13 -> 14: remove retired ua_attachments" in step for step in steps)
+    # Original mapping is untouched.
+    assert "nats_object_bucket" in source["interactive_apps"]["plugins"]["builtin.internal_website"]["settings"]["attachments"]

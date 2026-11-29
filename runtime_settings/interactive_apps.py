@@ -1116,7 +1116,7 @@ def drop_retired_ua_attachments_settings(config: dict[str, Any]) -> list[str]:
     interactive = config.get("interactive_apps")
     if not isinstance(interactive, dict):
         return removed
-    candidate_dicts: list[dict[str, Any]] = []
+    interactive_copy: dict[str, Any] | None = None
     plugins = interactive.get("plugins")
     if isinstance(plugins, dict):
         website = plugins.get(BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID)
@@ -1125,16 +1125,37 @@ def drop_retired_ua_attachments_settings(config: dict[str, Any]) -> list[str]:
             if isinstance(settings, dict):
                 attachments = settings.get("attachments")
                 if isinstance(attachments, dict):
-                    candidate_dicts.append(attachments)
+                    present = [key for key in RETIRED_UA_ATTACHMENTS_KEYS if key in attachments]
+                    if present:
+                        interactive_copy = dict(interactive)
+                        plugins_copy = dict(plugins)
+                        website_copy = dict(website)
+                        settings_copy = dict(settings)
+                        attachments_copy = dict(attachments)
+                        for key in present:
+                            attachments_copy.pop(key, None)
+                            if key not in removed:
+                                removed.append(key)
+                        settings_copy["attachments"] = attachments_copy
+                        website_copy["settings"] = settings_copy
+                        plugins_copy[BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID] = website_copy
+                        interactive_copy["plugins"] = plugins_copy
     legacy_website = interactive.get("internal_website")
     if isinstance(legacy_website, dict):
         legacy_attachments = legacy_website.get("attachments")
         if isinstance(legacy_attachments, dict):
-            candidate_dicts.append(legacy_attachments)
-    for attachments in candidate_dicts:
-        for key in RETIRED_UA_ATTACHMENTS_KEYS:
-            if key in attachments:
-                attachments.pop(key, None)
-                if key not in removed:
-                    removed.append(key)
+            present = [key for key in RETIRED_UA_ATTACHMENTS_KEYS if key in legacy_attachments]
+            if present:
+                if interactive_copy is None:
+                    interactive_copy = dict(interactive)
+                legacy_website_copy = dict(legacy_website)
+                legacy_attachments_copy = dict(legacy_attachments)
+                for key in present:
+                    legacy_attachments_copy.pop(key, None)
+                    if key not in removed:
+                        removed.append(key)
+                legacy_website_copy["attachments"] = legacy_attachments_copy
+                interactive_copy["internal_website"] = legacy_website_copy
+    if interactive_copy is not None:
+        config["interactive_apps"] = interactive_copy
     return removed

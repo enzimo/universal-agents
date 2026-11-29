@@ -104,6 +104,14 @@ class GatewayProtocol1WorkPort(Protocol):
 
     async def send_delivery_receipt(self, dispatch: GatewayDeliveryReceiptDispatch) -> Any: ...
 
+    async def upload_guidance_attachments(
+        self,
+        source_attachments: Sequence[Any],
+        *,
+        request_id: str,
+        person_ref: str,
+    ) -> Any: ...
+
 
 __all__ = [
     "AdminNotifyNoTarget",

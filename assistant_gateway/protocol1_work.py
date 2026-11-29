@@ -906,6 +906,20 @@ class GatewayProtocol1WorkBridge:
             encoded.append(encode_protocol1_attachment(raw_attachment, blob_ref))
         return encoded
 
+    async def upload_guidance_attachments(
+        self,
+        source_attachments: Sequence[UserTaskAttachment],
+        *,
+        request_id: str,
+        person_ref: str,
+    ) -> list[dict[str, Any]]:
+        """Upload follow-up guidance (``TaskSteering``) attachments to ``UA1_BLOBS`` with owner headers (C61)."""
+
+        if not source_attachments:
+            return []
+        owner = BlobOwner(request_id=request_id, person_ref=person_ref)
+        return await self._upload_source_attachments(source_attachments, owner=owner)
+
     async def send_task_request(self, dispatch: GatewayTaskRequestDispatch) -> PublishAttemptResult:
         """Sign and enqueue a protocol 1 ``task.request`` (copy-first) and publish to ``manager_id``.
 

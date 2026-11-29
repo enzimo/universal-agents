@@ -161,6 +161,7 @@ from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHi
 from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
 from custom_transport.protocol1.blobs import (
     BlobCorrupted,
+    BlobError,
     BlobTooLarge,
     sha256_unpadded,
     validate_sha256,
@@ -983,13 +984,27 @@ def _run_blob_coro_sync(
     except RuntimeError:
         current_loop = None
 
-    if loop is not None and loop.is_running() and not loop.is_closed() and current_loop is not loop:
-        future = asyncio.run_coroutine_threadsafe(coro, loop)
-        return future.result(timeout=timeout)
-    if current_loop is None:
-        return asyncio.run(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result(timeout=timeout)
+    try:
+        if loop is not None and loop.is_running() and not loop.is_closed() and current_loop is not loop:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+            try:
+                return future.result(timeout=timeout)
+            except (TimeoutError, concurrent.futures.TimeoutError):
+                future.cancel()
+                raise
+        if current_loop is None:
+            return asyncio.run(asyncio.wait_for(coro, timeout=timeout))
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            future = pool.submit(asyncio.run, asyncio.wait_for(coro, timeout=timeout))
+            return future.result(timeout=timeout)
+        except (TimeoutError, concurrent.futures.TimeoutError):
+            future.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    except (TimeoutError, concurrent.futures.TimeoutError) as exc:
+        raise BlobError(f"Timed out reading attachment from UA1_BLOBS after {timeout:g}s.") from exc
 
 
 @dataclass(frozen=True)
@@ -1017,7 +1032,14 @@ class LocatedUpload:
             raise BlobTooLarge(
                 f"Blob size {self.size_bytes:,} bytes exceeds the maximum allowed {max_bytes:,} bytes."
             )
-        data = await fetch_verified_blob(self.blob_store, self.blob_ref, max_bytes=max_bytes)
+        try:
+            data = await fetch_verified_blob(self.blob_store, self.blob_ref, max_bytes=max_bytes)
+        except (BlobError, asyncio.CancelledError):
+            raise
+        except Exception as exc:  # noqa: BLE001 - wrap transient NATS/JetStream/host/timeout errors (C63)
+            raise BlobError(
+                f"Failed to read attachment from UA1_BLOBS ({type(exc).__name__}): {exc}"
+            ) from exc
         actual_sha = sha256_unpadded(data)
         if not hmac.compare_digest(actual_sha, self.expected_sha256_b64):
             raise BlobCorrupted(
