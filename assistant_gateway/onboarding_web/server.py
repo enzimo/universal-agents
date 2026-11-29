@@ -364,9 +364,20 @@ class OnboardingWebService:
         # Stop blocking provider requests before aiohttp waits for their handlers.
         app.on_shutdown.append(self.provider_checks.close)
         app.on_cleanup.append(self._cleanup_xai_device_logins)
-        for extension in self.extensions:
-            app.on_cleanup.append(extension.close)
+        app.on_cleanup.append(self._cleanup_extensions)
         return app
+
+    async def _cleanup_extensions(self, app: web.Application) -> None:
+        for extension in self.extensions:
+            try:
+                await extension.close(app)
+            except Exception as exc:
+                self.logger.warning(
+                    "An onboarding web extension failed to close cleanly during shutdown. "
+                    "event=onboarding_extension_close_failed extension=%s error_type=%s",
+                    type(extension).__name__,
+                    type(exc).__name__,
+                )
 
     @web.middleware
     async def _xai_device_no_store_middleware(

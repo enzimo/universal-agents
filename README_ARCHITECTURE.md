@@ -372,8 +372,12 @@ each. They run in parallel on as many workers as the team allows:
   `agent.worker_pools.start_failure_backoff_seconds` (10 seconds by default)
   before the next start of the type, doubling with each failure in a row up to
   `agent.worker_pools.start_failure_max_backoff_seconds` (600 seconds by
-  default; both capped at 3600 seconds by the shared one-hour
-  `START_FAILURE_MEMORY` in `runtime_settings/worker_pools.py`), then makes
+  default; both capped at 3600 seconds by `START_FAILURE_MEMORY_SECONDS` in
+  `runtime_settings/worker_pools.py`, with the controller's `start_history`
+  lookback widening automatically to at least
+  `2 * start_failure_max_backoff_seconds + max(HUNG_START_MARGIN, lease_seconds)`
+  so consecutive failures at high backoff still open and sustain
+  `start_failed` incidents), then makes
   exactly one start and none while it is still starting. A start the launcher
   stopped, or cannot check, that has stayed unknown for over five minutes (or
   the start lease, when longer) is hung: it no longer holds the next start,

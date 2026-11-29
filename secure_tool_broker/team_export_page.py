@@ -201,6 +201,7 @@ class _Exports:
             if waiting.collected:
                 raise web.HTTPConflict(text="This export's passphrase was already collected.")
             if waiting.overdue(now):
+                waiting.passphrase = ""
                 del self._by_id[request.export_id]
                 unusable = False
             else:
@@ -209,6 +210,7 @@ class _Exports:
                         passphrase=waiting.passphrase, collection_token=secrets.token_urlsafe(24)
                     )
                 except ValidationError:
+                    waiting.passphrase = ""
                     del self._by_id[request.export_id]
                     unusable = True
                 else:
@@ -240,6 +242,7 @@ class _Exports:
                     raise web.HTTPConflict(text="This result is not from the process that collected the passphrase.")
             elif result.ok or result.collection_token:
                 raise web.HTTPConflict(text="Nothing collected this export's passphrase, so it cannot have finished.")
+            waiting.passphrase = ""
             del self._by_id[result.export_id]
         waiting.session.state[_RESULT] = result.model_dump(mode="json", exclude={"collection_token"})
         waiting.session.state[_STATUS] = STATUS_SUCCESS if result.ok else STATUS_FAILED
@@ -260,6 +263,7 @@ class _Exports:
                 mismatch = True
             else:
                 mismatch = False
+                waiting.passphrase = ""
                 del self._by_id[report.export_id]
         if mismatch:
             LOGGER.warning(
@@ -299,13 +303,20 @@ class _Exports:
             waiting = self._by_id.get(export_id)
             if waiting is None or not waiting.overdue(now):
                 return
+            waiting.passphrase = ""
             del self._by_id[export_id]
         _say_not_started(export_id, waiting)
 
-    def discard(self, session: Any) -> None:
-        export_id = str(session.state.get(_EXPORT_ID) or "")
+    def discard_id(self, export_id: str) -> None:
+        if not export_id:
+            return
         with self._lock:
-            self._by_id.pop(export_id, None)
+            waiting = self._by_id.pop(export_id, None)
+            if waiting is not None:
+                waiting.passphrase = ""
+
+    def discard(self, session: Any) -> None:
+        self.discard_id(str(session.state.get(_EXPORT_ID) or ""))
 
 
 def _say_unusable(export_id: str, waiting: _WaitingExport) -> None:
@@ -415,13 +426,16 @@ class TeamExportFlow:
         try:
             write_export_request(requests_dir, request)
         except OSError as exc:
-            _EXPORTS.discard(session)
+            _EXPORTS.discard_id(request.export_id)
             logger.error(
                 "The export request could not be written. event=team_export_request_write_failed error=%s",
                 type(exc).__name__,
             )
             session.state[_FORM_ERROR] = "The export did not start: its request could not be saved. Try again."
             return
+        except BaseException:
+            _EXPORTS.discard_id(request.export_id)
+            raise
         session.state[_EXPORT_ID] = request.export_id
         session.state[_STATUS] = STATUS_EXPORTING
 

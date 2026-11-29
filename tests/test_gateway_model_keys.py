@@ -24,7 +24,12 @@ from assistant_gateway.application.commands.context import GatewayActorContext
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.model_key_endpoints import configured_model_endpoints
 from custom_messages.contracts.model_keys_v1 import ConnectionPurposeV1, ModelKeyEndpointUseV1
-from custom_messages.endpoints import EndpointKind, InvalidEndpointAddress, endpoint_address
+from custom_messages.endpoints import (
+    EndpointKind,
+    InvalidEndpointAddress,
+    checked_endpoint_url,
+    endpoint_address,
+)
 from model_providers.endpoints import display_host
 from secure_tool_broker.redaction import redact_text
 
@@ -153,6 +158,32 @@ def test_endpoint_addresses_keep_only_scheme_host_and_port(url: str, address: st
 def test_unsafe_or_incomplete_addresses_are_refused(url: str) -> None:
     with pytest.raises(InvalidEndpointAddress):
         endpoint_address(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/v1\r\nX-Injected: 1",
+        "https://example.com/v1\n",
+        "https://example.com/v1\x00",
+        "https://example.com/v1\x7f",
+        "https://example.com/\tv1",
+        "https://example.com/v1 extra",
+        "https://example.com\\v1",
+        "https://example.com/v1?",
+        "https://example.com/v1#",
+    ],
+)
+def test_checked_endpoint_url_rejects_control_chars_whitespace_backslashes_and_bare_delimiters(
+    url: str,
+) -> None:
+    """F5: checked_endpoint_url must reject control chars, whitespace, backslashes, and raw ?/#."""
+    with pytest.raises(InvalidEndpointAddress):
+        checked_endpoint_url(url)
+
+
+def test_checked_endpoint_url_trims_outer_spaces_and_trailing_slashes() -> None:
+    assert checked_endpoint_url("  https://example.com/v1/  ") == "https://example.com/v1"
 
 
 def test_display_host_drops_the_scheme() -> None:

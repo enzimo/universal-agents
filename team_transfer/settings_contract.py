@@ -20,9 +20,12 @@ To allow additive optional settings while protecting every carried setting
   1. Every recorded path still exists with an identical normalized structural
      node (catching removals, renames, optional->required flips, type changes,
      enum/const changes, and constraint changes).
-  2. Any newly added path is optional (``required`` is False).
-- ``unrecorded_optional_settings`` lists newly added optional paths not yet
-  appended to the ledger so operators explicitly record them via
+  2. Any newly added path is additive-safe: either optional (``required`` is
+     False) or nested under a newly added optional ancestor absent from the
+     baseline (such as a new optional submodel, mapping, or array of objects
+     whose inner model has required fields).
+- ``unrecorded_optional_settings`` lists newly added additive-safe paths not
+  yet appended to the ledger so operators explicitly record them via
   ``scripts/export_team_transfer_schemas.py --record-settings-additions`` and
   lock them against future breaking edits.
 
@@ -237,6 +240,42 @@ def extract_settings_contract(schema: dict[str, Any]) -> dict[str, dict[str, Any
     return dict(sorted(paths.items()))
 
 
+def _has_new_optional_ancestor(
+    path: str,
+    baseline_paths: dict[str, dict[str, Any]],
+    current_paths: dict[str, dict[str, Any]],
+) -> bool:
+    """Whether ``path`` sits under a newly added optional ancestor absent from ``baseline_paths``.
+
+    Walking top-down ensures a newly added required parent (for example a new
+    required mapping whose synthetic ``*`` item is marked non-required) cannot
+    mask its required descendants as additive-safe.
+    """
+
+    parts = path.split(".")
+    for end in range(1, len(parts)):
+        ancestor = ".".join(parts[:end])
+        if ancestor in baseline_paths:
+            continue
+        spec = current_paths.get(ancestor)
+        if spec is None:
+            continue
+        return spec.get("required") is not True
+    return False
+
+
+def _is_additive_new_path(
+    path: str,
+    baseline_paths: dict[str, dict[str, Any]],
+    current_paths: dict[str, dict[str, Any]],
+) -> bool:
+    if path in baseline_paths:
+        return False
+    if current_paths[path].get("required") is not True:
+        return True
+    return _has_new_optional_ancestor(path, baseline_paths, current_paths)
+
+
 def check_settings_contract_compatibility(
     baseline_paths: dict[str, dict[str, Any]],
     current_paths: dict[str, dict[str, Any]],
@@ -253,8 +292,8 @@ def check_settings_contract_compatibility(
             problems.append(
                 f"{path}: contract changed (baseline={baseline_spec!r}, current={current_spec!r})"
             )
-    for path, current_spec in sorted(current_paths.items()):
-        if path not in baseline_paths and current_spec.get("required") is True:
+    for path in sorted(current_paths):
+        if path not in baseline_paths and not _is_additive_new_path(path, baseline_paths, current_paths):
             problems.append(f"{path}: newly added required setting without a default")
     return problems
 
@@ -263,12 +302,12 @@ def unrecorded_optional_settings(
     baseline_paths: dict[str, dict[str, Any]],
     current_paths: dict[str, dict[str, Any]],
 ) -> list[str]:
-    """Return newly added optional paths not yet recorded in the append-only ledger."""
+    """Return newly added additive-safe paths not yet recorded in the append-only ledger."""
 
     return sorted(
         path
-        for path, spec in current_paths.items()
-        if path not in baseline_paths and spec.get("required") is not True
+        for path in current_paths
+        if _is_additive_new_path(path, baseline_paths, current_paths)
     )
 
 

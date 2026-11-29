@@ -595,3 +595,38 @@ def test_a_success_whose_size_and_parts_were_unreadable_shows_neither() -> None:
     assert "could not be read afterwards" in panel
     assert "0 bytes" not in panel and "It holds" not in panel
     assert "Next steps" in panel
+
+
+@pytest.mark.asyncio
+async def test_write_export_request_oserror_discards_passphrase_from_broker_ram(
+    broker: TestClient, launched_team: InstanceLayout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4: an OSError while writing the request must remove and zero the queued passphrase."""
+    captured: list[tuple[str, team_export_page._WaitingExport]] = []
+    original_add = team_export_page._EXPORTS.add
+
+    def spy_add(export_id: str, waiting: team_export_page._WaitingExport) -> None:
+        captured.append((export_id, waiting))
+        original_add(export_id, waiting)
+
+    def fail_write(_folder: object, _request: object) -> object:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(team_export_page._EXPORTS, "add", spy_add)
+    monkeypatch.setattr(team_export_page, "write_export_request", fail_write)
+
+    page = await _page_path(broker)
+    response = await broker.post(
+        page,
+        data={"action": "export", "passphrase": PASSPHRASE, "passphrase_again": PASSPHRASE},
+    )
+    body = await response.text()
+
+    assert response.status == 200
+    assert "its request could not be saved" in body
+    assert len(captured) == 1
+    export_id, waiting = captured[0]
+    assert waiting.passphrase == ""
+    assert export_id not in team_export_page._EXPORTS._by_id
+    status = await (await broker.get(f"{page}/status")).json()
+    assert status["status"] == "created"

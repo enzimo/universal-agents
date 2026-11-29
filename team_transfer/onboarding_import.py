@@ -120,8 +120,12 @@ class TeamImport:
         app.router.add_post(f"{API_PREFIX}/import", self._guarded(self._import))
 
     async def close(self, _app: web.Application | None = None) -> None:
-        if self._open is not None:
-            self._open.reader.close()
+        opened = self._open
+        if opened is None:
+            return
+        try:
+            opened.reader.close()
+        finally:
             self._open = None
 
     # -- before opening ----------------------------------------------------------------
@@ -257,14 +261,24 @@ class TeamImport:
     async def _import(self, request: web.Request, opened: _OpenImport) -> web.Response:
         payload = ReviewApplyV1.model_validate(await request.json())
         self._importing = True
+        committed = False
         try:
             result = await opened.session.apply(payload)
+            committed = True
             layout = self._layout()
             completion = await asyncio.to_thread(_completion, layout, opened)
         finally:
             self._importing = False
-        await self.close()
-        _remove_import_files(opened, self._logger)
+            if committed:
+                try:
+                    await self.close()
+                except Exception as exc:
+                    self._logger.warning(
+                        "The imported archive reader could not be closed after commit. "
+                        "event=onboarding_team_import_close_failed error_type=%s",
+                        type(exc).__name__,
+                    )
+                _remove_import_files(opened, self._logger)
         restarting = self._on_imported(completion)
         self._logger.info(
             "Team imported during onboarding. event=onboarding_team_imported team_id=%s records=%s "

@@ -382,3 +382,72 @@ def test_wait_limits_and_worker_pool_backoff_transfer_normally(tmp_path: Path, c
         imported.agent.worker_pools.start_failure_backoff_seconds,
         imported.agent.worker_pools.start_failure_max_backoff_seconds,
     ) == (15.0, 300.0)
+
+
+def test_parent_model_validator_error_blames_only_named_settings_not_unrelated_siblings(
+    tmp_path: Path,
+) -> None:
+    """F1: parent-scoped @model_validator errors must not drop unrelated sibling settings."""
+    from assistant_gateway.config import GatewayInstanceConfig
+    from team_transfer.settings import _blame_locations
+
+    def customize(config: Any) -> None:
+        config.agent.max_wait_minutes_without_approval = 5
+        config.agent.max_wait_minutes_with_approval = 10
+        config.agent.tool_blocklist = ["shell"]
+        config.agent.worker_pools.start_failure_backoff_seconds = 900.0
+        config.agent.worker_pools.start_failure_max_backoff_seconds = 1200.0
+        config.agent.worker_pools.max_starts_per_pass = 7
+
+    path, _config = _old_instance(tmp_path, customize)
+    out = tmp_path / "team.uatransfer"
+    export_team(
+        export_source(path),
+        out,
+        PASSPHRASE,
+        owner_person_id="usr_owner",
+        sections=(SettingsSection(),),
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+
+    # Selectively import only the colliding bounds plus unrelated siblings:
+    # destination defaults (without_approval=20, max_backoff=600) trigger parent-scoped
+    # @model_validator errors on ('agent',) and ('agent', 'worker_pools').
+    target = tmp_path / "new"
+    with TransferReader.open(out, PASSPHRASE) as reader:
+        plan = import_team(
+            reader,
+            target,
+            sections=(SettingsSection(),),
+            choices={
+                "settings": {
+                    "agent.max_wait_minutes_with_approval",
+                    "agent.tool_blocklist",
+                    "agent.worker_pools.start_failure_backoff_seconds",
+                    "agent.worker_pools.max_starts_per_pass",
+                }
+            },
+            dry_run=False,
+        )
+
+    outcomes = {record.key: record.outcome for record in plan.records}
+    assert outcomes["agent.max_wait_minutes_with_approval"] is RecordOutcome.REFUSED
+    assert outcomes["agent.worker_pools.start_failure_backoff_seconds"] is RecordOutcome.REFUSED
+    assert outcomes["agent.tool_blocklist"] is RecordOutcome.IMPORT
+    assert outcomes["agent.worker_pools.max_starts_per_pass"] is RecordOutcome.IMPORT
+
+    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported.agent.tool_blocklist == ["shell"]
+    assert imported.agent.worker_pools.max_starts_per_pass == 7
+
+    # Fallback: when a parent-scoped error names none of the candidates, blame the whole subtree.
+    class _FakeValidationError:
+        def errors(self) -> list[dict[str, Any]]:
+            return [{"loc": ("agent",), "msg": "Value error, generic parent constraint failed"}]
+
+    candidates = [
+        SettingV1(path=("agent", "tool_blocklist"), value=["shell"]),
+        SettingV1(path=("agent", "max_turns"), value=25),
+    ]
+    blamed = _blame_locations(_FakeValidationError(), candidates)  # type: ignore[arg-type]
+    assert set(blamed) == {"agent.tool_blocklist", "agent.max_turns"}

@@ -31,16 +31,26 @@ class InvalidEndpointAddress(ValueError):
 def checked_endpoint_url(url: object) -> str:
     """A model endpoint URL with its trailing slash removed, or ``InvalidEndpointAddress``.
 
-    Refused: anything but ``http``/``https``, a missing host, a user name or
-    password in the URL (it would end up in the configuration file), and a
-    query or fragment (the runtime appends API paths to the URL).
+    Refused: ASCII control characters, internal whitespace, backslashes,
+    anything but ``http``/``https``, a missing host, a user name or password
+    in the URL (it would end up in the configuration file), and any ``?`` or
+    ``#`` suffix (the runtime appends API paths to the URL).
     """
 
-    text = str(url or "").strip()
+    raw = str(url or "")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise InvalidEndpointAddress("The endpoint address must not contain control characters.")
+    text = raw.strip()
     if not text:
         raise InvalidEndpointAddress("The endpoint address is empty.")
     if len(text) > _MAX_ADDRESS_CHARS:
         raise InvalidEndpointAddress(f"The endpoint address is longer than {_MAX_ADDRESS_CHARS} characters.")
+    if any(ch.isspace() for ch in text):
+        raise InvalidEndpointAddress("The endpoint address must not contain whitespace.")
+    if "\\" in text:
+        raise InvalidEndpointAddress("The endpoint address must not contain backslashes.")
+    if "?" in text or "#" in text:
+        raise InvalidEndpointAddress("The endpoint address must not contain ? or # parts.")
     try:
         parts = urlsplit(text)
         parts.port  # noqa: B018 - reading the port raises ValueError for a malformed one

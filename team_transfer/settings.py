@@ -33,6 +33,7 @@ from __future__ import annotations
 import copy
 import logging
 import os
+import re
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Iterator
@@ -475,20 +476,47 @@ def _blame(
     }
 
 
+def _setting_named_in_message(
+    setting: SettingV1, location: tuple[str, ...], message: str
+) -> bool:
+    """Whether ``message`` names ``setting`` (either dotted or relative to ``location``)."""
+
+    for start in range(len(location) + 1):
+        token = ".".join(setting.path[start:])
+        if not token:
+            continue
+        if re.search(rf"(?<![A-Za-z0-9_.]){re.escape(token)}(?![A-Za-z0-9_]|\.[A-Za-z0-9_])", message):
+            return True
+    return False
+
+
 def _blame_locations(
     failure: ValidationError, candidates: list[SettingV1]
 ) -> dict[str, str]:
     blamed: dict[str, str] = {}
     for error in failure.errors():
         location = tuple(str(part) for part in error.get("loc", ()))
-        reason = f"this version does not accept it: {error.get('msg', 'invalid')}"
-        blamed.update(
-            {
-                setting.dotted: reason
-                for setting in candidates
-                if _overlaps(setting.path, location)
-            }
-        )
+        message = str(error.get("msg", "invalid"))
+        reason = f"this version does not accept it: {message}"
+        overlapping = [
+            setting for setting in candidates if _overlaps(setting.path, location)
+        ]
+        # Parent-scoped @model_validator errors report the containing object
+        # (for example ('agent',) or ('agent', 'worker_pools')). Narrow to
+        # overlapping candidates explicitly named in the message so unrelated
+        # sibling settings stay imported; fall back to the full subtree only
+        # when the message names none of them.
+        if len(overlapping) > 1 and all(
+            len(location) < len(setting.path) for setting in overlapping
+        ):
+            named = [
+                setting
+                for setting in overlapping
+                if _setting_named_in_message(setting, location, message)
+            ]
+            if named:
+                overlapping = named
+        blamed.update({setting.dotted: reason for setting in overlapping})
     return blamed
 
 

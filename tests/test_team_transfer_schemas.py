@@ -317,3 +317,110 @@ def test_recorded_additions_are_protected_against_future_breaking_changes(
         after, extract_settings_contract(GatewayInstanceConfig.model_json_schema())
     )
     assert any("agent.worker_pools.extra_retry_delay_seconds: removed or renamed" in p for p in problems)
+
+
+def test_settings_contract_allows_and_records_new_optional_objects_and_containers_with_required_inner_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F2: new optional submodels/containers with required inner fields are additive-safe and recordable."""
+    baseline = extract_settings_contract(_sample_schema())
+    extended = copy.deepcopy(_sample_schema())
+    extended["$defs"]["NewSubModel"] = {
+        "type": "object",
+        "properties": {
+            "host": {"type": "string"},
+            "timeout": {"type": "integer", "default": 30},
+        },
+        "required": ["host"],
+    }
+    extended["$defs"]["NewItemModel"] = {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "enabled": {"type": "boolean", "default": True},
+        },
+        "required": ["id"],
+    }
+    extended["properties"]["new_sub"] = {"$ref": "#/$defs/NewSubModel", "default": {"host": "localhost"}}
+    extended["properties"]["new_nullable"] = {
+        "anyOf": [{"$ref": "#/$defs/NewSubModel"}, {"type": "null"}],
+        "default": None,
+    }
+    extended["properties"]["new_list"] = {
+        "type": "array",
+        "items": {"$ref": "#/$defs/NewItemModel"},
+        "default": [],
+    }
+    extended["properties"]["new_map"] = {
+        "type": "object",
+        "additionalProperties": {"$ref": "#/$defs/NewItemModel"},
+        "default": {},
+    }
+
+    current = extract_settings_contract(extended)
+    assert check_settings_contract_compatibility(baseline, current) == []
+    unrecorded = set(unrecorded_optional_settings(baseline, current))
+    assert {
+        "new_sub",
+        "new_sub.host",
+        "new_sub.timeout",
+        "new_nullable",
+        "new_nullable.host",
+        "new_list",
+        "new_list.[]",
+        "new_list.[].id",
+        "new_map",
+        "new_map.*",
+        "new_map.*.id",
+    }.issubset(unrecorded)
+
+    # Once recorded in the ledger, adding a new required field under an existing ancestor is breaking.
+    after_record = {**baseline, **{p: current[p] for p in unrecorded}}
+    assert unrecorded_optional_settings(after_record, current) == []
+    broken_after_record = copy.deepcopy(extended)
+    broken_after_record["$defs"]["NewSubModel"]["properties"]["port"] = {"type": "integer"}
+    broken_after_record["$defs"]["NewSubModel"]["required"].append("port")
+    problems = check_settings_contract_compatibility(
+        after_record, extract_settings_contract(broken_after_record)
+    )
+    assert any("new_sub.port: newly added required setting" in p for p in problems), problems
+    assert any("new_nullable.port: newly added required setting" in p for p in problems), problems
+
+    # A newly added REQUIRED mapping must still be rejected along with its required inner fields.
+    req_container = copy.deepcopy(_sample_schema())
+    req_container["$defs"]["ReqItem"] = {
+        "type": "object",
+        "properties": {"key": {"type": "string"}},
+        "required": ["key"],
+    }
+    req_container["properties"]["req_map"] = {
+        "type": "object",
+        "additionalProperties": {"$ref": "#/$defs/ReqItem"},
+    }
+    req_container["required"] = ["req_map"]
+    req_problems = check_settings_contract_compatibility(
+        baseline, extract_settings_contract(req_container)
+    )
+    assert any("req_map: newly added required setting" in p for p in req_problems), req_problems
+    assert any("req_map.*.key: newly added required setting" in p for p in req_problems), req_problems
+
+    # Verify record_settings_additions records a new optional container with required inner fields end-to-end.
+    contracts = tmp_path / "settings-contracts.json"
+    key = freeze_settings_baseline(contracts)
+    live_base = GatewayInstanceConfig.model_json_schema()
+    live_ext = copy.deepcopy(live_base)
+    live_ext["$defs"]["ExtraEndpointItem"] = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}},
+        "required": ["name"],
+    }
+    live_ext["properties"]["extra_endpoints"] = {
+        "type": "array",
+        "items": {"$ref": "#/$defs/ExtraEndpointItem"},
+        "default": [],
+    }
+    monkeypatch.setattr(GatewayInstanceConfig, "model_json_schema", classmethod(lambda cls: live_ext))
+    recorded = record_settings_additions(contracts)
+    assert recorded == ["extra_endpoints", "extra_endpoints.[]", "extra_endpoints.[].name"]
+    stored_paths = json.loads(contracts.read_text(encoding="utf-8"))[key]["paths"]
+    assert "extra_endpoints.[].name" in stored_paths
