@@ -14,7 +14,10 @@ all of them use this one list so they cannot drift apart:
 - files a person uploads in a chat (``assistant_gateway.inbound_attachments``);
 - the gateway's workspace file browser
   (``assistant_gateway.application.workspace_browser``);
-- data folder registration (``access_control.data_folders``).
+- data folder registration (``access_control.data_folders``);
+- local files the broker copies in and out for command-line tools
+  (``secure_tool_broker.task_files``), the one path that runs with
+  credentials and can send a file out of the instance.
 
 Every rule looks at each part of a path, so a credential folder such as
 ``.ssh`` also covers everything inside it. Matching ignores case.
@@ -56,7 +59,10 @@ SENSITIVE_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
 ENV_FILE_SUFFIX = ".env"
 ENV_FILE_PREFIX = ".env."
 
-# What sensitive_reason reports; path_policy shows it as "Sensitive <reason>".
+# Reason code for a refusal by these rules, shared by every check that reports one.
+SENSITIVE_PATH_DENIED = "sensitive_path_denied"
+
+# What sensitive_reason reports; refusals show it as "Sensitive <reason> is blocked".
 REASON_PATH = "path"
 REASON_FILE_TYPE = "file type"
 REASON_ENV_FILE = "env file"
@@ -96,6 +102,7 @@ __all__ = [
     "REASON_FILE_TYPE",
     "REASON_PATH",
     "SENSITIVE_NAMES",
+    "SENSITIVE_PATH_DENIED",
     "SENSITIVE_SUFFIXES",
     "is_sensitive_path",
     "sensitive_reason",

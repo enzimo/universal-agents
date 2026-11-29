@@ -339,9 +339,9 @@ def _stored_secret_value(owner: CredentialOwnerV1, key: str, field_name: str, *,
     ``ToolResult`` when no source answers) and names the source that answered.
     Only a value from this instance's store is carried: the import stores it
     again and points the field at the new copy, so a value that came from an
-    environment variable or a password manager would silently become a stored
-    secret. Credentials save each stored field with that one source, so any
-    other answer is an anomaly and stops the export with the reason.
+    external password manager would silently become a stored secret.
+    Credentials save each stored field with that one source, so any other
+    answer is an anomaly and stops the export with the reason.
     """
 
     from secure_tool_broker.credential_catalog import ResolvedCredentialField, resolve_secret_field
@@ -728,6 +728,7 @@ def _import_catalog_entry(record: CatalogEntryV1, *, now: datetime | None = None
         _scope_catalog_lock,
         load_catalog,
         sealbox_record_locks,
+        warn_legacy_env_catalog_entry,
         write_credential_to_source,
     )
     from secure_tool_broker.credential_catalog_store import (
@@ -787,6 +788,14 @@ def _import_catalog_entry(record: CatalogEntryV1, *, now: datetime | None = None
                     scope=scope,
                     queued_by=DROPPED_DELETE_QUEUED_BY_TRANSFER_IMPORT,
                 )
+        # An old env-backed entry still imports; the warning names it so the
+        # person can re-enter it (an account link using it fails clearly).
+        warn_legacy_env_catalog_entry(
+            scope=scope,
+            credential_key=record.credential_key,
+            credential=original,
+            context="transfer_import",
+        )
         if failed_dropped:
             raise _DroppedSealboxDeleteFailed(failed_dropped)
         return
@@ -886,6 +895,12 @@ def _import_catalog_entry(record: CatalogEntryV1, *, now: datetime | None = None
                     scope=scope,
                     queued_by=DROPPED_DELETE_QUEUED_BY_TRANSFER_IMPORT,
                 )
+            warn_legacy_env_catalog_entry(
+                scope=scope,
+                credential_key=record.credential_key,
+                credential=saved_credential,
+                context="transfer_import",
+            )
             if failed_dropped:
                 raise _DroppedSealboxDeleteFailed(failed_dropped)
         except Exception as exc:

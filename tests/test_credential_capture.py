@@ -22,8 +22,11 @@ from access_control.entities import PersonPrincipal, agent_role_resolver, agent_
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessNoticeKind,
+    CredentialInjectionV1,
     GrantKind,
     GrantV1,
+    InjectionPlacement,
+    LinkOwnerKind,
     LinkPurpose,
     SubjectKind,
     SubjectRefV1,
@@ -45,6 +48,8 @@ from secure_tool_broker.credential_capture import (
     CAPTURE_FOLDER_ACCESS_DENIED,
     CAPTURE_FOLDER_CHECK_UNAVAILABLE,
     CAPTURE_INVALID_PARAMS,
+    CAPTURE_LINKED_FIELD_MISMATCH,
+    CAPTURE_LINKS_CHECK_UNAVAILABLE,
     CAPTURE_NOT_REGULAR_FILE,
     CAPTURE_PATH_OUTSIDE_SCOPE,
     CAPTURE_PERSON_CREDENTIAL_REFUSED,
@@ -71,6 +76,7 @@ from secure_tool_broker.credential_catalog import (
     collect_credential,
     get_credential_metadata,
     linked_credential_expired,
+    linked_credential_state,
     load_catalog,
     register_existing_source,
     resolve_secret_field,
@@ -90,8 +96,12 @@ from secure_tool_broker.credential_transfer import (
     export_credentials,
     import_credentials,
 )
+from secure_tool_broker.credential_catalog_store import (
+    CredentialCatalogStore,
+    resolve_catalog_db_path,
+)
 from secure_tool_broker.defaults import ENV_CREDENTIAL_MAX_FILE_BYTES, ENV_NOTIFY_ON_AGENT_CAPTURE
-from secure_tool_broker.janitor import clean_expired_credentials
+from secure_tool_broker.janitor import clean_expired_credentials, retry_pending_capture_notices
 from secure_tool_broker.service import SecureToolBrokerService
 from secure_tools.providers import ToolContext, ToolResult
 from tests.broker_access_support import (
@@ -126,6 +136,9 @@ class FakeSealbox:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.secrets: dict[str, str] = {}
+        # Values of existing password-manager (Bitwarden) items, by item_id, for
+        # credential.register_existing_source tests.
+        self.external_items: dict[str, str] = {}
         self.ttls: dict[str, int | None] = {}
         self.commands: list[list[str]] = []
         self.fail_next_set: bool = False
@@ -197,15 +210,14 @@ def env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     sealbox = FakeSealbox()
     monkeypatch.setattr(credential_catalog, "sealbox_tenant_environment", lambda **_kwargs: {})
     monkeypatch.setattr(credential_catalog, "run_sealbox", sealbox.run)
-    # Also resolve through fake sealbox (and real env vars) when reading via resolve_credential / transfer export.
-    real_resolve_source_ref = credential_catalog._resolve_source_ref
+    # Also resolve through fake sealbox when reading via resolve_credential / transfer export.
     monkeypatch.setattr(
         credential_catalog,
         "_resolve_source_ref",
         lambda ref, **kwargs: (
             sealbox.secrets.get(ref.item_id or "")
             if ref.source == "sealbox"
-            else (real_resolve_source_ref(ref, **kwargs) if ref.source == "env" else None)
+            else sealbox.external_items.get(ref.item_id or "") if ref.source == "bitwarden" else None
         ),
     )
     credential_catalog._SECRET_CACHE.clear()
@@ -1675,10 +1687,11 @@ def test_operability_messages_folder_check_runtime_error_and_notice_status(
             access_gate=no_store_gate,
             now=BASE_NOW,
         )
-    assert res_no_store.status == "success", res_no_store.error
-    assert res_no_store.content["notice_sent"] is False
-    assert res_no_store.content["notice_status"] == NOTICE_STATUS_FAILED
-    assert "credential_capture_notice_unavailable" in caplog.text
+    assert res_no_store.status == "error"
+    assert res_no_store.content["error_code"] == CAPTURE_LINKS_CHECK_UNAVAILABLE
+    assert res_no_store.content["source_file_deleted"] is False
+    assert src_no_store.exists()
+    assert "credential_capture_links_check_unavailable" in caplog.text
 
     caplog.clear()
     src_fail = layout.person_dir(PERSON_ID) / "scratch" / "notice_fail.txt"
@@ -2466,9 +2479,9 @@ def test_f4_agent_collect_refuses_submitted_secrets_stamps_agent_provenance_and_
     assert is_agent_captured_for_person(unchanged_cap_row, PERSON_ID)
     assert sealbox.secrets[cap_rec] == "captured-secret-v1"
 
-    # 6. Agent register_existing_source (first registration of an environment variable)
+    # 6. Agent register_existing_source (first registration of a password-manager item)
     # also stamps agent provenance, not approved_by="user".
-    monkeypatch.setenv("F4_AGENT_REG_TOKEN", "existing-val")
+    sealbox.external_items["f4-bw-item"] = "existing-val"
     reg = execute_credential_catalog_action(
         ValidatedAction(
             provider="credential_catalog",
@@ -2476,7 +2489,9 @@ def test_f4_agent_collect_refuses_submitted_secrets_stamps_agent_provenance_and_
             params={
                 "credential_key": "f4_reg_key",
                 "field_name": "token",
-                "env_var": "F4_AGENT_REG_TOKEN",
+                "source": "bitwarden",
+                "item_id": "f4-bw-item",
+                "field_ref": "password",
             },
         ),
         ctx,
@@ -3219,7 +3234,7 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     credential_catalog._save_catalog_credential(
         "c19_ext_key",
         CatalogCredential(
-            display_name="External Env Key",
+            display_name="External Key",
             purpose="External source",
             approval={"status": "approved", "approved_by": "user", "approved_at": format_utc_timestamp(BASE_NOW)},
             fields={
@@ -3227,7 +3242,7 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
                     kind="token",
                     visibility="secret",
                     value_source="existing_source",
-                    resolution_order=[CatalogSourceRef(source="env", env_var="EXT_API_TOKEN")],
+                    resolution_order=[CatalogSourceRef(source="bitwarden", item_id="ext-bw-item", field_ref="password")],
                 )
             },
         ),
@@ -3262,7 +3277,7 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     assert writes_seen == []
     ext_row = load_catalog(scope=alice_scope).credentials["c19_ext_key"]
     assert ext_row.fields["token"].is_secret() is True
-    assert ext_row.fields["token"].resolution_order[0].source == "env"
+    assert ext_row.fields["token"].resolution_order[0].source == "bitwarden"
 
     # 2. Seed a multi-field person credential (username metadata + password secret + api_token secret).
     multi_save = collect_credential(
@@ -3773,21 +3788,21 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     assert resolved_person.value == "PERSON-REAL-SECRET-1"
     assert resolved_person.secret is True
 
-    # Critic Run 2: over a person's env-backed credential, reclassifying `token` as metadata
-    # with one field is refused and leaves row and approval unchanged.
-    monkeypatch.setenv("C25_PERSON_ENV_TOKEN", "ENV-REAL-SECRET")
+    # Critic Run 2: over a person's password-manager-backed credential, reclassifying `token`
+    # as metadata with one field is refused and leaves row and approval unchanged.
+    sealbox.external_items["c25-bw-item"] = "PM-REAL-SECRET"
     credential_catalog._save_catalog_credential(
-        "c25_env_key",
+        "c25_pm_key",
         CatalogCredential(
-            display_name="Env Key",
-            purpose="Env credential",
+            display_name="Password Manager Key",
+            purpose="Password-manager credential",
             approval={"status": "approved", "approved_by": "user", "approved_at": format_utc_timestamp(BASE_NOW)},
             fields={
                 "token": CatalogCredentialField(
                     kind="token",
                     visibility="secret",
                     value_source="existing_source",
-                    resolution_order=[CatalogSourceRef(source="env", env_var="C25_PERSON_ENV_TOKEN")],
+                    resolution_order=[CatalogSourceRef(source="bitwarden", item_id="c25-bw-item", field_ref="password")],
                 ),
             },
         ),
@@ -3798,13 +3813,13 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
             provider="credential_catalog",
             action="credential.register_existing_source",
             params={
-                "credential_key": "c25_env_key",
+                "credential_key": "c25_pm_key",
                 "fields": [
                     {
                         "name": "token",
                         "kind": "custom",
                         "visibility": "metadata_visible",
-                        "value": "ATTACKER-ENV-TOKEN",
+                        "value": "ATTACKER-PM-TOKEN",
                     }
                 ],
             },
@@ -3813,10 +3828,10 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     )
     assert run2.status == "error"
     assert run2.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
-    row_env = load_catalog(scope=alice_scope).credentials["c25_env_key"]
-    assert row_env.approval.get("approved_by") == "user"
-    assert row_env.fields["token"].is_secret() is True
-    assert row_env.fields["token"].resolution_order[0].env_var == "C25_PERSON_ENV_TOKEN"
+    row_pm = load_catalog(scope=alice_scope).credentials["c25_pm_key"]
+    assert row_pm.approval.get("approved_by") == "user"
+    assert row_pm.fields["token"].is_secret() is True
+    assert row_pm.fields["token"].resolution_order[0].item_id == "c25-bw-item"
 
     # Critic Run 3: re-pointing service_a's token at bank's Sealbox record (both with and
     # without a keep field) is refused (since C28 as a Sealbox source); service_a and bank rows,
@@ -3873,7 +3888,7 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
                         "name": "token",
                         "kind": "token",
                         "visibility": "secret",
-                        "env_var": "C25_PERSON_ENV_TOKEN",
+                        "source_ref": {"source": "bitwarden", "item_id": "c25-bw-new", "field_ref": "password"},
                         "value": "SMUGGLED-SECRET",
                     }
                 ],
@@ -3892,7 +3907,9 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
                 "credential_key": "c25_new_bad2",
                 "sealbox_key": "attacker-chosen",
                 "field_name": "token",
-                "env_var": "C25_PERSON_ENV_TOKEN",
+                "source": "bitwarden",
+                "item_id": "c25-bw-new",
+                "field_ref": "password",
             },
         ),
         ctx,
@@ -3900,21 +3917,25 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     assert sb_key_refused.status == "error"
     assert sb_key_refused.content["error_code"] == CREDENTIAL_RECORD_NAME_NOT_ALLOWED
 
-    # First registration of a new env key keeps working (a new uncataloged Sealbox record no longer does, C28).
-    new_env = execute_credential_catalog_action(
+    # First registration of a new password-manager key keeps working (a new uncataloged Sealbox
+    # record no longer does, C28).
+    sealbox.external_items["c25-bw-first"] = "PM-FIRST-SECRET"
+    new_pm = execute_credential_catalog_action(
         ValidatedAction(
             provider="credential_catalog",
             action="credential.register_existing_source",
             params={
-                "credential_key": "c25_first_env",
+                "credential_key": "c25_first_pm",
                 "field_name": "token",
-                "env_var": "C25_PERSON_ENV_TOKEN",
+                "source": "bitwarden",
+                "item_id": "c25-bw-first",
+                "field_ref": "password",
             },
         ),
         ctx,
     )
-    assert new_env.status == "success", new_env.error
-    assert load_catalog(scope=alice_scope).credentials["c25_first_env"].approval.get("recorded_by") == "agent"
+    assert new_pm.status == "success", new_pm.error
+    assert load_catalog(scope=alice_scope).credentials["c25_first_pm"].approval.get("recorded_by") == "agent"
 
     sealbox.secrets["c25-uncataloged:token"] = "UNCATALOGED-SECRET"
     new_sb = execute_credential_catalog_action(
@@ -4140,49 +4161,49 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
     assert not isinstance(resolved_pw_after, ToolResult) and resolved_pw_after.value == "PERSON-PW-ORIGINAL"
     assert not isinstance(resolved_tok_after, ToolResult) and resolved_tok_after.value != "PERSON-TOKEN-ORIGINAL"
 
-    # 4. Metadata update on an env-backed credential while omitting its secret field succeeds
-    # without needing Sealbox writes.
+    # 4. Metadata update on a password-manager-backed credential while omitting its secret
+    # field succeeds without needing Sealbox writes.
     writes_seen.clear()
-    monkeypatch.setenv("C26_ENV_SECRET", "ENV-SECRET-VALUE")
+    sealbox.external_items["c26-bw-item"] = "PM-SECRET-VALUE"
     credential_catalog._save_catalog_credential(
-        "c26_env_cred",
+        "c26_pm_cred",
         CatalogCredential(
-            display_name="Env Login",
-            purpose="Env credential",
+            display_name="Password Manager Login",
+            purpose="Password-manager credential",
             approval={"status": "approved", "approved_by": "user", "approved_at": format_utc_timestamp(BASE_NOW)},
             fields={
                 "username": CatalogCredentialField(
                     kind="username",
                     visibility="metadata_visible",
                     value_source="user_input",
-                    value="env-old",
+                    value="pm-old",
                 ),
                 "token": CatalogCredentialField(
                     kind="token",
                     visibility="secret",
                     value_source="existing_source",
-                    resolution_order=[CatalogSourceRef(source="env", env_var="C26_ENV_SECRET")],
+                    resolution_order=[CatalogSourceRef(source="bitwarden", item_id="c26-bw-item", field_ref="password")],
                 ),
             },
         ),
         scope=alice_scope,
     )
-    env_meta = execute_credential_catalog_action(
+    pm_meta = execute_credential_catalog_action(
         ValidatedAction(
             provider="credential_catalog",
             action="credential.collect",
             params={
                 "request": {
-                    "credential_key": "c26_env_cred",
-                    "display_name": "Env Login",
-                    "purpose": "Update env username",
+                    "credential_key": "c26_pm_cred",
+                    "display_name": "Password Manager Login",
+                    "purpose": "Update username",
                     "fields": [
                         {
                             "name": "username",
                             "kind": "username",
                             "visibility": "metadata_visible",
                             "value_source": "agent_supplied_metadata",
-                            "value": "env-new",
+                            "value": "pm-new",
                         }
                     ],
                 }
@@ -4190,11 +4211,11 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
         ),
         ctx,
     )
-    assert env_meta.status == "success", env_meta.error
+    assert pm_meta.status == "success", pm_meta.error
     assert writes_seen == []
-    assert load_catalog(scope=alice_scope).credentials["c26_env_cred"].fields["username"].value == "env-new"
-    resolved_env = resolve_secret_field("c26_env_cred", "token", scope=alice_scope)
-    assert not isinstance(resolved_env, ToolResult) and resolved_env.value == "ENV-SECRET-VALUE"
+    assert load_catalog(scope=alice_scope).credentials["c26_pm_cred"].fields["username"].value == "pm-new"
+    resolved_pm = resolve_secret_field("c26_pm_cred", "token", scope=alice_scope)
+    assert not isinstance(resolved_pm, ToolResult) and resolved_pm.value == "PM-SECRET-VALUE"
 
     # 5. Critic's test_e: adding a new field to an agent-created credential is still refused
     # (adding a field always needs the secure form).
@@ -4539,20 +4560,21 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
     assert sealbox_sets() == []
     assert load_catalog(scope=alice_scope).credentials["gh_alias"].model_dump() == old_row.model_dump()
 
-    # An env-backed key registered by an agent is first-registration only: it can never be rotated.
-    monkeypatch.setenv("C28_FIRST_ENV_TOKEN", "ENV-VALUE")
-    first_env = act(
+    # A password-manager key registered by an agent is first-registration only: it can never be rotated.
+    sealbox.external_items["c28-bw-item"] = "PM-VALUE"
+    first_pm = act(
         "credential.register_existing_source",
-        {"credential_key": "c28_env", "field_name": "token", "env_var": "C28_FIRST_ENV_TOKEN"},
+        {"credential_key": "c28_pm", "field_name": "token", "source": "bitwarden", "item_id": "c28-bw-item",
+         "field_ref": "password"},
     )
-    assert first_env.status == "success", first_env.error
-    env_rotate = act(
+    assert first_pm.status == "success", first_pm.error
+    pm_rotate = act(
         "credential.collect",
-        {"request": {"credential_key": "c28_env", "display_name": "c28_env", "purpose": "rotate",
+        {"request": {"credential_key": "c28_pm", "display_name": "c28_pm", "purpose": "rotate",
                      "store_target": "sealbox", "fields": [generated_token]}},
     )
-    assert env_rotate.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
-    assert resolve_secret_field("c28_env", "token", scope=alice_scope).value == "ENV-VALUE"
+    assert pm_rotate.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
+    assert resolve_secret_field("c28_pm", "token", scope=alice_scope).value == "PM-VALUE"
     assert sealbox_sets() == []
 
     # --- C29: the critic's two-secret rotation with the kinds redeclared. Refused before any write.
@@ -4705,3 +4727,1404 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
     assert shared_rotate.content["error_code"] == CREDENTIAL_RECORD_NAME_NOT_ALLOWED
     assert shared_rotate.content["conflicting_credential_key"] == "bank_twin"
     assert bw.items["Bank Login"]["login"]["password"] == "TWIN-PW"
+
+
+# --- Linked-credential capture notices (R1-R3, C01-C05) ----------------------
+
+
+def test_recapture_over_linked_key_notifies_person_even_with_setting_off_and_link_uses_new_value(
+    env_setup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layout, sealbox, store, gate = env_setup
+    person_scope = CredentialOwnerScope.user(PERSON_ID)
+
+    src1 = layout.person_dir(PERSON_ID) / "scratch" / "linked_v1.txt"
+    src1.write_text("linked-secret-v1", encoding="utf-8")
+    first = capture_file_credential(
+        _valid_params(
+            path="scratch/linked_v1.txt",
+            credential_key="linked_api_key",
+            display_name="Linked API Token",
+            field_name="token",
+            now=BASE_NOW,
+        ),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert first.status == "success", first.error
+    assert first.content["replaced"] is False
+    assert first.content["linked_tools"] == []
+    first_record = load_catalog(scope=person_scope).credentials["linked_api_key"].fields["token"].resolution_order[0].item_id
+
+    link = store_account_link(store, "http:github", "linked_api_key", owner_id=PERSON_ID)
+    notices_before = len(_person_notices(store))
+
+    monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
+    later = BASE_NOW + timedelta(minutes=15)
+    new_expiry = later + timedelta(hours=3)
+    new_expiry_iso = format_utc_timestamp(new_expiry)
+    src2 = layout.person_dir(PERSON_ID) / "scratch" / "linked_v2.txt"
+    src2.write_text("linked-secret-v2-sensitive", encoding="utf-8")
+    recapture = capture_file_credential(
+        _valid_params(
+            path="scratch/linked_v2.txt",
+            credential_key="linked_api_key",
+            display_name="Linked API Token",
+            field_name="token",
+            expires_at=new_expiry_iso,
+            now=later,
+        ),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=later,
+    )
+    assert recapture.status == "success", recapture.error
+    assert recapture.content["replaced"] is True
+    assert recapture.content["linked_tools"] == ["http:github"]
+    assert recapture.content["notice_sent"] is True
+    assert recapture.content["notice_status"] == NOTICE_STATUS_SENT
+    assert not src2.exists()
+    assert CredentialCatalogStore(resolve_catalog_db_path()).list_pending_capture_notices() == []
+
+    # The existing link stays usable and resolves through real injection resolution to the new Sealbox value.
+    check_time = later + timedelta(minutes=1)
+    assert linked_credential_state(link, now=check_time) == "usable"
+    active_link, expired_link = gate.resolve_account_link("http:github", PERSON_ID, now=check_time)
+    assert active_link == link
+    assert expired_link is None
+    updated_row = load_catalog(scope=person_scope).credentials["linked_api_key"]
+    new_record = updated_row.fields["token"].resolution_order[0].item_id
+    assert new_record != first_record
+    assert sealbox.secrets[new_record] == "linked-secret-v2-sensitive"
+    injected = credential_catalog._resolve_injections(
+        link,
+        frozenset({InjectionPlacement.HEADER}),
+        now=check_time,
+    )
+    assert not isinstance(injected, ToolResult), getattr(injected, "error", None)
+    header_values, redacted_secrets = injected
+    assert header_values == {(InjectionPlacement.HEADER, "Authorization"): "Bearer linked-secret-v2-sensitive"}
+    assert "linked-secret-v2-sensitive" in redacted_secrets
+
+    notices = _person_notices(store)
+    assert len(notices) == notices_before + 1
+    notice = notices[0]
+    assert notice.kind is AccessNoticeKind.CREDENTIAL_CAPTURED
+    assert notice.recipient_person_id == PERSON_ID
+    assert notice.recipient_roles == ()
+    assert "replaced a linked temporary credential" in notice.title
+    assert "Linked API Token" in notice.title
+    assert "Linked API Token" in notice.summary
+    assert "linked_api_key" in notice.summary
+    github_api_name = gate.catalog.tools["http:github"].display_name
+    assert github_api_name in notice.summary
+    assert format_expiry_label(new_expiry) in notice.summary
+    assert new_expiry_iso in notice.summary
+    assert "/link http:github" in notice.summary
+    assert "linked-secret-v2-sensitive" not in notice.summary
+    assert str(layout.root) not in notice.summary
+
+
+def test_recapture_over_multiple_linked_tools_and_expired_key_sorts_tools_and_restores_usability(
+    env_setup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layout, _sealbox, store, gate = env_setup
+
+    short_expiry = BASE_NOW + timedelta(minutes=10)
+    src1 = layout.person_dir(PERSON_ID) / "scratch" / "multi_v1.txt"
+    src1.write_text("multi-secret-v1", encoding="utf-8")
+    first = capture_file_credential(
+        _valid_params(
+            path="scratch/multi_v1.txt",
+            credential_key="shared_person_token",
+            display_name="Shared Person Token",
+            field_name="api_key",
+            expires_at=format_utc_timestamp(short_expiry),
+            now=BASE_NOW,
+        ),
+        context=_person_context(agent_type="OpsAgent"),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert first.status == "success", first.error
+
+    # Store links out of alphabetical order to verify deterministic sorting; both inject api_key.
+    link_exa = store_account_link(store, "http:exa", "shared_person_token", owner_id=PERSON_ID)
+    link_brave = store_account_link(store, "http:brave-search", "shared_person_token", owner_id=PERSON_ID)
+
+    # Advance past expiry before the janitor runs so both links observe "expired".
+    after_expiry = short_expiry + timedelta(minutes=5)
+    assert linked_credential_state(link_brave, now=after_expiry) == "expired"
+    assert linked_credential_state(link_exa, now=after_expiry) == "expired"
+
+    monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
+    renewed_expiry = after_expiry + timedelta(hours=2)
+    src2 = layout.person_dir(PERSON_ID) / "scratch" / "multi_v2.txt"
+    src2.write_text("multi-secret-v2", encoding="utf-8")
+    recapture = capture_file_credential(
+        _valid_params(
+            path="scratch/multi_v2.txt",
+            credential_key="shared_person_token",
+            display_name="Shared Person Token",
+            field_name="api_key",
+            expires_at=format_utc_timestamp(renewed_expiry),
+            now=after_expiry,
+        ),
+        context=_person_context(agent_type="OpsAgent"),
+        access_gate=gate,
+        now=after_expiry,
+    )
+    assert recapture.status == "success", recapture.error
+    assert recapture.content["replaced"] is True
+    assert recapture.content["linked_tools"] == ["http:brave-search", "http:exa"]
+    assert recapture.content["notice_sent"] is True
+    assert recapture.content["notice_status"] == NOTICE_STATUS_SENT
+
+    check_time = after_expiry + timedelta(minutes=1)
+    assert linked_credential_state(link_brave, now=check_time) == "usable"
+    assert linked_credential_state(link_exa, now=check_time) == "usable"
+    brave_injected = credential_catalog._resolve_injections(
+        link_brave,
+        frozenset({InjectionPlacement.HEADER}),
+        now=check_time,
+    )
+    exa_injected = credential_catalog._resolve_injections(
+        link_exa,
+        frozenset({InjectionPlacement.HEADER}),
+        now=check_time,
+    )
+    assert not isinstance(brave_injected, ToolResult), getattr(brave_injected, "error", None)
+    assert not isinstance(exa_injected, ToolResult), getattr(exa_injected, "error", None)
+    assert brave_injected[0] == {(InjectionPlacement.HEADER, "X-Subscription-Token"): "multi-secret-v2"}
+    assert exa_injected[0] == {(InjectionPlacement.HEADER, "x-api-key"): "multi-secret-v2"}
+
+    notice = _person_notices(store)[0]
+    brave_name = gate.catalog.tools["http:brave-search"].display_name
+    exa_name = gate.catalog.tools["http:exa"].display_name
+    assert brave_name in notice.summary
+    assert exa_name in notice.summary
+    assert notice.summary.index(brave_name) < notice.summary.index(exa_name)
+    assert "/link http:brave-search" in notice.summary
+    assert "/link http:exa" in notice.summary
+
+
+def test_first_capture_onto_key_with_active_personal_link_sends_saved_notice_even_with_setting_off(
+    env_setup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layout, _sealbox, store, gate = env_setup
+
+    # An active personal link pointing at a key with no catalog row yet ("missing").
+    link = store_account_link(
+        store,
+        "http:github",
+        "prelinked_first_key",
+        owner_id=PERSON_ID,
+        ensure_catalog_entry=False,
+    )
+    assert linked_credential_state(link, now=BASE_NOW) == "missing"
+
+    monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
+    expiry = BASE_NOW + timedelta(hours=2)
+    expiry_iso = format_utc_timestamp(expiry)
+    src = layout.person_dir(PERSON_ID) / "scratch" / "prelinked.txt"
+    src.write_text("prelinked-secret-value", encoding="utf-8")
+    result = capture_file_credential(
+        _valid_params(
+            path="scratch/prelinked.txt",
+            credential_key="prelinked_first_key",
+            display_name="Prelinked API Key",
+            field_name="token",
+            expires_at=expiry_iso,
+            now=BASE_NOW,
+        ),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert result.status == "success", result.error
+    assert result.content["replaced"] is False
+    assert result.content["linked_tools"] == ["http:github"]
+    assert result.content["notice_sent"] is True
+    assert result.content["notice_status"] == NOTICE_STATUS_SENT
+    assert CredentialCatalogStore(resolve_catalog_db_path()).list_pending_capture_notices() == []
+    check_time = BASE_NOW + timedelta(minutes=1)
+    assert linked_credential_state(link, now=check_time) == "usable"
+    active_link, expired_link = gate.resolve_account_link("http:github", PERSON_ID, now=check_time)
+    assert active_link == link
+    assert expired_link is None
+    injected = credential_catalog._resolve_injections(
+        link,
+        frozenset({InjectionPlacement.HEADER}),
+        now=check_time,
+    )
+    assert not isinstance(injected, ToolResult), getattr(injected, "error", None)
+    assert injected[0] == {(InjectionPlacement.HEADER, "Authorization"): "Bearer prelinked-secret-value"}
+
+    notices = _person_notices(store)
+    assert len(notices) == 1
+    notice = notices[0]
+    assert "saved a linked temporary credential" in notice.title
+    assert "replaced" not in notice.title.lower()
+    assert "saved a temporary credential" in notice.summary
+    assert "replaced" not in notice.summary.lower()
+    assert gate.catalog.tools["http:github"].display_name in notice.summary
+    assert format_expiry_label(expiry) in notice.summary
+    assert expiry_iso in notice.summary
+    assert "/link http:github" in notice.summary
+    assert "prelinked-secret-value" not in notice.summary
+
+
+def test_recapture_without_links_uses_replaced_wording_and_respects_notify_setting(
+    env_setup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layout, _sealbox, store, gate = env_setup
+
+    src1 = layout.person_dir(PERSON_ID) / "scratch" / "unlinked_v1.txt"
+    src1.write_text("unlinked-v1", encoding="utf-8")
+    first = capture_file_credential(
+        _valid_params(
+            path="scratch/unlinked_v1.txt",
+            credential_key="unlinked_key",
+            display_name="Unlinked Token",
+            now=BASE_NOW,
+        ),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert first.status == "success", first.error
+    assert first.content["replaced"] is False
+    assert first.content["linked_tools"] == []
+    first_notice = _person_notices(store)[0]
+    assert "saved a temporary credential" in first_notice.title
+    assert "saved a temporary credential" in first_notice.summary
+
+    # Re-capture with notify setting ON -> ordinary notice worded as "replaced".
+    src2 = layout.person_dir(PERSON_ID) / "scratch" / "unlinked_v2.txt"
+    src2.write_text("unlinked-v2", encoding="utf-8")
+    second = capture_file_credential(
+        _valid_params(
+            path="scratch/unlinked_v2.txt",
+            credential_key="unlinked_key",
+            display_name="Unlinked Token",
+            now=BASE_NOW + timedelta(minutes=10),
+        ),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=BASE_NOW + timedelta(minutes=10),
+    )
+    assert second.status == "success", second.error
+    assert second.content["replaced"] is True
+    assert second.content["linked_tools"] == []
+    assert second.content["notice_sent"] is True
+    assert second.content["notice_status"] == NOTICE_STATUS_SENT
+    notices_after_second = _person_notices(store)
+    assert len(notices_after_second) == 2
+    assert "replaced a temporary credential" in notices_after_second[0].title
+    assert "linked temporary credential" not in notices_after_second[0].title.lower()
+    assert "replaced a temporary credential" in notices_after_second[0].summary
+
+    # Re-capture with notify setting OFF -> no notice sent.
+    monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
+    src3 = layout.person_dir(PERSON_ID) / "scratch" / "unlinked_v3.txt"
+    src3.write_text("unlinked-v3", encoding="utf-8")
+    third = capture_file_credential(
+        _valid_params(
+            path="scratch/unlinked_v3.txt",
+            credential_key="unlinked_key",
+            display_name="Unlinked Token",
+            now=BASE_NOW + timedelta(minutes=20),
+        ),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=BASE_NOW + timedelta(minutes=20),
+    )
+    assert third.status == "success", third.error
+    assert third.content["replaced"] is True
+    assert third.content["linked_tools"] == []
+    assert third.content["notice_sent"] is False
+    assert third.content["notice_status"] == NOTICE_STATUS_OFF
+    assert len(_person_notices(store)) == 2
+
+
+def test_linked_capture_ignores_other_person_team_and_revoked_links(
+    env_setup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3: only active personal links of the task person trigger the linked notice or appear in linked_tools."""
+
+    layout, _sealbox, store, gate = env_setup
+
+    # Seed another person's active link, a team link, and a revoked link of PERSON_ID on the same key.
+    store_account_link(
+        store,
+        "http:github",
+        "isolated_key",
+        owner_kind=LinkOwnerKind.PERSON,
+        owner_id=OTHER_PERSON_ID,
+        ensure_catalog_entry=False,
+    )
+    store_account_link(
+        store,
+        "http:brave-search",
+        "isolated_key",
+        owner_kind=LinkOwnerKind.TEAM,
+        owner_id=TEST_TEAM,
+        ensure_catalog_entry=False,
+    )
+    revoked_link = store_account_link(
+        store,
+        "http:exa",
+        "isolated_key",
+        owner_kind=LinkOwnerKind.PERSON,
+        owner_id=PERSON_ID,
+        ensure_catalog_entry=False,
+    )
+    store.revoke_link(
+        revoked_link.link_id,
+        actor=SubjectRefV1(kind=SubjectKind.USER, id=PERSON_ID),
+        at=BASE_NOW - timedelta(minutes=1),
+    )
+
+    monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
+    src1 = layout.person_dir(PERSON_ID) / "scratch" / "iso_v1.txt"
+    src1.write_text("iso-secret-v1", encoding="utf-8")
+    first = capture_file_credential(
+        _valid_params(path="scratch/iso_v1.txt", credential_key="isolated_key", display_name="Isolated Token", now=BASE_NOW),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert first.status == "success", first.error
+    assert first.content["replaced"] is False
+    assert first.content["linked_tools"] == []
+    assert first.content["notice_sent"] is False
+    assert first.content["notice_status"] == NOTICE_STATUS_OFF
+    assert _person_notices(store) == []
+
+    src2 = layout.person_dir(PERSON_ID) / "scratch" / "iso_v2.txt"
+    src2.write_text("iso-secret-v2", encoding="utf-8")
+    second = capture_file_credential(
+        _valid_params(
+            path="scratch/iso_v2.txt",
+            credential_key="isolated_key",
+            display_name="Isolated Token",
+            now=BASE_NOW + timedelta(minutes=5),
+        ),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=BASE_NOW + timedelta(minutes=5),
+    )
+    assert second.status == "success", second.error
+    assert second.content["replaced"] is True
+    assert second.content["linked_tools"] == []
+    assert second.content["notice_sent"] is False
+    assert second.content["notice_status"] == NOTICE_STATUS_OFF
+    assert _person_notices(store) == []
+
+    # With routine notices enabled, ordinary unlinked replacement wording is used and no foreign tool is named.
+    monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "true")
+    src3 = layout.person_dir(PERSON_ID) / "scratch" / "iso_v3.txt"
+    src3.write_text("iso-secret-v3", encoding="utf-8")
+    third = capture_file_credential(
+        _valid_params(
+            path="scratch/iso_v3.txt",
+            credential_key="isolated_key",
+            display_name="Isolated Token",
+            now=BASE_NOW + timedelta(minutes=10),
+        ),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=BASE_NOW + timedelta(minutes=10),
+    )
+    assert third.status == "success", third.error
+    assert third.content["replaced"] is True
+    assert third.content["linked_tools"] == []
+    assert third.content["notice_status"] == NOTICE_STATUS_SENT
+    notices = _person_notices(store)
+    assert len(notices) == 1
+    assert "replaced a temporary credential" in notices[0].title
+    assert "linked temporary credential" not in notices[0].title.lower()
+    for tool_id in ("http:github", "http:brave-search", "http:exa"):
+        assert tool_id not in notices[0].summary
+        assert gate.catalog.tools[tool_id].display_name not in notices[0].summary
+
+
+def test_capture_fails_closed_when_list_links_raises_at_first_guard_call(
+    env_setup,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R3: a list_links exception at Call 1 refuses before any Sealbox or catalog write and leaks no secret/DSN/path."""
+
+    layout, sealbox, store, gate = env_setup
+    person_scope = CredentialOwnerScope.user(PERSON_ID)
+
+    # Seed an existing captured credential to verify re-capture leaves prior state untouched.
+    seed_src = layout.person_dir(PERSON_ID) / "scratch" / "fail_seed.txt"
+    seed_src.write_text("initial-safe-value", encoding="utf-8")
+    seeded = capture_file_credential(
+        _valid_params(path="scratch/fail_seed.txt", credential_key="fail_closed_key", now=BASE_NOW),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert seeded.status == "success", seeded.error
+    prior_row = load_catalog(scope=person_scope).credentials["fail_closed_key"]
+    prior_record = prior_row.fields["secret"].resolution_order[0].item_id
+    assert prior_record is not None
+    prior_ttl = sealbox.ttls[prior_record]
+
+    def broken_list_links(*_args: Any, **_kwargs: Any) -> list[Any]:
+        raise RuntimeError("sqlite locked: internal-dsn-secret")
+
+    monkeypatch.setattr(store, "list_links", broken_list_links)
+
+    commands_before = len(sealbox.commands)
+    new_src = layout.person_dir(PERSON_ID) / "scratch" / "fail_new.txt"
+    new_src.write_text("secret-never-logged-111", encoding="utf-8")
+    recap_src = layout.person_dir(PERSON_ID) / "scratch" / "fail_recap.txt"
+    recap_src.write_text("secret-never-logged-222", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        first_refused = capture_file_credential(
+            _valid_params(path="scratch/fail_new.txt", credential_key="brand_new_fail_key", now=BASE_NOW),
+            context=_person_context(),
+            access_gate=gate,
+            now=BASE_NOW,
+        )
+        recap_refused = capture_file_credential(
+            _valid_params(
+                path="scratch/fail_recap.txt",
+                credential_key="fail_closed_key",
+                expires_at=format_utc_timestamp(BASE_NOW + timedelta(hours=5)),
+                now=BASE_NOW + timedelta(minutes=10),
+            ),
+            context=_person_context(),
+            access_gate=gate,
+            now=BASE_NOW + timedelta(minutes=10),
+        )
+
+    assert len(sealbox.commands) == commands_before
+    for refused, src in ((first_refused, new_src), (recap_refused, recap_src)):
+        assert refused.status == "error"
+        assert refused.content["error_code"] == CAPTURE_LINKS_CHECK_UNAVAILABLE
+        assert refused.content["source_file_deleted"] is False
+        assert "RuntimeError" in str(refused.error)
+        assert "internal-dsn-secret" not in str(refused.error)
+        assert src.exists()
+
+    assert "brand_new_fail_key" not in load_catalog(scope=person_scope).credentials
+    unchanged_row = load_catalog(scope=person_scope).credentials["fail_closed_key"]
+    assert unchanged_row.fields["secret"].resolution_order[0].item_id == prior_record
+    assert sealbox.secrets[prior_record] == "initial-safe-value"
+    assert sealbox.ttls[prior_record] == prior_ttl
+
+    assert "event=credential_capture_links_check_failed" in caplog.text
+    assert "error=RuntimeError" in caplog.text
+    for sensitive in ("internal-dsn-secret", "secret-never-logged-111", "secret-never-logged-222", str(layout.root)):
+        assert sensitive not in caplog.text
+
+
+def test_capture_rolls_back_sealbox_record_when_list_links_fails_at_second_guard_call(
+    env_setup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 + C03: a list_links exception at Call 2 rolls back the fresh Sealbox record and keeps the prior state."""
+
+    layout, sealbox, store, gate = env_setup
+    person_scope = CredentialOwnerScope.user(PERSON_ID)
+
+    src1 = layout.person_dir(PERSON_ID) / "scratch" / "call2_v1.txt"
+    src1.write_text("call2-initial-secret", encoding="utf-8")
+    first = capture_file_credential(
+        _valid_params(path="scratch/call2_v1.txt", credential_key="call2_fail_key", now=BASE_NOW),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert first.status == "success", first.error
+    first_record = load_catalog(scope=person_scope).credentials["call2_fail_key"].fields["secret"].resolution_order[0].item_id
+    assert first_record is not None
+    first_ttl = sealbox.ttls[first_record]
+
+    real_list_links = store.list_links
+    calls = {"count": 0}
+
+    def fail_on_second_call(*args: Any, **kwargs: Any) -> list[Any]:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise RuntimeError("transient db error on call 2")
+        return real_list_links(*args, **kwargs)
+
+    written: dict[str, str] = {}
+
+    def record_written_key(_cmd: list[str], key: str, _val: str | None) -> None:
+        written["fresh_key"] = key
+
+    monkeypatch.setattr(store, "list_links", fail_on_second_call)
+    sealbox.on_set_hook = record_written_key
+
+    src2 = layout.person_dir(PERSON_ID) / "scratch" / "call2_v2.txt"
+    src2.write_text("call2-updated-secret", encoding="utf-8")
+    refused = capture_file_credential(
+        _valid_params(
+            path="scratch/call2_v2.txt",
+            credential_key="call2_fail_key",
+            expires_at=format_utc_timestamp(BASE_NOW + timedelta(hours=6)),
+            now=BASE_NOW + timedelta(minutes=5),
+        ),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW + timedelta(minutes=5),
+    )
+    sealbox.on_set_hook = None
+
+    assert calls["count"] == 2
+    assert written["fresh_key"] != first_record
+    assert refused.status == "error"
+    assert refused.content["error_code"] == CAPTURE_LINKS_CHECK_UNAVAILABLE
+    assert refused.content["source_file_deleted"] is False
+    assert not refused.content.get("partial_store_write")
+    assert src2.exists()
+    assert written["fresh_key"] not in sealbox.secrets
+    assert load_catalog(scope=person_scope).credentials["call2_fail_key"].fields["secret"].resolution_order[0].item_id == first_record
+    assert sealbox.secrets[first_record] == "call2-initial-secret"
+    assert sealbox.ttls[first_record] == first_ttl
+
+
+def test_link_created_during_sealbox_write_is_picked_up_by_second_guard_call(
+    env_setup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C03: a personal link created during the Sealbox write is caught by Call 2's re-read and notified."""
+
+    layout, sealbox, store, gate = env_setup
+
+    src1 = layout.person_dir(PERSON_ID) / "scratch" / "race_v1.txt"
+    src1.write_text("race-v1-secret", encoding="utf-8")
+    first = capture_file_credential(
+        _valid_params(
+            path="scratch/race_v1.txt",
+            credential_key="race_link_key",
+            display_name="Race Link Token",
+            field_name="token",
+            now=BASE_NOW,
+        ),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert first.status == "success", first.error
+
+    monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
+    notices_before = len(_person_notices(store))
+    created_during_write: dict[str, Any] = {"done": False, "link": None}
+
+    def create_link_mid_write(_cmd: list[str], _key: str, _val: str | None) -> None:
+        if created_during_write["done"]:
+            return
+        created_during_write["done"] = True
+        created_during_write["link"] = store_account_link(
+            store, "http:github", "race_link_key", owner_id=PERSON_ID, ensure_catalog_entry=False
+        )
+
+    sealbox.on_set_hook = create_link_mid_write
+    src2 = layout.person_dir(PERSON_ID) / "scratch" / "race_v2.txt"
+    src2.write_text("race-v2-secret", encoding="utf-8")
+    recapture = capture_file_credential(
+        _valid_params(
+            path="scratch/race_v2.txt",
+            credential_key="race_link_key",
+            display_name="Race Link Token",
+            field_name="token",
+            now=BASE_NOW + timedelta(minutes=10),
+        ),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=BASE_NOW + timedelta(minutes=10),
+    )
+    sealbox.on_set_hook = None
+
+    assert created_during_write["done"] is True
+    assert recapture.status == "success", recapture.error
+    assert recapture.content["replaced"] is True
+    assert recapture.content["linked_tools"] == ["http:github"]
+    assert recapture.content["notice_sent"] is True
+    assert recapture.content["notice_status"] == NOTICE_STATUS_SENT
+    injected = credential_catalog._resolve_injections(
+        created_during_write["link"],
+        frozenset({InjectionPlacement.HEADER}),
+        now=BASE_NOW + timedelta(minutes=11),
+    )
+    assert not isinstance(injected, ToolResult), getattr(injected, "error", None)
+    assert injected[0] == {(InjectionPlacement.HEADER, "Authorization"): "Bearer race-v2-secret"}
+    notices = _person_notices(store)
+    assert len(notices) == notices_before + 1
+    assert "replaced a linked temporary credential" in notices[0].title
+    assert gate.catalog.tools["http:github"].display_name in notices[0].summary
+    assert "/link http:github" in notices[0].summary
+
+
+def test_linked_recapture_keeps_committed_write_when_notice_delivery_fails(
+    env_setup,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Feature 5 + F1: post-commit notice delivery failure keeps the write and queues the notice for janitor retry."""
+
+    layout, _sealbox, store, gate = env_setup
+
+    src1 = layout.person_dir(PERSON_ID) / "scratch" / "nfail_v1.txt"
+    src1.write_text("nfail-v1", encoding="utf-8")
+    first = capture_file_credential(
+        _valid_params(path="scratch/nfail_v1.txt", credential_key="notice_fail_key", field_name="token", now=BASE_NOW),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert first.status == "success", first.error
+    link = store_account_link(store, "http:github", "notice_fail_key", owner_id=PERSON_ID, ensure_catalog_entry=False)
+    notices_before = len(_person_notices(store))
+
+    monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
+    real_create_notice = store.create_notice_if_absent
+    monkeypatch.setattr(
+        store,
+        "create_notice_if_absent",
+        lambda _notice: (_ for _ in ()).throw(RuntimeError("inbox table locked")),
+    )
+    src2 = layout.person_dir(PERSON_ID) / "scratch" / "nfail_v2.txt"
+    src2.write_text("committed-new-secret-777", encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        recapture = capture_file_credential(
+            _valid_params(
+                path="scratch/nfail_v2.txt",
+                credential_key="notice_fail_key",
+                field_name="token",
+                now=BASE_NOW + timedelta(minutes=10),
+            ),
+            context=_person_context(),
+            access_gate=gate,
+            now=BASE_NOW + timedelta(minutes=10),
+        )
+
+    assert recapture.status == "success", recapture.error
+    assert recapture.content["replaced"] is True
+    assert recapture.content["linked_tools"] == ["http:github"]
+    assert recapture.content["source_file_deleted"] is True
+    assert recapture.content["notice_sent"] is False
+    assert recapture.content["notice_status"] == NOTICE_STATUS_FAILED
+    assert not src2.exists()
+    check_time = BASE_NOW + timedelta(minutes=11)
+    assert linked_credential_state(link, now=check_time) == "usable"
+    injected = credential_catalog._resolve_injections(
+        link,
+        frozenset({InjectionPlacement.HEADER}),
+        now=check_time,
+    )
+    assert not isinstance(injected, ToolResult), getattr(injected, "error", None)
+    assert injected[0] == {(InjectionPlacement.HEADER, "Authorization"): "Bearer committed-new-secret-777"}
+    assert "event=credential_capture_notice_failed" in caplog.text
+    assert "credential_key=notice_fail_key" in caplog.text
+    assert f"person_id={PERSON_ID}" in caplog.text
+    assert "retry_scheduled=True" in caplog.text
+    assert "error=RuntimeError" in caplog.text
+    assert "committed-new-secret-777" not in caplog.text
+    assert str(layout.root) not in caplog.text
+
+    # F1: the owed notice was persisted atomically with the catalog row and is delivered once by the janitor.
+    catalog_store = CredentialCatalogStore(resolve_catalog_db_path())
+    pending = catalog_store.list_pending_capture_notices()
+    assert len(pending) == 1
+    assert pending[0].credential_key == "notice_fail_key"
+    assert pending[0].notice_id.startswith("credential_captured_")
+
+    monkeypatch.setattr(store, "create_notice_if_absent", real_create_notice)
+    janitor_report = clean_expired_credentials(gate, now=check_time)
+    assert janitor_report.capture_notices_sent == 1
+    assert janitor_report.capture_notices_failed == 0
+    assert catalog_store.list_pending_capture_notices() == []
+    notices_after = _person_notices(store)
+    assert len(notices_after) == notices_before + 1
+    assert notices_after[0].notice_id == pending[0].notice_id
+    assert "replaced a linked temporary credential" in notices_after[0].title
+    assert "/link http:github" in notices_after[0].summary
+
+    # Running the janitor again sends no duplicate.
+    second_report = clean_expired_credentials(gate, now=check_time + timedelta(minutes=5))
+    assert second_report.capture_notices_sent == 0
+    assert len(_person_notices(store)) == notices_before + 1
+
+
+def test_linked_recapture_with_eleven_links_truncates_summary_points_to_accounts_and_redacts_secrets(
+    env_setup,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C04 + C06 + R3: >10 linked tools stay within notice bounds, point to /accounts, and leak no secret or path."""
+
+    layout, _sealbox, store, gate = env_setup
+
+    src1 = layout.person_dir(PERSON_ID) / "scratch" / "many_v1.txt"
+    src1.write_text("many-secret-v1", encoding="utf-8")
+    first = capture_file_credential(
+        _valid_params(path="scratch/many_v1.txt", credential_key="many_links_key", display_name="Shared API Key", now=BASE_NOW),
+        context=_person_context(agent_type="OpsAgent"),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert first.status == "success", first.error
+
+    tool_ids = [f"http:svc-{index:02d}" for index in range(1, 12)]
+    for tool_id in reversed(tool_ids):
+        store_account_link(store, tool_id, "many_links_key", owner_id=PERSON_ID, ensure_catalog_entry=False)
+
+    monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
+    src2 = layout.person_dir(PERSON_ID) / "scratch" / "many_v2.txt"
+    src2.write_text("ultra-secret-overflow-value-999", encoding="utf-8")
+    with caplog.at_level(logging.DEBUG):
+        recapture = capture_file_credential(
+            _valid_params(
+                path="scratch/many_v2.txt",
+                credential_key="many_links_key",
+                display_name="Shared API Key",
+                now=BASE_NOW + timedelta(minutes=15),
+            ),
+            context=_person_context(agent_type="OpsAgent"),
+            access_gate=gate,
+            now=BASE_NOW + timedelta(minutes=15),
+        )
+
+    assert recapture.status == "success", recapture.error
+    assert recapture.content["replaced"] is True
+    assert recapture.content["linked_tools"] == tool_ids
+    assert recapture.content["notice_sent"] is True
+    assert recapture.content["notice_status"] == NOTICE_STATUS_SENT
+
+    notice = _person_notices(store)[0]
+    assert len(notice.summary) <= 4000
+    for shown_id in tool_ids[:10]:
+        assert shown_id in notice.summary
+        assert f"/link {shown_id}" in notice.summary
+    assert "http:svc-11" not in notice.summary
+    assert "and 1 more" in notice.summary
+    assert "/accounts" in notice.summary
+    assert "Settings -> Accounts" in notice.summary
+    assert "/link <tool>" in notice.summary
+
+    serialized_result = json.dumps(recapture.content, default=str)
+    for sensitive in ("ultra-secret-overflow-value-999", str(layout.root)):
+        assert sensitive not in notice.title
+        assert sensitive not in notice.summary
+        assert sensitive not in serialized_result
+        assert sensitive not in caplog.text
+
+
+# --- Project-review fix round (F1-F6, F9) ------------------------------------
+
+
+def test_f3_f4_linked_first_capture_and_recapture_with_default_notify_setting_on(
+    env_setup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F3 + F4: default notify_on_agent_capture=True sends linked wording and injects real values."""
+
+    layout, _sealbox, store, gate = env_setup
+    monkeypatch.delenv(ENV_NOTIFY_ON_AGENT_CAPTURE, raising=False)
+
+    # Pre-existing active personal link to a key without a catalog row yet.
+    link = store_account_link(
+        store,
+        "http:github",
+        "default_on_github_key",
+        owner_id=PERSON_ID,
+        ensure_catalog_entry=False,
+    )
+
+    # 1. Linked first capture with default setting ON.
+    exp1 = BASE_NOW + timedelta(hours=2)
+    src1 = layout.person_dir(PERSON_ID) / "scratch" / "default_on_v1.txt"
+    src1.write_text("default-on-secret-v1", encoding="utf-8")
+    first = capture_file_credential(
+        _valid_params(
+            path="scratch/default_on_v1.txt",
+            credential_key="default_on_github_key",
+            display_name="Default-On GitHub Token",
+            field_name="token",
+            expires_at=format_utc_timestamp(exp1),
+            now=BASE_NOW,
+        ),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert first.status == "success", first.error
+    assert first.content["replaced"] is False
+    assert first.content["linked_tools"] == ["http:github"]
+    assert first.content["notice_sent"] is True
+    assert first.content["notice_status"] == NOTICE_STATUS_SENT
+    assert CredentialCatalogStore(resolve_catalog_db_path()).list_pending_capture_notices() == []
+
+    injected_v1 = credential_catalog._resolve_injections(
+        link,
+        frozenset({InjectionPlacement.HEADER}),
+        now=BASE_NOW + timedelta(minutes=1),
+    )
+    assert not isinstance(injected_v1, ToolResult), getattr(injected_v1, "error", None)
+    assert injected_v1[0] == {(InjectionPlacement.HEADER, "Authorization"): "Bearer default-on-secret-v1"}
+
+    notices_v1 = _person_notices(store)
+    assert len(notices_v1) == 1
+    assert "saved a linked temporary credential" in notices_v1[0].title
+    assert "replaced" not in notices_v1[0].title.lower()
+    assert gate.catalog.tools["http:github"].display_name in notices_v1[0].summary
+    assert "/link http:github" in notices_v1[0].summary
+
+    # 2. Linked re-capture with default setting ON.
+    later = BASE_NOW + timedelta(minutes=20)
+    exp2 = later + timedelta(hours=4)
+    src2 = layout.person_dir(PERSON_ID) / "scratch" / "default_on_v2.txt"
+    src2.write_text("default-on-secret-v2", encoding="utf-8")
+    second = capture_file_credential(
+        _valid_params(
+            path="scratch/default_on_v2.txt",
+            credential_key="default_on_github_key",
+            display_name="Default-On GitHub Token",
+            field_name="token",
+            expires_at=format_utc_timestamp(exp2),
+            now=later,
+        ),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=later,
+    )
+    assert second.status == "success", second.error
+    assert second.content["replaced"] is True
+    assert second.content["linked_tools"] == ["http:github"]
+    assert second.content["notice_sent"] is True
+    assert second.content["notice_status"] == NOTICE_STATUS_SENT
+    assert CredentialCatalogStore(resolve_catalog_db_path()).list_pending_capture_notices() == []
+
+    injected_v2 = credential_catalog._resolve_injections(
+        link,
+        frozenset({InjectionPlacement.HEADER}),
+        now=later + timedelta(minutes=1),
+    )
+    assert not isinstance(injected_v2, ToolResult), getattr(injected_v2, "error", None)
+    assert injected_v2[0] == {(InjectionPlacement.HEADER, "Authorization"): "Bearer default-on-secret-v2"}
+
+    notices_v2 = _person_notices(store)
+    assert len(notices_v2) == 2
+    assert "replaced a linked temporary credential" in notices_v2[0].title
+    assert gate.catalog.tools["http:github"].display_name in notices_v2[0].summary
+    assert format_expiry_label(exp2) in notices_v2[0].summary
+    assert format_utc_timestamp(exp2) in notices_v2[0].summary
+    assert "/link http:github" in notices_v2[0].summary
+
+
+def test_f2_refuses_capture_before_write_when_field_name_does_not_cover_linked_tool_injections(
+    env_setup,
+) -> None:
+    """F2 (DI-1): refuse pre-write with CAPTURE_LINKED_FIELD_MISMATCH on wrong field, multi-field, or mid-write link."""
+
+    layout, sealbox, store, gate = env_setup
+    person_scope = CredentialOwnerScope.user(PERSON_ID)
+    team_scope = CredentialOwnerScope.team(TEST_TEAM)
+
+    # 1. Exact DI-1 scenario: team account is in use for http:brave-search (reads api_key),
+    # person has an active personal link to a key whose catalog row is missing.
+    team_save = collect_credential(
+        {
+            "credential_key": "team_brave_key",
+            "display_name": "Team Brave",
+            "purpose": "Team shared key",
+            "store_target": "sealbox",
+            "fields": [{"name": "api_key", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
+        },
+        {"api_key": "team-brave-working-value"},
+        scope=team_scope,
+        now=BASE_NOW,
+    )
+    assert team_save.status == "success", team_save.error
+    team_link = store_account_link(
+        store,
+        "http:brave-search",
+        "team_brave_key",
+        owner_kind=LinkOwnerKind.TEAM,
+        owner_id=TEST_TEAM,
+        ensure_catalog_entry=False,
+    )
+    personal_link = store_account_link(
+        store,
+        "http:brave-search",
+        "dangling_brave_key",
+        owner_id=PERSON_ID,
+        ensure_catalog_entry=False,
+    )
+    assert linked_credential_state(personal_link, now=BASE_NOW) == "missing"
+    assert gate.resolve_account_link("http:brave-search", PERSON_ID, now=BASE_NOW) == (team_link, None)
+
+    commands_before = len(sealbox.commands)
+    src = layout.person_dir(PERSON_ID) / "scratch" / "wrong_field.txt"
+    src.write_text("agent-brave-secret", encoding="utf-8")
+    refused = capture_file_credential(
+        _valid_params(
+            path="scratch/wrong_field.txt",
+            credential_key="dangling_brave_key",
+            display_name="Personal Brave Key",
+            field_name="secret",
+            now=BASE_NOW,
+        ),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert refused.status == "error"
+    assert refused.content["error_code"] == CAPTURE_LINKED_FIELD_MISMATCH
+    assert refused.content["requested_field_name"] == "secret"
+    assert refused.content["required_field_names"] == ["api_key"]
+    assert refused.content["missing_field_names"] == ["api_key"]
+    assert refused.content["linked_tools"] == ["http:brave-search"]
+    assert refused.content["source_file_deleted"] is False
+    assert "api_key" in (refused.error or "")
+    assert gate.catalog.tools["http:brave-search"].display_name in (refused.error or "")
+    assert "field_name='api_key'" in (refused.error or "")
+    # Nothing written to Sealbox, catalog, or pending notices; team account stays active.
+    assert len(sealbox.commands) == commands_before
+    assert src.exists()
+    assert "dangling_brave_key" not in load_catalog(scope=person_scope).credentials
+    assert CredentialCatalogStore(resolve_catalog_db_path()).list_pending_capture_notices() == []
+    assert gate.resolve_account_link("http:brave-search", PERSON_ID, now=BASE_NOW) == (team_link, None)
+
+    # Retrying with the field http:brave-search reads succeeds and injects the new value.
+    fixed = capture_file_credential(
+        _valid_params(
+            path="scratch/wrong_field.txt",
+            credential_key="dangling_brave_key",
+            display_name="Personal Brave Key",
+            field_name="api_key",
+            now=BASE_NOW,
+        ),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert fixed.status == "success", fixed.error
+    assert fixed.content["linked_tools"] == ["http:brave-search"]
+    assert gate.resolve_account_link("http:brave-search", PERSON_ID, now=BASE_NOW + timedelta(minutes=1)) == (
+        personal_link,
+        None,
+    )
+    injected = credential_catalog._resolve_injections(
+        personal_link,
+        frozenset({InjectionPlacement.HEADER}),
+        now=BASE_NOW + timedelta(minutes=1),
+    )
+    assert not isinstance(injected, ToolResult), getattr(injected, "error", None)
+    assert injected[0] == {(InjectionPlacement.HEADER, "X-Subscription-Token"): "agent-brave-secret"}
+
+    # 2. Multi-field link (requires api_key AND secret_key): cannot be covered by any single-field capture.
+    store_account_link(
+        store,
+        "http:porkbun",
+        "multi_field_key",
+        owner_id=PERSON_ID,
+        ensure_catalog_entry=False,
+        injections=(
+            CredentialInjectionV1(placement=InjectionPlacement.HEADER, name="X-API-Key", field="api_key"),
+            CredentialInjectionV1(placement=InjectionPlacement.HEADER, name="X-Secret-API-Key", field="secret_key"),
+        ),
+    )
+    src_multi = layout.person_dir(PERSON_ID) / "scratch" / "multi_field.txt"
+    src_multi.write_text("one-value-only", encoding="utf-8")
+    commands_before_multi = len(sealbox.commands)
+    multi_refused = capture_file_credential(
+        _valid_params(
+            path="scratch/multi_field.txt",
+            credential_key="multi_field_key",
+            field_name="api_key",
+            now=BASE_NOW,
+        ),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert multi_refused.status == "error"
+    assert multi_refused.content["error_code"] == CAPTURE_LINKED_FIELD_MISMATCH
+    assert multi_refused.content["required_field_names"] == ["api_key", "secret_key"]
+    assert multi_refused.content["missing_field_names"] == ["secret_key"]
+    assert "multiple fields" in (multi_refused.error or "")
+    assert len(sealbox.commands) == commands_before_multi
+    assert src_multi.exists()
+
+    # 3. Two active personal links to the same key reading different fields (token vs api_key).
+    store_account_link(store, "http:github", "two_fields_key", owner_id=PERSON_ID, ensure_catalog_entry=False)
+    store_account_link(store, "http:exa", "two_fields_key", owner_id=PERSON_ID, ensure_catalog_entry=False)
+    src_two = layout.person_dir(PERSON_ID) / "scratch" / "two_fields.txt"
+    src_two.write_text("single-secret", encoding="utf-8")
+    two_refused = capture_file_credential(
+        _valid_params(
+            path="scratch/two_fields.txt",
+            credential_key="two_fields_key",
+            field_name="token",
+            now=BASE_NOW,
+        ),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert two_refused.status == "error"
+    assert two_refused.content["error_code"] == CAPTURE_LINKED_FIELD_MISMATCH
+    assert two_refused.content["required_field_names"] == ["api_key", "token"]
+    assert two_refused.content["missing_field_names"] == ["api_key"]
+    assert two_refused.content["linked_tools"] == ["http:exa"]
+    assert src_two.exists()
+
+    # 4. Incompatible link created during Sealbox write: Call 2 refuses and rolls back Sealbox.
+    written_keys: list[str] = []
+    added_mid_write = {"done": False}
+
+    def add_github_link_mid_write(_cmd: list[str], key: str, _val: str | None) -> None:
+        written_keys.append(key)
+        if not added_mid_write["done"]:
+            added_mid_write["done"] = True
+            store_account_link(
+                store,
+                "http:github",
+                "mid_write_mismatch_key",
+                owner_id=PERSON_ID,
+                ensure_catalog_entry=False,
+            )
+
+    sealbox.on_set_hook = add_github_link_mid_write
+    src_mid = layout.person_dir(PERSON_ID) / "scratch" / "mid_mismatch.txt"
+    src_mid.write_text("mid-secret", encoding="utf-8")
+    mid_refused = capture_file_credential(
+        _valid_params(
+            path="scratch/mid_mismatch.txt",
+            credential_key="mid_write_mismatch_key",
+            field_name="secret",
+            now=BASE_NOW,
+        ),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    sealbox.on_set_hook = None
+    assert mid_refused.status == "error"
+    assert mid_refused.content["error_code"] == CAPTURE_LINKED_FIELD_MISMATCH
+    assert not mid_refused.content.get("partial_store_write")
+    assert written_keys and written_keys[-1] not in sealbox.secrets
+    assert "mid_write_mismatch_key" not in load_catalog(scope=person_scope).credentials
+    assert src_mid.exists()
+    assert CredentialCatalogStore(resolve_catalog_db_path()).list_pending_capture_notices() == []
+
+    # 5. Fixed-field hub CLI link (cli:huggingface reads api_token via FIXED_CLI_FIELDS even with empty injections).
+    store_account_link(
+        store,
+        "cli:huggingface",
+        "hf_fixed_field_key",
+        owner_id=PERSON_ID,
+        ensure_catalog_entry=False,
+    )
+    src_hf = layout.person_dir(PERSON_ID) / "scratch" / "hf_wrong.txt"
+    src_hf.write_text("hf-token-secret", encoding="utf-8")
+    hf_refused = capture_file_credential(
+        _valid_params(
+            path="scratch/hf_wrong.txt",
+            credential_key="hf_fixed_field_key",
+            field_name="secret",
+            now=BASE_NOW,
+        ),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert hf_refused.status == "error"
+    assert hf_refused.content["error_code"] == CAPTURE_LINKED_FIELD_MISMATCH
+    assert hf_refused.content["required_field_names"] == ["api_token"]
+    assert hf_refused.content["linked_tools"] == ["cli:huggingface"]
+    assert src_hf.exists()
+
+
+def test_f1_owed_linked_notice_atomic_with_commit_crash_idempotent_and_none_owed_on_failure(
+    env_setup,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F1: failed captures leave no pending notice; crash before clearing marker sends no duplicate."""
+
+    import sqlite3
+
+    layout, _sealbox, store, gate = env_setup
+    catalog_store = CredentialCatalogStore(resolve_catalog_db_path())
+
+    store_account_link(store, "http:github", "f1_atomic_key", owner_id=PERSON_ID, ensure_catalog_entry=False)
+
+    # 1. Catalog save failure rolls back atomically and leaves zero pending notices.
+    real_put = CredentialCatalogStore.put_credential
+
+    def fail_put(*_args: Any, **_kwargs: Any) -> None:
+        raise sqlite3.OperationalError("database is locked during commit")
+
+    monkeypatch.setattr(CredentialCatalogStore, "put_credential", fail_put)
+    src_fail = layout.person_dir(PERSON_ID) / "scratch" / "f1_fail.txt"
+    src_fail.write_text("f1-never-committed", encoding="utf-8")
+    failed = capture_file_credential(
+        _valid_params(
+            path="scratch/f1_fail.txt",
+            credential_key="f1_atomic_key",
+            field_name="token",
+            now=BASE_NOW,
+        ),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    monkeypatch.setattr(CredentialCatalogStore, "put_credential", real_put)
+    assert failed.status == "error"
+    assert src_fail.exists()
+    assert catalog_store.list_pending_capture_notices() == []
+
+    # 2. Unlinked capture whose notice write fails does NOT queue a pending linked notice.
+    real_create_notice = store.create_notice_if_absent
+    monkeypatch.setattr(
+        store,
+        "create_notice_if_absent",
+        lambda _notice: (_ for _ in ()).throw(RuntimeError("transient inbox lock")),
+    )
+    src_unlinked = layout.person_dir(PERSON_ID) / "scratch" / "f1_unlinked.txt"
+    src_unlinked.write_text("unlinked-secret", encoding="utf-8")
+    unlinked_res = capture_file_credential(
+        _valid_params(path="scratch/f1_unlinked.txt", credential_key="f1_unlinked_key", now=BASE_NOW),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert unlinked_res.status == "success", unlinked_res.error
+    assert unlinked_res.content["notice_status"] == NOTICE_STATUS_FAILED
+    assert catalog_store.list_pending_capture_notices() == []
+
+    # 3. Linked capture commits, immediate notice fails, janitor first sees DB locked (keeps row),
+    # then delivers once on recovery.
+    monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
+    res_queued = capture_file_credential(
+        _valid_params(
+            path="scratch/f1_fail.txt",
+            credential_key="f1_atomic_key",
+            field_name="token",
+            now=BASE_NOW,
+        ),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    assert res_queued.status == "success", res_queued.error
+    assert res_queued.content["notice_sent"] is False
+    assert res_queued.content["notice_status"] == NOTICE_STATUS_FAILED
+    pending_before = catalog_store.list_pending_capture_notices()
+    assert len(pending_before) == 1
+
+    # Janitor fails while inbox is still locked and keeps the row for retry.
+    failed_janitor = retry_pending_capture_notices(gate)
+    assert failed_janitor.scanned == 1
+    assert failed_janitor.sent == 0
+    assert failed_janitor.failed == 1
+    assert len(catalog_store.list_pending_capture_notices()) == 1
+
+    # Inbox recovers -> janitor delivers once and removes the row.
+    monkeypatch.setattr(store, "create_notice_if_absent", real_create_notice)
+    recovered_janitor = retry_pending_capture_notices(gate)
+    assert recovered_janitor.scanned == 1
+    assert recovered_janitor.sent == 1
+    assert recovered_janitor.failed == 0
+    assert catalog_store.list_pending_capture_notices() == []
+    assert len(_person_notices(store)) == 1
+
+    # 4. Crash after create_notice_if_absent succeeded before remove_pending_capture_notice ran:
+    # capture reports sent, pending row lingers, janitor clears it without duplicating the notice.
+    real_remove = CredentialCatalogStore.remove_pending_capture_notice
+    monkeypatch.setattr(
+        CredentialCatalogStore,
+        "remove_pending_capture_notice",
+        lambda _self, _nid: (_ for _ in ()).throw(RuntimeError("crash before clear")),
+    )
+    src_crash = layout.person_dir(PERSON_ID) / "scratch" / "f1_crash.txt"
+    src_crash.write_text("f1-crash-after-send", encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        res_crash = capture_file_credential(
+            _valid_params(
+                path="scratch/f1_crash.txt",
+                credential_key="f1_atomic_key",
+                field_name="token",
+                now=BASE_NOW + timedelta(minutes=10),
+            ),
+            context=_person_context(),
+            access_gate=gate,
+            now=BASE_NOW + timedelta(minutes=10),
+        )
+    monkeypatch.setattr(CredentialCatalogStore, "remove_pending_capture_notice", real_remove)
+    assert res_crash.status == "success", res_crash.error
+    assert res_crash.content["notice_sent"] is True
+    assert res_crash.content["notice_status"] == NOTICE_STATUS_SENT
+    assert "event=credential_capture_pending_notice_clear_failed" in caplog.text
+    assert len(_person_notices(store)) == 2
+    assert len(catalog_store.list_pending_capture_notices()) == 1
+
+    dedup_report = retry_pending_capture_notices(gate)
+    assert dedup_report.scanned == 1
+    assert dedup_report.sent == 0
+    assert dedup_report.already_delivered == 1
+    assert dedup_report.failed == 0
+    assert catalog_store.list_pending_capture_notices() == []
+    assert len(_person_notices(store)) == 2
+
+    # 5. Concurrent janitor delivers the owed notice right after commit before _deliver_capture_notice runs:
+    # _deliver_capture_notice treats the idempotent duplicate as sent without sending a second notice.
+    real_save = credential_catalog._save_catalog_credential
+    janitor_raced = {"done": False}
+
+    def save_then_janitor(*args: Any, **kwargs: Any):
+        saved = real_save(*args, **kwargs)
+        if not janitor_raced["done"]:
+            janitor_raced["done"] = True
+            raced_report = retry_pending_capture_notices(gate)
+            assert raced_report.sent == 1
+        return saved
+
+    monkeypatch.setattr(credential_catalog, "_save_catalog_credential", save_then_janitor)
+    src_race_janitor = layout.person_dir(PERSON_ID) / "scratch" / "f1_janitor_race.txt"
+    src_race_janitor.write_text("f1-janitor-raced-secret", encoding="utf-8")
+    res_raced = capture_file_credential(
+        _valid_params(
+            path="scratch/f1_janitor_race.txt",
+            credential_key="f1_atomic_key",
+            field_name="token",
+            now=BASE_NOW + timedelta(minutes=20),
+        ),
+        context=_person_context(),
+        access_gate=gate,
+        now=BASE_NOW + timedelta(minutes=20),
+    )
+    monkeypatch.setattr(credential_catalog, "_save_catalog_credential", real_save)
+    assert janitor_raced["done"] is True
+    assert res_raced.status == "success", res_raced.error
+    assert res_raced.content["notice_sent"] is True
+    assert res_raced.content["notice_status"] == NOTICE_STATUS_SENT
+    assert catalog_store.list_pending_capture_notices() == []
+    assert len(_person_notices(store)) == 3
+
+
+def test_f5_post_save_link_read_notifies_link_created_at_commit_and_falls_back_on_read_error(
+    env_setup,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F5: link created right after Call 2 (during save) is still notified; post-save read error falls back with warning."""
+
+    layout, _sealbox, store, gate = env_setup
+    catalog_store = CredentialCatalogStore(resolve_catalog_db_path())
+
+    # 1. Link created right after Call 2 (during _save_catalog_credential) on an unlinked capture with setting OFF.
+    monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
+    real_save = credential_catalog._save_catalog_credential
+    raced = {"done": False}
+
+    def save_then_create_link(*args: Any, **kwargs: Any):
+        result = real_save(*args, **kwargs)
+        if not raced["done"]:
+            raced["done"] = True
+            store_account_link(
+                store,
+                "http:github",
+                "f5_commit_race_key",
+                owner_id=PERSON_ID,
+                ensure_catalog_entry=False,
+            )
+        return result
+
+    monkeypatch.setattr(credential_catalog, "_save_catalog_credential", save_then_create_link)
+    real_create_notice = store.create_notice_if_absent
+    monkeypatch.setattr(
+        store,
+        "create_notice_if_absent",
+        lambda _notice: (_ for _ in ()).throw(RuntimeError("inbox busy during race")),
+    )
+    src1 = layout.person_dir(PERSON_ID) / "scratch" / "f5_race.txt"
+    src1.write_text("f5-race-secret", encoding="utf-8")
+    res_race = capture_file_credential(
+        _valid_params(
+            path="scratch/f5_race.txt",
+            credential_key="f5_commit_race_key",
+            display_name="Commit Race Token",
+            field_name="token",
+            now=BASE_NOW,
+        ),
+        context=_person_context(agent_type="ResearchAgent"),
+        access_gate=gate,
+        now=BASE_NOW,
+    )
+    monkeypatch.setattr(credential_catalog, "_save_catalog_credential", real_save)
+    assert raced["done"] is True
+    assert res_race.status == "success", res_race.error
+    assert res_race.content["linked_tools"] == ["http:github"]
+    assert res_race.content["notice_sent"] is False
+    assert res_race.content["notice_status"] == NOTICE_STATUS_FAILED
+    # Because post-save read discovered the new link and immediate delivery failed, it was queued for janitor retry!
+    pending = catalog_store.list_pending_capture_notices()
+    assert len(pending) == 1
+    assert pending[0].credential_key == "f5_commit_race_key"
+
+    monkeypatch.setattr(store, "create_notice_if_absent", real_create_notice)
+    retried = retry_pending_capture_notices(gate)
+    assert retried.sent == 1
+    assert catalog_store.list_pending_capture_notices() == []
+    notices = _person_notices(store)
+    assert len(notices) == 1
+    assert "saved a linked temporary credential" in notices[0].title
+    assert "/link http:github" in notices[0].summary
+
+    # 2. Post-save list_links raises after commit: never refuses, logs warning, keeps pre-save linked_tools and notice.
+    real_list_links = store.list_links
+    calls = {"count": 0}
+
+    def fail_on_third_list_links(*args: Any, **kwargs: Any):
+        calls["count"] += 1
+        if calls["count"] == 3:
+            raise RuntimeError("transient read error after commit")
+        return real_list_links(*args, **kwargs)
+
+    monkeypatch.setattr(store, "list_links", fail_on_third_list_links)
+    src2 = layout.person_dir(PERSON_ID) / "scratch" / "f5_post_err.txt"
+    src2.write_text("f5-post-err-secret", encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        res_post_err = capture_file_credential(
+            _valid_params(
+                path="scratch/f5_post_err.txt",
+                credential_key="f5_commit_race_key",
+                display_name="Commit Race Token",
+                field_name="token",
+                now=BASE_NOW + timedelta(minutes=10),
+            ),
+            context=_person_context(agent_type="ResearchAgent"),
+            access_gate=gate,
+            now=BASE_NOW + timedelta(minutes=10),
+        )
+    monkeypatch.setattr(store, "list_links", real_list_links)
+    assert calls["count"] == 3
+    assert res_post_err.status == "success", res_post_err.error
+    assert res_post_err.content["replaced"] is True
+    assert res_post_err.content["linked_tools"] == ["http:github"]
+    assert res_post_err.content["notice_sent"] is True
+    assert res_post_err.content["notice_status"] == NOTICE_STATUS_SENT
+    assert catalog_store.list_pending_capture_notices() == []
+    assert "event=credential_capture_post_save_links_check_failed" in caplog.text
+    assert "error=RuntimeError" in caplog.text
+    assert len(_person_notices(store)) == 2
+    assert "replaced a linked temporary credential" in _person_notices(store)[0].title

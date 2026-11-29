@@ -29,6 +29,15 @@ from assistant_gateway.application.website_application import (
 from mcp_control.hosting import start_failure_sentence
 
 LOGGER = logging.getLogger(__name__)
+# One reply for both refusals that raise PermissionError in the schedule branch: the
+# route names no active person (manager_principal), or the chat's conversation belongs
+# to another person (the session service's owner check). The warning log keeps which.
+SCHEDULE_CONTROL_UNVERIFIED_TEXT = (
+    "Schedules cannot be listed or changed here. Either this chat is not linked to an "
+    "active person on this team (ask an administrator to link this chat account to your "
+    "person), or this conversation belongs to another person (use your own chat). You can "
+    "also manage your schedules in Web Chat. Nothing was changed."
+)
 STOP_USAGE = (
     "Usage: /stop, /stop task <task_id>, /stop conversation, "
     "/stop session, /stop all, or /stop objective <objective_id>"
@@ -350,6 +359,22 @@ class GatewayManagerControlCommandService:
                 return await self._execute_schedule_control(request, schedule_selection)
             except (ScheduleControlRefused, TeamCommandRefused, TeamServicesUnavailable) as error:
                 return ManagerControlCommandResult(session_key=request.current_session_key, text=str(error))
+            except PermissionError as error:
+                # The route names no active person for this team, or the chat's session
+                # belongs to another person: nothing was sent to the manager. The reply
+                # names both causes; the log line carries the actual reason.
+                LOGGER.warning(
+                    "Schedule control refused for an unverified chat. event=schedule_control_refused_unverified "
+                    "channel_name=%s user_id=%s chat_id=%s reason=%s",
+                    request.actor.channel_name,
+                    request.actor.user_id,
+                    request.actor.chat_id,
+                    error,
+                )
+                return ManagerControlCommandResult(
+                    session_key=request.current_session_key,
+                    text=SCHEDULE_CONTROL_UNVERIFIED_TEXT,
+                )
         selection = _parse_runtime_control(command)
         if isinstance(selection, str):
             return ManagerControlCommandResult(
@@ -567,6 +592,7 @@ class GatewayManagerControlCommandService:
         method: Any = getattr(self._schedules, selection.action)
         kwargs: dict[str, Any] = {
             "session_key": request.current_session_key,
+            "route": route,
             # The digest the manager's store checks (one shared function).
             "expected_record_digest": self._schedules.listing_digest(schedule),
         }

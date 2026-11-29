@@ -15,9 +15,16 @@ why removing secrets from the child's environment is not the only safeguard.
 Usage: code_sandbox_exec.py <policy-json> <command> [args...]
 
 ``policy-json`` holds ``read`` (read and execute), ``write`` (full access),
-and ``device`` (read/write existing device files) path lists, and ``network``:
+and ``device`` (read/write existing device files) path lists, ``network``:
 when false, TCP connect and bind are denied (Landlock ABI 4 and later; the
-launcher refuses to start such a command on an older kernel). Every rule path
+launcher refuses to start such a command on an older kernel), and optional
+``block_sockets``: when true (used by ``run_tool_script``), also installs a
+Linux seccomp-bpf filter that denies ``socket``, ``socketpair``, and
+``io_uring_setup`` (blocking UDP, TCP, raw, and other sockets even through
+``ctypes``) as well as non-native syscall ABIs and, on x86_64, every x32-ABI
+call (x32 calls carry the native audit arch with bit ``0x40000000`` set in the
+call number, so they would otherwise slip past the per-call checks; libseccomp
+and Docker's default profile deny them the same way). Every rule path
 is walked from ``/`` one component at a time with ``O_PATH | O_CLOEXEC |
 O_NOFOLLOW`` and checked with ``fstat``: missing paths are skipped, and any
 symbolic link (final or intermediate) is refused with status 126 before the
@@ -34,6 +41,8 @@ import ctypes
 import errno
 import json
 import os
+import platform
+import socket
 import stat
 import struct
 import sys
@@ -45,7 +54,36 @@ _SYS_LANDLOCK_ADD_RULE = 445
 _SYS_LANDLOCK_RESTRICT_SELF = 446
 _LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
 _LANDLOCK_RULE_PATH_BENEATH = 1
+_PR_SET_SECCOMP = 22
 _PR_SET_NO_NEW_PRIVS = 38
+_SECCOMP_MODE_FILTER = 2
+
+# Linux seccomp-bpf constants (identical on x86_64 and aarch64).
+_BPF_LD = 0x00
+_BPF_W = 0x00
+_BPF_ABS = 0x20
+_BPF_JMP = 0x05
+_BPF_JEQ = 0x10
+_BPF_JGE = 0x30
+_BPF_K = 0x00
+_BPF_RET = 0x06
+_SECCOMP_RET_ALLOW = 0x7FFF0000
+_SECCOMP_RET_ERRNO = 0x00050000
+# Offsets inside struct seccomp_data { int nr; __u32 arch; __u64 ip; __u64 args[6]; }.
+_SECCOMP_DATA_NR_OFFSET = 0
+_SECCOMP_DATA_ARCH_OFFSET = 4
+# x32-ABI calls on x86_64 share AUDIT_ARCH_X86_64 and set this bit in the call number.
+X32_SYSCALL_BIT = 0x40000000
+# (AUDIT_ARCH_*, (__NR_socket, __NR_socketpair, __NR_io_uring_setup), has an x32 ABI) per 64-bit Linux arch.
+_X86_64_SOCKET_BLOCK = (0xC000003E, (41, 53, 425), True)
+_AARCH64_SOCKET_BLOCK = (0xC00000B7, (198, 199, 425), False)
+_SOCKET_BLOCK_ARCH: dict[str, tuple[int, tuple[int, ...], bool]] = {
+    "x86_64": _X86_64_SOCKET_BLOCK,
+    "amd64": _X86_64_SOCKET_BLOCK,
+    "aarch64": _AARCH64_SOCKET_BLOCK,
+    "arm64": _AARCH64_SOCKET_BLOCK,
+}
+CHECK_SOCKET_BLOCK_ARG = "--check-socket-block"
 
 _EXECUTE = 1 << 0
 _WRITE_FILE = 1 << 1
@@ -245,6 +283,91 @@ def _add_rule(libc: ctypes.CDLL, ruleset_fd: int, path: str, rights: int) -> Non
         os.close(path_fd)
 
 
+def _bpf_stmt(code: int, k: int, jt: int = 0, jf: int = 0) -> bytes:
+    return struct.pack("<HBBI", code, jt, jf, k)
+
+
+def _socket_block_spec() -> tuple[int, tuple[int, ...], bool]:
+    arch = platform.machine().lower()
+    spec = _SOCKET_BLOCK_ARCH.get(arch)
+    if spec is None:
+        _fail(f"seccomp socket filter is unsupported on architecture {arch!r}")
+    return spec
+
+
+def _socket_block_bpf() -> bytes:
+    """Seccomp-BPF program returning EPERM for non-native ABIs, x32 calls, socket, socketpair, and io_uring_setup.
+
+    Layout: load arch; wrong arch -> deny; load nr; each check jumps to deny on
+    a match; otherwise allow. Jump offsets count from the next instruction, so
+    they are computed from the number of checks rather than written by hand.
+    """
+
+    audit_arch, denied_numbers, has_x32 = _socket_block_spec()
+    # (jump op, constant) pairs; any match denies.
+    checks = [(_BPF_JGE, X32_SYSCALL_BIT)] if has_x32 else []
+    checks += [(_BPF_JEQ, nr) for nr in denied_numbers]
+    count = len(checks)
+    deny = _SECCOMP_RET_ERRNO | errno.EPERM
+    return b"".join(
+        (
+            # Reject any non-native syscall ABI (e.g. 32-bit int 0x80 on x86_64).
+            _bpf_stmt(_BPF_LD | _BPF_W | _BPF_ABS, _SECCOMP_DATA_ARCH_OFFSET),
+            _bpf_stmt(_BPF_JMP | _BPF_JEQ | _BPF_K, audit_arch, 0, count + 2),
+            # Load the call number; deny x32 calls, socket creation and io_uring_setup.
+            _bpf_stmt(_BPF_LD | _BPF_W | _BPF_ABS, _SECCOMP_DATA_NR_OFFSET),
+            *(_bpf_stmt(_BPF_JMP | op | _BPF_K, k, count - index, 0) for index, (op, k) in enumerate(checks)),
+            _bpf_stmt(_BPF_RET | _BPF_K, _SECCOMP_RET_ALLOW),
+            _bpf_stmt(_BPF_RET | _BPF_K, deny),
+        )
+    )
+
+
+def _apply_socket_block(libc: ctypes.CDLL) -> None:
+    """Install the seccomp-bpf socket filter (fails closed with status 126 on any error)."""
+
+    if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        _fail(f"could not set no_new_privs for socket filter (errno {ctypes.get_errno()})")
+    prog = _socket_block_bpf()
+    prog_buf = ctypes.create_string_buffer(prog, len(prog))
+    fprog = struct.pack("@HP", len(prog) // 8, ctypes.addressof(prog_buf))
+    fprog_buf = ctypes.create_string_buffer(fprog, len(fprog))
+    if libc.prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, fprog_buf, 0, 0) != 0:
+        _fail(f"could not apply seccomp socket filter (errno {ctypes.get_errno()})")
+
+
+def _check_socket_block(libc: ctypes.CDLL) -> None:
+    """Self-test mode: install the seccomp socket filter and verify UDP sockets are refused.
+
+    A native ``socket`` call must fail with EPERM. On x86_64 the x32 form of the
+    same call must fail too: EPERM from the filter, or ENOSYS where the kernel
+    has x32 turned off (both mean no socket was made).
+    """
+
+    _, denied_numbers, has_x32 = _socket_block_spec()
+    _apply_socket_block(libc)
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError as exc:
+        if exc.errno != errno.EPERM:
+            _fail(f"seccomp socket filter returned unexpected errno {exc.errno}")
+    else:
+        sock.close()
+        _fail("seccomp socket filter did not reject AF_INET UDP socket")
+    if has_x32:
+        _check_x32_socket_refused(libc, X32_SYSCALL_BIT | denied_numbers[0])
+
+
+def _check_x32_socket_refused(libc: ctypes.CDLL, x32_socket_nr: int) -> None:
+    fd = libc.syscall(ctypes.c_long(x32_socket_nr), socket.AF_INET, socket.SOCK_DGRAM, 0)
+    if fd >= 0:
+        os.close(fd)
+        _fail("seccomp socket filter did not reject the x32 AF_INET UDP socket call")
+    err = ctypes.get_errno()
+    if err not in (errno.EPERM, errno.ENOSYS):
+        _fail(f"seccomp socket filter returned unexpected errno {err} for the x32 socket call")
+
+
 def _restrict_self(libc: ctypes.CDLL, ruleset_fd: int) -> None:
     if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
         _fail(f"could not set no_new_privs (errno {ctypes.get_errno()})")
@@ -254,6 +377,9 @@ def _restrict_self(libc: ctypes.CDLL, ruleset_fd: int) -> None:
 
 
 def _main(argv: list[str]) -> None:
+    if len(argv) == 2 and argv[1] == CHECK_SOCKET_BLOCK_ARG:
+        _check_socket_block(ctypes.CDLL(None, use_errno=True))
+        return
     if len(argv) < 3:
         _fail("usage: code_sandbox_exec.py <policy-json> <command> [args...]")
     try:
@@ -266,6 +392,8 @@ def _main(argv: list[str]) -> None:
     for path, rights in _policy_grants(policy, handled):
         _add_rule(libc, ruleset_fd, path, rights & handled)
     _restrict_self(libc, ruleset_fd)
+    if policy.get("block_sockets"):
+        _apply_socket_block(libc)
     try:
         os.execvp(command[0], command)
     except OSError as exc:

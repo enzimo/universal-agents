@@ -1,6 +1,8 @@
 ---
 name: secure-credential-workflows
 description: Use for credentialed tools, secure_cli, credential catalog work, password-manager storage, account links, brokered auth, secure HTTP requests, OpenShell credential leases, signup flows, or GitHub/Google/Bitwarden/Home Assistant credential workflows.
+metadata:
+  ua-tools: fn:access_workflows fn:access_proposals
 ---
 
 # Secure Credential Workflows
@@ -13,8 +15,7 @@ or catalog-managed tokens.
 For a goal that also needs tool access or subsequent work, first map the complete
 flow with `submit_access_workflow` as described in `runtime-operations-workflows`.
 Access workflows (`fn:access_workflows`) and `propose_access_change`
-(`fn:access_proposals`) load on request: load them with
-`use_tools(tool_ids=['fn:access_workflows', 'fn:access_proposals'])` first.
+(`fn:access_proposals`) are made available when you activate this skill: with full tool definitions they are loaded, and with a tool index you call their functions through `call_tool`; the activation result says which.
 Keep account links and later reviews on that workflow. Reuse an existing account
 link; a later setup timeout does not justify linking the account again.
 
@@ -328,7 +329,7 @@ When a workflow needs a new named credential:
   person's secure form), only values of existing non-secret metadata fields may
   change, and every existing secret field either stays untouched (omit it from
   the request, or in `credential.register_existing_source` pass its exact
-  current env or password-manager reference) or, in `credential.collect` only,
+  current password-manager reference) or, in `credential.collect` only,
   rotates to a store-generated value (`value_source="store_generated_secret"`)
   on its existing stored record. You cannot rotate a field registered from an
   existing source; when rotating a username-and-password record, send the
@@ -374,9 +375,18 @@ When a workflow needs a new named credential:
     credential does not link it to a tool; when a tool needs it, TeamArchitect
     requests an account link afterwards (see Tool Setup). After a successful
     save, the broker deletes the source file (check `source_file_deleted` and
-    `source_file_status`) and sends the person one Inbox notice unless the
-    operator turned it off (check `notice_status`: `sent`, `off`, or `failed`
-    beside `notice_sent`).
+    `source_file_status`), reports `replaced` (whether an earlier agent capture
+    was replaced) and `linked_tools` (sorted tool ids whose active personal
+    account links now use the stored value), and sends the person one Inbox
+    notice — always when `linked_tools` is non-empty (even if
+    `notify_on_agent_capture` is `false`; if immediate delivery fails, the
+    maintenance janitor retries it automatically without duplicating it), and
+    otherwise unless the operator turned routine capture notices off (check
+    `notice_status`: `sent`, `off`, or `failed` beside `notice_sent`). If
+    `field_name` does not cover every injection field read by active personal
+    account links using `credential_key`, the broker refuses before writing
+    with `capture_linked_field_mismatch` (re-run with the required `field_name`
+    or pick a different `credential_key`).
   - **Checking the post-capture file state and timeouts**:
     - If `credential.capture_file` or `credential.collect` returns
       `outcome_unknown` (for example after a client timeout or connection drop),
@@ -396,9 +406,13 @@ When a workflow needs a new named credential:
       secret file you wrote with the file tool so it does not linger in
       `scratch/`. Treat `capture_access_gate_required` as a broker fault to
       stop and report; treat `capture_folder_check_unavailable` as a transient
-      check error worth one retry. Tell the person in plain language that the
-      temporary credential was saved and when it will be deleted, without
-      repeating any secret or machine error code.
+      check error worth one retry before reporting; treat
+      `capture_links_check_unavailable` as either a transient access-store error
+      or a missing broker access store — retry at most once, and if it fails
+      again stop and report it as a broker fault. Tell the person in plain
+      language that the temporary credential was saved (or replaced), when it
+      will be deleted, and — when `linked_tools` is non-empty — which tools now
+      use the new value, without repeating any secret or machine error code.
 
 ## Updating Or Repairing Credentials
 
@@ -411,16 +425,25 @@ When a workflow needs a new named credential:
   reuse that key.
 - Do not invent a new credential key unless the user asks for a separate
   credential.
-- Bootstrap credentials already supplied through `team.env`, a broker env file,
-  or Docker secrets should be registered by user-named env var with
-  `credential_catalog.credential.register_existing_source`; do not scan env
-  vars or ask the user to paste the secret.
+- `credential_catalog.credential.register_existing_source` registers only
+  existing password-manager items (Bitwarden, 1Password, KeePass or Vault). It
+  refuses environment variables, `*_FILE` pointers and `team.env`
+  (`credential_env_source_unsupported`): never ask the broker to read a
+  catalog credential from an environment variable or a Docker secret, and do
+  not scan env vars or ask the person to paste the secret. Ask the person to
+  enter it through the secure form instead.
+- Older catalog entries that still name an environment variable no longer
+  resolve (`credential_env_source_removed`). Ask the person to enter the
+  credential again through the secure form with the same `credential_key`, or
+  to link the account with `/link`. An entry whose only references are
+  environment variables or Sealbox records can also be removed through the
+  deletion form; one that also names an external password-manager item cannot,
+  so re-entering it is the repair.
 - Direct agent saves (`credential.collect` and
   `credential.register_existing_source`) cannot add, remove, or reclassify
   fields, change stored source references, or drop Sealbox records on an
   existing catalog key (for example adding a field, changing a secret field's
-  source, or moving a Sealbox-backed key to an environment variable or another
-  record). To update existing non-secret metadata without rotating secrets,
+  source, or moving a Sealbox-backed key to another record). To update existing non-secret metadata without rotating secrets,
   omit the existing secret fields from the request so they stay untouched; to
   rotate a secret field, pass `value_source="store_generated_secret"` in
   `credential.collect`. Any other layout or source change is refused before
@@ -635,8 +658,13 @@ raw credential in any field.
   may come first) and pass short flags separately. Local files (`drive upload`,
   `--attach`, `--body-file`, `--out`, `--out-dir`, `@file` JSON) must be in this
   task's folders: the person's folder (relative paths start there) or the
-  shared `team/` and `agents/` folders. The broker copies them through a private
-  folder, so links to other places are refused; outputs appear at the path you
+  shared `team/` and `agents/` folders. They obey the same file access as your
+  file tools: a blocked file or a folder you or your person may not use is
+  refused with `access_denied` before the command runs; follow the reply's
+  next step rather than trying the same file another way. Credential files
+  (`.env`, `team.env`, `.ssh` keys, `.pem` files) are always refused with
+  `sensitive_path_denied`; never rename or copy one to get past this. The broker copies
+  them through a private folder, so links to other places are refused; outputs appear at the path you
   gave, listed in `local_files_written`. It refuses auth, credential, config,
   service-account, impersonation, verbose, self-update, local server, hook and
   whole-folder commands (`drive changes poll/serve`, `drive sync`,
@@ -703,23 +731,29 @@ raw credential in any field.
     `display_name`, `purpose`, `expires_at` 5 minutes to 90 days ahead;
     optional `field_name`, default `secret`), deletes the source file after
     commit (reporting `source_file_deleted`, `source_file_status`,
-    `source_file_changed_after_read`, and `source_file_already_gone`), and
-    reports `notice_status` (`sent`, `off`, or `failed`). See Temporary
-    Credentials above; report `capture_access_gate_required` as a broker fault
-    and retry `capture_folder_check_unavailable` at most once.
+    `source_file_changed_after_read`, and `source_file_already_gone`), reports
+    `replaced` and `linked_tools` (tell the person which tools now use the new
+    value when `linked_tools` is non-empty), and reports `notice_status`
+    (`sent`, `off`, or `failed`). See Temporary Credentials above; fix
+    `capture_linked_field_mismatch` by passing the linked tool's `field_name`
+    (or using a different `credential_key`), report
+    `capture_access_gate_required` as a broker fault, and retry
+    `capture_folder_check_unavailable` or `capture_links_check_unavailable` at
+    most once before reporting a broker fault.
   - New instances default to `write_source="sealbox"`: username/password fields
     become Sealbox credential records, custom secret fields become Sealbox
     secrets, and the catalog retains only source refs.
-  - `credential.register_existing_source` maps a new catalog key's `field_name`
-    to an existing env or password-manager (`item_id` or `item_name` and
-    `field_ref`) source (refusing `sealbox_key`, every Sealbox source, and any
-    password-manager item another catalog key uses). A spaced manager
+  - `credential.register_existing_source` maps a catalog key's `field_name`
+    to an existing password-manager source (`item_id` or `item_name` and
+    `field_ref`), refusing environment variables and `team.env`
+    (`credential_env_source_unsupported`), `sealbox_key`, every Sealbox source,
+    and any password-manager item another catalog key uses. A spaced manager
     item name such as `team-nats-agents :: default :: home_assistant` is valid
     as `item_name`, but do not reuse it as the catalog key. `::` is valid
     inside a catalog key; ` :: ` with spaces is not. Over an existing key, only
     existing non-secret metadata may change (omit existing secret fields to
-    keep them untouched, or repeat their exact existing env or
-    password-manager references).
+    keep them untouched, or repeat their exact existing password-manager
+    references).
   - `credential.collect` and `credential.register_existing_source` refuse with
     `credential_replacement_form_only` if saving over an existing key would
     add, remove, or reclassify fields, change a secret's stored source

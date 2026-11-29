@@ -133,7 +133,8 @@ class SettingsSection:
     # 17: agent.max_wait_minutes_without_approval and agent.max_wait_minutes_with_approval joined it, and
     # agent.schedule_workers.lease_loss_wait_timeout_seconds's description names timed waits and the contract drain.
     # 18: security_layer.credential_catalog.notify_on_agent_capture joined it.
-    schema_version: ClassVar[int] = 18
+    # 19: agent.tool_presentation (how tools are shown to the model) joined it.
+    schema_version: ClassVar[int] = 19
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -832,10 +833,12 @@ __all__ = [
 # location ``("agent",)`` and refuses every carried ``agent.*`` setting together.
 # V18 added security_layer.credential_catalog.notify_on_agent_capture; an older export has none,
 # so the new instance takes its default (true) and the same step reads version 17.
+# V19 added agent.tool_presentation; an older export has none, so the new instance takes the
+# current default and the same step reads version 18.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 18 reads them: retired settings dropped, a replica count as a whole number."""
+    """An older export's records as version 19 reads them: retired settings dropped, a replica count as a whole number."""
 
     retired = {RETIRED_PRESENCE_SETTING, RETIRED_CONCURRENCY_SETTING}
     upgraded: SectionRecords = []
@@ -849,6 +852,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17):
+for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

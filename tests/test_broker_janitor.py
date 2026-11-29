@@ -1457,3 +1457,103 @@ def test_c34_janitor_pending_dropped_retry_isolates_unreadable_owner_catalog(
         and f"owner_id={TEAM_SCOPE.owner_id}" in rec.getMessage()
         for rec in caplog.records
     )
+
+
+def test_janitor_retries_pending_capture_notices_idempotently_and_isolates_corrupt_rows(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F1: janitor delivers owed linked-capture notices, skips other teams, isolates bad rows, and never duplicates."""
+
+    from custom_messages.contracts.access_v2 import AccessNoticeV1
+    from secure_tool_broker.credential_catalog_store import PendingCaptureNotice
+
+    gate, access_store = _make_gate(tmp_path)
+    store = CredentialCatalogStore(resolve_catalog_db_path())
+
+    healthy_notice = AccessNoticeV1(
+        notice_id="credential_captured_healthy001",
+        team_id=TEAM_ID,
+        kind=AccessNoticeKind.CREDENTIAL_CAPTURED,
+        recipient_person_id=PERSON_ID,
+        recipient_roles=(),
+        title="ResearchAgent replaced a linked temporary credential: Demo Token",
+        summary="ResearchAgent replaced Demo Token for Demo API.",
+        created_at_utc=NOW,
+    )
+    already_sent_notice = AccessNoticeV1(
+        notice_id="credential_captured_already002",
+        team_id=TEAM_ID,
+        kind=AccessNoticeKind.CREDENTIAL_CAPTURED,
+        recipient_person_id=PERSON_ID,
+        recipient_roles=(),
+        title="ResearchAgent replaced a linked temporary credential: Already Delivered",
+        summary="Already recorded in access_notices before marker clear.",
+        created_at_utc=NOW,
+    )
+    assert access_store.create_notice_if_absent(already_sent_notice) is True
+
+    store.put_pending_capture_notice(
+        PendingCaptureNotice(
+            notice_id=healthy_notice.notice_id,
+            team_id=TEAM_ID,
+            scope_kind="user",
+            owner_id=PERSON_ID,
+            credential_key="demo_token",
+            notice_json=healthy_notice.model_dump_json(),
+            created_at=NOW.isoformat().replace("+00:00", "Z"),
+        )
+    )
+    store.put_pending_capture_notice(
+        PendingCaptureNotice(
+            notice_id=already_sent_notice.notice_id,
+            team_id=TEAM_ID,
+            scope_kind="user",
+            owner_id=PERSON_ID,
+            credential_key="already_token",
+            notice_json=already_sent_notice.model_dump_json(),
+            created_at=NOW.isoformat().replace("+00:00", "Z"),
+        )
+    )
+    store.put_pending_capture_notice(
+        PendingCaptureNotice(
+            notice_id="credential_captured_corrupt003",
+            team_id=TEAM_ID,
+            scope_kind="user",
+            owner_id=PERSON_ID,
+            credential_key="corrupt_token",
+            notice_json="{not valid json",
+            created_at=NOW.isoformat().replace("+00:00", "Z"),
+        )
+    )
+    store.put_pending_capture_notice(
+        PendingCaptureNotice(
+            notice_id="credential_captured_other_team004",
+            team_id="other-team",
+            scope_kind="user",
+            owner_id=OTHER_PERSON_ID,
+            credential_key="other_token",
+            notice_json=healthy_notice.model_copy(
+                update={"notice_id": "credential_captured_other_team004", "team_id": "other-team"}
+            ).model_dump_json(),
+            created_at=NOW.isoformat().replace("+00:00", "Z"),
+        )
+    )
+
+    with caplog.at_level("WARNING", logger="secure_tool_broker.janitor"):
+        report = janitor.clean_expired_credentials(gate, now=NOW)
+
+    assert report.capture_notices_sent == 1
+    assert report.capture_notices_failed == 1
+    notices = [n for n, _read in access_store.notices_for(TEAM_ID, person_id=PERSON_ID, roles=())]
+    assert sorted(n.notice_id for n in notices) == [
+        "credential_captured_already002",
+        "credential_captured_healthy001",
+    ]
+    remaining_ids = [entry.notice_id for entry in store.list_pending_capture_notices()]
+    assert remaining_ids == [
+        "credential_captured_corrupt003",
+        "credential_captured_other_team004",
+    ]
+    assert "event=broker_janitor_pending_capture_notice_failed" in caplog.text
+    assert "notice_id=credential_captured_corrupt003" in caplog.text

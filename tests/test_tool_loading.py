@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 import pytest
 from strands.tools.registry import ToolRegistry
+from strands.types.tools import ToolContext
 
 from access_catalog.catalog import load_catalog
 from access_catalog.tool_functions import functions_of_tools
@@ -60,7 +61,7 @@ def objectives_functions() -> set[str]:
 def lead_agent(storage, tmp_path: Path, *, enabled: bool = True):
     agent = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True, enabled=enabled)
     agent.tools = list(ALL_PROVIDER_TOOLS)
-    agent.tool_filter = {}
+    agent.tool_filter = {"tool_presentation": "full_definitions"}
     agent.default_tools = ()
     agent.model_provider, agent.model_id = "litellm", "openai/gpt-6-luna"
     agent.model_capabilities = {}
@@ -96,7 +97,12 @@ def test_every_group_that_loads_on_request_is_a_function_tool_and_kept_functions
         assert tool_id in CATALOG.tools and tool_id.startswith("fn:"), tool_id
         assert kept <= functions_of_tools(CATALOG, {tool_id}), tool_id
     loading = CATALOG.tools["fn:tool_loading"]
-    assert "agent_runtime" in loading.tool_sets and {o.name for o in loading.operations} == {"find_tools", "use_tools"}
+    assert "agent_runtime" in loading.tool_sets and {o.name for o in loading.operations} == {
+        "find_tools",
+        "describe_tools",
+        "use_tools",
+        "call_tool",
+    }
     assert "fn:schedule_runs" not in CATALOG.on_request, "scheduled runs must record themselves"
 
 
@@ -181,7 +187,8 @@ def test_use_tools_on_a_group_always_shown_says_it_is_in_the_list_and_find_tools
     assert memory["functions"] == ["memory", "resolve_memory_review_job", "topic_tags"]
     assert "call their functions directly" in answer["message"]
     assert found[0]["tool_id"] == "fn:memory" and found[0]["in_your_tool_list"] is True
-    assert json.loads(tool_loading.find_tools(query="no-such-word-anywhere"))["tools"] == []
+    # Words are compared one by one now (custom_tools.tool_search), so the query uses no real word.
+    assert json.loads(tool_loading.find_tools(query="zyxwv-qqqqj"))["tools"] == []
 
 
 def test_use_tools_refuses_what_does_not_load_on_request_or_is_not_held(storage, tmp_path) -> None:
@@ -427,7 +434,7 @@ def test_a_shown_group_reports_only_the_functions_the_agent_can_be_shown(storage
     agent = lead_agent(storage, tmp_path, enabled=False)
     agent.default_tools = (OBJECTIVES,)
     agent.tools = [t for t in agent.tools if tool_name(t) != "list_objectives"]
-    agent.tool_filter = {"tool_blocklist": ["create_objective"]}
+    agent.tool_filter = {"tool_presentation": "full_definitions", "tool_blocklist": ["create_objective"]}
     registry, hook = model_view(agent)
 
     [result] = use(OBJECTIVES)["tools"]
@@ -480,6 +487,7 @@ def test_a_real_team_lead_loads_objectives_and_its_next_request_carries_them(tmp
     config.update({
         "team_id": "team_real", "is_team_lead": True, "named_agent_type": "TeamArchitect",
         "authorization_config": {"enabled": False},
+        "tool_presentation": "full_definitions",
         "task_history_db_path": str(tmp_path / "t.db"), "storage_sqlite_path": str(tmp_path / "t.db"),
         "instance_root": str(tmp_path / "instance"),
     })
@@ -577,6 +585,7 @@ def test_a_real_team_lead_calling_a_function_it_has_not_loaded_runs_it(tmp_path,
     config.update({
         "team_id": "team_real", "is_team_lead": True, "named_agent_type": "TeamArchitect",
         "authorization_config": {"enabled": False},
+        "tool_presentation": "full_definitions",
         "task_history_db_path": str(tmp_path / "t.db"), "storage_sqlite_path": str(tmp_path / "t.db"),
         "instance_root": str(tmp_path / "instance"),
     })
@@ -642,3 +651,318 @@ def test_the_call_hook_does_not_load_a_group_that_is_shown(storage, tmp_path) ->
     OnRequestToolHook(agent, main_parts(agent)).before_tool_call(event)
 
     assert event.selected_tool is None and loaded_tools(agent).loaded() == frozenset()
+
+
+# -- A6 + C03 + C09: direct index calls (cap-free, no group load, concurrent, auth-off, sig hint, interrupt) --
+
+
+def test_direct_index_call_runs_when_cap_is_full_without_loading_group(storage, tmp_path, caplog) -> None:
+    import logging
+    from strands import Agent
+    from strands.hooks import BeforeToolCallEvent
+    from custom_agents.access_runtime import AccessDecisionHook
+    from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
+    from custom_agents.tool_calling import CallToolHook
+    from custom_agents.default_tools import builtin_tool_catalog
+    from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX_AND_SCRIPTS
+    from tests.test_call_tool import ScriptedStepsModel, _result_text, _tool_results_by_step
+
+    agent = lead_agent(storage, tmp_path)
+    agent.tool_filter = {"tool_presentation": TOOL_PRESENTATION_INDEX_AND_SCRIPTS}
+    agent.get_self_status = lambda info_type=None: SimpleNamespace(model_dump_json=lambda **_kw: '{"status": "ready"}')
+    registry, sync_hook = model_view(agent)
+    shown = next_model_call(sync_hook, registry)
+    # Fill max_tools_per_request completely so loading any group would exceed the cap.
+    cap(agent, len(shown))
+    assert "calculator" not in shown and "get_self_status" not in shown
+
+    decided: list[str] = []
+    original = AccessDecisionHook.before_tool_call
+
+    async def spy_access(self: AccessDecisionHook, event: BeforeToolCallEvent) -> None:
+        decided.append(str(event.tool_use.get("name")))
+        await original(self, event)
+
+    parts = main_parts(agent)
+    with patch.object(AccessDecisionHook, "before_tool_call", spy_access):
+        inner = Agent(
+            model=ScriptedStepsModel(
+                [
+                    [
+                        ("d-calc", "calculator", {"expression": "7*8"}),
+                        ("d-status", "get_self_status", {}),
+                        ("d-cfg", "get_runtime_configuration_context", {}),
+                    ]
+                ]
+            ),
+            tools=[],
+            callback_handler=None,
+            hooks=[
+                CallToolHook(agent),
+                OnRequestToolHook(agent, parts),
+                AccessDecisionHook(agent),
+            ],
+            tool_executor=ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
+        )
+        parts.agent = inner
+        agent._strands_agent = inner
+        with caplog.at_level(logging.INFO, logger="custom_agents.tool_loading"):
+            asyncio.run(inner.invoke_async("run directly"))
+
+    [step] = _tool_results_by_step(inner)
+    assert step["d-calc"]["status"] == "success" and "56" in _result_text(step["d-calc"])
+    assert step["d-status"]["status"] == "success"
+    assert step["d-cfg"]["status"] == "success"
+    assert set(decided) == {"calculator", "get_self_status", "get_runtime_configuration_context"}
+    assert parts.loaded.loaded() == frozenset(), "direct index calls must not load groups or consume cap slots"
+    assert "event=index_tool_direct_call" in caplog.text
+
+
+def test_full_definitions_concurrent_same_group_calls_both_get_selected_tool(storage, tmp_path) -> None:
+    # Live-r3 repro: two calls to the same unloaded group in one step before GrantToolSync runs.
+    agent = lead_agent(storage, tmp_path)
+    registry, hook = model_view(agent)
+    next_model_call(hook, registry)
+    tool_hook = OnRequestToolHook(agent, main_parts(agent))
+
+    first = SimpleNamespace(tool_use={"toolUseId": "c1", "name": "objectives"}, selected_tool=None, cancel_tool=False)
+    second = SimpleNamespace(tool_use={"toolUseId": "c2", "name": "create_objective"}, selected_tool=None, cancel_tool=False)
+    tool_hook.before_tool_call(first)
+    tool_hook.before_tool_call(second)
+
+    assert tool_name(first.selected_tool) == "objectives"
+    assert tool_name(second.selected_tool) == "create_objective"
+    assert OBJECTIVES in loaded_tools(agent).loaded()
+
+
+def test_c03_direct_index_call_auth_off_blocks_non_definition_and_error_appends_signature(storage, tmp_path) -> None:
+    from strands import Agent
+    from custom_agents.access_runtime import AccessDecisionHook
+    from custom_agents.tool_calling import CallToolHook
+    from custom_tools.tool_lookup import trusted_tools
+    from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX
+    from tests.test_call_tool import ScriptedStepsModel, _result_text, _tool_results_by_step
+
+    agent = lead_agent(storage, tmp_path, enabled=False)
+    agent.tool_filter = {"tool_presentation": TOOL_PRESENTATION_INDEX}
+    agent.tools = [trusted_tools()["calculator"]]
+    parts = main_parts(agent)
+    inner = Agent(
+        model=ScriptedStepsModel(
+            [
+                [
+                    ("d-bad-args", "calculator", {}),
+                    ("d-outside", "list_heartbeat_items", {}),
+                ]
+            ]
+        ),
+        tools=[],
+        callback_handler=None,
+        hooks=[
+            CallToolHook(agent),
+            OnRequestToolHook(agent, parts),
+            AccessDecisionHook(agent),
+        ],
+    )
+    parts.agent = inner
+    agent._strands_agent = inner
+    asyncio.run(inner.invoke_async("go"))
+
+    [step] = _tool_results_by_step(inner)
+    assert step["d-bad-args"]["status"] == "error"
+    assert "Full signature for calculator: calculator(" in _result_text(step["d-bad-args"])
+    assert step["d-outside"]["status"] == "error"
+    assert "Unknown tool: list_heartbeat_items" in _result_text(step["d-outside"])
+    assert parts.loaded.loaded() == frozenset()
+
+
+def test_c03_direct_index_call_pauses_and_resumes_once_without_loading_group(storage, tmp_path, monkeypatch) -> None:
+    from datetime import datetime, timezone
+    from strands import Agent, tool
+    from access_control.cedar import CedarAccessClient
+    from access_control.decisions import AccessService
+    from custom_agents.access_runtime import AccessDecisionHook
+    from custom_agents.tool_calling import CallToolHook
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        GrantLifetime,
+        GrantV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from custom_tools import tool_lookup
+    from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX
+    from tests.test_call_tool import OWNER, TEAM, ScriptedStepsModel, _make_ua_agent, _result_text, _tool_results_by_step
+
+    ran: list[str] = []
+
+    @tool(context=True)
+    def apply_change(tool_context: ToolContext) -> str:
+        """Apply a staged change once a person approves it."""
+        cid = tool_context.tool_use["toolUseId"]
+        ran.append(f"apply_change:{cid}:start")
+        answer = tool_context.interrupt("wait-direct-apply", reason={"why": "approval"})
+        ran.append(f"apply_change:{cid}:{answer}")
+        return "applied"
+
+    service = AccessService(
+        store=AccessRepository(storage),
+        catalog=CATALOG,
+        cedar=CedarAccessClient(binary=str(BINARY)),
+        team_id=TEAM,
+    )
+    ua = _make_ua_agent(storage, agent_type="WebResearchAgent", lead=False, mode=TOOL_PRESENTATION_INDEX)
+    try:
+        grant = service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:changes"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=ua.work_id,
+                uses_remaining=1,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=datetime.now(timezone.utc),
+            ),
+        )
+    finally:
+        service.cedar.close()
+
+    patched_tools = {**tool_lookup.trusted_tools(), "apply_change": apply_change}
+    monkeypatch.setattr(tool_lookup, "trusted_tools", lambda: patched_tools)
+    parts = SimpleNamespace(loaded=LoadedTools(), sync=None)
+    inner = Agent(
+        model=ScriptedStepsModel(
+            [
+                [("d-apply-1", "apply_change", {})],
+                [("d-apply-2", "apply_change", {})],
+            ]
+        ),
+        tools=[],
+        callback_handler=None,
+        hooks=[
+            CallToolHook(ua),
+            OnRequestToolHook(ua, parts),
+            AccessDecisionHook(ua),
+        ],
+    )
+    parts.agent = inner
+    ua._strands_parts = parts
+    ua._strands_agent = inner
+
+    paused = asyncio.run(inner.invoke_async("apply"))
+    assert paused.stop_reason == "interrupt"
+    assert AccessRepository(storage).get(grant.grant_id).uses_remaining == 0
+
+    [interrupt] = paused.interrupts
+    asyncio.run(inner.invoke_async([{"interruptResponse": {"interruptId": interrupt.id, "response": "approved"}}]))
+
+    assert ran == ["apply_change:d-apply-1:start", "apply_change:d-apply-1:start", "apply_change:d-apply-1:approved"]
+    step1, step2 = _tool_results_by_step(inner)
+    assert step1["d-apply-1"]["status"] == "success"
+    assert step2["d-apply-2"]["status"] == "error"
+    assert json.loads(_result_text(step2["d-apply-2"]))["status"] == "access_denied"
+    assert parts.loaded.loaded() == frozenset()
+
+
+def test_c09_direct_index_call_wait_pauses_resumes_once_and_records_wait_in_ledger(
+    storage, tmp_path, monkeypatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from strands import Agent
+    from custom_agents import timed_waits as timed_waits_rules
+    from custom_agents.access_runtime import AccessDecisionHook
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.timed_wait_runtime import stage_timed_wait
+    from custom_agents.timed_waits import (
+        TIMED_WAIT_KIND,
+        TIMED_WAIT_RESPONSE_KIND,
+        WAIT_TOOL_NAME,
+        WaitLedger,
+    )
+    from custom_agents.tool_calling import CallToolHook
+    from custom_messages.contracts.routing_v1 import GatewayContext
+    from runtime_settings.timed_waits import TimedWaitLimits
+    from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX_AND_SCRIPTS
+    from tests.broker_access_support import signed_task_token
+    from tests.test_call_tool import OWNER, TEAM, ScriptedStepsModel, _make_ua_agent, _result_text, _tool_results_by_step
+
+    base_time = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    now_box = [base_time]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+
+    mgr = TaskManager(storage_settings=storage)
+    mgr.set_owner_identity("agent-WebResearchAgent", "WebResearchAgent", TEAM, "WebResearchAgent")
+    signed = signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-direct-wait-1")
+    meta = MessageMeta(conversation_id="conv-direct-wait", gateway_context=GatewayContext(task_context=signed))
+    assert mgr.add_task(
+        Task(task_id="task-direct-wait-1", task_type=MessageMetaType.REQUEST, problem_statement="wait directly"),
+        MessageHeader(from_agent_id="gateway"),
+        meta,
+        owner_person_id=OWNER.person_id,
+    )
+
+    ua = _make_ua_agent(storage, agent_type="WebResearchAgent", lead=False, mode=TOOL_PRESENTATION_INDEX_AND_SCRIPTS)
+    ua.task_manager = mgr
+    ua.timed_wait_limits = TimedWaitLimits()
+    ua._scheduler_wake = SimpleNamespace(count=0, set=lambda: None)
+    bind_task("task-direct-wait-1")
+
+    parts = SimpleNamespace(loaded=LoadedTools(), sync=None)
+    inner = Agent(
+        model=ScriptedStepsModel([[("tu-direct-wait", "wait", {"minutes": 4, "reason": "wait for build"})]]),
+        tools=[],
+        callback_handler=None,
+        hooks=[CallToolHook(ua), OnRequestToolHook(ua, parts), AccessDecisionHook(ua)],
+    )
+    parts.agent = inner
+    ua._strands_parts = parts
+    ua._strands_agent = inner
+    assert "wait" not in inner.tool_registry.registry
+
+    paused = asyncio.run(inner.invoke_async("pause for build"))
+    assert paused.stop_reason == "interrupt"
+    [interrupt] = paused.interrupts
+    assert interrupt.name == TIMED_WAIT_KIND
+    assert interrupt.reason["tool"] == WAIT_TOOL_NAME
+    assert interrupt.reason["tool_use_id"] == "tu-direct-wait"
+
+    decision = asyncio.run(
+        stage_timed_wait(
+            ua,
+            task_id="task-direct-wait-1",
+            interrupt_id=interrupt.id,
+            reason=dict(interrupt.reason),
+            msg_meta=meta,
+        )
+    )
+    assert decision.action == "record"
+    ledger = WaitLedger.from_history(mgr.get_task_info("task-direct-wait-1"))
+    assert ledger.total_minutes == 4
+    entry = ledger.entry_for(interrupt.reason["call_id"])
+    assert entry is not None and entry.tool == WAIT_TOOL_NAME
+
+    now_box[0] = base_time + timedelta(minutes=4, seconds=6)
+    resumed = asyncio.run(
+        inner.invoke_async(
+            [
+                {
+                    "interruptResponse": {
+                        "interruptId": interrupt.id,
+                        "response": {"kind": TIMED_WAIT_RESPONSE_KIND, "interrupt_id": interrupt.id},
+                    }
+                }
+            ]
+        )
+    )
+    assert resumed.stop_reason == "end_turn"
+    [step] = _tool_results_by_step(inner)
+    payload = json.loads(_result_text(step["tu-direct-wait"]))
+    assert payload["status"] == "waited" and payload["minutes"] == 4
+    assert parts.loaded.loaded() == frozenset(), "direct index call to wait must not load fn:wait"

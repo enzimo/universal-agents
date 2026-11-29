@@ -31,7 +31,7 @@ X_APP = '{"client_id": "team-app", "client_secret": "team-app-secret-value"}'
 MODEL_KEY = "sk-team-model-key-value"
 BW_SESSION = "bitwarden-session-value"
 STORED_API_KEY = "team-api-key-kept-in-sealbox"
-ENV_API_KEY = "api-key-from-the-environment"
+EXTERNAL_API_KEY = "api-key-from-external-manager"
 
 
 class _FakeSealboxCli:
@@ -431,7 +431,7 @@ async def test_api_keys_kept_in_sealbox_move_with_the_transfer(tmp_path: Path, m
 @pytest.mark.parametrize(
     ("first_source", "reason"),
     [
-        ("env", "its value came from env, not this instance's store"),
+        ("bitwarden", "its value came from bitwarden, not this instance's store"),
         (None, "Credential field could not be resolved: mixed_api.api_key"),
     ],
     ids=["another source answers first", "the store has no value"],
@@ -441,6 +441,7 @@ def test_export_refuses_a_stored_field_it_cannot_read_from_the_store(
 ) -> None:
     """A stored field answered by another source, or by nothing, stops the export with the reason."""
 
+    from secure_tool_broker import credential_catalog
     from secure_tool_broker.credential_catalog import (
         CatalogCredential,
         CatalogCredentialField,
@@ -448,13 +449,30 @@ def test_export_refuses_a_stored_field_it_cannot_read_from_the_store(
         _save_catalog_credential,
     )
     from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from secure_tool_broker.credential_sources import get_credential_source
     from secure_tool_broker.credential_transfer import export_credentials
 
     _use_store(tmp_path, monkeypatch)
     _use_sealbox(_FakeSealboxCli(), monkeypatch)
-    monkeypatch.setenv("TRANSFER_TEST_API_KEY", ENV_API_KEY)
+    if first_source == "bitwarden":
+        class _FakeBitwarden:
+            name = "bitwarden"
+
+            def get_secret(self, _request):
+                return EXTERNAL_API_KEY
+
+        real_get_source = get_credential_source
+        monkeypatch.setattr(
+            credential_catalog,
+            "get_credential_source",
+            lambda name: _FakeBitwarden() if name == "bitwarden" else real_get_source(name),
+        )
     stored = CatalogSourceRef(source="sealbox", item_id="missing-item", item_name="missing-item", field_ref="value")
-    order = [CatalogSourceRef(source="env", env_var="TRANSFER_TEST_API_KEY"), stored] if first_source else [stored]
+    order = (
+        [CatalogSourceRef(source="bitwarden", item_id="ext-item", field_ref="password"), stored]
+        if first_source
+        else [stored]
+    )
     _save_catalog_credential(
         "mixed_api",
         CatalogCredential(
@@ -467,7 +485,7 @@ def test_export_refuses_a_stored_field_it_cannot_read_from_the_store(
     with pytest.raises(RuntimeError, match="Could not read the credential mixed_api field api_key") as raised:
         export_credentials(TEST_TEAM, [])
     assert reason in str(raised.value)
-    assert ENV_API_KEY not in str(raised.value)
+    assert EXTERNAL_API_KEY not in str(raised.value)
 
 
 def test_distinct_catalog_names_keep_distinct_imported_secrets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1675,3 +1693,117 @@ def test_c35_import_pending_dropped_refusal_inline_retry_and_form_queued_already
     assert kept.imported is False
     assert kept.reason == "already stored in this instance; kept the current credential"
     assert load_catalog(scope=scope).credentials["queued_target_key"].display_name == "Person Form Save"
+
+
+def test_import_warns_for_legacy_env_catalog_entries_and_imports_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Importing 0.9.x legacy env-backed catalog entries succeeds and logs the same warning as startup."""
+
+    import logging
+
+    from secure_tool_broker.credential_catalog import (
+        CatalogCredential,
+        CatalogCredentialField,
+        CatalogSourceRef,
+        ResolvedCredentialField,
+        resolve_secret_field,
+    )
+    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from secure_tool_broker.credential_transfer import (
+        CatalogEntryV1,
+        CredentialOwnerV1,
+        import_credentials,
+    )
+    from secure_tools.providers import ToolResult
+
+    _use_store(tmp_path, monkeypatch)
+    _use_sealbox(_FakeSealboxCli(), monkeypatch)
+    canary_secret = "TRANSFER-ENV-CANARY-NEVER-LOGGED"
+    monkeypatch.setenv("OLD_TRANSFER_ENV_TOKEN", canary_secret)
+    monkeypatch.setenv("OLD_MIXED_ENV_SECRET", canary_secret)
+
+    owner = CredentialOwnerV1(kind="person", owner_id="usr_ana")
+    env_only_record = CatalogEntryV1(
+        owner=owner,
+        credential_key="legacy_env_only_api",
+        credential=CatalogCredential(
+            display_name="Legacy Env API",
+            purpose="Exported from 0.9.x",
+            fields={
+                "api_token": CatalogCredentialField(
+                    kind="token",
+                    visibility="secret",
+                    resolution_order=[CatalogSourceRef(source="env", env_var="OLD_TRANSFER_ENV_TOKEN")],
+                )
+            },
+        ).model_dump(mode="json", exclude_none=True),
+        secret_values={},
+    )
+    mixed_record = CatalogEntryV1(
+        owner=CredentialOwnerV1(kind="team", owner_id=TEST_TEAM),
+        credential_key="legacy_mixed_api",
+        credential=CatalogCredential(
+            display_name="Legacy Mixed API",
+            purpose="Exported from 0.9.x with one Sealbox field and one env-only field",
+            fields={
+                "stored_key": CatalogCredentialField(
+                    kind="api_key",
+                    visibility="secret",
+                    resolution_order=[CatalogSourceRef(source="sealbox", item_id="old-item", field_ref="stored_key")],
+                ),
+                "legacy_secret": CatalogCredentialField(
+                    kind="secret",
+                    visibility="secret",
+                    resolution_order=[CatalogSourceRef(source="env", env_var="OLD_MIXED_ENV_SECRET")],
+                ),
+            },
+        ).model_dump(mode="json", exclude_none=True),
+        secret_values={"stored_key": STORED_API_KEY},
+    )
+
+    caplog.set_level(logging.WARNING, logger="secure_tool_broker.credential_catalog")
+    outcomes = import_credentials(
+        [env_only_record.model_dump(mode="json"), mixed_record.model_dump(mode="json")],
+        team_id=TEST_TEAM,
+    )
+    assert len(outcomes) == 2
+    assert all(outcome.imported and not outcome.reason for outcome in outcomes), outcomes
+
+    warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "legacy_env_catalog_credential_detected" in rec.getMessage()
+    ]
+    assert len(warnings) == 2
+    combined = "\n".join(warnings)
+    assert "context=transfer_import" in combined
+    assert (
+        "scope_kind=user owner_id=usr_ana credential_key=legacy_env_only_api "
+        "env_fields=('api_token=OLD_TRANSFER_ENV_TOKEN',)"
+    ) in combined
+    assert (
+        f"scope_kind=team owner_id={TEST_TEAM} credential_key=legacy_mixed_api "
+        "env_fields=('legacy_secret=OLD_MIXED_ENV_SECRET',)"
+    ) in combined
+    assert canary_secret not in combined
+    assert STORED_API_KEY not in combined
+
+    env_resolved = resolve_secret_field(
+        "legacy_env_only_api", "api_token", scope=CredentialOwnerScope.user("usr_ana")
+    )
+    assert isinstance(env_resolved, ToolResult)
+    assert env_resolved.content["error_code"] == "credential_env_source_removed"
+
+    mixed_stored = resolve_secret_field(
+        "legacy_mixed_api", "stored_key", scope=CredentialOwnerScope.team(TEST_TEAM)
+    )
+    assert isinstance(mixed_stored, ResolvedCredentialField)
+    assert mixed_stored.value == STORED_API_KEY
+    mixed_legacy = resolve_secret_field(
+        "legacy_mixed_api", "legacy_secret", scope=CredentialOwnerScope.team(TEST_TEAM)
+    )
+    assert isinstance(mixed_legacy, ToolResult)
+    assert mixed_legacy.content["error_code"] == "credential_env_source_removed"

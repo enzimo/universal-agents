@@ -13,6 +13,7 @@ from custom_agents.default_tools import (
 from custom_tools.provider_contract import dedupe_tools, tool_name
 from custom_tools.providers.access import ACCESS_TOOL_NAMES
 from custom_agents.access_workflows import AUTHORIZATION_ONLY_WORKFLOW_TOOL_NAMES
+from custom_agents.tool_presentation import INDEX_MECHANISM_TOOLS
 
 # Tools that make no sense with authorization off (decision D8, trusted
 # single-person mode): there is nothing to ask for or hand on. Publishing and
@@ -41,6 +42,7 @@ def filter_agent_tools(
     skill_installation_enabled: bool = True,
     tool_allowlist: Optional[Iterable[object]] = None,
     tool_blocklist: Optional[Iterable[object]] = None,
+    keep_index_tools: bool = False,
 ) -> list[object]:
     filtered_tools = list(dedupe_tools(tools or []))
     kept = filter_agent_tool_names(
@@ -49,6 +51,7 @@ def filter_agent_tools(
         skill_installation_enabled=skill_installation_enabled,
         tool_allowlist=tool_allowlist,
         tool_blocklist=tool_blocklist,
+        keep_index_tools=keep_index_tools,
     )
     return [tool for tool in filtered_tools if tool_name(tool) in kept]
 
@@ -60,12 +63,22 @@ def filter_agent_tool_names(
     skill_installation_enabled: bool = True,
     tool_allowlist: Optional[Iterable[object]] = None,
     tool_blocklist: Optional[Iterable[object]] = None,
+    keep_index_tools: bool = False,
 ) -> set[str]:
-    """The tool names the operator's settings keep (``filter_agent_tools`` by name)."""
+    """The tool names the operator's settings keep (``filter_agent_tools`` by name).
+
+    With ``keep_index_tools=True`` (the tool-index presentation modes), a
+    non-empty ``tool_allowlist`` keeps ``call_tool`` and ``describe_tools`` so
+    indexed tools remain callable; ``[]`` still allows no tools, and
+    ``tool_blocklist`` still applies.
+    """
 
     kept = {str(name) for name in names}
     if tool_allowlist is not None:
-        kept &= {str(name) for name in (tool_allowlist or [])}
+        allowed = {str(name) for name in (tool_allowlist or [])}
+        if allowed and keep_index_tools:
+            allowed |= INDEX_MECHANISM_TOOLS
+        kept &= allowed
     if tool_blocklist:
         kept -= {str(name) for name in (tool_blocklist or [])}
     if not skill_installation_enabled:

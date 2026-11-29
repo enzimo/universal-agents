@@ -945,6 +945,16 @@ set and sandboxed code, and anything else needs a grant. For a personal login, s
 own Google or GitHub sign-in, the person counts as its owner, so only the
 agent needs a grant.
 
+Local files a `gog` command reads or writes (`drive upload`, `--attach`,
+`--out` and similar) are decided too, file by file, for the same agent and
+person, by the same rules as the agent's own file tools. A block on a file or
+folder, or a folder the person may not use, refuses the command with
+`access_denied` before it runs. Every agent's standard access already
+includes the shared `team/` and `agents/` folders, so a worker's narrower
+handed-on access does not limit these files there. Credential files (such as `.env`,
+`team.env`, `.ssh` keys or `.pem` files) are always refused, as they are for
+the file tools, so no grant lets a command upload or overwrite one.
+
 Last, if the tool uses a stored credential, the broker picks it through an
 [account link](#account-links).
 
@@ -1537,6 +1547,15 @@ file with `credential.capture_file`. Captured credentials always expire
 never replace credentials a person entered or team credentials, delete the
 source file after saving, and send the person one Inbox notice unless the
 operator sets `security_layer.credential_catalog.notify_on_agent_capture: false`.
+That switch only quiets routine captures: whenever the captured key is used by
+any of the person's active account links (whether on a re-capture or a first
+capture onto a previously linked key), the links keep working with the new value
+and the broker always sends an Inbox notice naming the credential, the linked
+tools, the expiry, and how to undo it with `/link <tool>` (recorded atomically
+with the saved credential and retried by the maintenance janitor if immediate
+delivery fails), so a person never silently signs in to a linked tool with an
+agent-supplied value. Captures whose `field_name` does not cover every field
+read by those active links are refused before anything is written.
 
 Operators can list links (including each link's `[account]` or `[gate]`
 purpose) and remove them (including gate links):

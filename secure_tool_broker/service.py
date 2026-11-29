@@ -139,6 +139,7 @@ from secure_tool_broker.credential_catalog import (
     collect_credential,
     delete_credential,
     is_secret_credential_field,
+    warn_legacy_env_catalog_credentials,
 )
 from secure_tool_broker.credential_state import credential_owner_context
 from secure_tool_broker.credential_templates import save_approved_template_variant
@@ -2926,6 +2927,9 @@ async def run_secure_tool_broker(
     # refuse to start and name the variables that must be unset.
     reject_removed_tool_credential_env_vars()
     reject_removed_signing_key_env_vars()
+    # Warn once per legacy env-backed catalog entry so upgraded instances name
+    # every entry that must be re-entered or deleted without blocking startup.
+    await asyncio.to_thread(warn_legacy_env_catalog_credentials)
     bitwarden_server_url = bitwarden_server_url_from_env()
     if bitwarden_server_url:
         config_result = await asyncio.to_thread(
