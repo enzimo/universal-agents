@@ -5634,11 +5634,27 @@ async def test_gateway_delivers_urgent_user_notification_through_gateway_context
     manager_transport = _CaptureGatewayManagerTransport()
     captured_receipts: list[GatewayDeliveryReceiptDispatch] = []
     p1_work = SimpleNamespace(send_delivery_receipt=AsyncMock(side_effect=captured_receipts.append))
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
+
+    ensure_delivery_ref_key(config.layout)
+    delivery_refs = DeliveryRefs.load(config.layout, config.manager.team_id)
+    state_store = GatewayStateStore(str(tmp_path / "state.db"))
+    state_store.upsert_session(
+        session_key="preferred_session",
+        conversation_id="conversation_1",
+        last_task_id="task_1",
+        manager_agent_id=config.manager.manager_agent_id,
+        channel_name="telegram",
+        user_id="test_user",
+        chat_id="-100123",
+        thread_id="42",
+        owner_canonical_user_id="test_user",
+    )
     gateway = UserGateway(
         config,
         output_sink=None,
         event_sink=lambda event: delivered_events.append(event),
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
+        state_store=state_store,
         manager_transport=manager_transport,
         protocol1_work_bridge=p1_work,
     )
@@ -5668,12 +5684,8 @@ async def test_gateway_delivers_urgent_user_notification_through_gateway_context
             requester_type=RequesterType.AGENT_REQUESTER,
             gateway_context=GatewayContext(
                 gateway_instance_name=config.instance_name,
-                session_key="preferred_session",
-                channel_name="telegram",
-                user_id="test_user",
+                delivery_ref=delivery_refs.ref("preferred_session"),
                 canonical_user_id="test_user",
-                chat_id="-100123",
-                thread_id="42",
                 delivery_mode="agent_notification",
             ),
         ),
@@ -5721,11 +5733,27 @@ async def test_gateway_delivers_current_thread_user_notification_during_quiet_ho
     manager_transport = _CaptureGatewayManagerTransport()
     captured_receipts: list[GatewayDeliveryReceiptDispatch] = []
     p1_work = SimpleNamespace(send_delivery_receipt=AsyncMock(side_effect=captured_receipts.append))
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
+
+    ensure_delivery_ref_key(config.layout)
+    delivery_refs = DeliveryRefs.load(config.layout, config.manager.team_id)
+    state_store = GatewayStateStore(str(tmp_path / "state.db"))
+    state_store.upsert_session(
+        session_key="source_session",
+        conversation_id="conversation_1",
+        last_task_id="task_1",
+        manager_agent_id=config.manager.manager_agent_id,
+        channel_name="telegram",
+        user_id="telegram_user_1",
+        chat_id="-100999",
+        thread_id="99",
+        owner_canonical_user_id="canonical_test_user",
+    )
     gateway = UserGateway(
         config,
         output_sink=None,
         event_sink=lambda event: delivered_events.append(event),
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
+        state_store=state_store,
         manager_transport=manager_transport,
         protocol1_work_bridge=p1_work,
     )
@@ -5745,12 +5773,8 @@ async def test_gateway_delivers_current_thread_user_notification_during_quiet_ho
             requester_type=RequesterType.AGENT_REQUESTER,
             gateway_context=GatewayContext(
                 gateway_instance_name=config.instance_name,
-                session_key="source_session",
-                channel_name="telegram",
-                user_id="telegram_user_1",
+                delivery_ref=delivery_refs.ref("source_session"),
                 canonical_user_id="canonical_test_user",
-                chat_id="-100999",
-                thread_id="99",
                 delivery_mode="interactive",
             ),
         ),

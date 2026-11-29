@@ -313,8 +313,8 @@ async def test_internal_review_backlog_uses_only_its_owners_configured_notificat
     )
     notice = sent["message"]
     assert notice.msg_meta.gateway_context.canonical_user_id == owner
-    assert notice.msg_meta.gateway_context.chat_id == "-100123"
-    assert notice.msg_meta.gateway_context.session_key == "preferred_session"
+    assert not hasattr(notice.msg_meta.gateway_context, "chat_id")
+    assert not hasattr(notice.msg_meta.gateway_context, "session_key")
     assert notice.msg_meta.gateway_context.scheduled_job_id is None
     assert notice.msg_meta.gateway_context.schedule_owner_agent_id is None
     assert notice.msg_meta.conversation_id is None

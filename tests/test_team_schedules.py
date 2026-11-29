@@ -97,7 +97,12 @@ class Team:
             system_schedule_kind=SystemScheduleKind.HEARTBEAT_LAUNCHER if system else None,
             claim_team_id=TEAM,
             payload=Task(task_type=MessageMetaType.REQUEST, problem_statement=f"Check   the\nfeed for {schedule_id}"),
-            payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=owner, session_key=session_key)),
+            payload_meta=MessageMeta(
+                gateway_context=GatewayContext(
+                    canonical_user_id=owner,
+                    delivery_ref=self.refs.ref(session_key) if session_key else None,
+                )
+            ),
             interval_ms=60_000,
         ))
         schedule = self.store.get_scheduled_message(schedule_id)
@@ -659,7 +664,7 @@ async def test_gateway_schedule_add_and_delivery_projection_resolve_session_via_
     assert schedule_id
     stored = team.store.get_scheduled_message(schedule_id)
     assert stored is not None
-    assert stored.payload_meta.gateway_context.session_key is None
+    assert not hasattr(stored.payload_meta.gateway_context, "session_key")
     assert team.store.is_owner_vouched(schedule_id) is True
     assert team.store.delivery_ref_of(schedule_id) == team.refs.ref("session_ada_a")
 
@@ -872,7 +877,6 @@ def test_agent_created_schedules_from_member_chat_route_replies_and_chat_list(
     import asyncio
     from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
     from assistant_gateway.application.delivery_projection import (
-        DeliveryPersonMismatch,
         GatewayDeliveryProjection,
         GatewayDeliveryProjectionSettings,
     )
@@ -1232,7 +1236,9 @@ def test_agent_created_schedules_from_member_chat_route_replies_and_chat_list(
         spoofed_meta.conversation_id = "conv_unknown"
         spoofed_meta.gateway_context.scheduled_job_id = "sched_spoofed_untracked"
         spoofed_meta.gateway_context.delivery_ref = refs.ref("session_ada_work")
-        with pytest.raises(DeliveryPersonMismatch):
+        from assistant_gateway.application.delivery_projection import UnknownDeliveryRefError
+
+        with pytest.raises(UnknownDeliveryRefError):
             projection.project(
                 envelope=MessageEnvelope(
                     msg_content=Task(task_type=MessageMetaType.RESPONSE, problem_statement="run", answer="Nope"),

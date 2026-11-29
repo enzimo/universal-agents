@@ -195,16 +195,14 @@ async def _send_durable_response(
 def _task_session_matches(
     task_gateway_context: Any,
     *,
-    session_key: Optional[str],
+    session_key: Optional[str] = None,
     delivery_ref: Optional[str] = None,
 ) -> bool:
-    """Match a task's chat target by ``delivery_ref`` (protocol 1) or legacy ``session_key``."""
+    """Match a task's chat target strictly by opaque ``delivery_ref`` (plan 13C.6)."""
 
+    _ = session_key
     task_ref = getattr(task_gateway_context, "delivery_ref", None)
-    if delivery_ref and task_ref:
-        return task_ref == delivery_ref
-    task_session = getattr(task_gateway_context, "session_key", None)
-    return bool(session_key and task_session == session_key)
+    return bool(delivery_ref and task_ref and task_ref == delivery_ref)
 
 
 def _task_owner_matches(
@@ -216,16 +214,16 @@ def _task_owner_matches(
     """Whether the task's owner (recorded at admission) is the person the request names, in the same chat session."""
     meta = getattr(task_info, "meta", None)
     gateway_context = getattr(meta, "gateway_context", None)
-    return bool(
-        gateway_context
-        and task_info.owner_person_id == request.canonical_user_id
-        and _task_session_matches(
-            gateway_context,
-            session_key=request.session_key,
-            delivery_ref=request_delivery_ref,
-        )
-        and getattr(meta, "conversation_id", None) == request.conversation_id
-    )
+    if (
+        gateway_context is None
+        or task_info.owner_person_id != request.canonical_user_id
+        or getattr(meta, "conversation_id", None) != request.conversation_id
+    ):
+        return False
+    task_ref = getattr(gateway_context, "delivery_ref", None)
+    if request_delivery_ref or task_ref:
+        return bool(request_delivery_ref and task_ref and task_ref == request_delivery_ref)
+    return True
 
 
 def _latest_task_activity(task_info: Any) -> tuple[Optional[str], Optional[str]]:
@@ -256,7 +254,6 @@ async def build_task_progress_response(
         not request.canonical_user_id
         or getattr(gateway_context, "canonical_user_id", None)
         != request.canonical_user_id
-        or getattr(gateway_context, "session_key", None) != request.session_key
         or msg_meta.conversation_id != request.conversation_id
     ):
         response.status = "unauthorized"
@@ -379,7 +376,6 @@ def _runtime_work_owner_matches(task_info: Any, canonical_user_id: str) -> bool:
 async def _runtime_work_root_summary(agent: Any, root: Any) -> RuntimeWorkSummary:
     task_manager = agent.task_manager
     root_task_id = root.task.task_id
-    gateway_context = getattr(root.meta, "gateway_context", None)
     latest_activity_at, latest_activity = _latest_task_activity(root)
     pending_pause = await task_manager.operations_runtime.run(
         task_manager.get_pending_recoverable_pause, root_task_id
@@ -439,7 +435,7 @@ async def _runtime_work_root_summary(agent: Any, root: Any) -> RuntimeWorkSummar
         # A request from a thread the person launched as parallel: the team
         # lead runs it beside its other work (custom_agents.execution_lanes).
         is_parallel=runs_in_parallel_lane(task_manager, root),
-        session_key=getattr(gateway_context, "session_key", None),
+        session_key=None,
         conversation_id=getattr(root.meta, "conversation_id", None),
         objective_id=await task_manager.operations_runtime.run(
             task_manager.get_task_objective_id, root_task_id

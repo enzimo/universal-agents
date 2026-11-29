@@ -340,7 +340,8 @@ def test_schedules_follow_the_new_id_with_the_maintenance_schedule_and_another_t
         f"{NEW}_alpha_user_gateway", f"{NEW}_TeamArchitect", f"{NEW}_alpha_user_gateway")
     context = new_daily.payload_meta.gateway_context
     assert context.task_context is None and context.delivery_ref is None, "old credentials and delivery_ref are cleared"
-    assert (context.canonical_user_id, context.session_key) == ("usr_ana", "sess_ana"), "the rest of the context stays"
+    assert (context.canonical_user_id, context.delivery_mode) == ("usr_ana", "proactive"), "the rest of the context stays"
+    assert not hasattr(context, "session_key")
     assert renamed[("schedule", "sched_third")] == third_record, "another team's schedule keeps its values"
 
     new_maintenance = _scheduled(renamed[("schedule", new_id)])
@@ -818,7 +819,6 @@ def test_schedules_imported_under_a_new_id_are_the_new_teams_and_its_runtime_fin
     config_path, old_store = _old_instance(tmp_path / "old")
     old_config = GatewayInstanceConfig.load(config_path)
     maintenance = _maintenance_schedule(OLD, interval_seconds=carried_interval)
-    maintenance.payload_meta.gateway_context.session_key = "sess_ana"
     old_store.add(maintenance, owner_vouched=True)
     create_gateway_state_repository(old_config.state_storage_settings).upsert_scheduled_target(
         scheduled_job_id=old_id, session_key="sess_ana", conversation_id="conv_maintenance",

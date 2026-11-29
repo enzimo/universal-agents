@@ -392,12 +392,10 @@ def test_decode_task_request_carries_parallel_thread_authority_and_zero_chat_fie
     assert gw_ctx.parallel_thread is True
     assert gw_ctx.canonical_user_id == "alice"
     assert gw_ctx.task_context is not None
-    # Zero chat fields on agent side (A2).
-    assert gw_ctx.session_key is None
-    assert gw_ctx.channel_name is None
-    assert gw_ctx.user_id is None
-    assert gw_ctx.chat_id is None
-    assert gw_ctx.thread_id is None
+    # Zero chat fields on GatewayContext or agent side (A2).
+    for forbidden_field in ("session_key", "channel_name", "user_id", "chat_id", "thread_id"):
+        assert not hasattr(gw_ctx, forbidden_field)
+        assert forbidden_field not in gw_ctx.model_dump()
     assert gw_ctx.original_message_id is None
     assert env.msg_meta.conversation_id == "conv_p1_1"
     assert env.msg_meta.followup_to_task_id == "task_prev_1"
@@ -941,9 +939,15 @@ def test_send_task_result_copy_before_primary_and_gateway_roundtrip(tmp_path: Pa
     assert edge_msg.is_acked
     assert len(env["unsolicited"]) == 1
     delivered = env["unsolicited"][0]
-    assert delivered.msg_meta.gateway_context.session_key == "web:alice:rt"
+    assert delivered.msg_meta.gateway_context.delivery_ref == dref
     assert delivered.msg_meta.gateway_context.original_message_id == "orig_rt_1"
     assert delivered.msg_meta.requester_type == RequesterType.USER_REQUESTER
+    projected = env["projection"].project(
+        envelope=delivered,
+        rendered_text="Result body",
+        request_record=env["bridge"]._requests.get(delivered.msg_meta.msg_correlation_id),
+    )
+    assert projected.session_key == "web:alice:rt"
 
     # Also verify all other terminal states produce contract-valid bodies.
     for state, extra in (
@@ -1439,7 +1443,7 @@ def test_c31_work_bridge_runs_handlers_and_ready_on_agent_loop_and_stops_on_drai
             installation_contract="b" * 64,
         )
         agent = SimpleNamespace(id="lead", name="TeamLead", _runtime_loop=agent_loop)
-        hosted = _HostedAgent(agent=agent, agent_type="TeamLead", definition="d" * 64)
+        hosted = _HostedAgent(agent=agent, agent_type="TeamLead", definition="d" * 64, state="idle")
         hosted.session = "s-lead-1"
         hosted.left = asyncio.Event()
         host.agents["lead"] = hosted
@@ -1608,7 +1612,13 @@ def test_task_question_and_task_answer_roundtrip_and_ended_worker_refusal(tmp_pa
     assert delivered_q.msg_content.task_query_id == "q_free_1"
     assert delivered_q.msg_content.allow_free_text is True
     assert delivered_q.msg_content.choices == []
-    assert delivered_q.msg_meta.gateway_context.session_key == "web:alice:q1"
+    assert delivered_q.msg_meta.gateway_context.delivery_ref == dref
+    projected_q = env["projection"].project(
+        envelope=delivered_q,
+        rendered_text=delivered_q.msg_content.message,
+        request_record=env["bridge"]._requests.get(delivered_q.msg_meta.msg_correlation_id),
+    )
+    assert projected_q.session_key == "web:alice:q1"
 
     # 2. Structured choices + runtime_pause questions also validate and decode cleanly.
     choice_q = TaskQuery(
@@ -1704,7 +1714,8 @@ def test_task_question_and_task_answer_roundtrip_and_ended_worker_refusal(tmp_pa
     assert ans.selected_choice_ids == ("pdf",)
     assert ans.canonical_user_id == "alice"
     gw_ctx = ans.envelope.msg_meta.gateway_context
-    assert gw_ctx.session_key is None and gw_ctx.chat_id is None and gw_ctx.channel_name is None
+    for forbidden_field in ("session_key", "chat_id", "channel_name", "user_id", "thread_id"):
+        assert not hasattr(gw_ctx, forbidden_field)
 
     # 4. C06: answering an ended non-lead worker raises TargetWorkerEndedError instead of redirecting to lead.
     with pytest.raises(TargetWorkerEndedError, match="worker_gone_9"):
@@ -1823,7 +1834,8 @@ def test_person_notify_roundtrip_person_and_administrators(tmp_path: Path) -> No
     assert isinstance(env1.msg_content, UserNotification)
     assert env1.msg_content.text == "Your build finished."
     assert env1.msg_content.urgency == "urgent"
-    assert env1.msg_meta.gateway_context.session_key == "web:alice:notify"
+    assert env1.msg_meta.gateway_context.delivery_ref == dref_alice
+    assert env["projection"].project(envelope=env1, rendered_text=env1.msg_content.text, request_record=None).session_key == "web:alice:notify"
 
     # 2. Administrator notice with contract code reason.
     n2 = UserNotification(
@@ -1845,7 +1857,8 @@ def test_person_notify_roundtrip_person_and_administrators(tmp_path: Path) -> No
     env2 = env["unsolicited"][-1]
     assert isinstance(env2.msg_content, UserNotification)
     assert env2.msg_content.reason == "messages_set_aside"
-    assert env2.msg_meta.gateway_context.session_key == "web:admin:main"
+    assert env2.msg_meta.gateway_context.delivery_ref == env["delivery_refs"].ref("web:admin:main")
+    assert env["projection"].project(envelope=env2, rendered_text=env2.msg_content.text, request_record=None).session_key == "web:admin:main"
 
     # 3. Unknown delivery_ref on person.notify is refused (never delivered elsewhere).
     n3 = UserNotification(
@@ -2567,3 +2580,212 @@ async def test_c42_replacement_lead_drains_gone_lead_protocol1_inbox_after_start
     finally:
         stop.set()
         await asyncio.wait_for(run_task, timeout=3.0)
+
+
+@pytest.mark.asyncio
+async def test_c45_paused_agent_keeps_pulling_protocol1_inbox_while_record_accepting_work_is_false(
+    tmp_path: Path,
+) -> None:
+    """C45: pausing stops execution, not admission. AgentProcessHost._work_bridge_accepting
+    permits inbox pulls while hosted.state == 'paused' even though agent_record_state reports
+    ('paused', False), and still stops pulling on starting/exiting/stopped/draining/wind-down."""
+
+    from unittest.mock import AsyncMock
+
+    from custom_agents.agent_host import AgentProcessHost, _HostedAgent, agent_record_state
+    from runtime_settings.instance_layout import InstanceLayout
+
+    async def _noop_drain(_agent: Any, _reason: str) -> None:
+        return None
+
+    host = AgentProcessHost(
+        layout=InstanceLayout(tmp_path),
+        profile=HostProfile("lead-host-c45", (TEAM,), ("lead_host",)),
+        team=TEAM,
+        drain_agent=_noop_drain,
+    )
+    agent = SimpleNamespace(id="lead", name="TeamLead", paused=True, is_executing=False, _worker_ready=True)
+    state, accepting = agent_record_state(agent)
+    assert (state, accepting) == ("paused", False)
+
+    hosted = _HostedAgent(
+        agent=agent,
+        agent_type="TeamLead",
+        definition="d" * 64,
+        state=state,
+        accepting_work=accepting,
+    )
+    host.agents["lead"] = hosted
+
+    # Paused agent still pulls its protocol 1 inbox; _is_host_draining is False and _check_inbox_ready is True.
+    assert host._work_bridge_accepting(hosted) is True
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead",
+        outbox=SimpleNamespace(),
+        replay_ledger=SimpleNamespace(),
+        identity_provider=lambda: None,
+        on_task_request=AsyncMock(),
+        inbox_ready=lambda: True,
+        host_accepting_work=lambda: host._work_bridge_accepting(hosted),
+    )
+    assert bridge._is_host_draining() is False
+    assert await bridge._check_inbox_ready() is True
+
+    # Starting, exiting, stopped, draining, host-draining, winding down, or deregistered all stop inbox pulls.
+    for bad_state in ("starting", "exiting", "stopped"):
+        hosted.state = bad_state
+        assert host._work_bridge_accepting(hosted) is False
+        assert bridge._is_host_draining() is True
+    hosted.state = "paused"
+    hosted.draining = True
+    assert host._work_bridge_accepting(hosted) is False
+    hosted.draining = False
+    hosted.close_reason = "handed_over"
+    assert host._work_bridge_accepting(hosted) is False
+    hosted.close_reason = None
+    agent._lease_loss_wind_down = object()
+    assert host._work_bridge_accepting(hosted) is False
+    agent._lease_loss_wind_down = None
+    agent._contract_drain = object()
+    assert host._work_bridge_accepting(hosted) is False
+    agent._contract_drain = None
+    assert host._work_bridge_accepting(hosted) is True
+    host.agents.pop("lead")
+    assert host._work_bridge_accepting(hosted) is False
+
+
+@pytest.mark.asyncio
+async def test_c46_admit_request_refuses_non_replay_status_instead_of_coercing_to_new(
+    tmp_path: Path,
+) -> None:
+    """C46: build_agent_protocol1_work_bridge._admit_request raises TypeError if _handle_task_request
+    returns None or a non-ReplayStatus instead of silently coercing it to ReplayStatus.NEW."""
+
+    from unittest.mock import AsyncMock
+
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from tests.test_turn_action_outbox import _make_agent
+
+    agent = _make_agent(tmp_path)
+    agent.id = "lead"
+    agent.team_id = TEAM
+    agent._handle_task_request = AsyncMock(return_value=None)
+
+    fake_host = SimpleNamespace(
+        team=TEAM,
+        profile=SimpleNamespace(runtime="lead-host-c46"),
+        host=None,
+    )
+    bridge = build_agent_protocol1_work_bridge(
+        agent,
+        fake_host,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: None,
+    )
+    decoded = DecodedProtocol1TaskRequest(
+        envelope=MessageEnvelope(
+            msg_content=Task(
+                task_id="task_c46",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Hello",
+            ),
+            msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead"),
+            msg_meta=MessageMeta(gateway_context=GatewayContext(delivery_ref="dr_c46")),
+        ),
+        task_id="task_c46",
+        root_task_id="task_c46",
+        origin="person",
+        reply_target="edge",
+        reply_id="web",
+        delivery_ref="dr_c46",
+        delivery_mode="interactive",
+        conversation_id="conv_c46",
+        parallel_thread=False,
+        person_ref=PERSON_REF_ALICE,
+        canonical_user_id="alice",
+        stored_at=datetime.now(timezone.utc),
+    )
+    now = datetime.now(timezone.utc)
+    admission = ReplayAdmission(
+        receiver_scope="agent:team_example:lead",
+        installation=INSTALLATION,
+        runtime="gw-1",
+        membership_epoch=1,
+        message_id="msg-c46",
+        kind="task.request",
+        frame_digest="a" * 64,
+        idempotency_key="task_c46:lead",
+        admitted_at_utc=now,
+        keep_until_utc=now + timedelta(hours=1),
+    )
+    assert bridge._on_task_request is not None
+    with pytest.raises(TypeError, match="task_c46.*msg-c46"):
+        await bridge._on_task_request(decoded, admission)
+
+
+@pytest.mark.asyncio
+async def test_c47_spawned_gone_lead_drain_logs_failure_and_allows_retry(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C47: unexpected errors in dynamically spawned gone-lead drain tasks are logged immediately
+    with event=agent_gone_lead_drain_failed and discard old_agent_id so a later trigger can retry."""
+
+    import logging
+    from unittest.mock import AsyncMock
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead_new",
+        outbox=SimpleNamespace(),
+        replay_ledger=SimpleNamespace(),
+        identity_provider=lambda: None,
+        on_task_request=AsyncMock(),
+        logger=logging.getLogger("test.c47"),
+    )
+    attempts = {"count": 0}
+
+    async def flaky_drain(old_agent_id: str, **_kwargs: Any) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("transient JetStream timeout")
+
+    bridge.drain_gone_agent_consumers = flaky_drain  # type: ignore[method-assign]
+    stop = asyncio.Event()
+    with caplog.at_level(logging.WARNING, logger="test.c47"):
+        tasks = bridge._spawn_gone_agent_drains(
+            js=SimpleNamespace(),
+            live=SimpleNamespace(),
+            dead_letter_setter=SimpleNamespace(),  # type: ignore[arg-type]
+            installation=INSTALLATION,
+            runtime_id="lead-host-1",
+            partition_count=8,
+            stop=stop,
+            agent_ids=("lead_old",),
+        )
+        await asyncio.gather(*tasks)
+
+    assert "event=agent_gone_lead_drain_failed" in caplog.text
+    assert "old_agent_id=lead_old" in caplog.text
+    assert "new_agent_id=lead_new" in caplog.text
+    assert "lead_old" not in bridge._started_gone_drains
+
+    # A subsequent trigger retries lead_old cleanly and succeeds.
+    retry_tasks = bridge._spawn_gone_agent_drains(
+        js=SimpleNamespace(),
+        live=SimpleNamespace(),
+        dead_letter_setter=SimpleNamespace(),  # type: ignore[arg-type]
+        installation=INSTALLATION,
+        runtime_id="lead-host-1",
+        partition_count=8,
+        stop=stop,
+        agent_ids=("lead_old",),
+    )
+    assert len(retry_tasks) == 1
+    await asyncio.gather(*retry_tasks)
+    assert attempts["count"] == 2
+    assert "lead_old" in bridge._started_gone_drains

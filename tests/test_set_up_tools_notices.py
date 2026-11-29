@@ -93,7 +93,8 @@ async def test_the_notice_reads_the_same_in_web_chat_telegram_and_discord(tmp_pa
     presentation = GatewayDeliveryPresentation()
     text = presentation.render_envelope(envelope)
     # Web Chat: the person's own chat session receives it, rendered as text with the link.
-    assert envelope.msg_meta.gateway_context.session_key == "s-1"
+    assert envelope.msg_meta.conversation_id == "conv-1"
+    assert not hasattr(envelope.msg_meta.gateway_context, "session_key")
     event = GatewayDeliveryEvent(
         text=text, session_key="s", channel_name="telegram", user_id="u", chat_id="c", thread_id=None,
         conversation_id="conv-1", scheduled_job_id=None, correlation_id="corr", original_message_id=None,

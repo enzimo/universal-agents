@@ -134,18 +134,14 @@ class GatewayDeliveryProjection:
             request_record=request_record,
         )
         scheduled_job_id = self._resolve_scheduled_job_id(metadata, session_key=session_key)
-        context_route = self._context_route(metadata.gateway_context)
         session_route = self._session_route(session)
         return GatewayDeliveryEvent(
             text=rendered_text,
             session_key=session_key,
-            channel_name=self._prefer(
-                context_route.channel_name,
-                session_route.channel_name,
-            ),
-            user_id=self._prefer(context_route.user_id, session_route.user_id),
-            chat_id=self._prefer(context_route.chat_id, session_route.chat_id),
-            thread_id=self._prefer(context_route.thread_id, session_route.thread_id),
+            channel_name=session_route.channel_name,
+            user_id=session_route.user_id,
+            chat_id=session_route.chat_id,
+            thread_id=session_route.thread_id,
             conversation_id=metadata.conversation_id,
             scheduled_job_id=scheduled_job_id,
             correlation_id=metadata.correlation_id,
@@ -207,17 +203,33 @@ class GatewayDeliveryProjection:
                 if not person or not existing_target.owner_canonical_user_id or person == existing_target.owner_canonical_user_id:
                     session_key = existing_target.session_key
         session = self._sessions.get_session(session_key) if session_key else None
-        if session is None and metadata.delivery_ref and self._delivery_refs is not None:
-            session = self._session_by_delivery_ref(metadata)
-            if session is not None:
-                session_key = session.session_key
-                if metadata.scheduled_job_id:
-                    self._record_scheduled_target(
-                        metadata=metadata,
-                        session=session,
-                        existing_target=existing_target,
-                        target_checked=target_checked,
-                    )
+        if session is None and metadata.delivery_ref:
+            if self._delivery_refs is not None:
+                session = self._session_by_delivery_ref(metadata)
+                if session is not None:
+                    session_key = session.session_key
+                    if metadata.scheduled_job_id:
+                        self._record_scheduled_target(
+                            metadata=metadata,
+                            session=session,
+                            existing_target=existing_target,
+                            target_checked=target_checked,
+                        )
+            if session is None:
+                self._logger.warning(
+                    "Gateway could not resolve delivery_ref from its session records; refusing delivery. "
+                    "event=gateway_unknown_delivery_ref delivery_ref=%s correlation_id=%s "
+                    "conversation_id=%s scheduled_job_id=%s",
+                    metadata.delivery_ref,
+                    metadata.correlation_id or "-",
+                    metadata.conversation_id or "-",
+                    metadata.scheduled_job_id or "-",
+                )
+                raise UnknownDeliveryRefError(
+                    f"Unknown delivery reference {metadata.delivery_ref!r}.",
+                    delivery_ref=metadata.delivery_ref,
+                    conversation_id=metadata.conversation_id,
+                )
         if session is None and metadata.conversation_id:
             session = self._sessions.get_session_by_conversation_id(
                 metadata.conversation_id
@@ -428,19 +440,8 @@ class GatewayDeliveryProjection:
                 gateway_context.scheduled_job_id if gateway_context else None
             ),
             correlation_id=msg_meta.msg_correlation_id,
-            session_key=gateway_context.session_key if gateway_context else None,
+            session_key=None,
             delivery_ref=gateway_context.delivery_ref if gateway_context else None,
-        )
-
-    @staticmethod
-    def _context_route(gateway_context: GatewayContext | None) -> _DeliveryRoute:
-        if gateway_context is None:
-            return _DeliveryRoute()
-        return _DeliveryRoute(
-            channel_name=gateway_context.channel_name,
-            user_id=gateway_context.user_id,
-            chat_id=gateway_context.chat_id,
-            thread_id=gateway_context.thread_id,
         )
 
     @staticmethod
@@ -453,10 +454,6 @@ class GatewayDeliveryProjection:
             chat_id=session.chat_id,
             thread_id=session.thread_id,
         )
-
-    @staticmethod
-    def _prefer(primary: str | None, fallback: str | None) -> str | None:
-        return primary or fallback
 
     def _log_missing_route_context(
         self,
@@ -477,7 +474,7 @@ class GatewayDeliveryProjection:
             )
         elif session_key is None and not delivery_ref:
             self._logger.warning(
-                "Gateway reply gateway_context missing session_key; attempting fallback routing via persisted state "
+                "Gateway reply gateway_context missing delivery_ref; attempting fallback routing via persisted state "
                 "(correlation_id=%s, conversation_id=%s, scheduled_job_id=%s).",
                 correlation_id,
                 conversation_id,

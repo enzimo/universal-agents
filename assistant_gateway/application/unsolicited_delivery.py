@@ -6,7 +6,11 @@ import logging
 from dataclasses import dataclass, replace
 from typing import Awaitable, Callable, Protocol
 
-from assistant_gateway.application.delivery_projection import DeliveryPersonMismatch, GatewayDeliveryProjection
+from assistant_gateway.application.delivery_projection import (
+    DeliveryPersonMismatch,
+    GatewayDeliveryProjection,
+    UnknownDeliveryRefError,
+)
 from assistant_gateway.application.delivery_presentation import (
     GatewayDeliveryPresentation,
 )
@@ -207,9 +211,10 @@ class GatewayUnsolicitedDeliveryApplication:
                 rendered_text=rendered_text,
                 request_record=prepared.request_record,
             )
-        except DeliveryPersonMismatch:
-            # Logged by the projection: never deliver to the wrong person. The
-            # request still ended; leaving it running would hold the thread.
+        except (DeliveryPersonMismatch, UnknownDeliveryRefError):
+            # Logged by the projection: never deliver to the wrong person or
+            # guess a target for an unknown delivery reference. The request
+            # still ended; leaving it running would hold the thread.
             if finished_task_id is not None and prepared.correlation_id and (
                 prepared.request_record is None or prepared.request_record.matches_task(finished_task_id)
             ):

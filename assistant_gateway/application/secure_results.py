@@ -183,12 +183,7 @@ class SecureResultPublisher:
                 is_response_requested=True,
                 gateway_context=GatewayContext(
                     gateway_instance_name=self._settings.gateway_instance_name,
-                    session_key=session.session_key,
-                    channel_name=session.channel_name,
-                    user_id=session.user_id,
                     canonical_user_id=session.owner_canonical_user_id,
-                    chat_id=session.chat_id,
-                    thread_id=session.thread_id,
                     delivery_mode=DELIVERY_MODE_INTERACTIVE,
                     schedule_owner_agent_id=manager_id,
                 ),

@@ -435,13 +435,8 @@ class GatewayRequestContextService:
         )
         return GatewayContext(
             gateway_instance_name=self.settings.instance_name,
-            session_key=session_key,
             delivery_ref=delivery_ref,
-            channel_name=route.channel_name,
-            user_id=route.user_id,
             canonical_user_id=canonical_user_id,
-            chat_id=route.chat_id,
-            thread_id=route.thread_id,
             delivery_mode=delivery_mode,
             scheduled_job_id=scheduled_job_id,
             schedule_owner_agent_id=manager_agent_id,

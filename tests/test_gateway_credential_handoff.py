@@ -53,6 +53,9 @@ async def handoff(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", "test-token")
     monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
+    from custom_transport.protocol1.delivery_refs import ensure_delivery_ref_key
+
+    ensure_delivery_ref_key(config.layout)
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
     transport = _CaptureGatewayManagerTransport()
     gateway = UserGateway(
@@ -293,7 +296,7 @@ async def test_mismatched_lineage_never_opens_broker(handoff, field):
     elif field == "conversation":
         envelope.msg_meta.conversation_id = "another_conversation"
     elif field == "context_session":
-        envelope.msg_meta.gateway_context.session_key = "another_session"
+        envelope.msg_meta.gateway_context.delivery_ref = "dr_another_session"
     else:
         gateway.session_repository.upsert_session(
             session_key="session_binding",

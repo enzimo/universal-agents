@@ -1791,9 +1791,6 @@ class UniversalAgent(BaseModel):
                 effective_task_id or effective_parent_task_id
             )
         )
-        gateway_context = (
-            getattr(effective_meta, "gateway_context", None) if effective_meta else None
-        )
         manager_agent_id, manager_name = self._resolve_manager_identity()
         trace_id, span_id = current_trace_context()
 
@@ -1814,7 +1811,7 @@ class UniversalAgent(BaseModel):
             conversation_id=getattr(effective_meta, "conversation_id", None)
             if effective_meta
             else None,
-            session_key=getattr(gateway_context, "session_key", None),
+            session_key=None,
             agent_id=self.id,
             agent_name=self.name,
             named_agent_type=self.named_agent_type,

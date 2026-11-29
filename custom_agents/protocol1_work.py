@@ -1261,6 +1261,44 @@ class AgentProtocol1WorkBridge:
             self.agent_id,
         )
 
+    async def _run_gone_agent_drain(
+        self,
+        old_agent_id: str,
+        *,
+        js: Any,
+        live: Any,
+        dead_letter_setter: DeadLetterSetter,
+        installation: str,
+        runtime_id: str,
+        stop: asyncio.Event,
+        partition_count: int,
+    ) -> None:
+        """Run one gone-agent drain, logging unexpected failures and allowing retry (C47)."""
+
+        try:
+            await self.drain_gone_agent_consumers(
+                old_agent_id,
+                js=js,
+                live=live,
+                dead_letter_setter=dead_letter_setter,
+                installation=installation,
+                runtime_id=runtime_id,
+                stop=stop,
+                partition_count=partition_count,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - log drain failure immediately and permit retry (C47)
+            self._started_gone_drains.discard(old_agent_id)
+            self._logger.warning(
+                "Taken-over gone-agent protocol 1 drain failed; discarded from active drains so a later trigger may retry. "
+                "event=agent_gone_lead_drain_failed team_id=%s old_agent_id=%s new_agent_id=%s",
+                self.team_id,
+                old_agent_id,
+                self.agent_id,
+                exc_info=True,
+            )
+
     def _spawn_gone_agent_drains(
         self,
         *,
@@ -1281,7 +1319,7 @@ class AgentProtocol1WorkBridge:
             self._started_gone_drains.add(old_agent_id)
             tasks.append(
                 asyncio.create_task(
-                    self.drain_gone_agent_consumers(
+                    self._run_gone_agent_drain(
                         old_agent_id,
                         js=js,
                         live=live,
@@ -1772,9 +1810,15 @@ def build_agent_protocol1_work_bridge(
         if callable(refresh):
             should_exit = getattr(agent, "_should_exit", None)
             await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
+        if not isinstance(status, ReplayStatus):
+            raise TypeError(
+                "Protocol 1 task.request admission did not return a ReplayStatus "
+                f"(task_id={task_request.task_id!r}, message_id={replay_admission.message_id!r}, "
+                f"got={status!r})"
+            )
         if status is ReplayStatus.NEW:
             on_admitted()
-        return status if isinstance(status, ReplayStatus) else ReplayStatus.NEW
+        return status
 
     async def _admit_answer(
         decoded: DecodedProtocol1TaskAnswer,

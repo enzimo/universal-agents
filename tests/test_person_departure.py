@@ -808,7 +808,8 @@ def test_team_schedules_move_to_another_administrator(world: World) -> None:
 
     moved = world.schedules.get_scheduled_message("sched_team_maintenance")
     assert moved is not None and moved.payload_meta.gateway_context.canonical_user_id == OTTO
-    assert moved.payload_meta.gateway_context.session_key is None  # not the departed person's chat
+    assert moved.payload_meta.gateway_context.delivery_ref is None  # not the departed person's chat
+    assert not hasattr(moved.payload_meta.gateway_context, "session_key")
     assert world.schedules.get_scheduled_message("sched_olive_usermem") is None  # her own memory review
     assert "The team schedules they owned now run for otto: name of sched_team_maintenance." in reply
     notices = [notice for notice, _read in world.access.notices_for(TEAM, person_id=ADAM, roles=("admin",))]

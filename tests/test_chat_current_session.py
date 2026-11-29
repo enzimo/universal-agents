@@ -146,8 +146,8 @@ def _schedule_in_the_older_session(config: Any) -> None:
     """A daily report set up before ``/new`` keeps delivering through the older session."""
 
     context = GatewayContext(
-        gateway_instance_name="alpha", canonical_user_id=PERSON, session_key=OLDER,
-        delivery_mode="proactive", **TELEGRAM,
+        gateway_instance_name="alpha", canonical_user_id=PERSON,
+        delivery_mode="proactive",
     )
     ScheduleStore(storage_settings=config.manager_storage_settings, default_cron_timezone="UTC").add(
         ScheduledMessage(
@@ -158,6 +158,12 @@ def _schedule_in_the_older_session(config: Any) -> None:
             claim_team_id=TEAM, claim_named_agent_type="TeamArchitect",
             interval_ms=86_400_000, repeat_count=None, next_fire_at="2020-01-01T00:00:00+00:00",
         )
+    )
+    create_gateway_state_repository(config.state_storage_settings).upsert_scheduled_target(
+        scheduled_job_id="sched_daily_report",
+        session_key=OLDER,
+        conversation_id=f"conv_{OLDER}",
+        owner_canonical_user_id=PERSON,
     )
 
 
@@ -248,8 +254,11 @@ def _message(text: str) -> ChannelInboundMessage:
     return ChannelInboundMessage(text=text, **TELEGRAM)
 
 
-def _session_of(envelope: MessageEnvelope) -> str:
-    return envelope.msg_meta.gateway_context.session_key
+def _session_of(gateway: UserGateway, envelope: MessageEnvelope) -> str:
+    correlation_id = envelope.msg_meta.msg_correlation_id
+    record = gateway.state_store.get_request(correlation_id) if correlation_id else None
+    assert record is not None and record.session_key
+    return record.session_key
 
 
 # -- import -----------------------------------------------------------------------------
@@ -281,7 +290,7 @@ async def test_import_keeps_the_exported_current_session_and_the_next_message_go
     )
     manager = _Manager(gateway)
     await ChannelBridge(gateway.application).handle_inbound(_message("Is the garden watered?"))
-    assert _session_of(await manager.wait_for(1)) == NEWER
+    assert _session_of(gateway, await manager.wait_for(1)) == NEWER
 
 
 def test_a_later_batch_leaves_a_chat_that_already_has_a_current_session_where_it_is(
@@ -298,7 +307,14 @@ def test_a_later_batch_leaves_a_chat_that_already_has_a_current_session_where_it
         # The first batch brings the daily report and its session, and leaves Ana's current session behind.
         import_team(
             reader, target, dry_run=False, sections=SECTIONS, require_valid=True,
-            choices={"people": {PERSON}, "schedules": {f"session/{OLDER}", "schedule/sched_daily_report"}},
+            choices={
+                "people": {PERSON},
+                "schedules": {
+                    f"session/{OLDER}",
+                    "schedule/sched_daily_report",
+                    "scheduled_target/sched_daily_report",
+                },
+            },
         )
         new = GatewayInstanceConfig.load(target / "instance_config.yaml")
         repository = create_gateway_state_repository(new.state_storage_settings)
@@ -359,7 +375,7 @@ async def test_a_reply_that_arrives_after_new_leaves_the_chat_in_the_new_session
     first = asyncio.create_task(bridge.handle_inbound(_message("Compare these three laptops.")))
     try:
         request = await manager.wait_for(1)
-        earlier = _session_of(request)
+        earlier = _session_of(gateway, request)
         # While the comparison runs, Ana starts a new session in the same chat.
         await _command(gateway, "/new")
         newer = _current(repository)
@@ -375,7 +391,7 @@ async def test_a_reply_that_arrives_after_new_leaves_the_chat_in_the_new_session
 
     manager.hold = False
     await bridge.handle_inbound(_message("Now a new topic."))
-    assert _session_of(await manager.wait_for(2)) == newer
+    assert _session_of(gateway, await manager.wait_for(2)) == newer
 
 
 # -- live chat traffic still chooses the current session -------------------------------
@@ -390,19 +406,19 @@ async def test_new_and_switch_session_still_choose_where_the_next_message_goes(
     bridge = ChannelBridge(gateway.application)
 
     await bridge.handle_inbound(_message("First question."))
-    first = _session_of(await manager.wait_for(1))
+    first = _session_of(gateway, await manager.wait_for(1))
     assert _current(repository) == first, "a chat's first message starts its current session"
 
     await _command(gateway, "/new")
     second = _current(repository)
     assert second not in (None, first)
     await bridge.handle_inbound(_message("Second question."))
-    assert _session_of(await manager.wait_for(2)) == second
+    assert _session_of(gateway, await manager.wait_for(2)) == second
 
     assert "Switched to session" in await _command(gateway, f"/switch_session {first}")
     assert _current(repository) == first
     await bridge.handle_inbound(_message("Back to the first question."))
-    assert _session_of(await manager.wait_for(3)) == first
+    assert _session_of(gateway, await manager.wait_for(3)) == first
 
 
 def test_only_a_chat_write_makes_a_session_current(tmp_path: Path, backend: Backend) -> None:

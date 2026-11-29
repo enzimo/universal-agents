@@ -255,7 +255,8 @@ def _validate_isolation(config_loaded: bool) -> int:
     assert restored_ownerless is not None
     assert restored_ownerless.payload_meta.gateway_context.canonical_user_id is None
     assert restored_ownerless.payload_meta.gateway_context.task_context is None
-    assert restored_ownerless.payload_meta.gateway_context.session_key is None
+    assert restored_ownerless.payload_meta.gateway_context.delivery_ref is None
+    assert not hasattr(restored_ownerless.payload_meta.gateway_context, "session_key")
     assert restored_ownerless.payload_meta.conversation_id is None
     assert restored_ownerless.payload_meta.followup_to_task_id is None
 

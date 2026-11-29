@@ -192,7 +192,7 @@ async def test_setup_pages_for_delegated_work_route_to_the_configured_gateway(tm
     info = manager.get_task_info(parent.task_id)
     info.header.from_agent_id = "background_worker"
     info.header.response_routing_key = "background_worker"
-    info.meta.gateway_context = GatewayContext(session_key="session", canonical_user_id="owner")
+    info.meta.gateway_context = GatewayContext(delivery_ref="dr_session", canonical_user_id="owner")
     agent = _make_agent(tmp_path, task_manager=manager, instance_config_path="instance.yaml" if gateway_team else None)
     config = SimpleNamespace(manager=SimpleNamespace(team_id=gateway_team, response_queue_name="configured_gateway"))
     request = ToolSetupRequestV1(
@@ -215,7 +215,8 @@ async def test_setup_pages_for_delegated_work_route_to_the_configured_gateway(tm
     message = sent["message"]
     assert message.msg_content == request
     assert message.msg_header.idempotency_key == request.setup_request_id
-    assert message.msg_meta.gateway_context.session_key == "session"
+    assert message.msg_meta.gateway_context.delivery_ref == "dr_session"
+    assert not hasattr(message.msg_meta.gateway_context, "session_key")
 
 
 def test_raw_messages_cannot_carry_tool_setup_requests() -> None:
@@ -1443,11 +1444,7 @@ def test_model_facing_task_response_preserves_gateway_metadata_and_route(
     assert task_info is not None
     task_info.meta.gateway_context = GatewayContext(
         gateway_instance_name="gateway_test",
-        session_key="web_chat:default:browser_1",
-        channel_name="web_chat",
-        user_id="browser_1",
-        chat_id="default",
-        thread_id="default",
+        delivery_ref="dr_web_browser_1",
         delivery_mode="interactive",
         original_message_id="browser_msg_1",
     )
@@ -1488,12 +1485,10 @@ def test_model_facing_task_response_preserves_gateway_metadata_and_route(
     assert sent_message.msg_meta.msg_correlation_id == "corr_parent"
     assert sent_message.msg_meta.conversation_id == "conv_parent"
     assert sent_message.msg_meta.gateway_context is not None
-    assert (
-        sent_message.msg_meta.gateway_context.session_key
-        == "web_chat:default:browser_1"
-    )
-    assert sent_message.msg_meta.gateway_context.channel_name == "web_chat"
-    assert sent_message.msg_meta.gateway_context.chat_id == "default"
+    assert sent_message.msg_meta.gateway_context.delivery_ref == "dr_web_browser_1"
+    assert sent_message.msg_meta.gateway_context.delivery_mode == "interactive"
+    for forbidden_field in ("session_key", "channel_name", "chat_id", "thread_id", "user_id"):
+        assert not hasattr(sent_message.msg_meta.gateway_context, forbidden_field)
 
 
 def test_failed_credential_deletion_result_sends_terminal_response_without_retry(

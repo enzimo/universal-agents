@@ -366,15 +366,9 @@ def _gateway_context_for_resolved(
     *,
     delivery_mode: str,
 ) -> GatewayContext:
-    session = resolved.session
     return GatewayContext(
-        session_key=session.session_key,
-        delivery_ref=resolved.delivery_ref,
-        channel_name=session.channel_name,
-        user_id=session.user_id,
+        delivery_ref=resolved.delivery_ref or None,
         canonical_user_id=resolved.owner_canonical_user_id,
-        chat_id=session.chat_id,
-        thread_id=session.thread_id,
         delivery_mode=delivery_mode,
         scheduled_job_id=resolved.scheduled_job_id,
         original_message_id=resolved.original_message_id,
@@ -1118,10 +1112,24 @@ class GatewayProtocol1WorkBridge:
                 self._delivered_admin_targets.pop(oldest, None)
             already_sent = set()
             self._delivered_admin_targets[key] = already_sent
+        delivery_refs = getattr(self._projection, "_delivery_refs", None)
         for target in targets:
             if target.session_key in already_sent:
                 continue
-            envelope = decode_person_notify_envelope(delivery.verified, resolved=target)
+            effective_target = target
+            if not target.delivery_ref and delivery_refs is not None and target.session_key:
+                effective_target = ResolvedProtocol1Delivery(
+                    session_key=target.session_key,
+                    session=target.session,
+                    delivery_ref=delivery_refs.ref(target.session_key),
+                    conversation_id=target.conversation_id,
+                    correlation_id=target.correlation_id,
+                    scheduled_job_id=target.scheduled_job_id,
+                    original_message_id=target.original_message_id,
+                    owner_canonical_user_id=target.owner_canonical_user_id,
+                    request_record=target.request_record,
+                )
+            envelope = decode_person_notify_envelope(delivery.verified, resolved=effective_target)
             await self._manager_client.handle_response(envelope)
             already_sent.add(target.session_key)
         edge_id = str(delivery.verified.frame.audience.id or self.primary_edge)

@@ -380,13 +380,11 @@ class GatewayResponseCoordinator:
         meta = envelope.msg_meta
         correlation_id = str(getattr(meta, "msg_correlation_id", None) or "").strip()
         conversation_id = getattr(meta, "conversation_id", None)
-        gateway_context = getattr(meta, "gateway_context", None)
         request_record = (
             self._request_service.get(correlation_id) if correlation_id else None
         )
         session_key = str(
-            (getattr(gateway_context, "session_key", None) if gateway_context else None)
-            or (request_record.session_key if request_record is not None else None)
+            (request_record.session_key if request_record is not None else None)
             or ""
         ).strip()
         if not session_key and conversation_id:

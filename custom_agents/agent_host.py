@@ -416,14 +416,26 @@ class AgentProcessHost:
         self._start_work_bridge(hosted)
 
     def _work_bridge_accepting(self, hosted: _HostedAgent) -> bool:
-        """Whether this host still permits ``hosted`` to pull new work from its protocol 1 inbox (C31)."""
+        """Whether this host still permits ``hosted`` to pull new work from its protocol 1 inbox (C31, C45).
 
-        return (
-            not hosted.draining
-            and bool(hosted.accepting_work)
-            and self._draining is None
-            and self.agents.get(str(hosted.agent.id)) is hosted
-        )
+        Pausing stops execution, not admission (``custom_agents.task_admission_runtime``), so a
+        paused agent keeps pulling its own protocol 1 inbox while ``accepting_work`` stays False in
+        its published ``AgentRecord`` so worker pools do not dispatch delegated work to it.
+        """
+        from custom_agents.contract_drain_state import is_contract_draining
+        from custom_agents.lease_loss_wind_down import is_winding_down
+
+        if (
+            hosted.draining
+            or hosted.close_reason is not None
+            or self._draining is not None
+            or self.agents.get(str(hosted.agent.id)) is not hosted
+            or hosted.state in {"starting", "exiting", "stopped"}
+            or is_winding_down(hosted.agent)
+            or is_contract_draining(hosted.agent)
+        ):
+            return False
+        return bool(hosted.accepting_work) or hosted.state == "paused"
 
     def _start_work_bridge(self, hosted: _HostedAgent) -> None:
         if (

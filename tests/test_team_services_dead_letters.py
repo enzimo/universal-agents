@@ -901,7 +901,8 @@ async def test_c05_protocol1_admin_notice_sender_reaches_gateway_manager_client_
     assert delivered.msg_content.reason == DEAD_LETTER_NOTICE_REASON
     assert delivered.msg_meta is not None
     assert delivered.msg_meta.gateway_context is not None
-    assert delivered.msg_meta.gateway_context.chat_id == "chat-admin-1"
+    assert delivered.msg_meta.gateway_context.canonical_user_id == "person-admin"
+    assert not hasattr(delivered.msg_meta.gateway_context, "chat_id")
 
     # Multi-edge sends distinct notice_ids (and distinct Nats-Msg-Ids) so UA1_EDGE_WORK does not deduplicate.
     multi_sender = Protocol1AdminNoticeSender(

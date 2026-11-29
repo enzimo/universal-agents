@@ -921,7 +921,8 @@ def test_default_context_engine_hydrates_delivery_context_from_instance_config_e
     )
     assert "Instance Delivery Context:" in first.prompt
     assert "Quiet hours enabled: false" in first.prompt
-    assert "Default delivery channel: telegram" in first.prompt
+    assert "Default delivery channel:" not in first.prompt
+    assert "telegram" not in first.prompt
     assert "-100123" not in first.prompt
     assert "Notification routing mode: source_thread_or_default" in first.prompt
     assert "Preferred user communication tool: notify_user" in first.prompt

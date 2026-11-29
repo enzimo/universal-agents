@@ -281,7 +281,6 @@ class _Export:
             self.records.append(
                 _record(ScheduleRecordKind.SCHEDULE, schedule_id, schedule=entry)
             )
-            self._uses_session(getattr(gateway_context, "session_key", None))
             ids.append(schedule_id)
         return ids
 
@@ -908,7 +907,10 @@ class SchedulesSection:
     #    and GatewayContext gains opaque delivery_ref. Export strips runtime credentials and
     #    source delivery_ref, resolves delivery_ref into scheduled_target + session, carries
     #    owner_vouched directly without signing keys, and import stores owner_vouched directly.
-    schema_version: ClassVar[int] = 7
+    # 8: GatewayContext drops chat fields (session_key, channel_name, user_id, chat_id,
+    #    thread_id); schedules carry only opaque delivery_ref while chat routes live in
+    #    gateway_scheduled_targets + sessions.
+    schema_version: ClassVar[int] = 8
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = ScheduleTransferRecordV2
@@ -993,6 +995,10 @@ def _strip_legacy_schedule_credentials(record: dict[str, Any]) -> dict[str, Any]
         if gw.get(key) is not None:
             gw[key] = None
             changed = True
+    for legacy_chat_key in ("session_key", "channel_name", "user_id", "chat_id", "thread_id"):
+        if legacy_chat_key in gw:
+            gw.pop(legacy_chat_key, None)
+            changed = True
     if not changed:
         return record
     dumped = yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
@@ -1002,18 +1008,20 @@ def _strip_legacy_schedule_credentials(record: dict[str, Any]) -> dict[str, Any]
     return {**record, "schedule": {**entry, "markdown": updated_markdown}}
 
 
-def _upgrade_schedules_to_v7(records: SectionRecords) -> SectionRecords:
+def _upgrade_schedules_to_v8(records: SectionRecords) -> SectionRecords:
     return [_strip_legacy_schedule_credentials(record) for record in records]
 
 
 # V4 added optional Task.replied_message, V5 added timing_revision (initial value 0),
-# V6 added optional GatewayContext.parallel_thread (false when missing), and V7 replaced
+# V6 added optional GatewayContext.parallel_thread (false when missing), V7 replaced
 # legacy SignedTaskContextV1/SignedSchedulePermitV1 with protocol 1 AuthorityToken while
-# carrying vouching in owner_vouched and stripping carried task_context/schedule_run/delivery_ref.
-for _previous_schedules_version in (3, 4, 5, 6):
+# carrying vouching in owner_vouched and stripping carried task_context/schedule_run/delivery_ref,
+# and V8 removed chat fields (session_key, channel_name, user_id, chat_id, thread_id) from
+# GatewayContext.
+for _previous_schedules_version in (3, 4, 5, 6, 7):
     SECTION_UPGRADES[
         (SchedulesSection.name, _previous_schedules_version, SchedulesSection.schema_version)
-    ] = _upgrade_schedules_to_v7
+    ] = _upgrade_schedules_to_v8
 
 # Under a new team id (team_transfer.schedule_team_ids).
 TEAM_ID_RENAMES[SchedulesSection.name] = renamed_schedules

@@ -67,15 +67,11 @@ def render_current_request_context(
 
     gateway_context = getattr(meta, "gateway_context", None) if meta is not None else None
     delivery_mode = getattr(gateway_context, "delivery_mode", None)
-    channel_name = getattr(gateway_context, "channel_name", None)
-    if delivery_mode or channel_name:
+    if delivery_mode:
         if lines:
             lines.append("")
         lines.append("Gateway Delivery Context:")
-        if delivery_mode:
-            lines.append(f"- Delivery mode: {delivery_mode}")
-        if channel_name:
-            lines.append(f"- Channel: {channel_name}")
+        lines.append(f"- Delivery mode: {delivery_mode}")
         lines.append("- Delivery timing is handled by the gateway, not by the agent.")
 
     if lines:
@@ -253,16 +249,9 @@ def render_incoming_message_summary(
 
         gateway_context = getattr(meta, "gateway_context", None)
         if gateway_context is not None:
-            gateway_bits = []
-            for attr, label in [
-                ("delivery_mode", "delivery_mode"),
-                ("channel_name", "channel"),
-            ]:
-                value = getattr(gateway_context, attr, None)
-                if value:
-                    gateway_bits.append(f"{label}={value}")
-            if gateway_bits:
-                lines.append(f"- Gateway context: {', '.join(gateway_bits)}")
+            delivery_mode = getattr(gateway_context, "delivery_mode", None)
+            if delivery_mode:
+                lines.append(f"- Gateway context: delivery_mode={delivery_mode}")
 
     if header is not None:
         if getattr(header, "from_agent_id", None):

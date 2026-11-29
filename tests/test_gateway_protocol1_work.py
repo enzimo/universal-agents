@@ -463,12 +463,18 @@ def test_edge_task_result_wakes_response_channel_recovers_original_message_id_an
             assert delivered.msg_meta.conversation_id == "conv_alice_1"
             gc = delivered.msg_meta.gateway_context
             assert gc is not None
-            assert gc.session_key == "telegram:alice:100"
-            assert gc.channel_name == "telegram"
-            assert gc.chat_id == "100"
-            assert gc.thread_id == "55"
+            assert gc.delivery_ref == delivery_refs.ref("telegram:alice:100")
             assert gc.original_message_id == "tg_msg_999"
             assert gc.canonical_user_id == "alice"
+            projected = env["projection"].project(
+                envelope=delivered,
+                rendered_text="Sunny, 21C.",
+                request_record=env["bridge"]._requests.get("corr_alice_1"),
+            )
+            assert projected.session_key == "telegram:alice:100"
+            assert projected.channel_name == "telegram"
+            assert projected.chat_id == "100"
+            assert projected.thread_id == "55"
 
             # Duplicate redelivery hits replay fast path and never enqueues a second response.
             dup_msg = _FakeJetStreamMsg(
@@ -690,8 +696,13 @@ def test_late_interactive_reply_scheduled_target_and_reply_leftovers_on_protocol
     )
     assert len(env["unsolicited"]) == 1
     assert GatewayDeliveryPresentation.render_envelope(env["unsolicited"][0]) == "Finished after timeout."
-    assert env["unsolicited"][0].msg_meta.gateway_context.session_key == "web:alice:late"
+    assert env["unsolicited"][0].msg_meta.gateway_context.delivery_ref == delivery_refs.ref("web:alice:late")
     assert env["unsolicited"][0].msg_meta.gateway_context.original_message_id == "web_req_77"
+    assert env["projection"].project(
+        envelope=env["unsolicited"][0],
+        rendered_text="Finished after timeout.",
+        request_record=env["bridge"]._requests.get(env["unsolicited"][0].msg_meta.msg_correlation_id),
+    ).session_key == "web:alice:late"
 
     # 2. Scheduled run delivery resolves strictly to the schedule's chat.
     sched_signed = _sign_task_result(
@@ -716,8 +727,13 @@ def test_late_interactive_reply_scheduled_target_and_reply_leftovers_on_protocol
     )
     assert len(env["unsolicited"]) == 2
     assert GatewayDeliveryPresentation.render_envelope(env["unsolicited"][1]) == "Daily digest ready."
-    assert env["unsolicited"][1].msg_meta.gateway_context.session_key == "telegram:alice:sched"
+    assert env["unsolicited"][1].msg_meta.gateway_context.delivery_ref == delivery_refs.ref("telegram:alice:sched")
     assert env["unsolicited"][1].msg_meta.gateway_context.scheduled_job_id == "sched_daily_1"
+    assert env["projection"].project(
+        envelope=env["unsolicited"][1],
+        rendered_text="Daily digest ready.",
+        request_record=None,
+    ).session_key == "telegram:alice:sched"
 
     # 3. ReplyLeftovers (setup-incident fix 1): a second protocol 1 result left queued
     # when response_channel closes is never dropped and is handed to on_unsolicited.
@@ -1005,7 +1021,7 @@ def test_c25_missing_delivery_ref_refused_and_cross_session_schedule_id_stripped
     )
     assert len(env["unsolicited"]) == 1
     bob_env = env["unsolicited"][0]
-    assert bob_env.msg_meta.gateway_context.session_key == "telegram:bob:main"
+    assert bob_env.msg_meta.gateway_context.delivery_ref == delivery_refs.ref("telegram:bob:main")
     assert bob_env.msg_meta.gateway_context.scheduled_job_id is None
     assert bob_env.msg_meta.gateway_context.delivery_mode != "cron"
     projected = projection.project(envelope=bob_env, rendered_text="Bob's own message", request_record=None)
@@ -1588,7 +1604,12 @@ def test_c33_c36_admin_notify_per_target_tracking_and_no_target_acknowledgement(
     orig_handle = env["manager_client"].handle_response
 
     async def _flaky_handle(envelope: MessageEnvelope) -> None:
-        session_key = envelope.msg_meta.gateway_context.session_key
+        projected = env["projection"].project(
+            envelope=envelope,
+            rendered_text=envelope.msg_content.text,
+            request_record=None,
+        )
+        session_key = projected.session_key
         if session_key == "web:admin2:main" and not fail_admin2_once["failed"]:
             fail_admin2_once["failed"] = True
             raise RuntimeError("transient chat send timeout")
@@ -1848,7 +1869,12 @@ def test_c36_two_edge_admin_notice_delivers_on_admin_edge_and_acks_without_dlq_o
     assert web_msg.is_acked
     assert not web_env["gw_live"].nc.dlq_publishes
     assert len(web_env["unsolicited"]) == 1
-    assert web_env["unsolicited"][0].msg_meta.gateway_context.session_key == "web:admin1:main"
+    assert web_env["unsolicited"][0].msg_meta.gateway_context.delivery_ref == web_env["delivery_refs"].ref("web:admin1:main")
+    assert web_env["projection"].project(
+        envelope=web_env["unsolicited"][0],
+        rendered_text=web_env["unsolicited"][0].msg_content.text,
+        request_record=None,
+    ).session_key == "web:admin1:main"
 
     # Deliver on slack edge: no admin session -> logs error, records event, acks cleanly, NO DLQ notice!
     (slack_rx,) = slack_env["bridge"].build_edge_receivers(

@@ -46,9 +46,6 @@ def _pinned_memory_context_for_agent(
     canonical_user_id: str = "",
 ) -> PinnedMemoryRequestContext:
     current_task_id, task_meta = _active_task_context(agent)
-    gateway_context = (
-        getattr(task_meta, "gateway_context", None) if task_meta is not None else None
-    )
     resolved_user_id = str(canonical_user_id or "").strip() or _verified_owner(agent)
     return PinnedMemoryRequestContext(
         team_id=getattr(agent, "team_id", None),
@@ -62,10 +59,6 @@ def _pinned_memory_context_for_agent(
             if task_meta is not None
             else None,
             task_id=current_task_id,
-            gateway_session_key=getattr(gateway_context, "session_key", None),
-            channel_name=getattr(gateway_context, "channel_name", None),
-            chat_id=getattr(gateway_context, "chat_id", None),
-            thread_id=getattr(gateway_context, "thread_id", None),
         ),
         actor=PinnedMemoryActor(
             kind="agent",

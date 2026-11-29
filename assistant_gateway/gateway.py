@@ -785,6 +785,7 @@ def _resolve_admin_targets(
     config: GatewayInstanceConfig,
     session_repository: SessionRepository,
     identity_repository: IdentityRepository,
+    delivery_refs: Any = None,
 ) -> tuple[Any, ...]:
     """Resolve one active chat session per active team administrator on this gateway (C33, C36)."""
 
@@ -823,11 +824,16 @@ def _resolve_admin_targets(
         if session.session_key in seen_sessions:
             continue
         seen_sessions.add(session.session_key)
+        resolved_ref = (
+            delivery_refs.ref(session.session_key)
+            if delivery_refs is not None and session.session_key
+            else ""
+        )
         targets.append(
             ResolvedProtocol1Delivery(
                 session_key=session.session_key,
                 session=session,
-                delivery_ref="",
+                delivery_ref=resolved_ref,
                 conversation_id=session.conversation_id,
                 correlation_id=None,
                 scheduled_job_id=None,
@@ -901,6 +907,7 @@ def _gateway_protocol1_work_bridge(
             config=config,
             session_repository=session_repository,
             identity_repository=identity_repository,
+            delivery_refs=getattr(projection, "_delivery_refs", None),
         ),
         logger=logger,
     )
@@ -1505,6 +1512,7 @@ class UserGateway:
             requests=self._request_service,
             sessions=self.session_repository,
             transcript=self._transcript_service,
+            delivery_refs=getattr(self._delivery_projection, "_delivery_refs", None),
         )
         self._response_coordinator = GatewayResponseCoordinator(
             settings=GatewayResponseCoordinatorSettings(

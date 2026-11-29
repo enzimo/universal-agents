@@ -109,9 +109,9 @@ def test_delivery_ref_scan_logs_when_limit_reached_and_queries_only_unowned_sess
 
     from assistant_gateway.application import delivery_projection as mod
     from assistant_gateway.application.delivery_projection import (
-        DeliveryPersonMismatch,
         GatewayDeliveryProjection,
         GatewayDeliveryProjectionSettings,
+        UnknownDeliveryRefError,
     )
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
@@ -164,13 +164,14 @@ def test_delivery_ref_scan_logs_when_limit_reached_and_queries_only_unowned_sess
     )
 
     with caplog.at_level(logging.WARNING, logger="test.projection.c31"):
-        with pytest.raises(DeliveryPersonMismatch):
+        with pytest.raises(UnknownDeliveryRefError):
             projection.project(envelope=envelope, rendered_text="Ben's reminder.", request_record=None)
 
     assert list_calls == [(2, "usr_ben")]
     assert unowned_calls == [2]
     assert "event=gateway_delivery_ref_scan_limit_reached scope=person" in caplog.text
     assert "event=gateway_delivery_ref_scan_limit_reached scope=unowned" in caplog.text
+    assert "event=gateway_unknown_delivery_ref" in caplog.text
 
 
 def test_delivery_ref_does_not_overwrite_another_persons_scheduled_target(caplog) -> None:

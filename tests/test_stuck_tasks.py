@@ -154,9 +154,7 @@ def record(
     at = at or datetime.now(timezone.utc)
     context = GatewayContext(
         canonical_user_id="jordan",
-        session_key="telegram:jordan",
-        channel_name="telegram",
-        chat_id="42",
+        delivery_ref="dr_telegram_jordan",
         task_context=signed_task_context("jordan", team_id="team", root_task_id=task_id) if signed else None,
     )
     task = Task(
@@ -257,7 +255,8 @@ async def test_a_request_whose_worker_stopped_is_reported_once_as_the_persons_re
     (envelope,) = chats(lead)
     assert envelope.msg_header.to_routing_path == GATEWAY_ROUTE
     assert envelope.msg_content.reason == "work_stuck"
-    assert envelope.msg_meta.gateway_context.session_key == "telegram:jordan"
+    assert envelope.msg_meta.gateway_context.delivery_ref == "dr_telegram_jordan"
+    assert not hasattr(envelope.msg_meta.gateway_context, "session_key")
     (incident,) = open_incidents(lead)
     assert (incident.subject_id, incident.reason) == ("root", TASK_OWNER_GONE)
 

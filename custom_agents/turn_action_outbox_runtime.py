@@ -616,9 +616,6 @@ async def _notify_user_delegated_work_started(
             "correlation_id": correlation_id,
             "delegated_task_id": delegated_task_id,
             "target_named_agent_type": target_named_agent_type,
-            "channel_name": getattr(gateway_context, "channel_name", None),
-            "chat_id": getattr(gateway_context, "chat_id", None),
-            "thread_id": getattr(gateway_context, "thread_id", None),
         },
     )
     return True

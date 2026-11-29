@@ -156,9 +156,8 @@ def test_notify_user_publishes_user_notification_to_gateway_preferred_target(
         _agent_ctx.set(None)
 
     assert result["status"] == "success"
-    assert result["channel_name"] == "telegram"
-    assert "chat_id" not in result
-    assert "thread_id" not in result
+    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert forbidden_key not in result
     assert result["attachment_count"] == 1
     assert result["attachments"][0]["path"] == str(screenshot)
     assert result["task_history_recorded"] is True
@@ -180,10 +179,9 @@ def test_notify_user_publishes_user_notification_to_gateway_preferred_target(
     assert envelope.msg_content.source_task_id == "task_1"
     assert envelope.msg_meta.conversation_id == "conversation_1"
     assert envelope.msg_meta.followup_to_task_id == "task_1"
-    assert envelope.msg_meta.gateway_context.channel_name == "telegram"
-    assert envelope.msg_meta.gateway_context.chat_id == "-100123"
-    assert envelope.msg_meta.gateway_context.thread_id == "42"
-    assert envelope.msg_meta.gateway_context.session_key == "preferred_session"
+    assert envelope.msg_meta.gateway_context.delivery_mode == "agent_notification"
+    for forbidden_field in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert not hasattr(envelope.msg_meta.gateway_context, forbidden_field)
     agent.task_manager.append_history_entry.assert_called_once()
     history_call = agent.task_manager.append_history_entry.call_args
     assert history_call.args[0] == "task_1"
@@ -192,8 +190,8 @@ def test_notify_user_publishes_user_notification_to_gateway_preferred_target(
         == "User-visible notification sent through notify_user: Done with the GitHub task."
     )
     assert history_call.kwargs["details"]["event"] == "notify_user_sent"
-    assert "chat_id" not in history_call.kwargs["details"]
-    assert "thread_id" not in history_call.kwargs["details"]
+    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key"):
+        assert forbidden_key not in history_call.kwargs["details"]
     assert (
         history_call.kwargs["details"]["message_preview"]
         == "Done with the GitHub task."
@@ -266,12 +264,8 @@ def test_notify_user_can_target_current_thread(tmp_path: Path) -> None:
     config_path = _write_config(tmp_path)
     active_context = GatewayContext(
         gateway_instance_name="test-instance",
-        session_key="source_session",
-        channel_name="telegram",
-        user_id="telegram_user_1",
+        delivery_ref="dr_source_session_ref",
         canonical_user_id="canonical_test_user",
-        chat_id="-100999",
-        thread_id="99",
         delivery_mode="interactive",
         original_message_id="msg_1",
     )
@@ -290,13 +284,12 @@ def test_notify_user_can_target_current_thread(tmp_path: Path) -> None:
         _agent_ctx.set(None)
 
     assert result["status"] == "success"
-    assert result["channel_name"] == "telegram"
-    assert "chat_id" not in result
-    assert "thread_id" not in result
+    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert forbidden_key not in result
 
     team_comms.send_message.assert_awaited_once()
     envelope = team_comms.send_message.await_args.kwargs["message"]
-    assert envelope.msg_meta.gateway_context.session_key == "source_session"
+    assert envelope.msg_meta.gateway_context.delivery_ref == "dr_source_session_ref"
     assert envelope.msg_meta.gateway_context.delivery_mode == "interactive"
     assert envelope.msg_meta.gateway_context.canonical_user_id == "canonical_test_user"
     assert envelope.msg_meta.gateway_context.original_message_id == "msg_1"
@@ -315,11 +308,8 @@ def test_notify_user_auto_targets_active_web_chat_thread(tmp_path: Path, monkeyp
     screenshot.write_bytes(b"png-data")
     active_context = GatewayContext(
         gateway_instance_name="test-instance",
-        session_key="website:web-chat:browser_1",
-        channel_name="website",
-        user_id="browser_1",
+        delivery_ref="dr_web_browser_1",
         canonical_user_id="canonical_test_user",
-        chat_id="web-chat",
         delivery_mode="interactive",
         original_message_id="browser_msg_1",
         task_context=signed_task_token(
@@ -347,16 +337,14 @@ def test_notify_user_auto_targets_active_web_chat_thread(tmp_path: Path, monkeyp
         _agent_ctx.set(None)
 
     assert result["status"] == "success"
-    assert result["channel_name"] == "website"
-    assert "chat_id" not in result
+    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert forbidden_key not in result
     assert result["attachment_count"] == 1
 
     team_comms.send_message.assert_awaited_once()
     envelope = team_comms.send_message.await_args.kwargs["message"]
-    assert envelope.msg_meta.gateway_context.session_key == "website:web-chat:browser_1"
+    assert envelope.msg_meta.gateway_context.delivery_ref == "dr_web_browser_1"
     assert envelope.msg_meta.gateway_context.delivery_mode == "interactive"
-    assert envelope.msg_meta.gateway_context.channel_name == "website"
-    assert envelope.msg_meta.gateway_context.chat_id == "web-chat"
     assert envelope.msg_content.attachments[0].path == str(screenshot)
 
 
@@ -366,11 +354,8 @@ def test_notify_user_explicit_default_uses_preferred_target_during_interactive_t
     config_path = _write_config(tmp_path)
     active_context = GatewayContext(
         gateway_instance_name="test-instance",
-        session_key="website:web-chat:browser_1",
-        channel_name="website",
-        user_id="browser_1",
+        delivery_ref="dr_web_browser_1",
         canonical_user_id="canonical_test_user",
-        chat_id="web-chat",
         delivery_mode="interactive",
     )
     team_comms = SimpleNamespace(send_message=AsyncMock())
@@ -386,12 +371,11 @@ def test_notify_user_explicit_default_uses_preferred_target_during_interactive_t
         _agent_ctx.set(None)
 
     assert result["status"] == "success"
-    assert result["channel_name"] == "telegram"
-    assert "chat_id" not in result
+    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert forbidden_key not in result
 
     team_comms.send_message.assert_awaited_once()
     envelope = team_comms.send_message.await_args.kwargs["message"]
-    assert envelope.msg_meta.gateway_context.session_key == "preferred_session"
     assert envelope.msg_meta.gateway_context.delivery_mode == "agent_notification"
 
 
@@ -401,12 +385,8 @@ def test_notify_user_memory_class_forces_memory_notification_target(
     config_path = _write_config(tmp_path)
     active_context = GatewayContext(
         gateway_instance_name="test-instance",
-        session_key="discord:discord_chat_1:thread_1",
-        channel_name="discord",
-        user_id="discord_user_1",
+        delivery_ref="dr_discord_thread_1",
         canonical_user_id="canonical_test_user",
-        chat_id="discord_chat_1",
-        thread_id="thread_1",
         delivery_mode="interactive",
     )
     team_comms = SimpleNamespace(send_message=AsyncMock())
@@ -431,14 +411,12 @@ def test_notify_user_memory_class_forces_memory_notification_target(
     assert result["notification_class"] == "memory"
     assert result["requested_target"] == "current_thread"
     assert result["effective_target"] == "default"
-    assert result["channel_name"] == "telegram"
-    assert "chat_id" not in result
+    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert forbidden_key not in result
 
     team_comms.send_message.assert_awaited_once()
     envelope = team_comms.send_message.await_args.kwargs["message"]
     assert envelope.msg_meta.gateway_context.delivery_mode == "agent_notification"
-    assert envelope.msg_meta.gateway_context.channel_name == "telegram"
-    assert envelope.msg_meta.gateway_context.chat_id == "-100123"
     history_details = agent.task_manager.append_history_entry.call_args.kwargs[
         "details"
     ]
@@ -453,11 +431,8 @@ def test_notify_user_auto_can_be_forced_to_preferred_target_during_interactive_t
     config_path = _write_config(tmp_path, notification_routing_mode="default_target")
     active_context = GatewayContext(
         gateway_instance_name="test-instance",
-        session_key="website:web-chat:browser_1",
-        channel_name="website",
-        user_id="browser_1",
+        delivery_ref="dr_web_browser_1",
         canonical_user_id="canonical_test_user",
-        chat_id="web-chat",
         delivery_mode="interactive",
     )
     team_comms = SimpleNamespace(send_message=AsyncMock())
@@ -473,12 +448,11 @@ def test_notify_user_auto_can_be_forced_to_preferred_target_during_interactive_t
         _agent_ctx.set(None)
 
     assert result["status"] == "success"
-    assert result["channel_name"] == "telegram"
-    assert "chat_id" not in result
+    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert forbidden_key not in result
 
     team_comms.send_message.assert_awaited_once()
     envelope = team_comms.send_message.await_args.kwargs["message"]
-    assert envelope.msg_meta.gateway_context.session_key == "preferred_session"
     assert envelope.msg_meta.gateway_context.delivery_mode == "agent_notification"
 
 
@@ -515,7 +489,7 @@ def test_notify_user_resolves_instance_config_from_runtime_config(
         _agent_ctx.set(None)
 
     assert result["status"] == "success"
-    assert result["channel_name"] == "telegram"
+    assert "channel_name" not in result
     team_comms.send_message.assert_awaited_once()
 
 
@@ -536,7 +510,7 @@ def test_notify_user_resolves_instance_config_from_agent_instance_root(
         _agent_ctx.set(None)
 
     assert result["status"] == "success"
-    assert result["channel_name"] == "telegram"
+    assert "channel_name" not in result
     team_comms.send_message.assert_awaited_once()
 
 
@@ -570,16 +544,23 @@ def test_notify_user_logs_runtime_config_failure_before_instance_root_fallback(
     team_comms.send_message.assert_awaited_once()
 
 
-def test_notify_user_rejects_app_target_without_chat_id(tmp_path: Path) -> None:
+def test_notify_user_never_returns_or_embeds_chat_fields(tmp_path: Path) -> None:
+    """A2: agents never inspect or return channel/chat_id; the gateway resolves delivery targets."""
     config_path = _write_config(tmp_path, channel_name="telegram", chat_id="")
-    set_agent_ref(_fake_agent(config_path))
+    team_comms = SimpleNamespace(send_message=AsyncMock())
+    set_agent_ref(_fake_agent(config_path, team_comms=team_comms))
     try:
-        result = _notify("Cannot route this.")
+        result = _notify("Gateway resolves the target.")
     finally:
         _agent_ctx.set(None)
 
-    assert result["status"] == "error"
-    assert "delivery.default_target.chat_id" in result["error"]
+    assert result["status"] == "success"
+    for forbidden in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert forbidden not in result
+    envelope = team_comms.send_message.await_args.kwargs["message"]
+    dumped_gw = envelope.msg_meta.gateway_context.model_dump()
+    for forbidden in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert forbidden not in dumped_gw
 
 
 def test_notify_user_rejects_attachments_from_instance_root_and_database(tmp_path: Path) -> None:
@@ -699,20 +680,21 @@ def test_a_default_notice_for_another_person_goes_to_their_route_never_the_first
     from custom_tools.providers.communication import _notify_user_gateway_context
 
     first = _notify_user_gateway_context(config, target="default", source_meta=None, person_id="usr_first")
-    assert (first.chat_id, first.canonical_user_id) == ("chat_first", "usr_first")
+    assert first.canonical_user_id == "usr_first"
+    assert not hasattr(first, "chat_id")
 
     ben = _notify_user_gateway_context(
         config, target="default", source_meta=_meta_for("usr_ben", scheduled_job_id="mem_rev_user_test_usr_ben"),
         person_id="usr_ben",
     )
     assert ben.canonical_user_id == "usr_ben" and ben.scheduled_job_id == "mem_rev_user_test_usr_ben"
-    assert ben.chat_id != "chat_first"
+    assert not hasattr(ben, "chat_id")
 
     with pytest.raises(ValueError, match="No chat is known"):
         _notify_user_gateway_context(config, target="default", source_meta=None, person_id="usr_ben")
     with pytest.raises(ValueError, match="No chat is known"):  # a route that belongs to someone else
         _notify_user_gateway_context(
-            config, target="default", source_meta=_meta_for("usr_first", session_key="session_first"), person_id="usr_ben"
+            config, target="default", source_meta=_meta_for("usr_first", delivery_ref="dr_first"), person_id="usr_ben"
         )
 
 

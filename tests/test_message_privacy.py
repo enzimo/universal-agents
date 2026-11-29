@@ -125,7 +125,8 @@ def test_delivery_prompts_do_not_disclose_channel_addresses(tmp_path):
     config.delivery.default_target.chat_id = "private-chat-id"
     config.delivery.default_target.thread_id = "private-thread-id"
     rendered = render_delivery_settings_context(config.delivery)
-    assert "Default delivery channel: telegram" in rendered
+    assert "Default delivery channel:" not in rendered
+    assert "telegram" not in rendered
     assert "private-chat-id" not in rendered
     assert "private-thread-id" not in rendered
     summary = render_incoming_message_summary(
@@ -134,14 +135,14 @@ def test_delivery_prompts_do_not_disclose_channel_addresses(tmp_path):
         meta=MessageMeta(
             gateway_context=GatewayContext(
                 gateway_instance_name="private-instance",
-                session_key="private-session",
-                channel_name="telegram",
-                chat_id="private-chat-id",
+                delivery_ref="dr_opaque_ref_for_test",
+                delivery_mode="interactive",
                 original_message_id="private-message",
             )
         ),
     )
-    assert "channel=telegram" in summary
+    assert "delivery_mode=interactive" in summary
+    assert "channel=" not in summary
     assert "private-" not in summary
 
 

@@ -111,6 +111,9 @@ def _sessions(repository: Any) -> None:
     repository.upsert_scheduled_target(
         scheduled_job_id="sched_daily", session_key="sess_ana", conversation_id="conv_sched", owner_canonical_user_id="usr_ana"
     )
+    repository.upsert_scheduled_target(
+        scheduled_job_id="sched_gone", session_key="sess_gone", conversation_id="conv_gone", owner_canonical_user_id="usr_gone"
+    )
 
 
 def _schedules(store: ScheduleStore, heartbeat_source: str) -> None:
