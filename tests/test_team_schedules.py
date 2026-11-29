@@ -28,7 +28,10 @@ from assistant_gateway.application.commands.context import GatewayActorContext
 from assistant_gateway.application.commands.manager_control import ManagerControlCommandRequest
 from assistant_gateway.application.delivery_service import GatewayDeliveryService
 from assistant_gateway.application.identity_service import GatewayIdentityService, GatewayIdentitySettings
-from assistant_gateway.application.manager_control_command_service import GatewayManagerControlCommandService
+from assistant_gateway.application.manager_control_command_service import (
+    SCHEDULE_CONTROL_UNVERIFIED_TEXT,
+    GatewayManagerControlCommandService,
+)
 from assistant_gateway.application.request_context import (
     GatewayRequestContextService,
     GatewayRequestContextSettings,
@@ -954,7 +957,7 @@ async def test_schedule_change_without_session_key_refuses_unidentified_routes(t
 
 
 @pytest.mark.asyncio
-async def test_schedule_controls_with_gateway_users_disabled(team: Team, tmp_path: Path) -> None:
+async def test_schedule_controls_with_gateway_users_disabled(team: Team, tmp_path: Path, caplog) -> None:
     """With gateway.users.enabled=false, console, CLI wrappers and Web Chat work; chat-app routes stay refused."""
 
     stack = _RealGatewayStack(
@@ -1054,16 +1057,24 @@ async def test_schedule_controls_with_gateway_users_disabled(team: Team, tmp_pat
     bo_tg_session = stack.open_session(stack.telegram_route("bo", include_canonical=False))
     assert bo_tg_session.owner_canonical_user_id is None
     stack.transport.calls.clear()
+    caplog.set_level(logging.WARNING, logger="assistant_gateway.application.manager_control_command_service")
     for session_key in (None, bo_tg_session.session_key):
-        with pytest.raises(PermissionError):
-            await stack.chat_commands.execute(
-                ManagerControlCommandRequest(
-                    command="/disable schedule sched_tg_off",
-                    current_session_key=session_key,
-                    actor=bo_tg_no_canonical,
-                )
+        refused_reply = await stack.chat_commands.execute(
+            ManagerControlCommandRequest(
+                command="/disable schedule sched_tg_off",
+                current_session_key=session_key,
+                actor=bo_tg_no_canonical,
             )
+        )
+        assert refused_reply.text == SCHEDULE_CONTROL_UNVERIFIED_TEXT
+        assert refused_reply.session_key == session_key
     assert stack.transport.calls == []
+    refusal_logs = [
+        record.getMessage() for record in caplog.records
+        if "event=schedule_control_refused_unverified" in record.getMessage()
+    ]
+    assert len(refusal_logs) == 2
+    assert all("channel_name=telegram user_id=tg_bo chat_id=chat_bo" in line for line in refusal_logs)
 
     # Leftover chat-app session that still has an owner from an earlier users-on period:
     # the change path refuses with no change command sent.
@@ -1090,16 +1101,32 @@ async def test_schedule_controls_with_gateway_users_disabled(team: Team, tmp_pat
         )
     assert stack.transport.calls == []
 
-    with pytest.raises(PermissionError):
-        await stack.chat_commands.execute(
-            ManagerControlCommandRequest(
-                command="/disable schedule sched_tg_off",
-                current_session_key=leftover_tg_session.session_key,
-                actor=ada_tg_no_canonical,
-            )
+    leftover_reply = await stack.chat_commands.execute(
+        ManagerControlCommandRequest(
+            command="/disable schedule sched_tg_off",
+            current_session_key=leftover_tg_session.session_key,
+            actor=ada_tg_no_canonical,
         )
+    )
+    assert leftover_reply.text == SCHEDULE_CONTROL_UNVERIFIED_TEXT
     assert all(kind == "schedules.list" for kind, _ref, _body in stack.transport.calls)
     assert team.store.get_scheduled_message("sched_tg_off").enabled is True
+
+    # A verified caller naming a leftover session owned by someone else: with users off the
+    # session is not owner-checked, so the change must be signed for the caller (Bo, from the
+    # verified Web Chat route), never for the session's owner (Ada).
+    team.add("sched_bo_off", "bo", session_key=leftover_tg_session.session_key)
+    stack.transport.calls.clear()
+    assert await stack.schedules.disable(
+        "sched_bo_off",
+        route=stack.web_route("bo"),
+        session_key=leftover_tg_session.session_key,
+        expected_record_digest=team.version("sched_bo_off"),
+    ) is True
+    assert team.store.get_scheduled_message("sched_bo_off").enabled is False
+    assert [(kind, ref) for kind, ref, _body in stack.transport.calls] == [
+        ("schedules.disable", reference_of("bo")),
+    ]
 
 
 # -- delivery references -------------------------------------------------------------

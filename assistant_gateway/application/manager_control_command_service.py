@@ -29,6 +29,11 @@ from assistant_gateway.application.website_application import (
 from mcp_control.hosting import start_failure_sentence
 
 LOGGER = logging.getLogger(__name__)
+SCHEDULE_CONTROL_UNVERIFIED_TEXT = (
+    "Schedules cannot be listed or changed from this chat because it is not linked to an "
+    "active person on this team. Ask an administrator to link this chat account to your "
+    "person, or manage your schedules in Web Chat. Nothing was changed."
+)
 STOP_USAGE = (
     "Usage: /stop, /stop task <task_id>, /stop conversation, "
     "/stop session, /stop all, or /stop objective <objective_id>"
@@ -350,6 +355,21 @@ class GatewayManagerControlCommandService:
                 return await self._execute_schedule_control(request, schedule_selection)
             except (ScheduleControlRefused, TeamCommandRefused, TeamServicesUnavailable) as error:
                 return ManagerControlCommandResult(session_key=request.current_session_key, text=str(error))
+            except PermissionError as error:
+                # The route names no active person for this team (or a session that is not
+                # theirs): nothing was sent to the manager. Tell the sender what is missing.
+                LOGGER.warning(
+                    "Schedule control refused for an unverified chat. event=schedule_control_refused_unverified "
+                    "channel_name=%s user_id=%s chat_id=%s reason=%s",
+                    request.actor.channel_name,
+                    request.actor.user_id,
+                    request.actor.chat_id,
+                    error,
+                )
+                return ManagerControlCommandResult(
+                    session_key=request.current_session_key,
+                    text=SCHEDULE_CONTROL_UNVERIFIED_TEXT,
+                )
         selection = _parse_runtime_control(command)
         if isinstance(selection, str):
             return ManagerControlCommandResult(
