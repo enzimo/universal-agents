@@ -938,7 +938,9 @@ Local files a `gog` command reads or writes (`drive upload`, `--attach`,
 `--out` and similar) are decided too, file by file, for the same agent and
 person, by the same rules as the agent's own file tools. A block on a file or
 folder, or a folder the agent or its person may not use, refuses the command
-with `access_denied` before it runs.
+with `access_denied` before it runs. Credential files (such as `.env`,
+`team.env`, `.ssh` keys or `.pem` files) are always refused, as they are for
+the file tools, so no grant lets a command upload or overwrite one.
 
 Last, if the tool uses a stored credential, the broker picks it through an
 [account link](#account-links).

@@ -239,7 +239,9 @@ The broker checks every `gog` command before it runs:
   shared `team/` and `agents/` folders, and they follow the same file access
   rules as the agent's own file tools: a block on a file or folder, a missing
   folder grant, or a worker's narrower access refuses the command with
-  `access_denied` and the reason, before `gog` runs. Files the command writes
+  `access_denied` and the reason, before `gog` runs. Credential files (such
+  as `.env`, `team.env`, `.ssh` keys or `.pem` files) are always refused with
+  `sensitive_path_denied`, whatever access the agent holds. Files the command writes
   are checked again before they are saved, so a block added while it ran
   still stops them. The broker copies files through a private folder, so
   links pointing elsewhere are refused and `gog` never opens an agent-chosen

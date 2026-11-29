@@ -2086,7 +2086,8 @@ CLI files (`secure_tool_broker/task_files.py`) and the gateway workspace
 browser use `safe_open` too. Sensitive names (env files such as `team.env`, SSH private
 keys, `.pem` files, credential folders such as `.ssh`) come from one list,
 `access_control/sensitive_paths.py`, used by the file tools, the shell tool's
-path arguments, attachments in both directions and the workspace browser, so
+path arguments, attachments in both directions, the workspace browser and the
+broker's staged CLI files, so
 no check refuses a name another one lets through. `notify_user` attachments
 (from the person's folder, `team/`, `agents/`, a data folder, or something
 shared with the person, when the agent-side decision allowed reading it) are
@@ -2360,7 +2361,10 @@ The broker and the runtime share the catalog package, which imports only
 contracts, because the broker never imports agent code. The broker checks
 every `gh`/`gog` command line with one unambiguous parser and runs exactly the
 checked arguments; local files named by a command are copied through a private
-folder and limited to the requesting person's folders. Each of those files is
+folder and limited to the requesting person's folders. Credential names
+(`access_control/sensitive_paths.py`) are refused first, for every input,
+output and file written below an output folder, before any access decision,
+with the file tools' `sensitive_path_denied` code. Each remaining file is
 also decided by the access service (`secure_tool_broker/task_files.py` through
 `BrokerAccessGate.decide_folder_for_context`), with the same verified agent and
 person as the broker's action check, so blocks, folder grants and a worker's

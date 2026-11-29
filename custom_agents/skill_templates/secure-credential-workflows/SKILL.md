@@ -638,7 +638,9 @@ raw credential in any field.
   shared `team/` and `agents/` folders. They obey the same file access as your
   file tools: a blocked file or a folder you or your person may not use is
   refused with `access_denied` before the command runs; follow the reply's
-  next step rather than trying the same file another way. The broker copies
+  next step rather than trying the same file another way. Credential files
+  (`.env`, `team.env`, `.ssh` keys, `.pem` files) are always refused with
+  `sensitive_path_denied`; never rename or copy one to get past this. The broker copies
   them through a private folder, so links to other places are refused; outputs appear at the path you
   gave, listed in `local_files_written`. It refuses auth, credential, config,
   service-account, impersonation, verbose, self-update, local server, hook and

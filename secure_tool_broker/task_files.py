@@ -8,8 +8,10 @@ configuration with an attachment.
 
 Paths are limited to the folders of the person the request is for (their
 folder under ``workspaces/users`` plus the shared ``team/`` and ``agents/``;
-see ``runtime_settings.instance_layout``), and every input and output is
-decided by the access service (``BrokerAccessGate.decide_folder_for_context``)
+see ``runtime_settings.instance_layout``). Credential file names (``.env``,
+``.ssh``, key files; ``access_control.sensitive_paths``) are refused by name
+first, as the agent's own file tools refuse them, so no folder grant lets a
+command upload or overwrite one. Every other input and output is decided by the access service (``BrokerAccessGate.decide_folder_for_context``)
 for the verified agent and person before anything is copied in or out. Files
 are opened one path component at a time without following symbolic links
 (``access_control.safe_open``), and never handed to the CLI directly: inputs
@@ -29,13 +31,14 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Protocol
 
 from access_control import safe_open
 from access_control.decisions import REASON_ACCESS_DENIED
 from access_control.folders import FolderRoots, PathSpellingError, check_spelling_below
 from access_control.safe_open import UnsafePath
+from access_control.sensitive_paths import SENSITIVE_PATH_DENIED, sensitive_reason
 from custom_messages.contracts.access_v2 import AccessDecisionV1, AccessLevel
 from runtime_settings.instance_layout import InstanceLayout, WorkspaceScope
 
@@ -139,6 +142,30 @@ def _resolve_in_scope(raw: str, scope: WorkspaceScope) -> LocatedTaskFile:
     )
 
 
+def _refuse_sensitive(folder_id: str) -> None:
+    """Refuse a credential file or folder name, before any access decision or disk access.
+
+    Checked on the folder id (the path below ``workspaces/``) so the instance's
+    own host path never matters, the same parts the workspace file checks use.
+    """
+
+    reason = sensitive_reason(PurePosixPath(folder_id))
+    if reason is None:
+        return
+    logger.warning(
+        "Broker task file names a credential; refusing path. event=broker_task_file_sensitive_refused "
+        "folder_id=%s reason=%s",
+        folder_id,
+        reason,
+    )
+    raise TaskFileRejected(
+        f"Sensitive {reason} is blocked: {folder_id}",
+        reason_code=SENSITIVE_PATH_DENIED,
+        next_step="Use a file that is not a credential file (such as .env, .ssh or a key file).",
+        folder_id=folder_id,
+    )
+
+
 def _check_spelling_parts(workspaces_dir: Path, root: Path, parts: tuple[str, ...]) -> None:
     try:
         check_spelling_below(workspaces_dir, root, parts)
@@ -227,6 +254,13 @@ class TaskFileStage:
         slot.mkdir(mode=0o700)
         return slot
 
+    def _locate_staged(self, raw: str) -> LocatedTaskFile:
+        """Resolve ``raw`` inside the task's folders and refuse credential names."""
+
+        located = _resolve_in_scope(raw, self.scope)
+        _refuse_sensitive(located.folder_id)
+        return located
+
     def _decide(self, target_id: str, *, is_file: bool, level: AccessLevel, consume: bool = True) -> None:
         try:
             decision = self.decide_folder(target_id, is_file=is_file, level=level, consume=consume)
@@ -275,7 +309,7 @@ class TaskFileStage:
         refused later flag never spends an input grant.
         """
 
-        located = _require_file(_resolve_in_scope(raw, self.scope))
+        located = _require_file(self._locate_staged(raw))
         self._decide(located.folder_id, is_file=True, level=AccessLevel.READ, consume=False)
         _check_spelling_parts(self.scope.workspaces_dir, located.root, located.parts)
         target = self._slot() / located.parts[-1]
@@ -314,12 +348,12 @@ class TaskFileStage:
     def output_file(self, raw: str) -> str:
         """A private path for the CLI to write; copied to ``raw`` by ``publish``."""
 
-        return self._stage_output_file(_resolve_in_scope(raw, self.scope))
+        return self._stage_output_file(self._locate_staged(raw))
 
     def output_path(self, raw: str) -> str:
         """An output that may name an existing folder or a file inside one."""
 
-        located = _resolve_in_scope(raw, self.scope)
+        located = self._locate_staged(raw)
         if not located.parts or _is_existing_directory(located):
             return self._stage_output_directory(located)
         return self._stage_output_file(located)
@@ -327,7 +361,7 @@ class TaskFileStage:
     def output_directory(self, raw: str) -> str:
         """A private folder for the CLI to write; its files are copied by ``publish``."""
 
-        return self._stage_output_directory(_resolve_in_scope(raw, self.scope))
+        return self._stage_output_directory(self._locate_staged(raw))
 
     def _collect_pending_outputs(self) -> list[_PendingOutput]:
         pending: list[_PendingOutput] = []
@@ -359,16 +393,18 @@ class TaskFileStage:
     def publish(self) -> list[str]:
         """Copy what the CLI wrote into the task's folders; returns the paths written.
 
-        Runs a non-consuming access and spelling pass across every pending file
-        before consuming one-time grants or writing anything, so any refused or
-        misspelled file rejects the entire publish with zero writes and zero
-        spent uses.
+        Runs a non-consuming pass across every pending file (credential names,
+        access, spelling) before consuming one-time grants or writing anything,
+        so any refused or misspelled file, including a credential name the CLI
+        wrote below an output folder, rejects the entire publish with zero
+        writes and zero spent uses.
         """
 
         pending = self._collect_pending_outputs()
         if not pending:
             return []
         for item in pending:
+            _refuse_sensitive(item.folder_id)
             self._decide(item.folder_id, is_file=True, level=AccessLevel.WRITE, consume=False)
             _check_spelling_parts(self.scope.workspaces_dir, item.located.root, item.parts)
         for item in pending:
