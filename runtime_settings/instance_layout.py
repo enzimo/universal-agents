@@ -126,7 +126,7 @@ IMPORT_DIRNAME = "import"
 TEAM_IMPORT_REVIEW_DIRNAME = "review"
 TEAM_IMPORT_CREDENTIALS_FILENAME = "team_import_credentials.json"
 # /upgrade: team exports the supervisor wrote, and the requests it reads
-# (team_transfer.export_requests).
+# (transfer_codec.export_requests).
 EXPORTS_DIRNAME = "exports"
 TEAM_EXPORT_DIRNAME = "team-export"
 TEAM_EXPORT_REQUESTS_DIRNAME = "requests"
@@ -310,7 +310,7 @@ class InstanceLayout:
 
         The operator copies an export (``assistant_cli team export``) here
         before onboarding a fresh instance; onboarding lists the files and
-        deletes the one it imported (``assistant_gateway.onboarding_web.team_import``).
+        deletes the one it imported (``team_transfer.onboarding_import``).
         Outside ``workspaces/``, so no agent can reach it, and not one of the
         folders a first import requires to be empty."""
 
@@ -321,7 +321,7 @@ class InstanceLayout:
         """Team exports an owner asked for with ``/upgrade``.
 
         The supervisor's export process writes each archive here (0600, never
-        overwritten; ``team_transfer.export_requests``), and the operator
+        overwritten; ``transfer_codec.export_requests``), and the operator
         copies it into the new instance's ``import/``. Outside
         ``workspaces/``, so no agent can reach it."""
 
@@ -497,7 +497,7 @@ class InstanceLayout:
     # Team export (/upgrade)
     @property
     def team_export_requests_dir(self) -> Path:
-        """Export requests waiting for the supervisor (``team_transfer.export_requests``).
+        """Export requests waiting for the supervisor (``transfer_codec.export_requests``).
 
         The broker's export page writes one when an owner submits a
         passphrase; the request holds no secret, only which page and owner it

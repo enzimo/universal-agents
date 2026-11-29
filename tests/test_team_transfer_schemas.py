@@ -20,6 +20,7 @@ from scripts.export_team_transfer_schemas import (
     DEFAULT_OUTPUT_DIR,
     SETTINGS_CONTRACTS_PATH,
     freeze_settings_baseline,
+    record_settings_additions,
     render_all_files,
     section_contract_digests,
     stale_files,
@@ -30,6 +31,7 @@ from team_transfer.settings_contract import (
     check_settings_contract_compatibility,
     extract_settings_contract,
     setting_record_schema_digest,
+    unrecorded_optional_settings,
 )
 
 
@@ -54,9 +56,10 @@ def test_payload_contract_changes_require_a_new_section_version() -> None:
 
 
 def test_settings_contract_is_additive_safe_against_frozen_baseline() -> None:
-    # settings uses additive-safe path baselines in settings-contracts.json so
+    # settings uses an append-only path ledger in settings-contracts.json so
     # adding optional settings with defaults never forces a global version bump
-    # or branch collision, while breaking changes to existing settings still fail.
+    # or branch collision, while every carried setting (including additions) is
+    # protected against future breaking renames, removals, or type changes.
     frozen = json.loads(SETTINGS_CONTRACTS_PATH.read_text(encoding="utf-8"))
     key = f"{SettingsSection.name}/{SettingsSection.schema_version}"
     assert key in frozen, (
@@ -73,6 +76,13 @@ def test_settings_contract_is_additive_safe_against_frozen_baseline() -> None:
     assert problems == [], (
         f"{key} breaking settings contract change(s): bump SettingsSection.schema_version, "
         "add a converter, and freeze a new baseline:\n" + "\n".join(problems)
+    )
+    unrecorded = unrecorded_optional_settings(entry["paths"], current)
+    assert unrecorded == [], (
+        f"{key} has newly added optional setting(s) not yet recorded in {SETTINGS_CONTRACTS_PATH}: "
+        + ", ".join(unrecorded)
+        + ". Run `.venv/bin/python scripts/export_team_transfer_schemas.py --record-settings-additions` "
+        "to lock them against future breaking changes without bumping the settings version."
     )
 
 
@@ -114,10 +124,27 @@ def _sample_schema() -> dict[str, Any]:
                     },
                 },
             },
+            "LLMOverrideSettings": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "model_id": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                    },
+                },
+            },
             "ItemSettings": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
+                    "llm": {
+                        "anyOf": [
+                            {"$ref": "#/$defs/LLMOverrideSettings"},
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                    },
                 },
                 "required": ["name"],
             },
@@ -131,8 +158,15 @@ def _sample_schema() -> dict[str, Any]:
     }
 
 
-def test_settings_contract_allows_additive_optional_settings_and_metadata_edits() -> None:
+def test_settings_contract_allows_additive_optional_settings_including_nullable_nested_models() -> None:
     baseline = extract_settings_contract(_sample_schema())
+    assert baseline["overrides.*.llm"] == {
+        "kind": "object",
+        "required": False,
+        "nullable": True,
+        "additionalProperties": False,
+    }
+    assert "overrides.*.llm.model_id" in baseline
 
     updated_schema = copy.deepcopy(_sample_schema())
     # Harmless metadata and default updates.
@@ -143,10 +177,14 @@ def test_settings_contract_allows_additive_optional_settings_and_metadata_edits(
         "type": "number",
         "default": 10.0,
     }
-    # Additive optional field inside array-of-objects and mapping values.
+    # Additive optional field inside array-of-objects, mapping values, and nullable nested model.
     updated_schema["$defs"]["ItemSettings"]["properties"]["enabled"] = {
         "type": "boolean",
         "default": True,
+    }
+    updated_schema["$defs"]["LLMOverrideSettings"]["properties"]["supports_images"] = {
+        "type": "boolean",
+        "default": False,
     }
     # Additive optional nested group with optional fields.
     updated_schema["$defs"]["NewGroup"] = {
@@ -157,6 +195,7 @@ def test_settings_contract_allows_additive_optional_settings_and_metadata_edits(
 
     current = extract_settings_contract(updated_schema)
     assert check_settings_contract_compatibility(baseline, current) == []
+    assert "overrides.*.llm.supports_images" in unrecorded_optional_settings(baseline, current)
 
 
 @pytest.mark.parametrize(
@@ -201,6 +240,16 @@ def test_settings_contract_allows_additive_optional_settings_and_metadata_edits(
             lambda s: s["$defs"]["ItemSettings"]["properties"].pop("name"),
             "items.[].name: removed or renamed",
         ),
+        (
+            lambda s: s["$defs"]["LLMOverrideSettings"]["properties"].pop("model_id"),
+            "overrides.*.llm.model_id: removed or renamed",
+        ),
+        (
+            lambda s: s["$defs"]["LLMOverrideSettings"]["properties"].__setitem__(
+                "model_id", {"type": "integer", "default": 1}
+            ),
+            "overrides.*.llm.model_id: contract changed",
+        ),
     ],
 )
 def test_settings_contract_rejects_breaking_changes(mutate, expected_fragment: str) -> None:
@@ -219,3 +268,52 @@ def test_freeze_settings_baseline_appends_new_version_and_refuses_overwrite(tmp_
     assert key in stored and "paths" in stored[key] and "record_schema_sha256" in stored[key]
     with pytest.raises(ValueError, match="already frozen"):
         freeze_settings_baseline(contracts)
+
+
+def test_recorded_additions_are_protected_against_future_breaking_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contracts = tmp_path / "settings-contracts.json"
+    key = freeze_settings_baseline(contracts)
+    base_schema = GatewayInstanceConfig.model_json_schema()
+
+    # Add a new optional setting to the live schema.
+    with_addition = copy.deepcopy(base_schema)
+    with_addition["$defs"]["WorkerPoolsConfig"]["properties"]["extra_retry_delay_seconds"] = {
+        "type": "number",
+        "default": 5.0,
+    }
+    monkeypatch.setattr(GatewayInstanceConfig, "model_json_schema", classmethod(lambda cls: with_addition))
+
+    # Before recording, unrecorded_optional_settings catches it.
+    before = json.loads(contracts.read_text(encoding="utf-8"))[key]["paths"]
+    current = extract_settings_contract(GatewayInstanceConfig.model_json_schema())
+    assert unrecorded_optional_settings(before, current) == [
+        "agent.worker_pools.extra_retry_delay_seconds"
+    ]
+
+    # Recording appends only the new optional path.
+    recorded = record_settings_additions(contracts)
+    assert recorded == ["agent.worker_pools.extra_retry_delay_seconds"]
+    after = json.loads(contracts.read_text(encoding="utf-8"))[key]["paths"]
+    assert unrecorded_optional_settings(after, current) == []
+
+    # Removing or retyping the recorded addition now fails compatibility and refuses recording.
+    retyped = copy.deepcopy(with_addition)
+    retyped["$defs"]["WorkerPoolsConfig"]["properties"]["extra_retry_delay_seconds"] = {
+        "type": "string",
+        "default": "5s",
+    }
+    monkeypatch.setattr(GatewayInstanceConfig, "model_json_schema", classmethod(lambda cls: retyped))
+    assert check_settings_contract_compatibility(
+        after, extract_settings_contract(GatewayInstanceConfig.model_json_schema())
+    )
+    with pytest.raises(ValueError, match="breaking changes"):
+        record_settings_additions(contracts)
+
+    # Removing the recorded addition also fails.
+    monkeypatch.setattr(GatewayInstanceConfig, "model_json_schema", classmethod(lambda cls: base_schema))
+    problems = check_settings_contract_compatibility(
+        after, extract_settings_contract(GatewayInstanceConfig.model_json_schema())
+    )
+    assert any("agent.worker_pools.extra_retry_delay_seconds: removed or renamed" in p for p in problems)

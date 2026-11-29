@@ -1,7 +1,7 @@
 """The export process an owner's ``/upgrade`` starts (``assistant_cli team export-requested``).
 
 The supervisor starts this process for one export request
-(``team_transfer.export_requests``), with its full environment, because the
+(``transfer_codec.export_requests``), with its full environment, because the
 export carries every operator secret and needs the broker's operator token.
 It runs the same engine as ``team export``:
 
@@ -17,7 +17,7 @@ It runs the same engine as ``team export``:
 What the passphrase protects: the archive's stored sign-ins and keys and its
 operator secrets are encrypted with it, and the whole archive is signed with
 it. The other records are readable by anyone holding the file
-(``team_transfer.export_requests``), so the file must stay private.
+(``transfer_codec.export_requests``), so the file must stay private.
 
 Any failure after the request was taken is reported the same way, so the page
 and the chat always say how the export ended: expected failures with their
@@ -388,7 +388,7 @@ def report_export_process_ended(
 def remove_leftover_partials(exports_dir: Path, pid: int) -> tuple[str, ...]:
     """Remove the half-written archives process ``pid`` left in ``exports/``; their names.
 
-    Only that process's own temporary files (``team_transfer.container.partial_path``):
+    Only that process's own temporary files (``transfer_codec.container.partial_path``):
     another export's work and finished archives stay.
     """
 

@@ -2,7 +2,7 @@
 
 Two pages serve the same review: the operator's loopback page
 (``team_transfer.review_web``, ``assistant_cli team review``) and onboarding's
-Import (``assistant_gateway.onboarding_web.team_import``). Each page checks
+Import (``team_transfer.onboarding_import``). Each page checks
 who may call it; this class holds what they share, so both apply the same
 rules:
 

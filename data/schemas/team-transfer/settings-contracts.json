@@ -511,6 +511,22 @@
           ]
         }
       },
+      "agent.max_wait_minutes_with_approval": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.max_wait_minutes_without_approval": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
       "agent.memory": {
         "kind": "leaf",
         "required": false,
@@ -1115,6 +1131,24 @@
           "type": "number"
         }
       },
+      "agent.worker_pools.start_failure_backoff_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 3600.0,
+          "type": "number"
+        }
+      },
+      "agent.worker_pools.start_failure_max_backoff_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 3600.0,
+          "type": "number"
+        }
+      },
       "agent_types": {
         "kind": "mapping",
         "required": false
@@ -1590,330 +1624,444 @@
         }
       },
       "agent_types.*.llm": {
+        "kind": "object",
+        "nullable": true,
+        "required": false
+      },
+      "agent_types.*.llm.compaction_model_id": {
         "kind": "leaf",
         "required": false,
         "schema": {
           "anyOf": [
             {
-              "properties": {
-                "compaction_model_id": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "compaction_model_provider": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "context_window_tokens": {
-                  "anyOf": [
-                    {
-                      "type": "integer"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "failover": {
-                  "anyOf": [
-                    {
-                      "additionalProperties": true,
-                      "type": "object"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "litellm_api_base": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "litellm_api_mode": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "max_output_tokens": {
-                  "anyOf": [
-                    {
-                      "type": "integer"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "model_call_timeout_seconds": {
-                  "anyOf": [
-                    {
-                      "type": "number"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "model_capabilities": {
-                  "anyOf": [
-                    {
-                      "additionalProperties": true,
-                      "type": "object"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "model_id": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "openai_codex": {
-                  "anyOf": [
-                    {
-                      "properties": {
-                        "allow_shared_codex_auth_read": {
-                          "type": "boolean"
-                        },
-                        "auth_store_path": {
-                          "anyOf": [
-                            {
-                              "type": "string"
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
-                        },
-                        "base_url": {
-                          "type": "string"
-                        },
-                        "model_discovery": {
-                          "properties": {
-                            "cache_path": {
-                              "anyOf": [
-                                {
-                                  "type": "string"
-                                },
-                                {
-                                  "type": "null"
-                                }
-                              ]
-                            },
-                            "cache_ttl_seconds": {
-                              "type": "integer"
-                            },
-                            "client_version": {
-                              "type": "string"
-                            },
-                            "enabled": {
-                              "type": "boolean"
-                            }
-                          },
-                          "type": "object"
-                        },
-                        "refresh_skew_seconds": {
-                          "type": "integer"
-                        },
-                        "refresh_timeout_seconds": {
-                          "type": "number"
-                        },
-                        "shared_codex_home": {
-                          "anyOf": [
-                            {
-                              "type": "string"
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
-                        }
-                      },
-                      "type": "object"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "provider": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "reasoning_effort": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "reasoning_summary": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "reasoning_trace_retention_messages": {
-                  "anyOf": [
-                    {
-                      "type": "integer"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "request_timeout_seconds": {
-                  "anyOf": [
-                    {
-                      "type": "number"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "stream": {
-                  "anyOf": [
-                    {
-                      "type": "boolean"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "stream_idle_timeout_seconds": {
-                  "anyOf": [
-                    {
-                      "type": "number"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "supports_audio_input": {
-                  "anyOf": [
-                    {
-                      "type": "boolean"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "supports_file_input": {
-                  "anyOf": [
-                    {
-                      "type": "boolean"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "supports_image_input": {
-                  "anyOf": [
-                    {
-                      "type": "boolean"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "temperature": {
-                  "anyOf": [
-                    {
-                      "type": "number"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "xai_oauth": {
-                  "anyOf": [
-                    {
-                      "properties": {
-                        "auth_store_path": {
-                          "anyOf": [
-                            {
-                              "type": "string"
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
-                        },
-                        "base_url": {
-                          "type": "string"
-                        },
-                        "refresh_skew_seconds": {
-                          "type": "integer"
-                        },
-                        "refresh_timeout_seconds": {
-                          "type": "number"
-                        }
-                      },
-                      "type": "object"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                }
-              },
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.compaction_model_provider": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.context_window_tokens": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.failover": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
               "type": "object"
             },
             {
               "type": "null"
             }
           ]
+        }
+      },
+      "agent_types.*.llm.litellm_api_base": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.litellm_api_mode": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.max_output_tokens": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.model_call_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.model_capabilities": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.model_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.openai_codex": {
+        "kind": "object",
+        "nullable": true,
+        "required": false
+      },
+      "agent_types.*.llm.openai_codex.allow_shared_codex_auth_read": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "agent_types.*.llm.openai_codex.auth_store_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.openai_codex.base_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "agent_types.*.llm.openai_codex.model_discovery": {
+        "kind": "object",
+        "required": false
+      },
+      "agent_types.*.llm.openai_codex.model_discovery.cache_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.openai_codex.model_discovery.cache_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "agent_types.*.llm.openai_codex.model_discovery.client_version": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "agent_types.*.llm.openai_codex.model_discovery.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "agent_types.*.llm.openai_codex.refresh_skew_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "agent_types.*.llm.openai_codex.refresh_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "agent_types.*.llm.openai_codex.shared_codex_home": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.provider": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.reasoning_effort": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.reasoning_summary": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.reasoning_trace_retention_messages": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.request_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.stream": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.stream_idle_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.supports_audio_input": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.supports_file_input": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.supports_image_input": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.temperature": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.xai_oauth": {
+        "kind": "object",
+        "nullable": true,
+        "required": false
+      },
+      "agent_types.*.llm.xai_oauth.auth_store_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.xai_oauth.base_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "agent_types.*.llm.xai_oauth.refresh_skew_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "agent_types.*.llm.xai_oauth.refresh_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
         }
       },
       "assistant": {

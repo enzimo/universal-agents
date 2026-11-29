@@ -2,7 +2,7 @@
 
 Why a hand-over file: only the running broker stores credentials (its default
 store, Sealbox, decrypts only while it runs), and onboarding runs before the
-broker exists. So onboarding's Import (``assistant_gateway.onboarding_web.team_import``)
+broker exists. So onboarding's Import (``team_transfer.onboarding_import``)
 writes the export's still-encrypted credential section, the encryption
 subkey that opens it and the export's signed manifest to
 ``InstanceLayout.team_import_credentials_path`` (``state/``, 0600, never

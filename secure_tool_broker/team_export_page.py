@@ -3,7 +3,7 @@
 The gateway opens this page for an owner
 (``assistant_gateway.application.team_exports``) and watches it. The owner
 types a passphrase twice. This page keeps it in the broker's memory only and
-leaves an export request for the supervisor (``team_transfer.export_requests``;
+leaves an export request for the supervisor (``transfer_codec.export_requests``;
 the request holds no secret). The supervisor's export process collects the
 passphrase once through ``TEAM_EXPORT_PASSPHRASE_ROUTE`` (operator caller
 only, ``secure_tool_broker.defaults``) with a token for that collection,

@@ -184,6 +184,59 @@ def freeze_settings_baseline(contracts_path: Path = SETTINGS_CONTRACTS_PATH) -> 
     return key
 
 
+def record_settings_additions(contracts_path: Path = SETTINGS_CONTRACTS_PATH) -> list[str]:
+    """Append newly added optional setting paths to the current version's ledger entry.
+
+    Refuses if the current version has no entry, if ``SettingV1`` changed, or if
+    any recorded path was removed, renamed, or altered, or if a newly added path
+    is required without a default.
+    """
+    from assistant_gateway.config import GatewayInstanceConfig
+    from team_transfer.settings import SettingV1, SettingsSection
+    from team_transfer.settings_contract import (
+        check_settings_contract_compatibility,
+        extract_settings_contract,
+        setting_record_schema_digest,
+        unrecorded_optional_settings,
+    )
+
+    key = f"{SettingsSection.name}/{SettingsSection.schema_version}"
+    existing = (
+        json.loads(contracts_path.read_text(encoding="utf-8"))
+        if contracts_path.is_file()
+        else {}
+    )
+    if key not in existing:
+        raise ValueError(
+            f"{key} is not in {contracts_path}; run --freeze-settings-baseline first."
+        )
+    entry = existing[key]
+    current_record_digest = setting_record_schema_digest(SettingV1.model_json_schema())
+    if entry["record_schema_sha256"] != current_record_digest:
+        raise ValueError(
+            f"{key} SettingV1 record schema changed; bump SettingsSection.schema_version instead."
+        )
+    current_paths = extract_settings_contract(GatewayInstanceConfig.model_json_schema())
+    problems = check_settings_contract_compatibility(entry["paths"], current_paths)
+    if problems:
+        raise ValueError(
+            f"Cannot record additions while breaking changes exist for {key}:\n"
+            + "\n".join(problems)
+        )
+    added = unrecorded_optional_settings(entry["paths"], current_paths)
+    if not added:
+        return []
+    merged = dict(entry["paths"])
+    for path in added:
+        merged[path] = current_paths[path]
+    existing[key] = {
+        "record_schema_sha256": entry["record_schema_sha256"],
+        "paths": dict(sorted(merged.items())),
+    }
+    contracts_path.write_text(json.dumps(existing, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return added
+
+
 def stale_files(output_dir: Path) -> list[str]:
     rendered = render_all_files()
     mismatches = [
@@ -209,11 +262,22 @@ def main() -> int:
         action="store_true",
         help="Append a new settings/<version> baseline to settings-contracts.json (never overwrites existing versions).",
     )
+    parser.add_argument(
+        "--record-settings-additions",
+        action="store_true",
+        help="Append newly added optional setting paths to the current settings/<version> ledger entry.",
+    )
     args = parser.parse_args()
     output_dir = Path(args.output_dir).expanduser().resolve()
     if args.freeze_settings_baseline:
         try:
             freeze_settings_baseline(output_dir.parent / SETTINGS_CONTRACTS_PATH.name)
+        except ValueError as exc:
+            parser.error(str(exc))
+        return 0
+    if args.record_settings_additions:
+        try:
+            record_settings_additions(output_dir.parent / SETTINGS_CONTRACTS_PATH.name)
         except ValueError as exc:
             parser.error(str(exc))
         return 0

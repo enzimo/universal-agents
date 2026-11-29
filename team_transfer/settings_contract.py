@@ -5,19 +5,26 @@ imports them onto the destination release's default configuration. Adding a new
 optional setting with a default therefore never breaks older exports, so it
 should not require bumping ``SettingsSection.schema_version``.
 
-To allow additive optional settings while still catching breaking changes:
+To allow additive optional settings while protecting every carried setting
+(including settings added after the initial version freeze):
 
 - ``extract_settings_contract`` walks ``GatewayInstanceConfig``'s JSON Schema
-  (resolving ``$ref`` against ``$defs`` and descending into object properties,
-  object mappings via ``*``, and arrays of objects via ``[]``) and records a
-  canonical structural signature per dotted path, stripping non-wire metadata
+  (resolving ``$ref`` against ``$defs`` and descending into plain object
+  properties, nullable nested models ``anyOf: [object, null]``, object mappings
+  via ``*``, and arrays of objects via ``[]``) and records a canonical
+  structural signature per dotted path, stripping non-wire metadata
   (``title``, ``description``, ``default``, ``examples``).
-- ``check_settings_contract_compatibility`` enforces two conservative rules
-  against the frozen baseline for ``settings/<version>``:
-  1. Every baseline path must still exist with an identical normalized
-     structural node (catching removals, renames, optional->required flips,
-     type changes, enum/const changes, and constraint changes).
-  2. Any newly added path must be optional (``required`` is False).
+- ``data/schemas/team-transfer/settings-contracts.json`` is an append-only
+  per-version ledger (keyed by ``settings/<version>``).
+- ``check_settings_contract_compatibility`` enforces that:
+  1. Every recorded path still exists with an identical normalized structural
+     node (catching removals, renames, optional->required flips, type changes,
+     enum/const changes, and constraint changes).
+  2. Any newly added path is optional (``required`` is False).
+- ``unrecorded_optional_settings`` lists newly added optional paths not yet
+  appended to the ledger so operators explicitly record them via
+  ``scripts/export_team_transfer_schemas.py --record-settings-additions`` and
+  lock them against future breaking edits.
 
 Note: runtime Pydantic validators (``field_validator`` / ``model_validator``)
 are not represented in JSON Schema; incompatible values on import are caught
@@ -51,6 +58,39 @@ def _is_object_with_properties(node: dict[str, Any]) -> bool:
     return isinstance(node.get("properties"), dict)
 
 
+def _nullable_object_branch(
+    node: dict[str, Any], defs: dict[str, Any]
+) -> tuple[dict[str, Any], str | None] | None:
+    """Match ``anyOf: [object_with_properties, {type: 'null'}]`` (``Optional[Model]``)."""
+
+    branches = node.get("anyOf")
+    if not isinstance(branches, list) or len(branches) != 2:
+        return None
+    null_branches = [branch for branch in branches if branch == {"type": "null"}]
+    other_branches = [branch for branch in branches if branch != {"type": "null"}]
+    if len(null_branches) != 1 or len(other_branches) != 1 or not isinstance(other_branches[0], dict):
+        return None
+    branch = other_branches[0]
+    ref_name = str(branch["$ref"]).rsplit("/", 1)[-1] if "$ref" in branch else None
+    resolved = _resolve_ref(branch, defs)
+    if not _is_object_with_properties(resolved):
+        return None
+    return resolved, ref_name
+
+
+def _normalize_mapping(value: dict[str, Any], defs: dict[str, Any], seen: frozenset[str]) -> dict[str, Any]:
+    normalized: dict[str, Any] = {}
+    for key in sorted(value):
+        if key in _IGNORED_METADATA_KEYS or key == "$defs":
+            continue
+        item = value[key]
+        if key == "required" and isinstance(item, list):
+            normalized[key] = sorted(str(name) for name in item)
+        else:
+            normalized[key] = _normalize_value(item, defs, seen)
+    return normalized
+
+
 def _normalize_value(value: Any, defs: dict[str, Any], seen: frozenset[str]) -> Any:
     """Recursively resolve ``$ref`` and strip non-wire metadata from a schema fragment."""
 
@@ -62,18 +102,8 @@ def _normalize_value(value: Any, defs: dict[str, Any], seen: frozenset[str]) -> 
         target_name = str(value["$ref"]).rsplit("/", 1)[-1]
         if target_name in seen:
             return {"$cycle": target_name}
-        merged = _resolve_ref(value, defs)
-        return _normalize_value(merged, defs, seen | {target_name})
-    normalized: dict[str, Any] = {}
-    for key in sorted(value):
-        if key in _IGNORED_METADATA_KEYS or key == "$defs":
-            continue
-        item = value[key]
-        if key == "required" and isinstance(item, list):
-            normalized[key] = sorted(str(name) for name in item)
-        else:
-            normalized[key] = _normalize_value(item, defs, seen)
-    return normalized
+        return _normalize_value(_resolve_ref(value, defs), defs, seen | {target_name})
+    return _normalize_mapping(value, defs, seen)
 
 
 def _extract_object_properties(
@@ -100,13 +130,68 @@ def _record_object_node(
     is_required: bool,
     prefix: tuple[str, ...],
     out: dict[str, dict[str, Any]],
+    *,
+    nullable: bool = False,
 ) -> None:
     if not prefix:
         return
     entry: dict[str, Any] = {"kind": "object", "required": is_required}
+    if nullable:
+        entry["nullable"] = True
     if isinstance(node.get("additionalProperties"), bool):
         entry["additionalProperties"] = node["additionalProperties"]
     out[".".join(prefix)] = entry
+
+
+def _walk_nullable_object(
+    node: dict[str, Any],
+    defs: dict[str, Any],
+    prefix: tuple[str, ...],
+    is_required: bool,
+    out: dict[str, dict[str, Any]],
+    seen: frozenset[str],
+) -> bool:
+    nullable_object = _nullable_object_branch(node, defs)
+    if nullable_object is None:
+        return False
+    resolved_obj, ref_name = nullable_object
+    if ref_name is not None and ref_name in seen:
+        out[".".join(prefix)] = {
+            "kind": "leaf",
+            "required": is_required,
+            "schema": {"$cycle": ref_name, "nullable": True},
+        }
+        return True
+    branch_seen = seen | ({ref_name} if ref_name is not None else set())
+    _record_object_node(resolved_obj, is_required, prefix, out, nullable=True)
+    _extract_object_properties(resolved_obj, defs, prefix, out, branch_seen)
+    return True
+
+
+def _walk_container_node(
+    node: dict[str, Any],
+    defs: dict[str, Any],
+    prefix: tuple[str, ...],
+    is_required: bool,
+    out: dict[str, dict[str, Any]],
+    seen: frozenset[str],
+) -> bool:
+    additional = node.get("additionalProperties")
+    if isinstance(additional, dict) and _is_object_with_properties(_resolve_ref(additional, defs)):
+        out[".".join(prefix)] = {"kind": "mapping", "required": is_required}
+        _walk_node(additional, defs, (*prefix, "*"), False, out, seen)
+        return True
+
+    items = node.get("items")
+    if node.get("type") == "array" and isinstance(items, dict) and _is_object_with_properties(_resolve_ref(items, defs)):
+        array_entry: dict[str, Any] = {"kind": "array_of_objects", "required": is_required}
+        for key in _ARRAY_CONSTRAINT_KEYS:
+            if key in node:
+                array_entry[key] = node[key]
+        out[".".join(prefix)] = array_entry
+        _walk_node(items, defs, (*prefix, "[]"), False, out, seen)
+        return True
+    return False
 
 
 def _walk_node(
@@ -130,26 +215,10 @@ def _walk_node(
         _record_object_node(node, is_required, prefix, out)
         _extract_object_properties(node, defs, prefix, out, next_seen)
         return
-
-    additional = node.get("additionalProperties")
-    if isinstance(additional, dict):
-        resolved_value = _resolve_ref(additional, defs)
-        if _is_object_with_properties(resolved_value):
-            out[".".join(prefix)] = {"kind": "mapping", "required": is_required}
-            _walk_node(additional, defs, (*prefix, "*"), False, out, next_seen)
-            return
-
-    items = node.get("items")
-    if node.get("type") == "array" and isinstance(items, dict):
-        resolved_item = _resolve_ref(items, defs)
-        if _is_object_with_properties(resolved_item):
-            array_entry: dict[str, Any] = {"kind": "array_of_objects", "required": is_required}
-            for key in _ARRAY_CONSTRAINT_KEYS:
-                if key in node:
-                    array_entry[key] = node[key]
-            out[".".join(prefix)] = array_entry
-            _walk_node(items, defs, (*prefix, "[]"), False, out, next_seen)
-            return
+    if _walk_nullable_object(node, defs, prefix, is_required, out, next_seen):
+        return
+    if _walk_container_node(node, defs, prefix, is_required, out, next_seen):
+        return
 
     out[".".join(prefix)] = {
         "kind": "leaf",
@@ -190,6 +259,19 @@ def check_settings_contract_compatibility(
     return problems
 
 
+def unrecorded_optional_settings(
+    baseline_paths: dict[str, dict[str, Any]],
+    current_paths: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Return newly added optional paths not yet recorded in the append-only ledger."""
+
+    return sorted(
+        path
+        for path, spec in current_paths.items()
+        if path not in baseline_paths and spec.get("required") is not True
+    )
+
+
 def setting_record_schema_digest(record_schema: dict[str, Any]) -> str:
     """Deterministic SHA-256 digest of the ``SettingV1`` record envelope JSON Schema."""
 
@@ -201,4 +283,5 @@ __all__ = [
     "check_settings_contract_compatibility",
     "extract_settings_contract",
     "setting_record_schema_digest",
+    "unrecorded_optional_settings",
 ]
