@@ -19,7 +19,6 @@ from access_catalog.catalog import CatalogSource
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal, agent_role_resolver, agent_type_id
-from access_control.identity import ContextVerifier
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessNoticeKind,
@@ -112,9 +111,11 @@ from tests.broker_access_support import (
     TEST_TEAM,
     access_store,
     agent_context,
+    broker_authority_verifier,
+    broker_people_store,
     caller_headers,
-    context_verify_keys,
     linked_gate,
+    signed_scheduler_task_context,
     signed_task_context,
     store_account_link,
 )
@@ -309,7 +310,7 @@ def _auth_gate(layout: InstanceLayout, store: Any) -> BrokerAccessGate:
     )
     return BrokerAccessGate(
         catalogs=catalogs,
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEST_TEAM,
         access=access,
         links=store,
@@ -516,7 +517,7 @@ async def test_no_person_refused_over_http_and_direct_call(env_setup) -> None:
                     "team_id": TEST_TEAM,
                     "agent_id": "sys-1",
                     "named_agent_type": "MemoryReviewAgent",
-                    "task_context": signed_task_context(None),
+                    "task_context": signed_scheduler_task_context(None),
                 },
             },
         )
@@ -2508,23 +2509,12 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
     person_roles, schedule_id, and work_id (stripping any of the three breaks the test)."""
 
     from access_control.entities import role_id, schedule_subject_id
-    from access_control.identity import (
-        ISSUER_SCHEDULER,
-        ContextSigner,
-        generate_signing_key,
-        verify_keys_value,
-    )
-    from custom_messages.contracts.access_v2 import GrantLifetime, TaskContextV1
-    from tests.broker_access_support import context_signer
+    from custom_messages.contracts.access_v2 import GrantLifetime
 
     layout, _sealbox, store, _open_gate = env_setup
     (layout.team_dir / "reports").mkdir(parents=True, exist_ok=True)
     (layout.team_dir / "handoff").mkdir(parents=True, exist_ok=True)
     (layout.team_dir / "delegated").mkdir(parents=True, exist_ok=True)
-
-    sched_priv, sched_pub = generate_signing_key(ISSUER_SCHEDULER)
-    sched_signer = ContextSigner.from_value(ISSUER_SCHEDULER, sched_priv)
-    combined_verify_keys = verify_keys_value([*json.loads(context_verify_keys()), sched_pub])
 
     catalogs = CatalogSource(layout.root)
     access = AccessService(
@@ -2537,7 +2527,7 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
     )
     gate = BrokerAccessGate(
         catalogs=catalogs,
-        verifier=ContextVerifier.from_value(combined_verify_keys),
+        verifier=broker_authority_verifier(),
         team_id=TEST_TEAM,
         access=access,
         links=store,
@@ -2657,8 +2647,9 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
     #   (hand_on_for_task requires work_id/task_id and fails without it).
     # - Task-scoped block on team/handoff bound to ctx_a's work_id to prove HTTP
     #   _admitted_context -> capture_file propagates work_id end-to-end.
-    ctx_a = context_signer().issue(team_id=TEST_TEAM, person_id=PERSON_ID, person_roles=("member",))
-    ctx_b = context_signer().issue(team_id=TEST_TEAM, person_id=PERSON_ID, person_roles=("member",))
+    ctx_a = signed_task_context(PERSON_ID, team_id=TEST_TEAM, roles=("member",))
+    ctx_b = signed_task_context(PERSON_ID, team_id=TEST_TEAM, roles=("member",))
+    ctx_a_work_id = ctx_a["bound_to"]["request_id"]
     access.grant_by_person(
         admin,
         GrantV1(
@@ -2697,7 +2688,7 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
             level=AccessLevel.WRITE,
             kind=GrantKind.BLOCK,
             lifetime=GrantLifetime.TASK,
-            task_id=ctx_a.context.context_id,
+            task_id=ctx_a_work_id,
             for_person_id=PERSON_ID,
             granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
             created_at_utc=now_utc,
@@ -2712,18 +2703,13 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
     ho_file = layout.team_dir / "handoff" / "work.txt"
     ho_file.write_text("work-secret", encoding="utf-8")
 
-    sched_signed = sched_signer.sign(
-        TaskContextV1(
-            context_id="ctx-sched-1",
-            issuer=ISSUER_SCHEDULER,
-            team_id=TEST_TEAM,
-            person_id=PERSON_ID,
-            person_roles=("member",),
-            schedule_id="nightly-sync",
-            issued_at_utc=now_utc,
-            expires_at_utc=now_utc + timedelta(hours=1),
-        )
-    ).model_dump(mode="json")
+    sched_signed = signed_scheduler_task_context(
+        PERSON_ID,
+        team_id=TEST_TEAM,
+        roles=("member",),
+        request_id="ctx-sched-1",
+        schedule_id="nightly-sync",
+    )
 
     service = SecureToolBrokerService(token=BROKER_ROOT, access_gate=gate)
     try:
@@ -2740,7 +2726,7 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
         )
         # Positive schedule grant on data/reports: denied without schedule_id, allowed with schedule_id.
         plain_trusted = agent_context(PERSON_ID)
-        plain_admitted = service._admitted_context(
+        plain_admitted = await service._admitted_context(
             caller,
             action,
             service._request_tool_context({"context": plain_trusted}, plain_trusted, provider="credential_catalog"),
@@ -2757,7 +2743,7 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
             "named_agent_type": TEST_AGENT_TYPE,
             "task_context": sched_signed,
         }
-        sched_admitted = service._admitted_context(
+        sched_admitted = await service._admitted_context(
             caller,
             action,
             service._request_tool_context({"context": sched_trusted}, sched_trusted, provider="credential_catalog"),
@@ -2774,15 +2760,15 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
             "team_id": TEST_TEAM,
             "agent_id": TEST_AGENT_ID,
             "named_agent_type": TEST_AGENT_TYPE,
-            "task_context": ctx_a.model_dump(mode="json"),
+            "task_context": ctx_a,
         }
-        ctx_a_admitted = service._admitted_context(
+        ctx_a_admitted = await service._admitted_context(
             caller,
             action,
             service._request_tool_context({"context": ctx_a_trusted}, ctx_a_trusted, provider="credential_catalog"),
             ctx_a_trusted,
         )
-        assert ctx_a_admitted.work_id == ctx_a.context.context_id
+        assert ctx_a_admitted.work_id == ctx_a_work_id
         import dataclasses
 
         no_work_id_ctx = dataclasses.replace(ctx_a_admitted, work_id=None)
@@ -2827,6 +2813,7 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
             assert not fin_file.exists()
 
             # 2a. scheduler-signed job run is blocked on team/reports because schedule_id reaches Cedar.
+            broker_people_store().register(TEST_TEAM, PERSON_ID, roles=("member",))
             r_sched_blocked = await (
                 await client.post(
                     "/v1/tools/credential_catalog",
@@ -2891,7 +2878,7 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
                             "team_id": TEST_TEAM,
                             "agent_id": TEST_AGENT_ID,
                             "named_agent_type": TEST_AGENT_TYPE,
-                            "task_context": ctx_b.model_dump(mode="json"),
+                            "task_context": ctx_b,
                         },
                     },
                 )
