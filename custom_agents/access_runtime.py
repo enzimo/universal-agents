@@ -39,6 +39,7 @@ from strands.tools.structured_output.structured_output_tool import StructuredOut
 
 from access_catalog.catalog import CatalogSource, ToolCatalog
 from access_control.cedar import CedarAccessClient
+from access_control.data_folders import folder_roots_provider
 from access_control.decisions import AccessService, HandDownRefused
 from access_control.entities import (
     AGENT_ROLE_SYSTEM,
@@ -48,10 +49,20 @@ from access_control.entities import (
     PersonPrincipal,
     agent_role_resolver,
 )
-from access_control.identity import DEFAULT_CONTEXT_LIFETIME, ContextVerifier, IdentityRejected
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    IdentityRejected,
+    get_process_verifier,
+)
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
-from access_control.task_identity import ScheduleRunLookup, job_schedule_id, resolve_task_identity
+from access_control.task_identity import (
+    DEFAULT_RUN_LIFETIME,
+    ScheduleRunLookup,
+    job_schedule_id,
+    resolve_task_identity,
+    resolve_task_identity_async,
+)
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessNoticeKind,
@@ -77,6 +88,23 @@ class AuthorizationOff(RuntimeError):
     """Access requests and hand-downs do not exist with authorization off (D8)."""
 
 
+def _default_agent_trust_source() -> Any:
+    """Resolve the active ``AgentProcessHost`` dynamically so cached ``RuntimeAccess`` picks up host startup.
+
+    Ignores messaging-only process host doubles that do not expose a trust store
+    (``trust_state()`` or ``host_certificate``), so an explicit process verifier can supply trust.
+    """
+
+    from custom_agents.agent_requests import process_host
+
+    host = process_host()
+    if host is None:
+        return None
+    if callable(getattr(host, "trust_state", None)) or hasattr(host, "host_certificate"):
+        return host
+    return None
+
+
 @dataclass
 class RuntimeAccess:
     """Access decisions for one team in this process (shared by its agents)."""
@@ -84,7 +112,7 @@ class RuntimeAccess:
     team_id: str
     enabled: bool
     catalogs: CatalogSource
-    verifier: ContextVerifier
+    verifier: AuthorityTokenVerifier
     service: AccessService | None
     # Live checks of scheduled runs that carry a schedule permit (task_identity).
     schedule_runs: ScheduleRunLookup | None = None
@@ -108,17 +136,19 @@ def _runtime_access(
     catalogs = CatalogSource(instance_root)
     service = None
     if enabled:
+        store = AccessRepository(storage)
         service = AccessService(
-            store=AccessRepository(storage),
+            store=store,
             catalog=catalogs.current(),
             cedar=CedarAccessClient(binary=cedar_binary),
             team_id=team_id,
             agent_role_of=agent_role_resolver(TEAM_ARCHITECT_AGENT_TYPE),
             lead_agent_type=TEAM_ARCHITECT_AGENT_TYPE,
+            folder_roots=folder_roots_provider(instance_root, store, team_id),
         )
-    return RuntimeAccess(
-        team_id, enabled, catalogs, ContextVerifier.from_env(), service, ScheduleRunLookup.from_storage(storage)
-    )
+    schedule_runs = ScheduleRunLookup.from_storage(storage)
+    verifier = AuthorityTokenVerifier(_default_agent_trust_source, people=schedule_runs.people)
+    return RuntimeAccess(team_id, enabled, catalogs, verifier, service, schedule_runs)
 
 
 _TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
@@ -151,13 +181,19 @@ def runtime_access(agent: Any) -> RuntimeAccess:
     storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
     if storage is None:
         raise RuntimeError("The agent has no task storage, so its access cannot be decided.")
-    return _runtime_access(
+    access = _runtime_access(
         str(getattr(agent, "team_id", "") or ""),
         authorization_enabled(config),
         str(getattr(agent, "instance_root", "") or "") or None,
         storage,
         str(config.get("cedar_binary_path") or "") or None,
     )
+    override = get_process_verifier()
+    if _default_agent_trust_source() is not None:
+        return access
+    if override is not None:
+        return replace(access, verifier=override)
+    return access
 
 
 def agent_principal(agent: Any) -> AgentPrincipal:
@@ -288,12 +324,18 @@ def verified_person_id(agent: Any) -> str | None:
     return person_id
 
 
-def verified_meta_person_id(agent: Any, meta: Any) -> str | None:
+def verified_meta_person_id(
+    agent: Any,
+    meta: Any,
+    *,
+    valid_at: Any = None,
+    reached_at: Any = None,
+) -> str | None:
     """The person a task with this message meta works for, from its verified identity only.
 
     For trusted code that reads a task's message outside a tool call, such as
     context assembly and after-turn memory upkeep (``custom_agents.memory_plugins``).
-    It checks the meta like ``resolve_meta_identity`` (the signed task context
+    It checks the meta like ``resolve_meta_identity`` (the authority token
     or the schedule run identity, ``access_control.task_identity``), so it gives
     the same person ``verified_person_id`` gives the task's tools, in both
     authorization modes. None for system work and when nothing valid proves
@@ -303,12 +345,41 @@ def verified_meta_person_id(agent: Any, meta: Any) -> str | None:
     """
 
     try:
-        identity = _resolve_meta(runtime_access(agent), meta)
+        identity = _resolve_meta(runtime_access(agent), meta, valid_at=valid_at, reached_at=reached_at)
     except (IdentityRejected, ValueError, RuntimeError) as exc:
         _report_person_claim(agent, meta, verified_person_id=None, unverified_reason=exc)
         return None
     _report_person_claim(agent, meta, verified_person_id=identity.person_id, context_id=identity.context_id)
     return identity.person_id
+
+
+async def ensure_meta_issuer_known(agent: Any, meta: Any) -> bool:
+    """Fetch any missing issuer certificate or stale revocations for ``meta``'s token/permit before sync checks (C12)."""
+
+    gateway_context = getattr(meta, "gateway_context", None)
+    if gateway_context is None:
+        return False
+    raw = getattr(gateway_context, "schedule_run", None) or getattr(gateway_context, "task_context", None)
+    if raw is None:
+        return False
+    try:
+        access = runtime_access(agent)
+    except RuntimeError:
+        return False
+    return await access.verifier.ensure_issuer_known(raw)
+
+
+async def verified_meta_person_id_async(
+    agent: Any,
+    meta: Any,
+    *,
+    valid_at: Any = None,
+    reached_at: Any = None,
+) -> str | None:
+    """Async admission helper: fetches missing issuer trust records once, then resolves the verified person (C12)."""
+
+    await ensure_meta_issuer_known(agent, meta)
+    return await asyncio.to_thread(verified_meta_person_id, agent, meta, valid_at=valid_at, reached_at=reached_at)
 
 
 @dataclass(frozen=True)
@@ -403,6 +474,36 @@ def _step_tracking_id(messages: Any, tool_use_id: str) -> str | None:
     return str(tracking_id) if tracking_id else None
 
 
+def step_tool_call_id(
+    agent: Any,
+    strands_agent: Any,
+    tool_use_id: str,
+    *,
+    tool_name: str | None = None,
+) -> str | None:
+    """Stable id of one model-driven tool call: agent id + model step tracking_id + tool use id (hashed).
+
+    Strands assigns every message a UUID ``tracking_id`` and keeps it across
+    an interrupt/resume replay, so a paused call finds the same id when it runs
+    again, while a call in a later model step that reuses ``tool_use_id`` gets
+    a different id. Returns None (and logs) when no model step in
+    ``strands_agent.messages`` asked for ``tool_use_id``.
+    """
+
+    step = _step_tracking_id(getattr(strands_agent, "messages", None), tool_use_id) if tool_use_id else None
+    if step is None:
+        logger.warning(
+            "A tool call is not in the agent's model history, so it has no step-bound call id. "
+            "event=tool_call_without_model_step agent_id=%s tool=%s tool_use_id=%s",
+            getattr(agent, "id", None),
+            tool_name,
+            tool_use_id or None,
+        )
+        return None
+    parts = "\n".join((str(getattr(agent, "id", "") or ""), step, tool_use_id))
+    return TOOL_CALL_OPERATION_PREFIX + hashlib.sha256(parts.encode("utf-8")).hexdigest()
+
+
 def call_operation_id(agent: Any, event: BeforeToolCallEvent) -> str | None:
     """The stable id of one tool call, which a one-time use it takes is bound to.
 
@@ -427,18 +528,12 @@ def call_operation_id(agent: Any, event: BeforeToolCallEvent) -> str | None:
     """
 
     tool_use_id = str(event.tool_use.get("toolUseId") or "")
-    step = _step_tracking_id(getattr(event.agent, "messages", None), tool_use_id) if tool_use_id else None
-    if step is None:
-        logger.warning(
-            "A tool call is not in the agent's model history, so a one-time use it takes is bound to no call. "
-            "event=tool_call_without_model_step agent_id=%s tool=%s tool_use_id=%s",
-            getattr(agent, "id", None),
-            event.tool_use.get("name"),
-            tool_use_id or None,
-        )
-        return None
-    parts = "\n".join((str(getattr(agent, "id", "") or ""), step, tool_use_id))
-    return TOOL_CALL_OPERATION_PREFIX + hashlib.sha256(parts.encode("utf-8")).hexdigest()
+    return step_tool_call_id(
+        agent,
+        getattr(event, "agent", None),
+        tool_use_id,
+        tool_name=event.tool_use.get("name"),
+    )
 
 
 def verified_task_context(agent: Any, access: RuntimeAccess | None = None) -> TaskContextV1 | None:
@@ -451,7 +546,13 @@ def verified_task_context(agent: Any, access: RuntimeAccess | None = None) -> Ta
         return None
 
 
-def resolve_meta_identity(agent: Any, meta: Any) -> TaskContextV1 | None:
+def resolve_meta_identity(
+    agent: Any,
+    meta: Any,
+    *,
+    valid_at: Any = None,
+    reached_at: Any = None,
+) -> TaskContextV1 | None:
     """Who a task with this message meta works for, checked like the active task's, or None.
 
     For trusted code that handles a message before it becomes the active task
@@ -464,12 +565,47 @@ def resolve_meta_identity(agent: Any, meta: Any) -> TaskContextV1 | None:
         logger.warning("Could not check whom a message's task works for. event=task_identity_unchecked reason=%s", exc)
         return None
     try:
-        return _resolve_meta(access, meta)
+        return _resolve_meta(access, meta, valid_at=valid_at, reached_at=reached_at)
     except (IdentityRejected, ValueError):
         return None
 
 
-def _resolve_meta(access: RuntimeAccess, meta: Any) -> TaskContextV1:
+async def resolve_meta_identity_async(
+    agent: Any,
+    meta: Any,
+    *,
+    valid_at: Any = None,
+    reached_at: Any = None,
+) -> TaskContextV1 | None:
+    """Async variant of ``resolve_meta_identity`` that fetches missing issuer trust records once first (C12)."""
+
+    try:
+        access = runtime_access(agent)
+    except RuntimeError as exc:
+        logger.warning("Could not check whom a message's task works for. event=task_identity_unchecked reason=%s", exc)
+        return None
+    gateway_context = getattr(meta, "gateway_context", None)
+    try:
+        return await resolve_task_identity_async(
+            verifier=access.verifier,
+            team_id=access.team_id,
+            task_context=getattr(gateway_context, "task_context", None),
+            schedule_run=getattr(gateway_context, "schedule_run", None),
+            schedule_runs=access.schedule_runs,
+            valid_at=valid_at,
+            reached_at=reached_at,
+        )
+    except (IdentityRejected, ValueError):
+        return None
+
+
+def _resolve_meta(
+    access: RuntimeAccess,
+    meta: Any,
+    *,
+    valid_at: Any = None,
+    reached_at: Any = None,
+) -> TaskContextV1:
     """Who a task with this message meta works for (``resolve_task_identity``); raises when nothing proves it."""
 
     gateway_context = getattr(meta, "gateway_context", None)
@@ -479,6 +615,8 @@ def _resolve_meta(access: RuntimeAccess, meta: Any) -> TaskContextV1:
         task_context=getattr(gateway_context, "task_context", None),
         schedule_run=getattr(gateway_context, "schedule_run", None),
         schedule_runs=access.schedule_runs,
+        valid_at=valid_at,
+        reached_at=reached_at,
     )
 
 
@@ -646,20 +784,29 @@ def _ended_request_id(agent: Any, task_id: str) -> str | None:
 
 
 def request_id_of(meta: Any) -> str | None:
-    """The request a stored task belongs to: its signed context id, or its schedule run's; None without one.
+    """The request a stored task belongs to: its authority token's request id, or its schedule run's; None without one.
 
-    Every task of a request carries the request's context unchanged, so the
+    Every task of a request carries the request's token unchanged, so the
     id ties a worker's task, or a plan step, to the person's request. It is
     read without checking the signature again: the runtime checked the
-    context when it admitted the task, and callers only compare it with the
+    token when it admitted the task, and callers only compare it with the
     verified id of the active task (``verified_context_id``) or end what the
-    request was given, which must work after the context expired too.
+    request was given, which must work after the token expired too.
     """
 
     gateway_context = getattr(meta, "gateway_context", None)
-    signed = getattr(gateway_context, "task_context", None)  # SignedTaskContextV1
-    if signed is not None:
-        return str(signed.context.context_id)
+    token = getattr(gateway_context, "task_context", None)
+    if token is not None:
+        if isinstance(token, Mapping):
+            bound = token.get("bound_to")
+            if isinstance(bound, Mapping):
+                req_id = bound.get("request_id") or bound.get("id")
+                return str(req_id) if req_id else None
+        else:
+            bound = getattr(token, "bound_to", None)
+            req_id = getattr(bound, "request_id", None) or getattr(bound, "id", None)
+            if req_id:
+                return str(req_id)
     run = getattr(gateway_context, "schedule_run", None)  # ScheduleRunIdentityV1
     return str(run.context_id) if run is not None else None
 
@@ -728,12 +875,12 @@ def end_grants_of_finished_tasks(service: AccessService, archive: Any) -> list[s
     (``_clean_up_ended_task``). This catches what it missed: a process that
     stopped before the callback, grants bound to one agent task (before access
     for one task covered the whole request) whose task the archive has as
-    finished, and access older than a signed task context lives
-    (``DEFAULT_CONTEXT_LIFETIME``), which no task can use any more. Each one is
+    finished, and access older than an authority token lives
+    (``DEFAULT_RUN_LIFETIME``), which no task can use any more. Each one is
     logged as a warning, because a missed callback is an anomaly worth seeing.
     """
 
-    oldest = service.clock() - DEFAULT_CONTEXT_LIFETIME
+    oldest = service.clock() - DEFAULT_RUN_LIFETIME
     finished: list[str] = []
     for grant in service.store.task_grants(service.team_id):
         if grant.created_at_utc <= oldest:
@@ -871,6 +1018,7 @@ __all__ = [
     "send_access_notice",
     "send_runtime_notice_once",
     "resolve_meta_identity",
+    "step_tool_call_id",
     "task_access",
     "task_person",
     "verified_context_id",

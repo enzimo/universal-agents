@@ -46,7 +46,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Callable, Protocol
 
-from access_control.decisions import AccessService, HandDownRefused
+from access_control.decisions import AccessService, HandDownBlockedInside, HandDownRefused
+from access_control.folders import FOLDER_ROOT_USERS
 from access_control.entities import (
     AGENT_ROLE_TEAM_LEAD,
     AGENT_ROLE_WORKER,
@@ -292,10 +293,10 @@ class AccessRequests:
 
     # -- descriptions ---------------------------------------------------------
 
-    def target_name(self, target: TargetRefV1) -> str:
+    def target_name(self, target: TargetRefV1, *, for_block: bool = False) -> str:
         catalog = self.service.catalog
         if target.kind is TargetKind.FOLDER:
-            return f"the {target.id}/ folder"
+            return f"the path {target.id}" if for_block else f"the {target.id}/ folder"
         if target.kind is TargetKind.FILE:
             return f"the file {target.id}"
         if target.kind is TargetKind.TOOL_SET and target.id in catalog.tool_sets:
@@ -370,9 +371,10 @@ class AccessRequests:
         - Kept, another worker's request: the team lead's lasting access for the
           person, which it may hand on without asking, so the worker's later
           tasks get it at once; and the worker's grant for this task, handed
-          down from it (``_approve``), so removing the team lead's access ends
-          it too. Workers keep no lasting access of their own
-          (``AccessService.agent_grants``).
+          down from it (``_worker_task_grant``), so removing the team lead's
+          access ends it too (given on the reviewer's authority instead when
+          the team lead is blocked inside the folder). Workers keep no
+          lasting access of their own (``AccessService.agent_grants``).
         - The person too, when they lack the access (agents never exceed their person).
         """
 
@@ -444,9 +446,13 @@ class AccessRequests:
         )
 
     def _check_request(
-        self, target: TargetRefV1, lifetime: GrantLifetime, task_id: str | None, hours: int | None
+        self,
+        target: TargetRefV1,
+        lifetime: GrantLifetime,
+        task_id: str | None,
+        hours: int | None,
     ) -> datetime | None:
-        """Validate what is asked for; returns the expiry for access until a time."""
+        """Validate what is asked for (without touching disk); returns expiry for access until a time."""
 
         # Access is a level on a whole tool (owner's decision 2026-09-30):
         # operation names are fragile (sending mail is both gmail_send and
@@ -460,6 +466,12 @@ class AccessRequests:
             )
         # Raises HandDownRefused for targets outside the catalog.
         self.service.target_entities_for_ref(target)
+        if target.kind in {TargetKind.FOLDER, TargetKind.FILE} and target.id.split("/", 1)[0] == FOLDER_ROOT_USERS:
+            # Refuse before any disk check so agents cannot probe other people's folders.
+            raise HandDownRefused(
+                "Agents reach a person's folder only while working for that person, or for someone it "
+                "was shared with; share it with a person instead."
+            )
         if self.service.person_owned(target.id):
             # A person's own tool is opened only by that person, never on an
             # agent's request (AccessService.person_owned_refusal).
@@ -499,8 +511,11 @@ class AccessRequests:
 
         work_id = requester.work_id
         expires_at = self._check_request(target, lifetime, work_id, hours)
-        name = self.target_name(target)
+        # Refuse agent and person blocks before any disk check so blocked agents
+        # cannot probe which files exist or their spelling inside a blocked folder.
         self._refuse_when_blocked(requester, person, target, work_id)
+        self.service.check_folder_target(target, for_block=False)
+        name = self.target_name(target)
         person_id = person.person_id if person else None
         # hand_on: only the team lead asks for access its workers' tasks can draw on.
         hand_on = hand_on and requester.agent_type == self.lead_agent_type
@@ -920,14 +935,34 @@ class AccessRequests:
     def _decide_in_one_transaction(self, request_id: str, decided: "Decided") -> AccessRequestV1:
         """Store the decision's grants and its outcome together (see ``decide``)."""
 
+        target_kind: TargetKind | None = None
+        target_id = ""
         try:
             with self.service.store.decision_transaction(request_id, at=decided.at) as request:
+                target_kind = request.target.kind
+                target_id = request.target.id
                 finished = self._outcome(request, decided)
                 self.service.store.finish_request(finished)
         except DecisionInProgress as exc:
             raise HandDownRefused(DECIDING_NOW) from exc
         except AccessStoreConflict as exc:
             raise HandDownRefused(str(exc)) from exc
+        except HandDownRefused as exc:
+            event = (
+                "access_decision_folder_target_refused"
+                if target_kind in {TargetKind.FOLDER, TargetKind.FILE}
+                else "access_decision_refused"
+            )
+            logger.warning(
+                "An access decision was refused; nothing was changed. event=%s "
+                "request_id=%s by=%s target=%s reason=%s",
+                event,
+                request_id,
+                decided.reviewer.person_id,
+                target_id,
+                exc,
+            )
+            raise
         except Exception as exc:
             # A lost PostgreSQL commit answer may hide an outcome that was stored.
             stored = None
@@ -1028,13 +1063,40 @@ class AccessRequests:
         for spec in specs:
             spec = spec.model_copy(update={"approval_id": request.request_id})
             if kept_by_lead and spec.subject == request.subject:
-                # The worker's access for this task comes from what the team
-                # lead now keeps, so removing that also ends it.
-                grant = self.service.hand_down(self.lead(), spec, task_id=request.work_id, person_id=request.person_id)
+                grant = self._worker_task_grant(request, reviewer, spec)
             else:
                 grant = self.service.grant_by_person(reviewer, spec)
             given.append(grant)
         return given
+
+    def _worker_task_grant(self, request: AccessRequestV1, reviewer: PersonPrincipal, spec: GrantV1) -> GrantV1:
+        """The worker's grant for this task when the person keeps its request for the team lead.
+
+        Normally handed down from what the team lead now keeps, so removing
+        that also ends it. When the team lead is blocked from a path inside
+        the folder, it may not pass the folder on
+        (``HandDownBlockedInside``), but the person has just approved this
+        worker's request: the worker gets this task's grant on the person's
+        authority, exactly as "approve for this task only" gives it, and the
+        team lead keeps its access for later tasks. Any other refusal stays a
+        refusal.
+        """
+
+        try:
+            return self.service.hand_down(self.lead(), spec, task_id=request.work_id, person_id=request.person_id)
+        except HandDownBlockedInside as exc:
+            logger.warning(
+                "The team lead is blocked inside the approved folder, so the worker's task access is given on "
+                "the reviewer's authority. event=approval_worker_grant_by_person request_id=%s by=%s "
+                "worker_type=%s target=%s blocked_paths=%s block_ids=%s",
+                request.request_id,
+                reviewer.person_id,
+                request.requester_agent_type,
+                spec.target.id,
+                ",".join(exc.blocked_paths),
+                ",".join(exc.block_ids),
+            )
+            return self.service.grant_by_person(reviewer, spec)
 
     def _chosen_lifetime(
         self, request: AccessRequestV1, choice: AccessReviewChoice, keep: bool | None, keep_hours: int | None
@@ -1426,8 +1488,10 @@ class AccessRequests:
             raise HandDownRefused("Agents can restrict only workers; people restrict team leads and system agents.")
         if not self.service.may_give(grantor, target, AccessLevel.READ, task_id=task_id, person_id=person_id):
             raise HandDownRefused(
-                f"You can restrict only access you could give; you cannot give access to {self.target_name(target)}."
+                f"You can restrict only access you could give; you cannot give access to "
+                f"{self.target_name(target, for_block=True)}."
             )
+        self.service.check_folder_target(target, for_block=True)
         now = self.service.clock()
         block = GrantV1(
             grant_id=new_id("grant"),
@@ -1488,7 +1552,7 @@ class AccessRequests:
             raise ValueError(f"A block for a limited time needs hours between 1 and {MAX_REQUEST_HOURS}.")
         # Raises HandDownRefused for targets outside the catalog.
         self.service.target_entities_for_ref(target)
-        name = self.target_name(target)
+        name = self.target_name(target, for_block=True)
         previous = self._replacement_block(person, replace_block_id, subject, target) if replace_block_id else None
         if previous is not None and hours is not None:
             raise ValueError("A replacement keeps the old block's expiry; leave out --hours.")
@@ -1516,6 +1580,7 @@ class AccessRequests:
         owned_refusal = self.service.person_owned_refusal(person, block)
         if owned_refusal:
             raise HandDownRefused(owned_refusal)
+        self.service.check_folder_target(target, for_block=True)
         created = self.service.store.replace_block(previous, block) if previous else self.service.store.create(block)
         logger.warning(
             "A person blocked access. event=access_blocked grant_id=%s by=%s subject=%s:%s target=%s expires_at=%s "

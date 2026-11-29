@@ -91,9 +91,9 @@ agents see only metadata such as the credential key, username, and field names.
 Agents can start from built-in credential templates, then save only approved
 non-secret template variants for reuse. Workflow credentials in the catalog
 cannot point at environment variables, `team.env`, or Docker secrets: enter
-secrets through a broker secure form or `/link`, or let an agent register a new
-catalog key pointing to an existing password-manager item (without replacing an
-existing key).
+secrets through a broker secure form or `/link`, or let an agent register a
+catalog key against an existing Bitwarden item that no other key uses. Over an
+existing key, an agent can change only non-secret details.
 
 ## API Key
 

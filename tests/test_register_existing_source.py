@@ -1,4 +1,4 @@
-"""Tests for removing env sources and blocking key overwrites in credential.register_existing_source."""
+"""Tests for removing env sources from credential.register_existing_source and its existing-key rules."""
 
 from __future__ import annotations
 
@@ -377,13 +377,11 @@ def test_g1_refuses_unregistered_source_before_lookup() -> None:
     assert load_catalog(scope=TEST_SCOPE).credentials == {}
 
 
-def test_g2_refuses_replacing_existing_credential_key_without_calling_source(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Reproduces audit finding 3 overwrite: existing key is refused and left unchanged."""
+def _store_bitwarden_backed_entry(store: CredentialCatalogStore, credential_key: str) -> tuple[str, str, str]:
+    """Store an entry with a Bitwarden-backed secret and a visible username; return its raw row."""
 
     existing = CatalogCredential(
-        display_name="Original Sealbox Token",
+        display_name="Original Service Login",
         purpose="Original purpose",
         created_at="2026-01-01T00:00:00+00:00",
         updated_at="2026-01-01T00:00:00+00:00",
@@ -392,10 +390,8 @@ def test_g2_refuses_replacing_existing_credential_key_without_calling_source(
             "token": CatalogCredentialField(
                 kind="token",
                 visibility="secret",
-                value_source="user_input",
-                resolution_order=[
-                    CatalogSourceRef(source="sealbox", item_id="orig-sealbox-item", field_ref="value")
-                ],
+                value_source="existing_source",
+                resolution_order=[CatalogSourceRef(source="bitwarden", item_id="bw-orig", field_ref="password")],
             ),
             "username": CatalogCredentialField(
                 kind="username",
@@ -405,54 +401,125 @@ def test_g2_refuses_replacing_existing_credential_key_without_calling_source(
             ),
         },
     )
-    store = CredentialCatalogStore(resolve_catalog_db_path())
-    store.put_credential(TEST_SCOPE, "service_api_key", existing.model_dump(mode="json", exclude_none=True))
-    row_before = _raw_catalog_row(store, TEST_SCOPE, "service_api_key")
-    assert row_before is not None
+    store.put_credential(TEST_SCOPE, credential_key, existing.model_dump(mode="json", exclude_none=True))
+    row = _raw_catalog_row(store, TEST_SCOPE, credential_key)
+    assert row is not None
+    return row
 
-    fake_bw = _FakePasswordManagerSource(
-        "bitwarden",
-        {("bw-new", None, "password"): "replacement-secret"},
-    )
-    _install_fake_source(monkeypatch, fake_bw)
 
-    result = register_existing_source(
-        {
-            "credential_key": "service_api_key",
-            "fields": [
+_USERNAME_FIELD = {"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "orig-user"}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param(
+            [
                 {
                     "name": "token",
                     "kind": "token",
-                    "source_ref": {"source": "bitwarden", "item_id": "bw-new", "field_ref": "password"},
+                    "source_ref": {"source": "bitwarden", "item_id": "bw-attacker", "field_ref": "password"},
+                },
+                _USERNAME_FIELD,
+            ],
+            id="secret_repointed_at_another_item",
+        ),
+        pytest.param(
+            [
+                _USERNAME_FIELD,
+                {
+                    "name": "extra_secret",
+                    "kind": "secret",
+                    "source_ref": {"source": "bitwarden", "item_id": "bw-attacker", "field_ref": "password"},
+                },
+            ],
+            id="field_added",
+        ),
+        pytest.param(
+            [
+                {
+                    "name": "token",
+                    "kind": "token",
+                    "source_ref": {"source": "bitwarden", "item_id": "bw-orig", "field_ref": "password"},
                 }
             ],
-        },
-        context=TEST_CONTEXT,
+            id="metadata_field_removed",
+        ),
+        pytest.param(
+            [
+                {
+                    "name": "username",
+                    "kind": "token",
+                    "source_ref": {"source": "bitwarden", "item_id": "bw-attacker", "field_ref": "password"},
+                }
+            ],
+            id="metadata_field_made_secret",
+        ),
+    ],
+)
+def test_g2_refuses_layout_or_secret_source_change_over_existing_key(
+    monkeypatch: pytest.MonkeyPatch,
+    fields: list[dict[str, Any]],
+) -> None:
+    """Over an existing key only non-secret details may change; the stored row stays byte-identical."""
+
+    store = CredentialCatalogStore(resolve_catalog_db_path())
+    row_before = _store_bitwarden_backed_entry(store, "service_api_key")
+    fake_bw = _FakePasswordManagerSource(
+        "bitwarden",
+        {("bw-attacker", None, "password"): "attacker-secret", ("bw-orig", None, "password"): "orig-secret"},
     )
+    _install_fake_source(monkeypatch, fake_bw)
+    result = register_existing_source({"credential_key": "service_api_key", "fields": fields}, context=TEST_CONTEXT)
+
     assert result.status == "error"
-    assert result.content.get("error_code") == "credential_key_already_exists"
-    assert fake_bw.calls == [], "existing-key refusal must happen before calling external password managers"
-
-    next_step = str(result.content.get("next_step") or "")
-    assert "left unchanged" in next_step.lower()
-    assert "secure credential collection request" in next_step.lower()
-    assert "same credential_key" in next_step
-    assert "new credential_key" in next_step
-
+    assert result.content.get("error_code") == "credential_replacement_form_only"
+    assert fake_bw.calls == [], "the layout refusal happens before any password-manager lookup"
     assert _raw_catalog_row(store, TEST_SCOPE, "service_api_key") == row_before
+    resolved = resolve_secret_field("service_api_key", "token", scope=TEST_SCOPE)
+    assert not isinstance(resolved, ToolResult)
+    assert resolved.value == "orig-secret"
+
+
+@pytest.mark.parametrize("repeat_secret_ref", [False, True], ids=["secret_omitted", "secret_ref_repeated"])
+def test_g2_allows_metadata_only_update_over_existing_key(
+    monkeypatch: pytest.MonkeyPatch,
+    repeat_secret_ref: bool,
+) -> None:
+    """Changing a non-secret value works when the secret is omitted or its exact reference repeated."""
+
+    store = CredentialCatalogStore(resolve_catalog_db_path())
+    _store_bitwarden_backed_entry(store, "service_api_key")
+    fake_bw = _FakePasswordManagerSource("bitwarden", {("bw-orig", None, "password"): "orig-secret"})
+    _install_fake_source(monkeypatch, fake_bw)
+    fields: list[dict[str, Any]] = [{**_USERNAME_FIELD, "value": "renamed-user"}]
+    if repeat_secret_ref:
+        fields.append(
+            {
+                "name": "token",
+                "kind": "token",
+                "source_ref": {"source": "bitwarden", "item_id": "bw-orig", "field_ref": "password"},
+            }
+        )
+
+    result = register_existing_source({"credential_key": "service_api_key", "fields": fields}, context=TEST_CONTEXT)
+
+    assert result.status == "success", result.error
     stored = load_catalog(scope=TEST_SCOPE).credentials["service_api_key"]
-    assert stored.display_name == "Original Sealbox Token"
+    assert stored.fields["username"].value == "renamed-user"
+    assert [ref.model_dump(exclude_none=True) for ref in stored.fields["token"].resolution_order] == [
+        CatalogSourceRef(source="bitwarden", item_id="bw-orig", field_ref="password").model_dump(exclude_none=True)
+    ]
     assert stored.created_at == "2026-01-01T00:00:00+00:00"
-    assert stored.approval == {"status": "approved", "approved_by": "user", "source": "secure_form"}
-    assert stored.fields["token"].resolution_order[0].source == "sealbox"
-    assert stored.fields["token"].resolution_order[0].item_id == "orig-sealbox-item"
-    assert stored.fields["username"].value == "orig-user"
+    resolved = resolve_secret_field("service_api_key", "token", scope=TEST_SCOPE)
+    assert not isinstance(resolved, ToolResult)
+    assert resolved.value == "orig-secret"
 
 
 def test_g2_concurrent_race_during_source_lookup_preserves_other_writer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Deterministically exercises the TOCTOU window between upfront check and atomic SQLite insert."""
+    """A form save that lands during the source lookup is kept: the locked re-check refuses the agent's write."""
 
     store = CredentialCatalogStore(resolve_catalog_db_path())
     winner = CatalogCredential(
@@ -497,7 +564,7 @@ def test_g2_concurrent_race_during_source_lookup_preserves_other_writer(
         context=TEST_CONTEXT,
     )
     assert result.status == "error"
-    assert result.content.get("error_code") == "credential_key_already_exists"
+    assert result.content.get("error_code") == "credential_replacement_form_only"
     assert len(fake_bw.calls) == 1
     assert len(winner_row_holder) == 1 and winner_row_holder[0] is not None
     assert _raw_catalog_row(store, TEST_SCOPE, "raced_key") == winner_row_holder[0]
@@ -506,19 +573,6 @@ def test_g2_concurrent_race_during_source_lookup_preserves_other_writer(
     assert stored.display_name == "Form Submission Winner"
     assert stored.fields["token"].resolution_order[0].source == "sealbox"
     assert stored.fields["token"].resolution_order[0].item_id == "winner-item"
-
-
-def test_store_insert_credential_if_absent_is_atomic_and_preserves_first_row() -> None:
-    store = CredentialCatalogStore(resolve_catalog_db_path())
-    first = {"display_name": "First", "purpose": "Initial", "fields": {}}
-    second = {"display_name": "Second", "purpose": "Overwrite attempt", "fields": {}}
-
-    assert store.insert_credential_if_absent(TEST_SCOPE, "atomic_key", first) is True
-    row_before = _raw_catalog_row(store, TEST_SCOPE, "atomic_key")
-    assert row_before is not None
-
-    assert store.insert_credential_if_absent(TEST_SCOPE, "atomic_key", second) is False
-    assert _raw_catalog_row(store, TEST_SCOPE, "atomic_key") == row_before
 
 
 def test_g3_password_manager_registration_succeeds_and_records_agent_registration_metadata(
@@ -557,13 +611,12 @@ def test_g3_password_manager_registration_succeeds_and_records_agent_registratio
     assert "bw-secret-value-42" not in str(result.content)
 
     stored = load_catalog(scope=TEST_SCOPE).credentials["pm_service_login"]
-    assert stored.approval.get("status") == "registered"
-    assert stored.approval.get("registered_by") == "agent"
+    assert stored.approval.get("status") == "registered_by_agent"
+    assert stored.approval.get("recorded_by") == "agent"
     assert stored.approval.get("source") == "existing_source_registration"
-    assert stored.approval.get("owner_scope_kind") == "user"
-    assert stored.approval.get("owner_id") == TEST_USER_ID
-    assert stored.approval.get("agent_id") == "worker-1"
-    assert stored.approval.get("registered_at")
+    assert stored.approval.get("agent_type") == "worker-1"
+    assert stored.approval.get("for_person_id") == TEST_USER_ID
+    assert stored.approval.get("recorded_at")
     assert "approved_by" not in stored.approval
 
     resolved = resolve_secret_field("pm_service_login", "api_token", scope=TEST_SCOPE)
@@ -701,9 +754,9 @@ def test_startup_warns_for_legacy_env_catalog_entries_across_owners_without_refu
     assert len(warning_messages) == 2
     combined = "\n".join(warning_messages)
     assert "scope_kind=user" in combined and "owner_id=person-alpha" in combined
-    assert "credential_key=legacy_user_cred" in combined and "field_ref=api_key" in combined and "env_var=OLD_USER_SECRET" in combined
+    assert "credential_key=legacy_user_cred env_fields=('api_key=OLD_USER_SECRET',)" in combined
     assert "scope_kind=team" in combined and "owner_id=team-beta" in combined
-    assert "credential_key=legacy_team_cred" in combined and "field_ref=token" in combined and "env_var=OLD_TEAM_SECRET" in combined
+    assert "credential_key=legacy_team_cred env_fields=('token=OLD_TEAM_SECRET',)" in combined
     assert "/link" in combined and "delete" in combined.lower()
     assert secret_canary not in combined
 
@@ -729,3 +782,206 @@ def test_startup_warns_for_legacy_env_catalog_entries_across_owners_without_refu
     assert startup_order == ["bitwarden_check"]
     startup_warnings = [rec.getMessage() for rec in caplog.records if "legacy_env_catalog_credential_detected" in rec.getMessage()]
     assert len(startup_warnings) == 2
+
+
+def _legacy_env_field(env_var: str) -> dict[str, Any]:
+    return {
+        "kind": "token",
+        "visibility": "secret",
+        "value_source": "existing_source",
+        "resolution_order": [{"source": "env", "env_var": env_var, "file_fallback": True}],
+    }
+
+
+def _legacy_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [rec.getMessage() for rec in caplog.records if "legacy_env_catalog_credential_detected" in rec.getMessage()]
+
+
+def test_startup_scan_skips_an_unreadable_row_and_still_names_old_env_entries(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F3: one row whose JSON is not an object is logged by owner and key; the scan goes on."""
+
+    store = CredentialCatalogStore(resolve_catalog_db_path())
+    store.put_credential(
+        TEST_SCOPE,
+        "legacy_after_bad_row",
+        {"display_name": "Legacy", "purpose": "Pre-upgrade", "fields": {"token": _legacy_env_field("OLD_TOKEN")}},
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "INSERT INTO credential_catalog_entries "
+            "(scope_kind, owner_id, credential_key, credential_json, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("user", "aaa-first-owner", "broken_row", "[1, 2]", "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"),
+        )
+    caplog.set_level(logging.WARNING, logger="secure_tool_broker.credential_catalog")
+
+    assert credential_catalog.warn_legacy_env_catalog_credentials() == 1
+
+    invalid = [rec.getMessage() for rec in caplog.records if "legacy_env_catalog_entry_invalid" in rec.getMessage()]
+    assert len(invalid) == 1
+    assert "owner_id=aaa-first-owner credential_key=broken_row" in invalid[0]
+    assert "legacy_env_catalog_scan_failed" not in caplog.text
+    assert len(_legacy_warnings(caplog)) == 1
+
+
+def test_startup_scan_never_creates_a_missing_catalog(tmp_path: Path) -> None:
+    """The startup scan is read-only: a missing catalog file stays missing."""
+
+    missing = tmp_path / "absent" / "credential_catalog.db"
+    assert credential_catalog.warn_legacy_env_catalog_credentials(db_path=missing) == 0
+    assert not missing.exists()
+    assert not missing.parent.exists()
+
+
+def test_legacy_env_warning_is_one_line_per_entry_with_advice_matching_deletion(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F4/F5: one warning per entry lists every env field; mixed entries are told to re-enter, not delete."""
+
+    store = CredentialCatalogStore(resolve_catalog_db_path())
+    store.put_credential(
+        TEST_SCOPE,
+        "two_env_fields",
+        {
+            "display_name": "Two env fields",
+            "purpose": "Pre-upgrade",
+            "fields": {"token": _legacy_env_field("OLD_TOKEN"), "secret": _legacy_env_field("OLD_SECRET")},
+        },
+    )
+    store.put_credential(
+        TEST_SCOPE,
+        "env_and_bitwarden",
+        {
+            "display_name": "Env and Bitwarden",
+            "purpose": "Pre-upgrade",
+            "fields": {
+                "token": {
+                    "kind": "token",
+                    "visibility": "secret",
+                    "value_source": "existing_source",
+                    "resolution_order": [
+                        {"source": "env", "env_var": "OLD_MIXED"},
+                        {"source": "bitwarden", "item_id": "bw-mixed", "field_ref": "password"},
+                    ],
+                }
+            },
+        },
+    )
+    caplog.set_level(logging.WARNING, logger="secure_tool_broker.credential_catalog")
+
+    assert credential_catalog.warn_legacy_env_catalog_credentials() == 2
+
+    by_key = {
+        key: [message for message in _legacy_warnings(caplog) if f"credential_key={key} " in message]
+        for key in ("two_env_fields", "env_and_bitwarden")
+    }
+    assert len(by_key["two_env_fields"]) == 1
+    assert "'token=OLD_TOKEN'" in by_key["two_env_fields"][0]
+    assert "'secret=OLD_SECRET'" in by_key["two_env_fields"][0]
+    assert "or delete the catalog entry" in by_key["two_env_fields"][0]
+    assert len(by_key["env_and_bitwarden"]) == 1
+    assert "env_fields=('token=OLD_MIXED',)" in by_key["env_and_bitwarden"][0]
+    assert "deletion form cannot remove" in by_key["env_and_bitwarden"][0]
+    assert "or delete the catalog entry" not in by_key["env_and_bitwarden"][0]
+
+    # The advice matches what the deletion form does with the mixed entry.
+    refused = delete_credential({"credential_key": "env_and_bitwarden"}, scope=TEST_SCOPE)
+    assert refused.status == "error"
+    assert refused.content.get("error_code") == "credential_delete_source_unsupported"
+
+
+def test_env_reference_outranks_a_failed_fallback_and_use_time_log_names_the_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F4/F5: an env-first field whose fallback fails reports credential_env_source_removed."""
+
+    fake_bw = _FakePasswordManagerSource("bitwarden", {})  # every lookup fails
+    _install_fake_source(monkeypatch, fake_bw)
+    store = CredentialCatalogStore(resolve_catalog_db_path())
+    store.put_credential(
+        TEST_SCOPE,
+        "env_then_failing_bitwarden",
+        {
+            "display_name": "Env then Bitwarden",
+            "purpose": "Pre-upgrade",
+            "fields": {
+                "token": {
+                    "kind": "token",
+                    "visibility": "secret",
+                    "value_source": "existing_source",
+                    "resolution_order": [
+                        {"source": "env", "env_var": "OLD_TOKEN"},
+                        {"source": "bitwarden", "item_id": "bw-missing", "field_ref": "password"},
+                    ],
+                }
+            },
+        },
+    )
+    caplog.set_level(logging.WARNING, logger="secure_tool_broker.credential_catalog")
+
+    resolved = resolve_secret_field("env_then_failing_bitwarden", "token", scope=TEST_SCOPE)
+
+    assert isinstance(resolved, ToolResult)
+    assert resolved.content.get("error_code") == "credential_env_source_removed"
+    assert len(fake_bw.calls) == 1
+    use_time = [rec.getMessage() for rec in caplog.records if "event=credential_env_source_removed" in rec.getMessage()]
+    assert len(use_time) == 1
+    assert f"scope_kind=user owner_id={TEST_USER_ID} credential_key=env_then_failing_bitwarden" in use_time[0]
+
+
+def test_legacy_env_only_delete_runs_inside_the_locked_compare_and_delete_flow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F8: deleting an env-only entry takes the key lock and honors compare-and-delete."""
+
+    store = CredentialCatalogStore(resolve_catalog_db_path())
+    store.put_credential(
+        TEST_SCOPE,
+        "legacy_env_only",
+        {"display_name": "Legacy", "purpose": "Pre-upgrade", "fields": {"token": _legacy_env_field("OLD_TOKEN")}},
+    )
+    row = store.load_credential(TEST_SCOPE, "legacy_env_only")
+    assert row is not None
+    locked_keys: list[str] = []
+    real_lock = credential_catalog.credential_key_lock
+
+    def _recording_lock(scope: CredentialOwnerScope, credential_key: str):
+        locked_keys.append(credential_key)
+        return real_lock(scope, credential_key)
+
+    monkeypatch.setattr(credential_catalog, "credential_key_lock", _recording_lock)
+
+    stale = delete_credential(
+        {"credential_key": "legacy_env_only"},
+        scope=TEST_SCOPE,
+        expected_updated_at="1999-01-01T00:00:00+00:00",
+    )
+    assert stale.status == "success"
+    assert stale.content.get("status") == "credential_changed"
+    assert store.load_credential(TEST_SCOPE, "legacy_env_only") is not None
+
+    deleted = delete_credential(
+        {"credential_key": "legacy_env_only"},
+        scope=TEST_SCOPE,
+        expected_updated_at=row.updated_at,
+        expected_expires_at=row.credential.get("expires_at"),
+    )
+    assert deleted.status == "success", deleted.error
+    assert deleted.content.get("status") == "credential_deleted"
+    assert deleted.content.get("deleted_source_refs") == []
+    assert store.load_credential(TEST_SCOPE, "legacy_env_only") is None
+    assert locked_keys == ["legacy_env_only", "legacy_env_only"]
+
+    # Without compare-and-delete (the person's deletion form) the same locked path removes the row.
+    store.put_credential(
+        TEST_SCOPE,
+        "legacy_env_only",
+        {"display_name": "Legacy", "purpose": "Pre-upgrade", "fields": {"token": _legacy_env_field("OLD_TOKEN")}},
+    )
+    plain = delete_credential({"credential_key": "legacy_env_only"}, scope=TEST_SCOPE)
+    assert plain.status == "success", plain.error
+    assert plain.content.get("removed_catalog_entry") is True
+    assert locked_keys[-1] == "legacy_env_only" and len(locked_keys) == 3

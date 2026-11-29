@@ -28,6 +28,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from custom_messages.contracts.cli_tool_v1 import CLI_NAME_PATTERN, InstalledCliV1
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from model_providers.endpoints import EndpointKind, endpoint_address
 from custom_messages.contracts.tool_setup_spec_v1 import ToolSetupSpecV1
 
@@ -498,6 +499,11 @@ class OperationResolutionV1(AccessContractModel):
     level: AccessLevel
     source: ClassificationSource
     detail: str = Field(default="", max_length=500)
+    # True only when a command-table line could not be parsed (operation
+    # ``command:unparsed``). The broker's access gate refuses exactly these
+    # before the access decision. The operation name alone cannot say it: a
+    # listed command, or a command group, may itself be called ``unparsed``.
+    command_line_rejected: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -761,16 +767,18 @@ class AccessDecisionV1(AccessContractModel):
 
 
 class TaskContextV1(AccessContractModel):
-    """Who an agent task works for, signed by a trusted issuer.
+    """Verified facts of whom an agent task works for (returned by ``resolve_task_identity``).
 
-    The gateway signs a context when it admits a person's task; the scheduler
-    signs one for a schedule's owner; delegated child tasks carry their root
-    context unchanged, so later hops cannot widen it.
+    Populated from a verified protocol 1 authority token (or a verified schedule permit
+    inside ``ScheduleRunIdentityV1``). ``issuer_roles`` records the signing host
+    certificate's verified roles so gateway-only and scheduler-only checks enforce the
+    certificate role directly.
     """
 
     schema_version: Literal[1] = 1
-    context_id: str = Field(min_length=1, max_length=120)
+    context_id: str = Field(min_length=1, max_length=128)
     issuer: Literal["gateway", "scheduler"]
+    issuer_roles: tuple[str, ...] = ()
     team_id: str = Field(min_length=1, max_length=120)
     person_id: str | None = Field(default=None, max_length=240)
     person_roles: tuple[str, ...] = ()
@@ -781,61 +789,27 @@ class TaskContextV1(AccessContractModel):
     expires_at_utc: datetime
 
 
-class SignedTaskContextV1(AccessContractModel):
-    context: TaskContextV1
-    key_id: str = Field(min_length=1, max_length=120)
-    signature: str = Field(min_length=1, max_length=400)
-
-
 # The prefix of a schedule run's own context id, so it can never equal the id
-# of a signed task context (``task_context_...`` or ``message_context_...``).
+# of a root-task authority token (``task_context_...`` or ``message_context_...``).
 SCHEDULE_RUN_ID_PREFIX = "schedule_run"
-# The prefix of the id of a signed context bound to one message that brings a
+# The prefix of the id of a root-task token bound to one message that brings a
 # person's files (``access_control.ownership.request_context_id``).
 MESSAGE_CONTEXT_ID_PREFIX = "message_context"
 
 
-class SchedulePermitV1(AccessContractModel):
-    """The manager's signed statement that one schedule's runs work for one person.
-
-    The scheduler signs it once per schedule and renews it before it expires
-    (``custom_agents.schedule_permits``), so a worker that holds no key can
-    start the schedule's runs without asking the manager each time. It names
-    no roles: whoever checks a run reads the person's current roles and
-    standing, and the schedule row's current owner (``access_control.task_identity``).
-    ``person_id`` None is system work for no person, only for the runtime's
-    maintenance schedule of a built-in system agent. ``record_kind`` and the
-    signature's own domain keep a permit from ever passing as a task context.
-    """
-
-    schema_version: Literal[1] = 1
-    record_kind: Literal["schedule_permit"] = "schedule_permit"
-    permit_id: str = Field(min_length=1, max_length=120)
-    issuer: Literal["scheduler"]
-    team_id: str = Field(min_length=1, max_length=120)
-    schedule_id: str = Field(min_length=1, max_length=240)
-    person_id: str | None = Field(default=None, max_length=240)
-    issued_at_utc: datetime
-    expires_at_utc: datetime
-
-
-class SignedSchedulePermitV1(AccessContractModel):
-    permit: SchedulePermitV1
-    key_id: str = Field(min_length=1, max_length=120)
-    signature: str = Field(min_length=1, max_length=400)
-
-
 class ScheduleRunIdentityV1(AccessContractModel):
-    """Who one scheduled run works for: its schedule's signed permit and this run's own fields.
+    """Who one scheduled run works for: its schedule's protocol 1 permit token and this run's own fields.
 
-    Travels in ``GatewayContext.schedule_run`` instead of a signed task
-    context when the agent that started the run holds no scheduler key.
-    ``context_id``, ``conversation_id`` and ``started_at_utc`` are not signed:
-    they tie the run's tasks together and date the run, and grant nothing.
+    Travels in ``GatewayContext.schedule_run`` on the old wrapper (Step 5) when a scheduled
+    run uses its schedule's standing scheduler-signed permit token. ``context_id``,
+    ``conversation_id`` and ``started_at_utc`` are not signed: they tie the run's tasks
+    together and date the run, and grant nothing. Steps 6–7 will replace this wrapper once
+    queued work moves onto protocol 1 ``task.request`` frames whose ``verify_frame`` binds
+    ``/body/work/root_task_id`` directly to ``token.bound_to.id``.
     """
 
-    permit: SignedSchedulePermitV1
-    context_id: str = Field(min_length=1, max_length=120, pattern=rf"^{SCHEDULE_RUN_ID_PREFIX}_")
+    permit: AuthorityTokenRecord
+    context_id: str = Field(min_length=1, max_length=128, pattern=rf"^{SCHEDULE_RUN_ID_PREFIX}_")
     conversation_id: str | None = Field(default=None, max_length=240)
     started_at_utc: datetime
 
@@ -850,6 +824,7 @@ class ScheduleRunIdentityV1(AccessContractModel):
 # and the MCP runtime all report these values.
 REASON_ACCOUNT_LINK_MISSING = "account_link_missing"
 REASON_ACCOUNT_LINK_OUTDATED = "account_link_outdated"
+REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED = "account_link_credential_expired"
 REASON_GATE_LINK_MISSING = "gate_link_missing"
 
 
@@ -1111,8 +1086,9 @@ class ChangeProposalV1(AccessContractModel):
     # Inbox keeps ``effect`` as the full detail. Build it with ``summary_line``.
     summary: str = Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_CHARS)
     effect: tuple[str, ...] = Field(min_length=1, max_length=40)
-    # A person who owns what the change affects (such as their own delivery
-    # target) may decide it besides those who could give its level.
+    # The person who may decide the change besides those who could give its
+    # level: the requester of a settings plan made only of settings marked
+    # user_authorized, or the person whose own records the change affects.
     owner_person_id: str | None = Field(default=None, max_length=240)
     # With authorization off: whether the person must agree in conversation
     # first (some bounded settings, such as adding a registered worker type to
@@ -1502,10 +1478,14 @@ class AccessNoticeKind(StrEnum):
     ACCOUNT_SHARING_CHANGED = "account_sharing_changed"  # an administrator shared a service's team account or made it private
     TOOL_LIMIT_REACHED = "tool_limit_reached"  # an agent's always-shown tools are more than its model takes in one request (custom_agents.tool_loading)
     BLOCK_WIDENED = "block_widened"  # a block named an operation an update removed, so it blocks the whole tool (access_control.stale_blocks)
+    FOLDER_TARGET_PROBLEM = "folder_target_problem"  # a stored folder grant targets a file or a stored grant/block misspells a disk path (access_control.folders)
     KNOWLEDGE_NEEDS_ATTENTION = "knowledge_needs_attention"  # pages frozen or agents refused many knowledge writes (custom_agents.knowledge_curation_runtime)
     HISTORY_CLEANED_UP = "history_cleaned_up"  # TeamLead deleted some of your chat history or finished tasks (assistant_gateway.history_cleanup)
     SAVED_OUTPUT_RETENTION = "saved_output_retention"  # saved tool outputs will start being deleted after the grace period (custom_agents.output_retention)
     STORAGE_USAGE = "storage_usage"  # the data the team stores for you passed another step (assistant_gateway.storage_usage)
+    AUTHORITY_TOKEN_UPGRADE = "authority_token_upgrade"  # stored contexts or permits that could not be converted at the 0.10 first start (instance_upgrades.authority_tokens)
+    CREDENTIAL_EXPIRED = "credential_expired"  # a temporary credential expired and its account or gate link was revoked (secure_tool_broker.janitor)
+    CREDENTIAL_CAPTURED = "credential_captured"  # an agent captured a temporary credential from a task file (secure_tool_broker.credential_capture)
 
 
 class AccessNoticeV1(AccessContractModel):
@@ -1852,6 +1832,7 @@ __all__ = [
     "AccessReviewChoice",
     "REASON_ACCOUNT_LINK_MISSING",
     "REASON_ACCOUNT_LINK_OUTDATED",
+    "REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED",
     "REASON_GATE_LINK_MISSING",
     "AccountLinkRequestV1",
     "ChangeApprovalMode",
@@ -1887,11 +1868,8 @@ __all__ = [
     "LIFETIME_RANK",
     "MESSAGE_CONTEXT_ID_PREFIX",
     "SignInService",
-    "SignedTaskContextV1",
     "SCHEDULE_RUN_ID_PREFIX",
-    "SchedulePermitV1",
     "ScheduleRunIdentityV1",
-    "SignedSchedulePermitV1",
     "PERSON_REF_PATTERN",
     "PersonStanding",
     "SubjectKind",

@@ -737,14 +737,13 @@ ACTIVITY_COLLECTOR_ADMIN_TOKEN=
 `SECURE_TOOL_BROKER_TOKEN` is the secure tool broker's secret. The supervisor
 gives the broker that value and every other process its own token made from
 it, so the broker knows which process is calling; the broker never accepts the
-plain value. A gateway or agent started by hand makes its own token at start. The internal credentials step also writes the
-task-context signing keys (`ACCESS_GATEWAY_SIGNING_KEY`,
-`ACCESS_SCHEDULER_SIGNING_KEY`, `ACCESS_CONTEXT_VERIFY_KEYS`), which sign the
-record of whom each task works for. Do not edit them. The signing keys can also
-come from Docker secrets (`ACCESS_GATEWAY_SIGNING_KEY_FILE`,
-`ACCESS_SCHEDULER_SIGNING_KEY_FILE`); the supervisor derives the verification
-keys from them. See
-[Tool access and account links](permissions.md#tool-access-and-account-links).
+plain value. A gateway or agent started by hand makes its own token at start.
+Who a task works for is proven by protocol 1 authority tokens signed with the
+gateway's and team services' host certificates (managed automatically by the
+installation authority), so no signing keys belong in `team.env` or Docker
+secrets. See
+[Tool access and account links](permissions.md#tool-access-and-account-links)
+and [Upgrading](upgrading.md) if you are upgrading from 0.9.
 
 Every secret can also come from a Docker secret file: set `<NAME>_FILE` to the
 mounted file instead of setting `<NAME>`. A secret file beats a `team.env`
@@ -1637,6 +1636,7 @@ security_layer:
     default_write_source: bitwarden
     openshell_binding_ttl_seconds: 900
     collection_session_ttl_seconds: 900
+    notify_on_agent_capture: true
 ```
 
 For broker-only credentials, prefer:
@@ -1681,8 +1681,11 @@ security_layer:
 ```
 
 Every `tool_setup_recheck_days` days (default 30) since a person last used or
-checked a tool, the broker re-checks it with the same read-only checks as
-TeamLead's setup check. For GitHub (`gh auth status`) and Google (a token check
+checked a tool, the broker's 6-hour maintenance janitor re-checks it with the
+same read-only checks as TeamLead's setup check. Setting
+`tool_setup_recheck_days: 0` turns off only this tool setup re-check; temporary
+credential deletion and per-tenant Sealbox cleanup continue on the 6-hour
+schedule. For GitHub (`gh auth status`) and Google (a token check
 with Google) this asks the service itself; for X it checks that the sign-in is
 stored (X checks it when an agent posts), and for other tools that an account
 is linked (the credential is checked when it is used). When a tool that
@@ -1702,6 +1705,19 @@ for newly collected workflow credentials. Passwords and tokens are submitted
 through broker forms and stay in the configured credential store. Which tool
 uses a credential, and where the broker puts its values, is an
 [account link](permissions.md#account-links), not part of the saved credential.
+When an agent captures a temporary credential from a task file with
+`credential.capture_file`, the person receives one Inbox notice naming the
+agent type, display name, and UTC deletion time (worded as replaced when
+updating an earlier agent capture) unless
+`security_layer.credential_catalog.notify_on_agent_capture` is set to `false`
+(default `true`; restart the broker after changing it). That switch only quiets
+routine captures: when the captured key is used by any of the person's active
+account links, changing what a linked tool signs in with is not routine, so the
+broker always sends an Inbox notice naming the credential, the linked tools now
+using the new value, the new expiry, and how to re-link with `/link <tool>`,
+even when `notify_on_agent_capture` is `false` (the owed notice is recorded
+atomically with the saved credential and retried by the maintenance janitor if
+immediate delivery fails, without sending duplicates).
 
 Agent web requests through the broker (`secure_requests` and
 `credential.api_request`) reach only hosts that a
@@ -1722,18 +1738,22 @@ approved agent-customized variants default to
 non-secret override example.
 
 Workflow credentials in the catalog never read process environment variables,
-`team.env`, or Docker secrets. `credential.register_existing_source` accepts
-only registered password-manager sources (`bitwarden`, `onepassword`, `keepass`,
-`vault`, `sealbox`) for new keys and refuses to replace an existing key. To add
-or replace a credential, enter it through the broker's secure form or `/link`
-(which saves a new copy in the instance's credential store rather than keeping
-an external password-manager reference), or register a password-manager item
-under a new key. Existing catalog rows whose source was `env` are no longer
-resolved (they fail closed with `credential_env_source_removed`), and the broker
-logs a warning naming each affected owner, key, field, and variable name at
-startup and during team-transfer import; re-enter each credential through the
-broker's form or `/link`, or remove the obsolete row through the broker's
-deletion form.
+`team.env`, or Docker secrets. Agents can register a credential only against an
+existing password-manager item (`bitwarden`, `onepassword`, `keepass` or
+`vault`) that no other key uses. Over an existing key, an agent may change only
+non-secret details such as a username; it cannot point a secret at another item
+or add, remove or reclassify fields. To add or replace a credential, enter it
+through the broker's secure form or `/link`. The form saves the value in the
+instance's configured credential store (Sealbox unless
+`SECURE_TOOL_BROKER_DEFAULT_CREDENTIAL_WRITE_SOURCE` names another).
+
+Catalog entries saved by older versions with an `env` source no longer resolve
+(`credential_env_source_removed`). At startup and when a team transfer imports
+such an entry, the broker logs one warning per entry naming its owner, key, and
+each field's variable name, never a value. Re-enter each one through the
+broker's form or `/link`. An entry whose only sources are environment variables
+or Sealbox can also be removed through the broker's deletion form; one that also
+names an external password-manager item cannot, so re-entering it is the fix.
 
 To store reusable broker auth payloads in Vault or Bitwarden instead of
 long-lived broker files, configure:
@@ -1794,8 +1814,13 @@ sandboxed command can:
 - use any extra paths you list outside the instance root.
 
 Landlock can only add access, never take part of a folder away, so a folder
-with a blocked folder inside it is left out of the command entirely; the
-command result's sandbox note says so, and file tools still reach the rest.
+with a blocked folder or file inside it is left out of the command entirely;
+the command result's sandbox note says so, and file tools still reach the rest.
+Code mounts are folders only, and the sandbox never mounts a folder reached
+through a symbolic link or a folder the runtime itself cannot open: each mount
+is verified from its trusted root without following links during planning,
+checked again when building the policy, and walked component by component with
+`O_NOFOLLOW` by the Landlock launcher before starting the command.
 
 It cannot read `team.env`, the instance configuration, control files,
 credential files, databases, runtime records, other people's folders, or other
@@ -1804,7 +1829,8 @@ processes' memory and environment. The runtime sets `SKILLS_DIR` to
 Environment variables that name a path outside these areas (for example a
 `GIT_CONFIG_GLOBAL` in your home directory) are removed for the command.
 Commands may create links in the folders they can write (Python environments
-need them); file tools, attachments and the gateway never follow those links.
+need them); file tools, attachments, the gateway, and subsequent sandbox mounts
+never follow those links.
 
 **Network.** A command can open TCP connections and listen on a port when the
 agent and its person hold [internet access](permissions.md#internet-access),
@@ -2115,6 +2141,18 @@ An accepted Objective work profile is separate: its `tool_calls` total is the
 authoritative session limit, while `checkpoint_reserve_tool_calls` holds at most
 five attempts for the checkpoint-only `record_objective_work_checkpoint` pass.
 The reserve does not fund research, shell, delegation, or other material work.
+
+`agent.max_wait_minutes_without_approval` (default `20`) and
+`agent.max_wait_minutes_with_approval` (default `1440`, hard ceiling `1440` =
+24 hours) set how many total minutes a single task may pause itself using
+`wait` and `long_wait` respectively. Both budgets are tracked **per task**:
+each delegated subtask has its own budget and its waits do not count against
+its parent task's budget. Both values must be whole numbers of at
+least `1`, and `max_wait_minutes_with_approval` must be at least
+`max_wait_minutes_without_approval` and at most `1440`; invalid values refuse
+to load. Both settings are team-wide only (per-agent-type overrides in
+`agent_types` are refused) and operator-only (agents cannot stage changes to
+them).
 
 Objective, Plan, and bounded-session ownership survives TeamArchitect process
 replacement. The durable owner is the same-team `TeamArchitect` role, represented

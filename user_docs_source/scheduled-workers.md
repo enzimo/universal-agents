@@ -112,20 +112,41 @@ With authorization off every tool is available, so there is nothing to give.
 ## Who signs a scheduled run
 
 Every scheduled run must show whom it works for, or the access checks refuse
-every tool call ("Nobody verifiably asked for this task"). Only the TeamLead
-process holds the scheduler's signing key.
+every tool call ("Nobody verifiably asked for this task"). No process that runs
+a model (neither TeamLead nor any worker) holds a signing key. Instead, the
+team services process (`team-services`) holds the `scheduler` role in its host
+certificate and signs every scheduled run's authority token and schedule permit.
 
-TeamLead signs one permit per schedule. It says the schedule's runs work for
-its owner, and it lasts 30 days; TeamLead renews it a week before it runs out
-and checks it again whenever the schedule gets a new owner. A worker listed
-under `startup_agents` runs as its own process: when it takes a due schedule,
-it attaches that permit to the run and starts it without contacting TeamLead.
-Workers that TeamLead starts itself sign their runs directly.
+Team services signs one standing permit per active schedule. It says the
+schedule's runs work for its owner (or as system work for no person on built-in
+system-work schedules), and it lasts at most 7 days; team services renews it
+when fewer than 2 days remain and re-checks it whenever the schedule's owner
+changes. When a worker or TeamLead claims a due schedule, it attaches that
+standing permit to the run and starts without asking team services for a fresh
+signature. A permit-backed run lasts up to 7 days from when it started: if the
+standing permit captured at run start expires while the run is waiting (for
+example on an access approval), the verifier checks the schedule's current
+renewed permit for the same schedule, owner, and vouching state, and stops the
+run if renewal was refused or the schedule changed. If a schedule has no usable
+permit yet (for example right after creation, or a heartbeat item), the claiming
+agent asks team services over NATS (`run_context.sign` on `svc.scheduler`),
+which checks the live claim against the asking agent's session and signs a
+per-run authority token.
 
-The permit does not record the owner's roles. Each time a run's tool call is
-checked, the owner's current roles and standing are read (at most 30 seconds
-old), so a role change, a disabled or removed owner, or a deleted or turned-off
-schedule takes effect on the run within 30 seconds.
+Neither the permit nor a run token records the owner's roles. Each time a run's
+tool call is checked, the owner's current roles and standing are read live from
+the team's people records (cached at most 30 seconds for permits), so a role
+change, a disabled or removed owner, or a deleted or turned-off schedule takes
+effect on the run within 30 seconds.
+
+A person's schedule gets full owner roles only when the owner vouched for it
+(created or replaced directly from that person's own request, imported as
+vouched, converted from a vouched 0.9 schedule, or managed by Universal Agents
+itself). A schedule created from inside another scheduled run is stored
+unvouched (`owner_vouched = 0`): it still runs, using a signed unvouched marker
+that gives the run no owner roles (`person_roles = ()`), so reminders can still
+reach the owner while most tool calls are refused until the owner replaces or
+recreates the schedule directly.
 
 A one-time reminder and the last run of a repeating job keep their schedule
 and job access until that run finishes, even when a new worker takes the run
@@ -136,24 +157,19 @@ move a job's end date later while its last run is still working, the job
 continues; if you make a running one-time reminder repeat, it keeps its new
 runs.
 
-TeamLead gives a person's schedule a permit only when the person is active and
-the schedule was saved from that person's own request (or is managed by
-Universal Agents itself). A schedule without a permit still runs: the worker
-then asks TeamLead to sign that one run, as for a schedule TeamLead has not
-looked at yet (it looks at new schedules within about a minute). TeamLead
-signs only a run the worker has actually taken, for the schedule's owner. If
-TeamLead is stopped, refuses, or does not answer within 20 seconds, the worker
-does not start the run. The schedule stays due and is tried again after the
-retry wait (`agent.schedule_workers.defaults.retry_backoff_seconds`, 30 seconds
-by default), so a run can start late while TeamLead restarts, but it never runs
-without its signature.
+If team services is stopped, refuses, or does not answer within 20 seconds when
+a claiming agent needs a per-run signature, the worker does not start the run.
+The schedule stays due and is tried again after the retry wait
+(`agent.schedule_workers.defaults.retry_backoff_seconds`, 30 seconds by
+default), so a run can start late while team services restarts, but it never
+runs without a verified signature.
 
 To follow this in the logs, look for `schedule_permit_issued`,
-`schedule_permit_renewed` and `schedule_permit_refused` (TeamLead, with the
+`schedule_permit_renewed` and `schedule_permit_refused` (team services, with the
 reason), `scheduled_run_permit_attached` (the worker used the permit),
-`scheduled_run_context_signed` and `scheduled_run_context_refused` (TeamLead
-signed or refused one run), and `scheduled_run_not_started_unsigned` (the
-worker, with the reason).
+`scheduler_run_context_signed`, `scheduler_run_context_signed_unvouched` and
+`scheduler_run_context_refused` (team services signed or refused one run), and
+`scheduled_run_not_started_unsigned` (the worker, with the reason).
 
 ## Upgrade and existing work
 
@@ -610,6 +626,97 @@ Changes it already made are kept.
 The limit counts that task's own waits, including after access or setup
 approval. A child task's waits do not use its parent's allowance.
 
+## Timed waits during a run
+
+Any agent task — including a scheduled job run — can pause itself for a fixed
+number of whole minutes and continue in the same task when the timer ends,
+without running a shell `sleep` and without holding its worker's slot. Timed
+waits do not count toward the five-wait limit above (which counts only turns
+that send work out and wait for a reply):
+
+- **`wait(minutes, reason)`** is a standard tool available to every role with
+  no approval required. All timed waits in one task count toward
+  `agent.max_wait_minutes_without_approval` (default `20` minutes per task).
+- **`long_wait(minutes, reason)`** allows one task's total waited time (counting
+  both `wait` and `long_wait`) to reach `agent.max_wait_minutes_with_approval`
+  (default `1440` minutes / 24 hours per task). It is not in any standard tool set or
+  starter profile, so `fn:long_wait` at level `write` must be approved in the
+  Inbox — for one run, or with **Keep for later tasks** on a recurring
+  scheduled job (or by declaring `fn:long_wait` / `long_wait` in the job's
+  requirements). A person who already holds `fn:long_wait` (such as an
+  administrator) approves requests for their own work; for a member who does
+  not hold it, an administrator decides the request, and approving it gives the
+  member the access too.
+
+While a task is in a timed wait:
+
+- **Worker capacity is freed.** The worker can accept and run other tasks while
+  the timer ticks. When the timer ends, if the worker is busy with another task
+  it took during the wait, the finished wait is held until that work finishes or
+  pauses, so a long task on the same worker can delay continuation past the
+  scheduled resume time.
+- **Budgets are tracked per task.** Each delegated subtask starts with its own
+  task history and therefore its own wait budget; a child task's waits do not
+  count against its parent task's wait budget.
+- **Recurring schedules protect the next run.** In a recurring scheduled run, a
+  wait whose resume time would reach or pass the schedule's next fire time is
+  refused with the next run time named, so the next occurrence is not skipped.
+- **Long waits in interactive chat may show a reply timeout notice.** Because
+  timed waits pause locally without sending an intermediate message, a chat
+  request that pauses longer than the gateway's reply timeout (default 60
+  minutes) shows a timeout notice in chat; the task keeps waiting in the
+  background and delivers its final reply when the wait ends.
+- **Messages in the same chat become guidance.** If you send another message in
+  a chat thread whose task is waiting on a timer, it is saved as guidance for
+  that task and applied when the wait ends; it does not wake the timer early.
+  Start separate work with **New Chat** or `/new`.
+- **Stopping ends the wait early.** Stopping or cancelling a waiting task
+  (`/stop task <task_id>`, `/stop all`, or **Remove** / **Stop and remove** in
+  Settings → Tasks; bare `/stop` lists unfinished tasks with the command to
+  stop them) clears the wait record cleanly, and nothing resumes when the timer
+  would have expired.
+- **Worker wind-down stops waits that outlast the shutdown deadline.** When a
+  worker winds down (it lost its launch lease, or it is a pool worker that
+  stops taking work after an upgrade, see
+  [Operator controls and diagnosis](#operator-controls-and-diagnosis)), any waiting timed wait whose
+  scheduled resume time is already after the worker's shutdown deadline
+  (`agent.schedule_workers.lease_loss_wait_timeout_seconds`, default 30
+  minutes) and that does not already have an answer ready stops immediately
+  instead of holding the old worker alive until the deadline: its pending
+  subtasks are asked to stop, its wait record is cleared so nothing resumes
+  later, and the requester gets a message explaining that the worker shut down
+  before the wait could finish. Timed waits due before the deadline still
+  resume and finish on that worker, and waits for a person (access approvals or
+  tool setup) keep the normal wind-down timeout.
+- **Restarts and power loss keep the wait and budget.** A task's wait charge
+  and scheduled resume time are saved together before the task enters the
+  waiting state, and the wait and its resume are each saved in one step so a
+  crash cannot leave them half done. Once the pause is saved it is also
+  written through to disk, so a power cut right after a task starts waiting
+  does not undo the pause:
+  - If the system restarts before the scheduled resume time, the task stays
+    waiting and resumes once when the timer comes due (never early).
+  - If the system is down past the resume time (even for hours), the task
+    resumes promptly once on startup with a durable note naming the real waited
+    time and when it resumed, without double-charging the wait budget. In a
+    recurring schedule whose next run time also passed during the outage, the
+    overdue firing merges into the active resumed task (or runs once as a
+    single catch-up if the resumed task already finished) and the schedule
+    advances to its next future slot without replaying every missed run.
+  - If the worker that held the waiting task does not come back (including an
+    on-demand or pool worker), TeamLead's orphaned-work takeover starts a
+    replacement of the same type, which adopts the waiting task and resumes it
+    when due.
+  - **Outage during an already-resumed running turn:** once a wait has ended
+    and the resumed turn is actively running, the normal executing-task restart
+    grace applies. If power is lost while that resumed turn is running and the
+    system comes back after `agent.restart_executing_task_grace_seconds`
+    (900 seconds / 15 minutes by default), restart recovery marks the task
+    failed as stale and tells the requester rather than re-running it
+    automatically. Operators can raise or unset
+    `restart_executing_task_grace_seconds` if running turns should recover
+    after longer outages.
+
 ## Change the worker or launch rules
 
 ### Custom agent types
@@ -788,11 +895,22 @@ worker then winds down instead of continuing without custody:
 
 - It stops taking new work and returns tasks it has not started, and the task it
   was running, to the TeamLead.
-- Tasks that were waiting for an answer from a person or a delegated subtask may
-  still finish on that worker for up to `lease_loss_wait_timeout_seconds`
-  (30 minutes by default). After that, the requester receives a failed result
-  explaining that no reply arrived in time.
+- Tasks that were waiting for an answer from a person, a delegated subtask, or
+  a timed wait due before the deadline may still finish on that worker for up
+  to `lease_loss_wait_timeout_seconds` (30 minutes by default). After that, the
+  requester receives a failed result explaining that the reply or wait did not
+  finish in time. A timed wait that ends after the deadline fails immediately
+  with a message to the requester.
 - The worker exits once it holds no unfinished task.
+
+A pool worker winds down the same way, without any fault, when an upgrade
+leaves its process on a different message format (message contract) than the
+rest of the installation: it stops taking new work, finishes the turns it is
+running, and then winds down as above, with the deadline counted from then.
+Tasks it returns this way do not count as interruptions. The TeamLead and the
+agents started with the instance can't hand work back during such an upgrade:
+they finish what they already started, including a timed wait of up to 24
+hours, before their old process can be replaced.
 
 The TeamLead sends returned tasks to another worker of the same type, starting
 one when none is available, and the result still goes to whoever asked. A task
