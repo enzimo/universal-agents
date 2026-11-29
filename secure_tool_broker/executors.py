@@ -1581,6 +1581,15 @@ class _CliRun:
     stdin: str | None
 
     def execute(self, env: Mapping[str, str]) -> ToolResult:
+        # Spend one-time input grants only now, once the person's sign-in is
+        # ready and the process is about to start, so every refusal before
+        # this point leaves the grant's use for a retry.
+        stage = self.checked.stage if self.checked is not None else None
+        if stage is not None:
+            try:
+                stage.consume_inputs()
+            except TaskFileRejected as exc:
+                return self._file_error(exc, f"The command did not run: {exc}")
         try:
             completed = _run_broker_process(
                 self.command, spec=self.spec, env=env, stdin=self.stdin, private_cwd=self.checked is not None
@@ -1589,24 +1598,31 @@ class _CliRun:
                 return completed
             local_files_written = _publish_staged_files(self.checked, succeeded=completed.returncode == 0)
         except TaskFileRejected as exc:
-            error_content: dict[str, Any] = {
-                "provider": self.action.provider,
-                "action": self.action.action,
-                "error_code": exc.reason_code or REASON_LOCAL_FILE_REJECTED,
-            }
-            if exc.next_step:
-                error_content["next_step"] = exc.next_step
-            if exc.folder_id:
-                error_content["folder_id"] = exc.folder_id
-            return ToolResult(
-                status="error",
-                error=f"The command ran, but its output files could not be saved: {exc}",
-                content=error_content,
-            )
+            if exc.files_written:
+                message = f"The command ran, but only some of its output files were saved: {exc}"
+            else:
+                message = f"The command ran, but its output files could not be saved: {exc}"
+            return self._file_error(exc, message)
         content = self._content(completed, local_files_written)
         if completed.returncode != 0:
             return self._failure(completed, content)
         return ToolResult(status="success", content=content)
+
+    def _file_error(self, exc: TaskFileRejected, message: str) -> ToolResult:
+        """An error result for a refused or failed task file, listing any files already written."""
+
+        content: dict[str, Any] = {
+            "provider": self.action.provider,
+            "action": self.action.action,
+            "error_code": exc.reason_code or REASON_LOCAL_FILE_REJECTED,
+        }
+        if exc.next_step:
+            content["next_step"] = exc.next_step
+        if exc.folder_id:
+            content["folder_id"] = exc.folder_id
+        if exc.files_written:
+            content["local_files_written"] = list(exc.files_written)
+        return ToolResult(status="error", error=message, content=content)
 
     def _content(self, completed: subprocess.CompletedProcess[str], local_files_written: list[str]) -> dict[str, Any]:
         parsed_json, redacted_stdout = parse_and_redact_stdout(completed.stdout or "")

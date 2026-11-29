@@ -2367,18 +2367,26 @@ output and file written below an output folder, before any access decision,
 with the file tools' `sensitive_path_denied` code. Each remaining file is
 also decided by the access service (`secure_tool_broker/task_files.py` through
 `BrokerAccessGate.decide_folder_for_context`), with the same verified agent and
-person as the broker's action check, so blocks, folder grants and a worker's
-hand-on limits apply exactly as they do to the agent's file tools: the broker
+person as the broker's action check, by the same rules as the agent's file
+tools. In a default install every role's standard access already includes
+writing in `team/` and `agents/`, so what usually refuses a file there is a
+block or the person's own access, not a worker's hand-on limit. The broker
 runs outside the code sandbox with the credentials, so this check is the only
 one between an agent's file and, for example, Google Drive. Inputs are decided
 for read and outputs for write before the command runs, without spending
-one-time grants; the inputs' uses are spent once every file in the command
-line has passed. After the command runs, every file it wrote (each file below
-an output folder, because the CLI picks those names) is decided again, all
-before any is written, so a block added while the command ran, or one on a
-single file name, refuses the whole publish and writes nothing. All checks of
-one broker call share one operation id, so a one-time grant counts that call
-as one use however many files it names. With authorization off the decision
+one-time grants; the inputs' uses are spent right before the process starts,
+after the person's sign-in is ready, so any refusal before that (another file,
+a missing Google sign-in) leaves them for a retry. After the command runs,
+every file it wrote (each file below an output folder, because the CLI picks
+those names) is decided again, all before any is written, so a block added
+while the command ran, or one on a single file name, a credential name or a
+misspelling refuses the whole publish and writes nothing. Files are then
+written one by one, so a failure while writing (for example, a target that is
+now a hard-linked file or a folder) can leave earlier files written; the
+error reply lists them in `local_files_written`. All checks of one broker call
+share one operation id, so a one-time grant counts that call as one use however
+many files it names; uses of different one-time grants are spent one at a
+time, not in one transaction. With authorization off the decision
 returns nothing and only the folder limits apply; a broker without an access
 gate refuses every local file.
 

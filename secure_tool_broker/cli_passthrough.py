@@ -203,8 +203,6 @@ def _stage_gog_files(
         for position in rules.local_path_positionals:
             if position < len(positionals):
                 argv[positionals[position]] = current().input_file(argv[positionals[position]])
-        if stage is not None:
-            stage.consume_inputs()
     except TaskFileRejected as exc:
         if stage is not None:
             stage.cleanup()

@@ -77,6 +77,8 @@ class TaskFileRejected(ValueError):
         self.reason_code = reason_code
         self.next_step = next_step
         self.folder_id = folder_id
+        # Display paths ``publish`` had already written when a later write failed.
+        self.files_written: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -304,9 +306,9 @@ class TaskFileStage:
     def input_file(self, raw: str) -> str:
         """Copy a file from the task's folders; returns the private copy's path.
 
-        Checks access without consuming one-time grants; callers invoke
-        ``consume_inputs`` once all staging for the command has succeeded so a
-        refused later flag never spends an input grant.
+        Checks access without consuming one-time grants; the broker calls
+        ``consume_inputs`` right before the command starts, so any refusal
+        before that (a later flag, a missing sign-in) spends no input grant.
         """
 
         located = _require_file(self._locate_staged(raw))
@@ -319,7 +321,14 @@ class TaskFileStage:
         return str(target)
 
     def consume_inputs(self) -> None:
-        """Consume one-time READ grants for staged inputs once all command checks pass."""
+        """Spend one-time READ grants for the staged inputs; call right before the command starts.
+
+        Each distinct input folder id is decided again with ``consume=True``.
+        Uses of different one-time grants are spent one at a time, not in one
+        store transaction: if a later decision is refused (for example, a
+        parallel call in the same task spent its grant first), uses spent by
+        the earlier ones stay spent although the command does not run.
+        """
 
         if self._inputs_consumed or not self._inputs:
             return
@@ -394,10 +403,14 @@ class TaskFileStage:
         """Copy what the CLI wrote into the task's folders; returns the paths written.
 
         Runs a non-consuming pass across every pending file (credential names,
-        access, spelling) before consuming one-time grants or writing anything,
-        so any refused or misspelled file, including a credential name the CLI
-        wrote below an output folder, rejects the entire publish with zero
-        writes and zero spent uses.
+        access, spelling) before spending one-time grants or writing anything,
+        so a credential name, access refusal or misspelling on any file,
+        including one the CLI wrote below an output folder, rejects the whole
+        publish before anything is written. Uses of different one-time grants
+        are then spent one at a time (see ``consume_inputs``). Files are written
+        one by one, so a failure while writing (for example, a target that is
+        now a hard-linked file or a folder) leaves the earlier files written;
+        the raised ``TaskFileRejected`` lists them in ``files_written``.
         """
 
         pending = self._collect_pending_outputs()
@@ -411,7 +424,11 @@ class TaskFileStage:
             self._decide(item.folder_id, is_file=True, level=AccessLevel.WRITE, consume=True)
         written: list[str] = []
         for item in pending:
-            self._write_into(item.located, item.parts, item.source)
+            try:
+                self._write_into(item.located, item.parts, item.source)
+            except TaskFileRejected as exc:
+                exc.files_written = tuple(written)
+                raise
             written.append(str(item.display))
         return written
 

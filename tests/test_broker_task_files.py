@@ -18,7 +18,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from access_catalog.catalog import CatalogSource
 from access_control.caller_tokens import agent_caller_label
 from access_control.cedar import CedarAccessClient
-from access_control.decisions import AccessService
+from access_control.decisions import FILES_TOOL_ID, AccessService
 from access_control.entities import PersonPrincipal, agent_type_id, role_id, schedule_subject_id
 from access_control.folders import FolderRoots
 from access_control.sensitive_paths import SENSITIVE_PATH_DENIED
@@ -38,9 +38,10 @@ from custom_messages.contracts.access_v2 import (
 from runtime_settings.instance_layout import InstanceLayout
 from secure_tool_broker.access_gate import REASON_ACCESS_DENIED, BrokerAccessGate
 from secure_tool_broker.executors import execute_validated_action
+from secure_tool_broker.google_workspace import GoogleNotReady
 from secure_tool_broker.service import SecureToolBrokerService
 from secure_tool_broker.task_files import TaskFileRejected, TaskFileStage
-from secure_tools.providers import ToolContext, ValidatedAction
+from secure_tools.providers import ToolContext, ToolResult, ValidatedAction
 from tests.broker_access_support import (
     BROKER_ROOT,
     TEST_TEAM,
@@ -484,7 +485,14 @@ async def test_person_block_on_file_refuses_gog_drive_upload_before_cli_runs(lay
 @needs_cedar
 @pytest.mark.asyncio
 async def test_worker_requires_hand_on_access_to_stage_and_write_team_finance(layout, tmp_path, monkeypatch):
-    """K2: without TeamLead hand-on on team/finance, worker cannot upload or --out; with hand-on, both succeed."""
+    """K2: without TeamLead hand-on on team/finance, worker cannot upload or --out; with hand-on, both succeed.
+
+    Every role's standard grants include WRITE on team/ and agents/
+    (``std-worker-folder-team`` for workers), so in a default install the
+    hand-on limit never narrows broker files there; only blocks and the
+    person's own access do. This test leaves that standard grant out to
+    prove the hand-on path itself is enforced.
+    """
 
     finance = layout.team_dir / "finance"
     finance.mkdir(parents=True, exist_ok=True)
@@ -1005,6 +1013,74 @@ async def test_refused_second_flag_or_output_leaves_one_time_input_grant_unspent
 
 @needs_cedar
 @pytest.mark.asyncio
+async def test_missing_google_sign_in_leaves_one_time_input_grant_unspent(layout, tmp_path, monkeypatch):
+    """F1: gog refused for a missing Google sign-in never starts and keeps the one-time READ use for the retry."""
+
+    reports = layout.team_dir / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    file_a = reports / "a.pdf"
+    file_a.write_bytes(b"pdf-a")
+
+    with _cedar_broker(
+        layout, tmp_path, monkeypatch, omit_standard_grant_ids=frozenset({"std-worker-folder-team"})
+    ) as (store, access, _gate, service, owner, now_utc):
+        tok = signed_task_context("alice", team_id=TEST_TEAM, roles=("owner",))
+        work_id = tok["bound_to"]["request_id"]
+        ctx = agent_context(person_id="alice", roles=("owner",), task_context=tok)
+        read_grant = access.grant_by_person(
+            owner,
+            _grant(
+                _worker_subject(),
+                TargetRefV1(kind=TargetKind.FOLDER, id="team/reports"),
+                AccessLevel.READ,
+                now_utc,
+                lifetime=GrantLifetime.ONE_TIME,
+                uses_remaining=1,
+                task_id=work_id,
+                for_person_id="alice",
+            ),
+        )
+
+        signed_in = {"ready": False}
+
+        @contextlib.contextmanager
+        def google_sign_in(*_args, **_kwargs):
+            if not signed_in["ready"]:
+                raise GoogleNotReady(
+                    ToolResult(
+                        status="error",
+                        error="Sign in to Google first.",
+                        content={"error_code": "google_sign_in_required"},
+                    )
+                )
+            yield {}
+
+        monkeypatch.setattr("secure_tool_broker.executors.signed_in_google", google_sign_in)
+        commands_run: list[list[str]] = []
+        monkeypatch.setattr(
+            "secure_tool_broker.executors.subprocess.run",
+            lambda command, **kwargs: (commands_run.append(list(command)), Completed())[1],
+        )
+        argv = ["gmail", "send", "--to", "x@example.com", "--attach", str(file_a)]
+
+        async with TestClient(TestServer(service.build_app())) as client:
+            not_ready = await _post_gog(client, argv, context=ctx)
+            assert not_ready["status"] == "error", not_ready
+            assert not_ready["content"]["error_code"] == "google_sign_in_required", not_ready
+            assert commands_run == []
+            grant = store.get(read_grant.grant_id)
+            assert grant is not None and grant.uses_remaining == 1, "a refused start must not spend the use"
+
+            signed_in["ready"] = True
+            retried = await _post_gog(client, argv, context=ctx)
+            assert retried["status"] == "success", retried
+            assert len(commands_run) == 1
+            grant = store.get(read_grant.grant_id)
+            assert grant is not None and grant.uses_remaining == 0
+
+
+@needs_cedar
+@pytest.mark.asyncio
 async def test_mid_run_block_refuses_publish_writes_no_file_and_spends_no_use(layout, tmp_path, monkeypatch):
     """C04(d): a block added while the CLI runs refuses publish atomically with zero files written and no use spent."""
 
@@ -1110,10 +1186,19 @@ def test_access_check_runs_before_existence_symlink_and_spelling_probes(layout):
         seen_calls.append((target_id, is_file, level, consume))
         return AccessDecisionV1(
             allowed=False,
+            tool_id=FILES_TOOL_ID,
+            operation=f"{'file' if is_file else 'folder'}.{level.value}",
+            level=level,
             reason="Blocked for test.",
             next_step="Ask an administrator.",
             folder_id=target_id,
         )
+
+    def assert_test_refusal(exc_info: pytest.ExceptionInfo[TaskFileRejected]) -> None:
+        # The decider's own refusal, not the "could not verify" fallback for a broken decision.
+        assert exc_info.value.reason_code == REASON_ACCESS_DENIED
+        assert exc_info.value.next_step == "Ask an administrator."
+        assert "Blocked for test." in str(exc_info.value)
 
     stage = TaskFileStage.create(
         instance_root=str(layout.root),
@@ -1124,29 +1209,29 @@ def test_access_check_runs_before_existence_symlink_and_spelling_probes(layout):
         # Wrong-case spelling inside blocked dir: access_denied, not PathSpellingError.
         with pytest.raises(TaskFileRejected) as exc_case:
             stage.output_path(str(layout.team_dir / "secretdir" / "out.txt"))
-        assert exc_case.value.reason_code == REASON_ACCESS_DENIED
+        assert_test_refusal(exc_case)
 
         # Symlinked parent directory: access_denied, not UnsafePath.
         with pytest.raises(TaskFileRejected) as exc_link:
             stage.output_path(str(link_dir / "SOUL.md"))
-        assert exc_link.value.reason_code == REASON_ACCESS_DENIED
+        assert_test_refusal(exc_link)
 
         # Missing parent directory: access_denied, not missing-directory error.
         with pytest.raises(TaskFileRejected) as exc_missing:
             stage.output_path(str(blocked_dir / "no_such_sub" / "out.txt"))
-        assert exc_missing.value.reason_code == REASON_ACCESS_DENIED
+        assert_test_refusal(exc_missing)
 
         # Existing blocked directory passed to output_path: checked with is_file=False.
         seen_calls.clear()
         with pytest.raises(TaskFileRejected) as exc_dir:
             stage.output_path(str(blocked_dir))
-        assert exc_dir.value.reason_code == REASON_ACCESS_DENIED
+        assert_test_refusal(exc_dir)
         assert seen_calls == [("team/SecretDir", False, AccessLevel.WRITE, False)]
 
         # Missing/symlinked input file: access_denied before spelling or safe_open.
         with pytest.raises(TaskFileRejected) as exc_in:
             stage.input_file(str(link_dir / "SOUL.md"))
-        assert exc_in.value.reason_code == REASON_ACCESS_DENIED
+        assert_test_refusal(exc_in)
     finally:
         stage.cleanup()
 
@@ -1238,3 +1323,33 @@ def test_a_credential_name_written_below_an_output_folder_refuses_the_whole_publ
     assert result.status == "error"
     assert result.content["error_code"] == SENSITIVE_PATH_DENIED, result
     assert list(reports.iterdir()) == []
+
+
+def test_a_write_failure_mid_publish_lists_the_files_already_written(layout, monkeypatch):
+    """F4: a target that cannot be replaced stops the publish there and the error lists the files saved before it."""
+
+    out = layout.person_dir("alice") / "out"
+    out.mkdir()
+    kept = layout.person_dir("alice") / "kept.pdf"
+    kept.write_bytes(b"keep")
+    os.link(kept, out / "b.pdf")  # a hard-linked target is never replaced
+
+    def write_attachments(command):
+        out_dir = Path(_value_after(command, "--out-dir"))
+        for name in ("a.pdf", "b.pdf", "c.pdf"):
+            (out_dir / name).write_bytes(name.encode())
+
+    result, seen = _run(
+        monkeypatch,
+        "gog.exec",
+        {"argv": ["gmail", "thread", "attachments", "t1", "--out-dir", str(out)]},
+        effect=write_attachments,
+    )
+
+    assert len(seen) == 1
+    assert result.status == "error"
+    assert "only some" in result.error, result
+    assert [Path(path).name for path in result.content["local_files_written"]] == ["a.pdf"], result
+    assert (out / "a.pdf").read_bytes() == b"a.pdf"
+    assert kept.read_bytes() == b"keep"
+    assert not (out / "c.pdf").exists()
