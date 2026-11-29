@@ -992,10 +992,13 @@ JetStream-backed delivery where configured. Verify:
 When NATS goes away while the team runs, every process keeps trying to
 reconnect, two seconds apart, for as long as the outage lasts, and picks up
 its work again when NATS returns. Nothing needs restarting. While a process is
-reconnecting it counts as not connected: a chat message or command sent to the
-gateway then is not queued for later; the person is told it was not sent and
-to send it again in a moment. A process that starts while NATS is unreachable
-waits about two minutes for it and then stops with an error.
+reconnecting it counts as not connected. A chat message or command sent then
+waits up to 10 seconds for the connection; if NATS is still away, it is not
+kept for later, and the person is told it was not sent and to send it again in
+a moment. Only a message sent at the very moment the connection drops can
+still be held and delivered when NATS returns. A process that starts while
+NATS is unreachable waits about two minutes for it and then stops with an
+error.
 
 If a process's NATS connection closes for good, for example because the server
 refuses its login twice in a row, the process logs why
