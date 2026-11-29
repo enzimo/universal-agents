@@ -386,6 +386,7 @@ class _RealGatewayStack:
         *,
         default_owner: str = "ada",
         users_enabled: bool = True,
+        default_timezone: str = "UTC",
     ) -> None:
         self.team = team
         self.default_owner = default_owner
@@ -426,7 +427,7 @@ class _RealGatewayStack:
                 web_user_token_ttl_days=7,
                 web_user_invite_ttl_seconds=900,
                 link_code_ttl_seconds=600,
-                default_timezone="UTC",
+                default_timezone=default_timezone,
                 team_id=TEAM,
                 web_chat_url="https://agents.example.test/webchat",
             ),
@@ -438,7 +439,7 @@ class _RealGatewayStack:
                 team_id=TEAM,
                 default_canonical_user_id=default_owner,
                 default_display_name=default_owner.title(),
-                default_timezone="UTC",
+                default_timezone=default_timezone,
                 heartbeat_source_id=None,
                 users_enabled=users_enabled,
             ),
@@ -457,7 +458,7 @@ class _RealGatewayStack:
                 instance_name="team_schedules",
                 response_route="gateway",
                 user_display_name=default_owner.title(),
-                request_timezone="UTC",
+                request_timezone=default_timezone,
                 default_session_key="session_default",
                 default_owner_canonical_user_id=default_owner,
                 manager_unavailable_text="unavailable",
@@ -956,7 +957,9 @@ async def test_schedule_change_without_session_key_refuses_unidentified_routes(t
 async def test_schedule_controls_with_gateway_users_disabled(team: Team, tmp_path: Path) -> None:
     """With gateway.users.enabled=false, console, CLI wrappers and Web Chat work; chat-app routes stay refused."""
 
-    stack = _RealGatewayStack(team, tmp_path, default_owner="ada", users_enabled=False)
+    stack = _RealGatewayStack(
+        team, tmp_path, default_owner="ada", users_enabled=False, default_timezone="America/New_York",
+    )
     terminal_route = GatewayRequestRoute(
         channel_name="cli", user_id="ada", chat_id="cli:team_schedules", canonical_user_id=None,
     )
@@ -966,7 +969,8 @@ async def test_schedule_controls_with_gateway_users_disabled(team: Team, tmp_pat
     terminal_session = stack.open_session(terminal_route)
 
     # Terminal actor (no canonical id) with its session key and without a session key:
-    # pause with a local time, resume, disable, and remove, each signed for the instance's person.
+    # pause with a local time (interpreted in the instance's America/New_York default zone),
+    # resume, disable, and remove, each signed for the instance's person.
     for suffix, session_key in (("with_session", terminal_session.session_key), ("no_session", None)):
         sched_id = f"sched_term_{suffix}"
         team.add(sched_id, "ada", session_key=terminal_session.session_key)
@@ -980,7 +984,7 @@ async def test_schedule_controls_with_gateway_users_disabled(team: Team, tmp_pat
             )
         )
         assert paused.text == f"Schedule {sched_id} paused."
-        assert team.store.get_scheduled_message(sched_id).paused_until == "2030-01-01T09:30:00.000Z"
+        assert team.store.get_scheduled_message(sched_id).paused_until == "2030-01-01T14:30:00.000Z"
 
         resumed = await stack.chat_commands.execute(
             ManagerControlCommandRequest(
