@@ -125,8 +125,9 @@ class HandDownRefused(PermissionError):
 class FolderTargetRefused(HandDownRefused):
     """A folder or file target failed a confirmed on-disk rule (file-path grant or exact-spelling mismatch).
 
-    Distinct from plain ``HandDownRefused`` (authority refusals and transient
-    ``PathSpellingUnverifiableError`` disk I/O errors) so apply-time refusal
+    Distinct from plain ``HandDownRefused`` (authority refusals and checks that
+    could not run: ``PathSpellingUnverifiableError``, including
+    ``FolderTargetUnverifiableError`` for a folder that cannot be opened) so apply-time refusal
     closes a request as refused only when the target itself is confirmed invalid.
     """
 

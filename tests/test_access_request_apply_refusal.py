@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from access_control import proposals as proposals_mod
+from access_control import safe_open
 from access_control.account_sharing import TeamAccountSharing
 from access_control.data_folders import protected_locations
 from access_control.decisions import HandDownRefused
@@ -28,7 +29,11 @@ from access_control.entities import (
     AgentPrincipal,
     PersonPrincipal,
 )
-from access_control.folders import clear_spelling_cache
+from access_control.folders import (
+    FolderTargetUnverifiableError,
+    check_folder_target,
+    clear_spelling_cache,
+)
 from access_control.proposals import (
     ACCESS_PROPOSAL_KIND,
     ProposalApplier,
@@ -148,6 +153,14 @@ def _requests_with_inbox(source: GatewayAccessRequestsSource, inbox: _RecordingI
     requests = source.requests()
     requests.inbox = inbox
     return requests
+
+
+def _claim_ids(layout: InstanceLayout, request_id: str) -> list[str]:
+    """Decision claims stored for ``request_id`` (read straight from the SQLite store)."""
+
+    with sqlite3.connect(layout.root / "manager.db") as conn:
+        rows = conn.execute("SELECT claim_id FROM access_request_claims WHERE request_id = ?", (request_id,)).fetchall()
+    return [row[0] for row in rows]
 
 
 def _submit_proposal_request(
@@ -451,6 +464,8 @@ def test_r3_proposal_compile_and_store_refusals_close_with_full_rollback(
         assert not list(layout.instance_tools_dir.glob("*apply_rollback_api*"))
         assert not service.store.list_team(TEAM)
         assert not service.store.decision_recoveries(TEAM)
+        assert _claim_ids(layout, compile_req.request_id) == []
+        assert _claim_ids(layout, store_req.request_id) == []
         assert [r.request_id for r in inbox.finished] == [compile_req.request_id, store_req.request_id]
         assert store_req.request_id in [r.request_id for r in service.store.unsent_resolutions(TEAM)]
     finally:
@@ -699,5 +714,181 @@ def test_c05_proposal_undo_failure_preserves_recovery_and_does_not_close_refused
         assert not inbox.finished
         recoveries = service.store.decision_recoveries(TEAM)
         assert any(rec.claim.request_id == prop_req.request_id for rec in recoveries)
+    finally:
+        source.close()
+
+
+def test_c10_data_folder_root_that_cannot_be_opened_keeps_request_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C10: a data folder root that cannot be opened (I/O error, mount down) is unverifiable, not a defect.
+
+    Approving a grant on ``data/reports`` while its root fails to open keeps the
+    request and the proposal WAITING with no grants; once the folder can be
+    opened again, a second approval grants it.
+    """
+
+    layout, storage, reports_dir = _setup_instance(tmp_path)
+    real_entry_status = safe_open.entry_status
+    root_down = {"on": False, "reason": safe_open.REASON_ROOT_UNAVAILABLE}
+
+    def _entry_status(root: Path, parts: tuple[str, ...]) -> Any:
+        if root_down["on"] and Path(root).resolve() == reports_dir.resolve() and not parts:
+            raise safe_open.UnsafePath("The folder is unavailable", reason=root_down["reason"]) from OSError(
+                errno.EIO, "Input/output error"
+            )
+        return real_entry_status(root, parts)
+
+    monkeypatch.setattr(safe_open, "entry_status", _entry_status)
+    source, inbox = _gateway_source(layout, storage)
+    try:
+        requests = _requests_with_inbox(source, inbox)
+        service = requests.service
+        worker = AgentPrincipal("w-root", "WebResearchAgent", AGENT_ROLE_WORKER, TEAM, work_id="work-root-1")
+        lead = AgentPrincipal("lead-root", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-root-1")
+
+        # Both unverifiable reasons raise the unverifiable error, never FolderGrantOnFileError.
+        root_down["on"] = True
+        roots = service.current_folder_roots()
+        assert roots is not None
+        for reason in (safe_open.REASON_ROOT_UNAVAILABLE, safe_open.REASON_OPEN_FAILED):
+            root_down["reason"] = reason
+            with pytest.raises(FolderTargetUnverifiableError, match="could not be checked"):
+                check_folder_target(roots, "data/reports")
+        root_down["reason"] = safe_open.REASON_ROOT_UNAVAILABLE
+
+        req = requests.submit(
+            requester=worker,
+            person=ADMIN,
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
+            level=AccessLevel.READ,
+            reason="Read reports",
+            task_id="task-root-1",
+        ).request
+        assert req is not None and req.status is AccessRequestStatus.WAITING
+        prop_req = _submit_proposal_request(
+            source,
+            inbox,
+            layout,
+            AccessProposalV1(
+                title="Grant reports while the mount is down",
+                reason="Check an unavailable root",
+                grants=(
+                    ProposedGrantV1(
+                        agent_type="TeamArchitect",
+                        target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
+                        level=AccessLevel.READ,
+                        reason="Read reports",
+                    ),
+                ),
+            ),
+            lead=lead,
+            task_id="task-root-prop",
+        )
+
+        with pytest.raises(HandDownRefused, match="could not be checked"):
+            requests.decide(req.request_id, ADMIN, AccessReviewChoice.APPROVE)
+        with pytest.raises(HandDownRefused, match="could not be checked"):
+            requests.decide(prop_req.request_id, ADMIN, AccessReviewChoice.APPROVE_ALL)
+        for request_id in (req.request_id, prop_req.request_id):
+            stored = service.store.get_request(request_id)
+            assert stored is not None and stored.status is AccessRequestStatus.WAITING
+            assert _claim_ids(layout, request_id) == []
+        assert not service.store.list_team(TEAM)
+        assert not inbox.finished
+
+        # The folder can be opened again: a second approval grants it.
+        root_down["on"] = False
+        clear_spelling_cache()
+        granted = requests.decide(req.request_id, ADMIN, AccessReviewChoice.APPROVE)
+        assert granted.status is AccessRequestStatus.GRANTED and granted.grant_ids
+        granted_prop = requests.decide(prop_req.request_id, ADMIN, AccessReviewChoice.APPROVE_ALL)
+        assert granted_prop.status is AccessRequestStatus.GRANTED and granted_prop.grant_ids
+    finally:
+        source.close()
+
+
+def test_c11_refused_close_after_claim_was_taken_over_stores_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C11: when another decision takes the claim before REFUSED is stored, this decision closes nothing.
+
+    The proposal's HTTP tool file is rolled back, the request still waits under
+    the other decision's claim, and no REFUSED outcome or resolution is queued.
+    """
+
+    layout, storage, reports_dir = _setup_instance(tmp_path)
+    source, inbox = _gateway_source(layout, storage)
+    try:
+        requests = _requests_with_inbox(source, inbox)
+        service = requests.service
+        lead = AgentPrincipal("lead-lost", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-lost-1")
+
+        real_write = proposals_mod.write_instance_tool
+        soon_file = reports_dir / "soon_file"
+
+        def _write_then_create_file(*args: Any, **kwargs: Any) -> Any:
+            result = real_write(*args, **kwargs)
+            soon_file.write_text("became a file after compile\n", encoding="utf-8")
+            return result
+
+        monkeypatch.setattr(proposals_mod, "write_instance_tool", _write_then_create_file)
+
+        real_reconcile = AccessRequests.reconcile_decision
+        seen: dict[str, Any] = {}
+
+        def _reconcile_then_lose_claim(self: AccessRequests, recovery: Any, *args: Any, **kwargs: Any) -> Any:
+            result = real_reconcile(self, recovery, *args, **kwargs)
+            seen["release_claim"] = kwargs.get("release_claim", True)
+            # Meanwhile this decision stalled, its claim ran out and another decision took the request.
+            with sqlite3.connect(layout.root / "manager.db") as conn:
+                conn.execute(
+                    "UPDATE access_request_claims SET claim_id = 'decision_other' WHERE request_id = ?",
+                    (recovery.claim.request_id,),
+                )
+            return result
+
+        monkeypatch.setattr(AccessRequests, "reconcile_decision", _reconcile_then_lose_claim)
+
+        req = _submit_proposal_request(
+            source,
+            inbox,
+            layout,
+            AccessProposalV1(
+                title="Add API and soon_file grant",
+                reason="Test a lost claim",
+                tools=(
+                    ProposedHttpToolV1(
+                        tool_id="http:lost_claim_api",
+                        display_name="Lost claim API",
+                        description="Test API",
+                        hosts=("api.example.com",),
+                    ),
+                ),
+                grants=(
+                    ProposedGrantV1(
+                        agent_type="TeamArchitect",
+                        target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports/soon_file"),
+                        level=AccessLevel.READ,
+                        reason="Read soon_file",
+                    ),
+                ),
+            ),
+            lead=lead,
+            task_id="task-lost-claim",
+        )
+
+        with pytest.raises(HandDownRefused, match="another decision took it"):
+            requests.decide(req.request_id, ADMIN, AccessReviewChoice.APPROVE_ALL)
+
+        assert seen["release_claim"] is False
+        stored = service.store.get_request(req.request_id)
+        assert stored is not None and stored.status is AccessRequestStatus.WAITING
+        assert stored.apply_error in (None, "")
+        assert _claim_ids(layout, req.request_id) == ["decision_other"]
+        assert not list(layout.instance_tools_dir.glob("*lost_claim_api*"))
+        assert not service.store.list_team(TEAM)
+        assert not inbox.finished
+        assert req.request_id not in [r.request_id for r in service.store.unsent_resolutions(TEAM)]
     finally:
         source.close()
