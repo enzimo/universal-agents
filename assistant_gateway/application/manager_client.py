@@ -170,6 +170,21 @@ class GatewayManagerClient:
         return self._outbound_transport is not None
 
     @property
+    def outbound_connected(self) -> bool:
+        """Whether the outbound manager transport is currently connected.
+
+        When an explicit ``outbound_transport`` was injected independently of
+        ``_runtime`` (for example in gateway unit tests), reflects that
+        transport instead of an unstarted default runtime.
+        """
+
+        if self._outbound_runtime is not None:
+            return self._outbound_runtime.connected
+        if self._outbound_transport is not None:
+            return bool(getattr(self._outbound_transport, "connected", True))
+        return False
+
+    @property
     def pending_response_ids(self) -> tuple[str, ...]:
         """Return a snapshot of correlations awaiting manager responses."""
 
@@ -183,7 +198,9 @@ class GatewayManagerClient:
     ) -> None:
         """Install the runtime before connection."""
 
-        if self._runtime is not None and self._runtime.connected:
+        if self._lifecycle_connected or (
+            self._runtime is not None and self._runtime.connected
+        ):
             raise RuntimeError("Cannot replace a connected gateway manager runtime.")
         self._runtime = runtime
         if use_for_outbound:
@@ -226,10 +243,12 @@ class GatewayManagerClient:
     async def close(self) -> None:
         """Close the runtime connection, after stopping the passing on of leftovers."""
 
-        await self.stop_leftover_passes()
-        if self._runtime is not None:
-            await self._runtime.close()
-        self._lifecycle_connected = False
+        try:
+            await self.stop_leftover_passes()
+        finally:
+            self._lifecycle_connected = False
+            if self._runtime is not None:
+                await self._runtime.close()
 
     async def stop_leftover_passes(self) -> None:
         """Cancel passing on leftovers and refuse later ones (shutdown).
@@ -545,7 +564,14 @@ class GatewayManagerClient:
 
         if self._outbound_transport is None:
             raise RuntimeError("Gateway is not connected.")
-        if self._outbound_runtime is not None and not self._outbound_runtime.connected:
+        # Refuse sends on a gateway that was never started or already closed.
+        # Once started (_lifecycle_connected), let the transport wait out a
+        # brief reconnect or raise GatewayMessageServerReconnecting.
+        if (
+            self._outbound_runtime is not None
+            and not self._lifecycle_connected
+            and not self._outbound_runtime.connected
+        ):
             raise RuntimeError("Gateway is not connected.")
         await self._outbound_transport.publish_durable(
             envelope,
@@ -557,7 +583,11 @@ class GatewayManagerClient:
 
         if self._outbound_transport is None:
             raise RuntimeError("Gateway is not connected.")
-        if self._outbound_runtime is not None and not self._outbound_runtime.connected:
+        if (
+            self._outbound_runtime is not None
+            and not self._lifecycle_connected
+            and not self._outbound_runtime.connected
+        ):
             raise RuntimeError("Gateway is not connected.")
         target = (
             envelope.msg_header.to_routing_path or RoutingType.ALL_AGENTS_ROUTE.value
@@ -584,7 +614,7 @@ class GatewayManagerClient:
             raise RuntimeError(
                 "Gateway manager runtime does not provide object storage."
             )
-        if not self._runtime.connected:
+        if not self._lifecycle_connected and not self._runtime.connected:
             await self.connect()
         return await self._runtime.put_object(
             bucket=bucket,

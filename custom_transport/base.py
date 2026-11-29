@@ -13,6 +13,39 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 DeliveryHandler = Callable[["InboundDelivery"], Awaitable[None]]
 
 
+class TransportMessageNotSentError(RuntimeError):
+    """Raised when a publish is refused before any bytes are handed to the transport.
+
+    Because the message never entered the transport's outbound buffer, it will
+    never be delivered later, so callers may safely release in-flight state and
+    tell the user the message was not sent.
+    """
+
+
+class TransportReconnectingError(TransportMessageNotSentError):
+    """Raised when a publish waits out the reconnect window while the message server is down.
+
+    The message is not passed to the transport's outbound buffer, so it is never
+    delivered later after the caller has been told the send failed.
+    """
+
+    def __init__(
+        self,
+        message: str = "The message server is reconnecting; please try again shortly.",
+    ) -> None:
+        super().__init__(message)
+
+
+class TransportClosedBeforeSendError(TransportMessageNotSentError):
+    """Raised when the transport closes before a publish hands any bytes to the client."""
+
+    def __init__(
+        self,
+        message: str = "The message server connection closed before the message could be sent.",
+    ) -> None:
+        super().__init__(message)
+
+
 class SubscriptionDelivery(StrEnum):
     """Transport delivery mode for a subscription."""
 

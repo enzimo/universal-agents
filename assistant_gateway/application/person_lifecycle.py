@@ -82,6 +82,10 @@ _MANAGER_NOT_CONFIRMED = (
     "The manager has not confirmed yet, so their work may still be running; it stops as soon as "
     "the manager answers, and at the latest at its next start or maintenance run."
 )
+_MANAGER_RESTORE_NOT_CONFIRMED = (
+    "The manager has not confirmed yet, so their held personal memory, own knowledge pages and "
+    "conversations are not back yet; they come back at the manager's next start or maintenance run."
+)
 _SIGN_IN_AGAIN = (
     "Their stored credentials and GitHub, Google and X sign-ins were deleted when they were removed; "
     "they sign in again with /link."
@@ -531,8 +535,11 @@ class GatewayPersonLifecycle:
                 exc,
             )
             reply.problems.append(SIGNER_UNAVAILABLE_USER_MESSAGE)
-            if standing is not PersonStanding.ACTIVE:
-                reply.lines.append(_MANAGER_NOT_CONFIRMED)
+            reply.lines.append(
+                _MANAGER_RESTORE_NOT_CONFIRMED
+                if standing is PersonStanding.ACTIVE
+                else _MANAGER_NOT_CONFIRMED
+            )
             return None
         except (RuntimeError, TimeoutError) as exc:
             self._logger.warning(
@@ -543,8 +550,11 @@ class GatewayPersonLifecycle:
                 command.command_id,
                 exc,
             )
-            if standing is not PersonStanding.ACTIVE:
-                reply.lines.append(_MANAGER_NOT_CONFIRMED)
+            reply.lines.append(
+                _MANAGER_RESTORE_NOT_CONFIRMED
+                if standing is PersonStanding.ACTIVE
+                else _MANAGER_NOT_CONFIRMED
+            )
             return None
         if not response.success:
             self._logger.warning(

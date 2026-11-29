@@ -28,6 +28,16 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import TaskProgressChild, TaskProgressStatus
 from custom_messages.enums import MessageMetaType, RequesterType
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+
+
+# The status reply while the gateway's connection to the message server is
+# down; kept apart from the team-lead-offline reply so a short reconnect is not
+# reported as the team lead being away.
+TASK_STATUS_RECONNECTING_TEXT = (
+    "Task status is temporarily unavailable while the gateway "
+    "reconnects to the message server."
+)
 
 
 @dataclass(frozen=True)
@@ -133,12 +143,18 @@ class GatewayTaskProgressService:
         )
         principal = self._request_context.manager_principal(resolved_route)
         manager_id = self._manager.manager_id
-        if manager_id is None or not self._manager.connected:
+        if manager_id is None:
             return self._local_responses.create(
                 text=(
                     "Task status is temporarily unavailable because the team lead "
                     "is offline."
                 ),
+                message_type=TASK_PROGRESS_STATUS_MESSAGE_TYPE,
+                conversation_id=resolved_conversation_id,
+            )
+        if not self._manager.connected:
+            return self._local_responses.create(
+                text=TASK_STATUS_RECONNECTING_TEXT,
                 message_type=TASK_PROGRESS_STATUS_MESSAGE_TYPE,
                 conversation_id=resolved_conversation_id,
             )
@@ -210,6 +226,21 @@ class GatewayTaskProgressService:
                     message_type=TASK_PROGRESS_STATUS_MESSAGE_TYPE,
                     text=self.render(response),
                     raw_envelope=response_envelope,
+                )
+            except GatewayMessageServerReconnecting:
+                self._logger.warning(
+                    "Gateway task progress request skipped while the message server is reconnecting. "
+                    "event=gateway_task_progress_reconnecting session_key=%s "
+                    "conversation_id=%s manager_id=%s",
+                    session.session_key,
+                    resolved_conversation_id,
+                    manager_id,
+                )
+                return self._local_responses.create(
+                    text=TASK_STATUS_RECONNECTING_TEXT,
+                    message_type=TASK_PROGRESS_STATUS_MESSAGE_TYPE,
+                    correlation_id=correlation_id,
+                    conversation_id=resolved_conversation_id,
                 )
             except (asyncio.TimeoutError, RuntimeError):
                 self._logger.warning(

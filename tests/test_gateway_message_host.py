@@ -447,6 +447,7 @@ async def test_the_gateway_service_starts_its_host_on_its_connection_and_closes_
 
     class _Adapter:
         nats_connection = "the gateway's connection"
+        connected = False
 
         async def connect(self, *, reconcile_topology: bool = False) -> None:
             events.append(("connect", None))

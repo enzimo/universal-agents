@@ -51,14 +51,17 @@ class _FakeManagerRuntime:
     def __init__(self) -> None:
         self.connected = False
         self.closed = False
+        self.connect_calls = 0
         self.on_response = None
         self.on_operational = None
         self.durable: list[tuple[MessageEnvelope, str]] = []
         self.operational: list[tuple[MessageEnvelope, str]] = []
         self.put_calls: list[dict[str, object]] = []
         self.operational_publish_hook = None
+        self.durable_publish_hook = None
 
     async def connect(self, *, on_response, on_operational) -> None:
+        self.connect_calls += 1
         self.connected = True
         self.on_response = on_response
         self.on_operational = on_operational
@@ -74,6 +77,8 @@ class _FakeManagerRuntime:
         routing_key: str,
     ) -> None:
         self.durable.append((envelope, routing_key))
+        if self.durable_publish_hook is not None:
+            await self.durable_publish_hook(envelope, routing_key)
 
     async def publish_operational(
         self,
@@ -532,3 +537,186 @@ async def test_manager_client_connects_before_object_transfer_and_closes() -> No
         }
     ]
     assert runtime.closed is True
+
+
+@pytest.mark.asyncio
+async def test_manager_client_handles_transient_reconnect_without_false_not_connected() -> None:
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+
+    runtime = _FakeManagerRuntime()
+    client = _client(runtime)
+
+    # Unstarted gateway still raises "Gateway is not connected."
+    with pytest.raises(RuntimeError, match="Gateway is not connected"):
+        await client.publish_durable(_system_envelope("c0"), routing_key="manager_1")
+    with pytest.raises(RuntimeError, match="Gateway is not connected"):
+        await client.publish_operational(_system_envelope("c0_op"))
+
+    await client.connect()
+    assert client.connected is True
+    assert runtime.connect_calls == 1
+
+    # Simulate a transient NATS reconnect while the gateway stays started.
+    runtime.connected = False
+    assert client.connected is False
+
+    # Cannot swap out a started runtime during a reconnect.
+    with pytest.raises(RuntimeError, match="Cannot replace a connected gateway manager runtime"):
+        client.set_runtime(_FakeManagerRuntime(), use_for_outbound=True)
+
+    # put_object must not re-invoke connect() during a transient reconnect.
+    await client.put_object(
+        bucket="attachments",
+        object_name="att/reconnect.txt",
+        path="/tmp/reconnect.txt",
+    )
+    assert runtime.connect_calls == 1
+
+    # Publishes reach the transport (which waits out a blip or raises GatewayMessageServerReconnecting).
+    async def raise_reconnecting(*_args):
+        raise GatewayMessageServerReconnecting()
+
+    runtime.durable_publish_hook = raise_reconnecting
+    runtime.operational_publish_hook = raise_reconnecting
+    with pytest.raises(GatewayMessageServerReconnecting, match="reconnecting"):
+        await client.publish_durable(_system_envelope("c1"), routing_key="manager_1")
+    with pytest.raises(GatewayMessageServerReconnecting, match="reconnecting"):
+        await client.publish_operational(_system_envelope("c2"))
+
+    # After close(), gateway returns to "Gateway is not connected."
+    await client.close()
+    with pytest.raises(RuntimeError, match="Gateway is not connected"):
+        await client.publish_durable(_system_envelope("c3"), routing_key="manager_1")
+
+
+@pytest.mark.asyncio
+async def test_task_progress_distinguishes_offline_lead_from_reconnecting_message_server(caplog) -> None:
+    from assistant_gateway.application.local_responses import (
+        GatewayLocalResponseFactory,
+        GatewayLocalResponseSettings,
+    )
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from assistant_gateway.application.task_progress import (
+        GatewayTaskProgressRequest,
+        GatewayTaskProgressService,
+        GatewayTaskProgressSettings,
+        TASK_STATUS_RECONNECTING_TEXT,
+    )
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+
+    runtime = _FakeManagerRuntime()
+    client = _client(runtime, settings=_settings(manager_id=None))
+    session = SimpleNamespace(
+        session_key="sess_1",
+        conversation_id="conv_1",
+        channel_name="web",
+        user_id="u1",
+        chat_id="c1",
+        thread_id=None,
+        owner_canonical_user_id="u1",
+    )
+    service = GatewayTaskProgressService(
+        settings=GatewayTaskProgressSettings(
+            instance_name="inst",
+            response_route="gateway",
+            request_timezone="UTC",
+            manager_named_agent_type="TeamArchitect",
+            default_session_key="sess_1",
+            default_owner_canonical_user_id="u1",
+            timeout_seconds=1.0,
+        ),
+        manager=client,
+        sessions=SimpleNamespace(resolve_session=lambda **_kw: session),
+        request_context=SimpleNamespace(
+            users_enabled=False,
+            canonical_user_id=lambda _route: "u1",
+            manager_principal=lambda _route: SimpleNamespace(canonical_user_id="u1"),
+            build_gateway_context=lambda **_kw: None,
+            ensure_signer_ready=lambda: asyncio.sleep(0),
+        ),
+        local_responses=GatewayLocalResponseFactory(
+            settings=GatewayLocalResponseSettings(
+                instance_name="inst",
+                response_route="gateway",
+            ),
+            id_generator=_FixedIds(),
+        ),
+        id_generator=_FixedIds(),
+        logger=logging.getLogger("test.task_progress.reconnect"),
+    )
+    request = GatewayTaskProgressRequest(
+        route=GatewayRequestRoute(channel_name="web", user_id="u1", chat_id="c1"),
+    )
+
+    # 1. No known manager -> team lead offline.
+    offline_reply = await service.request(request)
+    assert "team lead is offline" in offline_reply.text
+
+    # 2. Manager is known, gateway is reconnecting -> reconnecting message.
+    await client.set_lead("lead_1", source="agent_records")
+    runtime.connected = False
+    reconnecting_reply = await service.request(request)
+    assert reconnecting_reply.text == TASK_STATUS_RECONNECTING_TEXT
+    assert runtime.operational == []  # nothing was sent
+
+    # 3. Connected at check time, then publish_operational raises
+    # GatewayMessageServerReconnecting. Its branch comes before the
+    # (TimeoutError, RuntimeError) one, since the error is a RuntimeError: a
+    # reordering would report the reconnect as a timeout.
+    await client.connect()
+
+    async def fail_reconnecting(_env):
+        raise GatewayMessageServerReconnecting()
+
+    runtime.operational_publish_hook = fail_reconnecting
+    caplog.set_level(logging.WARNING, logger="test.task_progress.reconnect")
+    reconnecting_publish_reply = await service.request(request)
+    assert reconnecting_publish_reply.text == TASK_STATUS_RECONNECTING_TEXT
+    events = [record.getMessage() for record in caplog.records]
+    assert any("event=gateway_task_progress_reconnecting" in message for message in events)
+    assert not any("event=gateway_task_progress_timeout" in message for message in events)
+
+
+@pytest.mark.asyncio
+async def test_interactive_submission_releases_request_on_transport_reconnecting_error() -> None:
+    from assistant_gateway.application.interactive_submission import (
+        GatewayInteractiveSubmissionService,
+    )
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+
+    finished: list[str] = []
+
+    class _StubSubmission:
+        _logger = logging.getLogger("test.interactive.reconnecting")
+        _requests = SimpleNamespace(finish=lambda corr: finished.append(corr))
+
+        def __init__(self, exc: Exception) -> None:
+            async def fail_publish(*_args, **_kwargs):
+                raise exc
+
+            self._manager = SimpleNamespace(publish_durable=fail_publish)
+
+    envelope = _system_envelope("corr_reconn")
+
+    # GatewayMessageServerReconnecting: message was never sent, so thread request is
+    # released and the caller answers the person (tests/test_gateway_message_server_reconnecting.py).
+    stub_reconnecting = _StubSubmission(GatewayMessageServerReconnecting())
+    sent = await GatewayInteractiveSubmissionService._publish_request(
+        stub_reconnecting,  # type: ignore[arg-type]
+        envelope,
+        routing_key="lead_1",
+        correlation_id="corr_reconn",
+    )
+    assert sent is False
+    assert finished == ["corr_reconn"]
+
+    # Generic publish error: broker might have received it, so request stays held.
+    stub_generic = _StubSubmission(RuntimeError("ack lost"))
+    with pytest.raises(RuntimeError, match="ack lost"):
+        await GatewayInteractiveSubmissionService._publish_request(
+            stub_generic,  # type: ignore[arg-type]
+            envelope,
+            routing_key="lead_1",
+            correlation_id="corr_generic",
+        )
+    assert finished == ["corr_reconn"]

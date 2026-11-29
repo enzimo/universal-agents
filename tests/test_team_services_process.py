@@ -677,6 +677,159 @@ async def test_c20_dead_letter_family_does_not_block_svc_team_serving_on_large_s
 
 
 @pytest.mark.asyncio
+async def test_a_nats_connection_closed_for_good_stops_the_services_with_exit_code_1(monkeypatch, caplog) -> None:
+    """The adapter's unexpected-close handler stops serving at once; the adapter still closes."""
+
+    adapters: list[Any] = []
+
+    class ClosingAdapter(_Adapter):
+        def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
+            self.on_unexpected_close = kwargs["on_unexpected_close"]
+            adapters.append(self)
+
+    async def serve_team(_host, _team, stop, _families, **_kwargs) -> None:
+        adapters[0].on_unexpected_close(RuntimeError("nats: 'Authorization Violation'"))
+        await asyncio.wait_for(stop.wait(), timeout=5)
+
+    monkeypatch.setattr(process, "NatsTransportAdapter", ClosingAdapter)
+    monkeypatch.setattr(process, "MessageHost", lambda *_args, **_kwargs: SimpleNamespace(clock=None, nc=None))
+    monkeypatch.setattr(process, "team_operations", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(process, "serve_team", serve_team)
+    # The forced-exit watchdog would call os._exit in the test process after the grace.
+    monkeypatch.setattr(process, "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS", 0.0)
+    transport = SimpleNamespace(nats_servers=["nats://127.0.0.1:4222"], nats_url=None, subject_prefix="ua",
+                                nats_user=None, nats_password=None, credentials_file=None,
+                                nats=SimpleNamespace(credential_lifetime_seconds=3600))
+    config = SimpleNamespace(manager=SimpleNamespace(team_id="team_one", named_agent_type="TeamArchitect"),
+                             transport=transport, instance_name="test", layout=None)
+    with pytest.raises(SystemExit) as exited:
+        await process.run_team_services(config)  # type: ignore[arg-type]
+    assert exited.value.code == 1
+    assert adapters[0].closed
+    assert "event=team_services_nats_close " in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_serve_team_drains_and_returns_cleanly_when_nats_client_closes_unexpectedly(monkeypatch) -> None:
+    """F3: real serve_team teardown on a closed NATS client still drains before family.close() and returns cleanly."""
+
+    from nats.errors import ConnectionClosedError
+    from custom_transport.protocol1.host_runtime import MessageHost
+    from team_services.lock import SingleInstanceLock
+
+    events: list[str] = []
+    serve_reached = asyncio.Event()
+    stop = asyncio.Event()
+
+    class _ClosedSub:
+        async def unsubscribe(self) -> None:
+            events.append("unsubscribe")
+            raise ConnectionClosedError
+
+    class _ClosedKV:
+        async def delete(self, *_args: Any, **_kwargs: Any) -> None:
+            events.append("kv.delete")
+            raise ConnectionClosedError
+
+    class _ClosedJS:
+        async def key_value(self, _name: str) -> _ClosedKV:
+            return _ClosedKV()
+
+    class _ClosedNC:
+        is_closed = False
+
+        async def flush(self) -> None:
+            return None
+
+        def jetstream(self) -> _ClosedJS:
+            return _ClosedJS()
+
+    nc = _ClosedNC()
+    lock = SingleInstanceLock(_ClosedJS(), "team_one", "team-services", lambda: NOW, nc=nc)
+    lock.revision = 1
+
+    async def _acquire(_stop: asyncio.Event) -> bool:
+        return True
+
+    async def _keep(lock_stop: asyncio.Event) -> None:
+        await lock_stop.wait()
+
+    monkeypatch.setattr(lock, "acquire", _acquire)
+    monkeypatch.setattr(lock, "keep", _keep)
+
+    class _FakeLive:
+        identity = SimpleNamespace(installation="install_one")
+        trust = SimpleNamespace()
+
+        async def serve(self, *_args: Any, **_kwargs: Any) -> _ClosedSub:
+            serve_reached.set()
+            return _ClosedSub()
+
+        async def drain(self) -> None:
+            events.append("live.drain")
+
+    class _FakePartitions:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        async def ensure_unowned_assigned(self) -> None:
+            return None
+
+        async def maintain(self) -> None:
+            return None
+
+        async def run(self, part_stop: asyncio.Event) -> None:
+            await part_stop.wait()
+
+    monkeypatch.setattr(process, "SingleInstanceLock", SimpleNamespace(on_connection=lambda *_args: lock))
+    monkeypatch.setattr(process, "SessionService", lambda *_args: _sessions())
+    monkeypatch.setattr(process, "PartitionService", _FakePartitions)
+    monkeypatch.setattr(process, "mark_serving", lambda *_args: None)
+
+    async def _publish_liveness(state: str) -> None:
+        events.append(f"liveness:{state}")
+        if state == "drained":
+            raise ConnectionClosedError
+
+    async def _liveness_loop(loop_stop: asyncio.Event) -> None:
+        await loop_stop.wait()
+
+    async def _trust_loop(loop_stop: asyncio.Event) -> None:
+        await loop_stop.wait()
+
+    host = SimpleNamespace(
+        start=AsyncMock(return_value=_FakeLive()),
+        nc=nc,
+        clock=lambda: NOW,
+        logger=logging.getLogger("test"),
+        profile=SimpleNamespace(runtime="team-services"),
+        take_newest_certificate=AsyncMock(),
+        refresh_trust=AsyncMock(),
+        records=object(),
+        publish_liveness=_publish_liveness,
+        layout=None,
+        _liveness_loop=_liveness_loop,
+        _trust_loop=_trust_loop,
+    )
+    host.keep_up = lambda s, *, drained=lambda: True: MessageHost.keep_up(host, s, drained=drained)  # type: ignore[arg-type]
+
+    family = OperationFamily({}, close=lambda: events.append("family.close"))
+    task = asyncio.create_task(process.serve_team(host, "team_one", stop, [family]))  # type: ignore[arg-type]
+    await asyncio.wait_for(serve_reached.wait(), timeout=5)
+    # Yield once so keep_up and keeper are waiting on stop, then simulate unexpected close.
+    await asyncio.sleep(0.02)
+    nc.is_closed = True
+    stop.set()
+    # Must return cleanly (no ConnectionClosedError escaping) so run_team_services reaches exit_if_triggered().
+    await asyncio.wait_for(task, timeout=5)
+
+    assert "live.drain" in events
+    assert "family.close" in events
+    assert events.index("live.drain") < events.index("family.close")
+
+
+@pytest.mark.asyncio
 async def test_team_services_roles_and_svc_scheduler_address_isolation() -> None:
     """team_services carries both team_services and scheduler roles and isolates svc.scheduler from svc.team."""
 

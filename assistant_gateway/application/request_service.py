@@ -7,6 +7,7 @@ import logging
 from assistant_gateway.domain.request_state import (
     GUIDANCE_STATUS_HELD,
     REQUEST_KIND_TASK_STEERING,
+    REQUEST_STATUS_NOT_SENT,
     RUN_STATE_FINISHED,
     HeldGuidanceRecord,
     RequestRecord,
@@ -21,6 +22,7 @@ TERMINAL_REQUEST_STATUSES = frozenset(
     {
         "completed",
         "manager_unavailable",
+        REQUEST_STATUS_NOT_SENT,
         "delivered",
         "deferred",
         "scheduled",
@@ -136,11 +138,19 @@ class GatewayRequestService:
         self,
         correlation_id: str,
     ) -> RequestRecord | None:
+        return self._mark_status(correlation_id, "manager_unavailable")
+
+    def mark_not_sent(
+        self,
+        correlation_id: str,
+    ) -> RequestRecord | None:
+        """Record that the request never reached the message server (``REQUEST_STATUS_NOT_SENT``)."""
+
+        return self._mark_status(correlation_id, REQUEST_STATUS_NOT_SENT)
+
+    def _mark_status(self, correlation_id: str, status: str) -> RequestRecord | None:
         request = self._repository.get_request(correlation_id)
-        self._repository.update_request_status(
-            correlation_id,
-            "manager_unavailable",
-        )
+        self._repository.update_request_status(correlation_id, status)
         return request
 
     def list_for_session(

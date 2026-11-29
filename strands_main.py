@@ -58,6 +58,10 @@ from config_loader import (
 )
 from runtime_settings.instance_layout import InstanceLayout
 from custom_agents.agent_host import process_host_for
+from custom_transport.unexpected_close import (
+    DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS,
+    UnexpectedCloseSignal,
+)
 from custom_agents.agent_requests import configure_process_host
 from access_control.caller_tokens import CALLER_MANAGER, agent_caller_label, with_own_caller_token
 from runtime_settings.access_cutover import obsolete_binding_data, obsolete_binding_message
@@ -76,10 +80,26 @@ logger = logging.getLogger(__name__)
 
 
 async def run_agent_with_signal_handlers(agent) -> None:
-    """Run an agent while translating process signals into graceful exit."""
+    """Run an agent while translating process signals into graceful exit.
+
+    If the agent's NATS connection closes for good (for example a refused
+    credential), the agent stops the same way and the process then exits
+    with code 1 so its supervisor restarts it (``custom_transport.unexpected_close``).
+    """
 
     loop = asyncio.get_running_loop()
     installed_signals: list[signal.Signals] = []
+    unexpected_close = UnexpectedCloseSignal(
+        force_exit_after_seconds=DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS
+    )
+    agent.set_transport_closed_handler(
+        unexpected_close.make_handler(
+            logger,
+            event="agent_nats_close",
+            stop=agent.set_exit_flag,
+            extra_fields={"agent_id": lambda: getattr(agent, "id", "unknown")},
+        )
+    )
 
     def _request_exit(received_signal: signal.Signals) -> None:
         logger.info(
@@ -111,6 +131,7 @@ async def run_agent_with_signal_handlers(agent) -> None:
     finally:
         for handled_signal in installed_signals:
             loop.remove_signal_handler(handled_signal)
+    unexpected_close.exit_if_triggered()
 
 
 @dataclass(frozen=True)

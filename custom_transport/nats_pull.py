@@ -83,6 +83,18 @@ ENDED = "ended"
 ALREADY_SETTLED = "already_settled"
 
 
+def _is_connection_closed(exc: BaseException) -> bool:
+    """Whether ``exc`` indicates the NATS client closed for good."""
+
+    if exc.__class__.__name__ in {"ConnectionClosedError", "TransportClosedBeforeSendError"}:
+        return True
+    try:
+        from nats.errors import ConnectionClosedError
+    except ImportError:  # pragma: no cover
+        return False
+    return isinstance(exc, ConnectionClosedError)
+
+
 def delivery_count(message: Any) -> Optional[int]:
     """How many times JetStream has delivered this message, or None if unknown."""
 
@@ -98,6 +110,7 @@ async def return_or_end(
     *,
     max_deliver: int,
     set_aside: Optional[Callable[[], Awaitable[bool]]] = None,
+    is_disconnected: Optional[Callable[[], bool]] = None,
 ) -> str:
     """Give back a message that could not be handled, or end it on its last delivery.
 
@@ -112,25 +125,33 @@ async def return_or_end(
         return ALREADY_SETTLED
     delivered = delivery_count(message)
     if max_deliver > 0 and delivered is not None and delivered >= max_deliver:
+        stored = True
         if set_aside is not None:
-            # A failed copy is logged by set_aside; the message still ends, as
-            # JetStream would stop delivering it anyway.
-            with contextlib.suppress(Exception):
-                await set_aside()
+            # A failed copy is logged by set_aside; the message still ends when
+            # connected, as JetStream would stop delivering it anyway. When
+            # disconnected, skip buffering +TERM into nats-py's pending queue.
+            try:
+                stored = bool(await set_aside())
+            except Exception:
+                stored = False
+        if not stored and is_disconnected is not None and is_disconnected():
+            return RETURNED
         try:
             # What the failed handler recorded is on the disk before the message ends.
             await before_send()
         except Exception:
             # It is not: keep the message in its stream rather than end it
             # (JetStream delivers it no more after its last attempt either way).
-            with contextlib.suppress(Exception):
-                await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
+            if is_disconnected is None or not is_disconnected():
+                with contextlib.suppress(Exception):
+                    await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
             return RETURNED
         with contextlib.suppress(Exception):
             await message.term()
         return ENDED
-    with contextlib.suppress(Exception):
-        await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
+    if is_disconnected is None or not is_disconnected():
+        with contextlib.suppress(Exception):
+            await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
     return RETURNED
 
 
@@ -202,6 +223,8 @@ class PullRunner:
         callback: Callable[[Any], Awaitable[None]],
         is_closing: Callable[[], bool],
         logger: logging.Logger,
+        is_connected: Optional[Callable[[], bool]] = None,
+        is_closed: Optional[Callable[[], bool]] = None,
         set_aside: Optional[Callable[[Any, str, str], Awaitable[bool]]] = None,
         on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
     ) -> None:
@@ -213,12 +236,17 @@ class PullRunner:
         self._ready = ready
         self._callback = callback
         self._is_closing = is_closing
+        self._is_connected_fn = is_connected
+        self._is_closed_fn = is_closed
         self._logger = logger
         self._subscription: Any = None
         self._task: Optional[asyncio.Task[Any]] = None
         self._stopping = False
         # True while a message is being handled; unsubscribe leaves that to finish.
         self._handling = False
+        # Recorded when the loop stops on ConnectionClosedError so _loop_done
+        # reports the stopped receiver without emitting a duplicate warning.
+        self._connection_closed_error: Optional[BaseException] = None
         # Copies a message to the dead-letter stream before it is ended
         # (message, reason, error summary -> stored).
         self._set_aside = set_aside
@@ -253,6 +281,11 @@ class PullRunner:
 
         if self._stopping or self._is_closing():
             return
+        if self._connection_closed_error is not None:
+            # Already logged once when the connection closed; record the stopped
+            # receiver without emitting a duplicate loop-stopped warning.
+            self._notify_stopped(self._connection_closed_error)
+            return
         error: Optional[BaseException] = None if task.cancelled() else task.exception()
         if error is not None:
             self._logger.error(
@@ -271,14 +304,51 @@ class PullRunner:
                 self.durable_name,
                 task.cancelled(),
             )
-        if self._on_stopped is not None:
-            try:
-                self._on_stopped(self.name, error)
-            except Exception:
-                self._logger.exception(
-                    "Could not record a stopped receiver. event=nats_pull_stop_record_failed subscription=%s",
-                    self.name,
-                )
+        self._notify_stopped(error)
+
+    def _notify_stopped(self, error: Optional[BaseException]) -> None:
+        if self._on_stopped is None:
+            return
+        try:
+            self._on_stopped(self.name, error)
+        except Exception:
+            self._logger.exception(
+                "Could not record a stopped receiver. event=nats_pull_stop_record_failed subscription=%s",
+                self.name,
+            )
+
+    def _stop_on_connection_closed(self, exc: BaseException) -> None:
+        if self._stopping or self._is_closing():
+            return
+        self._connection_closed_error = exc
+        self._logger.error(
+            "The NATS connection closed for good, so this receiver stopped asking for messages. "
+            "event=nats_pull_connection_closed subscription=%s consumer_name=%s error=%s",
+            self.name,
+            self.durable_name,
+            exc,
+        )
+
+    def _is_closed(self) -> bool:
+        if self._is_closed_fn is None:
+            return False
+        try:
+            return bool(self._is_closed_fn())
+        except Exception:
+            return False
+
+    def _is_connected(self) -> bool:
+        if self._is_connected_fn is None:
+            return True
+        try:
+            return bool(self._is_connected_fn())
+        except Exception:
+            self._logger.exception(
+                "Could not tell whether NATS is connected; pausing pulls. "
+                "event=nats_pull_connected_check_failed subscription=%s",
+                self.name,
+            )
+            return False
 
     def _may_ask(self) -> bool:
         if self._ready is None:
@@ -299,6 +369,16 @@ class PullRunner:
     async def _run(self) -> None:
         failures = 0
         while not self._stopping and not self._is_closing():
+            if self._is_closed():
+                from nats.errors import ConnectionClosedError
+
+                self._stop_on_connection_closed(ConnectionClosedError())
+                return
+            if not self._is_connected():
+                # Avoid issuing pull requests while disconnected: nats-py would
+                # buffer every request and burst them all at once on reconnect.
+                await asyncio.sleep(NOT_READY_POLL_SECONDS)
+                continue
             if not self._may_ask():
                 await self._return_buffered_messages()
                 await asyncio.sleep(NOT_READY_POLL_SECONDS)
@@ -313,14 +393,20 @@ class PullRunner:
                 failures = 0
                 continue
             except Exception as exc:
+                if _is_connection_closed(exc):
+                    self._stop_on_connection_closed(exc)
+                    return
                 failures += 1
-                await self._recover_from_fetch_error(exc, failures, quiet)
+                if await self._recover_from_fetch_error(exc, failures, quiet):
+                    return
                 continue
             finally:
                 self._last_request_ended_at = time.monotonic()
             failures = 0
             for message in messages:
                 await self._deliver(message)
+                if self._connection_closed_error is not None:
+                    return
 
     async def _deliver(self, message: Any) -> None:
         """Hand one fetched message to the callback, or give it back to the queue."""
@@ -341,6 +427,9 @@ class PullRunner:
         try:
             await self._callback(message)
         except Exception as exc:
+            if _is_connection_closed(exc):
+                self._stop_on_connection_closed(exc)
+                return
             # The handling failed outside its own error handling. Keep asking for
             # messages; give this one back (or end it on its last delivery).
             set_aside = self._set_aside
@@ -353,6 +442,7 @@ class PullRunner:
                     if set_aside is not None
                     else None
                 ),
+                is_disconnected=lambda: not self._is_connected(),
             )
             self._logger.error(
                 "A received message could not be handled; this receiver keeps "
@@ -408,10 +498,15 @@ class PullRunner:
         threshold = getattr(self._config, "inactive_threshold", None)
         return bool(consumer_gone and threshold and quiet is not None and quiet >= float(threshold))
 
-    async def _recover_from_fetch_error(self, exc: Exception, failures: int, quiet: Optional[float] = None) -> None:
+    async def _recover_from_fetch_error(
+        self, exc: Exception, failures: int, quiet: Optional[float] = None
+    ) -> bool:
         delay = _ERROR_BACKOFF_SECONDS[min(failures, len(_ERROR_BACKOFF_SECONDS)) - 1]
         if self._stopping or self._is_closing():
-            return
+            return False
+        if _is_connection_closed(exc):
+            self._stop_on_connection_closed(exc)
+            return True
         name = type(exc).__name__
         consumer_gone = name in {"NotFoundError", "ServiceUnavailableError", "NoRespondersError"}
         expected = self._expired_while_quiet(consumer_gone, quiet)
@@ -429,8 +524,8 @@ class PullRunner:
             exc,
         )
         await asyncio.sleep(delay)
-        if not consumer_gone:
-            return
+        if not consumer_gone or self._stopping or self._is_closing() or not self._is_connected():
+            return False
         # Recreate the consumer and bind again; its stored messages remain.
         try:
             await ensure_pull_consumer(
@@ -462,13 +557,17 @@ class PullRunner:
                     self.durable_name,
                     None if quiet is None else round(quiet, 1),
                 )
-        except Exception:
+        except Exception as recreate_exc:
+            if _is_connection_closed(recreate_exc):
+                self._stop_on_connection_closed(recreate_exc)
+                return True
             self._logger.exception(
                 "Could not recreate a NATS consumer; retrying. "
                 "event=nats_pull_consumer_recreate_failed subscription=%s consumer_name=%s",
                 self.name,
                 self.durable_name,
             )
+        return False
 
     async def _nak(self, message: Any) -> None:
         with contextlib.suppress(Exception):

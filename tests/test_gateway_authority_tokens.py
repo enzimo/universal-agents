@@ -486,6 +486,7 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
     monkeypatch.setattr(transport, "publish_operational", _pub_op_and_reply)
 
     monkeypatch.setattr(gateway._manager_client._runtime, "_connected", True)
+    monkeypatch.setattr(gateway._manager_client._runtime._adapter, "_nc", SimpleNamespace(is_connected=True))
     probe_pending = SimpleNamespace(
         task_query_id="q_probe",
         session_key=session.session_key,
@@ -1360,6 +1361,7 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
 
     if entry_point == "clarification_probe":
         gateway._manager_client._runtime._connected = True
+        gateway._manager_client._runtime._adapter._nc = SimpleNamespace(is_connected=True)
         probe_pending = SimpleNamespace(
             task_query_id="q_probe_c21",
             session_key=session.session_key,
@@ -1393,6 +1395,7 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
         assert stored_q is not None and stored_q.is_open
     elif entry_point == "task_progress":
         gateway._manager_client._runtime._connected = True
+        gateway._manager_client._runtime._adapter._nc = SimpleNamespace(is_connected=True)
         response = await gateway._task_progress_service.request(
             GatewayTaskProgressRequest(
                 session_key=session.session_key,

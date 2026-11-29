@@ -1061,6 +1061,26 @@ JetStream-backed delivery where configured. Verify:
   lifetime plus the clock tolerance before another host takes the partition.
   This setting belongs to the installation and is not carried by team transfer.
 
+When NATS goes away while the team runs, every process keeps trying to
+reconnect, two seconds apart, for as long as the outage lasts, and picks up
+its work again when NATS returns. Nothing needs restarting. While a process is
+reconnecting it counts as not connected. A chat message or command sent then
+waits up to 10 seconds for the connection; if NATS is still away, it is not
+kept for later, and the person is told it was not sent and to send it again in
+a moment. Only a message sent at the very moment the connection drops can
+still be held and delivered when NATS returns. A process that starts while
+NATS is unreachable waits about two minutes for it and then stops with an
+error.
+
+If a process's NATS connection closes for good, for example because the server
+refuses its login twice in a row, the process logs why
+(`event=nats_closed_unexpected`, then `event=agent_nats_close`,
+`gateway_nats_close`, `installation_authority_nats_close` or
+`team_services_nats_close`), stops and exits with code 1 so its supervisor
+restarts it (in the Docker bundle, the container stops and its restart policy
+starts it again). If its cleanup hangs, it is stopped after 45 seconds. Check the
+NATS login settings above when this repeats.
+
 Process-scoped consumers use this crash-cleanup delay:
 
 ```yaml

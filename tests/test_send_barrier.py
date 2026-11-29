@@ -59,6 +59,7 @@ class _JetStream:
 
 class _Core:
     max_payload = 1024 * 1024
+    is_connected = True
 
     def __init__(self, events: list[str]) -> None:
         self.events = events

@@ -33,6 +33,8 @@ import signal
 from datetime import datetime
 from typing import Any, Callable, Optional, Sequence
 
+from nats.errors import BadSubscriptionError, ConnectionClosedError, ConnectionDrainingError
+
 from access_catalog.catalog import CatalogSource
 from access_control.cedar import CedarAccessClient
 from access_control.data_folders import folder_roots_provider
@@ -47,6 +49,7 @@ from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, TRUST
 from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.live import LiveHost
 from custom_transport.subjects import NatsSubjectMapper
+from custom_transport.unexpected_close import DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS, UnexpectedCloseSignal
 from release_version import release_version
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
@@ -257,9 +260,11 @@ async def _serve_holding_lock(host: MessageHost, live: LiveHost, lock: SingleIns
         raise
     finally:
         try:
-            await subscription.unsubscribe()
+            with contextlib.suppress(ConnectionClosedError, BadSubscriptionError, ConnectionDrainingError):
+                await subscription.unsubscribe()
             if scheduler_subscription is not None:
-                await scheduler_subscription.unsubscribe()
+                with contextlib.suppress(ConnectionClosedError, BadSubscriptionError, ConnectionDrainingError):
+                    await scheduler_subscription.unsubscribe()
             # Requests already being handled finish and are answered before the lock is released: a change the
             # store commits after that could otherwise race the next instance, and its requester would see no answer.
             await _drain(live, host.logger)
@@ -472,8 +477,13 @@ def _delivery_refs(config: GatewayInstanceConfig) -> DeliveryRefs | None:
 
 async def run_team_services(config: GatewayInstanceConfig) -> None:
     team = config.manager.team_id
-    adapter = NatsTransportAdapter(config=transport_config(config), mapper=NatsSubjectMapper(team_id=team), logger=_LOGGER)
     stop = asyncio.Event()
+    # A connection that closes for good stops the services and exits with code 1. The lock's renewal
+    # (LockConnectionClosed, event=team_services_nats_closed) notices too; whichever comes first ends it.
+    unexpected_close = UnexpectedCloseSignal(force_exit_after_seconds=DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS)
+    adapter = NatsTransportAdapter(config=transport_config(config), mapper=NatsSubjectMapper(team_id=team), logger=_LOGGER,
+                                   on_unexpected_close=unexpected_close.make_handler(
+                                       _LOGGER, event="team_services_nats_close", stop=stop.set))
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, stop.set)
@@ -490,10 +500,13 @@ async def run_team_services(config: GatewayInstanceConfig) -> None:
             [*team_operations(config, host.clock, js=js, host=host), relays.family()],
             credential_lifetime_seconds=config.transport.nats.credential_lifetime_seconds,
         )
+        # The handler logged why (event=team_services_nats_close).
+        unexpected_close.exit_if_triggered()
     except LockLost as lost:
         # Exit code 1 for the launcher's supervisor, which stops the team (module docstring).
         _LOGGER.error("The team services stop. event=team_services_stopped reason=%s", lost)
         raise SystemExit(1) from None
     finally:
+        unexpected_close.cancel_deadline()
         with contextlib.suppress(Exception):
             await adapter.close()

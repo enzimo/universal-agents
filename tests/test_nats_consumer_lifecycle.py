@@ -280,6 +280,9 @@ def test_sigterm_reaches_agent_cleanup_in_subprocess() -> None:
             def set_exit_flag(self):
                 self.exit_event.set()
 
+            def set_transport_closed_handler(self, handler):
+                pass
+
             async def connect(self):
                 print("READY", flush=True)
                 try:
@@ -308,6 +311,54 @@ def test_sigterm_reaches_agent_cleanup_in_subprocess() -> None:
 
     assert process.returncode == 0, stderr
     assert "CLEANUP" in stdout
+
+
+def test_nats_closed_for_good_stops_the_agent_and_exits_1_after_cleanup_in_subprocess() -> None:
+    """The agent's unexpected-close handler stops it like a signal, then the process exits 1 for its supervisor."""
+
+    script = textwrap.dedent(
+        """
+        import asyncio
+        from strands_main import run_agent_with_signal_handlers
+
+        class Agent:
+            id = "agent_id_nats_close_subprocess"
+
+            def __init__(self):
+                self.exit_event = asyncio.Event()
+                self.closed_handler = None
+
+            def set_exit_flag(self):
+                self.exit_event.set()
+
+            def set_transport_closed_handler(self, handler):
+                self.closed_handler = handler
+
+            async def connect(self):
+                try:
+                    # What the adapter does when the client closes for good.
+                    self.closed_handler(RuntimeError("nats: 'Authorization Violation'"))
+                    await asyncio.wait_for(self.exit_event.wait(), timeout=5)
+                finally:
+                    print("CLEANUP", flush=True)
+
+        asyncio.run(run_agent_with_signal_handlers(Agent()))
+        print("RETURNED", flush=True)
+        """
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert completed.returncode == 1, completed.stderr
+    assert "CLEANUP" in completed.stdout
+    assert "RETURNED" not in completed.stdout
+    assert "event=agent_nats_close " in completed.stderr
+    assert "agent_id=agent_id_nats_close_subprocess" in completed.stderr
 
 
 def test_spawned_agent_registry_requests_exit_and_joins(monkeypatch) -> None:

@@ -128,7 +128,7 @@ async def test_an_unreadable_message_is_copied_with_why_and_from_where(caplog) -
     payload = json.dumps(document).encode()
     adapter = _adapter()
     adapter._js = _PublishingJetStream()
-    adapter._nc = SimpleNamespace(max_payload=1024 * 1024)
+    adapter._nc = SimpleNamespace(max_payload=1024 * 1024, is_connected=True)
     message = _JsMessage("unknown", data=payload, delivered=5, subject="team_t.agent.agent_a.work")
     message.headers = {"Nats-Msg-Id": "original-id", "trace": "t-1"}
     message.metadata.stream = "TEAM_T_WORK"
@@ -165,7 +165,7 @@ async def test_an_unreadable_message_is_copied_with_why_and_from_where(caplog) -
 async def test_a_copy_that_cannot_be_stored_is_logged_and_the_message_still_ends(caplog) -> None:
     adapter = _adapter()
     adapter._js = _PublishingJetStream(error=RuntimeError("stream full"))
-    adapter._nc = SimpleNamespace(max_payload=1024 * 1024)
+    adapter._nc = SimpleNamespace(max_payload=1024 * 1024, is_connected=True)
     message = _JsMessage("garbage", data=b"{not json", delivered=5)
 
     with caplog.at_level(logging.ERROR, logger="test.adapter"):

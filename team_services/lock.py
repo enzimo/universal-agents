@@ -70,7 +70,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Optional
 
-from nats.errors import ConnectionClosedError
+from nats.errors import ConnectionClosedError, ConnectionDrainingError
 from nats.errors import Error as NatsError
 from nats.js.errors import BadRequestError, InvalidKeyError, KeyNotFoundError, KeyWrongLastSequenceError
 
@@ -353,10 +353,12 @@ class SingleInstanceLock:
     async def release(self) -> None:
         """Let a standby take over at once instead of after the lease; a lock another instance holds now stays."""
 
-        bucket = await self.js.key_value(LOCKS_BUCKET)
+        if self._connection_closed():
+            return
         try:
+            bucket = await self.js.key_value(LOCKS_BUCKET)
             await bucket.delete(lock_key(self.team), last=self.revision)
-        except KeyNotFoundError:
+        except (KeyNotFoundError, ConnectionClosedError, ConnectionDrainingError):
             pass
         except BadRequestError as error:
             # nats-py reports a delete under another revision as a bad request (state_records.wrong_revision).
