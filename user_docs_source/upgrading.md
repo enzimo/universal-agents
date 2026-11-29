@@ -336,6 +336,39 @@ supported, because it may not read what a newer one saved.
     `assistant_cli.py upgrade authority-tokens --config <instance_config.yaml> --allow-unverifiable`
     while the instance is stopped, to clear unverifiable contexts and report
     them to administrators in the Access Inbox.
+- **From 0.9: gateway work, delivery references, and attachments (`upgrade gateway-work`).**
+  In 0.10, person requests, results, questions, answers, notices, and delivery
+  receipts between the gateway and agents travel as signed protocol 1 frames.
+  Agent-side records carry only an opaque delivery reference (`dr_...`) and
+  delivery mode rather than chat or account identifiers, results and notices
+  return through each gateway's explicit edge queue on
+  `UA1_EDGE_WORK_<team>`, and attachments and long text use the bounded
+  `UA1_BLOBS` store (replacing the old `ua_attachments` object store and local
+  path references). At the first start, right after `authority-tokens` and
+  before `team-services`, agents, and the gateway start, the launcher runs a
+  one-shot upgrade (`assistant_cli.py upgrade gateway-work --config <instance_config.yaml>`)
+  and writes `state/upgrades/gateway-work.json`:
+  - Converts stored agent-side chat fields across snapshots, deferred inbox,
+    outboxes, handbacks, schedules, conversation links, archives, and held
+    person records into opaque delivery references (and ensures
+    `gateway_scheduled_targets` has every schedule's delivery mapping); any
+    record that cannot be mapped has its chat fields stripped, is logged with
+    its identifiers, and is reported to administrators in one Access Inbox
+    notice rather than silently dropped.
+  - Backfills explicit per-team `edges` on pre-0.10 gateway entries in
+    `trust/expected-hosts.json` before the authority enforces non-empty,
+    disjoint gateway edges.
+  - Checks that `UA1_DLQ_<team>` has room, sets aside any old queued messages
+    of the moved kinds in `<prefix>_WORK` into `UA1_DLQ_<team>` with reason
+    `upgrade_old_format` (deleting them from `<prefix>_WORK` only after
+    set-aside succeeds and reporting them to administrators), and removes the
+    obsolete `lead_<team>` consumer. Messages for non-moved paths (delegation,
+    credential forms, tool setup, stops, and steering) stay untouched.
+  - Configuration upgrades (`instance_config.yaml` schema 16, `config.yaml`
+    schema 14) and team transfer (settings section v18, schedules v8) drop the
+    removed `ua_attachments` settings and convert earlier exports cleanly on
+    import.
+  A second start sees `state/upgrades/gateway-work.json` and changes nothing.
 - **From 0.9: room for the message streams.** At its first start 0.10 creates
   each team's new message streams, and the NATS server sets each stream's
   whole size limit aside on its storage at once: about 2.1 GiB per team at the
@@ -353,8 +386,7 @@ supported, because it may not read what a newer one saved.
   notice, once the free space and the stored messages fall below what the next
   start needs, and says how much to free from other files. If the server
   already started with too little room, Status shows a problem: the streams it
-  has keep taking messages until they hold its room, but new ones, such as the
-  attachment store Web Chat creates the first time it copies an attachment,
+  has keep taking messages until they hold its room, but new or changed streams
   are refused until you free space and restart the whole instance (the
   container, or `ua start`). A team-wide restart is not enough.
 - **From 0.9 with an external NATS server:** prepare the server first. 0.10

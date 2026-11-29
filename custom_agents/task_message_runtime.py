@@ -1519,7 +1519,7 @@ async def _handle_task_request(
                 replay_admission=replay_admission,
             )
             replay_status_box.append(status)
-            return added
+            return bool(added)
         return await self.task_manager.operations_runtime.run(
             self.task_manager.add_task,
             task_request,

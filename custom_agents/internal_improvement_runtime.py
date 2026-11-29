@@ -214,7 +214,7 @@ async def publish_internal_improvement_schedule_ensure(agent: Any) -> bool:
     if getattr(agent, "named_agent_type", None) != INTERNAL_IMPROVEMENT_AGENT_TYPE:
         return False
     scheduled_message = build_internal_improvement_schedule(agent)
-    if scheduled_message is None:
+    if scheduled_message is None or scheduled_message.payload_meta is None:
         return False
 
     team_id = str(getattr(agent, "team_id", None) or "NO_TEAM")

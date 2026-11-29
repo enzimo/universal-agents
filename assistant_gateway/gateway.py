@@ -806,6 +806,8 @@ def _build_delivery_projection(
     def _resolve_default_target_session() -> Any:
         from assistant_gateway.application.session_service import GatewaySessionRoute
 
+        if not proactive_default_key:
+            return None
         owner = config.user.canonical_user_id
         target = delivery_preferences.current_proactive_target()
         if target.channel_name != "cli" and target.chat_id:
@@ -1090,6 +1092,22 @@ def _gateway_service_tasks(gateway: "UserGateway") -> list[asyncio.Task[Any]]:
     return tasks
 
 
+def _manager_id_provider(gateway: Any, fallback: Optional[str]) -> Callable[[], Optional[str]]:
+    def _current_manager_id() -> Optional[str]:
+        manager_client = getattr(gateway, "_manager_client", None)
+        if manager_client is not None and manager_client.manager_id:
+            return str(manager_client.manager_id)
+        return fallback
+
+    return _current_manager_id
+
+
+def _live_agent_check(team_view: Any) -> Optional[Callable[[str], bool]]:
+    if team_view is None:
+        return None
+    return lambda agent_id: agent_id in team_view.live_ids()
+
+
 class UserGateway:
     """User-facing NATS gateway with delivery and autonomy services."""
 
@@ -1316,9 +1334,7 @@ class UserGateway:
             delivery_preferences=self._delivery_preferences,
             delivery_refs=schedule_delivery_refs,
             users_enabled=identity_users.enabled,
-            manager_id_provider=lambda: getattr(self, "_manager_client", None).manager_id
-            if getattr(self, "_manager_client", None) is not None
-            else config.manager.manager_agent_id,
+            manager_id_provider=_manager_id_provider(self, config.manager.manager_agent_id),
         )
         self._manager_client = GatewayManagerClient(
             settings=GatewayManagerClientSettings(
@@ -1616,11 +1632,7 @@ class UserGateway:
             manager=self._manager_client,
             id_generator=self._id_generator,
             protocol1_work=self.protocol1_work_bridge,
-            is_agent_live=(
-                (lambda agent_id: agent_id in self._team_view.live_ids())
-                if self._team_view is not None
-                else None
-            ),
+            is_agent_live=_live_agent_check(self._team_view),
             logger=logger,
         )
         self._credential_handoffs = ToolSetupHandoffs(

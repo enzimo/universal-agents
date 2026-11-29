@@ -67,6 +67,13 @@ from nats.js.errors import APIError, NotFoundError
 from access_control.people import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
 from custom_messages.wire.kinds import MAX_FRAME_BYTES
+from custom_transport.nats_topology import (
+    jetstream_context,
+    jetstream_delete_consumer,
+    jetstream_delete_message,
+    jetstream_next_message,
+    jetstream_stream_info,
+)
 from custom_transport.protocol1.dead_letters import (
     JS_ERR_NO_MESSAGE_FOUND,
     JS_ERR_STREAM_NOT_FOUND,
@@ -90,6 +97,7 @@ from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres
 from storage.runtime_snapshot_layout import canonical_json, payload_digest
+from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
 from storage.table_columns import ensure_column, table_column_names
@@ -938,6 +946,7 @@ def _convert_scheduled_message_row(
 def _convert_scheduled_messages(conn: Any, dialect: SqlDialect, ctx: _UpgradeContext) -> None:
     if not _table_exists(conn, dialect, "scheduled_messages"):
         return
+    begin_schema_setup(conn, "storage.schedule_repository")
     ensure_column(conn, "scheduled_messages", "delivery_ref", "TEXT", logger=LOGGER)
     p = dialect.bind
     columns = _table_columns(conn, dialect, "scheduled_messages")
@@ -1417,7 +1426,7 @@ async def _scan_stream_messages(
     """Read ``stream_name`` and return ``(moved_messages, stream_exists)``."""
 
     try:
-        info = await js.stream_info(stream_name)
+        info = await jetstream_stream_info(js, stream_name)
     except NotFoundError:
         return [], False
     except APIError as exc:
@@ -1436,7 +1445,7 @@ async def _scan_stream_messages(
     cursor = first_seq
     while cursor <= last_seq:
         try:
-            raw_msg = await js.get_msg(stream_name, seq=cursor, subject=">", next=True)
+            raw_msg = await jetstream_next_message(js, stream_name, seq=cursor, subject=">")
         except NotFoundError:
             break
         except APIError as exc:
@@ -1478,7 +1487,7 @@ async def _check_dlq_room(
         return
     dlq_stream = f"UA1_DLQ_{team_id}"
     try:
-        info = await js.stream_info(dlq_stream)
+        info = await jetstream_stream_info(js, dlq_stream)
     except (NotFoundError, APIError) as exc:
         raise DeadLetterRoomInsufficientError(
             f"Cannot set aside {len(moved_messages)} old queued message(s): dead-letter stream "
@@ -1517,7 +1526,7 @@ async def _delete_obsolete_lead_consumers(
     deleted = 0
     for consumer_name in sorted(candidate_names):
         try:
-            await js.delete_consumer(work_stream, consumer_name)
+            await jetstream_delete_consumer(js, work_stream, consumer_name)
             deleted += 1
             LOGGER.info(
                 "Deleted obsolete pre-6a lead consumer on legacy work stream. "
@@ -1599,7 +1608,7 @@ async def drain_legacy_work_stream_with_host(
         if on_issue_set_aside is not None:
             on_issue_set_aside(issue)
         # Delete the exact sequence ONLY after set-aside and pending-report persistence succeeded.
-        await js.delete_msg(work_stream, msg.seq)
+        await jetstream_delete_message(js, work_stream, msg.seq)
         set_aside_count += 1
         issues.append(issue)
         LOGGER.info(
@@ -1655,7 +1664,7 @@ async def _drain_legacy_work_stream_live(
     )
     await adapter.connect()
     try:
-        js = adapter.nats_connection.jetstream()
+        js = jetstream_context(adapter.nats_connection)
         mapper = NatsSubjectMapper(
             team_id=team_id,
             subject_prefix=transport.subject_prefix,
@@ -1663,7 +1672,7 @@ async def _drain_legacy_work_stream_live(
         )
         # Fast check before joining installation-authority: if <prefix>_WORK does not exist, skip join.
         try:
-            await js.stream_info(mapper.work_stream_name())
+            await jetstream_stream_info(js, mapper.work_stream_name())
         except NotFoundError:
             return 0, 0, []
         except APIError as exc:
@@ -1944,6 +1953,7 @@ def has_existing_instance_state(
 
 
 def _ensure_gateway_scheduled_targets_table(conn: Any, dialect: SqlDialect) -> None:
+    begin_schema_setup(conn, "storage.gateway_state_repository")
     if not _table_exists(conn, dialect, "gateway_scheduled_targets"):
         conn.execute(
             """
@@ -1965,6 +1975,7 @@ def _convert_manager_database(conn: Any, dialect: SqlDialect, ctx: _UpgradeConte
     # Run schema prerequisite (ALTER TABLE on SQLite) BEFORE any DML UPDATEs so a rollback
     # (for example if a separate gateway DB fails to commit) preserves every original row.
     if _table_exists(conn, dialect, "scheduled_messages"):
+        begin_schema_setup(conn, "storage.schedule_repository")
         ensure_column(conn, "scheduled_messages", "delivery_ref", "TEXT", logger=LOGGER)
     _convert_active_task_runtime(conn, dialect, ctx)
     _convert_retired_task_runtime(conn, dialect, ctx)

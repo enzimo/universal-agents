@@ -79,7 +79,13 @@ progress, claims and reports go to (registry routing `requester`).
   `delivery.refused` (the schema cannot require it only for gateway routes: an outside
   agent's results carry none). The gateway takes a worker's result for a person as the
   reply the task's signed reply target asked for; only the gateway and the scheduler
-  name a gateway route there.
+  name a gateway route there. Each gateway reads only its own explicit edge consumer(s)
+  `edge~<team>~<edge>` on `UA1_EDGE_WORK_<team>`, provisioned by the installation
+  authority from the disjoint per-team `edges` list in `trust/expected-hosts.json`
+  (a gateway entry with empty `edges` for a served team is refused). A person's answer
+  goes back as `task.answer` (which may also carry optional `attachments` stored in
+  `UA1_BLOBS`, alongside `text` or `text_file`), and gateway delivery receipts go to
+  `UA1_TEAM_WORK_<team>` as `delivery.receipt`.
 - A kind routed to the requester that has no address for its target goes only to its
   copies: a scheduled run's claims, progress and handbacks reach the team services, and
   its worker tells the person things with `person.notify`.
@@ -1939,7 +1945,11 @@ request or answer over `long_text`, the files a result or notice carries, Knowle
   recording every owner of each `{team}~{sha256}` object and delete an object only when no
   owner remains: when the last owner's retention (`agent.blob_retention_days`, default 7)
   ends, or at once when the last owner departs (via `team.delete_person_data` on `svc.team`,
-  called by the gateway and manager on person disable/remove and checked on upkeep). Writers
+  called by the gateway and manager on person disable/remove and checked on upkeep). For a
+  person's request, `TeamWorkInbox` records the `root_task_id -> request_id` link from the
+  gateway's `task.request` copy in `UA1_TEAM_WORK_<team>` and resets the request's owner
+  expiry to `ended_at + agent.blob_retention_days` when the lead's terminal root
+  `task.result` copy arrives. Writers
   register ownership with `blobs.register` on `svc.team`: the team services serialize
   ownership registration against expiration and departure deletion under one lock, verify
   that live metadata and chunks are intact in `OBJ_UA1_BLOBS`, and answer `present: true`

@@ -397,18 +397,19 @@ agent sessions; the commands the team services answer, such as memory, knowledge
 topic, blob registration, and person-data departure cleanup commands; pausing,
 resuming or shutting down an agent, and asking it
 for its status or about a task; the notice that the team's skills changed;
-protocol 1 dead-letter notices (`dlq.notice`); and
-the records of which agents and hosts are running. Everything else stays unsigned
-until a later release, including queued work and its results; stopping a
-delegated task; creating schedules and scheduled runs; the gateway's commands for
-cancelling or listing running work, for Objectives and for a person's standing; a
-lead's guidance to its workers; notices to people and agents; and legacy 0.9 dead letters.
-These messages name their sender without proving it, so any process that holds
-the instance's NATS login could send them in another agent's name. People's
-requests, scheduled runs and those gateway commands also carry a signed statement
-of whom the work is for, from the gateway or the scheduler, which the agents
-check. A process that has seen such a statement could still reuse it. Keep the
-NATS login private to this instance.
+protocol 1 dead-letter notices (`dlq.notice`); the records of which agents and
+hosts are running; and person-facing work between the gateway and agents:
+person requests (`task.request` with a gateway-signed root-task authority
+token), results (`task.result`), questions (`task.question`), answers
+(`task.answer`), notices (`person.notify`), and delivery receipts
+(`delivery.receipt`). Those messages carry only an opaque delivery reference
+(`dr_...`) and delivery mode rather than chat or account identifiers, travel
+back to the gateway through its per-edge queue on `UA1_EDGE_WORK_<team>`, and
+store attachments and long text in `UA1_BLOBS` with SHA-256 verification.
+Delegation between agents, stops, steering, credential forms, tool setup,
+creating schedules and scheduled runs, and legacy 0.9 dead letters stay on
+their current paths until later steps. Keep the NATS login private to this
+instance.
 
 The authority creates the `UA1_*` key-value buckets in NATS on its first start and
 updates their settings on every later start. NATS lists each bucket as a stream
@@ -462,10 +463,12 @@ owner:
 - `trust/bootstrap.json`: the authority's public key, its certificate and the
   newest list of revoked hosts, which every host starts from.
 - `trust/expected-hosts.json`: the hosts the container starts, which the authority
-  approves without asking anyone. Installations serving more teams than one
-  gateway's credential holds may list several gateway runtimes here (each with
-  its own runtime id, team subset and per-team routes); `gateway` remains the
-  default single-gateway runtime.
+  approves without asking anyone. Every gateway entry declares its explicit
+  per-team `edges` list (the authority creates one `edge~<team>~<edge>` consumer
+  on `UA1_EDGE_WORK_<team>` per declared route and refuses an empty or
+  overlapping gateway edge list). Single-gateway installs use the gateway
+  runtime name (`gateway`) as the route; installations with several gateways
+  list distinct runtime ids with disjoint per-team `edges`.
 
 Back up `trust/` together with the NATS data (`services/nats`) while the container
 is stopped, and restore them together. To recover:
