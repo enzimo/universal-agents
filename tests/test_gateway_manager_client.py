@@ -590,7 +590,7 @@ async def test_manager_client_handles_transient_reconnect_without_false_not_conn
 
 
 @pytest.mark.asyncio
-async def test_task_progress_distinguishes_offline_lead_from_reconnecting_message_server() -> None:
+async def test_task_progress_distinguishes_offline_lead_from_reconnecting_message_server(caplog) -> None:
     from assistant_gateway.application.local_responses import (
         GatewayLocalResponseFactory,
         GatewayLocalResponseSettings,
@@ -600,6 +600,7 @@ async def test_task_progress_distinguishes_offline_lead_from_reconnecting_messag
         GatewayTaskProgressRequest,
         GatewayTaskProgressService,
         GatewayTaskProgressSettings,
+        TASK_STATUS_RECONNECTING_TEXT,
     )
     from custom_transport.base import TransportReconnectingError
 
@@ -654,18 +655,25 @@ async def test_task_progress_distinguishes_offline_lead_from_reconnecting_messag
     await client.set_lead("lead_1", source="agent_records")
     runtime.connected = False
     reconnecting_reply = await service.request(request)
-    assert "reconnects to the message server" in reconnecting_reply.text
-    assert "offline" not in reconnecting_reply.text
+    assert reconnecting_reply.text == TASK_STATUS_RECONNECTING_TEXT
+    assert runtime.operational == []  # nothing was sent
 
-    # 3. Connected at check time, then publish_operational raises TransportReconnectingError.
+    # 3. Connected at check time, then publish_operational raises
+    # TransportReconnectingError. Its branch comes before the
+    # (TimeoutError, RuntimeError) one, since the error is a RuntimeError: a
+    # reordering would report the reconnect as a timeout.
     await client.connect()
 
     async def fail_reconnecting(_env):
         raise TransportReconnectingError()
 
     runtime.operational_publish_hook = fail_reconnecting
+    caplog.set_level(logging.WARNING, logger="test.task_progress.reconnect")
     reconnecting_publish_reply = await service.request(request)
-    assert "reconnects to the message server" in reconnecting_publish_reply.text
+    assert reconnecting_publish_reply.text == TASK_STATUS_RECONNECTING_TEXT
+    events = [record.getMessage() for record in caplog.records]
+    assert any("event=gateway_task_progress_reconnecting" in message for message in events)
+    assert not any("event=gateway_task_progress_timeout" in message for message in events)
 
 
 @pytest.mark.asyncio
@@ -689,15 +697,16 @@ async def test_interactive_submission_releases_request_on_transport_reconnecting
 
     envelope = _system_envelope("corr_reconn")
 
-    # TransportReconnectingError: message was never sent, so thread request is released.
+    # TransportReconnectingError: message was never sent, so thread request is
+    # released and the caller answers the person (tests/test_gateway_message_server_reconnecting.py).
     stub_reconnecting = _StubSubmission(TransportReconnectingError())
-    with pytest.raises(TransportReconnectingError, match="reconnecting"):
-        await GatewayInteractiveSubmissionService._publish_request(
-            stub_reconnecting,  # type: ignore[arg-type]
-            envelope,
-            routing_key="lead_1",
-            correlation_id="corr_reconn",
-        )
+    sent = await GatewayInteractiveSubmissionService._publish_request(
+        stub_reconnecting,  # type: ignore[arg-type]
+        envelope,
+        routing_key="lead_1",
+        correlation_id="corr_reconn",
+    )
+    assert sent is False
     assert finished == ["corr_reconn"]
 
     # Generic publish error: broker might have received it, so request stays held.
@@ -710,56 +719,3 @@ async def test_interactive_submission_releases_request_on_transport_reconnecting
             correlation_id="corr_generic",
         )
     assert finished == ["corr_reconn"]
-
-
-@pytest.mark.asyncio
-async def test_web_chat_message_returns_503_when_transport_is_reconnecting() -> None:
-    from aiohttp import web
-
-    from assistant_gateway.interactive_apps.website_handlers.conversation import (
-        WebsiteConversationHandlers,
-    )
-    from custom_transport.base import TransportReconnectingError
-
-    handlers = WebsiteConversationHandlers(
-        application=SimpleNamespace(
-            is_task_progress_status_request=lambda _text: False,
-            waiting_question_id=lambda _session_key: asyncio.sleep(0, result=None),
-        ),  # type: ignore[arg-type]
-        config=SimpleNamespace(),  # type: ignore[arg-type]
-        logger=logging.getLogger("test.web_chat.reconnecting"),
-        runtime=None,
-    )
-    handlers.operations = SimpleNamespace(
-        _require_web_chat_session=lambda _req: SimpleNamespace(canonical_user_id="user_1"),
-        _required_web_chat_owner=lambda _sess: "user_1",
-    )  # type: ignore[assignment]
-
-    async def fake_payload(_req):
-        return (
-            {
-                "session_key": "sess_1",
-                "client_request_id": "req_1",
-                "message": "hello",
-            },
-            [],
-        )
-
-    async def fake_early(**_kw):
-        return None
-
-    async def fake_submit(**_kw):
-        raise TransportReconnectingError()
-
-    handlers._web_chat_payload_and_uploads = fake_payload  # type: ignore[method-assign]
-    handlers._senders_web_chat_session = lambda _payload, **_kw: (  # type: ignore[method-assign]
-        "sess_1",
-        SimpleNamespace(session_key="sess_1", conversation_id="conv_1"),
-    )
-    handlers._web_chat_early_response = fake_early  # type: ignore[method-assign]
-    handlers._submit_web_chat_turn = fake_submit  # type: ignore[method-assign]
-
-    with pytest.raises(web.HTTPServiceUnavailable) as exc_info:
-        await handlers._handle_web_chat_message(SimpleNamespace())  # type: ignore[arg-type]
-    assert exc_info.value.status == 503
-    assert "message server is reconnecting" in (exc_info.value.text or "").lower()

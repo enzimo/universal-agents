@@ -235,7 +235,8 @@ async def test_gateway_start_copies_everyone_before_sending_maintenance_schedule
         heartbeat_interval_seconds=2,
     )
     adapter = SimpleNamespace(
-        connect=AsyncMock(), subscribe_route=AsyncMock(), subscribe_subject=AsyncMock(), publish=AsyncMock(), close=AsyncMock()
+        connect=AsyncMock(), subscribe_route=AsyncMock(), subscribe_subject=AsyncMock(), publish=AsyncMock(), close=AsyncMock(),
+        connected=True,
     )
     gateway = UserGateway(
         config,

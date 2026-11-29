@@ -32,7 +32,10 @@ from assistant_gateway.application.reply_leftovers import ArrivalRoute
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_models import GatewayResponse
 from assistant_gateway.domain.message_types import TASK_STEERING_MESSAGE_TYPE
-from assistant_gateway.domain.request_state import REQUEST_STATUS_WAITING_FOR_STEERING
+from assistant_gateway.domain.request_state import (
+    REQUEST_STATUS_WAITING_FOR_STEERING,
+    RequestRecord,
+)
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.control_v1 import AgentStatus, SystemStatusMessage
 from custom_messages.contracts.credentials_v1 import (
@@ -62,6 +65,15 @@ class ResolveAttachments(Protocol):
 
 
 ManagerUnavailableText = Callable[[], str]
+
+# The reply to a message the gateway could not hand to the message server
+# because it was reconnecting for longer than a publish waits
+# (custom_transport.base.TransportReconnectingError). Nothing was sent, so the
+# person sends it again.
+MESSAGE_NOT_SENT_RECONNECTING_TEXT = (
+    "Your message was not sent because the gateway is reconnecting to the "
+    "message server. Please send it again in a moment."
+)
 
 
 def _task_steering_coordination_status(content: TaskSteering) -> str:
@@ -451,12 +463,40 @@ class GatewayResponseCoordinator:
         if not self._manager_client.has_pending_response(correlation_id):
             return
         request_record = self._request_service.mark_manager_unavailable(correlation_id)
+        await self._queue_system_status(
+            correlation_id,
+            text=self._manager_unavailable_text(),
+            request_record=request_record,
+        )
+
+    async def queue_not_sent_reconnecting(self, correlation_id: str) -> None:
+        """Answer a request the gateway never sent because the message server was reconnecting.
+
+        Like ``queue_manager_unavailable``, the terminal reply reaches every
+        channel through the request's own reply wait, so the chat history and
+        Web Chat's Retry show it.
+        """
+
+        if not self._manager_client.has_pending_response(correlation_id):
+            return
+        request_record = self._request_service.mark_not_sent(correlation_id)
+        await self._queue_system_status(
+            correlation_id,
+            text=MESSAGE_NOT_SENT_RECONNECTING_TEXT,
+            request_record=request_record,
+        )
+
+    async def _queue_system_status(
+        self,
+        correlation_id: str,
+        *,
+        text: str,
+        request_record: RequestRecord | None,
+    ) -> None:
         await self._manager_client.queue_response(
             correlation_id,
             MessageEnvelope(
-                msg_content=SystemStatusMessage(
-                    system_status=self._manager_unavailable_text()
-                ),
+                msg_content=SystemStatusMessage(system_status=text),
                 msg_meta=MessageMeta(
                     from_agent_name=(f"{self._settings.gateway_instance_name}_gateway"),
                     msg_correlation_id=correlation_id,

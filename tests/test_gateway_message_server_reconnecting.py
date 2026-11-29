@@ -1,0 +1,162 @@
+"""A person's message while the gateway reconnects to the message server, through the real gateway.
+
+When NATS stays down for longer than a publish waits
+(``custom_transport.nats_adapter.PUBLISH_RECONNECT_WAIT_SECONDS``), the adapter
+raises ``TransportReconnectingError`` and never hands the message to nats-py, so
+it is not delivered later. These tests drive the real ``UserGateway``, its
+SQLite store, the hosted-chat bridge and Web Chat, and check that the person
+always gets a reply saying the message was not sent, that the thread is free
+for the next message, and that Web Chat's Retry shows that reply instead of
+"still being processed".
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from assistant_gateway.application.response_coordinator import (
+    MESSAGE_NOT_SENT_RECONNECTING_TEXT,
+)
+from assistant_gateway.domain.request_state import (
+    REQUEST_STATUS_NOT_SENT,
+    RUN_STATE_FINISHED,
+)
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.task_v1 import Task
+from custom_transport.base import TransportReconnectingError
+from tests.test_gateway_question_queue import (
+    REPORT_QUESTION,
+    _Chat,
+    _finished,
+    _question,
+)
+from tests.test_gateway_website_app import InternalWebsiteInteractiveApp
+
+
+def _reconnecting(chat: _Chat) -> None:
+    """Every durable publish fails the way the adapter fails during a long outage."""
+
+    async def refuse(_envelope: MessageEnvelope, *, routing_key: str) -> None:
+        del routing_key
+        raise TransportReconnectingError()
+
+    chat.lead.publish_durable = refuse  # type: ignore[method-assign]
+
+
+def _reconnected(chat: _Chat) -> None:
+    """The message server is back: publishes are recorded and each task is answered."""
+
+    del chat.lead.publish_durable  # the class method again
+
+    async def answer(envelope: MessageEnvelope) -> None:
+        content = envelope.msg_content
+        if isinstance(content, Task):
+            await chat.lead_sends(
+                envelope.msg_meta.msg_correlation_id,
+                _finished(content.task_id, f"Done: {content.problem_statement}"),
+            )
+
+    chat.lead.on_answer = answer
+
+
+def _new_requests(chat: _Chat) -> list[Task]:
+    return [envelope.msg_content for envelope in chat.lead.durable if isinstance(envelope.msg_content, Task)]
+
+
+@pytest.mark.asyncio
+async def test_a_hosted_chat_request_not_sent_while_reconnecting_gets_a_reply_and_frees_the_thread(
+    tmp_path: Path,
+) -> None:
+    chat = _Chat(tmp_path)
+    # A new request needs an admitted person; linking a Telegram account to a
+    # person is covered elsewhere (test_gateway_phase1), so this chat runs
+    # without people accounts.
+    chat.config.gateway.users.enabled = False
+    chat.restart()
+    _reconnecting(chat)
+
+    replies = await chat.person_says("Summarize the sales report")
+
+    assert [reply.text for reply in replies] == [MESSAGE_NOT_SENT_RECONNECTING_TEXT]
+    request = chat.store.list_requests_for_session(chat.session.session_key, limit=1)[0]
+    assert (request.status, request.run_state) == (REQUEST_STATUS_NOT_SENT, RUN_STATE_FINISHED)
+
+    _reconnected(chat)
+    replies = await chat.person_says("Summarize the sales report")
+
+    assert [task.problem_statement for task in _new_requests(chat)] == ["Summarize the sales report"]
+    assert [reply.text for reply in replies] == ["Done: Summarize the sales report"]
+
+
+@pytest.mark.asyncio
+async def test_a_hosted_chat_answer_not_sent_while_reconnecting_gets_a_reply_and_the_question_stays_open(
+    tmp_path: Path,
+) -> None:
+    chat = _Chat(tmp_path)
+    chat.record_request("corr_report", "Summarize the sales report")
+    question = _question("task_report", REPORT_QUESTION)
+    await chat.lead_sends("corr_report", question)
+    _reconnecting(chat)
+
+    replies = await chat.person_says("The shared reports folder")
+
+    assert [reply.text for reply in replies] == [MESSAGE_NOT_SENT_RECONNECTING_TEXT]
+    assert chat.open_question_ids() == [question.task_query_id]
+
+    _reconnected(chat)
+    chat.finish_each_answered_task()
+    await chat.person_says("The shared reports folder")
+
+    assert chat.lead.answer_ids() == [question.task_query_id]
+    assert chat.open_question_ids() == []
+
+
+@pytest.mark.asyncio
+async def test_web_chat_retry_of_a_request_not_sent_while_reconnecting_shows_the_not_sent_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = _Chat(tmp_path, channel="web")
+    config = chat.config
+    config.network.public_origin = "http://127.0.0.1"
+    config.interactive_apps.internal_website.enabled = True
+    config.interactive_apps.internal_website.web_chat_enabled = True
+    config.interactive_apps.internal_website.web_chat_token_env_var = "WEB_CHAT_AUTH_TOKEN"
+    monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
+    app = InternalWebsiteInteractiveApp(config, gateway=chat.gateway, bridge=SimpleNamespace())
+    _reconnecting(chat)
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        auth = await client.post("/api/web-chat/auth", json={"token": "uaweb_test_token"})
+        headers = {"Cookie": f"ua_web_chat_session={auth.cookies['ua_web_chat_session'].value}"}
+        created = await (await client.post("/api/web-chat/sessions", headers=headers)).json()
+        session_key = created["session"]["session_key"]
+        chat.session = chat.store.get_session(session_key)
+
+        async def send(text: str, request_id: str) -> dict:
+            response = await client.post(
+                "/api/web-chat/chat",
+                headers=headers,
+                json={"message": text, "session_key": session_key, "client_request_id": request_id},
+            )
+            assert response.status == 200
+            return await response.json()
+
+        not_sent = await send("Plan the team trip", "request_1")
+        retried = await send("Plan the team trip", "request_1")  # the browser's Retry
+        _reconnected(chat)
+        sent = await send("Plan the team trip", "request_2")
+        transcript = await (
+            await client.get(f"/api/web-chat/sessions/{session_key}/messages", headers=headers)
+        ).json()
+
+    assert not_sent["messages"][-1]["content"] == MESSAGE_NOT_SENT_RECONNECTING_TEXT
+    assert retried["messages"][-1]["content"] == MESSAGE_NOT_SENT_RECONNECTING_TEXT
+    assert sent["messages"][-1]["content"] == "Done: Plan the team trip"
+    # Only the message sent after the reconnect reached the lead.
+    assert [task.problem_statement for task in _new_requests(chat)] == ["Plan the team trip"]
+    contents = [message["content"] for message in transcript["messages"]]
+    assert contents.count(MESSAGE_NOT_SENT_RECONNECTING_TEXT) == 1

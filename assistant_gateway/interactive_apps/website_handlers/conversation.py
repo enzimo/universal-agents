@@ -48,7 +48,6 @@ from custom_messages.contracts.runtime_v1 import (
     DELIVERY_CHANNEL_WEBSITE,
 )
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_transport.base import TransportReconnectingError
 from assistant_gateway.interactive_apps.website_support import (
     LOGGER,
     _CLIENT_ID_PATTERN,
@@ -513,8 +512,6 @@ class WebsiteConversationHandlers:
                 attachments=attachments,
                 waiting_question_id=waiting_question_id,
             )
-        except TransportReconnectingError as exc:
-            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
         except TimeoutError as exc:
             raise web.HTTPGatewayTimeout(text=str(exc)) from exc
         if isinstance(submission, web.Response):

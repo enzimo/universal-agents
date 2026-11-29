@@ -29,6 +29,15 @@ from custom_messages.enums import MessageMetaType, RequesterType
 from custom_transport.base import TransportReconnectingError
 
 
+# The status reply while the gateway's connection to the message server is
+# down; kept apart from the team-lead-offline reply so a short reconnect is not
+# reported as the team lead being away.
+TASK_STATUS_RECONNECTING_TEXT = (
+    "Task status is temporarily unavailable while the gateway "
+    "reconnects to the message server."
+)
+
+
 @dataclass(frozen=True)
 class GatewayTaskProgressSettings:
     """Stable configuration required by progress-status requests."""
@@ -143,10 +152,7 @@ class GatewayTaskProgressService:
             )
         if not self._manager.connected:
             return self._local_responses.create(
-                text=(
-                    "Task status is temporarily unavailable while the gateway "
-                    "reconnects to the message server."
-                ),
+                text=TASK_STATUS_RECONNECTING_TEXT,
                 message_type=TASK_PROGRESS_STATUS_MESSAGE_TYPE,
                 conversation_id=resolved_conversation_id,
             )
@@ -218,10 +224,7 @@ class GatewayTaskProgressService:
                     manager_id,
                 )
                 return self._local_responses.create(
-                    text=(
-                        "Task status is temporarily unavailable while the gateway "
-                        "reconnects to the message server."
-                    ),
+                    text=TASK_STATUS_RECONNECTING_TEXT,
                     message_type=TASK_PROGRESS_STATUS_MESSAGE_TYPE,
                     correlation_id=correlation_id,
                     conversation_id=resolved_conversation_id,

@@ -586,7 +586,19 @@ class GatewayInteractiveSubmissionService:
                 manager_id,
                 len(request.attachments),
             )
-            await self._publish_request(envelope, routing_key=manager_id, correlation_id=correlation_id)
+            if not await self._publish_request(
+                envelope, routing_key=manager_id, correlation_id=correlation_id
+            ):
+                # Never sent: answer like the no-route branch above, so every
+                # channel replies and the chat history records the reply (Web
+                # Chat's Retry then shows it instead of "still being processed").
+                await self._responses.queue_not_sent_reconnecting(correlation_id)
+                return await self._responses.await_terminal_response(
+                    correlation_id=correlation_id,
+                    session_key=session.session_key,
+                    query_handler=request.query_handler,
+                    response_task_id=task.task_id,
+                )
             # The team lead has the request and works on it first; the agent trail shows that at once.
             self._request_sent(task.task_id)
             self._logger.info(
@@ -611,13 +623,15 @@ class GatewayInteractiveSubmissionService:
         *,
         routing_key: str,
         correlation_id: str,
-    ) -> None:
+    ) -> bool:
+        """Publish the request; False when it was never sent because the message server is reconnecting."""
+
         try:
             await self._manager.publish_durable(envelope, routing_key=routing_key)
         except TransportReconnectingError:
             # Raised before the transport accepted the message, so it will not
-            # be delivered late; release the thread so the person can retry once
-            # the message server reconnects.
+            # be delivered late; release the thread so the person's next
+            # message starts a new request.
             self._requests.finish(correlation_id)
             self._logger.warning(
                 "Gateway did not send interactive user request while the message server is reconnecting. "
@@ -625,7 +639,7 @@ class GatewayInteractiveSubmissionService:
                 correlation_id,
                 routing_key,
             )
-            raise
+            return False
         except Exception:
             # A missing publication acknowledgment does not prove the broker
             # refused the request. Keep its identity while it may be running,
@@ -637,6 +651,7 @@ class GatewayInteractiveSubmissionService:
                 routing_key,
             )
             raise
+        return True
 
     def _log_admission_rejection(
         self,

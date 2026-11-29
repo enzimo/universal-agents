@@ -115,9 +115,7 @@ class NatsGatewayManagerRuntime:
         )
         if adapter is not None:
             self._adapter = adapter
-            if on_unexpected_close is not None and hasattr(
-                adapter, "set_unexpected_close_handler"
-            ):
+            if on_unexpected_close is not None:
                 adapter.set_unexpected_close_handler(on_unexpected_close)
         else:
             self._adapter = NatsTransportAdapter(
@@ -195,7 +193,7 @@ class NatsGatewayManagerRuntime:
 
     @property
     def connected(self) -> bool:
-        return bool(self._connected and getattr(self._adapter, "connected", True))
+        return bool(self._connected and self._adapter.connected)
 
     async def prepare_topology(self) -> tuple[str, ...]:
         """Create or update the team's streams with these settings, then disconnect.

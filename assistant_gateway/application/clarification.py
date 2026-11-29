@@ -34,6 +34,7 @@ from assistant_gateway.application.request_context import (
 )
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_coordinator import (
+    MESSAGE_NOT_SENT_RECONNECTING_TEXT,
     GatewayResponseCoordinator,
 )
 from assistant_gateway.application.response_models import GatewayResponse
@@ -56,6 +57,7 @@ from custom_messages.contracts.task_v1 import (
     TaskStatus,
 )
 from custom_messages.enums import MessageMetaType, RequesterType
+from custom_transport.base import TransportReconnectingError
 
 
 # Shown after a refused answer when the next question is shown in its reply.
@@ -481,6 +483,27 @@ class GatewayClarificationApplication:
                     query_handler=None,
                     response_task_id=question.parent_task_id,
                 )
+        except TransportReconnectingError:
+            # The transport refused it before sending anything (the message
+            # server is reconnecting), so the question stays open and the
+            # person is told to answer again instead of getting no reply.
+            if published:
+                raise
+            self._questions.release_answer(question)
+            self._logger.warning(
+                "A person's answer was not sent while the message server is reconnecting. "
+                "event=gateway_question_answer_reconnecting task_query_id=%s correlation_id=%s session_key=%s",
+                task_query_id,
+                correlation_id,
+                session_key,
+            )
+            return not_sent(
+                self._local_responses.create(
+                    text=MESSAGE_NOT_SENT_RECONNECTING_TEXT,
+                    message_type=NOTE_MESSAGE_TYPE,
+                    conversation_id=question.conversation_id,
+                )
+            )
         except BaseException:
             # Channel acquisition and cancellation can both fail before the
             # transport sends anything. Neither consumes the person's answer.
