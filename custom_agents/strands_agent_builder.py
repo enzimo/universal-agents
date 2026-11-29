@@ -20,7 +20,6 @@ from custom_agents.runtime_paths import agent_layout
 from custom_agents.context_debug_dump import register_context_debug_model_observer
 from custom_agents.person_model_runtime import PersonModelHook
 from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
-from custom_agents.default_tools import builtin_tool_catalog
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
 from custom_agents.strands_parts import StrandsParts
 from custom_agents.task_steering_runtime import RuntimeSteeringPlugin
@@ -73,13 +72,21 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
     tool_sync = install_tool_sync(agent, model_tools, parts)
     parts.sync = tool_sync
     from custom_agents.access_runtime import runtime_access
-    from custom_agents.tool_loading import OnRequestToolHook, ToolLimitHook, loadable_tools_text
+    from custom_agents.tool_calling import CallToolHook
+    from custom_agents.tool_index import ToolIndexHook
+    from custom_agents.tool_loading import OnRequestToolHook, ToolLimitHook, group_target_resolver, loadable_tools_text
+    from custom_agents.tool_presentation import index_enabled
 
     # The groups that load on request, listed by name and purpose, cost
     # far less than their definitions in every call (custom_agents.tool_loading).
-    loadable_text = loadable_tools_text(agent, runtime_access(agent).catalog)
-    if loadable_text:
-        full_system_prompt = f"{full_system_prompt}\n\n{loadable_text}"
+    # With a tool index (agent.tool_presentation) the index lists every held
+    # tool not shown in full instead, kept current before each model call
+    # (custom_agents.tool_index).
+    tool_index_hook = ToolIndexHook(agent, parts) if index_enabled(agent) else None
+    if tool_index_hook is None:
+        loadable_text = loadable_tools_text(agent, runtime_access(agent).catalog)
+        if loadable_text:
+            full_system_prompt = f"{full_system_prompt}\n\n{loadable_text}"
     tool_result_offloader = TaskAwareToolResultOffloader(
         max_tokens_per_call=agent.max_tool_result_tokens_per_call,
         model=model,
@@ -119,7 +126,10 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         PersonModelHook(agent),
         ToolLimitHook(agent, parts),
         OnRequestToolHook(agent, parts),
+        CallToolHook(agent),
     ]
+    if tool_index_hook is not None:
+        agent_hooks.append(tool_index_hook)
     if "plugins" in agent_signature.parameters:
         agent_kwargs["plugins"] = list(agent.plugins or [])
     elif agent.plugins:
@@ -127,7 +137,9 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
 
     # Create Strands Agent. Record changes run first in each model
     # step, and a failed one skips the step's later calls
-    # (custom_agents.sdk.strands.changes_first).
+    # (custom_agents.sdk.strands.changes_first). Both the executor and
+    # CallToolHook share the same agent-aware group-id resolver.
+    resolve_group_name = group_target_resolver(agent)
     parts.agent = agent_class(
         system_prompt=full_system_prompt,
         tools=model_tools,
@@ -135,7 +147,10 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         conversation_manager=conversation_manager,
         callback_handler=None,
         hooks=agent_hooks,
-        tool_executor=ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
+        tool_executor=ChangesFirstToolExecutor(
+            lambda fn, args: runtime_access(agent).catalog.record_kind(fn, args),
+            resolve_name=resolve_group_name,
+        ),
         **agent_kwargs,
     )
     if agent._context_debug_dump_plugin is not None:

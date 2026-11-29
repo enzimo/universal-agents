@@ -420,37 +420,43 @@ class GatewayRuntimeApplication:
         schedule_id: str,
         *,
         paused_until: str,
-        session_key: str | None = None,
     ) -> bool:
+        """Pause one scheduled job as the instance's own person (for the operator's command line)."""
         return await self._schedules.pause(
             schedule_id,
             paused_until=paused_until,
-            session_key=session_key,
+            route=self._request_context.console_route(),
         )
 
     async def resume_scheduled_job(
         self,
         schedule_id: str,
-        *,
-        session_key: str | None = None,
     ) -> bool:
-        return await self._schedules.resume(schedule_id, session_key=session_key)
+        """Resume one scheduled job as the instance's own person (for the operator's command line)."""
+        return await self._schedules.resume(
+            schedule_id,
+            route=self._request_context.console_route(),
+        )
 
     async def disable_scheduled_job(
         self,
         schedule_id: str,
-        *,
-        session_key: str | None = None,
     ) -> bool:
-        return await self._schedules.disable(schedule_id, session_key=session_key)
+        """Disable one scheduled job as the instance's own person (for the operator's command line)."""
+        return await self._schedules.disable(
+            schedule_id,
+            route=self._request_context.console_route(),
+        )
 
     async def remove_scheduled_job(
         self,
         schedule_id: str,
-        *,
-        session_key: str | None = None,
     ) -> bool:
-        return await self._schedules.remove(schedule_id, session_key=session_key)
+        """Remove one scheduled job as the instance's own person (for the operator's command line)."""
+        return await self._schedules.remove(
+            schedule_id,
+            route=self._request_context.console_route(),
+        )
 
     def resolve_session(
         self,

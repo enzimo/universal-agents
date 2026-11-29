@@ -29,7 +29,6 @@ from access_control.caller_tokens import (
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal
-from access_control.identity import ISSUER_GATEWAY, ContextSigner, ContextVerifier, generate_signing_key
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     GrantV1,
@@ -40,6 +39,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from secure_tool_broker.access_gate import (
     REASON_ACCESS_DENIED,
+    REASON_COMMAND_LINE_REJECTED,
     REASON_IDENTITY_REJECTED,
     REASON_UNLISTED_HOST,
     BrokerAccessGate,
@@ -52,8 +52,6 @@ from tests.broker_access_support import (
     TEST_TEAM,
     agent_context,
     caller_headers,
-    context_signer,
-    context_verify_keys,
     gateway_headers,
     open_gate,
 )
@@ -102,11 +100,11 @@ def test_open_gate_allows_a_verified_agent_request() -> None:
 @pytest.mark.parametrize(
     ("change", "fragment"),
     [
-        (lambda c: c.pop("task_context"), "no signed context"),
+        (lambda c: c.pop("task_context"), "no authority token"),
         (lambda c: c.update(canonical_user_id="user-9"), "different person"),
         (lambda c: c.update(team_id="team-other"), "another team"),
         (lambda c: c.pop("agent_id"), "does not name the agent"),
-        (lambda c: c["task_context"]["context"].update(person_id="user-9"), "changed or forged"),
+        (lambda c: c["task_context"].update(person="p-9999999999999999999999"), "signature"),
     ],
 )
 def test_gate_refuses_unverified_identity(change, fragment) -> None:
@@ -120,14 +118,40 @@ def test_gate_refuses_unverified_identity(change, fragment) -> None:
 
 
 def test_gate_refuses_expired_and_foreign_key_contexts() -> None:
-    expired = context_signer().issue(
-        team_id=TEST_TEAM, person_id="user-1", now=datetime.now(timezone.utc) - timedelta(days=30)
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from custom_transport.protocol1.authority_tokens import root_task_token
+    from custom_transport.protocol1.host_keys import HostKeys
+    from custom_transport.protocol1.identity import HostIdentity
+    from tests.broker_access_support import broker_gateway_identity, broker_person_ref
+
+    gw = broker_gateway_identity()
+    now = datetime.now(timezone.utc)
+    # Token issued inside cert validity window, but already expired 10 minutes ago.
+    expired = root_task_token(
+        gw,
+        team=TEST_TEAM,
+        root_task_id="task-exp",
+        request_id="task_context_exp",
+        person_ref=broker_person_ref("user-1"),
+        issued=now - timedelta(minutes=30),
+        expires_at=now - timedelta(minutes=10),
     )
-    foreign = ContextSigner.from_value(ISSUER_GATEWAY, generate_signing_key(ISSUER_GATEWAY)[0]).issue(
-        team_id=TEST_TEAM, person_id="user-1"
+    # Token signed by a foreign key not matching the gateway certificate.
+    foreign_identity = HostIdentity(
+        HostKeys(gw.runtime, gw.keys.key_id, Ed25519PrivateKey.generate(), b"0" * 32),
+        gw.certificate,
     )
-    for signed, fragment in ((expired, "expired"), (foreign, "unknown key")):
-        context = {**agent_context(), "task_context": signed.model_dump(mode="json")}
+    foreign = root_task_token(
+        foreign_identity,
+        team=TEST_TEAM,
+        root_task_id="task-for",
+        request_id="task_context_for",
+        person_ref=broker_person_ref("user-1"),
+        issued=now,
+    )
+    for signed, fragment in ((expired, "not valid"), (foreign, "signature")):
+        context = {**agent_context(), "task_context": signed}
         result = gmail_search(open_gate(), context)
         assert not result.allowed and fragment in result.message
 
@@ -156,6 +180,8 @@ def test_unlisted_hosts_are_refused_in_both_modes() -> None:
 
 @pytest.fixture
 def enabled_gate(tmp_path):
+    from tests.broker_access_support import broker_authority_verifier
+
     store = AccessRepository(
         resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "access.db")}})
     )
@@ -164,7 +190,7 @@ def enabled_gate(tmp_path):
     service = AccessService(store=store, catalog=catalogs.current(), cedar=cedar, team_id=TEST_TEAM)
     gate = BrokerAccessGate(
         catalogs=catalogs,
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEST_TEAM,
         access=service,
     )
@@ -279,8 +305,17 @@ async def test_broker_runs_gog_with_the_checked_command_only(monkeypatch, tmp_pa
 def test_only_read_commands_run_under_gog_readonly() -> None:
     from secure_tool_broker.cli_passthrough import check_command_line
 
+    def open_decider(_target_id: str, *, is_file: bool, level: AccessLevel, consume: bool = True):
+        return None
+
     def argv(*args: str) -> list[str]:
-        return check_command_line("gog", list(args), instance_root=None, person_id=None).argv
+        return check_command_line(
+            "gog",
+            list(args),
+            instance_root=None,
+            person_id=None,
+            decide_folder=open_decider,
+        ).argv
 
     assert "--readonly" in argv("calendar", "events")
     assert "--readonly" not in argv("gmail", "send", "--to", "a@b.c", "--subject", "s")
@@ -357,12 +392,16 @@ def test_agents_in_a_scheduled_run_inherit_the_access_of_whom_they_work_for(tmp_
     hands on; the team lead keeps its own access for the person in every run."""
 
     from access_control.entities import schedule_subject
-    from access_control.identity import ISSUER_SCHEDULER, verify_keys_value
     from access_control.task_identity import ScheduleFacts, ScheduleRunLookup
     from custom_messages.contracts.access_v2 import DelegationMode
-    from tests.broker_access_support import _scheduler_key
+    from custom_transport.protocol1.authority_tokens import root_task_token
+    from tests.broker_access_support import (
+        broker_authority_verifier,
+        broker_gateway_identity,
+        broker_people_store,
+        broker_scheduler_identity,
+    )
 
-    scheduler_private, scheduler_public = _scheduler_key()
     store = AccessRepository(resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "access.db")}}))
     catalogs = CatalogSource(None)
     cedar = CedarAccessClient(binary=str(BINARY))
@@ -373,18 +412,28 @@ def test_agents_in_a_scheduled_run_inherit_the_access_of_whom_they_work_for(tmp_
         _user_schedule("morning", "TeamArchitect"),
         ScheduleFacts("heartbeat-launcher", True, "user-1", True, "heartbeat_launcher"),
     )
+    people = broker_people_store()
+    owner_rec = people.register(TEST_TEAM, "user-1", roles=("owner",))
     gate = BrokerAccessGate(
         catalogs=catalogs,
-        verifier=ContextVerifier.from_value(verify_keys_value([*json.loads(context_verify_keys()), scheduler_public])),
+        verifier=broker_authority_verifier(people=people),
         team_id=TEST_TEAM,
         access=service,
-        schedule_runs=ScheduleRunLookup(schedules, object()),
+        schedule_runs=ScheduleRunLookup(schedules, people),
     )
-    scheduler = ContextSigner.from_value(ISSUER_SCHEDULER, scheduler_private)
+    scheduler = broker_scheduler_identity()
 
-    def run_of(schedule_id: str, signer: ContextSigner = scheduler, agent_type: str = "GeneralAssistant") -> dict:
-        signed = signer.issue(team_id=TEST_TEAM, person_id="user-1", person_roles=("owner",), schedule_id=schedule_id)
-        return {**agent_context(roles=("owner",), named_agent_type=agent_type), "task_context": signed}
+    def run_of(schedule_id: str, issuer=scheduler, agent_type: str = "GeneralAssistant") -> dict:
+        token = root_task_token(
+            issuer,
+            team=TEST_TEAM,
+            root_task_id=f"task-{schedule_id}",
+            request_id=f"task_context_{schedule_id}",
+            person_ref=owner_rec.person_ref,
+            schedule_id=schedule_id if issuer is scheduler else None,
+            issued=datetime.now(timezone.utc),
+        )
+        return {**agent_context(roles=("owner",), named_agent_type=agent_type), "task_context": token}
 
     try:
         # The digest job's access: every agent in its runs uses it, and only there.
@@ -396,8 +445,8 @@ def test_agents_in_a_scheduled_run_inherit_the_access_of_whom_they_work_for(tmp_
         )
         assert gmail_search(gate, run_of("digest")).allowed
         assert not gmail_search(gate, run_of("triage")).allowed
-        # Only the scheduler says a task is a schedule's run; the gateway's word is ignored.
-        assert not gmail_search(gate, run_of("digest", context_signer())).allowed
+        # Only the scheduler says a task is a schedule's run; a gateway token cannot carry a schedule_id.
+        assert not gmail_search(gate, run_of("digest", broker_gateway_identity())).allowed
         assert not gmail_search(gate, agent_context(roles=("owner",))).allowed
 
         # The team lead's lasting access for the person, which it may hand on.
@@ -443,6 +492,7 @@ def test_a_process_that_cannot_read_schedules_reads_a_run_as_a_job_run(caplog) -
 def test_the_broker_treats_built_in_maintenance_agents_as_system_agents(tmp_path) -> None:
     from access_control.entities import AGENT_ROLE_SYSTEM, AGENT_ROLE_WORKER
     from secure_tool_broker.access_gate import build_broker_access_gate
+    from tests.broker_access_support import broker_trust_store
 
     gate = build_broker_access_gate(
         instance_root=None,
@@ -450,7 +500,7 @@ def test_the_broker_treats_built_in_maintenance_agents_as_system_agents(tmp_path
         authorization_enabled=True,
         storage_settings=resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "access.db")}}),
         cedar_binary=str(BINARY),
-        verify_keys=context_verify_keys(),
+        trust=broker_trust_store(),
     )
     try:
         assert gate.access is not None
@@ -486,7 +536,10 @@ tools:
 
 
 @pytest.fixture
-def gated_world(tmp_path: Path):
+def gated_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from tests.broker_access_support import broker_authority_verifier
+
+    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "credential_catalog.db"))
     tools = tmp_path / "instance" / "control" / "access" / "tools"
     tools.mkdir(parents=True)
     (tools / "gated.yaml").write_text(GATED_TOOLS_YAML, encoding="utf-8")
@@ -495,7 +548,7 @@ def gated_world(tmp_path: Path):
     )
     gate = BrokerAccessGate(
         catalogs=CatalogSource(tmp_path / "instance"),
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEST_TEAM,
         access=None,
         links=store,
@@ -514,7 +567,26 @@ def _make_link(
     injections: tuple,
 ):
     from custom_messages.contracts.access_v2 import AccountLinkV1, LinkOwnerKind, LinkPurpose
+    from secure_tool_broker.credential_catalog import CatalogCredential
+    from secure_tool_broker.credential_catalog_store import (
+        CredentialCatalogStore,
+        CredentialOwnerScope,
+        resolve_catalog_db_path,
+    )
 
+    credential_key = f"key_{link_id}"
+    scope = (
+        CredentialOwnerScope.team(owner_id)
+        if LinkOwnerKind(owner_kind) is LinkOwnerKind.TEAM
+        else CredentialOwnerScope.user(owner_id)
+    )
+    CredentialCatalogStore(resolve_catalog_db_path()).put_credential(
+        scope,
+        credential_key,
+        CatalogCredential(display_name=credential_key, purpose="test link").model_dump(
+            mode="json", exclude_none=True
+        ),
+    )
     return store.create_link(
         AccountLinkV1(
             link_id=link_id,
@@ -523,7 +595,7 @@ def _make_link(
             owner_kind=LinkOwnerKind(owner_kind),
             owner_id=owner_id,
             purpose=LinkPurpose(purpose),
-            credential_key=f"key_{link_id}",
+            credential_key=credential_key,
             injections=injections,
             created_by=SubjectRefV1(kind=SubjectKind.USER, id="user-1"),
             created_at_utc=datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc),
@@ -677,14 +749,16 @@ def test_outdated_account_links_refuse_without_falling_back_and_gate_ignores_acc
 
 
 def test_sign_in_tool_skips_outdated_team_fallback_link_instead_of_blocking_sign_in(
-    tmp_path: Path, caplog
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
     import logging
     from access_catalog.catalog import CatalogSource, ToolCatalog
     from access_control.account_sharing import TeamAccountSharing
-    from access_control.identity import ContextVerifier
     from custom_messages.contracts.access_v2 import AccountSharing, CredentialInjectionV1, InjectionPlacement
     from secure_tool_broker.access_gate import BrokerAccessGate
+    from tests.broker_access_support import broker_authority_verifier
+
+    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "credential_catalog.db"))
 
     store = AccessRepository(
         resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "access.db")}})
@@ -711,7 +785,7 @@ def test_sign_in_tool_skips_outdated_team_fallback_link_instead_of_blocking_sign
 
     gate = BrokerAccessGate(
         catalogs=_StaticCatalogs(),  # type: ignore[arg-type]
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEST_TEAM,
         access=None,
         links=store,
@@ -746,3 +820,177 @@ def test_sign_in_tool_skips_outdated_team_fallback_link_instead_of_blocking_sign
     )
     allowed = gate.check(MANAGER, resolution, agent_context("user-1"))
     assert allowed.allowed and allowed.account_link == matching
+
+
+@needs_cedar
+def test_gh_api_access_gate_enforces_read_full_and_refuses_unparsed_commands(enabled_gate) -> None:
+    gate, service = enabled_gate
+    owner_context = agent_context(roles=("owner",))
+
+    service.grant_by_person(OWNER, grant(AGENT_TYPE, "cli:github", AccessLevel.READ))
+
+    def check(target_gate: BrokerAccessGate, argv: list[str]):
+        return target_gate.check_broker_action(MANAGER, "github", "gh.exec", {"argv": argv}, owner_context)
+
+    for read_argv in (
+        ["api", "repos/o/r"],
+        ["api", "repos/o/r", "--jq", ".name"],
+        ["api", "repos/o/r", "-H", "Accept: application/vnd.github+json"],
+        ["api", "repos/o/r", "--paginate"],
+        ["api", "-X", "GET", "search/issues", "-f", "q=repo:o/r is:open"],
+    ):
+        allowed = check(gate, read_argv)
+        assert allowed.allowed, (read_argv, allowed.message)
+        assert allowed.resolution is not None and allowed.resolution.level is AccessLevel.READ
+
+    for full_only_argv in (
+        ["api", "repos/o/r/issues", "--template", "--method=GET", "-f", "title=x"],
+        ["api", "repos/o/r/issues", "--jq", "--method=GET", "-f", "title=x"],
+        ["api", "repos/o/r", "-X", "GET", "--input", "-"],
+        ["api", "repos/o/r", "-X", "HEAD", "-f", "a=b"],
+        ["api", "graphql", "-X", "GET"],
+        ["api", "//graphql?query=x", "-X", "GET"],
+        ["api", "graphql", "-f", "query=mutation{x}"],
+    ):
+        denied = check(gate, full_only_argv)
+        assert not denied.allowed, full_only_argv
+        assert denied.reason_code == REASON_ACCESS_DENIED, full_only_argv
+        assert denied.resolution is not None and denied.resolution.level is AccessLevel.FULL
+
+    rejected_argvs = (
+        ["api", "repos/o/r", "-X", "GET", "-X", "DELETE"],
+        ["api", "repos/o/r", "--method=GET", "--method=DELETE"],
+        ["api", "graphql", "-X", "GET", "-X", "POST", "-f", "query=mutation{x}"],
+        ["api", "repos/o/r", "--method=", "-f", "title=x"],
+        ["api", "repos/o/r", "--unknown-flag"],
+    )
+    for rejected_argv in rejected_argvs:
+        refused = check(gate, rejected_argv)
+        assert not refused.allowed, rejected_argv
+        assert refused.reason_code == REASON_COMMAND_LINE_REJECTED, rejected_argv
+        assert refused.message and refused.next_step == ""
+
+    # Even a full holder and an open gate (authorization off) refuse unparsed command lines.
+    service.grant_by_person(OWNER, grant(AGENT_TYPE, "cli:github", AccessLevel.FULL))
+    unrestricted = open_gate()
+    for target_gate in (gate, unrestricted):
+        for rejected_argv in rejected_argvs:
+            refused = check(target_gate, rejected_argv)
+            assert not refused.allowed, rejected_argv
+            assert refused.reason_code == REASON_COMMAND_LINE_REJECTED, rejected_argv
+            assert refused.message and refused.next_step == ""
+
+
+@needs_cedar
+@pytest.mark.asyncio
+async def test_broker_http_refuses_unparsed_gh_api_without_running_subprocess(
+    monkeypatch, enabled_gate
+) -> None:
+    gate, service_access = enabled_gate
+    service_access.grant_by_person(OWNER, grant(AGENT_TYPE, "cli:github", AccessLevel.FULL))
+
+    def fake_run(_command, **_kwargs):
+        raise AssertionError("refused gh api command must not invoke subprocess")
+
+    monkeypatch.setattr("secure_tool_broker.executors.shutil.which", lambda _name: "/usr/local/bin/gh")
+    monkeypatch.setattr("secure_tool_broker.executors.subprocess.run", fake_run)
+
+    refused_lines = (
+        (["api", "repos/o/r", "-X", "GET", "-X", "DELETE"], "only be specified once"),
+        # An endpoint address urlsplit cannot read is refused, not answered with HTTP 500.
+        (["api", "http://[x]/repos/o/r"], "not a valid address"),
+    )
+    for target_gate in (gate, open_gate()):
+        broker = SecureToolBrokerService(token=BROKER_ROOT, access_gate=target_gate)
+        for argv, reason in refused_lines:
+            body = {
+                "provider": "github",
+                "action": "gh.exec",
+                "params": {"argv": argv},
+                "reason": "probe a refused gh api line",
+                "context": agent_context(roles=("owner",), task_id="task-1"),
+            }
+            async with TestClient(TestServer(broker.build_app())) as client:
+                response = await client.post("/v1/tools/github", headers=caller_headers(), json=body)
+                payload = json.loads(await response.text())
+            assert response.status == 403, argv
+            assert payload["reason_code"] == REASON_COMMAND_LINE_REJECTED, argv
+            assert reason in payload["error"], argv
+            assert "next_step" not in payload, argv
+
+
+def test_gate_refuses_unparsable_gog_lines_before_the_access_decision(enabled_gate) -> None:
+    gate, _service = enabled_gate
+    context = agent_context(roles=("owner",))
+    argv = ["gmail", "-abc"]  # a combined short flag the command-table parser refuses
+
+    for target_gate in (gate, open_gate()):
+        refused = target_gate.check_broker_action(MANAGER, "google", "gog.exec", {"argv": argv}, context)
+        assert not refused.allowed
+        assert refused.reason_code == REASON_COMMAND_LINE_REJECTED
+        assert "combined short flags" in refused.message and refused.next_step == ""
+
+
+def test_installed_cli_command_named_unparsed_is_not_mistaken_for_a_parse_failure(tmp_path) -> None:
+    from access_catalog.catalog import UNPARSED_COMMAND_OPERATION
+    from access_catalog.instance_tools import write_instance_tool
+    from custom_messages.contracts.access_v2 import ClassificationSource, ProposedCliToolV1
+    from custom_messages.contracts.cli_tool_v1 import InstalledCliV1
+
+    write_instance_tool(
+        tmp_path,
+        ProposedCliToolV1(
+            tool_id="cli:demo",
+            display_name="Demo CLI",
+            installed_cli=InstalledCliV1(
+                binary_path="team/tools/demo/demo", sha256="a" * 64, commands={"unparsed": "read"}
+            ),
+        ),
+    )
+    gate = open_gate(instance_root=tmp_path)
+    context = agent_context(roles=("owner",))
+
+    listed = gate.check_broker_action(MANAGER, "demo", "exec", {"argv": ["unparsed"]}, context)
+    assert listed.resolution is not None
+    assert listed.resolution.operation == UNPARSED_COMMAND_OPERATION
+    assert not listed.resolution.command_line_rejected
+    assert listed.resolution.source is ClassificationSource.TRUSTED
+    assert listed.resolution.level is AccessLevel.READ
+    assert listed.allowed, (listed.reason_code, listed.message)
+
+    # A line the parser refuses on the same CLI is flagged and refused.
+    broken = gate.check_broker_action(MANAGER, "demo", "exec", {"argv": ["unparsed", "--"]}, context)
+    assert broken.resolution is not None and broken.resolution.operation == UNPARSED_COMMAND_OPERATION
+    assert broken.resolution.command_line_rejected
+    assert not broken.allowed and broken.reason_code == REASON_COMMAND_LINE_REJECTED
+
+
+def test_bare_unparsed_command_group_is_decided_not_refused_as_a_parse_failure(tmp_path) -> None:
+    from access_catalog.catalog import UNPARSED_COMMAND_OPERATION
+    from access_catalog.instance_tools import write_instance_tool
+    from custom_messages.contracts.access_v2 import ClassificationSource, ProposedCliToolV1
+    from custom_messages.contracts.cli_tool_v1 import InstalledCliV1
+
+    write_instance_tool(
+        tmp_path,
+        ProposedCliToolV1(
+            tool_id="cli:demo",
+            display_name="Demo CLI",
+            installed_cli=InstalledCliV1(
+                binary_path="team/tools/demo/demo", sha256="a" * 64, commands={"unparsed.list": "read"}
+            ),
+        ),
+    )
+    gate = open_gate(instance_root=tmp_path)
+    context = agent_context(roles=("owner",))
+
+    # "unparsed" is only a group here: the bare word parses, is not listed and
+    # needs full, but it is not a parse failure, so the gate does not refuse it.
+    group = gate.check_broker_action(MANAGER, "demo", "exec", {"argv": ["unparsed"]}, context)
+    assert group.resolution is not None
+    assert group.resolution.operation == UNPARSED_COMMAND_OPERATION
+    assert not group.resolution.command_line_rejected
+    assert group.resolution.source is ClassificationSource.UNREVIEWED
+    assert group.resolution.level is AccessLevel.FULL
+    assert group.reason_code != REASON_COMMAND_LINE_REJECTED
+    assert group.allowed, (group.reason_code, group.message)

@@ -29,7 +29,12 @@ from custom_agents import access_runtime
 from custom_messages.contracts.access_v2 import AccessRequestV1, AccessReviewChoice, ChangeApprovalMode
 from custom_tools.providers.changes import apply_change
 from tests.task_work_support import bind_task, set_agent_ref
-from tests.broker_access_support import context_signer, context_verify_keys, forget_task_context_keys
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_scheduler_token,
+    signed_task_token,
+    use_broker_authority_verifier,
+)
 from tests.tool_result_support import tool_json
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,10 +45,14 @@ OWNER_ROLES = ("owner",)
 
 
 def use_signed_contexts(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Trust the test gateway key and forget identity/access caches from earlier tests."""
+    """Trust the test protocol 1 authority and bind an in-process ``svc.team`` host for ``schedules.install``."""
 
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
+    from custom_agents import agent_requests
+    from tests.scheduled_run_support import FakeSchedulerHost
+
     forget_task_context_keys()
+    use_broker_authority_verifier()
+    monkeypatch.setattr(agent_requests, "_PROCESS_HOST", FakeSchedulerHost())
 
 
 def authorization_config(enabled: bool) -> dict[str, Any]:
@@ -52,10 +61,15 @@ def authorization_config(enabled: bool) -> dict[str, Any]:
     return {"enabled": False}
 
 
-def agreement() -> ChangeApproval:
+def agreement(plan_digest: str | None = None) -> ChangeApproval:
     """What apply_change passes to a service with authorization off and confirmed=true."""
 
-    return ChangeApproval(ChangeApprovalMode.AGREEMENT, "agreement", datetime.now(timezone.utc))
+    return ChangeApproval(
+        ChangeApprovalMode.AGREEMENT,
+        "agreement",
+        datetime.now(timezone.utc),
+        plan_digest=plan_digest,
+    )
 
 
 class SignedTaskManager:
@@ -88,7 +102,10 @@ class SignedTaskManager:
         self.storage_settings = storage_settings
         self.current_task_id = task_id
         self.person_id = person_id
-        signed = context_signer().issue(team_id=team_id, person_id=person_id, person_roles=roles)
+        if person_id is not None:
+            signed = signed_task_token(person_id, team_id=team_id, roles=roles, root_task_id=task_id)
+        else:
+            signed = signed_scheduler_token(None, team_id=team_id, root_task_id=task_id, schedule_id=f"sched_{task_id}")
         # canonical_user_id locates the person's task folders (workspace scope).
         self.meta = SimpleNamespace(
             gateway_context=SimpleNamespace(task_context=signed, canonical_user_id=person_id),
@@ -108,9 +125,11 @@ def change_agent(
     *,
     authorization_enabled: bool,
     is_team_lead: bool = True,
+    person_id: str | None = None,
+    roles: tuple[str, ...] = OWNER_ROLES,
     **extra: Any,
 ) -> SimpleNamespace:
-    """TeamArchitect (or a CodeWritingAgent) working for the instance owner."""
+    """TeamArchitect (or a CodeWritingAgent) working for one signed person."""
 
     agent_type = "TeamArchitect" if is_team_lead else "CodeWritingAgent"
     team_id = config.gateway.team_id
@@ -128,8 +147,9 @@ def change_agent(
         workspace_dir=str(config.workspace_path),
         task_manager=SignedTaskManager(
             team_id=team_id,
-            person_id=config.user.canonical_user_id,
+            person_id=person_id or config.user.canonical_user_id,
             storage_settings=config.manager_storage_settings,
+            roles=roles,
         ),
         **extra,
     )

@@ -39,6 +39,7 @@ import logging
 import os
 import platform
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -65,6 +66,9 @@ REASON_CODE_SANDBOX_UNAVAILABLE = "code_sandbox_unavailable"
 CODE_SANDBOX_UNCONFINED = "unconfined"
 # Landlock can limit TCP from this ABI on (code_sandbox_exec.NETWORK_ABI).
 NETWORK_LANDLOCK_ABI = 4
+# Mirrored from code_sandbox_exec so the runtime can recognize an exec-time symlink refusal.
+SANDBOX_FAILURE_EXIT_CODE = 126
+SANDBOX_LINK_REFUSAL_PREFIX = "code sandbox: refusing path with symbolic link: "
 
 # Operating-system locations code needs to run programs. None of these hold
 # Universal Agents secrets. /proc is readable, but Landlock denies access to
@@ -106,6 +110,7 @@ _SUPPORTED_MACHINES = {"x86_64", "amd64", "aarch64", "arm64"}
 _HELPER_NAME = "code_sandbox_exec"
 
 _status_logged = False
+_socket_block_cache: bool | None = None
 _status_lock = threading.Lock()
 
 
@@ -131,6 +136,7 @@ class SandboxedCommand:
     env: dict[str, str]
     sandbox: str
     scratch_dir: str | None = None
+    policy_paths: frozenset[str] = frozenset()
 
 
 def configured_mode(env: Mapping[str, str] | None = None) -> str:
@@ -164,6 +170,61 @@ def landlock_abi() -> int:
         ctypes.c_uint32(_LANDLOCK_CREATE_RULESET_VERSION),
     )
     return abi if abi > 0 else 0
+
+
+def socket_block_available() -> bool:
+    """Whether this host can apply the seccomp-bpf socket filter (blocking UDP, TCP, and other sockets).
+
+    Runs ``code_sandbox_exec.py --check-socket-block`` once per process so the
+    check works safely in multithreaded runtimes and proves the real filter
+    installs and rejects ``socket(AF_INET, SOCK_DGRAM)`` with ``EPERM``.
+    """
+
+    global _socket_block_cache
+    with _status_lock:
+        if _socket_block_cache is not None:
+            return _socket_block_cache
+    if sys.platform != "linux" or platform.machine().lower() not in _SUPPORTED_MACHINES:
+        available = False
+    else:
+        try:
+            helper = _helper_path()
+            completed = subprocess.run(
+                [sys.executable, "-I", "-S", str(helper), "--check-socket-block"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            available = completed.returncode == 0
+        except (CodeSandboxUnavailable, OSError, subprocess.SubprocessError):
+            available = False
+    with _status_lock:
+        _socket_block_cache = available
+    return available
+
+
+def tool_script_sandbox_refusal(env: Mapping[str, str] | None = None) -> str | None:
+    """Why the sandbox cannot isolate a tool script here, or None when Landlock and seccomp socket blocking hold."""
+
+    status = code_sandbox_status(env)
+    if status.mode != CODE_SANDBOX_REQUIRED:
+        return (
+            "Tool scripts need the code sandbox, and the operator turned it off "
+            "(security_layer.code_execution.sandbox). Call the tools directly instead."
+        )
+    if not status.available or status.landlock_abi < NETWORK_LANDLOCK_ABI:
+        return (
+            "Tool scripts need a sandbox that also closes the network (Landlock ABI "
+            f"{NETWORK_LANDLOCK_ABI}, Linux 6.7 or later); this system has ABI {status.landlock_abi}. "
+            "Call the tools directly instead."
+        )
+    if not socket_block_available():
+        return (
+            "Tool scripts need a seccomp socket filter so scripts cannot open UDP or other "
+            "network sockets; this system cannot apply it. Call the tools directly instead."
+        )
+    return None
 
 
 def code_sandbox_status(env: Mapping[str, str] | None = None) -> CodeSandboxStatus:
@@ -315,6 +376,31 @@ def _without_protected_parents(
     return kept
 
 
+def _without_symlink_paths(paths: Sequence[str], *, kind: str) -> list[str]:
+    """Keep planned absolute paths that do not traverse a symbolic link; drop and warn otherwise.
+
+    Keeping the planned path (rather than resolving a link to its target) ensures that
+    if a link appears after ``sandbox_policy``, ``code_sandbox_exec.py`` still walks the
+    planned path with ``O_NOFOLLOW`` and refuses to start the command.
+    """
+
+    kept: list[str] = []
+    for raw in dict.fromkeys(paths):
+        normalized = os.path.normpath(raw)
+        resolved = os.path.realpath(raw)
+        if not os.path.isabs(raw) or ".." in Path(raw).parts or resolved != normalized:
+            logger.warning(
+                "Not granting a sandbox path that traverses a symbolic link. "
+                "event=code_sandbox_path_skipped kind=%s path=%s resolved=%s",
+                kind,
+                normalized,
+                resolved,
+            )
+            continue
+        kept.append(normalized)
+    return kept
+
+
 def sandbox_policy(
     *,
     task_roots: Sequence[str],
@@ -323,6 +409,7 @@ def sandbox_policy(
     read_only_roots: Sequence[str] = (),
     granted_read_roots: Sequence[str] = (),
     network: bool = False,
+    block_sockets: bool = False,
 ) -> dict[str, Any]:
     """Paths granted to one sandboxed command, and whether it may use the network.
 
@@ -334,30 +421,45 @@ def sandbox_policy(
     ``granted_read_roots`` are the folders the agent and its person may only
     read; they may hold a writable granted folder (read on ``data/reports``,
     write on ``data/reports/2026``), so only the instance's own protected
-    locations are checked for them, not the task's folders.
+    locations are checked for them, not the task's folders. Both ``task_roots``
+    and ``granted_read_roots`` are checked independently for symbolic links and
+    instance-private locations before they reach the Landlock launcher.
     """
 
-    roots = [os.path.realpath(root) for root in task_roots]
-    protected = _protected_roots(env, roots)
     instance_protected = _protected_roots(env, [])
-    granted_read = [os.path.realpath(root) for root in granted_read_roots]
     layout = _instance_layout(env)
+    roots = _without_protected_parents(
+        _without_symlink_paths(task_roots, kind="task_link"),
+        instance_protected,
+        kind="task",
+        layout=layout,
+    )
+    protected = _protected_roots(env, roots)
+    granted_read = _without_protected_parents(
+        _without_symlink_paths(granted_read_roots, kind="granted_read_link"),
+        instance_protected,
+        kind="granted_read",
+        layout=layout,
+    )
     interpreter = sorted({os.path.realpath(p) for p in (sys.base_prefix, sys.prefix, sys.exec_prefix)})
-    read = list(SYSTEM_READ_PATHS) + interpreter + _search_path_dirs(env)
+    system_read = [os.path.realpath(path) for path in SYSTEM_READ_PATHS]
+    read = system_read + interpreter + _search_path_dirs(env)
     read += _configured_paths(env, ENV_CODE_SANDBOX_EXTRA_READ_PATHS)
     write = [os.path.realpath(scratch_dir)] + _configured_paths(env, ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS)
     skills = [os.path.realpath(root) for root in read_only_roots]
+    device = list(dict.fromkeys(os.path.realpath(path) for path in DEVICE_PATHS))
     return {
         # Skill folders sit inside the instance, so they skip the instance-private
         # check applied to operator paths, but never a protected-parent check.
         "read": _without_protected_parents(read, protected, kind="read", layout=layout)
         + _without_protected_parents(skills, protected, kind="skill")
-        + _without_protected_parents(granted_read, instance_protected, kind="granted_read"),
+        + granted_read,
         # The task's folders are granted; only their parents are protected.
         "write": roots
         + _without_protected_parents(write, protected, kind="write", layout=layout),
-        "device": list(DEVICE_PATHS),
+        "device": device,
         "network": bool(network),
+        **({"block_sockets": True} if block_sockets else {}),
     }
 
 
@@ -405,6 +507,7 @@ def prepare_sandboxed_command(
     granted_read_roots: Sequence[str] = (),
     unconfined: bool = False,
     scratch_dir: str | None = None,
+    block_sockets: bool = False,
 ) -> SandboxedCommand:
     """Wrap one command in the sandbox, or return it unchanged when disabled.
 
@@ -439,6 +542,11 @@ def prepare_sandboxed_command(
             "internet access for this work, so code cannot run here: tell the person, who can lift "
             "the block, or ask the operator to run a newer kernel."
         )
+    if block_sockets and not socket_block_available():
+        raise CodeSandboxUnavailable(
+            "This system cannot apply the seccomp socket filter needed to block UDP and other "
+            "non-local sockets."
+        )
     helper = _helper_path()
     owned = scratch_dir is None
     scratch_dir = tempfile.mkdtemp(prefix="ua-code-sandbox-") if scratch_dir is None else scratch_dir
@@ -451,6 +559,7 @@ def prepare_sandboxed_command(
             read_only_roots=read_only_roots,
             granted_read_roots=granted_read_roots,
             network=network,
+            block_sockets=block_sockets,
         )
         child_env, dropped = _without_ungranted_path_variables(env, policy)
         if dropped:
@@ -473,11 +582,16 @@ def prepare_sandboxed_command(
         if owned:
             shutil.rmtree(scratch_dir, ignore_errors=True)
         raise
+    policy_paths = frozenset(
+        path.replace("\r", "\\r").replace("\n", "\\n")
+        for path in (*policy["read"], *policy["write"], *policy["device"])
+    )
     return SandboxedCommand(
         argv=wrapped,
         env=child_env,
         sandbox=CODE_SANDBOX_KIND_LANDLOCK,
         scratch_dir=scratch_dir if owned else None,
+        policy_paths=policy_paths,
     )
 
 
@@ -486,6 +600,26 @@ def release_sandboxed_command(command: SandboxedCommand) -> None:
 
     if command.scratch_dir:
         shutil.rmtree(command.scratch_dir, ignore_errors=True)
+
+
+def sandbox_link_refusal_path(command: SandboxedCommand, exit_code: int, stderr: str) -> str | None:
+    """Return a policy rule path reported as a symbolic link refusal on exit 126, or None.
+
+    Only paths that were actually handed to the Landlock launcher in ``command.policy_paths``
+    are accepted, so arbitrary text written to stderr by the command cannot inject log entries
+    or trigger a false refusal note for an unmounted path.
+    """
+
+    if command.sandbox != CODE_SANDBOX_KIND_LANDLOCK or exit_code != SANDBOX_FAILURE_EXIT_CODE:
+        return None
+    if not command.policy_paths:
+        return None
+    for line in stderr.split("\n"):
+        if line.startswith(SANDBOX_LINK_REFUSAL_PREFIX):
+            candidate = line[len(SANDBOX_LINK_REFUSAL_PREFIX) :]
+            if candidate in command.policy_paths:
+                return candidate
+    return None
 
 
 def sandbox_denial_note(command: SandboxedCommand, stderr: str) -> str | None:
@@ -521,6 +655,8 @@ __all__ = [
     "ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS",
     "ENV_CODE_SANDBOX_MODE",
     "REASON_CODE_SANDBOX_UNAVAILABLE",
+    "SANDBOX_FAILURE_EXIT_CODE",
+    "SANDBOX_LINK_REFUSAL_PREFIX",
     "SandboxedCommand",
     "code_sandbox_status",
     "configured_mode",
@@ -529,5 +665,8 @@ __all__ = [
     "prepare_sandboxed_command",
     "release_sandboxed_command",
     "sandbox_denial_note",
+    "sandbox_link_refusal_path",
     "sandbox_policy",
+    "socket_block_available",
+    "tool_script_sandbox_refusal",
 ]

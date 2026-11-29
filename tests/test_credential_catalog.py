@@ -849,7 +849,7 @@ async def test_credential_submission_accepted_before_expiry_cannot_be_expired(
     loop = asyncio.get_running_loop()
     release_operation = Event()
 
-    def fake_collect(request_payload, submitted_fields, *, context, scope):
+    def fake_collect(request_payload, submitted_fields, *, context, scope, **_kwargs):
         assert request_payload["credential_key"] == "smith_bank_login"
         assert submitted_fields == {
             "username": "smith-user",
@@ -986,7 +986,7 @@ async def test_credential_deletion_session_requires_confirmation_before_delete(
 ) -> None:
     deleted: list[dict[str, object]] = []
 
-    def fake_delete(request_payload, *, context, scope):
+    def fake_delete(request_payload, *, context, scope, **_kwargs):
         assert context.canonical_user_id == TEST_CANONICAL_USER_ID
         assert context.principal_type == "user"
         assert scope == CredentialOwnerScope.user(TEST_CANONICAL_USER_ID)
@@ -1074,7 +1074,7 @@ async def test_credential_deletion_accepted_before_expiry_cannot_be_expired(
     loop = asyncio.get_running_loop()
     release_operation = Event()
 
-    def fake_delete(request_payload, *, context, scope):
+    def fake_delete(request_payload, *, context, scope, **_kwargs):
         loop.call_soon_threadsafe(operation_started.set)
         release_operation.wait()
         return ToolResult(
@@ -1135,12 +1135,13 @@ async def test_credential_deletion_accepted_before_expiry_cannot_be_expired(
     assert completed_payload["used"] is True
 
 
-def test_resolve_secret_field_source_failover_env_file_then_credential_sources(
+def test_resolve_secret_field_source_failover_skips_legacy_env_to_credential_sources(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     file_secret = tmp_path / "password.txt"
     file_secret.write_text("from-file\n", encoding="utf-8")
+    monkeypatch.setenv("EXAMPLE_PASSWORD_FILE", str(file_secret))
     catalog = CredentialCatalog(
         credentials={
             "example": CatalogCredential(
@@ -1177,16 +1178,6 @@ def test_resolve_secret_field_source_failover_env_file_then_credential_sources(
         }
     )
 
-    resolved = credential_catalog.resolve_secret_field(
-        "example",
-        "password",
-        catalog=catalog,
-        env={"EXAMPLE_PASSWORD_FILE": str(file_secret)}, scope=TEST_OWNER_SCOPE,
-    )
-    assert not isinstance(resolved, ToolResult)
-    assert resolved.value == "from-file"
-    assert resolved.source == "env"
-
     calls: list[str] = []
 
     class FakeSource:
@@ -1205,7 +1196,7 @@ def test_resolve_secret_field_source_failover_env_file_then_credential_sources(
         lambda provider: FakeSource(provider),
     )
     resolved = credential_catalog.resolve_secret_field(
-        "example", "password", catalog=catalog, env={}, scope=TEST_OWNER_SCOPE
+        "example", "password", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
 
     assert not isinstance(resolved, ToolResult)
@@ -1232,7 +1223,7 @@ def test_resolve_secret_field_source_failover_env_file_then_credential_sources(
         lambda provider: KeepassFallbackSource(provider),
     )
     resolved = credential_catalog.resolve_secret_field(
-        "example", "password", catalog=catalog, env={}, scope=TEST_OWNER_SCOPE
+        "example", "password", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
 
     assert not isinstance(resolved, ToolResult)
@@ -1241,7 +1232,7 @@ def test_resolve_secret_field_source_failover_env_file_then_credential_sources(
     assert calls == ["bitwarden", "vault", "onepassword", "keepass"]
 
 
-def test_resolve_secret_field_prefers_team_env_over_process_env(
+def test_resolve_secret_field_refuses_legacy_env_and_ignores_team_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1255,7 +1246,7 @@ def test_resolve_secret_field_prefers_team_env_over_process_env(
         credentials={
             "example": CatalogCredential(
                 display_name="Example",
-                purpose="Testing team env priority.",
+                purpose="Testing legacy env refusal.",
                 fields={
                     "password": CatalogCredentialField(
                         kind="password",
@@ -1273,12 +1264,11 @@ def test_resolve_secret_field_prefers_team_env_over_process_env(
         "example", "password", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
 
-    assert not isinstance(resolved, ToolResult)
-    assert resolved.value == "from-team-file"
-    assert resolved.source == "env"
-    assert (
-        team_env.read_text(encoding="utf-8") == f"EXAMPLE_PASSWORD_FILE={file_secret}\n"
-    )
+    assert isinstance(resolved, ToolResult)
+    assert resolved.status == "error"
+    assert resolved.content["error_code"] == "credential_env_source_removed"
+    assert "from-team-file" not in json.dumps(resolved.content)
+    assert "from-process-env" not in json.dumps(resolved.content)
 
 
 def test_resolved_secret_cache_uses_sliding_ttl(
@@ -1323,28 +1313,28 @@ def test_resolved_secret_cache_uses_sliding_ttl(
     )
 
     first = credential_catalog.resolve_secret_field(
-        "example", "api_token", catalog=catalog, env={}, scope=TEST_OWNER_SCOPE
+        "example", "api_token", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
     assert not isinstance(first, ToolResult)
     assert calls == 1
 
     now[0] = 105.0
     second = credential_catalog.resolve_secret_field(
-        "example", "api_token", catalog=catalog, env={}, scope=TEST_OWNER_SCOPE
+        "example", "api_token", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
     assert not isinstance(second, ToolResult)
     assert calls == 1
 
     now[0] = 112.0
     third = credential_catalog.resolve_secret_field(
-        "example", "api_token", catalog=catalog, env={}, scope=TEST_OWNER_SCOPE
+        "example", "api_token", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
     assert not isinstance(third, ToolResult)
     assert calls == 1
 
     now[0] = 123.0
     fourth = credential_catalog.resolve_secret_field(
-        "example", "api_token", catalog=catalog, env={}, scope=TEST_OWNER_SCOPE
+        "example", "api_token", catalog=catalog, scope=TEST_OWNER_SCOPE
     )
     assert not isinstance(fourth, ToolResult)
     assert calls == 2
@@ -1401,19 +1391,25 @@ def _env(name: str, field: str = "api_token") -> CredentialInjectionV1:
     return CredentialInjectionV1(placement=InjectionPlacement.ENV, name=name, field=field)
 
 
+@pytest.fixture
+def sealbox_store(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    from tests.broker_web_support import fake_sealbox
+
+    return fake_sealbox(monkeypatch)
+
+
 def _save_linked_credential(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    sealbox_store: dict[str, str],
     *,
     scope: CredentialOwnerScope = TEST_OWNER_SCOPE,
-    token_env: str = "EXAMPLE_API_TOKEN",
     token: str = "LINKED-TOKEN-SECRET",
     credential_key: str = "example_api",
 ) -> None:
-    """Save a credential with a secret token (read from an env source) and a
+    """Save a credential with a secret token (in fake Sealbox) and a
     visible username, in the file-backed catalog of ``scope``."""
 
-    monkeypatch.setenv(token_env, token)
+    item_id = f"{scope.scope_kind}-{scope.owner_id}-{credential_key}"
+    sealbox_store[f"{item_id}:api_token"] = token
     credential_catalog.save_catalog(
         CredentialCatalog(
             credentials={
@@ -1424,7 +1420,9 @@ def _save_linked_credential(
                         "api_token": CatalogCredentialField(
                             kind="token",
                             visibility="secret",
-                            resolution_order=[CatalogSourceRef(source="env", env_var=token_env)],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id=item_id, field_ref="api_token")
+                            ],
                         ),
                         "username": CatalogCredentialField(
                             kind="username",
@@ -1480,10 +1478,10 @@ def _refuse_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_api_request_adds_the_linked_header_and_redacts_the_secret(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _save_linked_credential(tmp_path, monkeypatch, token="HOME-TOKEN-SECRET")
+    _save_linked_credential(sealbox_store, token="HOME-TOKEN-SECRET")
     link = _link(_header("Authorization", template="Bearer {value}"))
     sent = _capture_requests(
         monkeypatch,
@@ -1513,10 +1511,10 @@ def test_api_request_adds_the_linked_header_and_redacts_the_secret(
 
 
 def test_api_request_adds_the_linked_query_value_and_redacts_it(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _save_linked_credential(tmp_path, monkeypatch, token="QUERY-KEY-SECRET")
+    _save_linked_credential(sealbox_store, token="QUERY-KEY-SECRET")
     link = _link(_query("api_key"))
     sent = _capture_requests(
         monkeypatch, b'{"url": "https://api.example.test/items?page=2&api_key=QUERY-KEY-SECRET"}'
@@ -1534,10 +1532,10 @@ def test_api_request_adds_the_linked_query_value_and_redacts_it(
 
 
 def test_api_request_refuses_a_header_the_linked_account_sets(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _save_linked_credential(tmp_path, monkeypatch)
+    _save_linked_credential(sealbox_store)
     _refuse_network(monkeypatch)
 
     result = credential_catalog.api_request(
@@ -1554,22 +1552,20 @@ def test_api_request_refuses_a_header_the_linked_account_sets(
 
 
 def test_api_request_injects_account_and_team_gate_credentials_and_redacts_both(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from custom_messages.contracts.access_v2 import LinkPurpose
 
     # Person holds their own API token; team holds the Cloudflare-style gate credentials.
     _save_linked_credential(
-        tmp_path,
-        monkeypatch,
+        sealbox_store,
         scope=TEST_OWNER_SCOPE,
-        token_env="GITEA_PERSON_TOKEN",
         token="PERSON-GITEA-TOKEN",
         credential_key="gitea_person",
     )
-    monkeypatch.setenv("GATE_CLIENT_SECRET", "CF-GATE-SECRET-VALUE")
-    monkeypatch.setenv("GATE_QUERY_KEY", "GATE-QUERY-SECRET")
+    sealbox_store["gitea_gate:client_secret"] = "CF-GATE-SECRET-VALUE"
+    sealbox_store["gitea_gate:gate_key"] = "GATE-QUERY-SECRET"
     credential_catalog.save_catalog(
         CredentialCatalog(
             credentials={
@@ -1580,12 +1576,16 @@ def test_api_request_injects_account_and_team_gate_credentials_and_redacts_both(
                         "client_secret": CatalogCredentialField(
                             kind="secret",
                             visibility="secret",
-                            resolution_order=[CatalogSourceRef(source="env", env_var="GATE_CLIENT_SECRET")],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id="gitea_gate", field_ref="client_secret")
+                            ],
                         ),
                         "gate_key": CatalogCredentialField(
                             kind="api_key",
                             visibility="secret",
-                            resolution_order=[CatalogSourceRef(source="env", env_var="GATE_QUERY_KEY")],
+                            resolution_order=[
+                                CatalogSourceRef(source="sealbox", item_id="gitea_gate", field_ref="gate_key")
+                            ],
                         ),
                     },
                 )
@@ -1742,7 +1742,7 @@ def test_api_request_injects_account_and_team_gate_credentials_and_redacts_both(
 
 
 def test_api_request_redacts_url_encoded_gate_and_account_secrets(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """F1: query/header secrets with +, /, =, or spaces are redacted in quote/quote_plus/lowercase forms."""
@@ -1756,18 +1756,14 @@ def test_api_request_redacts_url_encoded_gate_and_account_secrets(
     acct_secret = "acct+sec/ret=1 2"
     gate_secret = "gate+key/val=3 4"
     _save_linked_credential(
-        tmp_path,
-        monkeypatch,
+        sealbox_store,
         scope=TEST_OWNER_SCOPE,
-        token_env="ENC_ACCT_TOKEN",
         token=acct_secret,
         credential_key="enc_acct",
     )
     _save_linked_credential(
-        tmp_path,
-        monkeypatch,
+        sealbox_store,
         scope=TEST_TEAM_SCOPE,
-        token_env="ENC_GATE_TOKEN",
         token=gate_secret,
         credential_key="enc_gate",
     )
@@ -1867,7 +1863,7 @@ def test_api_request_redacts_url_encoded_gate_and_account_secrets(
 
 
 def test_api_request_redacts_secrets_before_max_response_bytes_cut(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """F1: an agent-chosen max_response_bytes cutting mid-secret leaks zero characters of the secret."""
@@ -1881,10 +1877,8 @@ def test_api_request_redacts_secrets_before_max_response_bytes_cut(
     gate_secret = "GATE+SUPER/SECRET=9876543210"
     encoded_gate = urllib_parse.quote_plus(gate_secret)
     _save_linked_credential(
-        tmp_path,
-        monkeypatch,
+        sealbox_store,
         scope=TEST_TEAM_SCOPE,
-        token_env="CUT_GATE_SECRET",
         token=gate_secret,
         credential_key="cut_gate",
     )
@@ -1945,10 +1939,8 @@ def test_api_request_redacts_secrets_before_max_response_bytes_cut(
     # Repeated long secret where redacting the first shrinks the text: the second secret must not be pulled in.
     long_secret = "S" * 50
     _save_linked_credential(
-        tmp_path,
-        monkeypatch,
+        sealbox_store,
         scope=TEST_TEAM_SCOPE,
-        token_env="CUT_GATE_SECRET",
         token=long_secret,
         credential_key="cut_gate",
     )
@@ -1992,17 +1984,15 @@ def test_api_request_redacts_secrets_before_max_response_bytes_cut(
 
 
 def test_api_request_refuses_agent_supplied_gate_header_query_and_injection_collisions(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from custom_messages.contracts.access_v2 import LinkPurpose
 
-    _save_linked_credential(tmp_path, monkeypatch, scope=TEST_OWNER_SCOPE, token="ACCT-SECRET")
+    _save_linked_credential(sealbox_store, scope=TEST_OWNER_SCOPE, token="ACCT-SECRET")
     _save_linked_credential(
-        tmp_path,
-        monkeypatch,
+        sealbox_store,
         scope=TEST_TEAM_SCOPE,
-        token_env="GATE_HEADER_SECRET",
         token="GATE-SECRET",
         credential_key="example_gate",
     )
@@ -2066,11 +2056,11 @@ def test_api_request_refuses_agent_supplied_gate_header_query_and_injection_coll
     ids=["header", "json_body", "query", "url"],
 )
 def test_api_request_refuses_credential_placeholders(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
     request_params: dict,
 ) -> None:
-    _save_linked_credential(tmp_path, monkeypatch)
+    _save_linked_credential(sealbox_store)
     _refuse_network(monkeypatch)
 
     result = credential_catalog.api_request(
@@ -2084,18 +2074,14 @@ def test_api_request_refuses_credential_placeholders(
 
 @pytest.mark.parametrize("owner_kind", [LinkOwnerKind.PERSON, LinkOwnerKind.TEAM])
 def test_api_request_uses_the_catalog_of_the_links_owner(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
     owner_kind: LinkOwnerKind,
 ) -> None:
     # The person and the team each saved a credential under the same key; the
     # link's owner, not the person the task works for, decides which is sent.
-    _save_linked_credential(
-        tmp_path, monkeypatch, scope=TEST_OWNER_SCOPE, token_env="PERSON_API_TOKEN", token="PERSON-SECRET"
-    )
-    _save_linked_credential(
-        tmp_path, monkeypatch, scope=TEST_TEAM_SCOPE, token_env="TEAM_API_TOKEN", token="TEAM-SECRET"
-    )
+    _save_linked_credential(sealbox_store, scope=TEST_OWNER_SCOPE, token="PERSON-SECRET")
+    _save_linked_credential(sealbox_store, scope=TEST_TEAM_SCOPE, token="TEAM-SECRET")
     sent = _capture_requests(monkeypatch)
 
     result = credential_catalog.api_request(
@@ -2109,7 +2095,7 @@ def test_api_request_uses_the_catalog_of_the_links_owner(
 
 
 def test_api_request_sends_default_browser_user_agent_when_unset(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from secure_tool_broker.defaults import DEFAULT_API_REQUEST_USER_AGENT
@@ -2119,7 +2105,7 @@ def test_api_request_sends_default_browser_user_agent_when_unset(
         "(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
     )
     assert DEFAULT_API_REQUEST_USER_AGENT == expected_default
-    _save_linked_credential(tmp_path, monkeypatch)
+    _save_linked_credential(sealbox_store)
     sent = _capture_requests(monkeypatch)
 
     result = credential_catalog.api_request(
@@ -2138,10 +2124,10 @@ def test_api_request_sends_default_browser_user_agent_when_unset(
 
 
 def test_api_request_sends_configured_user_agent_from_context(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _save_linked_credential(tmp_path, monkeypatch)
+    _save_linked_credential(sealbox_store)
     sent = _capture_requests(monkeypatch)
     context = ToolContext(
         canonical_user_id="usr_alice",
@@ -2163,12 +2149,12 @@ def test_api_request_sends_configured_user_agent_from_context(
     [("User-Agent", "ExplicitAgent/1.0"), ("user-agent", "LowerAgent/1.0")],
 )
 def test_api_request_keeps_agent_supplied_user_agent(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
     header_name: str,
     header_value: str,
 ) -> None:
-    _save_linked_credential(tmp_path, monkeypatch)
+    _save_linked_credential(sealbox_store)
     sent = _capture_requests(monkeypatch)
     context = ToolContext(
         canonical_user_id="usr_alice",
@@ -2305,7 +2291,8 @@ def test_api_request_user_agent_setting_in_schemas_example_and_env(
     )
 
 
-def test_broker_service_injects_configured_user_agent_into_tool_context() -> None:
+@pytest.mark.asyncio
+async def test_broker_service_injects_configured_user_agent_into_tool_context() -> None:
     from types import SimpleNamespace
 
     from access_control.caller_tokens import CALLER_GATEWAY, CALLER_MANAGER, BrokerCaller
@@ -2317,7 +2304,7 @@ def test_broker_service_injects_configured_user_agent_into_tool_context() -> Non
         links = None
         catalog = None
 
-        def check_broker_action(self, *_args, **_kwargs) -> GateResult:
+        async def check_broker_action_async(self, *_args, **_kwargs) -> GateResult:
             return GateResult(allowed=True)
 
     service = SecureToolBrokerService(
@@ -2327,7 +2314,7 @@ def test_broker_service_injects_configured_user_agent_into_tool_context() -> Non
     )
     base = ToolContext(canonical_user_id="usr_alice", team_id="team_ua", principal_type="user")
     validated = SimpleNamespace(provider="credential_catalog", action="credential.api_request", params={})
-    admitted = service._admitted_context(
+    admitted = await service._admitted_context(
         BrokerCaller(label=CALLER_MANAGER),
         validated,
         base,
@@ -2338,7 +2325,7 @@ def test_broker_service_injects_configured_user_agent_into_tool_context() -> Non
     gateway_validated = SimpleNamespace(
         provider="credential_catalog", action="signup.execute_approved", params={}
     )
-    admitted_gw = service._admitted_context(
+    admitted_gw = await service._admitted_context(
         BrokerCaller(label=CALLER_GATEWAY),
         gateway_validated,
         base,
@@ -2368,10 +2355,10 @@ def _fake_openshell(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str], di
 
 
 def test_bind_for_openshell_gives_the_sandbox_only_the_linked_environment(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _save_linked_credential(tmp_path, monkeypatch, token="OPEN-SHELL-SECRET")
+    _save_linked_credential(sealbox_store, token="OPEN-SHELL-SECRET")
     link = _link(
         _env("EXAMPLE_TOKEN"),
         _env("EXAMPLE_USERNAME", field="username"),
@@ -2419,10 +2406,10 @@ def test_bind_for_openshell_gives_the_sandbox_only_the_linked_environment(
 
 
 def test_bind_for_openshell_uses_a_requested_provider_type(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _save_linked_credential(tmp_path, monkeypatch)
+    _save_linked_credential(sealbox_store)
     calls = _fake_openshell(monkeypatch)
     monkeypatch.setenv("OPENSHELL_SANDBOX_NAME", "default-sandbox")
 
@@ -2462,13 +2449,13 @@ _ENV_LINK = _link(_env("EXAMPLE_TOKEN"))
     ids=["no_tool_id", "bad_provider_type", "another_persons_sandbox", "no_link", "other_tool", "no_env"],
 )
 def test_bind_for_openshell_refuses_before_touching_credentials_or_openshell(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
     params: dict,
     link: AccountLinkV1 | None,
     error_code: str,
 ) -> None:
-    _save_linked_credential(tmp_path, monkeypatch)
+    _save_linked_credential(sealbox_store)
     calls = _fake_openshell(monkeypatch)
     monkeypatch.delenv("OPENSHELL_SANDBOX_NAME", raising=False)
     monkeypatch.setattr(
@@ -2490,10 +2477,10 @@ def test_bind_for_openshell_refuses_before_touching_credentials_or_openshell(
 
 
 def test_release_openshell_binding_only_for_the_person_it_was_made_for(
-    tmp_path: Path,
+    sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _save_linked_credential(tmp_path, monkeypatch)
+    _save_linked_credential(sealbox_store)
     calls = _fake_openshell(monkeypatch)
     bound = credential_catalog.bind_for_openshell(
         {"tool_id": LINKED_TOOL_ID},
@@ -2698,7 +2685,7 @@ async def test_empty_collection_fields_fall_back_to_username_password_form(
 ) -> None:
     captured: dict[str, object] = {}
 
-    def fake_collect(request_payload, submitted_fields, *, context, scope):
+    def fake_collect(request_payload, submitted_fields, *, context, scope, **_kwargs):
         assert context.canonical_user_id == TEST_CANONICAL_USER_ID
         assert context.principal_type == "user"
         assert scope == CredentialOwnerScope.user(TEST_CANONICAL_USER_ID)
@@ -2777,7 +2764,7 @@ async def test_manual_fallback_form_stores_user_submitted_credentials(
 ) -> None:
     captured: dict[str, object] = {}
 
-    def fake_collect(request_payload, submitted_fields, *, context, scope):
+    def fake_collect(request_payload, submitted_fields, *, context, scope, **_kwargs):
         assert context.canonical_user_id == TEST_CANONICAL_USER_ID
         assert context.principal_type == "user"
         assert scope == CredentialOwnerScope.user(TEST_CANONICAL_USER_ID)

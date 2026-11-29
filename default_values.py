@@ -25,6 +25,7 @@ from secure_tool_broker.defaults import (
     DEFAULT_CREDENTIAL_STATE_NAMESPACE,
     DEFAULT_CREDENTIAL_STATE_SOURCE,
     DEFAULT_INTERNAL_BASE_URL,
+    DEFAULT_NOTIFY_ON_AGENT_CAPTURE,
     DEFAULT_SEALBOX_API_VERSION,
     DEFAULT_SEALBOX_AUTO_INITIALIZE,
     DEFAULT_SEALBOX_BIND_HOST,
@@ -810,6 +811,18 @@ class AgentDefaultValues:
     max_tool_result_tokens_per_call: DefaultValue[Optional[int]] = default_value(
         20000,
         "Maximum estimated tokens allowed in one tool result before offloading it to task-aware artifacts.",
+        onboarding_overridable=False,
+    )
+    # A task's waits together (runtime_settings.timed_waits): wait needs no
+    # permission up to the first, long_wait needs a person's approval up to the second.
+    max_wait_minutes_without_approval: DefaultValue[int] = default_value(
+        20,
+        "Minutes a task may pause itself in total with wait, without anyone's approval.",
+        onboarding_overridable=False,
+    )
+    max_wait_minutes_with_approval: DefaultValue[int] = default_value(
+        1440,
+        "Minutes a task may pause itself in total, long_wait included, once a person approved long_wait; at most 1440.",
         onboarding_overridable=False,
     )
     runtime_budget_policy: DefaultValue[dict[str, Any]] = default_value(
@@ -1910,6 +1923,11 @@ class SecurityLayerDefaultValues:
     credential_catalog_secret_cache_ttl_seconds: DefaultValue[int] = default_value(
         300,
         "In-memory broker cache TTL for resolved catalog secrets used in consecutive broker actions.",
+        onboarding_overridable=False,
+    )
+    credential_catalog_notify_on_agent_capture: DefaultValue[bool] = default_value(
+        DEFAULT_NOTIFY_ON_AGENT_CAPTURE,
+        "Whether the broker sends the person an Inbox notice for routine credential.capture_file writes. Captures onto a key used by any of the person's active account links always send a notice even when false (retried by the janitor if delivery fails).",
         onboarding_overridable=False,
     )
 

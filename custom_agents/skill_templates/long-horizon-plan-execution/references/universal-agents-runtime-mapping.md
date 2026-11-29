@@ -2,11 +2,11 @@
 
 ## Apply Runtime Primitives
 
-Objective, work-session and work-profile tools (`fn:objectives`), solution
-variations (`fn:solution_variations`), access workflows and proposals
-(`fn:access_workflows`, `fn:access_proposals`) load on request: call
-`use_tools(tool_ids=[...])` with the groups a step needs before using their
-functions. `activate_plan_execution` and `start_isolated_recovery` are always in
+Objective, work-session and work-profile tools (`fn:objectives`) are made available when you activate this skill: with full tool definitions they are loaded, and with a tool index you call their functions through `call_tool`; the activation result says which.
+Solution variations (`fn:solution_variations`), access workflows and proposals
+(`fn:access_workflows`, `fn:access_proposals`) wait until a step needs them:
+call their functions through `call_tool` when they are in your tool index, or
+load them with `use_tools(tool_ids=[...])` first. `activate_plan_execution` and `start_isolated_recovery` are always in
 your tool list, and objective work sessions already have the objectives tools.
 
 Map the OODA operating model to Universal Agents without inventing identifiers,
@@ -29,7 +29,7 @@ side channels, or authority:
 | Recovery event | `record_plan_action` |
 | Fresh recovery context | `start_isolated_recovery` |
 | Optional solution comparison | Solution-variation tools |
-| Durable wait | Schedules and heartbeat items |
+| Durable wait | Schedules and heartbeat items for work that continues in a later session; `wait` / `long_wait` for a bounded pause inside the current task (counts against the task's budget; refused when it would reach the schedule's next run) |
 | Lesson candidate | `AfterActionReport` |
 | Reusable knowledge for later work | Knowledge pages: `knowledge_search` before researching, `knowledge_write` or `knowledge_add_note` after (team changes made for a person are reviewed first) |
 
@@ -314,8 +314,10 @@ turn activity counts into an invented completion percentage.
 
 Finish each bounded session with a terminal `task_response` after saving its
 checkpoint. Keep unfinished work in the durable Objective and Plan for the next
-session; do not keep the current Task waiting for a future timer tick. Report a
-blocked session honestly without claiming that its remaining subgoals succeeded.
+session instead of keeping the current Task waiting for the next timer tick; a
+short `wait` for an outside process inside the session is fine when it ends well
+before the checkpoint reserve. Report a blocked session honestly without
+claiming that its remaining subgoals succeeded.
 Use a fresh interactive conversation for a repair that requires human input when
 the background Task has no external reply route. Before telling the owner to
 approve something in the Inbox, check that a real access request or staged

@@ -5,8 +5,12 @@ from custom_agents.agent_instructions import (
     shared_agent_base_prompt,
 )
 from custom_agents.strands_team import (
+    PUBLISHING_AND_USER_GUIDES_SKILL_DIR,
     RUNTIME_OPERATIONS_WORKFLOWS_SKILL_DIR,
+    SCHEDULED_SPECIALIST_COVERAGE_SKILL_DIR,
     SECURE_CREDENTIAL_WORKFLOWS_SKILL_DIR,
+    TEAM_CAPABILITIES_AND_INTEGRATIONS_SKILL_DIR,
+    TEAM_SETTINGS_AND_CHANNELS_SKILL_DIR,
 )
 from custom_tools.task_uploads import RESULT_UPLOAD_UNAVAILABLE
 
@@ -32,6 +36,16 @@ def test_secure_credential_skill_retains_provider_action_and_recovery_contract()
         "`sealbox` actions: `credential.search`",
         "`secure_requests` actions: `request`",
         "`credential_catalog` actions: `credential.collect`",
+        "`credential.capture_file`",
+        "scratch/",
+        "`source_file_deleted`",
+        "`notice_status`",
+        "`replaced`",
+        "`linked_tools`",
+        "`capture_access_gate_required`",
+        "`capture_folder_check_unavailable`",
+        "`capture_linked_field_mismatch`",
+        "`capture_links_check_unavailable`",
         "`api.get` accepts only `path`",
         "`secure_credential_collection_request`",
         "`set_up_tools`",
@@ -146,37 +160,140 @@ def test_shared_prompt_prohibits_generated_site_url_guessing() -> None:
 
 
 def test_shared_prompt_routes_generated_site_kinds_by_information_shape() -> None:
+    assert "`publishing-and-user-guides` skill" in shared_agent_base_prompt
+    skill_text = " ".join(
+        (PUBLISHING_AND_USER_GUIDES_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8").split()
+    )
     for site_kind in ("`article`", "`comparison`", "`how_to`", "`app`", "`report`"):
-        assert site_kind in shared_agent_base_prompt
+        assert site_kind in skill_text
 
-    assert "Use `report` only for the coder-critic-team work report" in shared_agent_base_prompt
-    assert "the `stats.json` that `cct.py stats` wrote in `site_spec_path`" in shared_agent_base_prompt
-    assert "works only for small statistics" in shared_agent_base_prompt
-    assert "pass the same path with `update_site_id`, and do not edit the file" in shared_agent_base_prompt
-    assert "Any other report is an `article`" in shared_agent_base_prompt
-    assert "Default to `article`" in shared_agent_base_prompt
-    assert "whose order materially affects success" in shared_agent_base_prompt
-    assert "do not by themselves make content a `how_to`" in shared_agent_base_prompt
-    assert "workout trackers, habit boards, practice logs, or goal dashboards" in shared_agent_base_prompt
-    assert "optional building blocks, not a completion checklist" in shared_agent_base_prompt
+    assert "Use `report` only for the coder-critic-team work report" in skill_text
+    assert "the `stats.json` that `cct.py stats` wrote in `site_spec_path`" in skill_text
+    assert "works only for small statistics" in skill_text
+    assert "pass the same path with `update_site_id`, and do not edit the file" in skill_text
+    assert "Any other report is an `article`" in skill_text
+    assert "Default to `article`" in skill_text
+    assert "whose order materially affects success" in skill_text
+    assert "do not by themselves make content a `how_to`" in skill_text
+    assert "workout trackers, habit boards, practice logs, or goal dashboards" in skill_text
+    assert "optional building blocks, not a completion checklist" in skill_text
 
 
 def test_shared_prompt_includes_multi_user_onboarding_recipe() -> None:
-    assert "/user status" in shared_agent_base_prompt
-    assert "/user list" in shared_agent_base_prompt
-    assert "newuser_target=..." in shared_agent_base_prompt
-    assert "Telegram uses numeric `from_user.id`" in shared_agent_base_prompt
-    assert "WhatsApp uses the Twilio sender identity" in shared_agent_base_prompt
-    assert '/user token "Device label"' in shared_agent_base_prompt
-    assert "/user invite <usr_...>" in shared_agent_base_prompt
-    assert '/user invite --new "Display Name"' in shared_agent_base_prompt
-    assert "authenticated Web Chat admin" in shared_agent_base_prompt
-    assert "/user link` must run on the external platform" in shared_agent_base_prompt
-    assert "generates, reveals, copies, and confirms a reusable `uauser_...` token" in shared_agent_base_prompt
-    assert "same `/webchat` route" in shared_agent_base_prompt
-    assert "/docs/newuser/telegram" in shared_agent_base_prompt
-    assert "/docs/newuser/photon" in shared_agent_base_prompt
-    assert "/user disable <canonical_user_id>" in shared_agent_base_prompt
+    assert "`publishing-and-user-guides` skill" in shared_agent_base_prompt
+    skill_text = " ".join(
+        (PUBLISHING_AND_USER_GUIDES_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8").split()
+    )
+    assert "/user status" in skill_text
+    assert "/user list" in skill_text
+    assert "newuser_target=..." in skill_text
+    assert "Telegram uses numeric `from_user.id`" in skill_text
+    assert "WhatsApp uses the Twilio sender identity" in skill_text
+    assert '/user token "Device label"' in skill_text
+    assert "/user invite <usr_...>" in skill_text
+    assert '/user invite --new "Display Name"' in skill_text
+    assert "authenticated Web Chat admin" in skill_text
+    assert "/user link` must run on the external platform" in skill_text
+    assert "generates, reveals, copies, and confirms a reusable `uauser_...` token" in skill_text
+    assert "same `/webchat` route" in skill_text
+    assert "/docs/newuser/telegram" in skill_text
+    assert "/docs/newuser/photon" in skill_text
+    assert "/user disable <canonical_user_id>" in skill_text
+
+
+def test_team_architect_prompt_points_to_new_guidance_skills_and_skills_retain_moved_contracts() -> None:
+    team_lead = (
+        Path(__file__).resolve().parents[1] / "ua_definitions/agent_definitions/prompts/team_architect.md"
+    ).read_text(encoding="utf-8")
+    assert "`team-settings-and-channels` skill" in team_lead
+    assert "`team-capabilities-and-integrations` skill" in team_lead
+    assert "`scheduled-specialist-coverage` skill" in team_lead
+
+    settings_skill = " ".join(
+        (TEAM_SETTINGS_AND_CHANNELS_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8").split()
+    )
+    for snippet in (
+        "lookup_model_capability_candidates",
+        "workspace_default.llm.*",
+        "model_settings",
+        "model.max_tools_per_request",
+        "plan_runtime_restart",
+        "plan_history_cleanup",
+        "Photon sidecar: photon-sidecar: inbound metadata",
+        "delivery.default_target.channel_name",
+    ):
+        assert snippet in settings_skill
+
+    capabilities_skill = " ".join(
+        (TEAM_CAPABILITIES_AND_INTEGRATIONS_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8").split()
+    )
+    for snippet in (
+        "propose_access_change",
+        "xurl_oauth2",
+        "plan_team_skill_change",
+        "specialist_definitions",
+        "runtime_skill_refresh",
+        "mcp_connections",
+        "hosted_mcp_servers",
+        "/upgrade",
+    ):
+        assert snippet in capabilities_skill
+
+    scheduled_skill = " ".join(
+        (SCHEDULED_SPECIALIST_COVERAGE_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8").split()
+    )
+    for snippet in (
+        "eligibility.allowed_by_default_policy=true",
+        "prepare_scheduled_job_access",
+        "authorize_scheduled_job_access",
+        "configure_scheduled_worker",
+        "expected_record_digest",
+        "fn:long_wait",
+        "MemReviewAgent",
+    ):
+        assert snippet in scheduled_skill
+
+
+def test_team_architect_prompt_keeps_always_active_never_do_rules() -> None:
+    """Every never-do and refusal rule that must hold before opening a skill stays in team_architect.md (C14)."""
+
+    team_lead = " ".join(
+        (Path(__file__).resolve().parents[1] / "ua_definitions/agent_definitions/prompts/team_architect.md")
+        .read_text(encoding="utf-8")
+        .split()
+    )
+    for required in (
+        "only when that person asks",
+        "never anyone else",
+        "never name conversation titles in `reason`",
+        "never ask for auto-cleanup permission with `request_access`",
+        "classify high-risk operations (trades, deleting repositories, payments) as `full`",
+        "never propose them at a lower level",
+        "Never stage a restart for `LLM_OVERRIDES.yaml` model changes, a new specialist, an installed or updated skill, or MCP tools missing while access is in place",
+        "a notice or message never grants access",
+        "never forward memory-review timer payloads over NATS",
+        "never replace old memory-review timers with new schedules",
+        "cannot export the team or see a person's `/upgrade` passphrase",
+    ):
+        assert required in team_lead, required
+
+    settings_skill = " ".join(
+        (TEAM_SETTINGS_AND_CHANNELS_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8").split()
+    )
+    assert "Never stage a restart for `LLM_OVERRIDES.yaml` model changes" in settings_skill
+    assert "an installed or updated team skill" in settings_skill
+
+
+def test_shared_prompt_retains_tightened_knowledge_python_env_and_action_order_rules() -> None:
+    """Rules called out in C16 stay present in the tightened always-sent shared prompt."""
+
+    for required in (
+        "add a note explaining your view instead",
+        "`personal/` pages belong to the person your task works for",
+        "named environments stay until deleted",
+        "also use multiple actions when their order matters",
+    ):
+        assert required in shared_agent_base_prompt, required
 
 
 def test_no_agent_text_asks_for_an_object_store_mirror_for_a_file_this_host_cannot_read() -> None:

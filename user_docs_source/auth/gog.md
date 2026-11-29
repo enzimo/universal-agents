@@ -236,10 +236,19 @@ The broker checks every `gog` command before it runs:
   only `--account` and output-format options may come first.
 - Local files (`drive upload`, `--attach`, `--body-file`, `--out`,
   `--out-dir`, `@file` JSON) must be in the requesting person's folder or the
-  shared `team/` and `agents/` folders. The broker copies them through a
-  private folder, so links pointing elsewhere are refused and `gog` never opens
-  an agent-chosen path. Commands run from an empty private folder, so files
-  written without an explicit output path are discarded.
+  shared `team/` and `agents/` folders, and they follow the same file access
+  rules as the agent's own file tools: a block on a file or folder, or a
+  folder the person may not use, refuses the command with `access_denied`
+  and the reason, before `gog` runs. Credential files (such
+  as `.env`, `team.env`, `.ssh` keys or `.pem` files) are always refused with
+  `sensitive_path_denied`, whatever access the agent holds. Files the command writes
+  are checked again before they are saved, so a block added while it ran
+  still stops them and nothing is saved. If saving itself fails partway (for
+  example, a file in the way is a link), the files saved before the failure
+  stay and the reply lists them. The broker copies files through a private folder, so
+  links pointing elsewhere are refused and `gog` never opens an agent-chosen
+  path. Commands run from an empty private folder, so files written without
+  an explicit output path are discarded.
 - The broker also passes the refused commands to `gog --disable-commands`,
   the one command it checked to `gog --enable-commands-exact`, and, for
   read-level commands, `--readonly`, which makes `gog` block any request that

@@ -31,6 +31,13 @@ How it works:
   when the agent's task changes. Model calls are counted rather than time,
   because a task may wait days for an approval and the count behaves the same
   on every run. Loading again brings a group back.
+- **Loaded by a skill.** A skill names the groups its procedure needs in its
+  SKILL.md frontmatter, under the Agent Skills ``metadata`` map, key
+  ``ua-tools`` (``SKILL_TOOLS_METADATA_KEY``), as space-separated catalog
+  tool ids. Activating it with the skills tool loads them for the task
+  through the same per-group path as ``use_tools``
+  (``custom_tools.providers.tool_loading.load_skill_tool_groups``), so only
+  held, offered groups load, within the cap, and nothing is granted.
 - **Loaded for the work.** An objective work session's turns have
   ``fn:objectives``: their checkpoint pass must call
   ``record_objective_work_checkpoint`` (``custom_agents.sdk.strands.turn``).
@@ -54,15 +61,25 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from strands.hooks import BeforeModelCallEvent, BeforeToolCallEvent, HookProvider, HookRegistry
+from strands.hooks import (
+    AfterInvocationEvent,
+    AfterToolCallEvent,
+    BeforeModelCallEvent,
+    BeforeToolCallEvent,
+    HookProvider,
+    HookRegistry,
+)
 
 from access_catalog.tool_functions import functions_of_tools
 from custom_agents.model_runtime_profile import DEFAULT_MAX_TOOLS_PER_REQUEST
+from custom_agents.tool_presentation import index_enabled, on_request_groups, withheld_functions
+from custom_agents.tool_signatures import append_signature_hint_on_error
 from custom_tools.provider_contract import tool_name
+from custom_tools.tool_script_context import in_tool_script
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +92,27 @@ TOOL_LIMIT_HOOK_ORDER = -40.0
 ON_REQUEST_TOOL_HOOK_ORDER = -10.0
 # Where an agent without Strands parts (one built without a model) keeps its record.
 _STATE_ATTRIBUTE = "_loaded_tools"
+# SKILL.md frontmatter: metadata: {ua-tools: "fn:access_workflows fn:changes"} names the groups a skill needs.
+SKILL_TOOLS_METADATA_KEY = "ua-tools"
+# Catalog tools owned by Strands plugins rather than providers; always called directly, never through call_tool.
+CALL_TOOL_PLUGIN_TOOLS = frozenset({"fn:skills"})
+
+
+def declared_skill_tool_ids(metadata: Any, *, skill_name: str = "") -> list[str]:
+    """The catalog tool ids a skill declares under ``ua-tools``, in order without repeats; [] when none or invalid."""
+
+    if not isinstance(metadata, dict) or SKILL_TOOLS_METADATA_KEY not in metadata:
+        return []
+    value = metadata[SKILL_TOOLS_METADATA_KEY]
+    if not isinstance(value, str):
+        logger.warning(
+            "A skill's ua-tools metadata is not a space-separated string; ignoring it. "
+            "event=skill_tools_metadata_invalid skill_name=%s value_type=%s",
+            skill_name,
+            type(value).__name__,
+        )
+        return []
+    return list(dict.fromkeys(value.split()))
 
 
 @dataclass
@@ -183,6 +221,7 @@ def _filter_settings(agent: Any) -> dict[str, Any]:
         "skill_installation_enabled": bool(settings.get("skill_installation_enabled", True)),
         "tool_allowlist": settings.get("tool_allowlist"),
         "tool_blocklist": settings.get("tool_blocklist"),
+        "keep_index_tools": index_enabled(agent),
     }
 
 
@@ -248,7 +287,7 @@ def hidden_tool_ids(
     ``loaded`` is the Strands agent's record (default: the current turn's, ``loaded_tools``).
     """
 
-    on_request = set(getattr(catalog, "on_request", {}) or {})
+    on_request = set(on_request_groups(agent, catalog))
     if not on_request:
         return set()
     hidden = on_request - definition_tool_ids(agent, catalog)
@@ -257,13 +296,20 @@ def hidden_tool_ids(
     return hidden - (loaded or loaded_tools(agent)).loaded() - work_preloaded(agent)
 
 
-def is_hidden(name: str, catalog: Any, hidden: set[str]) -> bool:
+def is_hidden(
+    name: str,
+    catalog: Any,
+    hidden: set[str],
+    *,
+    kept_shown: Mapping[str, frozenset[str]] | None = None,
+) -> bool:
     """Whether a function belongs to a hidden group and is not one of its kept-shown functions."""
 
     binding = catalog.functions.get(name)
     if binding is None or binding.tool_id not in hidden:
         return False
-    return name not in catalog.on_request.get(binding.tool_id, frozenset())
+    kept = catalog.on_request if kept_shown is None else kept_shown
+    return name not in kept.get(binding.tool_id, frozenset())
 
 
 def shown_names(
@@ -271,15 +317,17 @@ def shown_names(
 ) -> set[str]:
     """The function names, without those of groups hidden from this agent now (or at start)."""
 
+    groups = on_request_groups(agent, catalog)
     hidden = hidden_tool_ids(agent, catalog, at_start=at_start, loaded=loaded)
-    return {name for name in names if not is_hidden(name, catalog, hidden)}
+    withheld = withheld_functions(agent, catalog)
+    return {name for name in names if name not in withheld and not is_hidden(name, catalog, hidden, kept_shown=groups)}
 
 
-def group_of(name: str, catalog: Any) -> str | None:
-    """The on-request group a function belongs to, or None."""
+def group_of(agent: Any, name: str, catalog: Any) -> str | None:
+    """The group a function belongs to when that group loads on request for this agent, or None."""
 
     binding = catalog.functions.get(name)
-    if binding is None or binding.tool_id not in getattr(catalog, "on_request", {}):
+    if binding is None or binding.tool_id not in on_request_groups(agent, catalog):
         return None
     return str(binding.tool_id)
 
@@ -294,7 +342,7 @@ def loadable_tool_ids(agent: Any, catalog: Any) -> list[str]:
 
     from custom_agents.access_runtime import agent_principal, authorization_enabled
 
-    on_request = set(getattr(catalog, "on_request", {}) or {}) - definition_tool_ids(agent, catalog)
+    on_request = set(on_request_groups(agent, catalog)) - definition_tool_ids(agent, catalog)
     if authorization_enabled(getattr(agent, "authorization_config", None)):
         from access_control.standard_grants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
 
@@ -319,9 +367,10 @@ def loadable_tools_text(agent: Any, catalog: Any) -> str:
         f"catalog. A loaded group leaves your list after {LOADED_TOOL_IDLE_MODEL_CALLS} model calls without use "
         "and when the task ends; load it again when you need it.",
     ]
+    groups = on_request_groups(agent, catalog)
     for tool_id in tool_ids:
         tool = catalog.tools[tool_id]
-        kept = catalog.on_request.get(tool_id, frozenset())
+        kept = groups.get(tool_id, frozenset())
         functions = sorted(functions_of_tools(catalog, {tool_id}) - kept - catalog.not_offered)
         summary = str(tool.description or "").split(". ")[0].rstrip(".")
         about = f": {summary}." if summary else "."
@@ -376,10 +425,50 @@ def group_functions(agent: Any, catalog: Any, tool_id: str) -> set[str]:
     return offered_names(agent, names)
 
 
+def group_callable_functions(agent: Any, catalog: Any, tool_id: str) -> list[str]:
+    """Sorted catalog functions callable through ``call_tool`` for ``tool_id`` on this agent.
+
+    Applies operator tool settings (allow/block lists, skill installation),
+    authorization-off definition restriction, and presentation-withheld
+    functions. Returns ``[]`` for MCP servers, plugin tool groups, and unknown
+    group ids. Shared by ``CallToolHook``, ``ChangesFirstToolExecutor``, and
+    all tool-use readers so a narrowed group resolves identically everywhere.
+    """
+
+    if tool_id not in catalog.tools or tool_id.startswith("mcp:") or tool_id in CALL_TOOL_PLUGIN_TOOLS:
+        return []
+    return sorted((group_functions(agent, catalog, tool_id) & set(catalog.functions)) - withheld_functions(agent, catalog))
+
+
+def resolve_group_target(agent: Any, catalog: Any, target: str) -> str:
+    """Resolve a single-function catalog group id to its callable function for this agent; else ``target``."""
+
+    if ":" not in target or target not in catalog.tools:
+        return target
+    candidates = group_callable_functions(agent, catalog, target)
+    return candidates[0] if len(candidates) == 1 else target
+
+
+def group_target_resolver(agent: Any, catalog: Any | None = None) -> Callable[[str], str]:
+    """Return ``target -> function name`` resolving single-function group ids for ``agent``."""
+
+    def _resolve(target: str) -> str:
+        if ":" not in target:
+            return target
+        active_catalog = catalog
+        if active_catalog is None:
+            from custom_agents.access_runtime import runtime_access
+
+            active_catalog = runtime_access(agent).catalog
+        return resolve_group_target(agent, active_catalog, target)
+
+    return _resolve
+
+
 def loadable_functions(agent: Any, catalog: Any, tool_id: str) -> set[str]:
     """The functions loading a group adds, excluding its already-shown functions."""
 
-    return group_functions(agent, catalog, tool_id) - catalog.on_request.get(tool_id, frozenset())
+    return group_functions(agent, catalog, tool_id) - on_request_groups(agent, catalog).get(tool_id, frozenset())
 
 
 def projected_names(agent: Any, catalog: Any, registry: Any) -> set[str]:
@@ -389,9 +478,10 @@ def projected_names(agent: Any, catalog: Any, registry: Any) -> set[str]:
     load decided between calls is counted here before it is shown.
     """
 
+    groups = on_request_groups(agent, catalog)
     present = registry_names(registry)
     hidden = hidden_tool_ids(agent, catalog)
-    leaving = {name for name in present if is_hidden(name, catalog, hidden)}
+    leaving = {name for name in present if is_hidden(name, catalog, hidden, kept_shown=groups)}
     coming: set[str] = set()
     for tool_id in loaded_tools(agent).loaded() | work_preloaded(agent):
         coming |= loadable_functions(agent, catalog, tool_id)
@@ -485,13 +575,17 @@ class ToolLimitHook(HookProvider):
 
 
 class OnRequestToolHook(HookProvider):
-    """A call to a function of a group not loaded gets its tool and loads the group; calls mark groups used."""
+    """Give unloaded on-request calls their tool: direct execution in index mode, group load in full definitions."""
 
     name = "on_request_tools"
 
     def __init__(self, agent: Any, parts: Any) -> None:
         self.agent = agent
         self.parts = parts
+        # Direct calls to indexed functions whose definition was not in the registry:
+        # toolUseId -> (function_name, selected_tool). Used to append the full signature
+        # on an error result, matching CallToolHook.
+        self._unshown_calls: dict[str, tuple[str, Any]] = {}
 
     def _may_load(self, name: str) -> bool:
         """With authorization on the access hook decides the call; with it off only the definition's tools load.
@@ -506,28 +600,78 @@ class OnRequestToolHook(HookProvider):
             return True
         return name in {tool_name(tool) for tool in getattr(self.agent, "tools", ()) or ()}
 
+    def _select_unloaded_tool(self, name: str) -> Any | None:
+        """Select a catalog function that is offered by tool settings and allowed by authorization mode."""
+
+        tool = self._tool_for(name)
+        if tool is None or not offered(self.agent, [tool]) or not self._may_load(name):
+            return None
+        return tool
+
     def register_hooks(self, registry: HookRegistry, **_: Any) -> None:
         registry.add_callback(BeforeToolCallEvent, self.before_tool_call, order=ON_REQUEST_TOOL_HOOK_ORDER)
+        registry.add_callback(AfterToolCallEvent, self.after_tool_call)
+        registry.add_callback(AfterInvocationEvent, self.after_invocation)
 
     def before_tool_call(self, event: BeforeToolCallEvent) -> None:
+        if getattr(event, "cancel_tool", False):
+            return
         from custom_agents.access_runtime import runtime_access
 
         name = str(event.tool_use.get("name") or "")
         catalog = runtime_access(self.agent).catalog
-        tool_id = group_of(name, catalog)
+        if in_tool_script():
+            self._script_call(event, name)
+            return
+        if name in catalog.not_offered or name in withheld_functions(self.agent, catalog):
+            return
+        tool_id = group_of(self.agent, name, catalog)
         if tool_id is None:
+            if event.selected_tool is None:
+                self._no_such_tool(event, name)
             return
         state = self.parts.loaded
         if event.selected_tool is not None:
             state.used(tool_id)
             return
-        if tool_id not in hidden_tool_ids(self.agent, catalog, loaded=state):
+        if index_enabled(self.agent):
+            self._select_index_direct_call(event, tool_id, name)
             return
-        # The agent's own tools: its definition's, which hold every group it may load.
-        tool = next((item for item in getattr(self.agent, "tools", ()) or () if tool_name(item) == name), None)
-        if tool is None or not offered(self.agent, [tool]) or not self._may_load(name):
+        self._select_and_load_group(event, catalog, state, tool_id, name)
+
+    def _select_index_direct_call(self, event: BeforeToolCallEvent, tool_id: str, name: str) -> None:
+        """In index setups a direct call by name runs like call_tool: no group load and no cap slot."""
+
+        tool = self._select_unloaded_tool(name)
+        if tool is None:
             return
-        state.load([tool_id])
+        event.selected_tool = tool
+        tool_use_id = str(event.tool_use.get("toolUseId") or "") if isinstance(event.tool_use, Mapping) else ""
+        if tool_use_id:
+            self._unshown_calls[tool_use_id] = (name, tool)
+        logger.info(
+            "A direct call to an indexed tool selected it without loading its group. "
+            "event=index_tool_direct_call agent_id=%s tool_id=%s function=%s",
+            getattr(self.agent, "id", None),
+            tool_id,
+            name,
+        )
+
+    def _select_and_load_group(
+        self, event: BeforeToolCallEvent, catalog: Any, state: LoadedTools, tool_id: str, name: str
+    ) -> None:
+        """In full_definitions, select an unloaded group's tool and load the group (including concurrent step calls)."""
+
+        already_loaded = tool_id in state.loaded()
+        if not already_loaded and tool_id not in hidden_tool_ids(self.agent, catalog, loaded=state):
+            return
+        tool = self._select_unloaded_tool(name)
+        if tool is None:
+            return
+        if already_loaded:
+            state.used(tool_id)
+        else:
+            state.load([tool_id])
         event.selected_tool = tool
         logger.info(
             "A call to a tool that was not loaded loaded its group. event=tool_group_loaded_on_call agent_id=%s "
@@ -537,16 +681,110 @@ class OnRequestToolHook(HookProvider):
             name,
         )
 
+    def after_tool_call(self, event: AfterToolCallEvent) -> None:
+        tool_use_id = str(event.tool_use.get("toolUseId") or "") if isinstance(event.tool_use, Mapping) else ""
+        tracked = self._unshown_calls.pop(tool_use_id, None) if tool_use_id else None
+        append_signature_hint_on_error(
+            self.agent,
+            event,
+            tracked,
+            tool_use_id=tool_use_id,
+            log_event="index_direct_call_signature_hint_failed",
+        )
+
+    def after_invocation(self, event: AfterInvocationEvent) -> None:
+        del event
+        self._unshown_calls.clear()
+
+    def _tool_for(self, name: str) -> Any | None:
+        """The function to give a call: with authorization on any trusted function (the access hook decides it),
+        with it off only the definition's own tools (``_may_load``).
+
+        Looking only at the definition's tools missed the role's standard
+        functions, which the tool-list sync adds from the catalog rather than
+        the definition: with a tool index those wait in the index, and a call
+        to one by name answered "Unknown tool" (live comparison, 2026-11-26).
+        """
+
+        from custom_agents.access_runtime import authorization_enabled
+
+        if authorization_enabled(getattr(self.agent, "authorization_config", None)):
+            from custom_tools.tool_lookup import trusted_tools
+
+            return trusted_tools().get(name)
+        return next((item for item in getattr(self.agent, "tools", ()) or () if tool_name(item) == name), None)
+
+    def _script_call(self, event: BeforeToolCallEvent, name: str) -> None:
+        """A tool script's call gets its tool without loading its group (``custom_tools.tool_script_context``).
+
+        The script runtime has already checked the call (held, offered, read
+        level; ``custom_agents.tool_script_runtime.check_call``); the access
+        hook still decides it after this hook. Nothing is loaded or marked
+        used, so a script never adds definitions to the model's tool list.
+        """
+
+        if event.selected_tool is not None:
+            return
+        tool = self._select_unloaded_tool(name)
+        if tool is None:
+            return
+        event.selected_tool = tool
+
+    def _no_such_tool(self, event: BeforeToolCallEvent, name: str) -> None:
+        """A name that is no tool at all gets the closest real names instead of only "Unknown tool" (``unknown_tool_refusal``)."""
+
+        registry = getattr(getattr(event, "agent", None), "tool_registry", None)
+        refusal = unknown_tool_refusal(self.agent, registry, name)
+        if refusal is not None:
+            event.cancel_tool = refusal
+
+
+def unknown_tool_refusal(agent: Any, registry: Any, name: str) -> str | None:
+    """The answer for a name that is no tool at all, with the closest real names; None when the name is a tool.
+
+    Names of real tools the agent does not have keep Strands' answer: the
+    access hook and find_tools explain those. With a tool index the model
+    sees names without definitions, so a near miss ("knowledge_lookup") is
+    worth correcting at once. A turn action called as a tool also returns
+    None: the guardrails explain it (custom_agents.runtime_guardrails).
+    ``call_tool`` uses this too (custom_agents.tool_calling).
+    """
+
+    import difflib
+
+    from custom_agents.runtime_guardrails import TURN_ACTION_TYPES
+    from custom_tools.tool_lookup import trusted_tools
+
+    known = set(trusted_tools()) | (registry_names(registry) if registry is not None else set())
+    if not name or name in known or name in TURN_ACTION_TYPES:
+        return None
+    closest = difflib.get_close_matches(name, sorted(known), n=3, cutoff=0.5)
+    hint = f" The closest tool names are: {', '.join(closest)}." if closest else ""
+    logger.info(
+        "The model called a tool name that does not exist. event=tool_name_unknown agent_id=%s tool=%s closest=%s",
+        getattr(agent, "id", None),
+        name,
+        ",".join(closest),
+    )
+    return (
+        f"No tool is named {name!r}.{hint} describe_tools(names=[...]) gives a function's exact inputs, "
+        "and find_tools searches for tools by purpose."
+    )
 
 __all__ = [
+    "CALL_TOOL_PLUGIN_TOOLS",
     "LOADED_TOOL_IDLE_MODEL_CALLS",
     "LoadedTools",
     "OBJECTIVES_TOOL_ID",
     "OnRequestToolHook",
+    "SKILL_TOOLS_METADATA_KEY",
     "ToolLimitHook",
+    "declared_skill_tool_ids",
     "definition_tool_ids",
+    "group_callable_functions",
     "group_of",
     "group_functions",
+    "group_target_resolver",
     "hidden_tool_ids",
     "is_hidden",
     "loadable_tool_ids",
@@ -557,9 +795,11 @@ __all__ = [
     "loadable_functions",
     "projected_names",
     "registry_names",
+    "resolve_group_target",
     "shown_count",
     "shown_names",
     "tool_limit",
+    "unknown_tool_refusal",
     "work_key",
     "work_preloaded",
 ]

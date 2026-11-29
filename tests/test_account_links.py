@@ -20,7 +20,6 @@ from access_catalog.catalog import CatalogSource
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
-from access_control.identity import ContextVerifier
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccountLinkRequestV1,
@@ -67,8 +66,8 @@ from tests.broker_access_support import (
     BROKER_ROOT,
     TEST_TEAM,
     agent_context,
+    broker_authority_verifier,
     caller_headers,
-    context_verify_keys,
     gateway_headers,
 )
 
@@ -104,7 +103,7 @@ def world(tmp_path: Path):
     )
     gate = BrokerAccessGate(
         catalogs=CatalogSource(tmp_path / "instance"),
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEST_TEAM,
         access=None,
         links=store,
@@ -140,7 +139,13 @@ def sealbox(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     return held
 
 
-def token_credential(env_var: str, *, field: str = "api_token", name: str = "Token") -> CatalogCredential:
+def token_credential(
+    item_id: str,
+    *,
+    field: str = "api_token",
+    name: str = "Token",
+    source: str = "sealbox",
+) -> CatalogCredential:
     return CatalogCredential(
         display_name=name,
         purpose="Tests account links.",
@@ -148,7 +153,7 @@ def token_credential(env_var: str, *, field: str = "api_token", name: str = "Tok
             field: CatalogCredentialField(
                 kind="token",
                 visibility="secret",
-                resolution_order=[CatalogSourceRef(source="env", env_var=env_var)],
+                resolution_order=[CatalogSourceRef(source=source, item_id=item_id, field_ref="value")],
             )
         },
     )
@@ -168,7 +173,23 @@ def link(
     tool_id: str = "http:portainer",
     *,
     injections: tuple[CredentialInjectionV1, ...] | None = None,
+    ensure_catalog_entry: bool = True,
 ):
+    from secure_tool_broker.credential_catalog_store import CredentialCatalogStore, resolve_catalog_db_path
+
+    if ensure_catalog_entry:
+        scope = (
+            CredentialOwnerScope.team(owner_id)
+            if owner_kind is LinkOwnerKind.TEAM
+            else CredentialOwnerScope.user(owner_id)
+        )
+        catalog_store = CredentialCatalogStore(resolve_catalog_db_path())
+        if catalog_store.load_credential(scope, key) is None:
+            catalog_store.put_credential(
+                scope,
+                key,
+                token_credential("TEST_LINK_ENV").model_dump(mode="json", exclude_none=True),
+            )
     resolved_injections = injections
     if resolved_injections is None:
         resolved_injections = (
@@ -433,9 +454,11 @@ async def test_an_administrator_adds_the_teams_credential_without_replacing_a_st
     world, sealbox, monkeypatch
 ) -> None:
     gate, store = world
-    monkeypatch.setenv("PORTAINER_TOKEN", "older-team-secret")
     team = CredentialOwnerScope.team(TEST_TEAM)
-    save_credentials(team, **{"http-portainer-team": token_credential("PORTAINER_TOKEN", name="Older token")})
+    save_credentials(
+        team,
+        **{"http-portainer-team": token_credential("older-portainer-item", name="Older token", source="bitwarden")},
+    )
     service = SecureToolBrokerService(token=BROKER_ROOT, access_gate=gate)
     async with TestClient(TestServer(service.build_app())) as client:
         session = await (
@@ -452,7 +475,7 @@ async def test_an_administrator_adds_the_teams_credential_without_replacing_a_st
     assert submitted.status == 200
     credentials = load_catalog(scope=team).credentials
     older = credentials["http-portainer-team"].fields["api_token"].resolution_order[0]
-    assert older.source == "env" and older.env_var == "PORTAINER_TOKEN", "the stored credential is untouched"
+    assert older.source == "bitwarden" and older.item_id == "older-portainer-item", "the stored credential is untouched"
     assert set(credentials) == {"http-portainer-team", "http-portainer-team-2"}
     link = store.active_link(
         TEST_TEAM, "http:portainer", LinkOwnerKind.TEAM, TEST_TEAM, purpose=LinkPurpose.ACCOUNT
@@ -560,9 +583,9 @@ async def test_the_form_says_which_agents_use_the_account_for_whose_work(world) 
 
 
 @pytest.mark.asyncio
-async def test_web_requests_carry_the_linked_credential_only_in_the_linked_header(world, monkeypatch) -> None:
+async def test_web_requests_carry_the_linked_credential_only_in_the_linked_header(world, sealbox, monkeypatch) -> None:
     gate, store = world
-    monkeypatch.setenv("PORTAINER_TOKEN", "portainer-secret")
+    sealbox["PORTAINER_TOKEN"] = "portainer-secret"
     save_credentials(CredentialOwnerScope.team(TEST_TEAM), team_portainer=token_credential("PORTAINER_TOKEN"))
     link(store, LinkOwnerKind.TEAM, TEST_TEAM, "team_portainer")
     sent: list = []
@@ -606,7 +629,7 @@ async def test_web_requests_carry_the_linked_credential_only_in_the_linked_heade
 
 @pytest.mark.asyncio
 async def test_gated_web_request_requires_gate_link_sends_both_credentials_when_private_and_redacts_both(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, sealbox, monkeypatch
 ) -> None:
     from access_catalog.catalog import CatalogSource
     from access_control.account_sharing import TeamAccountSharing
@@ -646,14 +669,14 @@ tools:
     catalogs = CatalogSource(instance_root)
     gate = BrokerAccessGate(
         catalogs=catalogs,
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEST_TEAM,
         access=None,
         links=store,
     )
     monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "catalog.db"))
-    monkeypatch.setenv("GITEA_USER_TOKEN", "alice-gitea-secret")
-    monkeypatch.setenv("GITEA_GATE_SECRET", "team-cf-gate-secret")
+    sealbox["GITEA_USER_TOKEN"] = "alice-gitea-secret"
+    sealbox["GITEA_GATE_SECRET"] = "team-cf-gate-secret"
     save_credentials(CredentialOwnerScope.user("user-1"), alice_gitea=token_credential("GITEA_USER_TOKEN"))
     save_credentials(
         CredentialOwnerScope.team(TEST_TEAM),
@@ -933,7 +956,6 @@ async def test_gate_link_form_is_admin_only_ignores_sharing_and_works_with_auth_
     from access_catalog.instance_tools import write_instance_tool
     from access_control.account_sharing import TeamAccountSharing
     from access_control.caller_tokens import CALLER_GATEWAY
-    from access_control.identity import ContextVerifier
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccountSharing,
@@ -944,7 +966,7 @@ async def test_gate_link_form_is_admin_only_ignores_sharing_and_works_with_auth_
     from secure_tool_broker.service import SecureToolBrokerService
     from storage.access_repository import AccessRepository
     from storage.config import resolve_storage_settings
-    from tests.broker_access_support import BROKER_ROOT, caller_headers, context_verify_keys
+    from tests.broker_access_support import BROKER_ROOT, caller_headers
 
     instance_root = tmp_path / "instance"
     write_instance_tool(
@@ -997,7 +1019,7 @@ async def test_gate_link_form_is_admin_only_ignores_sharing_and_works_with_auth_
     # Authorization off (access=None) and private sharing: gate links still work and remain admin-only.
     gate = BrokerAccessGate(
         catalogs=catalogs,
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEST_TEAM,
         access=None,
         links=store,
@@ -1005,7 +1027,10 @@ async def test_gate_link_form_is_admin_only_ignores_sharing_and_works_with_auth_
     gitea_tool = catalogs.current().tools["http:gitea"]
     TeamAccountSharing(store, TEST_TEAM).choose_tool(gitea_tool, AccountSharing.PRIVATE, by="admin-1")
 
-    saved_env_values: dict[str, dict[str, str]] = {}
+    collected_values: dict[str, dict[str, str]] = {}
+    from tests.broker_web_support import fake_sealbox
+
+    held = fake_sealbox(monkeypatch)
 
     def fake_collect(spec, values, *, scope):
         from secure_tool_broker.credential_catalog import (
@@ -1018,17 +1043,17 @@ async def test_gate_link_form_is_admin_only_ignores_sharing_and_works_with_auth_
         from secure_tools.providers import ToolResult
 
         key = spec["credential_key"]
-        saved_env_values[key] = dict(values)
+        collected_values[key] = dict(values)
         existing = load_catalog(scope=scope)
         fields = {}
         for field_spec in spec["fields"]:
             fname = field_spec["name"]
-            env_var = f"TEST_{key.upper().replace('-', '_')}_{fname.upper()}"
-            monkeypatch.setenv(env_var, values[fname])
+            item_id = f"fake_{key}_{fname}"
+            held[item_id] = values[fname]
             fields[fname] = CatalogCredentialField(
                 kind="secret",
                 visibility="secret",
-                resolution_order=[CatalogSourceRef(source="env", env_var=env_var)],
+                resolution_order=[CatalogSourceRef(source="sealbox", item_id=item_id, field_ref="value")],
             )
         existing.credentials[key] = CatalogCredential(
             display_name=spec["display_name"],
@@ -1161,7 +1186,7 @@ async def test_gate_link_form_is_admin_only_ignores_sharing_and_works_with_auth_
         TEST_TEAM, "http:public_gated", LinkOwnerKind.TEAM, TEST_TEAM, purpose=LinkPurpose.GATE
     )
     assert stored_docs_gate is not None
-    assert saved_env_values["http-gitea-gate"] == {"client_secret": "CF-TOP-SECRET"}
+    assert collected_values["http-gitea-gate"] == {"client_secret": "CF-TOP-SECRET"}
 
 
 @pytest.mark.asyncio
@@ -1229,7 +1254,7 @@ tools:
     )
     gate = BrokerAccessGate(
         catalogs=CatalogSource(instance_root),
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEST_TEAM,
         access=None,
         links=store,

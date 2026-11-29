@@ -21,6 +21,7 @@ from custom_tools.non_interactive_file_tools import (
 )
 from custom_tools.non_interactive_shell import shell
 from custom_tools.provider_contract import ToolProvider, dedupe_tools, tool_name
+from custom_tools.tool_lookup import register_trusted_tools
 from custom_tools.providers.access import PROVIDER as ACCESS_PROVIDER
 from custom_tools.providers.access_proposals import PROVIDER as ACCESS_PROPOSALS_PROVIDER
 from custom_tools.providers.access_workflows import PROVIDER as ACCESS_WORKFLOWS_PROVIDER
@@ -47,6 +48,7 @@ from custom_tools.providers.schedules import PROVIDER as SCHEDULES_PROVIDER
 from custom_tools.providers.schedules import SCHEDULE_RUNS_PROVIDER
 from custom_tools.providers.solution_variations import PROVIDER as SOLUTION_VARIATIONS_PROVIDER
 from custom_tools.providers.task_queue import PROVIDER as TASK_QUEUE_PROVIDER
+from custom_tools.providers.timed_waits import LONG_WAIT_PROVIDER, WAIT_PROVIDER
 from custom_tools.providers.tool_loading import PROVIDER as TOOL_LOADING_PROVIDER
 from custom_tools.providers.tool_setup import PROVIDER as TOOL_SETUP_PROVIDER
 from custom_tools.providers.worker_pools import PROVIDER as WORKER_POOLS_PROVIDER
@@ -54,6 +56,7 @@ from custom_tools.python_env_tool import python_env
 from custom_tools.secure_cli_tool import secure_cli
 from custom_tools.single_page_site_tools import publish_single_page_site
 from custom_tools.tool_result_artifact_tools import inspect_tool_result_artifact
+from custom_tools.tool_scripts import PROVIDER as TOOL_SCRIPTS_PROVIDER
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_tools.web_research_artifact_tools import (
     brave_llm_context_artifact,
@@ -110,6 +113,7 @@ TOOL_PROVIDERS = (
     EXECUTION_PLAN_PROVIDER,
     ACCESS_PROVIDER,
     TOOL_LOADING_PROVIDER,
+    TOOL_SCRIPTS_PROVIDER,
     TOOL_SETUP_PROVIDER,
     CHANGES_PROVIDER,
     ACCESS_PROPOSALS_PROVIDER,
@@ -123,6 +127,8 @@ TOOL_PROVIDERS = (
     WORKER_POOLS_PROVIDER,
     FILES_PROVIDER,
     CALCULATOR_PROVIDER,
+    WAIT_PROVIDER,
+    LONG_WAIT_PROVIDER,
     LOCAL_CONTEXT_PROVIDER,
     SHELL_EXECUTION_PROVIDER,
     PUBLISHING_PROVIDER,
@@ -168,3 +174,5 @@ def validate_tool_registry() -> None:
 
 
 validate_tool_registry()
+# Tools that look others up by name read them here without importing this module (custom_tools.tool_lookup).
+register_trusted_tools(ALL_PROVIDER_TOOLS)

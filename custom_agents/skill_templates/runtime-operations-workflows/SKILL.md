@@ -1,6 +1,8 @@
 ---
 name: runtime-operations-workflows
 description: Use for worker pools and delegated work (many tasks in parallel, pool sizes, worker pool reviews), complete visual access workflows, asking for several staged changes together, reviewed GitHub skill installation/removal, inert installed-permission proposals and invocation, deterministic execution jobs/services/SSH, local scheduled workers, default worker startup policies, memory-review upgrades and tool-readiness checks, runtime configuration changes, heartbeat items, proactive notifications, delivery policy, and binary artifact workflows.
+metadata:
+  ua-tools: fn:capabilities
 ---
 
 # Runtime Operations Workflows
@@ -9,15 +11,15 @@ When a person asks how access, approvals, tools, sharing or MCP servers work
 here, read [Access, approvals and tools](references/access-and-approvals.md)
 and answer for their situation.
 
-Several tool groups this skill uses load on request, so they are not in your
-tool list until you load them for the task: worker pools (`fn:worker_pools`),
-access workflows (`fn:access_workflows`), access proposals
-(`fn:access_proposals`), MCP servers and specialists (`fn:capabilities`),
-runtime settings (`fn:runtime_settings`), the heartbeat checklist
-(`fn:heartbeat`) and team skills (`fn:team_skill_plans`). Before a step calls
-one of their functions, load its group, for example
-`use_tools(tool_ids=['fn:access_workflows'])`; it is in your list from your
-next step.
+MCP servers and specialists (`fn:capabilities`) are made available when you activate this skill: with full tool definitions they are loaded, and with a tool index you call their functions through `call_tool`; the activation result says which.
+Other groups this skill uses wait until a step needs them: worker pools
+(`fn:worker_pools`), access workflows (`fn:access_workflows`), access proposals
+(`fn:access_proposals`), runtime settings (`fn:runtime_settings`), the
+heartbeat checklist (`fn:heartbeat`) and team skills (`fn:team_skill_plans`).
+Call their functions through `call_tool` when they are in your tool index;
+otherwise load the group first, for example
+`use_tools(tool_ids=['fn:access_workflows'])`, and it is in your list from
+your next step.
 
 Delegated tasks wait in their worker type's shared queue until a free worker
 takes one, and the runtime starts workers up to each type's pool size. Read
@@ -75,8 +77,18 @@ only the remaining step. `apply_change` without agreement, a denied approval
 or a stale plan fails the call because that change was not applied.
 
 When a worker loses its launch lease it winds down: it returns unstarted and
-running tasks to you, keeps tasks waiting on a person or subtask for
-`agent.schedule_workers.lease_loss_wait_timeout_seconds`, then exits. Your runtime,
+running tasks to you, immediately fails any `WAITING` timed wait whose resume
+time is already after the wind-down deadline
+(`agent.schedule_workers.lease_loss_wait_timeout_seconds` after the wind-down
+starts, with no held answer, stopping its pending subtasks and notifying the
+requester instead of holding the old worker alive), keeps tasks waiting on a
+person, a subtask, or a timed wait due before that deadline until the deadline,
+then exits. A pool worker whose process runs another message contract than its
+installation winds down the same way once its running turns end; nothing
+failed there, so its handbacks do not count as interruptions. You and startup
+agents cannot hand tasks back during such a drain: you finish what you already
+admitted, including a timed wait of up to 24 hours, before the old process
+can be replaced. Your runtime,
 not you, sends returned tasks to another worker of the same type; an interrupted
 run arrives there with a note of the actions it had already sent. Interrupted
 scheduled runs are not rerun when the schedule already ran again, is paused or
@@ -707,9 +719,15 @@ Decision classes:
 
 - `lead_managed`: bounded behavioral or operational settings. With
   authorization on, a team administrator approves the plan.
-- `user_authorized`: settings that belong to one person, such as their
-  proactive delivery target or context-debug dumps. That person (or an
-  administrator) approves the plan.
+- `user_authorized`: the settings currently marked this way (today the
+  proactive delivery target `delivery.default_target.*` and the context-debug
+  dump settings). The requesting person (or an administrator) may approve the
+  plan only when every setting in the plan is `user_authorized`. A plan that
+  mixes a `user_authorized` setting with any `lead_managed` setting takes the
+  stricter `lead_managed` class and waits for an administrator; stage the
+  `user_authorized` settings in a separate plan when the requesting person
+  should be able to approve them, and tell a member when an administrator must
+  decide.
 - `operator_only`: security, access, credential, storage, transport, listener,
   instance-root, and tool allow/block settings. Agents cannot stage them.
 
@@ -987,8 +1005,9 @@ Before delegating work that needs a tool you cannot hand on, call
 `request_access(tool_id, level, reason, hand_on=true)` at the lowest level the
 work needs (access is a level on a whole tool, never one operation). Access
 approved for one task covers the whole request, including the workers helping
-with it. Use `restrict_access` to block a worker from one tool or operation, and
-`revoke_access` with a grant id to take back what you gave. Both act only in the
+with it. Use `restrict_access` to block a worker from one tool, one operation,
+or a folder or file path, and `revoke_access` with a grant id to take back what
+you gave. Both act only in the
 request you are working on, for its person, and a restriction ends with the
 request; for a restriction on every request, propose a block with
 `propose_access_change`. `list_my_access`
@@ -1459,8 +1478,15 @@ document directly in chat:
    these folders and a file with more than one hard link are refused too.
 2. Call `notify_user` with an attachment object such as
    `{"path":"...","content_type":"image/png","filename":"optional.png","caption":"optional"}`.
-   For browser Web Chat requests, the default `target="auto"` keeps the
-   attachment visible in that same Web Chat thread.
+   Leave `kind` omitted (or `"auto"`): the gateway derives `kind` from the
+   normalized `content_type` (only PNG, JPEG, GIF, and WebP are `image`; non-XML
+   `audio/*` and `video/*` are `audio`/`video`; everything else is `document`)
+   and rejects a `kind` that disagrees with the media type or a malformed
+   `content_type`. In Web Chat only PNG, JPEG, GIF, and WebP appear as inline
+   images; save charts and screenshots as PNG (or another of those formats),
+   because SVG and other image formats arrive as downloadable files. For browser
+   Web Chat requests, the default `target="auto"`
+   keeps the attachment visible in that same Web Chat thread.
 
 Do not paste binary bytes or base64 into `notify_user`; the gateway checks
 the file for the person, copies it once when it receives the message into
@@ -1604,7 +1630,9 @@ local time they asked for, never a UTC conversion; pass `cron_timezone` only
 when they name another zone. Keep known-blocked jobs as inactive drafts. Declare each requirement as a tool catalog id and one of its operations
 (`{"capability_id": "fn:web_research", "operation": "exa_search"}`; for Gmail,
 `cli:google` with `gmail_search` and `gmail_read`, never the function name
-`secure_cli`; `find_tools` lists them, and a blocked check's `suggestions` name
+`secure_cli`; for pauses beyond the team's without-approval wait limit,
+`{"capability_id": "fn:long_wait", "operation": "long_wait"}`, which
+`authorize_scheduled_job_access` lists under `ask_a_person`; `find_tools` lists them, and a blocked check's `suggestions` name
 valid operations); mark branch-dependent needs conditional and leave
 `runtime_discovery` enabled for open-ended work. A saved requirement that names
 a removed tool group id such as `builtin:web_research` blocks the schedule
@@ -1665,17 +1693,19 @@ catalog lacks or a missing account link or sign-in, use `manager_escalation`
 with the schedule and the tool ID. Wait through the existing task workflow and verify the actual
 operation after repair. Never treat a review message as access.
 
-A worker started as its own process starts a claimed run with the schedule's
-permit, which TeamLead signs once per schedule (`scheduled_run_permit_attached`
-in the logs); each check reads the owner's current roles and standing, so a
-disabled owner or a turned-off schedule refuses the run's next tool call within
-30 seconds. A schedule without a permit (new, or its owner is not vouched for:
-`schedule_permit_refused` with the reason) makes the worker ask TeamLead to sign
-that one run. While the TeamLead process is down, or it refuses (for example
-the owner was disabled or the worker no longer holds the claim), the schedule
-stays due and is retried; the logs show `scheduled_run_not_started_unsigned`
-with the reason. Such a run never reaches a model, so there is no
-`access_denied` to answer: check the reason instead of granting access.
+An agent starting a claimed scheduled run uses the schedule's standing permit,
+which the team services' scheduler signs once per schedule
+(`scheduled_run_permit_attached` in the logs); each check reads the owner's
+current roles and standing, so a disabled owner or a turned-off schedule
+refuses the run's next tool call within 30 seconds. A schedule without a usable
+permit (new, or its owner is not vouched for: `schedule_permit_refused` with
+the reason) makes the agent ask the team services' scheduler (`svc.scheduler`,
+`run_context.sign`) to sign that one run. While the team services process is
+down, or it refuses (for example the owner was disabled or the agent no longer
+holds the claim), the schedule stays due and is retried; the logs show
+`scheduled_run_not_started_unsigned` with the reason. Such a run never reaches
+a model, so there is no `access_denied` to answer: check the reason instead of
+granting access.
 
 Change shared rules through `agent.schedule_workers.defaults.<rule>` for the
 team or `agent.schedule_worker_rules.<rule>` with agent-type scope. Add registered

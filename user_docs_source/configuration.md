@@ -197,6 +197,79 @@ must name `memory`. These lists cannot select individual actions; use
 [access blocks](permissions.md) for operation-specific restrictions. MCP server
 tools are not filtered by these lists and their names are refused.
 
+When `agent.tool_presentation` is `index` or `index_and_scripts`, `call_tool`
+and `describe_tools` are kept automatically alongside any non-empty
+`agent.tool_allowlist` so allowed indexed tools remain callable. An empty
+allowlist (`[]`) still allows no tools, and `agent.tool_blocklist` still
+applies.
+
+## How agents' tools are shown
+
+`agent.tool_presentation` decides how the model sees an agent's tools:
+
+- `index_and_scripts` (default): only a small core keeps full tool definitions
+  (messages to the person, files, finding and calling tools, asking for access,
+  the plan, the task queue, and a few frequently needed catalog functions marked
+  `always_shown` in `ua_definitions/access/tools/functions.yaml`, such as
+  `memory`, `get_known_agents`, and `get_available_agent_types`). Every other
+  tool the agent holds is listed in one line in its instructions with its
+  required inputs, key optional inputs marked in the catalog (`key_inputs`), and
+  a count of its remaining optional inputs (`describe_tools` returns the full
+  schema). The agent calls any indexed function in one step through
+  `call_tool(name, inputs)` or directly by name without loading its group first
+  and without counting against `max_tools_per_request`. Agents may also run a
+  short Python script (`run_tool_script`) that chains read-only tool lookups in
+  one step; the script runs in the code sandbox with no files, TCP closed by
+  Landlock, and all socket creation (`socket`, `socketpair`, `io_uring_setup`,
+  covering both UDP and TCP even through `ctypes`, and the same calls made
+  through 32-bit or x32 system call forms) blocked by a Linux seccomp-bpf
+  filter. If the sandbox is off or a host cannot apply Landlock
+  network control (ABI 4+) and the seccomp socket filter, tool scripts are
+  treated as off automatically with one logged warning and agents use the tool
+  index directly. Tools already in the agent's tool list and MCP server tools
+  are still called directly; MCP server tools load on their own before the
+  agent's next model call once it has access, and `use_tools` loads a group's
+  full definitions when the agent wants them.
+- `index`: the same core and one-line tool index as `index_and_scripts`, without
+  `run_tool_script`.
+- `full_definitions`: every tool the agent holds is sent with its full
+  definition, except the catalog's `on_request` groups, which wait for
+  `use_tools` or a skill activation (`call_tool`, `describe_tools`, and
+  `run_tool_script` are withheld).
+
+Measured first-request system prompt size per role
+(`scripts/measure_tool_context.py`, `o200k_base` tokens, including each role's
+bundled skills menu): the **base prompt** is before appending the tool index or
+loadable-tools list, and **as-sent (`index_and_scripts`)** includes the one-line
+tool index appended to the system prompt:
+
+| Role | Representative agent | Base system prompt (vs pre-adoption `release/0.10`) | As-sent system prompt in `index_and_scripts` (vs pre-adoption `release/0.10`) |
+| --- | --- | ---: | ---: |
+| `worker` | `WebResearchAgent` | 4,761 tokens / 22,605 chars (749 skills menu; -47.5% tokens) | 5,735 tokens (4,761 base + 974 index; -36.7% vs 9,060) |
+| `team_lead` | `TeamArchitect` | 9,586 tokens / 46,057 chars (1,213 skills menu; -50.5% tokens) | 12,752 tokens (9,586 base + 3,166 index; -36.1% vs 19,948) |
+| `system` | `InternalImprovementAgent` | 6,092 tokens / 29,292 chars (749 skills menu; -41.4% tokens) | 7,416 tokens (6,092 base + 1,324 index; -28.6% vs 10,391) |
+
+Measured first-request tool definitions, as-sent system prompt, and combined
+first-request total per role (`scripts/measure_tool_context.py`, `o200k_base`
+tokens):
+
+| Role | `full_definitions` | `index` | `index_and_scripts` (default) |
+| --- | ---: | ---: | ---: |
+| `worker` | 11,960 tool tokens (47 shown; 4,761 as-sent prompt; 16,721 total) | 3,734 tool + 868 index tokens (20 shown, 29 indexed; 5,629 as-sent prompt; 9,363 total) | 3,986 tool + 974 index tokens (21 shown, 29 indexed; 5,735 as-sent prompt; 9,721 total) |
+| `team_lead` | 18,936 tool + 585 loadable tokens (77 shown; 10,171 as-sent prompt; 29,107 total) | 5,467 tool + 2,934 index tokens (26 shown, 98 indexed; 12,520 as-sent prompt; 17,987 total) | 5,719 tool + 3,166 index tokens (27 shown, 98 indexed; 12,752 as-sent prompt; 18,471 total) |
+| `system` | 15,430 tool tokens (57 shown; 6,092 as-sent prompt; 21,522 total) | 4,652 tool + 1,189 index tokens (21 shown, 38 indexed; 7,281 as-sent prompt; 11,933 total) | 4,904 tool + 1,324 index tokens (22 shown, 38 indexed; 7,416 as-sent prompt; 12,320 total) |
+
+Skills that name the tool groups they use (`ua-tools`, see [Skills](skills.md))
+work in every setting. With `full_definitions`, activating such a skill loads
+its groups for the task, within the model's tool cap. With `index` and
+`index_and_scripts` the groups are not loaded, because the index already lists
+their functions; the skill result tells the agent to call them through
+`call_tool`.
+
+Access does not change with this setting: every tool call is still checked,
+including calls made through `call_tool`, direct calls to indexed functions, and
+calls made inside `run_tool_script`.
+
 ## Instance Folders
 
 Only the instance root is configurable (`instance_root` in
@@ -737,14 +810,13 @@ ACTIVITY_COLLECTOR_ADMIN_TOKEN=
 `SECURE_TOOL_BROKER_TOKEN` is the secure tool broker's secret. The supervisor
 gives the broker that value and every other process its own token made from
 it, so the broker knows which process is calling; the broker never accepts the
-plain value. A gateway or agent started by hand makes its own token at start. The internal credentials step also writes the
-task-context signing keys (`ACCESS_GATEWAY_SIGNING_KEY`,
-`ACCESS_SCHEDULER_SIGNING_KEY`, `ACCESS_CONTEXT_VERIFY_KEYS`), which sign the
-record of whom each task works for. Do not edit them. The signing keys can also
-come from Docker secrets (`ACCESS_GATEWAY_SIGNING_KEY_FILE`,
-`ACCESS_SCHEDULER_SIGNING_KEY_FILE`); the supervisor derives the verification
-keys from them. See
-[Tool access and account links](permissions.md#tool-access-and-account-links).
+plain value. A gateway or agent started by hand makes its own token at start.
+Who a task works for is proven by protocol 1 authority tokens signed with the
+gateway's and team services' host certificates (managed automatically by the
+installation authority), so no signing keys belong in `team.env` or Docker
+secrets. See
+[Tool access and account links](permissions.md#tool-access-and-account-links)
+and [Upgrading](upgrading.md) if you are upgrading from 0.9.
 
 Every secret can also come from a Docker secret file: set `<NAME>_FILE` to the
 mounted file instead of setting `<NAME>`. A secret file beats a `team.env`
@@ -1657,6 +1729,7 @@ security_layer:
     default_write_source: bitwarden
     openshell_binding_ttl_seconds: 900
     collection_session_ttl_seconds: 900
+    notify_on_agent_capture: true
 ```
 
 For broker-only credentials, prefer:
@@ -1701,8 +1774,11 @@ security_layer:
 ```
 
 Every `tool_setup_recheck_days` days (default 30) since a person last used or
-checked a tool, the broker re-checks it with the same read-only checks as
-TeamLead's setup check. For GitHub (`gh auth status`) and Google (a token check
+checked a tool, the broker's 6-hour maintenance janitor re-checks it with the
+same read-only checks as TeamLead's setup check. Setting
+`tool_setup_recheck_days: 0` turns off only this tool setup re-check; temporary
+credential deletion and per-tenant Sealbox cleanup continue on the 6-hour
+schedule. For GitHub (`gh auth status`) and Google (a token check
 with Google) this asks the service itself; for X it checks that the sign-in is
 stored (X checks it when an agent posts), and for other tools that an account
 is linked (the credential is checked when it is used). When a tool that
@@ -1722,6 +1798,19 @@ for newly collected workflow credentials. Passwords and tokens are submitted
 through broker forms and stay in the configured credential store. Which tool
 uses a credential, and where the broker puts its values, is an
 [account link](permissions.md#account-links), not part of the saved credential.
+When an agent captures a temporary credential from a task file with
+`credential.capture_file`, the person receives one Inbox notice naming the
+agent type, display name, and UTC deletion time (worded as replaced when
+updating an earlier agent capture) unless
+`security_layer.credential_catalog.notify_on_agent_capture` is set to `false`
+(default `true`; restart the broker after changing it). That switch only quiets
+routine captures: when the captured key is used by any of the person's active
+account links, changing what a linked tool signs in with is not routine, so the
+broker always sends an Inbox notice naming the credential, the linked tools now
+using the new value, the new expiry, and how to re-link with `/link <tool>`,
+even when `notify_on_agent_capture` is `false` (the owed notice is recorded
+atomically with the saved credential and retried by the maintenance janitor if
+immediate delivery fails, without sending duplicates).
 
 Agent web requests through the broker (`secure_requests` and
 `credential.api_request`) reach only hosts that a
@@ -1739,8 +1828,25 @@ service. Built-in templates live in `ua_definitions/credential_templates/builtin
 approved agent-customized variants default to
 `<instance_root>/credential_template_overrides.yaml`; see
 `ua_definitions/credential_templates/credential_template_overrides.example.yaml` for a
-non-secret override example. Existing bootstrap env or Docker-secret
-credentials are registered by user-named env var, not copied into the catalog.
+non-secret override example.
+
+Workflow credentials in the catalog never read process environment variables,
+`team.env`, or Docker secrets. Agents can register a credential only against an
+existing password-manager item (`bitwarden`, `onepassword`, `keepass` or
+`vault`) that no other key uses. Over an existing key, an agent may change only
+non-secret details such as a username; it cannot point a secret at another item
+or add, remove or reclassify fields. To add or replace a credential, enter it
+through the broker's secure form or `/link`. The form saves the value in the
+instance's configured credential store (Sealbox unless
+`SECURE_TOOL_BROKER_DEFAULT_CREDENTIAL_WRITE_SOURCE` names another).
+
+Catalog entries saved by older versions with an `env` source no longer resolve
+(`credential_env_source_removed`). At startup and when a team transfer imports
+such an entry, the broker logs one warning per entry naming its owner, key, and
+each field's variable name, never a value. Re-enter each one through the
+broker's form or `/link`. An entry whose only sources are environment variables
+or Sealbox can also be removed through the broker's deletion form; one that also
+names an external password-manager item cannot, so re-entering it is the fix.
 
 To store reusable broker auth payloads in Vault or Bitwarden instead of
 long-lived broker files, configure:
@@ -1801,8 +1907,13 @@ sandboxed command can:
 - use any extra paths you list outside the instance root.
 
 Landlock can only add access, never take part of a folder away, so a folder
-with a blocked folder inside it is left out of the command entirely; the
-command result's sandbox note says so, and file tools still reach the rest.
+with a blocked folder or file inside it is left out of the command entirely;
+the command result's sandbox note says so, and file tools still reach the rest.
+Code mounts are folders only, and the sandbox never mounts a folder reached
+through a symbolic link or a folder the runtime itself cannot open: each mount
+is verified from its trusted root without following links during planning,
+checked again when building the policy, and walked component by component with
+`O_NOFOLLOW` by the Landlock launcher before starting the command.
 
 It cannot read `team.env`, the instance configuration, control files,
 credential files, databases, runtime records, other people's folders, or other
@@ -1811,7 +1922,8 @@ processes' memory and environment. The runtime sets `SKILLS_DIR` to
 Environment variables that name a path outside these areas (for example a
 `GIT_CONFIG_GLOBAL` in your home directory) are removed for the command.
 Commands may create links in the folders they can write (Python environments
-need them); file tools, attachments and the gateway never follow those links.
+need them); file tools, attachments, the gateway, and subsequent sandbox mounts
+never follow those links.
 
 **Network.** A command can open TCP connections and listen on a port when the
 agent and its person hold [internet access](permissions.md#internet-access),
@@ -2122,6 +2234,18 @@ An accepted Objective work profile is separate: its `tool_calls` total is the
 authoritative session limit, while `checkpoint_reserve_tool_calls` holds at most
 five attempts for the checkpoint-only `record_objective_work_checkpoint` pass.
 The reserve does not fund research, shell, delegation, or other material work.
+
+`agent.max_wait_minutes_without_approval` (default `20`) and
+`agent.max_wait_minutes_with_approval` (default `1440`, hard ceiling `1440` =
+24 hours) set how many total minutes a single task may pause itself using
+`wait` and `long_wait` respectively. Both budgets are tracked **per task**:
+each delegated subtask has its own budget and its waits do not count against
+its parent task's budget. Both values must be whole numbers of at
+least `1`, and `max_wait_minutes_with_approval` must be at least
+`max_wait_minutes_without_approval` and at most `1440`; invalid values refuse
+to load. Both settings are team-wide only (per-agent-type overrides in
+`agent_types` are refused) and operator-only (agents cannot stage changes to
+them).
 
 Objective, Plan, and bounded-session ownership survives TeamArchitect process
 replacement. The durable owner is the same-team `TeamArchitect` role, represented

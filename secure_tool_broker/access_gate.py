@@ -12,7 +12,8 @@ For each request it:
    the ones the request claims to act for; identity is enforced in both
    authorization modes (plan section 11);
 3. resolves the operation and level from the current tool catalog;
-4. refuses requests to hosts no web API tool (``http:*``) covers, in both modes;
+4. refuses requests to hosts no web API tool (``http:*``) covers and
+   unparsed CLI command lines (``command_line_rejected``), in both modes;
 5. when authorization is enabled, asks the access service for the agent side
    and the person side (``access_control.decisions``);
 6. for a tool that uses a linked credential, finds the account link: the
@@ -34,21 +35,40 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
-from access_catalog.catalog import UNLISTED_WEB_TOOL, CatalogSource, ToolCatalog, mcp_tool_id
+from access_catalog.catalog import (
+    UNLISTED_WEB_TOOL,
+    CatalogSource,
+    ToolCatalog,
+    mcp_tool_id,
+)
 from access_control.account_sharing import TeamAccountSharing, fixed_sharing, fixed_sharing_text
 from access_control.caller_tokens import BrokerCaller
 from access_control.cedar import CedarAccessClient
-from access_control.decisions import AccessService
+from access_control.data_folders import folder_roots_provider
+from access_control.decisions import FILES_TOOL_ID, REASON_ACCESS_DENIED, AccessService
 from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
-from access_control.identity import ContextVerifier, IdentityRejected
-from access_control.task_identity import ScheduleRunLookup, job_schedule_id, resolve_task_identity
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    IdentityRejected,
+    TrustProvider,
+)
+from access_control.task_identity import (
+    ScheduleRunLookup,
+    job_schedule_id,
+    resolve_task_identity,
+    resolve_task_identity_async,
+)
 from custom_messages.contracts.access_v2 import (
+    REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED,
     REASON_ACCOUNT_LINK_MISSING,
     REASON_ACCOUNT_LINK_OUTDATED,
     REASON_GATE_LINK_MISSING,
+    AccessDecisionV1,
+    AccessLevel,
     AccountLinkV1,
     AccountMode,
     AccountSharing,
@@ -59,6 +79,8 @@ from custom_messages.contracts.access_v2 import (
     injections_match,
 )
 from secure_tool_broker.account_links import ACCESS_STORE_MISSING_NEXT_STEP, ACCESS_STORE_MISSING_TEXT
+from secure_tool_broker.cli_passthrough import REASON_COMMAND_LINE_REJECTED
+from secure_tool_broker.credential_catalog import linked_credential_state
 from secure_tool_broker.tool_setup_tracking import note_gate_link_missing, note_link_missing
 from secure_tools.auth_methods import tool_sign_in
 from secure_tools.chat_commands import link_command
@@ -69,7 +91,6 @@ logger = logging.getLogger(__name__)
 
 REASON_IDENTITY_REJECTED = "access_identity_rejected"
 REASON_UNLISTED_HOST = "access_unlisted_host"
-REASON_ACCESS_DENIED = "access_denied"
 
 
 @dataclass(frozen=True)
@@ -81,6 +102,8 @@ class GateResult:
     resolution: OperationResolutionV1 | None = None
     person_id: str | None = None
     work_id: str | None = None
+    person_roles: tuple[str, ...] = ()
+    schedule_id: str | None = None
     account_link: AccountLinkV1 | None = None
     gate_link: AccountLinkV1 | None = None
 
@@ -104,7 +127,7 @@ def _text(context: Mapping[str, Any], key: str) -> str | None:
 @dataclass
 class BrokerAccessGate:
     catalogs: CatalogSource
-    verifier: ContextVerifier
+    verifier: AuthorityTokenVerifier
     team_id: str
     access: AccessService | None  # None when authorization is disabled
     links: AccessRepository | None = None  # account links; used in both modes
@@ -147,21 +170,11 @@ class BrokerAccessGate:
             return "The request names another team."
         return None
 
-    def _person(self, context: Mapping[str, Any]) -> tuple[PersonPrincipal | None, str | None, str]:
-        """The verified person (None for verified work without one), the scheduled job the task
-        is a run of (None outside job runs, ``task_identity.job_schedule_id``), and the request
-        it works on (the signed context id, which access for one task is bound to); raises when
-        nothing verifies them."""
-
-        verified = resolve_task_identity(
-            verifier=self.verifier,
-            team_id=self.team_id,
-            task_context=context.get("task_context"),
-            schedule_run=context.get("schedule_run"),
-            schedule_runs=self.schedule_runs,
-        )
+    def _person_from_verified(
+        self, verified: Any, context: Mapping[str, Any]
+    ) -> tuple[PersonPrincipal | None, str | None, str]:
         if _text(context, "canonical_user_id") != verified.person_id:
-            raise IdentityRejected("The request names a different person than its signed task context.")
+            raise IdentityRejected("The request names a different person than its authority token.")
         schedule_id = (
             job_schedule_id(verified, self.schedule_runs, lead_agent_type=self.access.lead_agent_type)
             if self.access is not None
@@ -175,12 +188,39 @@ class BrokerAccessGate:
             verified.context_id,
         )
 
+    def _person(self, context: Mapping[str, Any]) -> tuple[PersonPrincipal | None, str | None, str]:
+        """The verified person (None for verified work without one), the scheduled job the task
+        is a run of (None outside job runs, ``task_identity.job_schedule_id``), and the request
+        it works on (the token's request id, which access for one task is bound to); raises when
+        nothing verifies them."""
+
+        verified = resolve_task_identity(
+            verifier=self.verifier,
+            team_id=self.team_id,
+            task_context=context.get("task_context"),
+            schedule_run=context.get("schedule_run"),
+            schedule_runs=self.schedule_runs,
+        )
+        return self._person_from_verified(verified, context)
+
+    async def _person_async(self, context: Mapping[str, Any]) -> tuple[PersonPrincipal | None, str | None, str]:
+        """Async variant of ``_person`` that fetches missing issuer trust records once before verifying (C12)."""
+
+        verified = await resolve_task_identity_async(
+            verifier=self.verifier,
+            team_id=self.team_id,
+            task_context=context.get("task_context"),
+            schedule_run=context.get("schedule_run"),
+            schedule_runs=self.schedule_runs,
+        )
+        return self._person_from_verified(verified, context)
+
     def verified_person_id(self, caller: BrokerCaller, context: Mapping[str, Any]) -> str | None:
         """The person a model call's task works for, verified like a tool call's; None for work for nobody.
 
         Used by the model key lookup (``secure_tool_broker.model_keys``) to
         give a person's own key only to their own tasks. Raises
-        ``IdentityRejected`` when the caller or the signed context does not check out.
+        ``IdentityRejected`` when the caller or the authority token does not check out.
         """
 
         problem = self._identity_problem(caller, context)
@@ -189,29 +229,43 @@ class BrokerAccessGate:
         person, _schedule_id, _context_id = self._person(context)
         return person.person_id if person is not None else None
 
+    async def verified_person_id_async(self, caller: BrokerCaller, context: Mapping[str, Any]) -> str | None:
+        """Async variant of ``verified_person_id`` with on-demand issuer certificate fetching (C12)."""
+
+        problem = self._identity_problem(caller, context)
+        if problem is not None:
+            raise IdentityRejected(problem)
+        person, _schedule_id, _context_id = await self._person_async(context)
+        return person.person_id if person is not None else None
+
     def check_broker_action(
         self, caller: BrokerCaller, provider: str, action: str, params: Mapping[str, Any], context: Mapping[str, Any]
     ) -> GateResult:
         return self.check(caller, self.catalog.resolve_broker_action(provider, action, params), context)
+
+    async def check_broker_action_async(
+        self, caller: BrokerCaller, provider: str, action: str, params: Mapping[str, Any], context: Mapping[str, Any]
+    ) -> GateResult:
+        return await self.check_async(caller, self.catalog.resolve_broker_action(provider, action, params), context)
 
     def check_mcp(
         self, caller: BrokerCaller, connection_name: str, operation: str, context: Mapping[str, Any]
     ) -> GateResult:
         return self.check(caller, self.catalog.resolve_mcp(mcp_tool_id(connection_name), operation), context)
 
-    def check(
-        self, caller: BrokerCaller, resolution: OperationResolutionV1, context: Mapping[str, Any]
+    async def check_mcp_async(
+        self, caller: BrokerCaller, connection_name: str, operation: str, context: Mapping[str, Any]
     ) -> GateResult:
-        """Check one resolved operation; resolve it from ``self.catalog`` so the
-        access service decides against the same catalog."""
+        return await self.check_async(caller, self.catalog.resolve_mcp(mcp_tool_id(connection_name), operation), context)
 
-        problem = self._identity_problem(caller, context)
-        if problem is not None:
-            return self._refuse(REASON_IDENTITY_REJECTED, problem, context, resolution=resolution)
-        try:
-            person, schedule_id, work_id = self._person(context)
-        except (IdentityRejected, ValueError) as exc:
-            return self._refuse(REASON_IDENTITY_REJECTED, str(exc), context, resolution=resolution)
+    def _decide_with_verified_person(
+        self,
+        resolution: OperationResolutionV1,
+        context: Mapping[str, Any],
+        person: PersonPrincipal | None,
+        schedule_id: str | None,
+        work_id: str,
+    ) -> GateResult:
         if resolution.tool_id == UNLISTED_WEB_TOOL:
             return self._refuse(
                 REASON_UNLISTED_HOST,
@@ -221,6 +275,13 @@ class BrokerAccessGate:
                     "Ask TeamLead to propose a web API tool for this service, "
                     "or use the web research tools for public pages."
                 ),
+                resolution=resolution,
+            )
+        if resolution.command_line_rejected:
+            return self._refuse(
+                REASON_COMMAND_LINE_REJECTED,
+                resolution.detail or "The command line could not be parsed.",
+                context,
                 resolution=resolution,
             )
         person_id = person.person_id if person else None
@@ -238,13 +299,103 @@ class BrokerAccessGate:
                 agent=agent,
                 person=person,
                 resolution=resolution,
-                # The signed request id, never the task id the caller names.
+                # The verified token request id, never the task id the caller names.
                 task_id=work_id,
                 hand_on_for_task=True,
             )
             if not decision.allowed:
                 return GateResult(False, REASON_ACCESS_DENIED, decision.reason, decision.next_step, resolution)
-        return self._with_account(resolution, person_id, context, work_id=work_id)
+        return self._with_account(
+            resolution,
+            person_id,
+            context,
+            work_id=work_id,
+            person_roles=tuple(person.roles) if person is not None else (),
+            schedule_id=schedule_id,
+        )
+
+    def decide_folder_for_context(
+        self,
+        context: Any,
+        target_id: str,
+        *,
+        is_file: bool = True,
+        level: AccessLevel = AccessLevel.WRITE,
+        consume: bool = True,
+        operation_id: str | None = None,
+    ) -> AccessDecisionV1 | None:
+        """Decide one file or folder use with the same verified agent and person as ``check``.
+
+        Returns ``None`` when authorization is disabled, matching ``custom_tools.file_access``.
+        """
+
+        if self.access is None:
+            return None
+        operation = f"{'file' if is_file else 'folder'}.{level.value}"
+        agent_id = str(getattr(context, "agent_id", None) or "").strip()
+        agent_type = str(getattr(context, "named_agent_type", None) or "").strip()
+        if not agent_id or not agent_type:
+            return AccessDecisionV1(
+                allowed=False,
+                tool_id=FILES_TOOL_ID,
+                operation=operation,
+                level=level,
+                reason="The request does not name the agent that makes it.",
+                next_step="Run this action from a verified agent task context.",
+            )
+        person_id = str(getattr(context, "canonical_user_id", None) or "").strip() or None
+        person_roles = tuple(getattr(context, "person_roles", ()) or ())
+        person = PersonPrincipal(person_id, self.team_id, person_roles) if person_id is not None else None
+        work_id = str(getattr(context, "work_id", None) or "").strip() or None
+        schedule_id = str(getattr(context, "schedule_id", None) or "").strip() or None
+        agent = AgentPrincipal(
+            agent_id,
+            agent_type,
+            self.access.agent_role_of(agent_type),
+            self.team_id,
+            schedule_id=schedule_id,
+            work_id=work_id,
+        )
+        return self.access.decide_folder(
+            agent=agent,
+            person=person,
+            target_id=target_id,
+            is_file=is_file,
+            level=level,
+            task_id=work_id,
+            consume=consume,
+            hand_on_for_task=True,
+            operation_id=operation_id,
+        )
+
+    def check(
+        self, caller: BrokerCaller, resolution: OperationResolutionV1, context: Mapping[str, Any]
+    ) -> GateResult:
+        """Check one resolved operation; resolve it from ``self.catalog`` so the
+        access service decides against the same catalog."""
+
+        problem = self._identity_problem(caller, context)
+        if problem is not None:
+            return self._refuse(REASON_IDENTITY_REJECTED, problem, context, resolution=resolution)
+        try:
+            person, schedule_id, work_id = self._person(context)
+        except (IdentityRejected, ValueError) as exc:
+            return self._refuse(REASON_IDENTITY_REJECTED, str(exc), context, resolution=resolution)
+        return self._decide_with_verified_person(resolution, context, person, schedule_id, work_id)
+
+    async def check_async(
+        self, caller: BrokerCaller, resolution: OperationResolutionV1, context: Mapping[str, Any]
+    ) -> GateResult:
+        """Async variant of ``check`` that fetches missing issuer trust records once before verifying (C12)."""
+
+        problem = self._identity_problem(caller, context)
+        if problem is not None:
+            return self._refuse(REASON_IDENTITY_REJECTED, problem, context, resolution=resolution)
+        try:
+            person, schedule_id, work_id = await self._person_async(context)
+        except (IdentityRejected, ValueError) as exc:
+            return self._refuse(REASON_IDENTITY_REJECTED, str(exc), context, resolution=resolution)
+        return self._decide_with_verified_person(resolution, context, person, schedule_id, work_id)
 
     def account_sharing(self) -> TeamAccountSharing | None:
         """The team's sharing choices, from the access store the links are in (both authorization modes).
@@ -256,11 +407,19 @@ class BrokerAccessGate:
             return None
         return TeamAccountSharing(self.links, self.team_id)
 
-    def account_link_for(self, tool_id: str, person_id: str | None) -> AccountLinkV1 | None:
-        """The person's own link for a tool, or else the team's: only the owners the tool and the team's sharing allow."""
+    def resolve_account_link(
+        self, tool_id: str, person_id: str | None, *, now: datetime | None = None
+    ) -> tuple[AccountLinkV1 | None, AccountLinkV1 | None]:
+        """Return ``(usable_link, expired_link)`` for ``tool_id`` and ``person_id``.
+
+        An expired personal link is treated as absent so the team's shared
+        account still applies when the team shares the service; ``expired_link``
+        records the expired link when no usable fallback exists so callers can
+        refuse with ``REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED``.
+        """
 
         if self.links is None:
-            return None
+            return None, None
         tool = self.catalog.tools.get(tool_id)
         if tool is None:
             logger.warning(
@@ -268,19 +427,37 @@ class BrokerAccessGate:
                 "event=broker_account_link_unknown_tool tool_id=%s",
                 tool_id,
             )
-            return None
+            return None, None
         owners = TeamAccountSharing(self.links, self.team_id).link_owners(tool)
+        expired_own: AccountLinkV1 | None = None
         if person_id and LinkOwnerKind.PERSON in owners:
             own = self.links.active_link(
                 self.team_id, tool_id, LinkOwnerKind.PERSON, person_id, purpose=LinkPurpose.ACCOUNT
             )
             if own is not None:
-                return own
+                own_state = linked_credential_state(own, now=now)
+                if own_state == "usable":
+                    return own, None
+                if own_state == "expired":
+                    expired_own = own
         if LinkOwnerKind.TEAM not in owners:
-            return None
-        return self.links.active_link(
+            return None, expired_own
+        team_link = self.links.active_link(
             self.team_id, tool_id, LinkOwnerKind.TEAM, self.team_id, purpose=LinkPurpose.ACCOUNT
         )
+        if team_link is not None:
+            team_state = linked_credential_state(team_link, now=now)
+            if team_state == "usable":
+                return team_link, expired_own
+            if team_state == "expired":
+                return None, expired_own or team_link
+        return None, expired_own
+
+    def account_link_for(self, tool_id: str, person_id: str | None) -> AccountLinkV1 | None:
+        """The person's own usable link for a tool, or else the team's: only the owners the tool and sharing allow."""
+
+        link, _expired = self.resolve_account_link(tool_id, person_id)
+        return link
 
     def gate_link_for(self, tool_id: str) -> AccountLinkV1 | None:
         """The team's active gate credential link for a web API tool, regardless of account sharing."""
@@ -327,6 +504,26 @@ class BrokerAccessGate:
                 next_step=gate_link_next_step(tool),
                 resolution=resolution,
             )
+        gate_state = linked_credential_state(gate_link)
+        if gate_state == "expired":
+            note_gate_link_missing(self.links, self.team_id, person_id, tool.tool_id)
+            return None, self._refuse(
+                REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED,
+                f"The temporary team gate credential linked to {tool.display_name} has expired, "
+                "so the broker did not send the request.",
+                context,
+                next_step=expired_link_next_step(tool, gate_link),
+                resolution=resolution,
+            )
+        if gate_state == "missing":
+            note_gate_link_missing(self.links, self.team_id, person_id, tool.tool_id)
+            return None, self._refuse(
+                REASON_GATE_LINK_MISSING,
+                f"{tool.display_name} requires a team gate credential before requests can be sent, and none is linked.",
+                context,
+                next_step=gate_link_next_step(tool),
+                resolution=resolution,
+            )
         if not injections_match(gate_link.injections, tool.gate_injections):
             note_gate_link_missing(self.links, self.team_id, person_id, tool.tool_id)
             return None, self._refuse(
@@ -346,10 +543,19 @@ class BrokerAccessGate:
         context: Mapping[str, Any],
         *,
         work_id: str | None = None,
+        person_roles: tuple[str, ...] = (),
+        schedule_id: str | None = None,
     ) -> GateResult:
         tool = self.catalog.tools.get(resolution.tool_id)
         if tool is None:
-            return GateResult(True, resolution=resolution, person_id=person_id, work_id=work_id)
+            return GateResult(
+                True,
+                resolution=resolution,
+                person_id=person_id,
+                work_id=work_id,
+                person_roles=person_roles,
+                schedule_id=schedule_id,
+            )
         gate_link, refusal = self._check_gate_link(tool, resolution, person_id, context)
         if refusal is not None:
             return refusal
@@ -359,15 +565,26 @@ class BrokerAccessGate:
                 resolution=resolution,
                 person_id=person_id,
                 work_id=work_id,
+                person_roles=person_roles,
+                schedule_id=schedule_id,
                 gate_link=gate_link,
             )
         if tool_sign_in(tool.tool_id) is not None:
             # A sign-in tool with a team fallback (X): the executor uses the
             # person's own sign-in first, and this team link (only while the
             # team shares the service) without one; it tells the person how to
-            # sign in when neither exists. An outdated team fallback link is
-            # skipped rather than refusing callers who have their own sign-in.
-            team_link = self.account_link_for(tool.tool_id, None)
+            # sign in when neither exists. An outdated or expired team fallback
+            # link is skipped rather than refusing callers who have their own sign-in.
+            team_link, expired_team = self.resolve_account_link(tool.tool_id, None)
+            if team_link is None and expired_team is not None:
+                logger.warning(
+                    "The team's fallback account link for a sign-in tool has an expired credential and will not be used. "
+                    "event=broker_team_link_expired tool_id=%s link_id=%s person_id=%s next_step=%s",
+                    tool.tool_id,
+                    expired_team.link_id,
+                    person_id,
+                    expired_link_next_step(tool, expired_team),
+                )
             if team_link is not None and not injections_match(team_link.injections, tool.credential_injections):
                 logger.warning(
                     "The team's fallback account link for a sign-in tool is outdated and will not be used. "
@@ -383,6 +600,8 @@ class BrokerAccessGate:
                 resolution=resolution,
                 person_id=person_id,
                 work_id=work_id,
+                person_roles=person_roles,
+                schedule_id=schedule_id,
                 account_link=team_link,
                 gate_link=gate_link,
             )
@@ -400,10 +619,19 @@ class BrokerAccessGate:
                 next_step=ACCESS_STORE_MISSING_NEXT_STEP,
                 resolution=resolution,
             )
-        link = self.account_link_for(tool.tool_id, person_id)
+        link, expired_link = self.resolve_account_link(tool.tool_id, person_id)
         if link is None:
             note_link_missing(self.links, self.team_id, person_id, tool.tool_id)
             team_used = TeamAccountSharing(self.links, self.team_id).team_account_used(tool)
+            if expired_link is not None:
+                return self._refuse(
+                    REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED,
+                    f"The temporary credential linked to {tool.display_name} has expired, "
+                    "so the broker has no usable credential.",
+                    context,
+                    next_step=expired_link_next_step(tool, expired_link, team_used=team_used),
+                    resolution=resolution,
+                )
             return self._refuse(
                 REASON_ACCOUNT_LINK_MISSING,
                 f"No account is linked for {tool.display_name}, so the broker has no credential to use.",
@@ -426,6 +654,8 @@ class BrokerAccessGate:
             resolution=resolution,
             person_id=person_id,
             work_id=work_id,
+            person_roles=person_roles,
+            schedule_id=schedule_id,
             account_link=link,
             gate_link=gate_link,
         )
@@ -438,6 +668,36 @@ def gate_link_next_step(tool: ToolDefinitionV1, *, outdated: bool = False) -> st
     if outdated:
         return f"A team administrator links the team's gate credential for {tool.display_name} again with {command}."
     return f"A team administrator links the team's gate credential for {tool.display_name} with {command}."
+
+
+def expired_link_next_step(
+    tool: ToolDefinitionV1,
+    link: AccountLinkV1,
+    *,
+    team_used: bool = False,
+) -> str:
+    """What to do when an active link's temporary credential has expired."""
+
+    if link.purpose is LinkPurpose.GATE:
+        command = link_command(tool.tool_id, purpose=LinkPurpose.GATE)
+        return f"A team administrator links a new team gate credential for {tool.display_name} with {command}."
+    if link.owner_kind is LinkOwnerKind.TEAM:
+        team_cmd = link_command(tool.tool_id, LinkOwnerKind.TEAM)
+        if LinkOwnerKind.PERSON in tool.link_owners:
+            own_cmd = link_command(tool.tool_id)
+            return (
+                f"A team administrator links a new team account for {tool.display_name} with {team_cmd}, "
+                f"or link your own with {own_cmd}."
+            )
+        return f"A team administrator links a new team account for {tool.display_name} with {team_cmd}."
+    own_cmd = link_command(tool.tool_id)
+    if team_used:
+        team_cmd = link_command(tool.tool_id, LinkOwnerKind.TEAM)
+        return (
+            f"Link a new account for {tool.display_name} with {own_cmd}, "
+            f"or a team administrator can link the team's account with {team_cmd}."
+        )
+    return f"Link a new account for {tool.display_name} with {own_cmd}."
 
 
 def outdated_link_next_step(tool: ToolDefinitionV1, link: AccountLinkV1) -> str:
@@ -489,25 +749,27 @@ def build_broker_access_gate(
     authorization_enabled: bool,
     storage_settings: StorageSettings | None = None,
     cedar_binary: str | None = None,
-    verify_keys: str | None = None,
+    trust: TrustProvider = None,
+    verifier: AuthorityTokenVerifier | None = None,
     lead_agent_type: str = "TeamArchitect",
     service_urls: Mapping[str, str] | None = None,
 ) -> BrokerAccessGate:
-    """The broker's gate: identity and catalog always, grants when enabled.
+    """The broker's gate: protocol 1 authority-token identity and catalog always, grants when enabled.
 
     ``service_urls`` gives the configured address of each service the
     instance runs itself (``access_catalog.catalog.CRAWL4AI_URL_SETTING``),
     so the Crawl4AI web tool matches the server the agents' tools call.
     """
 
-    verifier = ContextVerifier.from_env() if verify_keys is None else ContextVerifier.from_value(verify_keys)
-    if not verifier.keys:
-        logger.error(
-            "No task-context verification keys are configured, so the broker refuses every agent tool use. "
-            "Regenerate internal credentials. event=task_context_verify_keys_missing"
-        )
     catalogs = CatalogSource(instance_root, service_urls=service_urls)
     store = AccessRepository(storage_settings) if storage_settings is not None else None
+    if verifier is None:
+        if trust is None:
+            logger.error(
+                "No protocol 1 trust source is configured for the broker, so it refuses every agent tool use. "
+                "event=broker_trust_source_missing"
+            )
+        verifier = AuthorityTokenVerifier(trust, people=store)
     access: AccessService | None = None
     if authorization_enabled:
         if store is None:
@@ -519,6 +781,7 @@ def build_broker_access_gate(
             team_id=team_id,
             agent_role_of=agent_role_resolver(lead_agent_type),
             lead_agent_type=lead_agent_type,
+            folder_roots=folder_roots_provider(instance_root, store, team_id),
         )
     return BrokerAccessGate(
         catalogs=catalogs,
@@ -531,16 +794,19 @@ def build_broker_access_gate(
 
 
 __all__ = [
+    "REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED",
     "REASON_ACCOUNT_LINK_MISSING",
     "REASON_ACCOUNT_LINK_OUTDATED",
     "REASON_GATE_LINK_MISSING",
     "account_link_next_step",
     "BrokerAccessGate",
     "build_broker_access_gate",
+    "expired_link_next_step",
     "gate_link_next_step",
     "GateResult",
     "outdated_link_next_step",
     "REASON_ACCESS_DENIED",
+    "REASON_COMMAND_LINE_REJECTED",
     "REASON_IDENTITY_REJECTED",
     "REASON_UNLISTED_HOST",
 ]

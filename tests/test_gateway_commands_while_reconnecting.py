@@ -77,15 +77,34 @@ async def test_a_hosted_chat_stop_command_not_sent_while_reconnecting_says_so(
     assert chat.lead.durable == []
 
 
+class _RefusingTeamServices:
+    """Team services command path when the message server refuses the send while reconnecting."""
+
+    def __init__(self) -> None:
+        self.attempted_schedule_ids: list[str] = []
+
+    async def command(self, kind: str, body: dict, *, person_ref: str, request_id: str) -> dict:
+        del person_ref, request_id
+        if kind == "schedules.install" and body.get("schedule_id"):
+            self.attempted_schedule_ids.append(str(body["schedule_id"]))
+        raise GatewayMessageServerReconnecting()
+
+
 @pytest.mark.asyncio
 async def test_a_hosted_chat_reminder_not_sent_while_reconnecting_says_so(tmp_path: Path) -> None:
     chat = _telegram_chat(tmp_path)
     _reconnecting(chat)
+    refusing_team = _RefusingTeamServices()
+    chat.gateway._schedule_application._team_commands._team_services = refusing_team  # type: ignore[assignment]
 
     replies = await chat.person_says("remind me every 5 minutes to stretch")
 
     assert [reply.text for reply in replies] == [MESSAGE_NOT_SENT_RECONNECTING_TEXT]
     assert chat.lead.durable == []
+    assert len(refusing_team.attempted_schedule_ids) == 1
+    # F9: nothing is written to gateway_requests or gateway_scheduled_targets when install fails.
+    assert chat.store.list_requests_for_session(chat.session.session_key) == []
+    assert chat.store.get_scheduled_target(refusing_team.attempted_schedule_ids[0]) is None
 
 
 class _RefusingCommands:
