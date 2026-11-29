@@ -71,7 +71,6 @@ from transfer_codec.crypto import TransferKeyError
 from transfer_codec.errors import TransferError
 from transfer_codec.export_requests import (
     EXPORT_FILE_SUFFIX,
-    NOTE_MAX_CHARS,
     TeamExportPassphraseRequestV1,
     TeamExportPassphraseV1,
     TeamExportProcessEndedV1,
@@ -240,7 +239,7 @@ def _published(
 ) -> TeamExportResultV1:
     """The success result for a published archive; nothing after publishing undoes it (module docstring)."""
 
-    notes = list(report.notes)
+    note = ""
     try:
         _give_to_data_folder_owner((exports_dir, report.path), source.layout.root)
     except Exception as exc:  # OSError mostly; a stop signal now must not hide a written file either
@@ -251,7 +250,7 @@ def _published(
             report.path.name,
             type(exc).__name__,
         )
-        notes.append(OWNER_NOT_SET_NOTE)
+        note = OWNER_NOT_SET_NOTE
     return TeamExportResultV1(
         export_id=export_id,
         team_id=source.team_id,
@@ -261,15 +260,8 @@ def _published(
         file_name=report.path.name,
         size_bytes=_file_size(report.path, export_id),
         sections=export_sections(report.manifest),
-        note=result_note(notes),
+        note=note,
     )
-
-
-def result_note(notes: list[str]) -> str:
-    """The notes in one line within the result's limit; a cut one ends with an ellipsis (the CLI prints them whole)."""
-
-    text = " ".join(notes)
-    return text if len(text) <= NOTE_MAX_CHARS else text[: NOTE_MAX_CHARS - 1] + "\u2026"
 
 
 def _file_size(path: Path, export_id: str) -> int:

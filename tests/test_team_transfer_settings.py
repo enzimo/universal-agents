@@ -356,13 +356,12 @@ def test_wait_limits_and_worker_pool_backoff_transfer_normally(tmp_path: Path, c
     path, _config = _old_instance(tmp_path, customize)
     out = tmp_path / "team.uatransfer"
     with caplog.at_level("WARNING", logger="team_transfer.settings"):
-        report = export_team(
+        export_team(
             export_source(path), out, PASSPHRASE, owner_person_id="usr_owner", sections=(SettingsSection(),),
             key_derivation=new_key_derivation(**FAST_KEYS),
         )
 
     assert SettingsSection.schema_version == 9
-    assert report.notes == ()
     assert "event=team_transfer_setting_not_carried" not in caplog.text
     assert {record.dotted: record.value for record in _records(out)} == {
         "agent.max_wait_minutes_without_approval": 10,
