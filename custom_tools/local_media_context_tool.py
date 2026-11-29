@@ -23,7 +23,7 @@ from strands import tool
 from custom_tools import file_access
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.task_uploads import TaskUpload, open_task_upload, read_failed
-from custom_transport.protocol1.blobs import BlobError
+from custom_transport.protocol1.blob_errors import BlobError
 
 
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024

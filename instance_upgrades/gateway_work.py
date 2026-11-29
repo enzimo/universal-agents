@@ -19,24 +19,28 @@ Plan 13C.9 / step 6a (A8):
   - Backfills ``gateway_scheduled_targets`` in the gateway store for any schedule whose
     ``session_key`` was converted so scheduled deliveries still resolve to the right chat.
   - Converts legacy ``storage_type="local"`` / ``"nats_object"`` attachment references in stored
-    records (including ``conversation_task_links.attachments_json`` and
-    ``gateway_held_guidance.steering_json``) into canonical ``UA1_BLOBS`` ``storage_type="blob"``
-    references when a valid digest and size are present.
+    records (including ``conversation_task_links.attachments_json``,
+    ``gateway_held_guidance.steering_json``, ``gateway_deliveries.payload_json``, and
+    ``gateway_questions.query_payload_json``) into canonical ``UA1_BLOBS``
+    ``AttachmentStorageRef`` (``storage_type="blob"``) references when a valid digest and size
+    are present.
   - Any record with chat fields that lacks both ``session_key`` and ``delivery_ref``, any legacy
     attachment lacking a valid digest, or any unconvertible deferred entry for a deleted wrapper
     kind is never silently dropped: the obsolete fields/entries are cleared or removed, logged with
     identifiers, and reported to administrators in one durable Access Inbox notice
     (``AccessNoticeKind.GATEWAY_WORK_UPGRADE``).
 - **Old queued messages in ``<prefix>_WORK`` (NATS JetStream):**
-  - Scans ``<prefix>_WORK`` for messages on the moved gateway<->agent paths (``<prefix>.lead.work``,
-    ``Task``/``TaskQuery``/``UserNotification``/``DeliveryReceipt`` on gateway response subjects, or
-    ``UserNotification``/``DeliveryReceipt`` anywhere), leaving non-moved work (delegation, stops,
+  - Scans ``<prefix>_WORK`` via ``STREAM.MSG.GET`` (``next_by_subj``) for messages on the deleted
+    ``<prefix>.lead.work`` subject (every message unconditionally, because its consumer is
+    deleted), ``Task``/``TaskQuery``/``UserNotification``/``DeliveryReceipt`` on gateway response
+    subjects, person-requester ``Task``/``TaskQuery`` messages, or ``UserNotification``/
+    ``DeliveryReceipt`` anywhere, leaving non-moved work on remaining subjects (delegation, stops,
     steering, credential forms, tool setup, signup automation) untouched.
   - Checks ``UA1_DLQ_<team>`` room before moving anything; stops with a plain error without
     modifying ``<prefix>_WORK`` or writing the upgrade marker if room is insufficient.
   - Sets each moved message aside into ``UA1_DLQ_<team>`` with reason ``upgrade_old_format`` via
-    ``DeadLetterSetter`` and deletes that exact sequence from ``<prefix>_WORK`` only after
-    set-aside succeeds, recording each set-aside item in the administrator notice.
+    ``DeadLetterSetter``, persists the administrator notice entry to the pending report, and
+    deletes that exact sequence from ``<prefix>_WORK`` only after both succeed.
   - Deletes the obsolete ``lead_<team>`` consumer on ``<prefix>_WORK`` if present.
 - **Idempotency:** once ``state/upgrades/gateway-work.json`` records completion for the current
   team and no pending report remains, a second start returns ``already_done=True`` without touching
@@ -70,7 +74,11 @@ from custom_transport.protocol1.dead_letters import (
     extract_old_envelope_summary,
 )
 from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-from custom_transport.protocol1.work_blobs import canonical_sha256_b64url
+from custom_transport.protocol1.work_blobs import (
+    canonical_sha256_b64url,
+    sha256_hex_from_b64url,
+    validate_protocol1_media_type,
+)
 from custom_transport.subjects import NatsSubjectMapper, encode_durable_name
 from installation_authority.expected_hosts import (
     GATEWAY_ROLE,
@@ -84,6 +92,7 @@ from storage.postgres_connection import connect_postgres
 from storage.runtime_snapshot_layout import canonical_json, payload_digest
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
+from storage.table_columns import ensure_column, table_column_names
 
 if TYPE_CHECKING:
     from assistant_gateway.config import GatewayInstanceConfig
@@ -119,6 +128,8 @@ _HELD_ROW_JSON_COLUMNS: Final[tuple[str, ...]] = (
     "gateway_context_json",
     "attachments_json",
     "payload_json",
+    "query_payload_json",
+    "steering_json",
     "schedule_json",
     "task_data",
     "before_json",
@@ -134,21 +145,6 @@ _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
 )
 _MOVED_GATEWAY_CLASSES: Final[frozenset[str]] = frozenset(
     {"Task", "TaskQuery", "UserNotification", "DeliveryReceipt"}
-)
-# Classes explicitly kept on <prefix>_WORK until steps 6b/7/8.
-_KEPT_NON_MOVED_CLASSES: Final[frozenset[str]] = frozenset(
-    {
-        "TaskSteering",
-        "TaskCancellationRequest",
-        "TaskCancellationAck",
-        "SecureCredentialCollectionRequest",
-        "SecureCredentialCollectionResult",
-        "ToolSetupRequestV1",
-        "ToolSetupResultV1",
-        "SignupAutomationRequest",
-        "DelegatedTaskClaimedV1",
-        "AfterActionReport",
-    }
 )
 
 
@@ -277,17 +273,29 @@ def _distinct_storages(
     return storages
 
 
-def _open_connection_if_exists(storage: StorageSettings) -> Callable[[], Any] | None:
+def _open_connection(
+    storage: StorageSettings, *, create_if_missing: bool = False
+) -> Callable[[], Any] | None:
     if storage.postgres_dsn:
         dsn = storage.postgres_dsn
         return lambda: connect_postgres(dsn)
     if not storage.sqlite_path:
         return None
     path = Path(storage.sqlite_path).expanduser()
-    if not path.is_file():
+    if not create_if_missing and not path.is_file():
         return None
     resolved = str(path.resolve())
+    if create_if_missing:
+        def _connect_creating() -> Any:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            return connect_sqlite(resolved, row_factory=sqlite3.Row)
+
+        return _connect_creating
     return lambda: connect_sqlite(resolved, row_factory=sqlite3.Row)
+
+
+def _open_connection_if_exists(storage: StorageSettings) -> Callable[[], Any] | None:
+    return _open_connection(storage, create_if_missing=False)
 
 
 def _table_exists(conn: Any, dialect: SqlDialect, table: str) -> bool:
@@ -302,14 +310,8 @@ def _table_exists(conn: Any, dialect: SqlDialect, table: str) -> bool:
 
 
 def _table_columns(conn: Any, dialect: SqlDialect, table: str) -> set[str]:
-    if dialect == POSTGRES:
-        rows = conn.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_name = %s",
-            (table,),
-        ).fetchall()
-        return {str(row[0]) for row in rows}
-    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
-    return {str(row[1]) for row in rows}
+    del dialect
+    return table_column_names(conn, table)
 
 
 def _row_values(row: Any) -> tuple[Any, ...]:
@@ -448,29 +450,49 @@ def _convert_attachment_dict(
     if not has_non_blob:
         return att, False
     updated = dict(att)
-    attachment_id = str(updated.get("attachment_id") or "")
+    attachment_id = str(updated.get("attachment_id") or "").strip()
     raw_sha = updated.get("sha256")
     raw_size = updated.get("size_bytes")
     blob_ref_dict: dict[str, Any] | None = None
-    if isinstance(raw_sha, str) and raw_sha.strip() and isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0:
+    if (
+        isinstance(raw_sha, str)
+        and raw_sha.strip()
+        and isinstance(raw_size, int)
+        and not isinstance(raw_size, bool)
+        and raw_size >= 0
+    ):
         try:
             b64_digest = canonical_sha256_b64url(raw_sha.strip())
+            hex_digest = sha256_hex_from_b64url(b64_digest)
+            media_type = validate_protocol1_media_type(updated.get("content_type"))
+            name = (str(updated.get("filename") or "").strip() or attachment_id)[:255]
             blob_ref_dict = {
                 "storage_type": "blob",
-                "location": b64_digest,
-                "size_bytes": raw_size,
-                "sha256": raw_sha.strip(),
+                "sha256": b64_digest,
+                "size": int(raw_size),
+                "media_type": media_type,
             }
+            if name:
+                blob_ref_dict["name"] = name
+            updated["sha256"] = hex_digest
+            updated["content_type"] = media_type
         except ValueError:
             blob_ref_dict = None
     if blob_ref_dict is not None:
         updated["storage_refs"] = [blob_ref_dict]
         ctx.counts.attachments_converted += 1
         return updated, True
-    # Missing or invalid digest/size: keep only any valid blob refs (usually empty) and report.
+    # Missing or invalid digest/size: keep only valid canonical blob refs (usually empty) and report.
     kept_blob_refs = [
-        ref for ref in raw_refs
-        if isinstance(ref, Mapping) and str(ref.get("storage_type") or "") == "blob"
+        ref
+        for ref in raw_refs
+        if (
+            isinstance(ref, Mapping)
+            and str(ref.get("storage_type") or "") == "blob"
+            and bool(ref.get("sha256"))
+            and ref.get("size") is not None
+            and bool(ref.get("media_type"))
+        )
     ]
     updated["storage_refs"] = kept_blob_refs
     ctx.counts.attachments_unconvertible += 1
@@ -797,12 +819,40 @@ def _convert_agent_deferred_messages(conn: Any, dialect: SqlDialect, ctx: _Upgra
 
 
 def _extract_delivery_ref(doc: Any) -> str:
-    if not isinstance(doc, dict):
+    if not isinstance(doc, Mapping):
         return ""
-    gc = doc.get("gateway_context")
-    if isinstance(gc, dict) and gc.get("delivery_ref"):
-        return str(gc["delivery_ref"])
+    candidates: list[Any] = [doc.get("gateway_context")]
+    for meta_key in ("payload_meta", "msg_meta", "meta"):
+        nested = doc.get(meta_key)
+        if isinstance(nested, Mapping):
+            candidates.append(nested.get("gateway_context"))
+    for gc in candidates:
+        if isinstance(gc, Mapping) and gc.get("delivery_ref"):
+            return str(gc["delivery_ref"]).strip()
     return ""
+
+
+def _extract_conversation_id(doc: Any) -> str | None:
+    if not isinstance(doc, Mapping):
+        return None
+    direct = str(doc.get("conversation_id") or "").strip()
+    if direct:
+        return direct
+    for key in ("payload_meta", "msg_meta", "meta", "payload"):
+        nested_map = doc.get(key)
+        if isinstance(nested_map, Mapping):
+            nested = str(nested_map.get("conversation_id") or "").strip()
+            if nested:
+                return nested
+    return None
+
+
+def _parse_json_or_none(raw: Any) -> Any:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    with contextlib.suppress(ValueError):
+        return json.loads(raw)
+    return None
 
 
 def _convert_scheduled_message_row(
@@ -819,44 +869,62 @@ def _convert_scheduled_message_row(
     has_delivery_ref_col: bool,
 ) -> None:
     p = dialect.bind
+    parsed_payload = _parse_json_or_none(raw_payload)
+    parsed_sched = _parse_json_or_none(raw_schedule_json) if has_schedule_json else None
+    conv_hint = _extract_conversation_id(parsed_payload) or _extract_conversation_id(parsed_sched)
+
     payload_changed = False
     new_payload = raw_payload
-    derived_ref = existing_col_ref
-    if isinstance(raw_payload, str) and _raw_may_contain_legacy_data(raw_payload):
+    payload_doc: Any = parsed_payload
+    if isinstance(raw_payload, str) and parsed_payload is not None and _raw_may_contain_legacy_data(raw_payload):
         updated_doc, payload_changed = _convert_json_tree(
-            json.loads(raw_payload),
+            parsed_payload,
             ctx=ctx,
             table="scheduled_messages",
             record_id=schedule_id,
             scheduled_job_id=schedule_id,
+            conversation_id=conv_hint,
             owner_canonical_user_id=owner_uid,
         )
         if payload_changed:
             new_payload = canonical_json(updated_doc)
-            derived_ref = _extract_delivery_ref(updated_doc) or derived_ref
-    elif has_delivery_ref_col and not derived_ref and isinstance(raw_payload, str):
-        with contextlib.suppress(ValueError):
-            derived_ref = _extract_delivery_ref(json.loads(raw_payload))
+            payload_doc = updated_doc
 
     sched_changed = False
     new_sched_json = raw_schedule_json
-    if has_schedule_json and isinstance(raw_schedule_json, str) and _raw_may_contain_legacy_data(raw_schedule_json):
+    sched_doc: Any = parsed_sched
+    if (
+        has_schedule_json
+        and isinstance(raw_schedule_json, str)
+        and parsed_sched is not None
+        and _raw_may_contain_legacy_data(raw_schedule_json)
+    ):
         updated_sdoc, sched_changed = _convert_json_tree(
-            json.loads(raw_schedule_json),
+            parsed_sched,
             ctx=ctx,
             table="scheduled_messages:schedule_json",
             record_id=schedule_id,
             scheduled_job_id=schedule_id,
+            conversation_id=conv_hint,
             owner_canonical_user_id=owner_uid,
         )
         if sched_changed:
             new_sched_json = canonical_json(updated_sdoc)
+            sched_doc = updated_sdoc
 
+    derived_ref = (
+        _extract_delivery_ref(sched_doc)
+        or _extract_delivery_ref(payload_doc)
+        or existing_col_ref
+    )
     col_ref_changed = has_delivery_ref_col and bool(derived_ref) and derived_ref != existing_col_ref
     if not (payload_changed or sched_changed or col_ref_changed):
         return
-    sets = [f"payload_json = {p}"]
-    params: list[Any] = [new_payload]
+    sets: list[str] = []
+    params: list[Any] = []
+    if payload_changed:
+        sets.append(f"payload_json = {p}")
+        params.append(new_payload)
     if has_schedule_json and sched_changed:
         sets.append(f"schedule_json = {p}")
         params.append(new_sched_json)
@@ -870,6 +938,7 @@ def _convert_scheduled_message_row(
 def _convert_scheduled_messages(conn: Any, dialect: SqlDialect, ctx: _UpgradeContext) -> None:
     if not _table_exists(conn, dialect, "scheduled_messages"):
         return
+    ensure_column(conn, "scheduled_messages", "delivery_ref", "TEXT", logger=LOGGER)
     p = dialect.bind
     columns = _table_columns(conn, dialect, "scheduled_messages")
     has_delivery_ref_col = "delivery_ref" in columns
@@ -1043,7 +1112,7 @@ def _convert_person_held_rows(conn: Any, dialect: SqlDialect, ctx: _UpgradeConte
     ).fetchall()
     for row in rows:
         held_row_id, source_table, raw_row_json = _row_values(row)
-        if not _raw_may_contain_legacy_data(raw_row_json):
+        if not _raw_may_contain_legacy_data(raw_row_json) and source_table != "scheduled_messages":
             continue
         parsed = json.loads(raw_row_json)
         if not isinstance(parsed, dict):
@@ -1056,6 +1125,19 @@ def _convert_person_held_rows(conn: Any, dialect: SqlDialect, ctx: _UpgradeConte
                 updated[col] = None
                 ctx.counts.pinned_memory_rows_cleared += 1
                 changed = True
+        is_held_schedule = source_table == "scheduled_messages"
+        sched_hint = str(updated.get("schedule_id") or "").strip() or None if is_held_schedule else None
+        owner_hint = (
+            str(updated.get("owner_canonical_user_id") or "").strip() or None
+            if is_held_schedule
+            else None
+        )
+        conv_hint = (
+            _extract_conversation_id(_parse_json_or_none(updated.get("payload_json")))
+            or _extract_conversation_id(_parse_json_or_none(updated.get("schedule_json")))
+            if is_held_schedule
+            else None
+        )
         # Nested JSON string columns in held rows (conversation_task_links, scheduled_messages, etc.).
         for col in _HELD_ROW_JSON_COLUMNS:
             raw_nested = updated.get(col)
@@ -1072,20 +1154,25 @@ def _convert_person_held_rows(conn: Any, dialect: SqlDialect, ctx: _UpgradeConte
             elif col in ("before_json", "after_json"):
                 new_nested, nested_changed = _strip_pinned_memory_json_chat_fields(nested_doc)
             else:
-                sched_hint = (
-                    str(updated.get("schedule_id") or "").strip() or None
-                    if source_table == "scheduled_messages"
-                    else None
-                )
                 new_nested, nested_changed = _convert_json_tree(
                     nested_doc,
                     ctx=ctx,
                     table=f"person_held_rows:{source_table}.{col}",
                     record_id=str(held_row_id),
                     scheduled_job_id=sched_hint,
+                    conversation_id=conv_hint,
+                    owner_canonical_user_id=owner_hint,
                 )
             if nested_changed:
                 updated[col] = canonical_json(new_nested)
+                changed = True
+        if is_held_schedule:
+            derived_ref = _extract_delivery_ref(
+                _parse_json_or_none(updated.get("schedule_json"))
+            ) or _extract_delivery_ref(_parse_json_or_none(updated.get("payload_json")))
+            existing_held_ref = str(updated.get("delivery_ref") or "").strip()
+            if derived_ref and derived_ref != existing_held_ref:
+                updated["delivery_ref"] = derived_ref
                 changed = True
         updated, tree_changed = _convert_json_tree(
             updated,
@@ -1169,19 +1256,7 @@ def _backfill_gateway_scheduled_targets(
 ) -> None:
     if not ctx.scheduled_targets:
         return
-    if not _table_exists(conn, dialect, "gateway_scheduled_targets"):
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS gateway_scheduled_targets (
-                scheduled_job_id TEXT PRIMARY KEY,
-                session_key TEXT NOT NULL,
-                conversation_id TEXT,
-                owner_canonical_user_id TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
+    _ensure_gateway_scheduled_targets_table(conn, dialect)
     p = dialect.bind
     now_iso = ctx.now.isoformat()
     cols = _table_columns(conn, dialect, "gateway_scheduled_targets")
@@ -1237,19 +1312,18 @@ def classify_legacy_work_message(
 ) -> tuple[bool, str]:
     """Return ``(is_moved_in_step_6a, message_class)`` for one message in ``<prefix>_WORK``.
 
-    Messages on ``<prefix>.lead.work`` (deleted lead consumer), ``UserNotification`` and
-    ``DeliveryReceipt`` anywhere, and ``Task`` / ``TaskQuery`` on ``<prefix>.gateway.*.response``
-    are moved in step 6a and set aside with ``upgrade_old_format``. Non-moved classes
-    (delegation, stops, steering, credential forms, tool setup, signup automation) stay
-    untouched in ``<prefix>_WORK``.
+    Every message on ``<prefix>.lead.work`` is set aside unconditionally because its consumer
+    is deleted in step 6a (leaving any message there would strand it unread). ``UserNotification``
+    and ``DeliveryReceipt`` anywhere, ``Task`` / ``TaskQuery`` on ``<prefix>.gateway.*.response``,
+    and gateway person-requester ``Task`` / ``TaskQuery`` envelopes are also set aside with
+    ``upgrade_old_format``. Non-moved classes on remaining subjects (delegation, stops, steering,
+    credential forms, tool setup, signup automation) stay untouched in ``<prefix>_WORK``.
     """
 
     summary = extract_old_envelope_summary(raw_bytes)
     msg_class = (summary.message_class if summary is not None else None) or _infer_legacy_message_class(raw_bytes) or "unknown"
     lead_subject = f"{prefix}.lead.work"
     if subject == lead_subject:
-        if msg_class in _KEPT_NON_MOVED_CLASSES:
-            return False, msg_class
         return True, msg_class
     if msg_class in _MOVED_ALWAYS_CLASSES:
         return True, msg_class
@@ -1359,15 +1433,19 @@ async def _scan_stream_messages(
         return [], True
 
     moved: list[_ScannedWorkMessage] = []
-    for seq in range(first_seq, last_seq + 1):
+    cursor = first_seq
+    while cursor <= last_seq:
         try:
-            raw_msg = await js.get_msg(stream_name, seq=seq)
+            raw_msg = await js.get_msg(stream_name, seq=cursor, subject=">", next=True)
         except NotFoundError:
-            continue
+            break
         except APIError as exc:
             if getattr(exc, "err_code", None) == JS_ERR_NO_MESSAGE_FOUND:
-                continue
+                break
             raise
+        msg_seq = int(getattr(raw_msg, "seq", cursor) or cursor)
+        if msg_seq < cursor:
+            break
         data = bytes(getattr(raw_msg, "data", b"") or b"")
         subject = str(getattr(raw_msg, "subject", "") or "")
         stored_at = _parse_msg_time(getattr(raw_msg, "time", None), fallback_now)
@@ -1377,13 +1455,14 @@ async def _scan_stream_messages(
         if is_moved:
             moved.append(
                 _ScannedWorkMessage(
-                    seq=seq,
+                    seq=msg_seq,
                     subject=subject,
                     raw_bytes=data,
                     stored_at=stored_at,
                     message_class=msg_class,
                 )
             )
+        cursor = msg_seq + 1
     return moved, True
 
 
@@ -1463,8 +1542,13 @@ async def drain_legacy_work_stream_with_host(
     subject_prefix: str | None,
     user_queue_name: str | None = None,
     now: datetime | None = None,
+    on_issue_set_aside: Callable[[GatewayWorkUpgradeIssue], None] | None = None,
 ) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
     """Inspect ``<prefix>_WORK``, set aside moved step-6a messages in ``UA1_DLQ_<team>``, and delete ``lead_<team>``.
+
+    When ``on_issue_set_aside`` is supplied, it is invoked after ``setter.set_aside(...)`` succeeds
+    and BEFORE ``js.delete_msg(...)`` removes the sequence from ``<prefix>_WORK`` so a mid-drain
+    failure never loses an administrator notice for an already-deleted message.
 
     Returns ``(set_aside_count, deleted_consumer_count, issues)``.
     """
@@ -1497,24 +1581,27 @@ async def drain_legacy_work_stream_with_host(
             stored_at=msg.stored_at,
             team=team_id,
         )
-        # Delete the exact sequence ONLY after set-aside succeeded.
-        await js.delete_msg(work_stream, msg.seq)
-        set_aside_count += 1
         summary = extract_old_envelope_summary(msg.raw_bytes)
         parts = [f"class={msg.message_class}", f"copy_id={result.copy_id[:16]}"]
         if summary is not None and summary.task_id:
             parts.append(f"task_id={summary.task_id}")
         if summary is not None and summary.request_id:
             parts.append(f"request_id={summary.request_id}")
-        issues.append(
-            GatewayWorkUpgradeIssue(
-                category="queued_message_set_aside",
-                table=work_stream,
-                record_id=f"seq:{msg.seq}",
-                reason="upgrade_old_format",
-                detail=", ".join(parts) + " (ask the person to send it again if still needed)",
-            )
+        issue = GatewayWorkUpgradeIssue(
+            category="queued_message_set_aside",
+            table=work_stream,
+            record_id=f"seq:{msg.seq}",
+            reason="upgrade_old_format",
+            detail=", ".join(parts) + " (ask the person to send it again if still needed)",
         )
+        # Persist the pending notice BEFORE deleting from <prefix>_WORK so a mid-drain crash
+        # cannot lose the administrator notice for a sequence that is no longer in the stream.
+        if on_issue_set_aside is not None:
+            on_issue_set_aside(issue)
+        # Delete the exact sequence ONLY after set-aside and pending-report persistence succeeded.
+        await js.delete_msg(work_stream, msg.seq)
+        set_aside_count += 1
+        issues.append(issue)
         LOGGER.info(
             "Set aside obsolete queued gateway-work message from legacy stream into UA1_DLQ. "
             "event=gateway_work_upgrade_message_set_aside stream=%s seq=%d subject=%s "
@@ -1534,7 +1621,10 @@ async def drain_legacy_work_stream_with_host(
 
 
 async def _drain_legacy_work_stream_live(
-    config: "GatewayInstanceConfig", *, now: datetime
+    config: "GatewayInstanceConfig",
+    *,
+    now: datetime,
+    on_issue_set_aside: Callable[[GatewayWorkUpgradeIssue], None] | None = None,
 ) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
     """Connect briefly to NATS as ``gateway`` to drain moved step-6a messages from ``<prefix>_WORK``."""
 
@@ -1596,6 +1686,7 @@ async def _drain_legacy_work_stream_live(
             subject_prefix=transport.subject_prefix,
             user_queue_name=config.manager.response_queue_name,
             now=now,
+            on_issue_set_aside=on_issue_set_aside,
         )
     finally:
         with contextlib.suppress(Exception):
@@ -1832,6 +1923,8 @@ def has_existing_instance_state(
         "pinned_memory_facts_active",
         "pinned_memory_fact_events",
         "gateway_held_guidance",
+        "gateway_deliveries",
+        "gateway_questions",
         "gateway_sessions",
         "gateway_requests",
         "access_people",
@@ -1848,6 +1941,172 @@ def has_existing_instance_state(
                 if conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None:
                     return True
     return False
+
+
+def _ensure_gateway_scheduled_targets_table(conn: Any, dialect: SqlDialect) -> None:
+    if not _table_exists(conn, dialect, "gateway_scheduled_targets"):
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS gateway_scheduled_targets (
+                scheduled_job_id TEXT PRIMARY KEY,
+                session_key TEXT NOT NULL,
+                conversation_id TEXT,
+                owner_canonical_user_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+
+
+def _convert_manager_database(conn: Any, dialect: SqlDialect, ctx: _UpgradeContext) -> None:
+    """Convert all agent-side tables on the manager connection inside one uncommitted transaction."""
+
+    # Run schema prerequisite (ALTER TABLE on SQLite) BEFORE any DML UPDATEs so a rollback
+    # (for example if a separate gateway DB fails to commit) preserves every original row.
+    if _table_exists(conn, dialect, "scheduled_messages"):
+        ensure_column(conn, "scheduled_messages", "delivery_ref", "TEXT", logger=LOGGER)
+    _convert_active_task_runtime(conn, dialect, ctx)
+    _convert_retired_task_runtime(conn, dialect, ctx)
+    _convert_agent_deferred_messages(conn, dialect, ctx)
+    _convert_simple_json_columns(
+        conn,
+        dialect,
+        ctx,
+        table="worker_task_handbacks",
+        pk_column="handback_id",
+        json_columns=("payload_json",),
+        team_column="team_id",
+    )
+    _convert_scheduled_messages(conn, dialect, ctx)
+    _convert_simple_json_columns(
+        conn,
+        dialect,
+        ctx,
+        table="scheduled_run_problems",
+        pk_column="schedule_id",
+        json_columns=("failed_json", "recovered_json"),
+        team_column="team_id",
+    )
+    _convert_simple_json_columns(
+        conn,
+        dialect,
+        ctx,
+        table="schedule_worker_bindings",
+        pk_column="schedule_id",
+        json_columns=("payload_json", "previous_binding_json", "pending_schedule_json"),
+        team_column="team_id",
+    )
+    _convert_simple_json_columns(
+        conn,
+        dialect,
+        ctx,
+        table="completed_tasks",
+        pk_column="archive_id",
+        json_columns=("task_data",),
+        team_column="team_id",
+    )
+    _convert_conversation_task_links(conn, dialect, ctx)
+    _convert_person_held_rows(conn, dialect, ctx)
+    _convert_pinned_memory(conn, dialect, ctx)
+
+
+def _convert_gateway_database(conn: Any, dialect: SqlDialect, ctx: _UpgradeContext) -> None:
+    """Convert legacy attachment refs in gateway tables and backfill ``gateway_scheduled_targets``."""
+
+    if ctx.scheduled_targets:
+        _ensure_gateway_scheduled_targets_table(conn, dialect)
+    _convert_simple_json_columns(
+        conn,
+        dialect,
+        ctx,
+        table="gateway_held_guidance",
+        pk_column="correlation_id",
+        json_columns=("steering_json",),
+        convert_chat_fields=False,
+    )
+    _convert_simple_json_columns(
+        conn,
+        dialect,
+        ctx,
+        table="gateway_deliveries",
+        pk_column="delivery_id",
+        json_columns=("payload_json",),
+        convert_chat_fields=False,
+    )
+    _convert_simple_json_columns(
+        conn,
+        dialect,
+        ctx,
+        table="gateway_questions",
+        pk_column="task_query_id",
+        json_columns=("query_payload_json",),
+        convert_chat_fields=False,
+    )
+    _backfill_gateway_scheduled_targets(conn, dialect, ctx)
+
+
+def _convert_databases(
+    *,
+    manager_storage: StorageSettings | None,
+    gateway_storage: StorageSettings | None,
+    ctx: _UpgradeContext,
+    persist_issues: Callable[[Sequence[GatewayWorkUpgradeIssue]], None],
+) -> None:
+    """Run manager and gateway conversions with safe separate-DB commit ordering (C66).
+
+    When the manager and gateway use distinct databases, ``gateway_scheduled_targets`` is
+    created/opened and committed BEFORE the manager database commits the ``session_key``
+    removal from ``scheduled_messages``. If writing or committing the gateway database fails,
+    the manager transaction rolls back so ``session_key`` remains intact for retry.
+    """
+
+    manager_connect = _open_connection_if_exists(manager_storage) if manager_storage is not None else None
+    distinct_gateway = gateway_storage is not None and not _same_storage(manager_storage, gateway_storage)
+
+    if not distinct_gateway:
+        if manager_connect is None or manager_storage is None:
+            return
+        mgr_dialect = _dialect_for(manager_storage)
+        with manager_connect() as conn:
+            # Ensure target table exists before any DML UPDATEs so SQLite DDL never splits the transaction.
+            if (
+                _table_exists(conn, mgr_dialect, "scheduled_messages")
+                and conn.execute("SELECT 1 FROM scheduled_messages LIMIT 1").fetchone() is not None
+            ):
+                _ensure_gateway_scheduled_targets_table(conn, mgr_dialect)
+            _convert_manager_database(conn, mgr_dialect, ctx)
+            _convert_gateway_database(conn, mgr_dialect, ctx)
+            persist_issues(ctx.issues)
+            conn.commit()
+        return
+
+    assert gateway_storage is not None
+    gw_dialect = _dialect_for(gateway_storage)
+    if manager_connect is not None and manager_storage is not None:
+        mgr_dialect = _dialect_for(manager_storage)
+        with manager_connect() as mgr_conn:
+            _convert_manager_database(mgr_conn, mgr_dialect, ctx)
+            # Open (or create, when scheduled_targets need backfilling) and commit the gateway DB
+            # BEFORE committing manager_conn so session_key is never stripped before targets are durable.
+            gw_connect = _open_connection(
+                gateway_storage, create_if_missing=bool(ctx.scheduled_targets)
+            )
+            if gw_connect is not None:
+                with gw_connect() as gw_conn:
+                    _convert_gateway_database(gw_conn, gw_dialect, ctx)
+                    persist_issues(ctx.issues)
+                    gw_conn.commit()
+            persist_issues(ctx.issues)
+            mgr_conn.commit()
+        return
+
+    gw_connect = _open_connection_if_exists(gateway_storage)
+    if gw_connect is not None:
+        with gw_connect() as gw_conn:
+            _convert_gateway_database(gw_conn, gw_dialect, ctx)
+            persist_issues(ctx.issues)
+            gw_conn.commit()
 
 
 def upgrade_gateway_work(
@@ -1877,6 +2136,17 @@ def upgrade_gateway_work(
         return GatewayWorkUpgradeResult(already_done=True)
 
     counts = GatewayWorkUpgradeCounts()
+    persisted_issues: list[GatewayWorkUpgradeIssue] = list(pending_issues)
+
+    def _persist_issues(new_issues: Sequence[GatewayWorkUpgradeIssue]) -> None:
+        nonlocal persisted_issues
+        merged = _merge_issues(persisted_issues, new_issues)
+        if merged:
+            _write_pending_report(pending_path, team_id=team_id, issues=merged, now=moment)
+            persisted_issues = merged
+
+    def _persist_one_issue(issue: GatewayWorkUpgradeIssue) -> None:
+        _persist_issues([issue])
 
     # 1. Backfill missing gateway edges in trust/expected-hosts.json if present (C06).
     backfilled_hosts = backfill_expected_host_edges(config.layout, team_id=team_id)
@@ -1889,24 +2159,26 @@ def upgrade_gateway_work(
         set_aside, deleted_consumers, nats_issues = drain_work_stream(config, moment)
         counts.queued_messages_set_aside = set_aside
         counts.obsolete_consumers_deleted = deleted_consumers
+        if nats_issues:
+            _persist_issues(nats_issues)
     elif check_nats:
         set_aside, deleted_consumers, nats_issues = asyncio.run(
-            _drain_legacy_work_stream_live(config, now=moment)
+            _drain_legacy_work_stream_live(
+                config, now=moment, on_issue_set_aside=_persist_one_issue
+            )
         )
         counts.queued_messages_set_aside = set_aside
         counts.obsolete_consumers_deleted = deleted_consumers
 
     # 3. Ensure DeliveryRefs key exists and scan/convert manager & gateway databases.
     manager_storage, gateway_storage = _resolve_storages(config, env=source_env)
-    storages = _distinct_storages(config, env=source_env)
-    existing_storages = [
-        (role, st, connect)
-        for role, st in storages
-        if (connect := _open_connection_if_exists(st)) is not None
-    ]
+    has_any_db = any(
+        _open_connection_if_exists(st) is not None
+        for _role, st in _distinct_storages(config, env=source_env)
+    )
 
     ctx: _UpgradeContext | None = None
-    if existing_storages:
+    if has_any_db:
         ensure_delivery_ref_key(config.layout)
         delivery_refs = DeliveryRefs.load(config.layout, team_id)
         ctx = _UpgradeContext(
@@ -1916,78 +2188,16 @@ def upgrade_gateway_work(
             counts=counts,
             issues=list(nats_issues),
         )
-        for role, storage, connect in existing_storages:
-            dialect = _dialect_for(storage)
-            with connect() as conn:
-                if role == "manager":
-                    _convert_active_task_runtime(conn, dialect, ctx)
-                    _convert_retired_task_runtime(conn, dialect, ctx)
-                    _convert_agent_deferred_messages(conn, dialect, ctx)
-                    _convert_simple_json_columns(
-                        conn,
-                        dialect,
-                        ctx,
-                        table="worker_task_handbacks",
-                        pk_column="handback_id",
-                        json_columns=("payload_json",),
-                        team_column="team_id",
-                    )
-                    _convert_scheduled_messages(conn, dialect, ctx)
-                    _convert_simple_json_columns(
-                        conn,
-                        dialect,
-                        ctx,
-                        table="scheduled_run_problems",
-                        pk_column="schedule_id",
-                        json_columns=("failed_json", "recovered_json"),
-                        team_column="team_id",
-                    )
-                    _convert_simple_json_columns(
-                        conn,
-                        dialect,
-                        ctx,
-                        table="schedule_worker_bindings",
-                        pk_column="schedule_id",
-                        json_columns=("payload_json", "previous_binding_json", "pending_schedule_json"),
-                        team_column="team_id",
-                    )
-                    _convert_simple_json_columns(
-                        conn,
-                        dialect,
-                        ctx,
-                        table="completed_tasks",
-                        pk_column="archive_id",
-                        json_columns=("task_data",),
-                        team_column="team_id",
-                    )
-                    _convert_conversation_task_links(conn, dialect, ctx)
-                    _convert_person_held_rows(conn, dialect, ctx)
-                    _convert_pinned_memory(conn, dialect, ctx)
-                # Gateway tables may live in the same DB (PostgreSQL / shared SQLite) or a separate gateway DB.
-                _convert_simple_json_columns(
-                    conn,
-                    dialect,
-                    ctx,
-                    table="gateway_held_guidance",
-                    pk_column="correlation_id",
-                    json_columns=("steering_json",),
-                    convert_chat_fields=False,
-                )
-                if gateway_storage is None or _same_storage(storage, gateway_storage):
-                    _backfill_gateway_scheduled_targets(conn, dialect, ctx)
-                merged_so_far = _merge_issues(pending_issues, ctx.issues)
-                if merged_so_far:
-                    _write_pending_report(pending_path, team_id=team_id, issues=merged_so_far, now=moment)
-                conn.commit()
-    elif nats_issues:
-        _write_pending_report(
-            pending_path,
-            team_id=team_id,
-            issues=_merge_issues(pending_issues, nats_issues),
-            now=moment,
+        _convert_databases(
+            manager_storage=manager_storage,
+            gateway_storage=gateway_storage,
+            ctx=ctx,
+            persist_issues=_persist_issues,
         )
+    elif nats_issues:
+        _persist_issues(nats_issues)
 
-    all_issues = _merge_issues(pending_issues, ctx.issues if ctx is not None else nats_issues)
+    all_issues = _merge_issues(persisted_issues, ctx.issues if ctx is not None else nats_issues)
     notice_stored = _report_issues(manager_storage, team_id=team_id, issues=all_issues, now=moment)
     if all_issues:
         _remove_pending_report(pending_path)

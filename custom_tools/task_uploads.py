@@ -54,7 +54,7 @@ from custom_agents.conversation_attachments import (
 )
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
-from custom_transport.protocol1.blobs import (
+from custom_transport.protocol1.blob_errors import (
     BlobCorrupted,
     BlobDeleted,
     BlobError,

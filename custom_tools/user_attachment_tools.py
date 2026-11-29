@@ -30,7 +30,7 @@ from custom_tools.task_uploads import (
     tool_result,
 )
 from custom_tools.workspace_scope import current_workspace_scope
-from custom_transport.protocol1.blobs import BlobError
+from custom_transport.protocol1.blob_errors import BlobError
 from runtime_settings.instance_layout import PERSON_UPLOADS_DIRNAME
 
 

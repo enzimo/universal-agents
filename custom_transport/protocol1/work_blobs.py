@@ -30,6 +30,10 @@ from custom_messages.contracts.attachments_v1 import (
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.wire.encoding import b64url, b64url_decode
 from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS
+from custom_transport.protocol1.blob_errors import (
+    MAX_TASK_ATTACHMENT_BYTES,
+    canonical_sha256_b64url,
+)
 from custom_transport.protocol1.blobs import (
     BlobCorrupted,
     BlobOwner,
@@ -45,7 +49,6 @@ DEFAULT_MEDIA_TYPE = "application/octet-stream"
 
 MAX_ROOT_REQUEST_BLOB_BYTES = 4 * 1024 * 1024
 MAX_ANSWER_TEXT_BLOB_BYTES = 4 * 1024 * 1024
-MAX_TASK_ATTACHMENT_BYTES = 64 * 1024 * 1024
 MAX_OUTGOING_BLOB_BYTES = 256 * 1024 * 1024
 
 _HEX_SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -72,15 +75,6 @@ def sha256_hex_from_b64url(b64_digest: str) -> str:
 
     validated = validate_sha256(b64_digest)
     return b64url_decode(validated).hex()
-
-
-def canonical_sha256_b64url(digest: str) -> str:
-    """Accept either 64-char hex or 43-char unpadded base64url SHA-256; return base64url."""
-
-    cleaned = str(digest or "").strip()
-    if _HEX_SHA256_PATTERN.fullmatch(cleaned):
-        return b64url(bytes.fromhex(cleaned))
-    return validate_sha256(cleaned)
 
 
 def normalize_sha256_for_vouch(digest: str) -> str:

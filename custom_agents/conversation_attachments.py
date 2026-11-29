@@ -159,17 +159,14 @@ from custom_messages.contracts.access_v2 import TaskContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery, TaskSteering
 from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
-from custom_transport.protocol1.blobs import (
+from custom_transport.protocol1.blob_errors import (
+    MAX_TASK_ATTACHMENT_BYTES,
     BlobCorrupted,
     BlobError,
     BlobTooLarge,
+    canonical_sha256_b64url,
     sha256_unpadded,
     validate_sha256,
-)
-from custom_transport.protocol1.work_blobs import (
-    MAX_TASK_ATTACHMENT_BYTES,
-    canonical_sha256_b64url,
-    fetch_verified_blob,
 )
 from runtime_settings.instance_layout import InstanceLayout
 from storage.turn_attachments import INVENTORY_LIMIT, TurnAttachment, attachment_summary
@@ -1032,6 +1029,8 @@ class LocatedUpload:
             raise BlobTooLarge(
                 f"Blob size {self.size_bytes:,} bytes exceeds the maximum allowed {max_bytes:,} bytes."
             )
+        from custom_transport.protocol1.work_blobs import fetch_verified_blob
+
         try:
             data = await fetch_verified_blob(self.blob_store, self.blob_ref, max_bytes=max_bytes)
         except (BlobError, asyncio.CancelledError):
