@@ -17,6 +17,19 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 GatewayManagerEnvelopeHandler = Callable[[MessageEnvelope], Awaitable[None]]
 
 
+class GatewayMessageServerReconnecting(RuntimeError):
+    """The message server is reconnecting and the message was not sent.
+
+    The gateway's NATS runtime raises it in place of the transport's
+    ``TransportReconnectingError`` (``assistant_gateway.nats_manager_runtime``),
+    so application code catches it without importing the transport layer.
+    Nothing was handed to the client's buffer, so it is never delivered later.
+    """
+
+    def __init__(self, message: str = "The message server is reconnecting; please try again shortly.") -> None:
+        super().__init__(message)
+
+
 class GatewaySecureBrokerRefusal(RuntimeError):
     """The secure broker answered a request with an HTTP error.
 

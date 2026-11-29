@@ -287,13 +287,13 @@ def test_a_decision_wakes_the_agent_now_or_after_the_transport_returns(harness: 
 def test_a_decision_saved_while_the_message_server_reconnects_wakes_the_agent_later(harness: Harness) -> None:
     """The client still says connected but the send is refused: the decision stands and maintenance sends it."""
 
-    from custom_transport.base import TransportReconnectingError
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
     request = ask(harness)
 
     async def refuse(envelope: Any, *, routing_key: str) -> None:
         del envelope, routing_key
-        raise TransportReconnectingError()
+        raise GatewayMessageServerReconnecting()
 
     harness.manager.publish_durable = refuse  # type: ignore[method-assign]
     decided = asyncio.run(harness.inbox.decide("owner-1", request.request_id, "deny"))

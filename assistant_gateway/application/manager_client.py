@@ -549,7 +549,7 @@ class GatewayManagerClient:
             raise RuntimeError("Gateway is not connected.")
         # Refuse sends on a gateway that was never started or already closed.
         # Once started (_lifecycle_connected), let the transport wait out a
-        # brief reconnect or raise TransportReconnectingError.
+        # brief reconnect or raise GatewayMessageServerReconnecting.
         if (
             self._outbound_runtime is not None
             and not self._lifecycle_connected

@@ -305,3 +305,39 @@ def test_nats_manager_runtime_forwards_on_unexpected_close_to_created_adapter(tm
         on_unexpected_close=handler,
     )
     assert service_runtime._adapter._on_unexpected_close is handler
+
+
+@pytest.mark.asyncio
+async def test_a_send_refused_while_reconnecting_reaches_the_gateway_as_its_own_error(tmp_path) -> None:
+    """The runtime passes the transport's refusal on as the gateway's error, so the application
+    layer catches it without importing custom_transport; other publish errors pass through unchanged."""
+
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+    from custom_transport.base import TransportReconnectingError
+
+    adapter = _CaptureNatsAdapter()
+    refusal = TransportReconnectingError()
+
+    async def refuse(**_kwargs):
+        raise refusal
+
+    adapter.publish = refuse  # type: ignore[method-assign]
+    runtime = NatsGatewayManagerRuntime.from_gateway_config(
+        _config(tmp_path),
+        adapter=adapter,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(GatewayMessageServerReconnecting, match="reconnecting") as durable:
+        await runtime.publish_durable(_envelope(), routing_key="manager_1")
+    assert durable.value.__cause__ is refusal
+    with pytest.raises(GatewayMessageServerReconnecting, match="reconnecting") as operational:
+        await runtime.publish_operational(_envelope(), routing_key="broadcast")
+    assert operational.value.__cause__ is refusal
+
+    async def fail(**_kwargs):
+        raise RuntimeError("publish failed")
+
+    adapter.publish = fail  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="publish failed") as other:
+        await runtime.publish_durable(_envelope(), routing_key="manager_1")
+    assert not isinstance(other.value, GatewayMessageServerReconnecting)

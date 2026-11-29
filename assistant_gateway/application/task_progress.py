@@ -26,7 +26,7 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import TaskProgressChild, TaskProgressStatus
 from custom_messages.enums import MessageMetaType, RequesterType
-from custom_transport.base import TransportReconnectingError
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
 
 # The status reply while the gateway's connection to the message server is
@@ -214,7 +214,7 @@ class GatewayTaskProgressService:
                     text=self.render(response),
                     raw_envelope=response_envelope,
                 )
-            except TransportReconnectingError:
+            except GatewayMessageServerReconnecting:
                 self._logger.warning(
                     "Gateway task progress request skipped while the message server is reconnecting. "
                     "event=gateway_task_progress_reconnecting session_key=%s "

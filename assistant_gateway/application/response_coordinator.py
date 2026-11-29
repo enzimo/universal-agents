@@ -68,7 +68,7 @@ ManagerUnavailableText = Callable[[], str]
 
 # The reply to a message the gateway could not hand to the message server
 # because it was reconnecting for longer than a publish waits
-# (custom_transport.base.TransportReconnectingError). Nothing was sent, so the
+# (ports.GatewayMessageServerReconnecting). Nothing was sent, so the
 # person sends it again.
 MESSAGE_NOT_SENT_RECONNECTING_TEXT = (
     "Your message was not sent because the gateway is reconnecting to the "

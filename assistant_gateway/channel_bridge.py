@@ -13,7 +13,7 @@ from assistant_gateway.translation import (
     ChannelOutboundMessage,
     DeterministicTextTranslator,
 )
-from custom_transport.base import TransportReconnectingError
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 from time_presentation import format_user_timestamp
 
 ATTACHMENT_ONLY_TASK_TEXT = "User sent attachment(s)."
@@ -45,7 +45,7 @@ class ChannelBridge:
 
         try:
             return await self._route_inbound(inbound)
-        except TransportReconnectingError:
+        except GatewayMessageServerReconnecting:
             logger.warning(
                 "A chat message was not sent because the message server is reconnecting. "
                 "event=gateway_channel_message_not_sent_reconnecting channel=%s session=%s",

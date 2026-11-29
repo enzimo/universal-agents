@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from assistant_gateway.application.ports import GatewayManagerEnvelopeHandler
+from assistant_gateway.application.ports import GatewayManagerEnvelopeHandler, GatewayMessageServerReconnecting
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.enums import RoutingType
@@ -15,6 +15,7 @@ from custom_transport.base import (
     InboundDelivery,
     SubscriptionDelivery,
     TransportPublishOptions,
+    TransportReconnectingError,
 )
 from custom_transport.nats_adapter import (
     JetStreamAccountUsage,
@@ -325,11 +326,14 @@ class NatsGatewayManagerRuntime:
         """
 
         idempotency_key = envelope.msg_header.idempotency_key or envelope.msg_header.message_id
-        ack = await self._adapter.publish(
-            envelope=envelope,
-            routing_key=routing_key,
-            options=TransportPublishOptions(durable=True, idempotency_key=idempotency_key),
-        )
+        try:
+            ack = await self._adapter.publish(
+                envelope=envelope,
+                routing_key=routing_key,
+                options=TransportPublishOptions(durable=True, idempotency_key=idempotency_key),
+            )
+        except TransportReconnectingError as exc:
+            raise GatewayMessageServerReconnecting(str(exc)) from exc
         if getattr(ack, "duplicate", False):
             logger.warning(
                 "NATS already held a message with this id, so it did not store this one again. "
@@ -345,18 +349,21 @@ class NatsGatewayManagerRuntime:
         *,
         routing_key: str,
     ) -> None:
-        await self._adapter.publish(
-            envelope=envelope,
-            routing_key=routing_key,
-            options=TransportPublishOptions(
-                durable=False,
-                operational=True,
-                idempotency_key=(
-                    envelope.msg_header.idempotency_key
-                    or envelope.msg_header.message_id
+        try:
+            await self._adapter.publish(
+                envelope=envelope,
+                routing_key=routing_key,
+                options=TransportPublishOptions(
+                    durable=False,
+                    operational=True,
+                    idempotency_key=(
+                        envelope.msg_header.idempotency_key
+                        or envelope.msg_header.message_id
+                    ),
                 ),
-            ),
-        )
+            )
+        except TransportReconnectingError as exc:
+            raise GatewayMessageServerReconnecting(str(exc)) from exc
 
     async def put_object(
         self,

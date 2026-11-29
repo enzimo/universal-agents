@@ -19,7 +19,7 @@ from assistant_gateway.domain.delivery import DeliveryRecord
 from assistant_gateway.domain.sessions import SessionRecord
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_transport.base import TransportReconnectingError
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
 
 @dataclass(frozen=True)
@@ -124,7 +124,7 @@ class GatewayDeferredDeliveryApplication:
                 receipt_envelope,
                 routing_key=manager_id,
             )
-        except TransportReconnectingError:
+        except GatewayMessageServerReconnecting:
             meta = envelope.msg_meta
             self._logger.warning(
                 "A delivery receipt was not sent because the message server is reconnecting; it is dropped. "

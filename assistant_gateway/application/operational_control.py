@@ -39,7 +39,7 @@ from custom_messages.contracts.control_v1 import PAUSE_OBJECTIVE, ManagerRuntime
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import ObjectiveStatus
-from custom_transport.base import TransportReconnectingError
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
 
 @dataclass(frozen=True)
@@ -369,7 +369,7 @@ class GatewayOperationalControlApplication:
                     msg_meta=MessageMeta(msg_correlation_id=resolved.correlation_id),
                 ),
             )
-        except TransportReconnectingError:
+        except GatewayMessageServerReconnecting:
             # A RuntimeError too, so it comes first: nothing was sent, which
             # is not the same as the team lead being offline.
             self._logger.warning(

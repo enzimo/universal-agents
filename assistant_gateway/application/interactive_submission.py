@@ -63,7 +63,7 @@ from assistant_gateway.domain.request_state import (
 from assistant_gateway.inbound_attachments import attachment_debug_summary
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_transport.base import TransportReconnectingError
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, MessageHeader, MessageMeta
@@ -628,7 +628,7 @@ class GatewayInteractiveSubmissionService:
 
         try:
             await self._manager.publish_durable(envelope, routing_key=routing_key)
-        except TransportReconnectingError:
+        except GatewayMessageServerReconnecting:
             # Raised before the transport accepted the message, so it will not
             # be delivered late; release the thread so the person's next
             # message starts a new request.

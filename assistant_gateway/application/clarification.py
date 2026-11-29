@@ -57,7 +57,7 @@ from custom_messages.contracts.task_v1 import (
     TaskStatus,
 )
 from custom_messages.enums import MessageMetaType, RequesterType
-from custom_transport.base import TransportReconnectingError
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
 
 # Shown after a refused answer when the next question is shown in its reply.
@@ -483,7 +483,7 @@ class GatewayClarificationApplication:
                     query_handler=None,
                     response_task_id=question.parent_task_id,
                 )
-        except TransportReconnectingError:
+        except GatewayMessageServerReconnecting:
             # The transport refused it before sending anything (the message
             # server is reconnecting), so the question stays open and the
             # person is told to answer again instead of getting no reply.

@@ -5492,7 +5492,11 @@ processes that looked healthy but never received work again.
   delivered later (owner's decision, 2026-11-29). One small gap remains: a
   connection that drops in the moment between that check and the write keeps
   that one message in nats-py's buffer and sends it when NATS returns, possibly
-  late. Gateway callers answer the person instead of failing
+  late. The gateway's NATS runtime (`assistant_gateway/nats_manager_runtime.py`)
+  passes the refusal on as `GatewayMessageServerReconnecting`
+  (`assistant_gateway/application/ports.py`), so the application layer does not
+  import the NATS adapter layer (`tests/test_gateway_command_boundaries.py`). Gateway
+  callers answer the person instead of failing
   quietly: a chat message or command gets "Your message was not sent because
   the gateway is reconnecting to the message server. Please send it again in
   a moment." (the request is marked `not_sent`), a task status request says

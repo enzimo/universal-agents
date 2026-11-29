@@ -118,7 +118,7 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import RequesterType
-from custom_transport.base import TransportReconnectingError
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 from secure_tools.broker_pages import card_view_url
 from access_control.data_folders import DataFolderRegistry, protected_locations
 from assistant_gateway.file_sharing import FILE_DELIVERY_KIND, GatewayFileSharing
@@ -1086,7 +1086,7 @@ class GatewayAccessInbox:
         )
         try:
             await self._manager_client.publish_durable(envelope, routing_key=request.requester_agent_id)
-        except TransportReconnectingError:
+        except GatewayMessageServerReconnecting:
             # Nothing was sent; the decision is saved and maintenance sends it later, as above.
             self._logger.warning(
                 "Access decision saved while the message server is reconnecting; the agent is told later. "

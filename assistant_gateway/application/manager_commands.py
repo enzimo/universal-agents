@@ -137,7 +137,7 @@ class GatewayManagerCommandService:
         which the manager requires (``custom_agents.person_departure_runtime``).
         Raises ``RuntimeError`` when no manager is available and
         ``TimeoutError`` when it does not answer in time. After a timeout the
-        command stays queued durably. ``TransportReconnectingError`` (a
+        command stays queued durably. ``GatewayMessageServerReconnecting`` (a
         ``RuntimeError``) means the message server was reconnecting and
         nothing was sent; the manager's ``settle_departed_people`` pass
         (``custom_agents.person_departure_runtime``) still stops the person's

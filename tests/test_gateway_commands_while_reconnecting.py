@@ -2,7 +2,8 @@
 
 When NATS stays down for longer than a publish waits
 (``custom_transport.nats_adapter.PUBLISH_RECONNECT_WAIT_SECONDS``), the adapter
-raises ``TransportReconnectingError`` and nothing is sent. A person who sent a
+raises ``TransportReconnectingError`` (the gateway's runtime passes it on as
+``GatewayMessageServerReconnecting``) and nothing is sent. A person who sent a
 command or a chat message gets the same not-sent reply as a new request
 (``tests/test_gateway_message_server_reconnecting.py``); work no person waits on
 is kept for a later pass or, for a delivery receipt, logged and dropped so the
@@ -32,7 +33,7 @@ from assistant_gateway.domain.request_state import REQUEST_STATUS_NOT_SENT
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_transport.base import TransportReconnectingError
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 from storage.gateway_state_repository import SqliteGatewayStateRepository
 from tests.test_gateway_message_server_reconnecting import _reconnecting
 from tests.test_gateway_question_queue import TELEGRAM_ID, _Chat
@@ -92,7 +93,7 @@ class _RefusingCommands:
 
     async def execute(self, request: object) -> object:
         del request
-        raise TransportReconnectingError()
+        raise GatewayMessageServerReconnecting()
 
 
 @pytest.mark.asyncio
@@ -133,7 +134,7 @@ class _RefusingLead:
     async def publish_durable(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
         del envelope, routing_key
         self.attempts += 1
-        raise TransportReconnectingError()
+        raise GatewayMessageServerReconnecting()
 
 
 class _Output:

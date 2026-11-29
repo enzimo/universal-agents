@@ -541,7 +541,7 @@ async def test_manager_client_connects_before_object_transfer_and_closes() -> No
 
 @pytest.mark.asyncio
 async def test_manager_client_handles_transient_reconnect_without_false_not_connected() -> None:
-    from custom_transport.base import TransportReconnectingError
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
     runtime = _FakeManagerRuntime()
     client = _client(runtime)
@@ -572,15 +572,15 @@ async def test_manager_client_handles_transient_reconnect_without_false_not_conn
     )
     assert runtime.connect_calls == 1
 
-    # Publishes reach the transport (which waits out a blip or raises TransportReconnectingError).
+    # Publishes reach the transport (which waits out a blip or raises GatewayMessageServerReconnecting).
     async def raise_reconnecting(*_args):
-        raise TransportReconnectingError()
+        raise GatewayMessageServerReconnecting()
 
     runtime.durable_publish_hook = raise_reconnecting
     runtime.operational_publish_hook = raise_reconnecting
-    with pytest.raises(TransportReconnectingError, match="reconnecting"):
+    with pytest.raises(GatewayMessageServerReconnecting, match="reconnecting"):
         await client.publish_durable(_system_envelope("c1"), routing_key="manager_1")
-    with pytest.raises(TransportReconnectingError, match="reconnecting"):
+    with pytest.raises(GatewayMessageServerReconnecting, match="reconnecting"):
         await client.publish_operational(_system_envelope("c2"))
 
     # After close(), gateway returns to "Gateway is not connected."
@@ -602,7 +602,7 @@ async def test_task_progress_distinguishes_offline_lead_from_reconnecting_messag
         GatewayTaskProgressSettings,
         TASK_STATUS_RECONNECTING_TEXT,
     )
-    from custom_transport.base import TransportReconnectingError
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
     runtime = _FakeManagerRuntime()
     client = _client(runtime, settings=_settings(manager_id=None))
@@ -659,13 +659,13 @@ async def test_task_progress_distinguishes_offline_lead_from_reconnecting_messag
     assert runtime.operational == []  # nothing was sent
 
     # 3. Connected at check time, then publish_operational raises
-    # TransportReconnectingError. Its branch comes before the
+    # GatewayMessageServerReconnecting. Its branch comes before the
     # (TimeoutError, RuntimeError) one, since the error is a RuntimeError: a
     # reordering would report the reconnect as a timeout.
     await client.connect()
 
     async def fail_reconnecting(_env):
-        raise TransportReconnectingError()
+        raise GatewayMessageServerReconnecting()
 
     runtime.operational_publish_hook = fail_reconnecting
     caplog.set_level(logging.WARNING, logger="test.task_progress.reconnect")
@@ -681,7 +681,7 @@ async def test_interactive_submission_releases_request_on_transport_reconnecting
     from assistant_gateway.application.interactive_submission import (
         GatewayInteractiveSubmissionService,
     )
-    from custom_transport.base import TransportReconnectingError
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
     finished: list[str] = []
 
@@ -697,9 +697,9 @@ async def test_interactive_submission_releases_request_on_transport_reconnecting
 
     envelope = _system_envelope("corr_reconn")
 
-    # TransportReconnectingError: message was never sent, so thread request is
+    # GatewayMessageServerReconnecting: message was never sent, so thread request is
     # released and the caller answers the person (tests/test_gateway_message_server_reconnecting.py).
-    stub_reconnecting = _StubSubmission(TransportReconnectingError())
+    stub_reconnecting = _StubSubmission(GatewayMessageServerReconnecting())
     sent = await GatewayInteractiveSubmissionService._publish_request(
         stub_reconnecting,  # type: ignore[arg-type]
         envelope,

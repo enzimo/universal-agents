@@ -119,6 +119,21 @@ def test_operational_control_application_has_no_runtime_host_or_adapter_imports(
     )
 
 
+def test_gateway_application_layer_does_not_import_the_transport() -> None:
+    """Application code reaches the NATS adapter only through its ports; the gateway's runtime
+    passes the transport's reconnecting refusal on as ports.GatewayMessageServerReconnecting.
+    (knowledge_pages' protocol 1 blob helpers are a separate, existing dependency.)"""
+
+    adapter_layer = ("custom_transport.base", "custom_transport.nats", "custom_transport.unexpected_close")
+    violations = [
+        (path.name, imported)
+        for path in sorted((REPO_ROOT / "assistant_gateway/application").rglob("*.py"))
+        for imported in _imported_modules(path)
+        if imported.startswith(adapter_layer)
+    ]
+    assert violations == []
+
+
 def test_user_gateway_does_not_reintroduce_operational_control_delegates() -> None:
     path = REPO_ROOT / "assistant_gateway/gateway.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))

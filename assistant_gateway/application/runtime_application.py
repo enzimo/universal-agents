@@ -53,7 +53,7 @@ from assistant_gateway.domain.sessions import SessionRecord
 from assistant_gateway.ports.repositories import DeliveryRepository, SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
-from custom_transport.base import TransportReconnectingError
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -230,7 +230,7 @@ class GatewayRuntimeApplication:
                     private_chat=private_chat,
                 )
             )
-        except TransportReconnectingError:
+        except GatewayMessageServerReconnecting:
             # Every chat app and Web Chat's message box run commands through
             # here, so this one catch covers any command whose message to an
             # agent the message server refused while reconnecting. Nothing was

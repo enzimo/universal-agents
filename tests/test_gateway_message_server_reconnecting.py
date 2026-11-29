@@ -2,8 +2,9 @@
 
 When NATS stays down for longer than a publish waits
 (``custom_transport.nats_adapter.PUBLISH_RECONNECT_WAIT_SECONDS``), the adapter
-raises ``TransportReconnectingError`` and never hands the message to nats-py, so
-it is not delivered later. These tests drive the real ``UserGateway``, its
+raises ``TransportReconnectingError`` (which the gateway's runtime passes on as
+``GatewayMessageServerReconnecting``) and never hands the message to nats-py,
+so it is not delivered later. These tests drive the real ``UserGateway``, its
 SQLite store, the hosted-chat bridge and Web Chat, and check that the person
 always gets a reply saying the message was not sent, that the thread is free
 for the next message, and that Web Chat's Retry shows that reply instead of
@@ -27,7 +28,7 @@ from assistant_gateway.domain.request_state import (
 )
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import Task
-from custom_transport.base import TransportReconnectingError
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 from tests.test_gateway_question_queue import (
     REPORT_QUESTION,
     _Chat,
@@ -42,7 +43,7 @@ def _reconnecting(chat: _Chat) -> None:
 
     async def refuse(_envelope: MessageEnvelope, *, routing_key: str) -> None:
         del routing_key
-        raise TransportReconnectingError()
+        raise GatewayMessageServerReconnecting()
 
     chat.lead.publish_durable = refuse  # type: ignore[method-assign]
 
