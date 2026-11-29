@@ -55,6 +55,9 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
     for version, target in BROKER_CREDENTIALS_UPGRADES:
         assert version == fixtures["broker_credentials"]["schema_version"]
         assert target == BROKER_CREDENTIALS_SCHEMA_VERSION
+    assert not any(name == "broker_credentials" for name, _version, _target in SECTION_UPGRADES), (
+        "broker_credentials steps belong in secure_tool_broker.credential_transfer_api.BROKER_CREDENTIALS_UPGRADES"
+    )
     for name, version, target in SECTION_UPGRADES:
         # The schedule section changed three times while retaining the frozen
         # source fixture; versions 4 and 5 were exported by stable releases

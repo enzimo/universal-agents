@@ -331,24 +331,12 @@ def _import_context(reader, target_root, sections, allow_existing):
 def _check_later_section(section, reader):
     """An encrypted section imported after the first start must be readable now, before anything is written."""
 
-    from team_transfer.broker_credentials import SECTION_NAME as BROKER_CREDENTIALS_SECTION
     from team_transfer.sections import readable_version_problem
 
     stored = reader.manifest.section(section.name).schema_version
-    if section.name == BROKER_CREDENTIALS_SECTION:
-        from secure_tool_broker.credential_transfer_api import BROKER_CREDENTIALS_UPGRADES
-        from transfer_codec.versioning import readable_version_problem as codec_version_problem
-
-        supported = {
-            source for source, target in BROKER_CREDENTIALS_UPGRADES if target == section.schema_version
-        }
-        problem = codec_version_problem(
-            section.name,
-            stored,
-            section.schema_version,
-            supported_sources=supported,
-            exported_by=reader.manifest.application_version,
-        )
+    check = getattr(section, "version_problem", None)
+    if callable(check):
+        problem = check(stored, exported_by=reader.manifest.application_version)
     else:
         problem = readable_version_problem(
             section.name,

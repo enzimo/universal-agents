@@ -56,6 +56,12 @@ def _record_model() -> type[BaseModel]:
     return BrokerCredentialsDocumentV1
 
 
+def _broker_schema_version() -> int:
+    from secure_tool_broker.credential_transfer_api import BROKER_CREDENTIALS_SCHEMA_VERSION
+
+    return BROKER_CREDENTIALS_SCHEMA_VERSION
+
+
 class BrokerUnavailable(TransferError):
     """The broker did not answer (not started yet, or stopped); a later try may succeed."""
 
@@ -150,10 +156,27 @@ def call_broker(
 
 class BrokerCredentialsSection:
     name: ClassVar[str] = SECTION_NAME
-    schema_version: ClassVar[int] = 2
+    schema_version: ClassVar[int] = _broker_schema_version()
     encrypted: ClassVar[bool] = True
     after_start: ClassVar[bool] = True
     record_model: ClassVar[type[BaseModel]] = _record_model()
+
+    def version_problem(self, stored: int, *, exported_by: str | None = None) -> str:
+        """Readability check backed by the broker's own ``BROKER_CREDENTIALS_UPGRADES``."""
+
+        from secure_tool_broker.credential_transfer_api import BROKER_CREDENTIALS_UPGRADES
+        from transfer_codec.versioning import readable_version_problem
+
+        supported = {
+            source for source, target in BROKER_CREDENTIALS_UPGRADES if target == self.schema_version
+        }
+        return readable_version_problem(
+            self.name,
+            stored,
+            self.schema_version,
+            supported_sources=supported,
+            exported_by=exported_by,
+        )
 
     def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
         from secure_tool_broker.defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE

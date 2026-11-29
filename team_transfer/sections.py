@@ -19,7 +19,8 @@ One release back (owner's decision 2026-10-05): a version reads its own
 section versions and the ones the previous release exported. For a section
 that changed since that release, ``SECTION_UPGRADES`` maps ``(section,
 source version, target version)`` to a pure function that turns those records into this
-version's. Steps are pruned by release, not by section: when a release ships,
+version's (except ``broker_credentials``, whose conversion steps live locally in
+``secure_tool_broker.credential_transfer_api.BROKER_CREDENTIALS_UPGRADES``). Steps are pruned by release, not by section: when a release ships,
 delete every step whose source version is older than what that release
 exports (a section that did not change keeps no step). Anything older, or
 newer, is refused before anything is written, with import/export instructions

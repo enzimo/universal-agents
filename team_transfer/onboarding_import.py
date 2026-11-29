@@ -49,22 +49,22 @@ from typing import Any, Awaitable, Callable
 from aiohttp import web
 from pydantic import Field, ValidationError
 
+from assistant_gateway.onboarding_web.extensions import OnboardingExtensionContext
 from runtime_settings.instance_layout import InstanceLayout
 from runtime_settings.secrets_source import SECRETS_SOURCE_ENV_FILE, normalize_secrets_source
+from team_transfer.review_session import ReviewApplyV1, ReviewSession, ReviewUpdateV1
+from team_transfer.sections import DestinationChoices
 from transfer_codec.container import TransferFileError, TransferReader
 from transfer_codec.crypto import TransferKeyError
 from transfer_codec.errors import TransferError
 from transfer_codec.format import TransferModel
-from team_transfer.review_session import ReviewApplyV1, ReviewSession, ReviewUpdateV1
-from team_transfer.sections import DestinationChoices
 
 LOGGER = logging.getLogger(__name__)
 
 API_PREFIX = "/api/team-import"
 PAGE_PATH = "/team-import"
+PAGE_FILENAME = "team_import.html"
 TOKEN_HEADER = "X-Transfer-Token"
-# Onboarding's own assets folder; the server serves the page's script and styles from it too.
-PAGE_FILE = Path(__file__).resolve().parent / "assets" / "team_import.html"
 _FAILURES = (TransferError, TransferFileError, TransferKeyError, ValidationError, ValueError, OSError)
 _WAITING_REASON = "stored when the team starts, by its broker"
 
@@ -96,11 +96,13 @@ class TeamImport:
         layout: Callable[[], InstanceLayout],
         *,
         on_imported: Callable[[dict[str, Any]], bool],
+        page_file: Path,
         logger: logging.Logger | None = None,
     ) -> None:
         # ``on_imported`` records the completion and says whether the service restarts.
         self._layout = layout
         self._on_imported = on_imported
+        self._page_file = page_file
         self._logger = logger or LOGGER
         self._open: _OpenImport | None = None
         self._opening = asyncio.Lock()
@@ -125,7 +127,7 @@ class TeamImport:
     # -- before opening ----------------------------------------------------------------
 
     async def _page(self, _request: web.Request) -> web.FileResponse:
-        return web.FileResponse(PAGE_FILE, headers=_private_headers())
+        return web.FileResponse(self._page_file, headers=_private_headers())
 
     async def _exports(self, _request: web.Request) -> web.Response:
         layout = self._layout()
@@ -282,6 +284,17 @@ class TeamImport:
                 "message": _result_message(completion, restarting),
             }
         )
+
+
+def create_team_import_extension(context: OnboardingExtensionContext) -> TeamImport:
+    """Factory that mounts ``TeamImport`` into ``OnboardingWebService``."""
+
+    return TeamImport(
+        context.layout,
+        on_imported=context.on_imported,
+        page_file=context.asset_root / PAGE_FILENAME,
+        logger=context.logger,
+    )
 
 
 # -- helpers ---------------------------------------------------------------------------
@@ -443,4 +456,10 @@ def _error(message: str, *, status: int = 400) -> web.Response:
     return _json({"error": message}, status=status)
 
 
-__all__ = ["API_PREFIX", "PAGE_PATH", "TeamImport"]
+__all__ = [
+    "API_PREFIX",
+    "PAGE_FILENAME",
+    "PAGE_PATH",
+    "TeamImport",
+    "create_team_import_extension",
+]

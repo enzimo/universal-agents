@@ -23,7 +23,9 @@ Design notes, so a later reader can map the structure to its reasons:
 - The file format is the one deliberate exception to "no compatibility
   layers" (owner's decision 2026-10-05): a version imports its own section
   versions and the ones the previous release exported, through one pure
-  conversion step per section that changed since (``sections.SECTION_UPGRADES``).
+  conversion step per section that changed since (``sections.SECTION_UPGRADES``;
+  ``broker_credentials`` steps live in
+  ``secure_tool_broker.credential_transfer_api.BROKER_CREDENTIALS_UPGRADES``).
   Steps from older releases' versions are deleted, and those files are refused
   with import/export instructions and the guide's release-specific paths.
 - The first batch creates a fresh instance; later reviewed batches from the

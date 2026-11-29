@@ -414,6 +414,16 @@ def test_broker_does_not_import_agent_gateway_or_strands_runtimes() -> None:
     assert violations == []
 
 
+def test_assistant_gateway_does_not_import_team_transfer() -> None:
+    violations: list[tuple[str, str]] = []
+    for path in (REPO_ROOT / "assistant_gateway").rglob("*.py"):
+        for imported in _imports(path):
+            if imported == "team_transfer" or imported.startswith("team_transfer."):
+                violations.append((str(path.relative_to(REPO_ROOT)), imported))
+
+    assert violations == []
+
+
 def test_transfer_codec_is_a_zero_runtime_host_leaf_package() -> None:
     forbidden_prefixes = (
         "access_catalog",

@@ -29,6 +29,7 @@ from team_transfer.broker_credentials import BrokerCredentialsSection
 from team_transfer.credential_handover import import_handed_over_credentials
 from transfer_codec.crypto import new_key_derivation
 from transfer_codec.errors import TransferError
+from team_transfer.onboarding_import import create_team_import_extension
 from team_transfer.people import PeopleSection
 from team_transfer.pinned_memory import PinnedMemorySection
 from team_transfer.schedules import SchedulesSection
@@ -104,7 +105,8 @@ async def _export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _onboarding(root: Path) -> OnboardingWebService:
     service = OnboardingWebService(
-        OnboardingWebSettings(host="127.0.0.1", port=18090, instance_root=str(root), restart_on_complete=True)
+        OnboardingWebSettings(host="127.0.0.1", port=18090, instance_root=str(root), restart_on_complete=True),
+        extensions=(create_team_import_extension,),
     )
     service.completion_event = asyncio.Event()
     return service
@@ -463,3 +465,25 @@ async def test_first_start_retries_temporary_credential_storage_failures(
     assert report is not None and all(outcome["imported"] for outcome in report.outcomes)
     assert credential_state_store.read_credential_state("github.token", owner_id="usr_ana") == GITHUB_TOKEN
     assert not handover.exists()
+
+
+@pytest.mark.asyncio
+async def test_onboarding_extension_port_mounts_team_import_only_when_injected(tmp_path: Path) -> None:
+    import inspect
+
+    from assistant_gateway.onboarding_web.server import run_onboarding_web, start_onboarding_web_service
+
+    for entrypoint in (start_onboarding_web_service, run_onboarding_web):
+        param = inspect.signature(entrypoint).parameters["extensions"]
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY
+        assert param.default is inspect.Parameter.empty
+
+    bare = OnboardingWebService(OnboardingWebSettings(host="127.0.0.1", port=18090, instance_root=str(tmp_path / "bare")))
+    async with TestClient(TestServer(bare.build_app())) as client:
+        assert (await client.get("/health")).status == 200
+        assert (await client.get("/api/team-import/exports")).status == 404
+
+    with_import = _onboarding(tmp_path / "mounted")
+    async with TestClient(TestServer(with_import.build_app())) as client:
+        assert (await client.get("/team-import")).status == 200
+        assert (await client.get("/api/team-import/exports")).status == 200
