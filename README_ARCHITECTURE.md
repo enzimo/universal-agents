@@ -257,7 +257,10 @@ each. They run in parallel on as many workers as the team allows:
   Deliberate expiry does not create a failed-message report. A receive loop that
   ends anyway is not restarted: it is logged (`event=nats_pull_loop_stopped`) and
   shown as a problem on the Status page, which notifies administrators. Before
-  this change an ended message was gone, with only a log line left.
+  this change an ended message was gone, with only a log line left. A loop
+  that ends because the connection closed for good logs
+  `event=nats_pull_connection_closed` instead, and the process exits (see
+  [NATS connection outages](#nats-connection-outages)).
 - **Claims.** A worker that admits a delegated task sends `DelegatedTaskClaimedV1`
   to the requester, which records the holder (`storage/delegated_task_repository.py`)
   and checks only that worker. Tasks still in a queue are neither probed nor timed
@@ -5440,8 +5443,9 @@ apart, even with `allow_reconnect=False`, so the report sets
 and records the server's own error from `error_cb`, since nats-py then raises
 only a generic `NoServersError`. The launcher's 30-second limit stays as the
 backstop for a server that accepts connections and stops answering. Long-running
-services keep nats-py's retries, so they wait for a NATS server that is still
-starting.
+services keep the first-connection retries (60, two seconds apart), so they
+wait for a NATS server that is still starting; once connected, they retry
+without limit (see [NATS connection outages](#nats-connection-outages)).
 
 The Docker bundle can supervise NATS, optional PostgreSQL, the manager, startup
 specialists, gateway, website, activity collector, secure broker, and execution
@@ -5454,6 +5458,74 @@ Runtime logs, task history, execution digests, schedule telemetry, agent and hos
 records, and anomaly records support diagnosis. The activity collector consumes curated
 events into a separate read model. It does not route Tasks or treat manager
 tables as its control plane.
+
+### NATS connection outages
+
+Every long-lived process keeps its NATS connection through an outage of any
+length, says truthfully whether it is connected, and stops when the
+connection closes for good, so its supervisor restarts it (in the Docker
+bundle, `docker/launch_headless.py` stops the other processes when one exits
+and the container's restart policy starts it again). Before this
+(audit finding 16, 2026-11), nats-py gave up after 60 reconnect attempts,
+about two minutes; the client then stayed closed while the process ran on and
+`connected` still said True, so a NATS restart longer than that left
+processes that looked healthy but never received work again.
+
+- **Reconnect without limit.** `NatsTransportAdapter.connect()`
+  (`custom_transport/nats_adapter.py`) makes the first connection with 60
+  attempts two seconds apart, so a process started before NATS still fails in
+  about two minutes, and after it succeeds sets `max_reconnect_attempts=-1`.
+  The client callbacks log `event=nats_disconnected`, `event=nats_reconnected`
+  and `event=nats_closed_unexpected` with the server (credentials removed from
+  its address), the attempt and the last error; repeated reconnect errors are
+  thinned. After a reconnect the adapter checks the streams again
+  (`event=nats_reconnect_topology_mismatch` when they differ) and keeps the
+  connection either way.
+- **Real connected state.** `connected` is True only while the client is
+  connected, never while it is reconnecting. A publish during a reconnect
+  waits up to 10 seconds (`PUBLISH_RECONNECT_WAIT_SECONDS`) and then raises
+  `TransportReconnectingError` (`custom_transport/base.py`) without handing the
+  message to nats-py's buffer, so a message reported as not sent is never
+  delivered later. Gateway callers answer the person instead of failing
+  quietly: a chat message or command gets "Your message was not sent because
+  the gateway is reconnecting to the message server. Please send it again in
+  a moment." (the request is marked `not_sent`), a task status request says
+  status is temporarily unavailable while the gateway reconnects, an access
+  decision is saved and the agent is told by the next maintenance pass, and a
+  refused delivery receipt is logged and dropped after the delivery is
+  recorded, so deferred digests are not sent twice. Each case is logged
+  (`event=gateway_*_reconnecting`, `event=access_resolution_deferred`,
+  `event=gateway_delivery_receipt_not_sent`).
+- **Credential refusals stop retrying.** Two credential refusals with no
+  successful connection between them end the attempts
+  (`event=nats_connect_aborted` or `event=nats_reconnect_aborted`,
+  `reason=credential_refused`), as the NATS Go client does. Only a successful
+  connection resets the count: nats-py reports the socket drop that follows a
+  refusal as a separate error, and resetting on it delayed or prevented the
+  stop. A future change to issued, rotating credentials for agent adapters
+  should check this rule again.
+- **Exit on a final close.** A close the process did not ask for calls the
+  handler the process gave the adapter (`set_unexpected_close_handler`); a
+  deliberate `close()` never does. The handler is an
+  `UnexpectedCloseSignal` (`custom_transport/unexpected_close.py`): it logs
+  `event=<role>_nats_close`, starts the process's normal stop, and the entry
+  point exits with code 1 after its cleanup (`exit_if_triggered`). The agent
+  process (`strands_main.run_agent_with_signal_handlers`, `agent_nats_close`),
+  the gateway service (`assistant_cli`, `gateway_nats_close`), the
+  installation authority (`installation_authority_nats_close`) and team
+  services (`team_services_nats_close`) use it. If cleanup hangs on the dead
+  connection, a watchdog exits the process after 45 seconds
+  (`event=<role>_nats_close_exit_forced`). A spawned worker thread ends only
+  itself (`worker_nats_close`): its start record shows the crash as a
+  `RuntimeError` naming the NATS error, and a stuck cleanup is cancelled on
+  the worker's own loop (`worker_nats_close_run_cancelled`); when NATS is gone
+  for the whole process, the lead's own handler exits it.
+- **Receivers stop with the connection.** A pull receiver (`PullRunner`,
+  `custom_transport/nats_pull.py`) that sees `ConnectionClosedError` stops
+  asking, logs `event=nats_pull_connection_closed` once and leaves recovery to
+  the process exit, instead of retrying the dead client every 10 seconds. The
+  adapter drops its dead-letter reader subscriptions on close and on a failed
+  fetch, so the next read binds again.
 
 ### Upgrading an instance in place
 

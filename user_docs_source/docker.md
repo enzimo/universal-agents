@@ -363,6 +363,16 @@ is still attempted and the original preparation error is preserved.
 When NATS cannot be reached, that refusal comes after the NATS client's own
 retries, about two minutes.
 
+Once the team is running, a NATS outage of any length is waited out: every
+process keeps reconnecting and continues when NATS is back. A process whose
+NATS connection closes for good, for example after its login is refused twice,
+exits with code 1 after logging why (`event=nats_closed_unexpected`). In the
+single container the launcher then stops the other processes and the
+container exits, and Docker starts it again when the container has a restart
+policy (the supplied `docker-compose.yml` sets `restart: unless-stopped`; add
+`--restart unless-stopped` to a `docker run` command). With external NATS or
+remote workers, run each process under a supervisor that restarts it.
+
 An installation upgraded from 0.9 keeps the team's old presence stream,
 `<TEAM>_PRESENCE` with the uppercase subject prefix, for example
 `TEAM_303_PRESENCE`. Agents now announce themselves through signed agent
