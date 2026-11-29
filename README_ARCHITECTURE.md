@@ -7551,11 +7551,19 @@ They serve the team's address (`svc.team`) and answer, so far:
   and `.remove` (`team_services.schedules`, the durable `ManagerScheduleCommand` until
   phase 2), on the same schedule store and with the same rules
   (`custom_agents.person_schedule_controls`). A person sees and changes only the
-  schedules they own. A system schedule changes only for people who could approve a
-  `system_schedule` change: the gateway's own rule (`PersonChangeCheck`, wrapped as
-  `team_services.schedules.SystemScheduleCheck`) with the person's current roles from the
-  people copy. A change names the version the person listed (`seen_version`, the
-  listing digest); the store checks it and the change's permit in its write
+  schedules they own. Every schedule change is signed for the person the request's route
+  verifies (`GatewayScheduleApplication._resolve_change_caller`), never for the
+  instance's default person because a route or session key is missing; an unidentified
+  route is refused. Web Chat and chat commands forward the caller's route, while the
+  operator command line's `cron-*` and `heartbeat-*` commands send the console's own route
+  (`GatewayRequestContextService.console_route`) and act as the instance's person. With
+  gateway users off (`gateway.users.enabled: false`), a console route still resolves to
+  the instance's person, while a chat-app route without a canonical id is refused (even
+  for a leftover owned session). A system schedule changes only for people who could
+  approve a `system_schedule` change: the gateway's own rule (`PersonChangeCheck`,
+  wrapped as `team_services.schedules.SystemScheduleCheck`) with the person's current
+  roles from the people copy. A change names the version the person listed
+  (`seen_version`, the listing digest); the store checks it and the change's permit in its write
   transaction, and stores the reply, with the new version, in that same transaction.
   PostgreSQL locks the command's retry key before its schedule, so even concurrent
   reuse of one request id with different schedule ids cannot make two changes.
