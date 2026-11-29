@@ -245,9 +245,9 @@ tool index appended to the system prompt:
 
 | Role | Representative agent | Base system prompt (vs pre-adoption `release/0.10`) | As-sent system prompt in `index_and_scripts` (vs pre-adoption `release/0.10`) |
 | --- | --- | ---: | ---: |
-| `worker` | `WebResearchAgent` | 4,689 tokens / 22,203 chars (749 skills menu; -48.2% tokens) | 5,663 tokens (4,689 base + 974 index; -37.5% vs 9,060) |
-| `team_lead` | `TeamArchitect` | 9,420 tokens / 45,182 chars (1,213 skills menu; -51.4% tokens) | 12,586 tokens (9,420 base + 3,166 index; -36.9% vs 19,948) |
-| `system` | `InternalImprovementAgent` | 6,020 tokens / 28,890 chars (749 skills menu; -42.1% tokens) | 7,344 tokens (6,020 base + 1,324 index; -29.3% vs 10,391) |
+| `worker` | `WebResearchAgent` | 4,761 tokens / 22,605 chars (749 skills menu; -47.5% tokens) | 5,735 tokens (4,761 base + 974 index; -36.7% vs 9,060) |
+| `team_lead` | `TeamArchitect` | 9,586 tokens / 46,057 chars (1,213 skills menu; -50.5% tokens) | 12,752 tokens (9,586 base + 3,166 index; -36.1% vs 19,948) |
+| `system` | `InternalImprovementAgent` | 6,092 tokens / 29,292 chars (749 skills menu; -41.4% tokens) | 7,416 tokens (6,092 base + 1,324 index; -28.6% vs 10,391) |
 
 Measured first-request tool definitions, as-sent system prompt, and combined
 first-request total per role (`scripts/measure_tool_context.py`, `o200k_base`
@@ -255,9 +255,9 @@ tokens):
 
 | Role | `full_definitions` | `index` | `index_and_scripts` (default) |
 | --- | ---: | ---: | ---: |
-| `worker` | 11,960 tool tokens (47 shown; 4,689 as-sent prompt; 16,649 total) | 3,734 tool + 868 index tokens (20 shown, 29 indexed; 5,557 as-sent prompt; 9,291 total) | 3,986 tool + 974 index tokens (21 shown, 29 indexed; 5,663 as-sent prompt; 9,649 total) |
-| `team_lead` | 18,936 tool + 585 loadable tokens (77 shown; 10,005 as-sent prompt; 28,941 total) | 5,467 tool + 2,934 index tokens (26 shown, 98 indexed; 12,354 as-sent prompt; 17,821 total) | 5,719 tool + 3,166 index tokens (27 shown, 98 indexed; 12,586 as-sent prompt; 18,305 total) |
-| `system` | 15,430 tool tokens (57 shown; 6,020 as-sent prompt; 21,450 total) | 4,652 tool + 1,189 index tokens (21 shown, 38 indexed; 7,209 as-sent prompt; 11,861 total) | 4,904 tool + 1,324 index tokens (22 shown, 38 indexed; 7,344 as-sent prompt; 12,248 total) |
+| `worker` | 11,960 tool tokens (47 shown; 4,761 as-sent prompt; 16,721 total) | 3,734 tool + 868 index tokens (20 shown, 29 indexed; 5,629 as-sent prompt; 9,363 total) | 3,986 tool + 974 index tokens (21 shown, 29 indexed; 5,735 as-sent prompt; 9,721 total) |
+| `team_lead` | 18,936 tool + 585 loadable tokens (77 shown; 10,171 as-sent prompt; 29,107 total) | 5,467 tool + 2,934 index tokens (26 shown, 98 indexed; 12,520 as-sent prompt; 17,987 total) | 5,719 tool + 3,166 index tokens (27 shown, 98 indexed; 12,752 as-sent prompt; 18,471 total) |
+| `system` | 15,430 tool tokens (57 shown; 6,092 as-sent prompt; 21,522 total) | 4,652 tool + 1,189 index tokens (21 shown, 38 indexed; 7,281 as-sent prompt; 11,933 total) | 4,904 tool + 1,324 index tokens (22 shown, 38 indexed; 7,416 as-sent prompt; 12,320 total) |
 
 Skills that name the tool groups they use (`ua-tools`, see [Skills](skills.md))
 work in every setting. With `full_definitions`, activating such a skill loads
