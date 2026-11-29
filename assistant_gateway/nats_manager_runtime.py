@@ -363,22 +363,3 @@ class NatsGatewayManagerRuntime:
                 ),
             ),
         )
-
-    async def put_object(
-        self,
-        *,
-        bucket: str,
-        object_name: str,
-        path: str,
-        ttl_seconds: float | None = None,
-        max_bytes: int | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> object:
-        return await self._adapter.put_object(
-            bucket=bucket,
-            object_name=object_name,
-            path=path,
-            ttl_seconds=ttl_seconds,
-            max_bytes=max_bytes,
-            headers=headers,
-        )

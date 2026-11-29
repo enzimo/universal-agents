@@ -2,7 +2,7 @@
 
 ``custom_transport.send_barrier`` and ``storage.sqlite_connection`` ("Flushing before
 sending"): the NATS adapter awaits the installed barrier before every publish, dead-letter
-copy, object-store upload and queued-message withdrawal, and before acknowledging or ending
+copy, and queued-message withdrawal, and before acknowledging or ending
 a delivery. ``custom_agents.commit_flushes`` installs the SQLite flush as that barrier.
 """
 
@@ -46,15 +46,6 @@ class _JetStream:
     async def delete_msg(self, stream, sequence):
         self.events.append("js.delete_msg")
         return True
-
-    async def object_store(self, bucket):
-        events = self.events
-
-        class _Store:
-            async def put(self, name, handle, meta=None):
-                events.append("object.put")
-
-        return _Store()
 
 
 class _Core:
@@ -128,16 +119,15 @@ async def test_settling_a_delivery_waits_for_the_barrier_except_returning_it(eve
 
 
 @pytest.mark.asyncio
-async def test_withdrawals_uploads_and_set_aside_copies_wait_for_the_barrier(events, tmp_path):
+async def test_withdrawals_and_set_aside_copies_wait_for_the_barrier(events):
     adapter = _connected(events)
-    upload = tmp_path / "file.bin"
-    upload.write_bytes(b"content")
 
+    assert not hasattr(adapter, "put_object")
+    assert not hasattr(adapter, "get_object")
     await adapter.delete_work_message(5)
-    await adapter.put_object(bucket="b", object_name="o", path=str(upload))
     await adapter._publish_dead_letter("team_t.dead_letter.x", b"{}", headers=None)
 
-    assert events == ["barrier", "js.delete_msg", "barrier", "object.put", "barrier", "js.publish"]
+    assert events == ["barrier", "js.delete_msg", "barrier", "js.publish"]
 
 
 @pytest.mark.asyncio

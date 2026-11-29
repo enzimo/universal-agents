@@ -187,7 +187,6 @@ def gateway_signed_commands():
 class _FakeGatewayManagerRuntime:
     def __init__(self) -> None:
         self.connected = True
-        self.put_calls: list[dict[str, object]] = []
         self.durable: list[tuple[MessageEnvelope, str]] = []
         self.operational: list[tuple[MessageEnvelope, str]] = []
 
@@ -221,11 +220,6 @@ class _FakeGatewayManagerRuntime:
 
     async def team_streams(self, team: str) -> None:
         return None
-
-    async def put_object(self, **kwargs):
-        self.put_calls.append(dict(kwargs))
-        return SimpleNamespace(name=kwargs.get("object_name"))
-
 
 
 async def _lead_seen(gateway: UserGateway, agent_id: str) -> None:

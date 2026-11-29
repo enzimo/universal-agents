@@ -568,33 +568,6 @@ class GatewayManagerClient:
             routing_key=routing_key,
         )
 
-    async def put_object(
-        self,
-        *,
-        bucket: str,
-        object_name: str,
-        path: str,
-        ttl_seconds: float | None = None,
-        max_bytes: int | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> object:
-        """Store one attachment object through the runtime capability."""
-
-        if self._runtime is None:
-            raise RuntimeError(
-                "Gateway manager runtime does not provide object storage."
-            )
-        if not self._runtime.connected:
-            await self.connect()
-        return await self._runtime.put_object(
-            bucket=bucket,
-            object_name=object_name,
-            path=path,
-            ttl_seconds=ttl_seconds,
-            max_bytes=max_bytes,
-            headers=headers,
-        )
-
     async def set_lead(self, lead_id: str, *, source: str) -> None:
         """Route people's chats to ``lead_id``, the team lead the team's records name, and emit one available
         transition (``became_available`` when there was no route). The team view's lead follower is its caller

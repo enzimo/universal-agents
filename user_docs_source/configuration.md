@@ -534,8 +534,8 @@ removes `agent.max_concurrent_top_level_tasks`, which files first written by
 0.9.4 or earlier still hold; later 0.9 releases ignored it, because worker
 pools decide how many tasks run at once. The upgrade to instance configuration
 version 16 (`config.yaml` version 14) removes the obsolete `ua_attachments`
-object-store settings (`nats_object_bucket`, `nats_object_ttl_seconds`, and
-`nats_object_max_bytes`); attachments and long request or answer text now
+object-store settings (`nats_object_bucket`, `nats_object_ttl_seconds`,
+`nats_object_max_bytes`, and `remote_copy_enabled`); attachments and long request or answer text now
 travel through the bounded `UA1_BLOBS` store sized by
 `transport.queues.max_bytes.blobs` and kept for `agent.blob_retention_days`
 after a request ends (or deleted immediately when the person departs). A 0.9

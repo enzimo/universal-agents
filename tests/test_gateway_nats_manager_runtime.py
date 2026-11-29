@@ -22,7 +22,6 @@ class _CaptureNatsAdapter:
         self.route_subscription = None
         self.subject_subscriptions: list[dict] = []
         self.publish_calls: list[dict] = []
-        self.put_calls: list[dict] = []
 
     async def connect(self, *, reconcile_topology=False) -> None:
         assert reconcile_topology is True
@@ -39,10 +38,6 @@ class _CaptureNatsAdapter:
 
     async def publish(self, **kwargs) -> None:
         self.publish_calls.append(dict(kwargs))
-
-    async def put_object(self, **kwargs):
-        self.put_calls.append(dict(kwargs))
-        return SimpleNamespace(name=kwargs["object_name"])
 
 
 def _config(tmp_path) -> GatewayInstanceConfig:

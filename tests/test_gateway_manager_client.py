@@ -55,7 +55,6 @@ class _FakeManagerRuntime:
         self.on_operational = None
         self.durable: list[tuple[MessageEnvelope, str]] = []
         self.operational: list[tuple[MessageEnvelope, str]] = []
-        self.put_calls: list[dict[str, object]] = []
         self.operational_publish_hook = None
 
     async def connect(self, *, on_response, on_operational) -> None:
@@ -93,10 +92,6 @@ class _FakeManagerRuntime:
 
     async def team_streams(self, team: str) -> None:
         return None
-
-    async def put_object(self, **kwargs) -> object:
-        self.put_calls.append(dict(kwargs))
-        return object()
 
 
 def _settings(*, manager_id: str | None = "manager_1") -> GatewayManagerClientSettings:
@@ -507,28 +502,14 @@ async def test_a_lead_whose_host_runs_another_contract_takes_no_chats() -> None:
 
 
 @pytest.mark.asyncio
-async def test_manager_client_connects_before_object_transfer_and_closes() -> None:
+async def test_manager_client_connects_and_closes_runtime() -> None:
     runtime = _FakeManagerRuntime()
     client = _client(runtime)
 
-    await client.put_object(
-        bucket="attachments",
-        object_name="att/file.txt",
-        path="/tmp/file.txt",
-        ttl_seconds=60,
-        max_bytes=1024,
-        headers={"content-type": "text/plain"},
-    )
+    assert not hasattr(client, "put_object")
+    await client.connect()
+    assert runtime.connected is True
     await client.close()
 
-    assert runtime.put_calls == [
-        {
-            "bucket": "attachments",
-            "object_name": "att/file.txt",
-            "path": "/tmp/file.txt",
-            "ttl_seconds": 60,
-            "max_bytes": 1024,
-            "headers": {"content-type": "text/plain"},
-        }
-    ]
+    assert runtime.connected is False
     assert runtime.closed is True

@@ -5,7 +5,7 @@ flushes them all at once before anything leaves the process (decision 82,
 ``storage.sqlite_connection``, "Flushing before sending"). The transport does
 not know about SQLite: the agent process installs that flush here
 (``custom_agents.commit_flushes``), and the NATS adapter awaits
-``before_send()`` before every publish, dead-letter copy, object-store upload,
+``before_send()`` before every publish, dead-letter copy,
 queued-message withdrawal, and before acknowledging or ending a delivery.
 Returning a message for another try (``nak``) needs nothing, since the message
 comes back. A process that installs nothing (the gateway, the broker, team

@@ -51,10 +51,6 @@ ALLOWED_DIRECT_UUID4_CALLERS = {
         "tests/test_live_nats_replacement_semantics.py",
         "test_live_task_steering_routes_to_active_agent",
     ),
-    (
-        "tests/test_nats_integration.py",
-        "test_nats_object_store_round_trips_attachment_bytes",
-    ),
 }
 
 

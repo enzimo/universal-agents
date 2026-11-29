@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import os
 import sys
-import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -138,37 +137,6 @@ async def test_access_decision_wakes_the_requester_durably() -> None:
         assert isinstance(delivered.msg_content, AccessRequestResolvedV1)
         assert delivered.msg_content.request_id == resolved.request_id
         assert delivered.msg_header.to_routing_path == requester
-
-
-async def test_nats_object_store_round_trips_attachment_bytes(tmp_path) -> None:
-    team_id = new_id("nats_object")
-    bucket = new_id("ua_attach_live")
-    object_name = f"{uuid.uuid4().hex}/sample.txt"
-    source = tmp_path / "sample.txt"
-    destination = tmp_path / "downloaded.txt"
-    source.write_text("live object store attachment bytes\n", encoding="utf-8")
-    adapter = NatsTransportAdapter(
-        config=nats_transport_config_from_env(),
-        mapper=NatsSubjectMapper(team_id=team_id),
-    )
-    await adapter.connect(reconcile_topology=True)
-    try:
-        await adapter.put_object(
-            bucket=bucket,
-            object_name=object_name,
-            path=str(source),
-            ttl_seconds=60,
-            max_bytes=1024 * 1024,
-            headers={"attachment_id": "live-test-attachment"},
-        )
-        await adapter.get_object(bucket=bucket, object_name=object_name, destination_path=str(destination))
-
-        assert destination.read_bytes() == source.read_bytes()
-    finally:
-        if getattr(adapter, "_js", None) is not None:
-            with contextlib.suppress(Exception):
-                await adapter._js.delete_object_store(bucket)
-        await adapter.close()
 
 
 async def test_core_operational_fanout_is_not_replayed() -> None:
