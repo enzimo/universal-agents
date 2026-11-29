@@ -74,6 +74,7 @@ from secure_tool_broker.credential_catalog_store import (
     resolve_catalog_db_path,
 )
 from secure_tool_broker.credential_expiry import is_expired, parse_utc_timestamp
+from secure_tool_broker.credential_links import link_matches_scope, tool_display_name
 from secure_tool_broker.redaction import redact_text
 from secure_tool_broker.sealbox_cli import (
     SEALBOX_TIMEOUT_ERROR_CODE,
@@ -104,6 +105,14 @@ _UNSUPPORTED_SUBCOMMAND_MARKERS: Final = (
 
 
 @dataclass(frozen=True)
+class PendingCaptureNoticesReport:
+    scanned: int = 0
+    sent: int = 0
+    already_delivered: int = 0
+    failed: int = 0
+
+
+@dataclass(frozen=True)
 class ExpiredCredentialsReport:
     scanned: int = 0
     expired: int = 0
@@ -116,6 +125,8 @@ class ExpiredCredentialsReport:
     dropped_records_deleted: int = 0
     dropped_records_skipped: int = 0
     dropped_records_failed: int = 0
+    capture_notices_sent: int = 0
+    capture_notices_failed: int = 0
 
 
 @dataclass(frozen=True)
@@ -149,21 +160,6 @@ def _system_actor(team_id: str) -> SubjectRefV1:
     return SubjectRefV1(kind=SubjectKind.ROLE, id=role_id(team_id, AGENT_ROLE_SYSTEM))
 
 
-def _tool_display_name(gate: Any, tool_id: str) -> str:
-    tool = gate.catalog.tools.get(tool_id) if getattr(gate, "catalog", None) is not None else None
-    return tool.display_name if tool is not None else tool_id
-
-
-def _link_matches_scope(link: AccountLinkV1, scope: CredentialOwnerScope, credential_key: str) -> bool:
-    if link.credential_key != credential_key:
-        return False
-    if scope.scope_kind == "user":
-        return link.owner_kind is LinkOwnerKind.PERSON and link.owner_id == scope.owner_id
-    if scope.scope_kind == "team":
-        return link.owner_kind is LinkOwnerKind.TEAM and link.owner_id == scope.owner_id
-    return False
-
-
 def _expired_link_notice_id(
     team_id: str,
     link: AccountLinkV1,
@@ -182,7 +178,7 @@ def _build_revoked_link_notice(
     now: datetime,
     expires_at: str,
 ) -> AccessNoticeV1:
-    tool_name = _tool_display_name(gate, link.tool_id)
+    tool_name = tool_display_name(gate, link.tool_id)
     command = link_command(link.tool_id, link.owner_kind, purpose=link.purpose)
     if link.owner_kind is LinkOwnerKind.TEAM:
         if link.purpose is LinkPurpose.GATE:
@@ -337,12 +333,12 @@ def revoke_links_for_expired_credential(
     matching_active = [
         link
         for link in all_links
-        if link.status is AccountLinkStatus.ACTIVE and _link_matches_scope(link, scope, credential_key)
+        if link.status is AccountLinkStatus.ACTIVE and link_matches_scope(link, scope, credential_key)
     ]
     matching_retry_notice = [
         link
         for link in all_links
-        if _link_matches_scope(link, scope, credential_key)
+        if link_matches_scope(link, scope, credential_key)
         and _needs_retry_notice_for_system_revoked_link(link, actor=actor, expires_at=expires_at)
     ]
     if not matching_active and not matching_retry_notice:
@@ -463,6 +459,63 @@ def revoke_expired_credential_links_before_delete(
 
 
 _MAX_CONCURRENT_DELETE_RETRIES: Final[int] = 3
+
+
+def retry_pending_capture_notices(
+    gate: Any,
+) -> PendingCaptureNoticesReport:
+    """Deliver any owed linked-capture Inbox notices recorded alongside committed captures.
+
+    Reuses the deterministic-id idempotency pattern from revoked-link notices:
+    ``create_notice_if_absent`` prevents duplicates if an earlier attempt wrote
+    the notice before clearing its pending row, and any write error leaves the
+    pending row in place for the next janitor run.
+    """
+
+    if gate is None or getattr(gate, "links", None) is None:
+        return PendingCaptureNoticesReport()
+    db_path = resolve_catalog_db_path()
+    if not db_path.is_file():
+        return PendingCaptureNoticesReport()
+    store = CredentialCatalogStore(db_path)
+    entries = store.list_pending_capture_notices()
+    if not entries:
+        return PendingCaptureNoticesReport()
+    gate_team_id = str(getattr(gate, "team_id", None) or "").strip()
+    scanned = 0
+    sent = 0
+    already_delivered = 0
+    failed = 0
+    for entry in entries:
+        if gate_team_id and entry.team_id != gate_team_id:
+            continue
+        scanned += 1
+        try:
+            notice = AccessNoticeV1.model_validate_json(entry.notice_json)
+            inserted = bool(gate.links.create_notice_if_absent(notice))
+            store.remove_pending_capture_notice(entry.notice_id)
+            if inserted:
+                sent += 1
+            else:
+                already_delivered += 1
+        except Exception as exc:  # noqa: BLE001 - isolate each pending notice failure and keep row for retry
+            failed += 1
+            LOGGER.warning(
+                "Broker janitor failed to deliver a pending linked-capture Inbox notice; keeping row for retry. "
+                "event=broker_janitor_pending_capture_notice_failed notice_id=%s scope_kind=%s owner_id=%s "
+                "credential_key=%s error=%s",
+                entry.notice_id,
+                entry.scope_kind,
+                entry.owner_id,
+                entry.credential_key,
+                type(exc).__name__,
+            )
+    return PendingCaptureNoticesReport(
+        scanned=scanned,
+        sent=sent,
+        already_delivered=already_delivered,
+        failed=failed,
+    )
 
 
 def clean_expired_credentials(
@@ -633,6 +686,17 @@ def clean_expired_credentials(
             type(exc).__name__,
         )
 
+    capture_notices_report = PendingCaptureNoticesReport()
+    try:
+        capture_notices_report = retry_pending_capture_notices(gate)
+    except Exception as exc:  # noqa: BLE001 - isolate pending capture notice retries from credential counts
+        failed += 1
+        LOGGER.warning(
+            "Broker janitor failed while retrying pending linked-capture Inbox notices. "
+            "event=broker_janitor_pending_capture_notices_failed error=%s",
+            type(exc).__name__,
+        )
+
     report = ExpiredCredentialsReport(
         scanned=len(rows) + len(unreadable_rows),
         expired=expired,
@@ -645,12 +709,15 @@ def clean_expired_credentials(
         dropped_records_deleted=dropped_report.deleted,
         dropped_records_skipped=dropped_report.skipped_referenced,
         dropped_records_failed=dropped_report.failed,
+        capture_notices_sent=capture_notices_report.sent,
+        capture_notices_failed=capture_notices_report.failed,
     )
     LOGGER.info(
         "Broker janitor finished expired credential sweep. "
         "event=broker_janitor_credentials_finished scanned=%s expired=%s deleted=%s "
         "skipped_changed=%s failed=%s links_revoked=%s notices_sent=%s link_failures=%s "
-        "dropped_records_deleted=%s dropped_records_skipped=%s dropped_records_failed=%s",
+        "dropped_records_deleted=%s dropped_records_skipped=%s dropped_records_failed=%s "
+        "capture_notices_sent=%s capture_notices_failed=%s",
         report.scanned,
         report.expired,
         report.deleted,
@@ -662,6 +729,8 @@ def clean_expired_credentials(
         report.dropped_records_deleted,
         report.dropped_records_skipped,
         report.dropped_records_failed,
+        report.capture_notices_sent,
+        report.capture_notices_failed,
     )
     return report
 
@@ -967,10 +1036,12 @@ __all__ = [
     "JANITOR_INTERVAL_SECONDS",
     "JANITOR_LINK_REVOCATION_FAILED",
     "JanitorReport",
+    "PendingCaptureNoticesReport",
     "SEALBOX_CLEANUP_TIMEOUT_SECONDS",
     "SealboxCleanupReport",
     "clean_expired_credentials",
     "cleanup_expired_sealbox_tenants",
+    "retry_pending_capture_notices",
     "revoke_expired_credential_links_before_delete",
     "revoke_links_for_expired_credential",
     "run_broker_janitor",

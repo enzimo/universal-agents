@@ -375,9 +375,18 @@ When a workflow needs a new named credential:
     credential does not link it to a tool; when a tool needs it, TeamArchitect
     requests an account link afterwards (see Tool Setup). After a successful
     save, the broker deletes the source file (check `source_file_deleted` and
-    `source_file_status`) and sends the person one Inbox notice unless the
-    operator turned it off (check `notice_status`: `sent`, `off`, or `failed`
-    beside `notice_sent`).
+    `source_file_status`), reports `replaced` (whether an earlier agent capture
+    was replaced) and `linked_tools` (sorted tool ids whose active personal
+    account links now use the stored value), and sends the person one Inbox
+    notice — always when `linked_tools` is non-empty (even if
+    `notify_on_agent_capture` is `false`; if immediate delivery fails, the
+    maintenance janitor retries it automatically without duplicating it), and
+    otherwise unless the operator turned routine capture notices off (check
+    `notice_status`: `sent`, `off`, or `failed` beside `notice_sent`). If
+    `field_name` does not cover every injection field read by active personal
+    account links using `credential_key`, the broker refuses before writing
+    with `capture_linked_field_mismatch` (re-run with the required `field_name`
+    or pick a different `credential_key`).
   - **Checking the post-capture file state and timeouts**:
     - If `credential.capture_file` or `credential.collect` returns
       `outcome_unknown` (for example after a client timeout or connection drop),
@@ -397,9 +406,13 @@ When a workflow needs a new named credential:
       secret file you wrote with the file tool so it does not linger in
       `scratch/`. Treat `capture_access_gate_required` as a broker fault to
       stop and report; treat `capture_folder_check_unavailable` as a transient
-      check error worth one retry. Tell the person in plain language that the
-      temporary credential was saved and when it will be deleted, without
-      repeating any secret or machine error code.
+      check error worth one retry before reporting; treat
+      `capture_links_check_unavailable` as either a transient access-store error
+      or a missing broker access store — retry at most once, and if it fails
+      again stop and report it as a broker fault. Tell the person in plain
+      language that the temporary credential was saved (or replaced), when it
+      will be deleted, and — when `linked_tools` is non-empty — which tools now
+      use the new value, without repeating any secret or machine error code.
 
 ## Updating Or Repairing Credentials
 
@@ -704,10 +717,15 @@ raw credential in any field.
     `display_name`, `purpose`, `expires_at` 5 minutes to 90 days ahead;
     optional `field_name`, default `secret`), deletes the source file after
     commit (reporting `source_file_deleted`, `source_file_status`,
-    `source_file_changed_after_read`, and `source_file_already_gone`), and
-    reports `notice_status` (`sent`, `off`, or `failed`). See Temporary
-    Credentials above; report `capture_access_gate_required` as a broker fault
-    and retry `capture_folder_check_unavailable` at most once.
+    `source_file_changed_after_read`, and `source_file_already_gone`), reports
+    `replaced` and `linked_tools` (tell the person which tools now use the new
+    value when `linked_tools` is non-empty), and reports `notice_status`
+    (`sent`, `off`, or `failed`). See Temporary Credentials above; fix
+    `capture_linked_field_mismatch` by passing the linked tool's `field_name`
+    (or using a different `credential_key`), report
+    `capture_access_gate_required` as a broker fault, and retry
+    `capture_folder_check_unavailable` or `capture_links_check_unavailable` at
+    most once before reporting a broker fault.
   - New instances default to `write_source="sealbox"`: username/password fields
     become Sealbox credential records, custom secret fields become Sealbox
     secrets, and the catalog retains only source refs.
