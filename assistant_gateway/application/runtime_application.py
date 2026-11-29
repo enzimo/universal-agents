@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -34,6 +35,7 @@ from assistant_gateway.application.request_context import (
     GatewayRequestContextService,
     GatewayRequestRoute,
 )
+from assistant_gateway.application.response_coordinator import MESSAGE_NOT_SENT_RECONNECTING_TEXT
 from assistant_gateway.application.response_models import GatewayResponse
 from assistant_gateway.application.schedule_management import (
     GatewayScheduleApplication,
@@ -51,6 +53,9 @@ from assistant_gateway.domain.sessions import SessionRecord
 from assistant_gateway.ports.repositories import DeliveryRepository, SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
+from custom_transport.base import TransportReconnectingError
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -206,24 +211,43 @@ class GatewayRuntimeApplication:
                 thread_id=thread_id,
             )
             current_session_key = active.session_key if active is not None else None
-        return await self._commands.execute(
-            GatewayCommandRequest(
-                raw_text=raw_text,
-                current_session_key=current_session_key,
-                channel_name=channel_name,
-                user_id=user_id,
-                chat_id=chat_id,
-                thread_id=thread_id,
-                canonical_user_id=canonical_user_id,
-                help_text=help_text,
-                enable_debug_commands=enable_debug_commands,
-                enable_reply_command=enable_reply_command,
-                enable_channel_binding_commands=enable_channel_binding_commands,
-                query_handler=query_handler,
-                correlation_id=correlation_id,
-                private_chat=private_chat,
+        try:
+            return await self._commands.execute(
+                GatewayCommandRequest(
+                    raw_text=raw_text,
+                    current_session_key=current_session_key,
+                    channel_name=channel_name,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    canonical_user_id=canonical_user_id,
+                    help_text=help_text,
+                    enable_debug_commands=enable_debug_commands,
+                    enable_reply_command=enable_reply_command,
+                    enable_channel_binding_commands=enable_channel_binding_commands,
+                    query_handler=query_handler,
+                    correlation_id=correlation_id,
+                    private_chat=private_chat,
+                )
             )
-        )
+        except TransportReconnectingError:
+            # Every chat app and Web Chat's message box run commands through
+            # here, so this one catch covers any command whose message to an
+            # agent the message server refused while reconnecting. Nothing was
+            # sent; the person sends the command again. (The command dispatcher
+            # itself stays free of transport imports.)
+            _LOGGER.warning(
+                "A command was not sent because the message server is reconnecting. "
+                "event=gateway_command_not_sent_reconnecting command=%s channel_name=%s session_key=%s",
+                raw_text.strip().split(maxsplit=1)[0] if raw_text.strip() else "-",
+                channel_name,
+                current_session_key or "-",
+            )
+            return GatewayCommandResult(
+                handled=True,
+                session_key=current_session_key,
+                text=MESSAGE_NOT_SENT_RECONNECTING_TEXT,
+            )
 
     def is_task_progress_status_request(
         self,

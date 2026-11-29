@@ -118,6 +118,7 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import RequesterType
+from custom_transport.base import TransportReconnectingError
 from secure_tools.broker_pages import card_view_url
 from access_control.data_folders import DataFolderRegistry, protected_locations
 from assistant_gateway.file_sharing import FILE_DELIVERY_KIND, GatewayFileSharing
@@ -1083,7 +1084,17 @@ class GatewayAccessInbox:
                 is_response_requested=False,
             ),
         )
-        await self._manager_client.publish_durable(envelope, routing_key=request.requester_agent_id)
+        try:
+            await self._manager_client.publish_durable(envelope, routing_key=request.requester_agent_id)
+        except TransportReconnectingError:
+            # Nothing was sent; the decision is saved and maintenance sends it later, as above.
+            self._logger.warning(
+                "Access decision saved while the message server is reconnecting; the agent is told later. "
+                "event=access_resolution_deferred request_id=%s agent_id=%s",
+                request.request_id,
+                request.requester_agent_id,
+            )
+            return False
         await asyncio.to_thread(self.requests().service.store.mark_resolution_sent, request.request_id)
         self._logger.info(
             "Told the agent about its access decision. event=access_resolution_sent request_id=%s agent_id=%s status=%s",

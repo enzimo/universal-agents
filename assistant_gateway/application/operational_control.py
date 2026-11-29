@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, replace
-from typing import Protocol, runtime_checkable
+from typing import Awaitable, Callable, Protocol, runtime_checkable
 
 from assistant_gateway.application.debug_controls import normalize_context_dump_mode
 from assistant_gateway.application.manager_client import GatewayManagerClient
@@ -39,6 +39,7 @@ from custom_messages.contracts.control_v1 import PAUSE_OBJECTIVE, ManagerRuntime
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import ObjectiveStatus
+from custom_transport.base import TransportReconnectingError
 
 
 @dataclass(frozen=True)
@@ -368,6 +369,19 @@ class GatewayOperationalControlApplication:
                     msg_meta=MessageMeta(msg_correlation_id=resolved.correlation_id),
                 ),
             )
+        except TransportReconnectingError:
+            # A RuntimeError too, so it comes first: nothing was sent, which
+            # is not the same as the team lead being offline.
+            self._logger.warning(
+                "Gateway runtime-work control was not sent because the message server is reconnecting. "
+                "event=gateway_runtime_work_control_reconnecting "
+                "correlation_id=%s conversation_id=%s session_key=%s action=%s",
+                resolved.correlation_id,
+                resolved.conversation_id,
+                resolved.session_key,
+                command.action,
+            )
+            return await self._answer_locally(resolved, self._responses.queue_not_sent_reconnecting)
         except RuntimeError as exc:
             self._logger.warning(
                 "Gateway runtime-work control could not reach the manager. "
@@ -519,6 +533,15 @@ class GatewayOperationalControlApplication:
         self,
         resolved: _ResolvedOperationalControl,
     ) -> GatewayResponse:
+        return await self._answer_locally(resolved, self._responses.queue_manager_unavailable)
+
+    async def _answer_locally(
+        self,
+        resolved: _ResolvedOperationalControl,
+        queue_answer: Callable[[str], Awaitable[None]],
+    ) -> GatewayResponse:
+        """Answer a control the manager never got with ``queue_answer``'s terminal reply, through the request's reply wait."""
+
         has_pending_response = getattr(
             self._manager,
             "has_pending_response",
@@ -526,11 +549,9 @@ class GatewayOperationalControlApplication:
         )
         if not has_pending_response(resolved.correlation_id):
             async with self._manager.response_channel(resolved.correlation_id):
-                await self._responses.queue_manager_unavailable(
-                    resolved.correlation_id
-                )
+                await queue_answer(resolved.correlation_id)
                 return await self._await_response(resolved)
-        await self._responses.queue_manager_unavailable(resolved.correlation_id)
+        await queue_answer(resolved.correlation_id)
         return await self._await_response(resolved)
 
     async def _await_response(

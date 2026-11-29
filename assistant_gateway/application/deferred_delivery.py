@@ -19,6 +19,7 @@ from assistant_gateway.domain.delivery import DeliveryRecord
 from assistant_gateway.domain.sessions import SessionRecord
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_transport.base import TransportReconnectingError
 
 
 @dataclass(frozen=True)
@@ -94,7 +95,13 @@ class GatewayDeferredDeliveryApplication:
         delivery_via: str,
         delivered_at: str,
     ) -> None:
-        """Queue the receipt for the lead, including while discovery is pending."""
+        """Queue the receipt for the lead, including while discovery is pending.
+
+        A receipt only updates the conversation turn's delivery state. One the
+        message server refuses while it reconnects is logged and dropped: the
+        person already has the message, and raising here would stop the caller
+        from recording that delivery, so the message would be delivered again.
+        """
 
         if not is_receiptable_delivery(envelope):
             return
@@ -110,10 +117,23 @@ class GatewayDeferredDeliveryApplication:
             delivery_via=delivery_via,
             delivered_at=delivered_at,
         )
-        if receipt_envelope is not None:
+        if receipt_envelope is None:
+            return
+        try:
             await self._manager.publish_durable(
                 receipt_envelope,
                 routing_key=manager_id,
+            )
+        except TransportReconnectingError:
+            meta = envelope.msg_meta
+            self._logger.warning(
+                "A delivery receipt was not sent because the message server is reconnecting; it is dropped. "
+                "event=gateway_delivery_receipt_not_sent correlation_id=%s conversation_id=%s "
+                "delivery_state=%s delivery_via=%s",
+                getattr(meta, "msg_correlation_id", None) or "-",
+                getattr(meta, "conversation_id", None) or "-",
+                delivery_state,
+                delivery_via,
             )
 
     async def run(self, stop_event: asyncio.Event) -> None:
