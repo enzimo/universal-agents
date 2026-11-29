@@ -40,7 +40,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,6 +56,7 @@ from custom_transport.protocol1.authority_tokens import (
 )
 from custom_transport.protocol1.host_runtime import MessageHost
 from custom_transport.protocol1.joining import HostProfile, JoinRefused
+from installation_authority.expected_hosts import edge_conflict_for_host, read_expected_hosts
 from release_version import release_version
 from runtime_settings.instance_layout import InstanceLayout
 
@@ -98,42 +98,40 @@ def gateway_profile(
     )
 
 
-def _read_expected_host_edges(
+def _load_expected_host_edges(
     path: Path,
     runtime: str,
     teams: tuple[str, ...],
+    logger: logging.Logger,
 ) -> dict[str, tuple[str, ...]]:
-    """Read this gateway's configured per-team edges from ``trust/expected-hosts.json`` (C28).
+    """Load and validate this gateway's per-team edges through the authority's reader (C28, C32).
 
-    Returns an empty mapping when the file or host entry is absent (never inventing a
-    runtime-id fallback) so missing edges reach ``edge_ids_for_team``'s plain refusal.
+    Returns an empty mapping when ``expected-hosts.json`` or ``runtime`` is absent or when
+    the authority's edge validator refuses the entry (invalid edge id, unserved team, missing
+    team edge, or overlap with another host), so ``edge_ids_for_team`` fails plainly instead of
+    binding edges the authority will refuse.
     """
 
-    try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+    hosts = read_expected_hosts(path)
+    expected = hosts.get(runtime)
+    if expected is None:
         return {}
-    if not isinstance(document, Mapping) or document.get("version") != 1:
-        raise ValueError(f"{path} has an unknown expected-hosts format")
-    hosts = document.get("hosts")
-    if not isinstance(hosts, Mapping):
-        return {}
-    entry = hosts.get(runtime)
-    if not isinstance(entry, Mapping):
-        return {}
-    raw_edges = entry.get("edges")
-    if not isinstance(raw_edges, Mapping):
+    conflict = edge_conflict_for_host(expected, hosts, served_teams=teams)
+    if conflict is not None:
+        logger.warning(
+            "Expected-hosts edge configuration for gateway %s is invalid; refusing to bind those edges: %s "
+            "event=gateway_expected_host_edges_invalid runtime=%s",
+            runtime,
+            conflict,
+            runtime,
+        )
         return {}
     allowed_teams = set(teams)
-    result: dict[str, tuple[str, ...]] = {}
-    for team_name, routes in sorted(raw_edges.items()):
-        team_str = str(team_name)
-        if team_str not in allowed_teams or not isinstance(routes, (list, tuple)):
-            continue
-        cleaned = tuple(sorted({str(route) for route in routes if str(route).strip()}))
-        if cleaned:
-            result[team_str] = cleaned
-    return result
+    return {
+        team_name: tuple(edge_ids)
+        for team_name, edge_ids in expected.edges.items()
+        if team_name in allowed_teams and edge_ids
+    }
 
 
 def prepared_gateway_host(
@@ -149,7 +147,8 @@ def prepared_gateway_host(
 
     Without the launcher's bootstrap bundle the gateway cannot join, so it runs no host and
     says so once. When ``edges`` is omitted, reads the launcher's ``trust/expected-hosts.json``
-    entry for ``runtime`` rather than inventing a runtime-id fallback (C28).
+    entry for ``runtime`` through ``installation_authority.expected_hosts`` rather than inventing
+    a runtime-id fallback (C28, C32).
     """
 
     if not layout.trust_bootstrap_path.exists():
@@ -161,7 +160,7 @@ def prepared_gateway_host(
     resolved_edges = (
         dict(edges)
         if edges is not None
-        else _read_expected_host_edges(layout.trust_expected_hosts_path, runtime, team_tuple)
+        else _load_expected_host_edges(layout.trust_expected_hosts_path, runtime, team_tuple, logger)
     )
     return GatewayMessageHost(
         layout,

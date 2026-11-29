@@ -1346,7 +1346,7 @@ def test_c27_replay_write_failure_after_delivery_acks_and_never_duplicates(
 
     assert len(env["unsolicited"]) == 1
     assert msg1.is_acked and not msg1.nak_calls
-    assert "event=gateway_task_result_replay_write_failed" in caplog.text
+    assert "event=gateway_edge_replay_write_failed" in caplog.text
 
     # Simulated redelivery before replay row persisted: must NOT re-send to the person.
     msg2 = _FakeJetStreamMsg(
@@ -1375,3 +1375,74 @@ def test_c27_replay_write_failure_after_delivery_acks_and_never_duplicates(
     assert len(env["unsolicited"]) == 1
     assert msg3.is_acked and not msg3.nak_calls
     assert attempts["count"] == 2
+
+
+
+def test_c32_prepared_gateway_host_reuses_authority_edge_validation(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C32: prepared_gateway_host reads expected-hosts.json through installation_authority.expected_hosts
+    and refuses invalid edge ids and overlapping (team, edge) conflicts."""
+
+    layout = InstanceLayout(tmp_path)
+    layout.trust_bootstrap_path.parent.mkdir(parents=True, exist_ok=True)
+    layout.trust_bootstrap_path.write_text("{}", encoding="utf-8")
+
+    # 1. Invalid edge id (space/punctuation fails TokenId validation) is refused.
+    layout.trust_expected_hosts_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "hosts": {
+                    "gateway": {
+                        "key_id": "k1",
+                        "public_key": "pk1",
+                        "roles": ["gateway"],
+                        "teams": [TEAM],
+                        "edges": {TEAM: ["bad edge!"]},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.WARNING):
+        bad_id_host = prepared_gateway_host(layout, TEAM)
+    assert bad_id_host is not None
+    assert "event=gateway_expected_host_edges_invalid" in caplog.text
+    with pytest.raises(ValueError, match="no configured protocol 1 edges"):
+        bad_id_host.edge_ids_for_team(TEAM)
+
+    # 2. Overlapping edge claimed by two gateway hosts is also refused.
+    caplog.clear()
+    layout.trust_expected_hosts_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "hosts": {
+                    "gateway-web": {
+                        "key_id": "k1",
+                        "public_key": "pk1",
+                        "roles": ["gateway"],
+                        "teams": [TEAM],
+                        "edges": {TEAM: ["shared"]},
+                    },
+                    "gateway-chat": {
+                        "key_id": "k2",
+                        "public_key": "pk2",
+                        "roles": ["gateway"],
+                        "teams": [TEAM],
+                        "edges": {TEAM: ["shared"]},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.WARNING):
+        overlap_host = prepared_gateway_host(layout, TEAM, runtime="gateway-web")
+    assert overlap_host is not None
+    assert "event=gateway_expected_host_edges_invalid" in caplog.text
+    with pytest.raises(ValueError, match="no configured protocol 1 edges"):
+        overlap_host.edge_ids_for_team(TEAM)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,16 +14,40 @@ from typing import Any, Optional
 import pytest
 from nats.js.errors import NotFoundError
 
-from assistant_gateway.protocol1_work import build_task_request_body
+from assistant_gateway.protocol1_work import (
+    PROTOCOL1_DELIVERY_MODES,
+    GatewayTaskAnswerDispatch,
+    TargetWorkerEndedError,
+    build_task_request_body,
+)
 from custom_agents.agent_host import AgentProcessHost, _HostedAgent
 from custom_agents.protocol1_work import (
     AgentProtocol1WorkBridge,
+    DecodedProtocol1TaskAnswer,
     DecodedProtocol1TaskRequest,
     build_task_result_body,
+    decode_task_request_envelope,
 )
+from custom_agents.turn_action_outbox_runtime import (
+    _explicit_suppressed_task_response_invalid_reason,
+    _should_suppress_timer_response_after_notify_user,
+)
+from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
-from custom_messages.contracts.task_v1 import Task, TaskAnswer
-from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+from custom_messages.contracts.task_v1 import (
+    Task,
+    TaskAnswer,
+    TaskQuery,
+    TaskQueryChoiceOption,
+)
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    RecoverablePauseTrigger,
+    RequesterType,
+    TaskQueryDecision,
+    TaskQueryReason,
+)
 from custom_messages.wire.frame import HEADER_KIND, Receiver, verify_frame
 from custom_messages.wire.partitions import arrival_subject
 from custom_transport.protocol1.authority_tokens import root_task_token
@@ -63,6 +88,8 @@ def _sign_gateway_task_request(
     task_id: str,
     delivery_ref: str,
     reply_edge: str = "web",
+    delivery_mode: str = "interactive",
+    origin: Optional[str] = None,
     conversation_id: str = "conv_1",
     person_ref: str = PERSON_REF_ALICE,
     instructions: str = "Summarize today's notes",
@@ -76,6 +103,8 @@ def _sign_gateway_task_request(
         instructions=instructions,
         delivery_ref=delivery_ref,
         reply_edge=reply_edge,
+        delivery_mode=delivery_mode,
+        origin=origin,
         conversation_id=conversation_id,
         follows_task_id=follows_task_id,
         time_zone=time_zone,
@@ -107,27 +136,124 @@ def _sign_gateway_task_request(
     )
 
 
+class _LiveConsumerQueue:
+    """In-memory JetStream consumer state tracking pending, in-flight, and delayed-nak messages."""
+
+    def __init__(self, initial: list[Any], *, nak_redeliver_delay: float = 0.03) -> None:
+        self.pending: list[Any] = list(initial)
+        self.in_flight: list[Any] = []
+        self.delayed: list[Any] = []
+        self.nak_redeliver_delay = nak_redeliver_delay
+        self._wakeup = asyncio.Event()
+        if self.pending:
+            self._wakeup.set()
+
+    def enqueue(self, msg: Any) -> None:
+        self.pending.append(msg)
+        self._wakeup.set()
+
+    def _wrap_settlement(self, msg: Any) -> None:
+        if getattr(msg, "_queue_wrapped", False):
+            return
+        orig_ack = msg.ack
+        orig_term = msg.term
+        orig_nak = msg.nak
+
+        async def _ack() -> None:
+            await orig_ack()
+            if msg in self.in_flight:
+                self.in_flight.remove(msg)
+
+        async def _term() -> None:
+            await orig_term()
+            if msg in self.in_flight:
+                self.in_flight.remove(msg)
+
+        async def _nak(*, delay: Optional[float] = None) -> None:
+            await orig_nak(delay=delay)
+            if msg in self.in_flight:
+                self.in_flight.remove(msg)
+            self.delayed.append(msg)
+
+            async def _requeue() -> None:
+                await asyncio.sleep(self.nak_redeliver_delay)
+                if msg in self.delayed:
+                    self.delayed.remove(msg)
+                    msg.metadata.num_delivered += 1
+                    msg.is_acked = False
+                    self.pending.append(msg)
+                    self._wakeup.set()
+
+            asyncio.create_task(_requeue())
+
+        msg.ack = _ack
+        msg.term = _term
+        msg.nak = _nak
+        msg._queue_wrapped = True
+
+    def info(self) -> Any:
+        return SimpleNamespace(
+            num_pending=len(self.pending),
+            num_ack_pending=len(self.in_flight) + len(self.delayed),
+        )
+
+
 class _DrainFakeSub:
-    def __init__(self, batches: list[list[Any]]) -> None:
-        self._batches = list(batches)
+    def __init__(self, queue: _LiveConsumerQueue) -> None:
+        self._queue = queue
         self.unsubscribed = False
 
-    async def fetch(self, batch: int = 10, timeout: float = 0.25) -> list[Any]:
-        _ = (batch, timeout)
-        if not self._batches:
-            raise asyncio.TimeoutError()
-        return self._batches.pop(0)
+    async def fetch(self, batch: int = 1, timeout: float = 0.25) -> list[Any]:
+        if not self._queue.pending:
+            self._queue._wakeup.clear()
+            try:
+                await asyncio.wait_for(self._queue._wakeup.wait(), timeout=min(timeout, 0.05))
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError() from exc
+        if not self._queue.pending:
+            raise TimeoutError()
+        taken = self._queue.pending[: max(1, int(batch))]
+        del self._queue.pending[: len(taken)]
+        for msg in taken:
+            self._queue._wrap_settlement(msg)
+            self._queue.in_flight.append(msg)
+        return taken
 
     async def unsubscribe(self) -> None:
         self.unsubscribed = True
 
 
 class _OrderedBindJetStream(_BindOnlyFakeJetStream):
-    def __init__(self, batches_by_consumer: Optional[dict[str, list[list[Any]]]] = None) -> None:
+    def __init__(
+        self,
+        batches_by_consumer: Optional[dict[str, list[list[Any]]]] = None,
+        *,
+        nak_redeliver_delay: float = 0.03,
+    ) -> None:
         super().__init__()
-        self.batches_by_consumer = batches_by_consumer or {}
+        self.queues: dict[str, _LiveConsumerQueue] = {}
+        for name, batches in (batches_by_consumer or {}).items():
+            flat = [msg for batch in batches for msg in batch]
+            self.queues[name] = _LiveConsumerQueue(flat, nak_redeliver_delay=nak_redeliver_delay)
         self.bind_order: list[str] = []
         self.missing_consumers: set[str] = set()
+        self.unsubscribed_consumers: list[str] = []
+
+    def enqueue(self, consumer_name: str, msg: Any) -> None:
+        queue = self.queues.get(consumer_name)
+        if queue is None:
+            queue = _LiveConsumerQueue([])
+            self.queues[consumer_name] = queue
+        queue.enqueue(msg)
+
+    async def consumer_info(self, stream: str, consumer: str) -> Any:
+        _ = stream
+        if consumer in self.missing_consumers:
+            raise NotFoundError(code=404, err_code=10014, description="consumer not found")
+        queue = self.queues.get(consumer)
+        if queue is None:
+            return SimpleNamespace(num_pending=0, num_ack_pending=0)
+        return queue.info()
 
     async def pull_subscribe_bind(
         self,
@@ -141,8 +267,16 @@ class _OrderedBindJetStream(_BindOnlyFakeJetStream):
         self.bind_order.append(name)
         if name in self.missing_consumers:
             raise NotFoundError(code=404, err_code=10014, description="consumer not found")
-        if name in self.batches_by_consumer:
-            return _DrainFakeSub(self.batches_by_consumer[name])
+        if name in self.queues:
+            sub = _DrainFakeSub(self.queues[name])
+            orig_unsub = sub.unsubscribe
+
+            async def _tracked_unsub() -> None:
+                await orig_unsub()
+                self.unsubscribed_consumers.append(name)
+
+            sub.unsubscribe = _tracked_unsub  # type: ignore[method-assign]
+            return sub
         return await super().pull_subscribe_bind(durable=name, stream=stream, **kwargs)
 
 
@@ -513,10 +647,10 @@ def test_control_before_inbox_and_inbox_ready_gating_decision_54(tmp_path: Path)
     )
     assert control_rx.spec.consumer == "control~lead"
     assert inbox_rx.spec.consumer == "agent~lead"
-    assert control_rx._is_ready() is True
-    assert inbox_rx._is_ready() is False
+    assert asyncio.run(control_rx._is_ready()) is True
+    assert asyncio.run(inbox_rx._is_ready()) is False
     ready_flag["ready"] = True
-    assert inbox_rx._is_ready() is True
+    assert asyncio.run(inbox_rx._is_ready()) is True
 
     fake_host = SimpleNamespace(
         live=lead_live,
@@ -650,7 +784,7 @@ def test_gone_lead_consumer_drain_order_and_live_signer_decision_92(tmp_path: Pa
         clock=clock,
     )
 
-    c_count, i_count = asyncio.run(
+    asyncio.run(
         bridge.drain_gone_agent_consumers(
             old_lead_id,
             js=js,
@@ -659,11 +793,11 @@ def test_gone_lead_consumer_drain_order_and_live_signer_decision_92(tmp_path: Pa
             installation=INSTALLATION,
             runtime_id=lead_id.runtime,
             partition_count=8,
+            poll_interval=0.02,
         )
     )
-    assert (c_count, i_count) == (1, 2)
     assert js.bind_order == [f"control~{old_lead_id}", f"agent~{old_lead_id}"]
-    assert events == ["control:delivery.refused", "inbox:task_recovered_1"]
+    assert set(events) == {"control:delivery.refused", "inbox:task_recovered_1"}
     assert len(admitted) == 1
     assert admitted[0].taken_over_from_agent_id == old_lead_id
     assert control_msg.is_acked and inbox_msg_1.is_acked and inbox_msg_2.is_acked
@@ -684,9 +818,9 @@ def test_gone_lead_consumer_drain_order_and_live_signer_decision_92(tmp_path: Pa
     )
     assert verified_refusal.frame.kind == "delivery.refused"
 
-    # Draining an already-deleted gone consumer returns (0, 0) cleanly.
+    # Draining an already-deleted gone consumer returns cleanly.
     js.missing_consumers.update({"control~lead_deleted", "agent~lead_deleted"})
-    assert asyncio.run(
+    asyncio.run(
         bridge.drain_gone_agent_consumers(
             "lead_deleted",
             js=js,
@@ -695,8 +829,9 @@ def test_gone_lead_consumer_drain_order_and_live_signer_decision_92(tmp_path: Pa
             installation=INSTALLATION,
             runtime_id=lead_id.runtime,
             partition_count=8,
+            poll_interval=0.02,
         )
-    ) == (0, 0)
+    )
 
 
 def test_send_task_result_copy_before_primary_and_gateway_roundtrip(tmp_path: Path) -> None:
@@ -849,8 +984,15 @@ def test_agent_process_host_starts_and_stops_work_bridge_with_session(tmp_path: 
     stopped = asyncio.Event()
 
     class _StubBridge:
-        async def run(self, host: Any, stop: asyncio.Event) -> None:
-            _ = host
+        async def run(
+            self,
+            host: Any,
+            stop: asyncio.Event,
+            *,
+            run_on_agent_loop: Any = None,
+            host_accepting_work: Any = None,
+        ) -> None:
+            _ = (host, run_on_agent_loop, host_accepting_work)
             started.set()
             await stop.wait()
             stopped.set()
@@ -880,3 +1022,849 @@ def test_agent_process_host_starts_and_stops_work_bridge_with_session(tmp_path: 
         assert hosted.work_task is None
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("delivery_mode", "explicit_origin", "expected_origin", "expected_requester"),
+    [
+        ("interactive", None, "person_request", RequesterType.USER_REQUESTER),
+        ("cron", None, "schedule_run", RequesterType.TIMER_REQUESTER),
+        ("deferred", None, "system_work", RequesterType.TIMER_REQUESTER),
+        ("heartbeat", None, "system_work", RequesterType.TIMER_REQUESTER),
+        ("memory_review", None, "system_work", RequesterType.TIMER_REQUESTER),
+        ("internal_improvement", None, "system_work", RequesterType.TIMER_REQUESTER),
+        ("knowledge_curation", None, "system_work", RequesterType.TIMER_REQUESTER),
+        # Explicit system_work with interactive delivery_mode (deliver_quiet_hours=False) stays TIMER_REQUESTER.
+        ("interactive", "system_work", "system_work", RequesterType.TIMER_REQUESTER),
+        # Even if person_request carries a non-interactive delivery_mode, agent decodes TIMER_REQUESTER.
+        ("heartbeat", "person_request", "person_request", RequesterType.TIMER_REQUESTER),
+    ],
+)
+def test_c29_requester_type_per_delivery_mode_and_origin(
+    tmp_path: Path,
+    delivery_mode: str,
+    explicit_origin: Optional[str],
+    expected_origin: str,
+    expected_requester: RequesterType,
+) -> None:
+    """C29: every contract delivery_mode and origin decodes to the right RequesterType."""
+
+    clock = _FakeClock()
+    trust, gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    delivery_refs = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789")
+    dref = delivery_refs.ref("web:alice:c29")
+
+    signed = _sign_gateway_task_request(
+        gw_id=gw_id,
+        target_agent_id="lead",
+        clock=clock,
+        task_id=f"task_c29_{delivery_mode}_{explicit_origin or 'auto'}",
+        delivery_ref=dref,
+        delivery_mode=delivery_mode,
+        origin=explicit_origin,
+    )
+    verified = verify_frame(
+        signed.frame_bytes,
+        trust=trust,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1"),
+        arrived_on=signed.subject,
+        now=clock.now,
+        replay=lambda _key: None,
+    )
+    assert verified.raw["body"]["work"]["origin"] == expected_origin
+    assert verified.raw["body"]["work"]["delivery_mode"] == delivery_mode
+
+    decoded = decode_task_request_envelope(
+        verified,
+        receiver_agent_id="lead",
+        person_resolver={PERSON_REF_ALICE: "alice"}.get,
+    )
+    assert decoded.origin == expected_origin
+    assert decoded.delivery_mode == delivery_mode
+    assert decoded.envelope.msg_meta is not None
+    assert decoded.envelope.msg_meta.requester_type == expected_requester
+    assert PROTOCOL1_DELIVERY_MODES >= {delivery_mode}
+
+
+def test_c29_decoded_heartbeat_request_uses_timer_suppression_paths(tmp_path: Path) -> None:
+    """C29: a decoded protocol 1 heartbeat task.request keeps timer suppression on turn_action_outbox_runtime."""
+
+    clock = _FakeClock()
+    trust, gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    delivery_refs = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789")
+    dref = delivery_refs.ref("web:alice:hb")
+
+    signed = _sign_gateway_task_request(
+        gw_id=gw_id,
+        target_agent_id="lead",
+        clock=clock,
+        task_id="task_hb_suppress_1",
+        delivery_ref=dref,
+        delivery_mode="heartbeat",
+        instructions="Run morning heartbeat check.",
+    )
+    verified = verify_frame(
+        signed.frame_bytes,
+        trust=trust,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1"),
+        arrived_on=signed.subject,
+        now=clock.now,
+        replay=lambda _key: None,
+    )
+    decoded = decode_task_request_envelope(
+        verified,
+        receiver_agent_id="lead",
+        person_resolver={PERSON_REF_ALICE: "alice"}.get,
+    )
+    incoming_task = decoded.envelope.msg_content
+    incoming_meta = decoded.envelope.msg_meta
+    assert isinstance(incoming_task, Task)
+    assert incoming_meta is not None
+    assert incoming_meta.requester_type == RequesterType.TIMER_REQUESTER
+
+    outgoing_response = Task(
+        task_id=incoming_task.task_id,
+        task_type=MessageMetaType.RESPONSE,
+        problem_statement="",
+        answer=TaskAnswer(answer="Nothing urgent."),
+    )
+    invalid_reason, _details = _explicit_suppressed_task_response_invalid_reason(
+        incoming_content=incoming_task,
+        incoming_meta=incoming_meta,
+        outgoing_content=outgoing_response,
+    )
+    assert invalid_reason is None
+
+    # Also prove duplicate-after-notify_user suppression triggers for the decoded heartbeat request.
+    fake_agent = SimpleNamespace(
+        task_manager=SimpleNamespace(
+            operations_runtime=SimpleNamespace(run=lambda fn, *a, **kw: asyncio.sleep(0, result=fn(*a, **kw))),
+            get_task_info=lambda _tid: SimpleNamespace(
+                task=SimpleNamespace(
+                    execution_history=[SimpleNamespace(details={"event": "notify_user_sent"})]
+                )
+            ),
+        )
+    )
+    suppressed = asyncio.run(
+        _should_suppress_timer_response_after_notify_user(
+            fake_agent,
+            incoming_content=incoming_task,
+            incoming_meta=incoming_meta,
+            outgoing_content=outgoing_response,
+        )
+    )
+    assert suppressed is True
+
+
+def test_c30_gone_lead_drain_retries_failed_message_gates_inbox_and_admits_late_arrival(
+    tmp_path: Path,
+) -> None:
+    """C30: own control starts first; gone-lead inbox respects inbox_ready, retries failed deliveries,
+    and admits messages published after drain started before stopping once consumer_info is empty."""
+
+    clock = _FakeClock()
+    _trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    delivery_refs = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789")
+    dref = delivery_refs.ref("web:alice:c30")
+    old_lead_id = "lead_old_c30"
+
+    msg_1_frame = _sign_gateway_task_request(
+        gw_id=gw_id,
+        target_agent_id=old_lead_id,
+        clock=clock,
+        task_id="task_retry_1",
+        delivery_ref=dref,
+    )
+    msg_late_frame = _sign_gateway_task_request(
+        gw_id=gw_id,
+        target_agent_id=old_lead_id,
+        clock=clock,
+        task_id="task_late_2",
+        delivery_ref=dref,
+    )
+    msg_1 = _FakeJetStreamMsg(
+        subject=arrival_subject(msg_1_frame.subject, 8),
+        data=msg_1_frame.frame_bytes,
+        headers=msg_1_frame.headers,
+        stream=f"UA1_PART_{TEAM}~0",
+        seq=1,
+        timestamp=clock.now,
+    )
+    msg_late = _FakeJetStreamMsg(
+        subject=arrival_subject(msg_late_frame.subject, 8),
+        data=msg_late_frame.frame_bytes,
+        headers=msg_late_frame.headers,
+        stream=f"UA1_PART_{TEAM}~0",
+        seq=2,
+        timestamp=clock.now,
+    )
+
+    js = _OrderedBindJetStream(
+        batches_by_consumer={
+            f"control~{old_lead_id}": [],
+            f"agent~{old_lead_id}": [[msg_1]],
+        },
+        nak_redeliver_delay=0.04,
+    )
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c30.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:lead")
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"agent:{TEAM}:lead",
+        identity_provider=lambda: lead_id,
+        clock=clock,
+        partitions=8,
+    )
+
+    inbox_gate = {"ready": False}
+    attempts: dict[str, int] = {}
+    admitted_ids: list[str] = []
+    late_published = {"done": False}
+
+    async def on_task(decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
+        attempts[decoded.task_id] = attempts.get(decoded.task_id, 0) + 1
+        if decoded.task_id == "task_retry_1" and attempts[decoded.task_id] == 1:
+            # Publish a late message while message 1 is about to be returned for retry!
+            if not late_published["done"]:
+                late_published["done"] = True
+                js.enqueue(f"agent~{old_lead_id}", msg_late)
+            raise RuntimeError("transient database busy")
+        admitted_ids.append(decoded.task_id)
+        return replay_ledger.record_standalone(admission)
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead",
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: lead_id,
+        on_task_request=on_task,
+        inbox_ready=lambda: inbox_gate["ready"],
+        person_resolver={PERSON_REF_ALICE: "alice"}.get,
+        gone_agent_ids=(old_lead_id,),
+        partition_count_provider=lambda: 8,
+        drain_poll_interval=0.02,
+        clock=clock,
+    )
+    fake_host = SimpleNamespace(
+        live=lead_live,
+        identity=lead_id,
+        nc=SimpleNamespace(jetstream=lambda: js),
+    )
+
+    async def scenario() -> None:
+        stop = asyncio.Event()
+        run_task = asyncio.create_task(bridge.run(fake_host, stop))
+        # Wait for own control + own inbox + gone-lead consumers to bind.
+        for _ in range(100):
+            if len(js.bind_order) >= 4:
+                break
+            await asyncio.sleep(0.01)
+        # Own control~lead MUST start first (Decision 54 + C30).
+        assert js.bind_order[0] == "control~lead"
+        assert js.bind_order[1] == "agent~lead"
+        # While inbox_ready is False, taken-over inbox admits NOTHING and stays open (not unsubscribed).
+        await asyncio.sleep(0.08)
+        assert admitted_ids == []
+        assert f"agent~{old_lead_id}" not in js.unsubscribed_consumers
+
+        # Open the capacity gate: message 1 fails once -> nak -> late message 2 arrives -> both admitted!
+        inbox_gate["ready"] = True
+        for _ in range(200):
+            if f"agent~{old_lead_id}" in js.unsubscribed_consumers:
+                break
+            await asyncio.sleep(0.02)
+
+        assert f"agent~{old_lead_id}" in js.unsubscribed_consumers
+        assert attempts["task_retry_1"] == 2
+        assert set(admitted_ids) == {"task_retry_1", "task_late_2"}
+        assert msg_1.is_acked and msg_late.is_acked
+
+        stop.set()
+        await run_task
+
+    asyncio.run(scenario())
+
+
+def test_c31_work_bridge_runs_handlers_and_ready_on_agent_loop_and_stops_on_drain(
+    tmp_path: Path,
+) -> None:
+    """C31: AgentProcessHost executes bridge handlers and inbox_ready on the agent's own event loop thread
+    and forces the inbox gate False once the agent is draining or not accepting work."""
+
+    clock = _FakeClock()
+    _trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    delivery_refs = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789")
+    dref = delivery_refs.ref("web:alice:c31")
+
+    # Start a dedicated event loop on a separate OS thread to simulate UniversalAgent._runtime_loop.
+    agent_loop = asyncio.new_event_loop()
+    agent_loop_ready = threading.Event()
+    agent_thread_id: dict[str, int] = {}
+
+    def _run_agent_loop() -> None:
+        asyncio.set_event_loop(agent_loop)
+        agent_thread_id["tid"] = threading.get_ident()
+        agent_loop_ready.set()
+        agent_loop.run_forever()
+
+    agent_thread = threading.Thread(target=_run_agent_loop, daemon=True)
+    agent_thread.start()
+    assert agent_loop_ready.wait(timeout=2.0)
+
+    req_frame = _sign_gateway_task_request(
+        gw_id=gw_id,
+        target_agent_id="lead",
+        clock=clock,
+        task_id="task_c31_loop",
+        delivery_ref=dref,
+    )
+    req_msg = _FakeJetStreamMsg(
+        subject=arrival_subject(req_frame.subject, 8),
+        data=req_frame.frame_bytes,
+        headers=req_frame.headers,
+        stream=f"UA1_PART_{TEAM}~0",
+        seq=1,
+        timestamp=clock.now,
+    )
+    ctrl_frame = sign_durable_frame(
+        identity=gw_id,
+        kind="delivery.refused",
+        team=TEAM,
+        body={
+            "refused_message_id": "019a0000-0000-7000-8000-000000000031",
+            "refused_kind": "task.result",
+            "reason": "task_unknown",
+            "task_id": "task_c31_loop",
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        issued_at=clock.now,
+    )
+    ctrl_msg = _FakeJetStreamMsg(
+        subject=arrival_subject(ctrl_frame.subject, 8),
+        data=ctrl_frame.frame_bytes,
+        headers=ctrl_frame.headers,
+        stream=f"UA1_PART_{TEAM}~0",
+        seq=2,
+        timestamp=clock.now,
+    )
+
+    js = _OrderedBindJetStream(
+        batches_by_consumer={
+            "control~lead": [[ctrl_msg]],
+            "agent~lead": [[req_msg]],
+        }
+    )
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c31.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:lead")
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"agent:{TEAM}:lead",
+        identity_provider=lambda: lead_id,
+        clock=clock,
+        partitions=8,
+    )
+
+    observed: dict[str, Any] = {
+        "ready_loops": [],
+        "request_loop": None,
+        "request_tid": None,
+        "control_loop": None,
+        "control_tid": None,
+        "admitted": asyncio.Event(),
+        "control_done": asyncio.Event(),
+    }
+
+    async def scenario() -> None:
+        host_loop = asyncio.get_running_loop()
+        host_tid = threading.get_ident()
+        assert host_tid != agent_thread_id["tid"]
+
+        def inbox_ready() -> bool:
+            observed["ready_loops"].append((asyncio.get_running_loop(), threading.get_ident()))
+            return True
+
+        async def on_task_request(decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
+            _ = decoded
+            observed["request_loop"] = asyncio.get_running_loop()
+            observed["request_tid"] = threading.get_ident()
+            status = replay_ledger.record_standalone(admission)
+            host_loop.call_soon_threadsafe(observed["admitted"].set)
+            return status
+
+        async def on_control(delivery: Any) -> ReplayStatus:
+            observed["control_loop"] = asyncio.get_running_loop()
+            observed["control_tid"] = threading.get_ident()
+            status = replay_ledger.record_standalone(delivery.admission)
+            host_loop.call_soon_threadsafe(observed["control_done"].set)
+            return status
+
+        bridge = AgentProtocol1WorkBridge(
+            team_id=TEAM,
+            agent_id="lead",
+            outbox=outbox,
+            replay_ledger=replay_ledger,
+            identity_provider=lambda: lead_id,
+            on_task_request=on_task_request,
+            on_control_delivery=on_control,
+            inbox_ready=inbox_ready,
+            person_resolver={PERSON_REF_ALICE: "alice"}.get,
+            partition_count_provider=lambda: 8,
+            clock=clock,
+        )
+
+        drain_calls: list[tuple[str, int]] = []
+
+        async def drain_agent(_agent: Any, reason: str) -> None:
+            drain_calls.append((reason, threading.get_ident()))
+
+        host = AgentProcessHost(
+            layout=InstanceLayout(tmp_path),
+            profile=HostProfile("lead-host-1", (TEAM,), ("lead_host",)),
+            team=TEAM,
+            drain_agent=drain_agent,
+        )
+        host.loop = host_loop
+        host._stop = asyncio.Event()
+        host.host = SimpleNamespace(
+            live=lead_live,
+            identity=lead_id,
+            nc=SimpleNamespace(jetstream=lambda: js),
+            contract_sha256="a" * 64,
+            installation_contract="b" * 64,
+        )
+        agent = SimpleNamespace(id="lead", name="TeamLead", _runtime_loop=agent_loop)
+        hosted = _HostedAgent(agent=agent, agent_type="TeamLead", definition="d" * 64)
+        hosted.session = "s-lead-1"
+        hosted.left = asyncio.Event()
+        host.agents["lead"] = hosted
+
+        host._bind_work_bridge("lead", bridge)
+        await asyncio.wait_for(observed["admitted"].wait(), timeout=3.0)
+        await asyncio.wait_for(observed["control_done"].wait(), timeout=3.0)
+
+        # Every handler AND inbox_ready executed strictly on the agent's own loop & thread!
+        assert observed["request_loop"] is agent_loop
+        assert observed["request_tid"] == agent_thread_id["tid"]
+        assert observed["control_loop"] is agent_loop
+        assert observed["control_tid"] == agent_thread_id["tid"]
+        assert observed["ready_loops"]
+        assert all(lp is agent_loop and tid == agent_thread_id["tid"] for lp, tid in observed["ready_loops"])
+
+        # Once accepting_work is False or _drain_one marks draining, the inbox gate immediately returns False.
+        assert await bridge._check_inbox_ready() is True
+        hosted.accepting_work = False
+        assert await bridge._check_inbox_ready() is False
+        hosted.accepting_work = True
+        assert await bridge._check_inbox_ready() is True
+
+        await host._drain_one(hosted, "contract_upgrade")
+        assert hosted.draining is True
+        assert await bridge._check_inbox_ready() is False
+        assert drain_calls == [("contract_upgrade", agent_thread_id["tid"])]
+
+        # A message arriving while draining is NOT pulled from agent~lead.
+        req_frame_2 = _sign_gateway_task_request(
+            gw_id=gw_id,
+            target_agent_id="lead",
+            clock=clock,
+            task_id="task_c31_while_draining",
+            delivery_ref=dref,
+        )
+        req_msg_2 = _FakeJetStreamMsg(
+            subject=arrival_subject(req_frame_2.subject, 8),
+            data=req_frame_2.frame_bytes,
+            headers=req_frame_2.headers,
+            stream=f"UA1_PART_{TEAM}~0",
+            seq=3,
+            timestamp=clock.now,
+        )
+        js.enqueue("agent~lead", req_msg_2)
+        await asyncio.sleep(0.08)
+        assert not req_msg_2.is_acked
+        info_after_drain = js.queues["agent~lead"].info()
+        assert info_after_drain.num_pending + info_after_drain.num_ack_pending == 1
+
+        hosted.left.set()
+        await host._finish_session(hosted, None, "exited")
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        agent_loop.call_soon_threadsafe(agent_loop.stop)
+        agent_thread.join(timeout=2.0)
+        agent_loop.close()
+
+
+def test_task_question_and_task_answer_roundtrip_and_ended_worker_refusal(tmp_path: Path) -> None:
+    """Protocol 1 task.question (free-text, choices, runtime_pause) and task.answer round-trip cleanly;
+    answering an ended non-lead worker raises TargetWorkerEndedError instead of redirecting to the lead (C06)."""
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock, edge_ids=("web",))
+    state_repo = env["state_repo"]
+    delivery_refs: DeliveryRefs = env["delivery_refs"]
+    gw_js: _BindOnlyFakeJetStream = env["js"]
+
+    state_repo.upsert_session(
+        session_key="web:alice:q1",
+        channel_name="web",
+        user_id="alice",
+        chat_id="web-q1",
+        conversation_id="conv_q1",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="alice",
+    )
+    env["request_service"].record(
+        correlation_id="corr_q1",
+        session_key="web:alice:q1",
+        request_kind="interactive",
+        request_text="Prepare draft",
+        conversation_id="conv_q1",
+        followup_to_task_id=None,
+        active_task_id="task_q1",
+        run_state="running",
+    )
+    dref = delivery_refs.ref("web:alice:q1")
+
+    agent_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "agent_q.db")))
+    agent_outbox_repo = Protocol1DurableOutboxRepository(agent_settings)
+    agent_replay = Protocol1ReplayLedger(agent_settings, receiver_scope=f"agent:{TEAM}:lead")
+    agent_js = _BindOnlyFakeJetStream()
+    agent_outbox = Protocol1DurableOutbox(
+        agent_outbox_repo,
+        agent_js,
+        owner_scope=f"agent:{TEAM}:lead",
+        identity_provider=lambda: env["lead_id"],
+        clock=clock,
+        partitions=8,
+    )
+    received_answers: list[DecodedProtocol1TaskAnswer] = []
+
+    async def noop_req(_decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
+        return agent_replay.record_standalone(admission)
+
+    async def on_answer(decoded: DecodedProtocol1TaskAnswer, admission: ReplayAdmission) -> ReplayStatus:
+        received_answers.append(decoded)
+        return agent_replay.record_standalone(admission)
+
+    agent_bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead",
+        outbox=agent_outbox,
+        replay_ledger=agent_replay,
+        identity_provider=lambda: env["lead_id"],
+        on_task_request=noop_req,
+        on_task_answer=on_answer,
+        person_resolver={PERSON_REF_ALICE: "alice"}.get,
+        clock=clock,
+    )
+    edge_receiver = env["bridge"].build_edge_receivers(
+        js=gw_js,
+        live=env["gw_live"],
+        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
+        installation=INSTALLATION,
+        runtime_id="gateway-1",
+    )[0]
+
+    # 1. Free-text clarification question (no choices, allow_free_text=True).
+    free_q = TaskQuery(
+        task_query_id="q_free_1",
+        query_type=MessageMetaType.REQUEST,
+        message="What title should I put on the draft?",
+        parent_task_id="task_q1",
+        allow_free_text=True,
+    )
+    res_free = asyncio.run(
+        agent_bridge.send_task_question(
+            query=free_q,
+            reply_edge="web",
+            delivery_ref=dref,
+            conversation_id="conv_q1",
+            sequence=1,
+        )
+    )
+    assert res_free.published is True
+    q_subj, q_bytes, q_hdrs = agent_js.published[-1]
+    q_msg = _FakeJetStreamMsg(
+        subject=q_subj,
+        data=q_bytes,
+        headers=q_hdrs,
+        stream=edge_receiver.spec.stream,
+        seq=1,
+        timestamp=clock.now,
+    )
+    asyncio.run(edge_receiver._handle_message(q_msg))
+    assert q_msg.is_acked
+    assert len(env["unsolicited"]) == 1
+    delivered_q = env["unsolicited"][-1]
+    assert isinstance(delivered_q.msg_content, TaskQuery)
+    assert delivered_q.msg_content.task_query_id == "q_free_1"
+    assert delivered_q.msg_content.allow_free_text is True
+    assert delivered_q.msg_content.choices == []
+    assert delivered_q.msg_meta.gateway_context.session_key == "web:alice:q1"
+
+    # 2. Structured choices + runtime_pause questions also validate and decode cleanly.
+    choice_q = TaskQuery(
+        task_query_id="q_choice_1",
+        query_type=MessageMetaType.REQUEST,
+        message="Pick a format:",
+        parent_task_id="task_q1",
+        choice_mode="single",
+        choices=[TaskQueryChoiceOption(option_id="pdf", label="PDF", recommended=True)],
+        allow_free_text=False,
+    )
+    assert asyncio.run(
+        agent_bridge.send_task_question(query=choice_q, reply_edge="web", delivery_ref=dref, sequence=2)
+    ).published
+    c_subj, c_bytes, c_hdrs = agent_js.published[-1]
+    asyncio.run(
+        edge_receiver._handle_message(
+            _FakeJetStreamMsg(subject=c_subj, data=c_bytes, headers=c_hdrs, stream=edge_receiver.spec.stream, seq=2, timestamp=clock.now)
+        )
+    )
+    assert env["unsolicited"][-1].msg_content.choices[0].option_id == "pdf"
+    assert env["unsolicited"][-1].msg_content.allow_free_text is False
+
+    pause_q = TaskQuery(
+        task_query_id="q_pause_1",
+        query_type=MessageMetaType.REQUEST,
+        message="Tool budget reached; continue?",
+        parent_task_id="task_q1",
+        query_reason=TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE,
+        recoverable_pause_trigger=RecoverablePauseTrigger.TOOL_CALL_BUDGET_EXCEEDED,
+        allowed_decisions=[TaskQueryDecision.RESUME, TaskQueryDecision.CANCEL],
+    )
+    assert asyncio.run(
+        agent_bridge.send_task_question(query=pause_q, reply_edge="web", delivery_ref=dref, sequence=3)
+    ).published
+    p_subj, p_bytes, p_hdrs = agent_js.published[-1]
+    asyncio.run(
+        edge_receiver._handle_message(
+            _FakeJetStreamMsg(subject=p_subj, data=p_bytes, headers=p_hdrs, stream=edge_receiver.spec.stream, seq=3, timestamp=clock.now)
+        )
+    )
+    assert env["unsolicited"][-1].msg_content.query_reason == TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE
+    assert env["unsolicited"][-1].msg_content.allowed_decisions == [
+        TaskQueryDecision.RESUME,
+        TaskQueryDecision.CANCEL,
+    ]
+
+    # 3. Gateway sends task.answer back to the current lead; agent receives it with zero chat fields!
+    ans_res = asyncio.run(
+        env["bridge"].send_task_answer(
+            GatewayTaskAnswerDispatch(
+                question_id="q_choice_1",
+                task_id="task_q1",
+                root_task_id="task_q1",
+                person_ref=PERSON_REF_ALICE,
+                request_id="answer_ctx_1",
+                correlation_id="corr_ans_1",
+                asking_agent_id="lead_old_before_restart",
+                asking_agent_role="lead",
+                text="Use PDF please",
+                selected_choice_ids=("pdf",),
+            ),
+            current_lead_id="lead",
+        )
+    )
+    assert ans_res.published is True
+    a_subj, a_bytes, a_hdrs = gw_js.published[-1]
+    assert ".work.agent.lead" in a_subj
+    _control_rx, agent_inbox_rx = agent_bridge.build_receivers(
+        js=agent_js,
+        live=env["lead_live"],
+        dead_letter_setter=DeadLetterSetter(env["lead_live"]),
+        installation=INSTALLATION,
+        runtime_id=env["lead_id"].runtime,
+        partition_count=8,
+    )
+    ans_msg = _FakeJetStreamMsg(
+        subject=arrival_subject(a_subj, 8),
+        data=a_bytes,
+        headers=a_hdrs,
+        stream=agent_inbox_rx.spec.stream,
+        seq=1,
+        timestamp=clock.now,
+    )
+    asyncio.run(agent_inbox_rx._handle_message(ans_msg))
+    assert ans_msg.is_acked
+    assert len(received_answers) == 1
+    ans = received_answers[0]
+    assert ans.question_id == "q_choice_1"
+    assert ans.task_id == "task_q1"
+    assert ans.text == "Use PDF please"
+    assert ans.selected_choice_ids == ("pdf",)
+    assert ans.canonical_user_id == "alice"
+    gw_ctx = ans.envelope.msg_meta.gateway_context
+    assert gw_ctx.session_key is None and gw_ctx.chat_id is None and gw_ctx.channel_name is None
+
+    # 4. C06: answering an ended non-lead worker raises TargetWorkerEndedError instead of redirecting to lead.
+    with pytest.raises(TargetWorkerEndedError, match="worker_gone_9"):
+        asyncio.run(
+            env["bridge"].send_task_answer(
+                GatewayTaskAnswerDispatch(
+                    question_id="q_worker_1",
+                    task_id="task_sched_9",
+                    root_task_id="task_sched_9",
+                    person_ref=PERSON_REF_ALICE,
+                    request_id="answer_ctx_w9",
+                    correlation_id="corr_w9",
+                    asking_agent_id="worker_gone_9",
+                    asking_agent_role="worker",
+                    text="Go ahead",
+                ),
+                current_lead_id="lead",
+                is_agent_live=lambda aid: aid == "lead",
+            )
+        )
+
+
+def test_person_notify_roundtrip_person_and_administrators(tmp_path: Path) -> None:
+    """Protocol 1 person.notify delivers person and administrator notices through the gateway edge queue
+    and refuses unknown delivery_ref."""
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock, edge_ids=("web",))
+    state_repo = env["state_repo"]
+    delivery_refs: DeliveryRefs = env["delivery_refs"]
+    gw_js: _BindOnlyFakeJetStream = env["js"]
+
+    state_repo.upsert_session(
+        session_key="web:admin:main",
+        channel_name="web",
+        user_id="admin",
+        chat_id="web-admin",
+        conversation_id="conv_admin",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="admin",
+    )
+    state_repo.upsert_session(
+        session_key="web:alice:notify",
+        channel_name="web",
+        user_id="alice",
+        chat_id="web-alice-notify",
+        conversation_id="conv_alice_notify",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="alice",
+    )
+    dref_alice = delivery_refs.ref("web:alice:notify")
+    dref_admin = delivery_refs.ref("web:admin:main")
+    env["bridge"]._admin_targets_resolver = lambda: (
+        env["projection"].resolve_protocol1_delivery(
+            delivery_ref=dref_admin,
+            task_id=None,
+            conversation_id=None,
+            message_id="admin-seed",
+        ),
+    )
+
+    agent_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "agent_n.db")))
+    agent_outbox_repo = Protocol1DurableOutboxRepository(agent_settings)
+    agent_replay = Protocol1ReplayLedger(agent_settings, receiver_scope=f"agent:{TEAM}:lead")
+    agent_js = _BindOnlyFakeJetStream()
+    agent_outbox = Protocol1DurableOutbox(
+        agent_outbox_repo,
+        agent_js,
+        owner_scope=f"agent:{TEAM}:lead",
+        identity_provider=lambda: env["lead_id"],
+        clock=clock,
+        partitions=8,
+    )
+
+    async def noop_req(_decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
+        return agent_replay.record_standalone(admission)
+
+    agent_bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead",
+        outbox=agent_outbox,
+        replay_ledger=agent_replay,
+        identity_provider=lambda: env["lead_id"],
+        on_task_request=noop_req,
+        clock=clock,
+    )
+    edge_receiver = env["bridge"].build_edge_receivers(
+        js=gw_js,
+        live=env["gw_live"],
+        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
+        installation=INSTALLATION,
+        runtime_id="gateway-1",
+    )[0]
+
+    # 1. Person notice with agent note reason.
+    n1 = UserNotification(
+        notification_id="notice_alice_1",
+        text="Your build finished.",
+        urgency="urgent",
+        reason="Build completion update",
+        source_task_id="task_build_1",
+    )
+    assert asyncio.run(
+        agent_bridge.send_person_notify(notification=n1, reply_edge="web", delivery_ref=dref_alice)
+    ).published
+    s1, b1, h1 = agent_js.published[-1]
+    asyncio.run(
+        edge_receiver._handle_message(
+            _FakeJetStreamMsg(subject=s1, data=b1, headers=h1, stream=edge_receiver.spec.stream, seq=1, timestamp=clock.now)
+        )
+    )
+    assert len(env["unsolicited"]) == 1
+    env1 = env["unsolicited"][-1]
+    assert isinstance(env1.msg_content, UserNotification)
+    assert env1.msg_content.text == "Your build finished."
+    assert env1.msg_content.urgency == "urgent"
+    assert env1.msg_meta.gateway_context.session_key == "web:alice:notify"
+
+    # 2. Administrator notice with contract code reason.
+    n2 = UserNotification(
+        notification_id="notice_admin_1",
+        text="3 messages were set aside in the dead-letter stream.",
+        urgency="normal",
+        reason="messages_set_aside",
+    )
+    assert asyncio.run(
+        agent_bridge.send_person_notify(notification=n2, reply_edge="web", for_administrators=True)
+    ).published
+    s2, b2, h2 = agent_js.published[-1]
+    asyncio.run(
+        edge_receiver._handle_message(
+            _FakeJetStreamMsg(subject=s2, data=b2, headers=h2, stream=edge_receiver.spec.stream, seq=2, timestamp=clock.now)
+        )
+    )
+    assert len(env["unsolicited"]) == 2
+    env2 = env["unsolicited"][-1]
+    assert isinstance(env2.msg_content, UserNotification)
+    assert env2.msg_content.reason == "messages_set_aside"
+    assert env2.msg_meta.gateway_context.session_key == "web:admin:main"
+
+    # 3. Unknown delivery_ref on person.notify is refused (never delivered elsewhere).
+    n3 = UserNotification(
+        notification_id="notice_unknown_1",
+        text="Should never be delivered",
+        urgency="normal",
+        reason="Unknown ref test",
+    )
+    assert asyncio.run(
+        agent_bridge.send_person_notify(
+            notification=n3,
+            reply_edge="web",
+            delivery_ref=delivery_refs.ref("web:ghost:session"),
+        )
+    ).published
+    s3, b3, h3 = agent_js.published[-1]
+    m3 = _FakeJetStreamMsg(subject=s3, data=b3, headers=h3, stream=edge_receiver.spec.stream, seq=3, timestamp=clock.now)
+    asyncio.run(edge_receiver._handle_message(m3))
+    assert m3.is_acked
+    assert len(env["unsolicited"]) == 2
+    refusals = [p for p in gw_js.published if p[2].get(HEADER_KIND) == "delivery.refused"]
+    assert len(refusals) == 1
+    assert json.loads(refusals[0][1].decode())["body"]["reason"] == "task_unknown"

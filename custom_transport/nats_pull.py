@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import time
 from typing import Any, Awaitable, Callable, Optional
@@ -187,6 +188,28 @@ async def ensure_pull_consumer(
     await jetstream.add_consumer(stream_name, config=config)
 
 
+async def consumer_is_empty(
+    jetstream: Any,
+    *,
+    stream_name: str,
+    durable_name: str,
+) -> bool:
+    """Whether ``durable_name`` on ``stream_name`` has nothing pending and nothing awaiting ack.
+
+    Returns ``True`` when the consumer no longer exists (``NotFoundError``).
+    """
+
+    from nats.js.errors import NotFoundError
+
+    try:
+        info = await jetstream.consumer_info(stream_name, durable_name)
+    except NotFoundError:
+        return True
+    pending = int(getattr(info, "num_pending", 0) or 0)
+    ack_pending = int(getattr(info, "num_ack_pending", 0) or 0)
+    return pending == 0 and ack_pending == 0
+
+
 class PullRunner:
     """One durable pull subscription and the loop that asks for its messages."""
 
@@ -198,7 +221,7 @@ class PullRunner:
         stream_name: str,
         consumer_config: Any,
         policy: FetchPolicy,
-        ready: Optional[Callable[[], bool]],
+        ready: Optional[Callable[[], Any]],
         callback: Callable[[Any], Awaitable[None]],
         is_closing: Callable[[], bool],
         logger: logging.Logger,
@@ -240,63 +263,67 @@ class PullRunner:
     def durable_name(self) -> str:
         return str(self._config.durable_name)
 
-    async def drain_until_empty(
-        self,
-        *,
-        batch: int = 10,
-        timeout: float = 0.25,
-        max_batches: int = 100,
-    ) -> int:
-        """Bind to an existing pull consumer and drain currently queued messages until empty.
+    async def is_empty(self) -> bool:
+        """Whether this runner is idle and its JetStream consumer has zero pending/ack-pending messages."""
 
-        Returns ``0`` when the consumer does not exist (already deleted). Stops early if
-        ``_may_ask()`` turns false, the runner is stopping, or a redelivered stream sequence
-        repeats within the same drain pass.
+        if self._handling:
+            return False
+        try:
+            return await consumer_is_empty(
+                self._js,
+                stream_name=self._stream_name,
+                durable_name=self.durable_name,
+            )
+        except Exception:
+            self._logger.warning(
+                "Could not inspect consumer state while waiting for drain to empty; keeping receiver active. "
+                "event=nats_pull_consumer_info_failed subscription=%s stream_name=%s consumer_name=%s",
+                self.name,
+                self._stream_name,
+                self.durable_name,
+                exc_info=True,
+            )
+            return False
+
+    async def run_until_empty(
+        self,
+        stop: asyncio.Event,
+        *,
+        poll_interval: float = NOT_READY_POLL_SECONDS,
+        extra_busy: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        """Run as an ordinary pull receiver until the consumer has nothing pending or unacked (C30).
+
+        Respects ``ready`` (capacity gate) and keeps running across retries, delayed ``nak``s,
+        and late arrivals until ``consumer_info`` reports ``num_pending == 0`` and
+        ``num_ack_pending == 0`` (or ``NotFoundError`` / ``stop``).
         """
 
         from nats.js.errors import NotFoundError
 
         try:
-            sub = await self._js.pull_subscribe_bind(
-                durable=self.durable_name, stream=self._stream_name
-            )
+            await self.start()
         except NotFoundError:
-            return 0
+            return
 
-        handled = 0
-        seen_seqs: set[int] = set()
+        interval = max(0.01, float(poll_interval))
         try:
-            for _ in range(max(1, int(max_batches))):
-                if self._stopping or self._is_closing() or not self._may_ask():
-                    break
+            while not stop.is_set() and not self._is_closing():
                 try:
-                    messages = await sub.fetch(max(1, int(batch)), timeout=timeout)
-                except TimeoutError:
+                    await asyncio.wait_for(stop.wait(), timeout=interval)
                     break
-                if not messages:
+                except asyncio.TimeoutError:
+                    pass
+                if self._is_closing():
                     break
-                repeated, count = await self._drain_batch(messages, seen_seqs)
-                handled += count
-                if repeated or not self._may_ask():
+                if self._task is None or self._task.done():
+                    break
+                if extra_busy is not None and extra_busy():
+                    continue
+                if await self.is_empty():
                     break
         finally:
-            with contextlib.suppress(Exception):
-                await sub.unsubscribe()
-        return handled
-
-    async def _drain_batch(self, messages: Any, seen_seqs: set[int]) -> tuple[bool, int]:
-        count = 0
-        for message in messages:
-            seq = getattr(getattr(getattr(message, "metadata", None), "sequence", None), "stream", None)
-            if isinstance(seq, int):
-                if seq in seen_seqs:
-                    return True, count
-                seen_seqs.add(seq)
-            await self._deliver(message)
-            count += 1
-            if not self._may_ask():
-                return False, count
-        return False, count
+            await self.unsubscribe()
 
     async def start(self) -> None:
         """Make sure the consumer exists (unless ``bind_only``), bind to it and start asking."""
@@ -346,11 +373,14 @@ class PullRunner:
                     self.name,
                 )
 
-    def _may_ask(self) -> bool:
+    async def _may_ask(self) -> bool:
         if self._ready is None:
             return True
         try:
-            return bool(self._ready())
+            result = self._ready()
+            if inspect.isawaitable(result):
+                result = await result
+            return bool(result)
         except Exception:
             self._logger.exception(
                 "Could not tell whether a subscription may ask for work; not asking. "
@@ -365,7 +395,7 @@ class PullRunner:
     async def _run(self) -> None:
         failures = 0
         while not self._stopping and not self._is_closing():
-            if not self._may_ask():
+            if not await self._may_ask():
                 await self._return_buffered_messages()
                 await asyncio.sleep(NOT_READY_POLL_SECONDS)
                 continue
@@ -394,11 +424,11 @@ class PullRunner:
         if self._stopping or self._is_closing():
             await self._nak(message)
             return
-        if self._policy == FetchPolicy.WHEN_READY and not self._may_ask():
-            # The worker became busy while its request was open.
+        if not await self._may_ask():
+            # The receiver became busy or started draining while its fetch was open.
             self._logger.debug(
-                "Returned a task to the shared queue because this worker became "
-                "busy. event=nats_pull_returned_to_queue subscription=%s",
+                "Returned a message to its queue because this receiver is no longer ready. "
+                "event=nats_pull_returned_to_queue subscription=%s",
                 self.name,
             )
             await self._nak(message)

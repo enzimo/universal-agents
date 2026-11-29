@@ -549,7 +549,7 @@ def test_revocations_not_current_pauses_or_naks_without_set_aside(tmp_path: Path
     asyncio.run(receiver._handle_message(own_msg))
     assert own_msg.nak_calls == [3.5]
     assert own_msg.ack_calls == 0
-    assert receiver._is_ready() is False, "own installation revocations_not_current must pause pulls"
+    assert asyncio.run(receiver._is_ready()) is False, "own installation revocations_not_current must pause pulls"
     assert nc.dlq_publishes == []
 
     # Peer installation revocations_not_current -> nak with PEER_REVOCATIONS_NAK_DELAY_SECONDS, no pause, no DLQ.
@@ -570,7 +570,7 @@ def test_revocations_not_current_pauses_or_naks_without_set_aside(tmp_path: Path
         )
     )
     assert peer_msg.nak_calls == [PEER_REVOCATIONS_NAK_DELAY_SECONDS]
-    assert receiver._is_ready() is True
+    assert asyncio.run(receiver._is_ready()) is True
     assert nc.dlq_publishes == []
 
 
@@ -1334,7 +1334,7 @@ def test_c22_full_agent_keeps_reading_control_queue_and_isolates_revocations_pau
 
         # 2. Trigger revocations_not_current pause on inbox_receiver: ONLY inbox_receiver pauses; control keeps pulling.
         inbox_ready["flag"] = True
-        assert inbox_receiver._is_ready() is True
+        assert await inbox_receiver._is_ready() is True
         paused_msg = _FakeJetStreamMsg(
             subject=arrival_subject(signed_req.subject, count=8),
             data=signed_req.frame_bytes,
@@ -1348,8 +1348,8 @@ def test_c22_full_agent_keeps_reading_control_queue_and_isolates_revocations_pau
             raw_bytes=signed_req.frame_bytes,
             refused=FrameRefused("revocations_not_current", "stale own revocations", at="/issuer"),
         )
-        assert inbox_receiver._is_ready() is False
-        assert control_receiver._is_ready() is True
+        assert await inbox_receiver._is_ready() is False
+        assert await control_receiver._is_ready() is True
 
         ctrl_msg2 = _FakeJetStreamMsg(
             subject=arrival_subject(signed_stop2.subject, count=8),

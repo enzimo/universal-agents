@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import time
 from dataclasses import dataclass
@@ -152,7 +153,7 @@ class DurableConsumerSpec:
     max_deliver: int
     ack_wait_seconds: float
     policy: FetchPolicy = FetchPolicy.CONTINUOUS
-    ready: Optional[Callable[[], bool]] = None
+    ready: Optional[Callable[[], Any]] = None
 
     @classmethod
     def from_queue_consumer(
@@ -161,7 +162,7 @@ class DurableConsumerSpec:
         *,
         name: Optional[str] = None,
         policy: FetchPolicy = FetchPolicy.CONTINUOUS,
-        ready: Optional[Callable[[], bool]] = None,
+        ready: Optional[Callable[[], Any]] = None,
     ) -> "DurableConsumerSpec":
         """Build a consumer spec from a contract-derived ``QueueConsumer``."""
 
@@ -352,12 +353,15 @@ class Protocol1DurableReceiver:
     def _is_stopping_or_closing(self) -> bool:
         return self._stop.is_set() or bool(self._is_closing())
 
-    def _is_ready(self) -> bool:
+    async def _is_ready(self) -> bool:
         if time.monotonic() < self._pause_until:
             return False
         if self.spec.ready is None:
             return True
-        return bool(self.spec.ready())
+        result = self.spec.ready()
+        if inspect.isawaitable(result):
+            result = await result
+        return bool(result)
 
     async def start(self) -> None:
         """Bind to the authority-owned consumer (never creates it) and start pulling."""
@@ -373,26 +377,28 @@ class Protocol1DurableReceiver:
         if drain_holds:
             await self._hold_tracker.drain()
 
-    async def drain_until_empty(
+    async def run_until_empty(
         self,
+        stop: asyncio.Event,
         *,
-        batch: int = 10,
-        timeout: float = 0.25,
-        max_batches: int = 100,
-    ) -> int:
-        """Bind to an authority-owned consumer and drain queued messages until empty (decision 92).
+        poll_interval: float = 0.25,
+    ) -> None:
+        """Run as an ordinary pull receiver until the consumer has nothing pending or unacked (C30).
 
-        Delegates to ``PullRunner.drain_until_empty`` so all JetStream bind/fetch calls stay
-        inside ``custom_transport.nats_pull`` (ADR-019).
+        Delegates to ``PullRunner.run_until_empty`` so all JetStream bind/fetch/info calls stay
+        inside ``custom_transport.nats_pull`` (ADR-019), and stays active while any DLQ hold is
+        in flight.
         """
 
+        self._stop.clear()
         try:
-            return await self._runner.drain_until_empty(
-                batch=batch,
-                timeout=timeout,
-                max_batches=max_batches,
+            await self._runner.run_until_empty(
+                stop,
+                poll_interval=poll_interval,
+                extra_busy=lambda: self._hold_tracker.active_count > 0,
             )
         finally:
+            self._stop.set()
             await self._hold_tracker.drain()
 
     async def _handle_message(self, message: Any) -> None:

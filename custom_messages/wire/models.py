@@ -8251,7 +8251,7 @@ class TaskProgressBody(WireModel):
 class TaskQuestionBodyPurposeInput(WireModel):
     type: Literal['input']
     choice_mode: Union[Literal['single', 'multiple'], MISSING] = Field(default=MISSING)
-    choices: Annotated[list[QuestionChoice], Field(min_length=1, max_length=20)]
+    choices: Union[Annotated[list[QuestionChoice], Field(min_length=1, max_length=20)], MISSING] = Field(default=MISSING)
     allow_free_text: bool
 
 

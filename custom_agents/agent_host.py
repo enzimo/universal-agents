@@ -415,6 +415,16 @@ class AgentProcessHost:
         hosted.work_bridge = work_bridge
         self._start_work_bridge(hosted)
 
+    def _work_bridge_accepting(self, hosted: _HostedAgent) -> bool:
+        """Whether this host still permits ``hosted`` to pull new work from its protocol 1 inbox (C31)."""
+
+        return (
+            not hosted.draining
+            and bool(hosted.accepting_work)
+            and self._draining is None
+            and self.agents.get(str(hosted.agent.id)) is hosted
+        )
+
     def _start_work_bridge(self, hosted: _HostedAgent) -> None:
         if (
             hosted.work_bridge is None
@@ -428,8 +438,17 @@ class AgentProcessHost:
         host = self.host
         stop = hosted.left
         bridge = hosted.work_bridge
+
+        async def _run_on_agent_loop(work: Callable[[], Coroutine[Any, Any, Any]]) -> Any:
+            return await self._on_agent_loop_result(hosted, work)
+
         hosted.work_task = self._spawn(
-            lambda: bridge.run(host, stop),
+            lambda: bridge.run(
+                host,
+                stop,
+                run_on_agent_loop=_run_on_agent_loop,
+                host_accepting_work=lambda: self._work_bridge_accepting(hosted),
+            ),
             f"work_bridge_{hosted.agent.id}",
         )
 

@@ -30,7 +30,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 
 from assistant_gateway.application.delivery_projection import (
     DeliveryPersonMismatch,
@@ -40,6 +40,8 @@ from assistant_gateway.application.delivery_projection import (
 )
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.request_service import GatewayRequestService
+from custom_messages.contracts.delivery_v1 import UserNotification
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import (
     DELIVERY_MODE_INTERACTIVE,
@@ -47,9 +49,20 @@ from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
 )
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.task_v1 import Task, TaskAnswer
-from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+from custom_messages.contracts.task_v1 import (
+    Task,
+    TaskAnswer,
+    TaskQuery,
+    TaskQueryChoiceOption,
+)
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    RecoverablePauseTrigger,
+    RequesterType,
+    TaskQueryDecision,
+    TaskQueryReason,
+)
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.queues import edge_consumer
@@ -86,6 +99,26 @@ PROTOCOL1_DELIVERY_MODES = frozenset(
         "knowledge_curation",
     }
 )
+# Valid protocol 1 work_context.origin values a gateway may emit (C29).
+PROTOCOL1_GATEWAY_ORIGINS = frozenset(
+    {
+        "person_request",
+        "schedule_run",
+        "system_work",
+    }
+)
+PROTOCOL1_ANSWER_DECISIONS = frozenset(decision.value for decision in TaskQueryDecision)
+
+
+def default_origin_for_delivery_mode(delivery_mode: str) -> str:
+    """Choose the protocol 1 ``work.origin`` matching ``delivery_mode`` when not explicitly set (C29)."""
+
+    normalized = str(delivery_mode or DELIVERY_MODE_INTERACTIVE).strip().lower()
+    if normalized == DELIVERY_MODE_INTERACTIVE:
+        return "person_request"
+    if normalized == "cron":
+        return "schedule_run"
+    return "system_work"
 
 
 def _encode_replied_message(replied: RepliedMessage) -> dict[str, Any]:
@@ -106,6 +139,30 @@ def _encode_replied_message(replied: RepliedMessage) -> dict[str, Any]:
     return encoded
 
 
+def _validate_task_request_inputs(
+    *,
+    delivery_ref: str,
+    reply_edge: str,
+    delivery_mode: str,
+    origin: Optional[str],
+) -> tuple[str, str]:
+    if not delivery_ref or not delivery_ref.strip():
+        raise ValueError("task.request requires a non-empty opaque delivery_ref")
+    if not reply_edge or not reply_edge.strip():
+        raise ValueError("task.request requires a non-empty reply_edge id")
+    normalized_mode = str(delivery_mode or DELIVERY_MODE_INTERACTIVE).strip().lower()
+    if normalized_mode not in PROTOCOL1_DELIVERY_MODES:
+        raise ValueError(f"Unsupported protocol 1 delivery_mode {delivery_mode!r}")
+    resolved_origin = (
+        str(origin).strip().lower()
+        if origin is not None and str(origin).strip()
+        else default_origin_for_delivery_mode(normalized_mode)
+    )
+    if resolved_origin not in PROTOCOL1_GATEWAY_ORIGINS:
+        raise ValueError(f"Unsupported gateway protocol 1 work.origin {origin!r}")
+    return normalized_mode, resolved_origin
+
+
 def build_task_request_body(
     *,
     task_id: str,
@@ -113,6 +170,7 @@ def build_task_request_body(
     delivery_ref: str,
     reply_edge: str,
     delivery_mode: str = DELIVERY_MODE_INTERACTIVE,
+    origin: Optional[str] = None,
     conversation_id: Optional[str] = None,
     follows_task_id: Optional[str] = None,
     time_zone: Optional[str] = None,
@@ -122,18 +180,16 @@ def build_task_request_body(
     attachments: Sequence[Mapping[str, Any]] = (),
     root_request_blob: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Build a protocol 1 ``task.request`` body for a person's request (no chat fields)."""
+    """Build a protocol 1 ``task.request`` body from the gateway (no chat fields, C29)."""
 
-    if not delivery_ref or not delivery_ref.strip():
-        raise ValueError("task.request requires a non-empty opaque delivery_ref")
-    if not reply_edge or not reply_edge.strip():
-        raise ValueError("task.request requires a non-empty reply_edge id")
-    normalized_mode = str(delivery_mode or DELIVERY_MODE_INTERACTIVE).strip().lower()
-    if normalized_mode not in PROTOCOL1_DELIVERY_MODES:
-        raise ValueError(f"Unsupported protocol 1 delivery_mode {delivery_mode!r}")
-
+    normalized_mode, resolved_origin = _validate_task_request_inputs(
+        delivery_ref=delivery_ref,
+        reply_edge=reply_edge,
+        delivery_mode=delivery_mode,
+        origin=origin,
+    )
     work: dict[str, Any] = {
-        "origin": "person_request",
+        "origin": resolved_origin,
         "reply_to": {"target": "edge", "id": reply_edge},
         "root_task_id": task_id,
         "delivery_ref": delivery_ref,
@@ -289,6 +345,31 @@ def _resolve_envelope_origin(resolved: ResolvedProtocol1Delivery) -> tuple[Reque
     return RequesterType.AGENT_REQUESTER, "autonomous"
 
 
+def _sender_id_from_frame(verified: VerifiedFrame) -> str:
+    issuer_agent = verified.frame.issuer.agent
+    return issuer_agent if isinstance(issuer_agent, str) and issuer_agent else verified.frame.issuer.runtime
+
+
+def _gateway_context_for_resolved(
+    resolved: ResolvedProtocol1Delivery,
+    *,
+    delivery_mode: str,
+) -> GatewayContext:
+    session = resolved.session
+    return GatewayContext(
+        session_key=session.session_key,
+        delivery_ref=resolved.delivery_ref,
+        channel_name=session.channel_name,
+        user_id=session.user_id,
+        canonical_user_id=resolved.owner_canonical_user_id,
+        chat_id=session.chat_id,
+        thread_id=session.thread_id,
+        delivery_mode=delivery_mode,
+        scheduled_job_id=resolved.scheduled_job_id,
+        original_message_id=resolved.original_message_id,
+    )
+
+
 def decode_task_result_envelope(
     verified: VerifiedFrame,
     *,
@@ -319,22 +400,9 @@ def decode_task_result_envelope(
         answer=TaskAnswer(answer=rendered_text) if rendered_text else None,
         errors=[error_text] if error_text else None,
     )
-    session = resolved.session
     requester_type, delivery_mode = _resolve_envelope_origin(resolved)
-    gateway_context = GatewayContext(
-        session_key=session.session_key,
-        delivery_ref=resolved.delivery_ref,
-        channel_name=session.channel_name,
-        user_id=session.user_id,
-        canonical_user_id=resolved.owner_canonical_user_id,
-        chat_id=session.chat_id,
-        thread_id=session.thread_id,
-        delivery_mode=delivery_mode,
-        scheduled_job_id=resolved.scheduled_job_id,
-        original_message_id=resolved.original_message_id,
-    )
-    issuer_agent = verified.frame.issuer.agent
-    sender_id = issuer_agent if isinstance(issuer_agent, str) and issuer_agent else verified.frame.issuer.runtime
+    gateway_context = _gateway_context_for_resolved(resolved, delivery_mode=delivery_mode)
+    sender_id = _sender_id_from_frame(verified)
     return MessageEnvelope(
         msg_content=task,
         msg_header=MessageHeader(
@@ -355,6 +423,230 @@ def decode_task_result_envelope(
     )
 
 
+def _decode_question_choices(raw_choices: Any) -> list[TaskQueryChoiceOption]:
+    if not isinstance(raw_choices, Sequence) or isinstance(raw_choices, (str, bytes)):
+        return []
+    choices: list[TaskQueryChoiceOption] = []
+    for item in raw_choices:
+        if not isinstance(item, Mapping):
+            continue
+        choice_id = str(item.get("choice_id") or "").strip()
+        label = str(item.get("label") or "").strip()
+        if not choice_id or not label:
+            continue
+        description = str(item["description"]) if item.get("description") else None
+        choices.append(
+            TaskQueryChoiceOption(
+                option_id=choice_id,
+                label=label,
+                description=description,
+                recommended=bool(item.get("recommended", False)),
+            )
+        )
+    return choices
+
+
+def _decode_question_purpose(
+    purpose: Mapping[str, Any],
+) -> tuple[
+    TaskQueryReason,
+    list[TaskQueryDecision],
+    Optional[RecoverablePauseTrigger],
+    Optional[Literal["single", "multiple"]],
+    list[TaskQueryChoiceOption],
+    bool,
+]:
+    purpose_type = str(purpose.get("type") or "input")
+    if purpose_type == "runtime_pause":
+        raw_trigger = str(purpose.get("trigger") or "")
+        trigger = RecoverablePauseTrigger(raw_trigger) if raw_trigger else None
+        decisions = [TaskQueryDecision(str(item)) for item in (purpose.get("allowed_decisions") or ())]
+        return TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE, decisions, trigger, None, [], True
+    if purpose_type == "recovery_checkpoint":
+        return (
+            TaskQueryReason.RECOVERY_CHECKPOINT,
+            [],
+            None,
+            None,
+            _decode_question_choices(purpose.get("choices")),
+            True,
+        )
+    if purpose_type == "input":
+        raw_mode = purpose.get("choice_mode")
+        choice_mode: Optional[Literal["single", "multiple"]] = (
+            "single" if raw_mode == "single" else ("multiple" if raw_mode == "multiple" else None)
+        )
+        return (
+            TaskQueryReason.CLARIFICATION,
+            [],
+            None,
+            choice_mode,
+            _decode_question_choices(purpose.get("choices")),
+            bool(purpose.get("allow_free_text", True)),
+        )
+    return TaskQueryReason.CLARIFICATION, [], None, None, [], True
+
+
+def decode_task_question_envelope(
+    verified: VerifiedFrame,
+    *,
+    resolved: ResolvedProtocol1Delivery,
+) -> MessageEnvelope:
+    """Translate a verified protocol 1 ``task.question`` frame into a gateway-internal ``MessageEnvelope``."""
+
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise ValueError("task.question frame body must be a mapping")
+    purpose = body.get("purpose")
+    if not isinstance(purpose, Mapping):
+        raise ValueError("task.question body must include purpose")
+    query_reason, allowed_decisions, pause_trigger, choice_mode, choices, allow_free_text = (
+        _decode_question_purpose(purpose)
+    )
+    query = TaskQuery(
+        task_query_id=str(body["question_id"]),
+        query_type=MessageMetaType.REQUEST,
+        message=str(body["text"]),
+        parent_task_id=str(body["task_id"]),
+        query_reason=query_reason,
+        allowed_decisions=allowed_decisions,
+        recoverable_pause_trigger=pause_trigger,
+        choice_mode=choice_mode,
+        choices=choices,
+        allow_free_text=allow_free_text,
+    )
+    requester_type, delivery_mode = _resolve_envelope_origin(resolved)
+    gateway_context = _gateway_context_for_resolved(resolved, delivery_mode=delivery_mode)
+    sender_id = _sender_id_from_frame(verified)
+    return MessageEnvelope(
+        msg_content=query,
+        msg_header=MessageHeader(
+            message_id=verified.frame.message_id,
+            idempotency_key=verified.frame.idempotency_key,
+            from_agent_id=sender_id,
+            to_routing_path=resolved.session_key,
+            agent_signature="",
+        ),
+        msg_meta=MessageMeta(
+            from_agent_name=sender_id,
+            msg_correlation_id=resolved.correlation_id,
+            conversation_id=resolved.conversation_id,
+            requester_type=requester_type,
+            is_response_requested=True,
+            gateway_context=gateway_context,
+        ),
+    )
+
+
+def _decode_notify_reason(raw_reason: Any) -> Optional[str]:
+    if not isinstance(raw_reason, Mapping):
+        return None
+    if raw_reason.get("source") == "code":
+        code = str(raw_reason.get("code") or "").strip()
+        return code or None
+    note = str(raw_reason.get("note") or "").strip()
+    return note or None
+
+
+def decode_person_notify_envelope(
+    verified: VerifiedFrame,
+    *,
+    resolved: ResolvedProtocol1Delivery,
+) -> MessageEnvelope:
+    """Translate a verified protocol 1 ``person.notify`` frame into a gateway-internal ``MessageEnvelope``."""
+
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise ValueError("person.notify frame body must be a mapping")
+    sender_id = _sender_id_from_frame(verified)
+    raw_urgency = str(body.get("urgency") or "normal")
+    urgency: Literal["normal", "urgent"] = "urgent" if raw_urgency == "urgent" else "normal"
+    task_id = str(body["task_id"]) if isinstance(body.get("task_id"), str) and body["task_id"] else None
+    notification = UserNotification(
+        notification_id=str(body["notice_id"]),
+        text=str(body["text"]),
+        urgency=urgency,
+        reason=_decode_notify_reason(body.get("reason")),
+        source_task_id=task_id,
+        source_agent_id=sender_id,
+        source_agent_name=sender_id,
+    )
+    requester_type, delivery_mode = (
+        _resolve_envelope_origin(resolved)
+        if resolved.request_record is not None or resolved.scheduled_job_id
+        else (RequesterType.AGENT_REQUESTER, "agent_notification")
+    )
+    gateway_context = _gateway_context_for_resolved(resolved, delivery_mode=delivery_mode)
+    return MessageEnvelope(
+        msg_content=notification,
+        msg_header=MessageHeader(
+            message_id=verified.frame.message_id,
+            idempotency_key=verified.frame.idempotency_key,
+            from_agent_id=sender_id,
+            to_routing_path=resolved.session_key,
+            agent_signature="",
+        ),
+        msg_meta=MessageMeta(
+            from_agent_name=sender_id,
+            msg_correlation_id=resolved.correlation_id or str(body["notice_id"]),
+            conversation_id=resolved.conversation_id,
+            requester_type=requester_type,
+            is_response_requested=False,
+            gateway_context=gateway_context,
+        ),
+    )
+
+
+def _validated_answer_decision(decision: Optional[str]) -> Optional[str]:
+    if decision is None or not str(decision).strip():
+        return None
+    normalized = str(decision).strip().lower()
+    if normalized not in PROTOCOL1_ANSWER_DECISIONS:
+        raise ValueError(f"Unsupported task.answer decision {decision!r}")
+    return normalized
+
+
+def build_task_answer_body(
+    *,
+    question_id: str,
+    task_id: str,
+    text: Optional[str] = None,
+    text_file: Optional[Mapping[str, Any]] = None,
+    attachments: Sequence[Mapping[str, Any]] = (),
+    selected_choice_ids: Sequence[str] = (),
+    decision: Optional[str] = None,
+    replied_message: Optional[RepliedMessage] = None,
+) -> dict[str, Any]:
+    """Build a protocol 1 ``task.answer`` body from a person's answer (no chat fields)."""
+
+    clean_q = str(question_id or "").strip()
+    clean_t = str(task_id or "").strip()
+    if not clean_q or not clean_t:
+        raise ValueError("task.answer requires non-empty question_id and task_id")
+    body: dict[str, Any] = {"question_id": clean_q, "task_id": clean_t}
+    if text:
+        body["text"] = text
+    if text_file is not None:
+        body["text_file"] = dict(text_file)
+    if attachments:
+        body["attachments"] = [dict(item) for item in attachments]
+    deduped = list(dict.fromkeys(str(item).strip() for item in selected_choice_ids if str(item).strip()))
+    if deduped:
+        body["selected_choice_ids"] = deduped
+    valid_decision = _validated_answer_decision(decision)
+    if valid_decision is not None:
+        body["decision"] = valid_decision
+    if not any(key in body for key in ("text", "text_file", "selected_choice_ids", "decision", "attachments")):
+        raise ValueError("task.answer requires text, text_file, selected_choice_ids, decision, or attachments")
+    if replied_message is not None:
+        body["replied_message"] = _encode_replied_message(replied_message)
+    return body
+
+
+class TargetWorkerEndedError(RuntimeError):
+    """Raised when answering a question from a non-lead worker that has already ended (C06)."""
+
+
 @dataclass(frozen=True)
 class GatewayTaskRequestDispatch:
     """Inputs for one protocol 1 ``task.request`` dispatch from the gateway to the team lead."""
@@ -367,6 +659,7 @@ class GatewayTaskRequestDispatch:
     request_id: str
     correlation_id: str
     delivery_mode: str = DELIVERY_MODE_INTERACTIVE
+    origin: Optional[str] = None
     conversation_id: Optional[str] = None
     follows_task_id: Optional[str] = None
     time_zone: Optional[str] = None
@@ -375,6 +668,26 @@ class GatewayTaskRequestDispatch:
     attachments: Sequence[Mapping[str, Any]] = ()
     reply_edge: Optional[str] = None
     root_request_blob: Optional[Mapping[str, Any]] = None
+
+
+@dataclass(frozen=True)
+class GatewayTaskAnswerDispatch:
+    """Inputs for one protocol 1 ``task.answer`` dispatch from the gateway to the asking agent."""
+
+    question_id: str
+    task_id: str
+    root_task_id: str
+    person_ref: str
+    request_id: str
+    correlation_id: str
+    asking_agent_id: Optional[str] = None
+    asking_agent_role: str = "lead"
+    text: Optional[str] = None
+    text_file: Optional[Mapping[str, Any]] = None
+    attachments: Sequence[Mapping[str, Any]] = ()
+    selected_choice_ids: Sequence[str] = ()
+    decision: Optional[str] = None
+    replied_message: Optional[RepliedMessage] = None
 
 
 class GatewayProtocol1WorkBridge:
@@ -391,6 +704,7 @@ class GatewayProtocol1WorkBridge:
         requests: GatewayRequestService,
         manager_client: GatewayManagerClient,
         identity_provider: Callable[[], HostIdentity],
+        admin_targets_resolver: Optional[Callable[[], Sequence[ResolvedProtocol1Delivery]]] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -404,6 +718,7 @@ class GatewayProtocol1WorkBridge:
         self._requests = requests
         self._manager_client = manager_client
         self._identity_provider = identity_provider
+        self._admin_targets_resolver = admin_targets_resolver
         self._clock = clock
         self._logger = logger
         # Keys of frames whose chat delivery already succeeded while the subsequent
@@ -433,6 +748,7 @@ class GatewayProtocol1WorkBridge:
             delivery_ref=dispatch.delivery_ref,
             reply_edge=reply_edge,
             delivery_mode=dispatch.delivery_mode,
+            origin=dispatch.origin,
             conversation_id=dispatch.conversation_id,
             follows_task_id=dispatch.follows_task_id,
             time_zone=dispatch.time_zone,
@@ -469,12 +785,83 @@ class GatewayProtocol1WorkBridge:
             },
         )
 
+    async def send_task_answer(
+        self,
+        dispatch: GatewayTaskAnswerDispatch,
+        *,
+        current_lead_id: Optional[str],
+        is_agent_live: Optional[Callable[[str], bool]] = None,
+    ) -> PublishAttemptResult:
+        """Sign and enqueue a protocol 1 ``task.answer`` to the asking agent (C06).
+
+        Questions asked by the team lead route to ``current_lead_id`` (so answers survive a
+        lead restart). Questions asked by a non-lead worker route only to that worker while it
+        is still live; if that worker has ended, raises ``TargetWorkerEndedError`` instead of
+        redirecting to the team lead.
+        """
+
+        role = str(dispatch.asking_agent_role or "lead").strip().lower()
+        if role == "lead" or not dispatch.asking_agent_id:
+            if not current_lead_id or not current_lead_id.strip():
+                raise RuntimeError("No live team lead is currently available to receive task.answer.")
+            target_agent_id = current_lead_id.strip()
+        else:
+            target_agent_id = dispatch.asking_agent_id.strip()
+            if is_agent_live is not None and not is_agent_live(target_agent_id):
+                raise TargetWorkerEndedError(
+                    f"The worker ({target_agent_id}) that asked question {dispatch.question_id!r} "
+                    "is no longer running, so this answer cannot be delivered to it."
+                )
+
+        identity = self._identity_provider()
+        body = build_task_answer_body(
+            question_id=dispatch.question_id,
+            task_id=dispatch.task_id,
+            text=dispatch.text,
+            text_file=dispatch.text_file,
+            attachments=dispatch.attachments,
+            selected_choice_ids=dispatch.selected_choice_ids,
+            decision=dispatch.decision,
+            replied_message=dispatch.replied_message,
+        )
+        authority = root_task_token(
+            identity,
+            team=self.team_id,
+            person_ref=dispatch.person_ref,
+            root_task_id=dispatch.root_task_id,
+            request_id=dispatch.request_id,
+            issued=self._clock(),
+        )
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": "agent",
+            "id": target_agent_id,
+        }
+        return await self._outbox.enqueue_and_publish(
+            kind="task.answer",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            authority=authority,
+            correlation={
+                "correlation_id": dispatch.correlation_id,
+                "question_id": dispatch.question_id,
+                "task_id": dispatch.task_id,
+                "target_agent_id": target_agent_id,
+            },
+        )
+
     async def handle_edge_delivery(self, delivery: DurableDelivery) -> ReplayStatus:
         """Admit one verified protocol 1 frame from ``UA1_EDGE_WORK_<team>``."""
 
         kind = delivery.verified.frame.kind
         if kind == "task.result":
             return await self._handle_task_result(delivery)
+        if kind == "task.question":
+            return await self._handle_task_question(delivery)
+        if kind == "person.notify":
+            return await self._handle_person_notify(delivery)
         self._logger.warning(
             "Gateway edge receiver refused unsupported protocol 1 kind on this step. "
             "event=gateway_edge_unsupported_kind kind=%s message_id=%s",
@@ -512,9 +899,11 @@ class GatewayProtocol1WorkBridge:
                 self._delivered_unrecorded.pop(oldest, None)
             self._delivered_unrecorded[key] = None
             self._logger.error(
-                "Gateway delivered protocol 1 task.result but failed to write its replay record; "
+                "Gateway delivered protocol 1 %s but failed to write its replay record; "
                 "acknowledging to prevent duplicate delivery to the person. "
-                "event=gateway_task_result_replay_write_failed task_id=%s message_id=%s delivery_ref=%s error=%s",
+                "event=gateway_edge_replay_write_failed kind=%s task_id=%s message_id=%s delivery_ref=%s error=%s",
+                delivery.verified.frame.kind,
+                delivery.verified.frame.kind,
                 task_id or "-",
                 delivery.verified.frame.message_id,
                 delivery_ref or "-",
@@ -524,6 +913,37 @@ class GatewayProtocol1WorkBridge:
         self._delivered_unrecorded.pop(key, None)
         return status
 
+    def _resolve_delivery_or_refuse(
+        self,
+        *,
+        kind: str,
+        delivery_ref: Optional[str],
+        task_id: Optional[str],
+        conversation_id: Optional[str],
+        message_id: str,
+    ) -> ResolvedProtocol1Delivery:
+        request_record = self._requests.get_by_task_id(task_id) if task_id else None
+        try:
+            return self._projection.resolve_protocol1_delivery(
+                delivery_ref=delivery_ref,
+                task_id=task_id or None,
+                conversation_id=conversation_id,
+                request_record=request_record,
+                message_id=message_id,
+            )
+        except (UnknownDeliveryRefError, DeliveryPersonMismatch) as exc:
+            self._logger.warning(
+                "Gateway refused protocol 1 %s because its delivery reference could not be resolved safely. "
+                "event=gateway_edge_delivery_refused kind=%s task_id=%s message_id=%s delivery_ref=%s error=%s",
+                kind,
+                kind,
+                task_id or "-",
+                message_id,
+                delivery_ref or "-",
+                exc,
+            )
+            raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+
     async def _handle_task_result(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
         body = verified.raw.get("body")
@@ -532,34 +952,90 @@ class GatewayProtocol1WorkBridge:
         task_id = str(body.get("task_id") or "")
         raw_delivery_ref = body.get("delivery_ref")
         delivery_ref = str(raw_delivery_ref) if isinstance(raw_delivery_ref, str) and raw_delivery_ref else None
-        key = self._delivery_key(delivery)
-        if key in self._delivered_unrecorded:
+        if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
-        conversation_id = body.get("conversation_id")
-        request_record = self._requests.get_by_task_id(task_id) if task_id else None
-        try:
-            resolved = self._projection.resolve_protocol1_delivery(
-                delivery_ref=delivery_ref,
-                task_id=task_id or None,
-                conversation_id=(
-                    str(conversation_id) if isinstance(conversation_id, str) and conversation_id else None
-                ),
-                request_record=request_record,
-                message_id=verified.frame.message_id,
-            )
-        except (UnknownDeliveryRefError, DeliveryPersonMismatch) as exc:
-            self._logger.warning(
-                "Gateway refused protocol 1 task.result because its delivery reference could not be resolved safely. "
-                "event=gateway_task_result_delivery_refused task_id=%s message_id=%s delivery_ref=%s error=%s",
-                task_id or "-",
-                verified.frame.message_id,
-                delivery_ref or "-",
-                exc,
-            )
-            raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
-
+        raw_conv = body.get("conversation_id")
+        conversation_id = str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None
+        resolved = self._resolve_delivery_or_refuse(
+            kind="task.result",
+            delivery_ref=delivery_ref,
+            task_id=task_id or None,
+            conversation_id=conversation_id,
+            message_id=verified.frame.message_id,
+        )
         envelope = decode_task_result_envelope(verified, resolved=resolved)
+        await self._manager_client.handle_response(envelope)
+        return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+
+    async def _handle_task_question(self, delivery: DurableDelivery) -> ReplayStatus:
+        verified = delivery.verified
+        body = verified.raw.get("body")
+        if not isinstance(body, Mapping):
+            raise DeliveryRefused("task_unknown")
+        task_id = str(body.get("task_id") or "")
+        raw_delivery_ref = body.get("delivery_ref")
+        delivery_ref = str(raw_delivery_ref) if isinstance(raw_delivery_ref, str) and raw_delivery_ref else None
+        if self._delivery_key(delivery) in self._delivered_unrecorded:
+            return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+
+        raw_conv = body.get("conversation_id")
+        conversation_id = str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None
+        resolved = self._resolve_delivery_or_refuse(
+            kind="task.question",
+            delivery_ref=delivery_ref,
+            task_id=task_id or None,
+            conversation_id=conversation_id,
+            message_id=verified.frame.message_id,
+        )
+        envelope = decode_task_question_envelope(verified, resolved=resolved)
+        await self._manager_client.handle_response(envelope)
+        return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+
+    async def _deliver_admin_notify(
+        self,
+        delivery: DurableDelivery,
+        *,
+        body: Mapping[str, Any],
+        task_id: str,
+    ) -> ReplayStatus:
+        targets = list(self._admin_targets_resolver()) if self._admin_targets_resolver is not None else []
+        if not targets:
+            self._logger.warning(
+                "Gateway received an administrator person.notify with no resolvable administrator target. "
+                "event=gateway_admin_notify_no_target notice_id=%s message_id=%s",
+                body.get("notice_id") or "-",
+                delivery.verified.frame.message_id,
+            )
+        for target in targets:
+            envelope = decode_person_notify_envelope(delivery.verified, resolved=target)
+            await self._manager_client.handle_response(envelope)
+        return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=None)
+
+    async def _handle_person_notify(self, delivery: DurableDelivery) -> ReplayStatus:
+        verified = delivery.verified
+        body = verified.raw.get("body")
+        if not isinstance(body, Mapping):
+            raise DeliveryRefused("task_unknown")
+        task_id = str(body.get("task_id") or "")
+        recipient = body.get("recipient")
+        if not isinstance(recipient, Mapping):
+            raise DeliveryRefused("task_unknown", task_id=task_id or None)
+        raw_delivery_ref = recipient.get("delivery_ref")
+        delivery_ref = str(raw_delivery_ref) if isinstance(raw_delivery_ref, str) and raw_delivery_ref else None
+        if self._delivery_key(delivery) in self._delivered_unrecorded:
+            return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+        if str(recipient.get("type") or "") == "administrators":
+            return await self._deliver_admin_notify(delivery, body=body, task_id=task_id)
+        raw_conv = body.get("conversation_id")
+        resolved = self._resolve_delivery_or_refuse(
+            kind="person.notify",
+            delivery_ref=delivery_ref,
+            task_id=task_id or None,
+            conversation_id=str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None,
+            message_id=verified.frame.message_id,
+        )
+        envelope = decode_person_notify_envelope(verified, resolved=resolved)
         await self._manager_client.handle_response(envelope)
         return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
@@ -636,6 +1112,7 @@ def create_gateway_protocol1_work_bridge(
     requests: GatewayRequestService,
     manager_client: GatewayManagerClient,
     identity_provider: Callable[[], HostIdentity],
+    admin_targets_resolver: Optional[Callable[[], Sequence[ResolvedProtocol1Delivery]]] = None,
     partitions: Optional[int] = None,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
@@ -660,6 +1137,7 @@ def create_gateway_protocol1_work_bridge(
         requests=requests,
         manager_client=manager_client,
         identity_provider=identity_provider,
+        admin_targets_resolver=admin_targets_resolver,
         clock=clock,
         logger=logger,
     )
@@ -667,10 +1145,18 @@ def create_gateway_protocol1_work_bridge(
 
 __all__ = [
     "GatewayProtocol1WorkBridge",
+    "GatewayTaskAnswerDispatch",
     "GatewayTaskRequestDispatch",
+    "PROTOCOL1_ANSWER_DECISIONS",
     "PROTOCOL1_DELIVERY_MODES",
+    "PROTOCOL1_GATEWAY_ORIGINS",
+    "TargetWorkerEndedError",
+    "build_task_answer_body",
     "build_task_request_body",
     "create_gateway_protocol1_work_bridge",
+    "decode_person_notify_envelope",
+    "decode_task_question_envelope",
     "decode_task_result_envelope",
+    "default_origin_for_delivery_mode",
     "render_task_result_outcome",
 ]
