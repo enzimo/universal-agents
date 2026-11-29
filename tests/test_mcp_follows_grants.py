@@ -231,14 +231,18 @@ def world(storage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(BrokerMCPRuntime, "_validate_transport_policy", lambda _self, _record, _raw: ())
     monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", caller_token(CALLER_MANAGER))
     monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "credentials.db"))
-    monkeypatch.setenv("UA_TEST_OWNER_TOKEN", OWNER_TOKEN)
-    monkeypatch.setenv("UA_TEST_TEAM_TOKEN", TEAM_TOKEN)
-    for scope, key, env in (
-        (CredentialOwnerScope.user(OWNER.person_id), "tickets_owner", "UA_TEST_OWNER_TOKEN"),
-        (CredentialOwnerScope.team(TEAM), "tickets_team", "UA_TEST_TEAM_TOKEN"),
+    from tests.broker_web_support import fake_sealbox
+
+    held = fake_sealbox(monkeypatch)
+    for scope, key, secret_value in (
+        (CredentialOwnerScope.user(OWNER.person_id), "tickets_owner", OWNER_TOKEN),
+        (CredentialOwnerScope.team(TEAM), "tickets_team", TEAM_TOKEN),
     ):
+        held[key] = secret_value
         field = CatalogCredentialField(
-            kind="token", visibility="secret", resolution_order=[CatalogSourceRef(source="env", env_var=env)]
+            kind="token",
+            visibility="secret",
+            resolution_order=[CatalogSourceRef(source="sealbox", item_id=key, field_ref="value")],
         )
         save_catalog(
             CredentialCatalog(credentials={key: CatalogCredential(display_name="Tickets", purpose="Tickets", fields={"api_token": field})}),

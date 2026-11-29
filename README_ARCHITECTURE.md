@@ -4108,6 +4108,44 @@ still pass the credential-shape check. The broker derives identity from
 the signed task context and chooses the credential from the tool's account link
 on every use.
 
+Catalog credentials never read process environment variables, `team.env`, or
+`*_FILE` pointers (`secure_tool_broker/credential_catalog.py`). The broker's
+environment holds internal secrets such as the gateway signing key and the
+broker token. If an agent could point a catalog key at an environment variable,
+a brokered action could send those secrets out, and an unset name would tell the
+agent which variables exist.
+
+`credential.register_existing_source` therefore:
+
+- accepts only password-manager items an agent can name (`bitwarden`,
+  `onepassword`, `keepass`, `vault`; Sealbox is refused for the reason given
+  under temporary credentials below). A request that names `source: env` or an
+  environment variable is refused before any catalog or source lookup with
+  `credential_env_source_unsupported`; the log names owner, agent and the
+  requested variable (cut to 128 characters), never a value.
+- over an existing key, follows the same exact-layout rule as
+  `credential.collect` (described below): only non-secret details may change,
+  so an agent cannot re-point an existing key's secret at an environment
+  variable or at another item.
+
+Catalog entries saved by older versions with `source: env` are no longer
+resolved. Using one fails with `credential_env_source_removed`, also when a
+later password-manager fallback on the same field fails, because re-entering
+the credential is what fixes it. The broker logs one warning per such entry,
+listing each env field with its variable name but never a value
+(`warn_legacy_env_catalog_entry`), at startup and when a team transfer imports
+the entry (`secure_tool_broker/credential_transfer.py`); neither refuses to
+start or import. The startup scan reads the catalog read-only and decodes rows
+one at a time (`scan_all_credentials_readonly`), so one unreadable row is
+logged with its owner and key and does not hide the others. An entry whose only
+references are env or Sealbox can be removed through the deletion form, inside
+the same per-key lock and compare-and-delete flow as any other deletion; an
+entry that also names an external password-manager item cannot, so the warning
+tells the person to re-enter it through the secure form or `/link`.
+`CatalogSourceRef` keeps its `env_var` and `file_fallback` fields and its
+`source` field description unchanged but unused, so the frozen team-transfer
+formats do not change and the warning can still name the old variable.
+
 ### Temporary credentials and the broker janitor
 
 People can save a Sealbox-backed password, token, or auth file with an expiry
@@ -4180,13 +4218,14 @@ or clear one, and non-Sealbox write sources refuse an expiry
     removed, or reclassified), only existing non-secret metadata values may
     change, and every existing secret field either stays untouched (by omitting
     it from the request or, in `credential.register_existing_source`, naming
-    its exact current stored env or password-manager references) or, in
+    its exact current stored password-manager references) or, in
     `credential.collect` only, rotates to a store-generated value
     (`store_generated_secret`) on its existing stored record; any other change
     is refused before writing with `credential_replacement_form_only`.
     Rotation never touches a field registered from an existing source
     (`value_source="existing_source"`): that value belongs to an environment
-    variable, a password-manager item or a record the broker did not write.
+    variable (in entries saved by older versions), a password-manager item or
+    a record the broker did not write.
     Agents never name a stored record (`credential_record_name_not_allowed`),
     because a name an agent picks can point at a record that belongs to
     something else, such as the person's stored sign-in or model key in the
@@ -4209,7 +4248,7 @@ or clear one, and non-Sealbox write sources refuse an expiry
     write one secret and then fail on the next. `credential.register_existing_source`
     refuses secret-field inline values, and both actions refuse any Sealbox
     record already referenced by another catalog key (`temporary_only=False`),
-    while first registration of a new env or password-manager key keeps
+    while first registration of a new password-manager key keeps
     working. Every agent write (`credential.capture_file`,
     `credential.collect`, `credential.register_existing_source`) records agent
     provenance (agent type, person) rather than person approval, never

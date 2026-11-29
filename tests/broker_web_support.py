@@ -27,13 +27,6 @@ from access_control.entities import agent_role_resolver
 from custom_messages.contracts.access_v2 import AccountLinkV1, LinkOwnerKind, SubjectKind, SubjectRefV1
 from secure_tool_broker import credential_catalog
 from secure_tool_broker.access_gate import BrokerAccessGate
-from secure_tool_broker.credential_catalog import (
-    CatalogCredential,
-    CatalogCredentialField,
-    CatalogSourceRef,
-    CredentialCatalog,
-    save_catalog,
-)
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 from secure_tool_broker.service import SecureToolBrokerService
 from tests.broker_access_support import (
@@ -84,24 +77,21 @@ class RunningBroker:
     def answer_with(self, payload: Any, *, status: int = 200) -> None:
         self.answers.append(lambda _call: FakeServiceResponse(payload, status=status))
 
-    def store_credential(self, scope: CredentialOwnerScope, key: str, env_var: str, field_name: str) -> None:
-        """Save a credential whose value the test put in ``env_var`` (the catalog's env source)."""
+    def store_credential(self, scope: CredentialOwnerScope, key: str, value: str, field_name: str) -> None:
+        """Save a credential whose value is kept in the test's fake Sealbox store."""
 
-        from secure_tool_broker.credential_catalog import load_catalog
-
-        credentials = dict(load_catalog(scope=scope).credentials)
-        credentials[key] = CatalogCredential(
-            display_name=key,
-            purpose="Tests web research tools.",
-            fields={
-                field_name: CatalogCredentialField(
-                    kind="token",
-                    visibility="secret",
-                    resolution_order=[CatalogSourceRef(source="env", env_var=env_var)],
-                )
+        result = credential_catalog.collect_credential(
+            {
+                "credential_key": key,
+                "display_name": key,
+                "purpose": "Tests web research tools.",
+                "store_target": "sealbox",
+                "fields": [{"name": field_name, "kind": "token", "visibility": "secret", "value_source": "user_input"}],
             },
+            {field_name: value},
+            scope=scope,
         )
-        save_catalog(CredentialCatalog(credentials=credentials), scope=scope)
+        assert result.status == "success", result.error
 
     def link(self, tool_id: str, credential_key: str, *, person_id: str | None = None) -> AccountLinkV1:
         """Link a stored credential to ``tool_id`` for the team, or for ``person_id``."""

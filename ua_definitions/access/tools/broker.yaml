@@ -122,6 +122,8 @@ tools:
       credential.collect: write
       credential.capture_file: write
       credential.get_metadata: read
+      # Registers a key against an existing password-manager item only (refuses env
+      # sources; over an existing key, only non-secret details may change).
       credential.register_existing_source: write
       # Hands code the linked credential of the tool named by params.tool_id,
       # so it needs full access to that tool, not to saved credentials.

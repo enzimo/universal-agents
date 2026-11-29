@@ -328,7 +328,7 @@ When a workflow needs a new named credential:
   person's secure form), only values of existing non-secret metadata fields may
   change, and every existing secret field either stays untouched (omit it from
   the request, or in `credential.register_existing_source` pass its exact
-  current env or password-manager reference) or, in `credential.collect` only,
+  current password-manager reference) or, in `credential.collect` only,
   rotates to a store-generated value (`value_source="store_generated_secret"`)
   on its existing stored record. You cannot rotate a field registered from an
   existing source; when rotating a username-and-password record, send the
@@ -424,16 +424,25 @@ When a workflow needs a new named credential:
   reuse that key.
 - Do not invent a new credential key unless the user asks for a separate
   credential.
-- Bootstrap credentials already supplied through `team.env`, a broker env file,
-  or Docker secrets should be registered by user-named env var with
-  `credential_catalog.credential.register_existing_source`; do not scan env
-  vars or ask the user to paste the secret.
+- `credential_catalog.credential.register_existing_source` registers only
+  existing password-manager items (Bitwarden, 1Password, KeePass or Vault). It
+  refuses environment variables, `*_FILE` pointers and `team.env`
+  (`credential_env_source_unsupported`): never ask the broker to read a
+  catalog credential from an environment variable or a Docker secret, and do
+  not scan env vars or ask the person to paste the secret. Ask the person to
+  enter it through the secure form instead.
+- Older catalog entries that still name an environment variable no longer
+  resolve (`credential_env_source_removed`). Ask the person to enter the
+  credential again through the secure form with the same `credential_key`, or
+  to link the account with `/link`. An entry whose only references are
+  environment variables or Sealbox records can also be removed through the
+  deletion form; one that also names an external password-manager item cannot,
+  so re-entering it is the repair.
 - Direct agent saves (`credential.collect` and
   `credential.register_existing_source`) cannot add, remove, or reclassify
   fields, change stored source references, or drop Sealbox records on an
   existing catalog key (for example adding a field, changing a secret field's
-  source, or moving a Sealbox-backed key to an environment variable or another
-  record). To update existing non-secret metadata without rotating secrets,
+  source, or moving a Sealbox-backed key to another record). To update existing non-secret metadata without rotating secrets,
   omit the existing secret fields from the request so they stay untouched; to
   rotate a secret field, pass `value_source="store_generated_secret"` in
   `credential.collect`. Any other layout or source change is refused before
@@ -728,16 +737,17 @@ raw credential in any field.
   - New instances default to `write_source="sealbox"`: username/password fields
     become Sealbox credential records, custom secret fields become Sealbox
     secrets, and the catalog retains only source refs.
-  - `credential.register_existing_source` maps a new catalog key's `field_name`
-    to an existing env or password-manager (`item_id` or `item_name` and
-    `field_ref`) source (refusing `sealbox_key`, every Sealbox source, and any
-    password-manager item another catalog key uses). A spaced manager
+  - `credential.register_existing_source` maps a catalog key's `field_name`
+    to an existing password-manager source (`item_id` or `item_name` and
+    `field_ref`), refusing environment variables and `team.env`
+    (`credential_env_source_unsupported`), `sealbox_key`, every Sealbox source,
+    and any password-manager item another catalog key uses. A spaced manager
     item name such as `team-nats-agents :: default :: home_assistant` is valid
     as `item_name`, but do not reuse it as the catalog key. `::` is valid
     inside a catalog key; ` :: ` with spaces is not. Over an existing key, only
     existing non-secret metadata may change (omit existing secret fields to
-    keep them untouched, or repeat their exact existing env or
-    password-manager references).
+    keep them untouched, or repeat their exact existing password-manager
+    references).
   - `credential.collect` and `credential.register_existing_source` refuse with
     `credential_replacement_form_only` if saving over an existing key would
     add, remove, or reclassify fields, change a secret's stored source

@@ -2080,7 +2080,7 @@ def test_github_login_with_credential_fetches_secret_without_returning_it(
     assert "ghp_secret_token" not in json.dumps(result.content)
 
 
-def test_register_existing_source_registers_new_bitwarden_and_refuses_rebinding_existing_key(
+def test_register_existing_source_registers_bitwarden_item_and_refuses_rebind(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2091,44 +2091,29 @@ def test_register_existing_source_registers_new_bitwarden_and_refuses_rebinding_
     )
     from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
     from secure_tool_broker.credential_expiry import CREDENTIAL_REPLACEMENT_FORM_ONLY
+    from secure_tools.basic_providers import CredentialCatalogProvider
 
     owner = CredentialOwnerScope.user("person-1")
+    description = CredentialCatalogProvider().actions["credential.register_existing_source"].description.lower()
+    assert "*_file" not in description
+    assert "from env" not in description
 
     class FakeBitwardenSource:
         name = "bitwarden"
 
         def get_secret(self, request):
-            assert (
-                request.ref.item_name
-                == "team-nats-agents :: default :: home_assistant_token"
-            )
             assert request.field_ref == "password"
-            return "new-ha-token"
+            return {
+                "team-nats-agents :: default :: home_assistant_token": "new-ha-token",
+                "team-nats-agents :: default :: other_token": "other-token",
+            }[request.ref.item_name]
 
-    monkeypatch.setenv("OLD_HA_TOKEN", "old-ha-token")
     monkeypatch.setattr(
         "secure_tool_broker.credential_catalog.get_credential_source",
         lambda source: FakeBitwardenSource() if source == "bitwarden" else None,
     )
 
-    initial = register_existing_source(
-        {
-            "credential_key": "home_assistant_token",
-            "fields": [
-                {
-                    "name": "token",
-                    "kind": "token",
-                    "visibility": "secret",
-                    "env_var": "OLD_HA_TOKEN",
-                }
-            ],
-        },
-        scope=owner,
-    )
-    # Changing an existing key's stored secret source reference through
-    # register_existing_source is refused; replacing a credential requires the
-    # secure broker form.
-    rebound = register_existing_source(
+    registered = register_existing_source(
         {
             "credential_key": "home_assistant_token",
             "field_name": "token",
@@ -2139,45 +2124,31 @@ def test_register_existing_source_registers_new_bitwarden_and_refuses_rebinding_
         },
         scope=owner,
     )
-    # First registration of a new key against Bitwarden still works.
-    fresh_bitwarden = register_existing_source(
+    # Re-pointing the existing key's secret at another item is refused; the
+    # person replaces a credential through the secure broker form.
+    rebind = register_existing_source(
         {
-            "credential_key": "home_assistant_bitwarden",
+            "credential_key": "home_assistant_token",
             "field_name": "token",
             "kind": "token",
             "source": "bitwarden",
-            "item_name": "team-nats-agents :: default :: home_assistant_token",
+            "item_name": "team-nats-agents :: default :: other_token",
             "field_ref": "password",
         },
         scope=owner,
     )
-    catalog = load_catalog(scope=owner)
-    existing_ref = (
-        catalog.credentials["home_assistant_token"].fields["token"].resolution_order[0]
-    )
-    fresh_ref = (
-        catalog.credentials["home_assistant_bitwarden"]
-        .fields["token"]
-        .resolution_order[0]
-    )
-    resolved_existing = resolve_secret_field("home_assistant_token", "token", scope=owner)
-    resolved_fresh = resolve_secret_field("home_assistant_bitwarden", "token", scope=owner)
+    source_ref = load_catalog(scope=owner).credentials["home_assistant_token"].fields["token"].resolution_order[0]
+    resolved = resolve_secret_field("home_assistant_token", "token", scope=owner)
 
-    assert initial.status == "success"
-    assert rebound.status == "error"
-    assert rebound.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
-    assert existing_ref.source == "env"
-    assert existing_ref.env_var == "OLD_HA_TOKEN"
-    assert not isinstance(resolved_existing, ToolResult)
-    assert resolved_existing.value == "old-ha-token"
-
-    assert fresh_bitwarden.status == "success"
-    assert fresh_ref.source == "bitwarden"
-    assert fresh_ref.item_name == "team-nats-agents :: default :: home_assistant_token"
-    assert fresh_ref.field_ref == "password"
-    assert not isinstance(resolved_fresh, ToolResult)
-    assert resolved_fresh.value == "new-ha-token"
-    assert "new-ha-token" not in json.dumps(fresh_bitwarden.content)
+    assert registered.status == "success"
+    assert rebind.status == "error"
+    assert rebind.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
+    assert source_ref.source == "bitwarden"
+    assert source_ref.item_name == "team-nats-agents :: default :: home_assistant_token"
+    assert source_ref.field_ref == "password"
+    assert not isinstance(resolved, ToolResult)
+    assert resolved.value == "new-ha-token"
+    assert "new-ha-token" not in json.dumps(registered.content)
 
 
 def test_register_existing_source_rejects_empty_field_registration(

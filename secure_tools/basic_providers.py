@@ -290,12 +290,12 @@ class CredentialCatalogProvider(DeclaredProvider):
         ),
         "credential.register_existing_source": ActionSpec(
             "credential.register_existing_source",
-            "Register a new credential key against an existing broker-local env, *_FILE, or password-manager source "
-            "without returning the secret value; refuses every Sealbox source (the broker writes Sealbox records "
-            "itself), sealbox_key, and password-manager items another catalog key uses. Over an existing key, only "
-            "existing non-secret metadata may change (omit existing secret fields to keep them untouched, or pass "
-            "their exact existing env or password-manager references); layout or source changes require the "
-            "person's secure broker form.",
+            "Register a credential key against an existing password-manager item (Bitwarden, 1Password, KeePass or "
+            "Vault) without returning the secret value; refuses environment variables and team.env, every Sealbox "
+            "source (the broker writes Sealbox records itself), sealbox_key, and password-manager items another "
+            "catalog key uses. Over an existing key, only existing non-secret metadata may change (omit existing "
+            "secret fields to keep them untouched, or pass their exact existing password-manager references); "
+            "layout or source changes require the person's secure broker form.",
         ),
         "credential.bind_for_openshell": ActionSpec(
             "credential.bind_for_openshell",

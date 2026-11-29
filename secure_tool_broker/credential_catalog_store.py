@@ -128,6 +128,50 @@ class PendingCaptureNotice:
     created_at: str
 
 
+_SCAN_ALL_CREDENTIALS_SQL = """
+    SELECT scope_kind, owner_id, credential_key, credential_json, created_at, updated_at
+    FROM credential_catalog_entries
+    ORDER BY scope_kind, owner_id, credential_key
+"""
+
+
+def _decode_catalog_rows(
+    rows: Iterable[sqlite3.Row],
+) -> tuple[list[CatalogEntryRow], list[UnreadableCatalogEntryRow]]:
+    """Decode catalog rows one at a time; a row that cannot be decoded is reported, not raised."""
+
+    decoded: list[CatalogEntryRow] = []
+    unreadable: list[UnreadableCatalogEntryRow] = []
+    for row in rows:
+        scope_kind = str(row["scope_kind"])
+        owner_id = str(row["owner_id"])
+        credential_key = str(row["credential_key"])
+        try:
+            scope = CredentialOwnerScope(scope_kind, owner_id)
+            payload = json.loads(str(row["credential_json"]))
+            if not isinstance(payload, dict):
+                raise TypeError("credential_json must decode to a JSON object")
+            decoded.append(
+                CatalogEntryRow(
+                    scope=scope,
+                    credential_key=credential_key,
+                    credential=dict(payload),
+                    created_at=str(row["created_at"]),
+                    updated_at=str(row["updated_at"]),
+                )
+            )
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            unreadable.append(
+                UnreadableCatalogEntryRow(
+                    scope_kind=scope_kind,
+                    owner_id=owner_id,
+                    credential_key=credential_key,
+                    error=type(exc).__name__,
+                )
+            )
+    return decoded, unreadable
+
+
 def resolve_catalog_db_path() -> Path:
     """The catalog database: the launcher passes security_layer.credential_catalog.database_path."""
 
@@ -363,43 +407,8 @@ class CredentialCatalogStore:
         """Decode every catalog entry row-by-row so one corrupt row does not block other owners."""
 
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT scope_kind, owner_id, credential_key, credential_json, created_at, updated_at
-                FROM credential_catalog_entries
-                ORDER BY scope_kind, owner_id, credential_key
-                """
-            ).fetchall()
-        decoded: list[CatalogEntryRow] = []
-        unreadable: list[UnreadableCatalogEntryRow] = []
-        for row in rows:
-            scope_kind = str(row["scope_kind"])
-            owner_id = str(row["owner_id"])
-            credential_key = str(row["credential_key"])
-            try:
-                scope = CredentialOwnerScope(scope_kind, owner_id)
-                payload = json.loads(str(row["credential_json"]))
-                if not isinstance(payload, dict):
-                    raise TypeError("credential_json must decode to a JSON object")
-                decoded.append(
-                    CatalogEntryRow(
-                        scope=scope,
-                        credential_key=credential_key,
-                        credential=dict(payload),
-                        created_at=str(row["created_at"]),
-                        updated_at=str(row["updated_at"]),
-                    )
-                )
-            except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                unreadable.append(
-                    UnreadableCatalogEntryRow(
-                        scope_kind=scope_kind,
-                        owner_id=owner_id,
-                        credential_key=credential_key,
-                        error=type(exc).__name__,
-                    )
-                )
-        return decoded, unreadable
+            rows = conn.execute(_SCAN_ALL_CREDENTIALS_SQL).fetchall()
+        return _decode_catalog_rows(rows)
 
     def delete_credential(self, scope: CredentialOwnerScope, credential_key: str) -> bool:
         """Atomically delete one credential without touching sibling keys."""
@@ -766,6 +775,39 @@ def _open_readonly_connection(
     return conn, resolved
 
 
+def scan_all_credentials_readonly(
+    path: str | os.PathLike[str],
+) -> tuple[list[CatalogEntryRow], list[UnreadableCatalogEntryRow]]:
+    """Read every owner's catalog rows read-only, decoding them one at a time.
+
+    Used by the broker's startup scan for old env-backed entries: it never
+    creates files or tables, returns empty lists when the catalog or its table
+    does not exist yet, and reports rows it cannot decode instead of stopping.
+    Raises ``CredentialCatalogReadError`` only when the database itself cannot
+    be read.
+    """
+
+    opened = _open_readonly_connection(path)
+    if opened is None:
+        return [], []
+    conn, resolved = opened
+    try:
+        rows = conn.execute(_SCAN_ALL_CREDENTIALS_SQL).fetchall()
+    except sqlite3.Error as exc:
+        if isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc).lower():
+            return [], []
+        logger.warning(
+            "Credential catalog cross-owner query failed in read-only mode. "
+            "event=credential_catalog_readonly_failed path=%s error=%s",
+            resolved,
+            exc,
+        )
+        raise CredentialCatalogReadError("The credential catalog could not be read.") from exc
+    finally:
+        conn.close()
+    return _decode_catalog_rows(rows)
+
+
 def load_scope_readonly(
     path: str | os.PathLike[str],
     scope: CredentialOwnerScope,
@@ -983,4 +1025,5 @@ __all__ = [
     "load_scope_readonly",
     "pending_dropped_sealbox_keys_readonly",
     "resolve_catalog_db_path",
+    "scan_all_credentials_readonly",
 ]

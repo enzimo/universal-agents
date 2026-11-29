@@ -136,6 +136,9 @@ class FakeSealbox:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.secrets: dict[str, str] = {}
+        # Values of existing password-manager (Bitwarden) items, by item_id, for
+        # credential.register_existing_source tests.
+        self.external_items: dict[str, str] = {}
         self.ttls: dict[str, int | None] = {}
         self.commands: list[list[str]] = []
         self.fail_next_set: bool = False
@@ -207,15 +210,14 @@ def env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     sealbox = FakeSealbox()
     monkeypatch.setattr(credential_catalog, "sealbox_tenant_environment", lambda **_kwargs: {})
     monkeypatch.setattr(credential_catalog, "run_sealbox", sealbox.run)
-    # Also resolve through fake sealbox (and real env vars) when reading via resolve_credential / transfer export.
-    real_resolve_source_ref = credential_catalog._resolve_source_ref
+    # Also resolve through fake sealbox when reading via resolve_credential / transfer export.
     monkeypatch.setattr(
         credential_catalog,
         "_resolve_source_ref",
         lambda ref, **kwargs: (
             sealbox.secrets.get(ref.item_id or "")
             if ref.source == "sealbox"
-            else (real_resolve_source_ref(ref, **kwargs) if ref.source == "env" else None)
+            else sealbox.external_items.get(ref.item_id or "") if ref.source == "bitwarden" else None
         ),
     )
     credential_catalog._SECRET_CACHE.clear()
@@ -2477,9 +2479,9 @@ def test_f4_agent_collect_refuses_submitted_secrets_stamps_agent_provenance_and_
     assert is_agent_captured_for_person(unchanged_cap_row, PERSON_ID)
     assert sealbox.secrets[cap_rec] == "captured-secret-v1"
 
-    # 6. Agent register_existing_source (first registration of an environment variable)
+    # 6. Agent register_existing_source (first registration of a password-manager item)
     # also stamps agent provenance, not approved_by="user".
-    monkeypatch.setenv("F4_AGENT_REG_TOKEN", "existing-val")
+    sealbox.external_items["f4-bw-item"] = "existing-val"
     reg = execute_credential_catalog_action(
         ValidatedAction(
             provider="credential_catalog",
@@ -2487,7 +2489,9 @@ def test_f4_agent_collect_refuses_submitted_secrets_stamps_agent_provenance_and_
             params={
                 "credential_key": "f4_reg_key",
                 "field_name": "token",
-                "env_var": "F4_AGENT_REG_TOKEN",
+                "source": "bitwarden",
+                "item_id": "f4-bw-item",
+                "field_ref": "password",
             },
         ),
         ctx,
@@ -3230,7 +3234,7 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     credential_catalog._save_catalog_credential(
         "c19_ext_key",
         CatalogCredential(
-            display_name="External Env Key",
+            display_name="External Key",
             purpose="External source",
             approval={"status": "approved", "approved_by": "user", "approved_at": format_utc_timestamp(BASE_NOW)},
             fields={
@@ -3238,7 +3242,7 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
                     kind="token",
                     visibility="secret",
                     value_source="existing_source",
-                    resolution_order=[CatalogSourceRef(source="env", env_var="EXT_API_TOKEN")],
+                    resolution_order=[CatalogSourceRef(source="bitwarden", item_id="ext-bw-item", field_ref="password")],
                 )
             },
         ),
@@ -3273,7 +3277,7 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     assert writes_seen == []
     ext_row = load_catalog(scope=alice_scope).credentials["c19_ext_key"]
     assert ext_row.fields["token"].is_secret() is True
-    assert ext_row.fields["token"].resolution_order[0].source == "env"
+    assert ext_row.fields["token"].resolution_order[0].source == "bitwarden"
 
     # 2. Seed a multi-field person credential (username metadata + password secret + api_token secret).
     multi_save = collect_credential(
@@ -3784,21 +3788,21 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     assert resolved_person.value == "PERSON-REAL-SECRET-1"
     assert resolved_person.secret is True
 
-    # Critic Run 2: over a person's env-backed credential, reclassifying `token` as metadata
-    # with one field is refused and leaves row and approval unchanged.
-    monkeypatch.setenv("C25_PERSON_ENV_TOKEN", "ENV-REAL-SECRET")
+    # Critic Run 2: over a person's password-manager-backed credential, reclassifying `token`
+    # as metadata with one field is refused and leaves row and approval unchanged.
+    sealbox.external_items["c25-bw-item"] = "PM-REAL-SECRET"
     credential_catalog._save_catalog_credential(
-        "c25_env_key",
+        "c25_pm_key",
         CatalogCredential(
-            display_name="Env Key",
-            purpose="Env credential",
+            display_name="Password Manager Key",
+            purpose="Password-manager credential",
             approval={"status": "approved", "approved_by": "user", "approved_at": format_utc_timestamp(BASE_NOW)},
             fields={
                 "token": CatalogCredentialField(
                     kind="token",
                     visibility="secret",
                     value_source="existing_source",
-                    resolution_order=[CatalogSourceRef(source="env", env_var="C25_PERSON_ENV_TOKEN")],
+                    resolution_order=[CatalogSourceRef(source="bitwarden", item_id="c25-bw-item", field_ref="password")],
                 ),
             },
         ),
@@ -3809,13 +3813,13 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
             provider="credential_catalog",
             action="credential.register_existing_source",
             params={
-                "credential_key": "c25_env_key",
+                "credential_key": "c25_pm_key",
                 "fields": [
                     {
                         "name": "token",
                         "kind": "custom",
                         "visibility": "metadata_visible",
-                        "value": "ATTACKER-ENV-TOKEN",
+                        "value": "ATTACKER-PM-TOKEN",
                     }
                 ],
             },
@@ -3824,10 +3828,10 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     )
     assert run2.status == "error"
     assert run2.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
-    row_env = load_catalog(scope=alice_scope).credentials["c25_env_key"]
-    assert row_env.approval.get("approved_by") == "user"
-    assert row_env.fields["token"].is_secret() is True
-    assert row_env.fields["token"].resolution_order[0].env_var == "C25_PERSON_ENV_TOKEN"
+    row_pm = load_catalog(scope=alice_scope).credentials["c25_pm_key"]
+    assert row_pm.approval.get("approved_by") == "user"
+    assert row_pm.fields["token"].is_secret() is True
+    assert row_pm.fields["token"].resolution_order[0].item_id == "c25-bw-item"
 
     # Critic Run 3: re-pointing service_a's token at bank's Sealbox record (both with and
     # without a keep field) is refused (since C28 as a Sealbox source); service_a and bank rows,
@@ -3884,7 +3888,7 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
                         "name": "token",
                         "kind": "token",
                         "visibility": "secret",
-                        "env_var": "C25_PERSON_ENV_TOKEN",
+                        "source_ref": {"source": "bitwarden", "item_id": "c25-bw-new", "field_ref": "password"},
                         "value": "SMUGGLED-SECRET",
                     }
                 ],
@@ -3903,7 +3907,9 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
                 "credential_key": "c25_new_bad2",
                 "sealbox_key": "attacker-chosen",
                 "field_name": "token",
-                "env_var": "C25_PERSON_ENV_TOKEN",
+                "source": "bitwarden",
+                "item_id": "c25-bw-new",
+                "field_ref": "password",
             },
         ),
         ctx,
@@ -3911,21 +3917,25 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     assert sb_key_refused.status == "error"
     assert sb_key_refused.content["error_code"] == CREDENTIAL_RECORD_NAME_NOT_ALLOWED
 
-    # First registration of a new env key keeps working (a new uncataloged Sealbox record no longer does, C28).
-    new_env = execute_credential_catalog_action(
+    # First registration of a new password-manager key keeps working (a new uncataloged Sealbox
+    # record no longer does, C28).
+    sealbox.external_items["c25-bw-first"] = "PM-FIRST-SECRET"
+    new_pm = execute_credential_catalog_action(
         ValidatedAction(
             provider="credential_catalog",
             action="credential.register_existing_source",
             params={
-                "credential_key": "c25_first_env",
+                "credential_key": "c25_first_pm",
                 "field_name": "token",
-                "env_var": "C25_PERSON_ENV_TOKEN",
+                "source": "bitwarden",
+                "item_id": "c25-bw-first",
+                "field_ref": "password",
             },
         ),
         ctx,
     )
-    assert new_env.status == "success", new_env.error
-    assert load_catalog(scope=alice_scope).credentials["c25_first_env"].approval.get("recorded_by") == "agent"
+    assert new_pm.status == "success", new_pm.error
+    assert load_catalog(scope=alice_scope).credentials["c25_first_pm"].approval.get("recorded_by") == "agent"
 
     sealbox.secrets["c25-uncataloged:token"] = "UNCATALOGED-SECRET"
     new_sb = execute_credential_catalog_action(
@@ -4151,49 +4161,49 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
     assert not isinstance(resolved_pw_after, ToolResult) and resolved_pw_after.value == "PERSON-PW-ORIGINAL"
     assert not isinstance(resolved_tok_after, ToolResult) and resolved_tok_after.value != "PERSON-TOKEN-ORIGINAL"
 
-    # 4. Metadata update on an env-backed credential while omitting its secret field succeeds
-    # without needing Sealbox writes.
+    # 4. Metadata update on a password-manager-backed credential while omitting its secret
+    # field succeeds without needing Sealbox writes.
     writes_seen.clear()
-    monkeypatch.setenv("C26_ENV_SECRET", "ENV-SECRET-VALUE")
+    sealbox.external_items["c26-bw-item"] = "PM-SECRET-VALUE"
     credential_catalog._save_catalog_credential(
-        "c26_env_cred",
+        "c26_pm_cred",
         CatalogCredential(
-            display_name="Env Login",
-            purpose="Env credential",
+            display_name="Password Manager Login",
+            purpose="Password-manager credential",
             approval={"status": "approved", "approved_by": "user", "approved_at": format_utc_timestamp(BASE_NOW)},
             fields={
                 "username": CatalogCredentialField(
                     kind="username",
                     visibility="metadata_visible",
                     value_source="user_input",
-                    value="env-old",
+                    value="pm-old",
                 ),
                 "token": CatalogCredentialField(
                     kind="token",
                     visibility="secret",
                     value_source="existing_source",
-                    resolution_order=[CatalogSourceRef(source="env", env_var="C26_ENV_SECRET")],
+                    resolution_order=[CatalogSourceRef(source="bitwarden", item_id="c26-bw-item", field_ref="password")],
                 ),
             },
         ),
         scope=alice_scope,
     )
-    env_meta = execute_credential_catalog_action(
+    pm_meta = execute_credential_catalog_action(
         ValidatedAction(
             provider="credential_catalog",
             action="credential.collect",
             params={
                 "request": {
-                    "credential_key": "c26_env_cred",
-                    "display_name": "Env Login",
-                    "purpose": "Update env username",
+                    "credential_key": "c26_pm_cred",
+                    "display_name": "Password Manager Login",
+                    "purpose": "Update username",
                     "fields": [
                         {
                             "name": "username",
                             "kind": "username",
                             "visibility": "metadata_visible",
                             "value_source": "agent_supplied_metadata",
-                            "value": "env-new",
+                            "value": "pm-new",
                         }
                     ],
                 }
@@ -4201,11 +4211,11 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
         ),
         ctx,
     )
-    assert env_meta.status == "success", env_meta.error
+    assert pm_meta.status == "success", pm_meta.error
     assert writes_seen == []
-    assert load_catalog(scope=alice_scope).credentials["c26_env_cred"].fields["username"].value == "env-new"
-    resolved_env = resolve_secret_field("c26_env_cred", "token", scope=alice_scope)
-    assert not isinstance(resolved_env, ToolResult) and resolved_env.value == "ENV-SECRET-VALUE"
+    assert load_catalog(scope=alice_scope).credentials["c26_pm_cred"].fields["username"].value == "pm-new"
+    resolved_pm = resolve_secret_field("c26_pm_cred", "token", scope=alice_scope)
+    assert not isinstance(resolved_pm, ToolResult) and resolved_pm.value == "PM-SECRET-VALUE"
 
     # 5. Critic's test_e: adding a new field to an agent-created credential is still refused
     # (adding a field always needs the secure form).
@@ -4550,20 +4560,21 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
     assert sealbox_sets() == []
     assert load_catalog(scope=alice_scope).credentials["gh_alias"].model_dump() == old_row.model_dump()
 
-    # An env-backed key registered by an agent is first-registration only: it can never be rotated.
-    monkeypatch.setenv("C28_FIRST_ENV_TOKEN", "ENV-VALUE")
-    first_env = act(
+    # A password-manager key registered by an agent is first-registration only: it can never be rotated.
+    sealbox.external_items["c28-bw-item"] = "PM-VALUE"
+    first_pm = act(
         "credential.register_existing_source",
-        {"credential_key": "c28_env", "field_name": "token", "env_var": "C28_FIRST_ENV_TOKEN"},
+        {"credential_key": "c28_pm", "field_name": "token", "source": "bitwarden", "item_id": "c28-bw-item",
+         "field_ref": "password"},
     )
-    assert first_env.status == "success", first_env.error
-    env_rotate = act(
+    assert first_pm.status == "success", first_pm.error
+    pm_rotate = act(
         "credential.collect",
-        {"request": {"credential_key": "c28_env", "display_name": "c28_env", "purpose": "rotate",
+        {"request": {"credential_key": "c28_pm", "display_name": "c28_pm", "purpose": "rotate",
                      "store_target": "sealbox", "fields": [generated_token]}},
     )
-    assert env_rotate.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
-    assert resolve_secret_field("c28_env", "token", scope=alice_scope).value == "ENV-VALUE"
+    assert pm_rotate.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
+    assert resolve_secret_field("c28_pm", "token", scope=alice_scope).value == "PM-VALUE"
     assert sealbox_sets() == []
 
     # --- C29: the critic's two-secret rotation with the kinds redeclared. Refused before any write.
