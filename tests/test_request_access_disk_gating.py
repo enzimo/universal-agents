@@ -536,14 +536,15 @@ def test_c01_lead_delegable_parent_grant_no_disk_oracle(
         assert sim.stat_calls == []
         assert len(set(auto_replies)) == 1
 
-        # When person ADMIN DOES hold data/reports, can_read_folder returns True via automatic hand-on with 0 disk stats and 0 stored grants.
+        # When person ADMIN DOES hold data/reports, can_read_folder returns True via automatic hand-on with 0 disk stats
+        # and 0 stored grants: like the real read (F6), it checks only the hand-on's folder, here a data folder's root.
         grants_before = len(service.store.list_team(TEAM))
         sim.stat_calls.clear()
         assert service.can_read_folder(agent=worker, person=ADMIN, folder_id="data/reports", task_id=worker.work_id) is True
         assert sim.stat_calls == []
         assert len(service.store.list_team(TEAM)) == grants_before
 
-        # Transient disk EIO does not change can_read_folder eligibility (disk='never' in _preview_task_hand_on).
+        # A failing disk does not change it either: a data folder's root is not checked on disk.
         def _raise_eio(_name: str, _dir_fd: int) -> None:
             raise OSError(errno.EIO, "Input/output error")
 
@@ -1060,5 +1061,244 @@ def test_check_folder_target_error_classification(
         with pytest.raises(ProposalRefused) as eio_prop_exc:
             compiler.compile(file_prop, person=ADMIN, task_id="work-cls")
         assert not isinstance(eio_prop_exc.value, ProposalFolderTargetRefused)
+    finally:
+        source.close()
+
+
+def _folder_grant(
+    service: Any,
+    subject: SubjectRefV1,
+    folder_id: str,
+    *,
+    kind: GrantKind = GrantKind.ACCESS,
+    for_person_id: str | None = None,
+    automatic_hand_on: bool = False,
+    task_id: str | None = None,
+) -> GrantV1:
+    """An administrator's READ grant (or block) on ``folder_id``: lasting, or for ``task_id`` only.
+
+    ``automatic_hand_on`` lets the team lead hand it on without asking.
+    """
+
+    extra: dict[str, Any] = (
+        {"delegation_depth": 1, "delegation_mode": DelegationMode.AUTOMATIC} if automatic_hand_on else {}
+    )
+    if task_id is not None:
+        extra |= {"lifetime": GrantLifetime.TASK, "task_id": task_id}
+    return service.grant_by_person(
+        ADMIN,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            kind=kind,
+            subject=subject,
+            target=TargetRefV1(kind=TargetKind.FOLDER, id=folder_id),
+            level=AccessLevel.READ,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
+            for_person_id=for_person_id,
+            created_at_utc=service.clock(),
+            **({"lifetime": GrantLifetime.UNTIL_REVOKED} | extra),
+        ),
+    )
+
+
+def _submit_replies(
+    requests: Any, worker: AgentPrincipal, person: PersonPrincipal, probes: tuple[str, ...], label: str
+) -> list[tuple[bool, tuple[str, ...], str]]:
+    """Each probe's reply, normalized so only what could depend on the disk is compared."""
+
+    replies = []
+    for idx, probe in enumerate(probes):
+        outcome = requests.submit(
+            requester=worker,
+            person=person,
+            target=TargetRefV1(kind=TargetKind.FOLDER, id=probe),
+            level=AccessLevel.READ,
+            reason="need report",
+            task_id=f"t-{label}-{idx}",
+        )
+        assert outcome.request is not None
+        replies.append(
+            (
+                outcome.waiting,
+                outcome.request.grant_ids,
+                _normalize_waiting_message(outcome.message, outcome.request.request_id, probe),
+            )
+        )
+    return replies
+
+
+def _worker_active_grants(service: Any, worker: AgentPrincipal) -> list[GrantV1]:
+    return [
+        grant
+        for grant in service.store.list_team(TEAM)
+        if grant.subject == worker.type_subject() and grant.status is GrantStatus.ACTIVE
+    ]
+
+
+def test_f1_lead_blocked_inside_its_folder_hands_down_nothing_that_depends_on_the_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1 (GEN-1): the worker cannot read data/reports because TeamLead is blocked inside it.
+
+    TeamLead's automatic grant still covers each file, but an automatic
+    hand-down would be active at once and would need the disk check, so every
+    request goes to a person with the same reply and no disk access.
+    """
+
+    layout, storage, _reports = _setup_instance(tmp_path)
+    sim = SimulatedFS(case_insensitive=True, unicode_normalizing=True)
+    install_simulated_fs(monkeypatch, sim, patch_safe_open=True)
+    source = _gateway_source(layout, storage)
+    try:
+        requests = source.requests()
+        service = requests.service
+        lead = AgentPrincipal("lead-f1", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-f1")
+        worker = AgentPrincipal("w-f1", "WebResearchAgent", AGENT_ROLE_WORKER, TEAM, work_id="work-f1")
+        _folder_grant(service, lead.type_subject(), "data/reports", automatic_hand_on=True)
+        _folder_grant(service, lead.type_subject(), "data/reports/sub", kind=GrantKind.BLOCK)
+        assert service.can_read_folder(agent=worker, person=ADMIN, folder_id="data/reports", task_id=worker.work_id) is False
+
+        sim.stat_calls.clear()
+        replies = _submit_replies(
+            requests, worker, ADMIN, ("data/reports/q1.csv", "data/reports/missing.csv", "data/reports/Q1.csv"), "f1a"
+        )
+        assert sim.stat_calls == []
+        assert len(set(replies)) == 1
+        assert replies[0][0] is True and replies[0][1] == ()
+        assert _worker_active_grants(service, worker) == []
+    finally:
+        source.close()
+
+
+def test_f1_person_with_only_exact_path_grants_gets_no_hand_down_that_depends_on_the_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1 (SEC-2): the person holds only exact paths inside data/reports, so the worker cannot read the folder.
+
+    One path became a file after its grant was made and the other is still
+    missing; both requests wait for a person with the same reply, no disk access
+    and no active grant stored without the folder check.
+    """
+
+    layout, storage, reports = _setup_instance(tmp_path)
+    source = _gateway_source(layout, storage)
+    try:
+        requests = source.requests()
+        service = requests.service
+        lead = AgentPrincipal("lead-f1b", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-f1b")
+        worker = AgentPrincipal("w-f1b", "WebResearchAgent", AGENT_ROLE_WORKER, TEAM, work_id="work-f1b")
+        _folder_grant(service, lead.type_subject(), "data/reports", automatic_hand_on=True)
+        alice = SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id)
+        _folder_grant(service, alice, "data/reports/later_file")
+        _folder_grant(service, alice, "data/reports/later_missing")
+        (reports / "later_file").write_text("x\n", encoding="utf-8")
+        sim = SimulatedFS(case_insensitive=True, unicode_normalizing=True)
+        install_simulated_fs(monkeypatch, sim, patch_safe_open=True)
+        assert service.can_read_folder(agent=worker, person=ALICE, folder_id="data/reports", task_id=worker.work_id) is False
+
+        sim.stat_calls.clear()
+        replies = _submit_replies(
+            requests, worker, ALICE, ("data/reports/later_file", "data/reports/later_missing"), "f1b"
+        )
+        assert sim.stat_calls == []
+        assert len(set(replies)) == 1
+        assert replies[0][0] is True and replies[0][1] == ()
+        assert _worker_active_grants(service, worker) == []
+    finally:
+        source.close()
+
+
+def test_f4_block_on_the_exact_target_in_a_readable_folder_is_refused_before_any_disk_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4 (EVID-1) / R4: the worker reads data/reports, so only the block order keeps the disk out.
+
+    Blocks sit on the requested paths themselves (an existing file, a missing
+    name and a case variant of an existing file); each request is refused for
+    the block with no disk access, so a disk check moved before the block check
+    fails this test.
+    """
+
+    layout, storage, _reports = _setup_instance(tmp_path)
+    source = _gateway_source(layout, storage)
+    try:
+        requests = source.requests()
+        service = requests.service
+        worker = AgentPrincipal("w-f4", "WebResearchAgent", AGENT_ROLE_WORKER, TEAM, work_id="work-f4")
+        _folder_grant(
+            service, worker.type_subject(), "data/reports", for_person_id=ADMIN.person_id, task_id=worker.work_id
+        )
+        probes = ("data/reports/q1.csv", "data/reports/missing.csv", "data/reports/Q1.csv")
+        # Made on the real (case-sensitive) disk, where Q1.csv is simply missing.
+        for probe in probes:
+            requests.block(
+                ADMIN, subject=worker.type_subject(), target=TargetRefV1(kind=TargetKind.FOLDER, id=probe), reason="r"
+            )
+        sim = SimulatedFS(case_insensitive=True, unicode_normalizing=True)
+        install_simulated_fs(monkeypatch, sim, patch_safe_open=True)
+        assert service.can_read_folder(agent=worker, person=ADMIN, folder_id="data/reports", task_id=worker.work_id) is True
+
+        sim.stat_calls.clear()
+        for idx, probe in enumerate(probes):
+            with pytest.raises(HandDownRefused) as exc_info:
+                requests.submit(
+                    requester=worker,
+                    person=ADMIN,
+                    target=TargetRefV1(kind=TargetKind.FOLDER, id=probe),
+                    level=AccessLevel.READ,
+                    reason="check",
+                    task_id=f"t-f4-{idx}",
+                )
+            assert not isinstance(exc_info.value, FolderTargetRefused)
+            assert "is blocked from" in str(exc_info.value)
+        assert sim.stat_calls == []
+    finally:
+        source.close()
+
+
+def test_f6_parent_read_check_answers_as_a_real_read_when_the_folder_became_a_file(tmp_path: Path) -> None:
+    """F6 (SEC-1): TeamLead's automatic grant on data/reports/later was made while it was missing; it became a file.
+
+    The real read refuses (the hand-on checks the folder on disk), so the
+    parent-read check says no too, and the request goes to a person exactly
+    like one under a path TeamLead holds nothing on.
+    """
+
+    layout, storage, reports = _setup_instance(tmp_path)
+    source = _gateway_source(layout, storage)
+    try:
+        requests = source.requests()
+        service = requests.service
+        lead = AgentPrincipal("lead-f6", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-f6")
+        _folder_grant(service, lead.type_subject(), "data/reports/later", automatic_hand_on=True)
+        (reports / "later").write_text("x\n", encoding="utf-8")
+
+        replies = []
+        for idx, probe in enumerate(("data/reports/later/x", "data/reports/never/x")):
+            worker = AgentPrincipal(f"w-f6-{idx}", "WebResearchAgent", AGENT_ROLE_WORKER, TEAM, work_id=f"work-f6-{idx}")
+            parent = probe.rsplit("/", 1)[0]
+            preview = service.can_read_folder(agent=worker, person=ADMIN, folder_id=parent, task_id=worker.work_id)
+            real = service.decide_folder(
+                agent=worker,
+                person=ADMIN,
+                target_id=parent,
+                is_file=False,
+                level=AccessLevel.READ,
+                task_id=worker.work_id,
+                hand_on_for_task=True,
+            )
+            assert preview is False and real.allowed is False
+            outcome = requests.submit(
+                requester=worker,
+                person=ADMIN,
+                target=TargetRefV1(kind=TargetKind.FOLDER, id=probe),
+                level=AccessLevel.READ,
+                reason="r",
+                task_id=f"t-f6-{idx}",
+            )
+            assert outcome.waiting and outcome.request is not None
+            replies.append(_normalize_waiting_message(outcome.message, outcome.request.request_id, probe))
+        assert len(set(replies)) == 1
     finally:
         source.close()

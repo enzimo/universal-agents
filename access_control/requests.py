@@ -151,6 +151,10 @@ def before_work_ids(request: AccessRequestV1) -> bool:
 
 
 REFUSED_WHEN_APPLIED = "Approved, but refused when applied"
+# Log event for an approved request closed as refused when applied (the
+# request ends; its task is told). A refusal that leaves the request waiting
+# logs access_decision_folder_target_refused or access_decision_refused.
+CLOSED_REFUSED_EVENT = "access_request_closed_refused"
 
 
 def refused_when_applied_text(request: AccessRequestV1) -> str:
@@ -574,9 +578,12 @@ class AccessRequests:
         )
         self._check(request)
         if requester.role == AGENT_ROLE_WORKER and not person_lacks:
-            # 'when_active' only checks disk when an exact already-granted folder
-            # covers the request with an AUTOMATIC grant (never probing unread paths).
-            handed = self._lead_hands_down(request, disk="always" if can_read_parent else "when_active")
+            # A worker that cannot read the folder holding a folder or file
+            # target gets only a hand-down that waits for approval (checked
+            # then); one that would be active at once goes to a person, so no
+            # reply depends on the disk. Tools have no disk check.
+            unreadable_path = target.kind in {TargetKind.FOLDER, TargetKind.FILE} and not can_read_parent
+            handed = self._lead_hands_down(request, disk="pending_only" if unreadable_path else "always")
             if handed is not None:
                 return handed
         return self._wait_for_review(request)
@@ -919,6 +926,13 @@ class AccessRequests:
         and a decision that fails stores nothing. A change applied at the
         decision does work outside the database first, so it claims the
         request instead (``_apply_with_claim``).
+
+        A decision refused when applying its folder target (a file path or a
+        misspelling) stores nothing in that transaction and is then closed as
+        refused in a second one (``_close_refused``). That one closes the
+        request only while it still waits, so a deny, withdrawal or other
+        decision stored between the two wins and this decision is refused as
+        already made.
         """
 
         if keep_hours is not None and not 1 <= keep_hours <= MAX_REQUEST_HOURS:
@@ -996,7 +1010,8 @@ class AccessRequests:
         except FolderTargetRefused as exc:
             logger.warning(
                 "An access decision was refused when applying its folder target; nothing was granted and the request "
-                "is closed. event=access_decision_folder_target_refused request_id=%s by=%s target=%s reason=%s",
+                "is closed. event=%s request_id=%s by=%s target=%s reason=%s",
+                CLOSED_REFUSED_EVENT,
                 request_id,
                 decided.reviewer.person_id,
                 target_id,
@@ -1052,13 +1067,17 @@ class AccessRequests:
 
     @staticmethod
     def _refused_outcome(request: AccessRequestV1, decided: "Decided", reason: str) -> AccessRequestV1:
-        """A decision whose target was refused when applying: closed with the reason and zero grants."""
+        """A decision whose target was refused when applying: closed with the reason, nothing granted.
+
+        ``grant_ids`` stay as the waiting request had them (a hand-down that
+        waited for this approval), so the record still links to that grant;
+        closing the request denies it (``finish_request``).
+        """
 
         return request.model_copy(
             update={
                 **decided.fields(),
                 "status": AccessRequestStatus.REFUSED,
-                "grant_ids": (),
                 "apply_error": reason[:2000],
             }
         )
@@ -1260,7 +1279,8 @@ class AccessRequests:
         except FolderTargetRefused as exc:
             logger.warning(
                 "A change decision was refused when applying its folder target; nothing was applied and the request "
-                "is closed. event=access_decision_folder_target_refused request_id=%s kind=%s by=%s reason=%s",
+                "is closed. event=%s request_id=%s kind=%s by=%s reason=%s",
+                CLOSED_REFUSED_EVENT,
                 request_id,
                 request.change.kind if request.change else "",
                 decided.reviewer.person_id,

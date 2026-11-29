@@ -115,7 +115,14 @@ class AccessDenied(PermissionError):
         self.decision = decision
 
 
-HandDownDiskCheck = Literal["always", "when_active", "never"]
+# How a hand-down treats the disk (``AccessService.hand_down``): "always" checks
+# the folder target, "never" skips it (in-memory previews), and "pending_only"
+# is for a requester that cannot read the folder holding the target
+# (``AccessRequests.submit``): no reply may then depend on the disk, so only a
+# hand-down that waits for approval is made (its target is checked when it is
+# approved) and one that would be active at once is refused, sending the
+# request to a person.
+HandDownDiskCheck = Literal["always", "pending_only", "never"]
 
 
 class HandDownRefused(PermissionError):
@@ -924,7 +931,9 @@ class AccessService:
                 task_id=task_id,
                 person_id=person_id,
             )
-        candidate = self._preview_task_hand_on(agent, person, hand_on_target, level, task_id, disk="never")
+        # Answer as the real read would (hand_on_for_task checks the folder on
+        # disk): a folder that has become a file is not readable here either.
+        candidate = self._preview_task_hand_on(agent, person, hand_on_target, level, task_id, disk="always")
         if candidate is None:
             return result, grants
         return self._evaluate_agent_folder_once(
@@ -953,8 +962,9 @@ class AccessService:
         """Shared agent-and-person folder evaluation for ``decide_folder`` and ``can_read_folder``.
 
         When ``persist_hand_on`` is ``False``, automatic task hand-on eligibility is
-        evaluated in memory with ``disk="never"`` so nothing is stored, consumed,
-        recorded, or probed on disk.
+        evaluated in memory so nothing is stored, consumed or recorded; the
+        hand-on's folder is checked on disk as ``hand_on_for_task`` would, so
+        the answer matches a real read.
         """
 
         chain = folder_chain(target_id)
@@ -1020,7 +1030,12 @@ class AccessService:
         folder_id: str,
         task_id: str | None,
     ) -> bool:
-        """Whether ``agent`` working for ``person`` can already read ``folder_id`` (no writes, no consumption, no disk)."""
+        """Whether ``agent`` working for ``person`` can already read ``folder_id`` (no writes, no consumption).
+
+        Answers as a real read would: the disk is consulted only for the team
+        lead's automatic hand-on to the worker's task, on ``folder_id`` itself,
+        which that read would check too.
+        """
 
         try:
             verdict = self._evaluate_folder(
@@ -1764,9 +1779,11 @@ class AccessService:
         The child serves the same person's work as its parent (decision D13,
         rule 8 of section 5.2), so a worker never gets from a hand-down what
         another person authorized. ``disk`` controls on-disk folder validation:
-        ``"always"`` checks every hand-down, ``"when_active"`` checks only when
-        the resulting grant is ``ACTIVE`` (so a ``PENDING`` hand-down skips
-        probing until ``approve_pending``), and ``"never"`` skips disk checks.
+        ``"always"`` checks every hand-down; ``"pending_only"`` never touches
+        the disk and makes only a ``PENDING`` hand-down (its target is checked
+        when it is approved), refusing one that would be ``ACTIVE`` at once,
+        because storing active access unchecked could grant a file path; and
+        ``"never"`` skips disk checks.
         """
 
         stored = self._prepare_hand_down(
@@ -1829,7 +1846,14 @@ class AccessService:
             grantor, spec.model_copy(update={"for_person_id": person_id}), grants, parents
         )
         status = GrantStatus.PENDING if parent.delegation_mode is DelegationMode.ASK_OWNER else GrantStatus.ACTIVE
-        if disk == "always" or (disk == "when_active" and status is GrantStatus.ACTIVE):
+        if disk == "pending_only" and status is GrantStatus.ACTIVE:
+            # The requester cannot read the folder holding the target, so its
+            # reply must not depend on the disk, and active access is never
+            # stored without the folder check: a person decides instead.
+            raise HandDownRefused(
+                "The requester cannot read the folder holding this path, so a person checks and decides it."
+            )
+        if disk == "always":
             self.check_folder_target(spec.target, for_block=False)
         child = spec.model_copy(
             update={

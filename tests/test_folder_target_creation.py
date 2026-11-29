@@ -380,7 +380,7 @@ def test_request_access_refuses_existing_file_and_apply_time_rollback(
         # F8: logged at WARNING with a folder-target event, never at ERROR as access_decision_failed.
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert any("event=access_decision_folder_target_refused" in r.getMessage() and req_id in r.getMessage() for r in warnings)
+        assert any("event=access_request_closed_refused" in r.getMessage() and req_id in r.getMessage() for r in warnings)
         assert errors == []
         assert "event=access_decision_failed" not in caplog.text
         # Nothing stored; request closes as REFUSED (F9).

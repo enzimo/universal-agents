@@ -216,7 +216,8 @@ operator).
   goes to review unchanged and the same check runs when it is applied. A
   request refused when applied comes back with status `refused` and a reason
   (for example, that the path is a file): nothing was granted, so ask again
-  only with the corrected target the reason names. Blocks on file paths and
+  only with the corrected target the reason names; in an access workflow it
+  holds its step open until the corrected request succeeds. Blocks on file paths and
   `/share` single-file shares remain allowed.
 
 ## Platform changes

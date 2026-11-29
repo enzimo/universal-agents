@@ -161,13 +161,35 @@ def _outcome(request: AccessRequestV1) -> str:
         return OUTCOME_WITHDRAWN
     if request.status is AccessRequestStatus.REFUSED:
         # Approved, then refused when applied: nothing was granted, and the
-        # step stays open so the agent can ask again with a corrected target.
+        # step stays open so the agent can ask again with a corrected target
+        # (a later successful request replaces it: _replaced_refusals).
         return OUTCOME_APPLY_FAILED
     if request.kind is AccessRequestKind.CHANGE:
         if request.apply_error:
             return OUTCOME_APPLY_FAILED
         return OUTCOME_APPLIED if request.applied_at_utc is not None else OUTCOME_APPROVED
     return OUTCOME_APPROVED
+
+
+def _replaced_refusals(requests: list[tuple[str, str | None, str]]) -> frozenset[str]:
+    """Ids of a step's requests refused when applied that a later successful request replaced.
+
+    ``requests`` are (request id, status value or None, outcome) in the step's
+    order. A refused request granted nothing (applying it stored no effect),
+    so once a request made after it in the same step succeeds (the agent's
+    corrected request), it no longer holds the step open; the page still
+    lists it with its outcome and reason. A refused request with no later
+    success still holds the step open. Changes whose apply failed are not
+    refused requests and are not replaced.
+    """
+
+    replaced: set[str] = set()
+    for index, (request_id, status, _outcome) in enumerate(requests):
+        if status != AccessRequestStatus.REFUSED.value:
+            continue
+        if any(later in SUCCESSFUL_OUTCOMES for _id, _status, later in requests[index + 1 :]):
+            replaced.add(request_id)
+    return frozenset(replaced)
 
 
 def _step_explanation(state: str, blocked: bool, outcomes: list[str], dependencies: list[str]) -> tuple[str, str]:
@@ -427,9 +449,15 @@ class AccessWorkflowService:
 
     def _require_requests_done(self, step: WorkflowStepV2) -> None:
         store = self.access_store()
-        for request_id in step.request_ids:
-            request = store.get_request(request_id)
-            outcome = _outcome(request) if request is not None else OUTCOME_UNAVAILABLE
+        stored = [(request_id, store.get_request(request_id)) for request_id in step.request_ids]
+        outcomes = [
+            (request_id, request.status.value if request else None, _outcome(request) if request else OUTCOME_UNAVAILABLE)
+            for request_id, request in stored
+        ]
+        replaced = _replaced_refusals(outcomes)
+        for (request_id, request), (_id, _status, outcome) in zip(stored, outcomes, strict=True):
+            if request_id in replaced:
+                continue
             if outcome == OUTCOME_APPROVED and request is not None and request.kind is AccessRequestKind.CHANGE:
                 raise WorkflowConflict(
                     f"The approved change {request.change.change_id if request.change else ''} is not applied yet; "
@@ -740,7 +768,10 @@ class AccessWorkflowService:
 
     def _step_evidence(self, record: AccessWorkflowV2, step: WorkflowStepV2) -> dict[str, Any]:
         requests = [self.request_view(record, request_id) for request_id in step.request_ids]
-        outcomes = [item["outcome"] for item in requests]
+        replaced = _replaced_refusals([(i["request_id"], i.get("status"), i["outcome"]) for i in requests])
+        # A refused request a later successful one replaced is listed, but no
+        # longer counts toward the step's explanation and status.
+        outcomes = [item["outcome"] for item in requests if item["request_id"] not in replaced]
         dependencies = record.incomplete_dependencies(step)
         blocked = step.blocked_by_person or OUTCOME_DENIED in outcomes
         code, explanation = setup_explanation(step) or _step_explanation(
@@ -761,7 +792,9 @@ class AccessWorkflowService:
             "request_ids": list(step.request_ids),
             "requests": requests,
             "pending_request_ids": [i["request_id"] for i in requests if i["outcome"] == OUTCOME_PENDING],
-            "unsuccessful_request_ids": [i["request_id"] for i in requests if i["outcome"] not in unsuccessful],
+            "unsuccessful_request_ids": [
+                i["request_id"] for i in requests if i["outcome"] not in unsuccessful and i["request_id"] not in replaced
+            ],
             "reason_code": code,
             "explanation": explanation,
             "updated_at_utc": step.updated_at_utc.isoformat(),

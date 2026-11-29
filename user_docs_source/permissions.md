@@ -603,13 +603,17 @@ disk. `request_access` and `propose_access_change` refuse a file path or a
 misspelling at once only when the agent asking can already read the folder that
 holds the path. Otherwise the request goes to a person as usual, whether or not
 the path exists, so an agent cannot use requests to find out which files exist
-in a folder it cannot read. The same checks run when an approval is applied: if
+in a folder it cannot read. For the same reason, TeamLead hands folder access
+on to a worker without asking only when the worker can already read the folder
+that holds the path; otherwise a person decides, even where TeamLead could
+normally hand it on. The same checks run when an approval is applied: if
 the path turns out to be a file or misspelled, nothing is granted, the request
 closes as refused with the reason, the Inbox shows **Approved, not applied**
 with that reason, and the waiting agent is told so it can ask again with the
-corrected path. If the folder cannot be checked at that moment (for example, a
-data folder on a network drive that is offline), the request keeps waiting
-instead.
+corrected path. In an access workflow, the refused request holds its step open
+until the corrected request succeeds. If the folder cannot be checked at that
+moment (for example, a data folder on a network drive that is offline), the
+request keeps waiting instead.
 
 **Standard access.** Every agent and every person holds `write` on `team/` and
 `agents/` without a grant. An agent may also use the folder of the person its

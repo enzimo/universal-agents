@@ -495,6 +495,39 @@ def test_a_request_refused_when_applied_leaves_its_step_open_for_a_corrected_req
     assert entry["status"] == "refused" and entry["message"].startswith(f"{REFUSED_WHEN_APPLIED}: {reason}")
     assert not workflow(lead, flow["workflow_id"]).step("specialist").blocked_by_person
 
+    # While the corrected request waits, the refused one still holds the step open.
+    held = progress(lead, flow["workflow_id"], "specialist", "complete", "Created and checked")
+    assert f"Request {first.request_id} is apply_failed" in held["reason"]
+
+    # F3: once the corrected request is approved and applied, the refused one (which granted
+    # nothing) no longer holds the step open, and the page says so while still listing it.
+    people_side(lead).decide(second.request_id, OWNER, AccessReviewChoice.APPROVE)
+    store.claim_change(second.request_id, at=second.created_at_utc)
+    done = progress(lead, flow["workflow_id"], "specialist", "complete", "Created and checked")
+    assert [step["state"] for step in done["steps"] if step["step_id"] == "specialist"] == ["complete"]
+    view = run_tool(lead, tools.get_access_workflow, flow["workflow_id"])
+    [step] = [item for item in view["steps_now"] if item["step_id"] == "specialist"]
+    assert [item["outcome"] for item in step["requests"]] == ["apply_failed", "applied"]
+    assert step["requests"][0]["apply_error"] == reason
+    assert step["status"] != "A request needs attention; check each request's outcome"
+
+
+def test_a_refused_request_still_holds_its_step_open_when_an_earlier_request_succeeded(lead) -> None:
+    """F3: only a request made after the refused one replaces it."""
+
+    flow = publish(lead)
+    progress(lead, flow["workflow_id"], "account", "complete", "Linked")
+    progress(lead, flow["workflow_id"], "specialist", "running")
+    first = ask_change(lead, SPECIALISTS, "first")
+    people_side(lead).decide(first.request_id, OWNER, AccessReviewChoice.APPROVE)
+    store = access_runtime.runtime_requests(lead).service.store
+    store.claim_change(first.request_id, at=first.created_at_utc)
+    second = ask_change(lead, SPECIALISTS, "second")
+    _refuse_when_applied(lead, second.request_id, "Folder grants only open folders: 'x' is a file.")
+
+    held = progress(lead, flow["workflow_id"], "specialist", "complete", "Created and checked")
+    assert f"Request {second.request_id} is apply_failed" in held["reason"]
+
 
 def test_a_folder_request_refused_when_applied_shows_its_reason_off_the_steps(lead) -> None:
     flow = publish(lead)

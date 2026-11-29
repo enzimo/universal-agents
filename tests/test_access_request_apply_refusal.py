@@ -43,6 +43,7 @@ from access_control.proposals import (
 from access_control.operator_commands import describe_request
 from access_control.requests import (
     DECISION_NOT_SAVED,
+    CLOSED_REFUSED_EVENT,
     REFUSED_WHEN_APPLIED,
     AccessRequests,
     DecisionRecoveryPending,
@@ -277,13 +278,13 @@ def test_r3_regular_request_file_target_refused_at_apply_closes_and_queues_resol
         with pytest.raises(HandDownRefused, match="already refused"):
             requests.decide(req_id, ADMIN, AccessReviewChoice.APPROVE)
 
-        # Logged at WARNING with folder-target event, never at ERROR.
+        # Logged at WARNING with the closing event (F9: not the still-waiting one), never at ERROR.
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert any(
-            "event=access_decision_folder_target_refused" in r.getMessage() and req_id in r.getMessage()
-            for r in warnings
+            f"event={CLOSED_REFUSED_EVENT}" in r.getMessage() and req_id in r.getMessage() for r in warnings
         )
+        assert "event=access_decision_folder_target_refused" not in caplog.text
         assert errors == []
         assert "event=access_decision_failed" not in caplog.text
     finally:
@@ -336,7 +337,10 @@ def test_r3_pending_hand_down_file_target_refused_at_apply_denies_pending_grant(
         finished = requests.decide(outcome.request.request_id, ADMIN, AccessReviewChoice.APPROVE)
         assert finished.status is AccessRequestStatus.REFUSED
         assert "Grant the folder 'data/reports' instead." in finished.apply_error
-        assert finished.grant_ids == ()
+        # F11: the refused request still links to the hand-down that waited for this approval.
+        assert finished.grant_ids == (pending_id,)
+        stored_refused = service.store.get_request(outcome.request.request_id)
+        assert stored_refused is not None and stored_refused.grant_ids == (pending_id,)
 
         # Pending hand-down is denied; only the original lead parent grant remains active.
         after = service.store.get(pending_id)
