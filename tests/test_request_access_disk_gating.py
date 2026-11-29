@@ -397,10 +397,10 @@ def test_r1_propose_access_change_unreadable_parent_hides_existence_and_spelling
             block_shapes.append(reason)
         assert sim.stat_calls == []
         assert block_shapes[0] == block_shapes[1]
-        # At apply time, ProposalApplier enforces exact spelling on the block item and stores nothing.
-        with pytest.raises(HandDownRefused) as apply_block_exc:
-            source.requests().decide(misspelled_block_req_id, ADMIN, AccessReviewChoice.APPROVE_ALL)
-        assert "data/reports/q1.csv" in str(apply_block_exc.value)
+        # At apply time, ProposalApplier enforces exact spelling on the block item, closes as REFUSED, and stores nothing.
+        finished_block = source.requests().decide(misspelled_block_req_id, ADMIN, AccessReviewChoice.APPROVE_ALL)
+        assert finished_block.status is AccessRequestStatus.REFUSED
+        assert "data/reports/q1.csv" in finished_block.apply_error
         assert not source.requests().service.store.list_team(TEAM)
 
         # Case B: TeamLead holds team-wide READ on data/reports, but task person (ALICE) lacks READ -> still 0 stats & identical replies.

@@ -46,7 +46,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Callable, Protocol
 
-from access_control.decisions import AccessService, HandDownBlockedInside, HandDownDiskCheck, HandDownRefused
+from access_control.decisions import (
+    AccessService,
+    FolderTargetRefused,
+    HandDownBlockedInside,
+    HandDownDiskCheck,
+    HandDownRefused,
+)
 from access_control.folders import FOLDER_ROOT_USERS, parent_folder_for_read_check
 from access_control.entities import (
     AGENT_ROLE_TEAM_LEAD,
@@ -552,6 +558,8 @@ class AccessRequests:
         )
         self._check(request)
         if requester.role == AGENT_ROLE_WORKER and not person_lacks:
+            # 'when_active' only checks disk when an exact already-granted folder
+            # covers the request with an AUTOMATIC grant (never probing unread paths).
             handed = self._lead_hands_down(request, disk="always" if can_read_parent else "when_active")
             if handed is not None:
                 return handed
@@ -969,6 +977,16 @@ class AccessRequests:
             raise HandDownRefused(DECIDING_NOW) from exc
         except AccessStoreConflict as exc:
             raise HandDownRefused(str(exc)) from exc
+        except FolderTargetRefused as exc:
+            logger.warning(
+                "An access decision was refused when applying its folder target; nothing was granted and the request "
+                "is closed. event=access_decision_folder_target_refused request_id=%s by=%s target=%s reason=%s",
+                request_id,
+                decided.reviewer.person_id,
+                target_id,
+                exc,
+            )
+            return self._close_refused(request_id, decided, str(exc))
         except HandDownRefused as exc:
             event = (
                 "access_decision_folder_target_refused"
@@ -1015,6 +1033,75 @@ class AccessRequests:
         )
         if store_unavailable(error):
             raise HandDownRefused(DECISION_NOT_SAVED) from error
+
+    @staticmethod
+    def _refused_outcome(request: AccessRequestV1, decided: "Decided", reason: str) -> AccessRequestV1:
+        """A decision whose target was refused when applying: closed with the reason and zero grants."""
+
+        return request.model_copy(
+            update={
+                **decided.fields(),
+                "status": AccessRequestStatus.REFUSED,
+                "grant_ids": (),
+                "apply_error": reason[:2000],
+            }
+        )
+
+    def _close_refused(
+        self,
+        request_id: str,
+        decided: "Decided",
+        reason: str,
+        *,
+        request: AccessRequestV1 | None = None,
+        claim: DecisionClaim | None = None,
+    ) -> AccessRequestV1:
+        """Close a waiting request as REFUSED with zero stored grants and the apply-time reason."""
+
+        if claim is not None:
+            assert request is not None
+            return self._close_refused_with_claim(request, decided, reason, claim)
+        try:
+            with self.service.store.decision_transaction(request_id, at=decided.at) as waiting:
+                refused = self._refused_outcome(waiting, decided, reason)
+                finished = self.service.store.finish_request(refused)
+            return finished
+        except DecisionInProgress as exc:
+            raise HandDownRefused(DECIDING_NOW) from exc
+        except AccessStoreConflict as exc:
+            raise HandDownRefused(str(exc)) from exc
+        except Exception as exc:
+            stored = None
+            if store_unavailable(exc):
+                stored = self.outcome_stored_despite(exc, request_id, decided.reviewer, decided.at)
+            if stored is None:
+                self._not_saved(exc, request_id, decided.reviewer)
+                raise
+            return stored
+
+    def _close_refused_with_claim(
+        self,
+        request: AccessRequestV1,
+        decided: "Decided",
+        reason: str,
+        claim: DecisionClaim,
+    ) -> AccessRequestV1:
+        """Close a claimed change request as REFUSED; release the claim if storing fails."""
+
+        refused = self._refused_outcome(request, decided, reason)
+        try:
+            return self.service.store.finish_request(refused, claim_id=claim.claim_id)
+        except BaseException as exc:
+            if isinstance(exc, Exception) and store_unavailable(exc):
+                stored = self.outcome_stored_despite(exc, request.request_id, decided.reviewer, decided.at)
+                if stored is not None:
+                    return stored
+            self._release(claim, decided.reviewer, exc)
+            if isinstance(exc, AccessStoreConflict):
+                raise HandDownRefused(str(exc)) from exc
+            if isinstance(exc, Exception) and not isinstance(exc, HandDownRefused):
+                self._not_saved(exc, request.request_id, decided.reviewer)
+            raise
 
     def _outcome(self, request: AccessRequestV1, decided: "Decided") -> AccessRequestV1:
         """The decided request; an approved access request's grants are stored on the way."""
@@ -1154,6 +1241,16 @@ class AccessRequests:
             # Its durable recovery record must establish what committed before
             # files are removed or a new decision takes over.
             raise
+        except FolderTargetRefused as exc:
+            logger.warning(
+                "A change decision was refused when applying its folder target; nothing was applied and the request "
+                "is closed. event=access_decision_folder_target_refused request_id=%s kind=%s by=%s reason=%s",
+                request_id,
+                request.change.kind if request.change else "",
+                decided.reviewer.person_id,
+                exc,
+            )
+            return self._close_refused(request_id, decided, str(exc), request=request, claim=claim)
         except BaseException as exc:
             self._release(claim, decided.reviewer, exc)
             if isinstance(exc, AccessStoreConflict):
@@ -1227,7 +1324,8 @@ class AccessRequests:
             raise DecisionOutcomeUnknown(DECISION_UNCONFIRMED) from exc
         if (
             stored is None
-            or stored.status not in {AccessRequestStatus.GRANTED, AccessRequestStatus.DENIED}
+            or stored.status
+            not in {AccessRequestStatus.GRANTED, AccessRequestStatus.DENIED, AccessRequestStatus.REFUSED}
             or stored.decided_by != SubjectRefV1(kind=SubjectKind.USER, id=reviewer.person_id)
             or stored.decided_at_utc != decided_at
         ):
@@ -1267,6 +1365,7 @@ class AccessRequests:
         *,
         require_record: bool = False,
         skip_live_claim: bool | None = None,
+        release_claim: bool = True,
     ) -> AccessRequestV1 | None:
         """Check the outcome and claim without a takeover racing the local cleanup."""
 
@@ -1276,6 +1375,7 @@ class AccessRequests:
                 require_record=require_record,
                 skip_live_claim=skip_live_claim,
                 now=self.service.clock(),
+                release_claim=release_claim,
             ) as state:
                 if state is None:
                     return None

@@ -96,7 +96,7 @@ from access_control.tool_removals import (
     tool_removal_rows,
     with_tool_removal_baselines,
 )
-from access_control.decisions import AccessService, HandDownRefused
+from access_control.decisions import AccessService, FolderTargetRefused, HandDownRefused
 from access_control.entities import PersonPrincipal, agent_type_id
 from access_control.folders import (
     FOLDER_ROOT_DATA,
@@ -1151,6 +1151,8 @@ class ProposalApplier:
         person = self.person(request.person_id) if request.person_id else None
         try:
             compiled = self.compiler(requests).compile(proposal, person=person, task_id=request.work_id)
+        except ProposalFolderTargetRefused as exc:
+            raise FolderTargetRefused(str(exc)) from exc
         except ProposalRefused as exc:
             raise HandDownRefused(f"The proposal no longer applies: {exc}") from exc
         applied = self._apply_items(requests, request, reviewer, finished, compiled, claim)
@@ -1347,11 +1349,14 @@ class ProposalApplier:
             # Require the recovery row to still exist so a stalled claim whose
             # recovery row was already reconciled by maintenance never replays
             # undo, while allowing cleanup while this decision's own claim is live.
+            # Keep the claim when closing a confirmed FolderTargetRefused so
+            # _apply_with_claim can store REFUSED atomically without a race.
             stored = requests.reconcile_decision(
                 recovery,
                 lambda latest, current, elsewhere: self.recover(requests, latest, current, elsewhere),
                 require_record=True,
                 skip_live_claim=False,
+                release_claim=not isinstance(exc, FolderTargetRefused),
             )
             if stored is not None:
                 return stored
@@ -1363,6 +1368,8 @@ class ProposalApplier:
                 type(exc).__name__,
                 exc,
             )
+            if isinstance(exc, FolderTargetRefused):
+                raise
             if isinstance(exc, _APPLY_REFUSALS):
                 raise HandDownRefused(f"The proposal could not be applied, so nothing changed: {exc}") from exc
             raise
@@ -1683,7 +1690,10 @@ class ProposalApplier:
             if requests.service.may_give(reviewer, grant.target, AccessLevel.READ, task_id=None):
                 return None
             return f"You cannot restrict {grant.target.id}: it is beyond your own authority."
-        return requests.service.grant_refusal(reviewer, grant)
+        # Disk checks run right below against effective FolderRoots (including
+        # newly proposed data folders) in _check_stored_folder_targets so confirmed
+        # target defects raise FolderTargetRefused instead of plain HandDownRefused.
+        return requests.service.grant_authority_refusal(reviewer, grant)
 
     def _base(
         self, request: AccessRequestV1, reviewer: PersonPrincipal, now: datetime, **fields: Any
@@ -1781,9 +1791,15 @@ class ProposalApplier:
         roots = roots_with_data_folders(provider(), folders)
         for grant in folder_grants:
             try:
-                check_folder_target(roots, grant.target.id, for_block=grant.kind is GrantKind.BLOCK)
-            except (PathSpellingError, FolderGrantOnFileError, FolderIdError) as exc:
+                check_folder_target(
+                    roots,
+                    grant.target.id,
+                    for_block=grant.kind is GrantKind.BLOCK or grant.target.kind is TargetKind.FILE,
+                )
+            except PathSpellingUnverifiableError as exc:
                 raise HandDownRefused(str(exc)) from exc
+            except (PathSpellingError, FolderGrantOnFileError, FolderIdError) as exc:
+                raise FolderTargetRefused(str(exc)) from exc
 
     def _folders(
         self, reviewer: PersonPrincipal, now: datetime, proposal: AccessProposalV1
