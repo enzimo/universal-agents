@@ -993,7 +993,9 @@ Five repairs keep work from getting stuck in the first place:
   a run another step is working on, or saved in the last 30 seconds, to the
   next pass, so its warnings (`event=tool_setup_run_recovered`) name only
   real lost wake-ups. An agent that drains for another message contract does
-  this too, as it resumes its decided access waits: these are tasks it
+  this too, as it resumes its decided access waits and due timed waits
+  (`timed_wait_runtime.resume_due_timed_waits`; once a pool worker winds down,
+  its wind-down loop resumes timed waits instead): these are tasks it
   already holds, the recovery takes over nothing and starts no agent, and a
   resumed task already ran, so even a draining pool worker starts it.
 - A task that ends with delegated work still running stops it
@@ -1039,12 +1041,22 @@ the worker winds down (`custom_agents/lease_loss_wind_down.py`):
    manager escalation, an access workflow's unfinished steps) with its own
    status, `held_back`, so such a task is
    handed back, and the next worker is not told the held-back answer was sent.
-3. It keeps tasks that already started and now wait on a person or subtask,
-   because replies are addressed to this worker's id. They may finish until
-   `agent.schedule_workers.lease_loss_wait_timeout_seconds` (default 30 minutes)
-   after the lease was lost; then they fail with an explanation to the requester,
-   their pending subtasks are asked to stop, and an access request they were
-   waiting on is withdrawn so the reviewer is not left with an open item.
+3. It keeps tasks that already started and now wait on a person or a subtask,
+   because their replies live on this worker, and timed waits whose `resume_at`
+   falls before the deadline, because their paused turns live here and can
+   resume and finish. They may finish until
+   `agent.schedule_workers.lease_loss_wait_timeout_seconds` (default 30
+   minutes) after the wind-down started. Only the wind-down loop resumes due
+   timed waits meanwhile: after a lost lease the scheduler loop has stopped, and
+   during a contract drain the scheduler pass skips them while the agent winds
+   down (`scheduled_runtime._resume_due_timed_waits_step`), so no resume lands
+   between a poll's snapshot and the step that fails what remains. Then they fail with an
+   explanation to the requester, their pending subtasks are asked to stop, and
+   an access request they were waiting on is withdrawn so the reviewer is not
+   left with an open item. A timed wait whose `resume_at` falls after that
+   deadline (and that does not already hold an answer) fails immediately with a
+   message to the requester, clears its wait record, and asks pending subtasks
+   to stop instead of holding the worker open until the timeout.
 4. It exits once it holds no unfinished task. Until then it keeps refreshing its own
    status row and its record says it takes no work, so a starting worker of the same
    type does not adopt its tasks (adoption is decided by launch records).
@@ -1157,7 +1169,10 @@ delivered (a crashed process loses nothing either way). So:
   noted files' write-ahead logs. One flush of a WAL file makes every commit in
   it durable, whichever connection wrote it, so a power loss leaves the state
   the agent had when it last sent something: what a crash at that moment
-  leaves, which recovery already handles. One flush runs at a time, on a
+  leaves, which recovery already handles. The one exception is a pause whose
+  every interrupt waits locally (an access request, a setup run or a timed
+  wait): it sends nothing, so the pause function flushes once after `WAITING`
+  is saved (see "Timed waits" below). One flush runs at a time, on a
   thread of its own (Strands runs synchronous tools on asyncio's shared pool),
   and a file stays noted until a flush that started after its last commit
   succeeds, so a sender arriving mid-flush waits. A failed flush stops all
@@ -1584,11 +1599,13 @@ its own (coordination plan 7.10, accepted 2026-10-30).
 - **Memory reviews after a turn.** The review the team lead sends right after
   a person's turn used to carry the turn's signed context, which names the
   person's request; that request has usually ended, so its memory changes
-  would be refused as `request_closed`. The manager signs it instead as work
-  of the person's own stale-conversation review schedule, which reviews the
-  same queued jobs (`task_context_runtime.sign_memory_review`): it counts as
-  one of the person's scheduled jobs. Without that schedule, for a disabled
-  or removed person, or without the scheduler's key, nothing is sent
+  would be refused as `request_closed`. The manager instead attaches the
+  scheduler-signed standing run permit from the person's own stale-conversation
+  review schedule (`task_context_runtime.sign_memory_review`), wrapped in a
+  `ScheduleRunIdentityV1` with a fresh `schedule_run_<hex>` request id: it
+  counts as one of the person's scheduled jobs without holding any signing key
+  in the lead. Without that schedule, for a disabled or removed person, or
+  while the schedule has no usable permit yet, nothing is sent
   (`event=memory_review_not_signed`) and the job waits for the schedule's
   next run.
 - **Refusal names.** The names are shared, in
@@ -1766,7 +1783,10 @@ or publish after it. The final status write still marks this agent exiting
 after delivery callbacks have settled. A turn in progress at shutdown is
 cancelled; restart recovery queues its task again if
 the agent restarts within `restart_executing_task_grace_seconds` (900 s by
-default) and otherwise fails the task and tells the requester.
+default) and otherwise fails the task and tells the requester. A running task
+that already saved a wait record (an access request, a setup run, or a timed
+wait) returns to `WAITING` instead of being re-queued or failed, because its
+pause was already durable and the pending decision or timer will resume it.
 
 A turn reads the note left for its task's next turn (an access decision, a
 delegation decision, a restart notice) and the requester's partial tool-call
@@ -1815,6 +1835,147 @@ so the worker finishes immediately and the report cannot close the original
 person's request ledger. Ordinary delegated work still answers its requester.
 The limit is fixed in code because a setting would change the team transfer's
 settings format.
+
+### Timed waits (`wait` and `long_wait`)
+
+Any agent task, including a scheduled job run, can pause itself for a fixed
+number of whole minutes and continue in the same task when the timer ends.
+The feature uses two catalog tools (`custom_tools/providers/timed_waits.py`,
+pure rules in `custom_agents/timed_waits.py`, runtime in
+`custom_agents/timed_wait_runtime.py`):
+
+- `wait(minutes, reason)` is catalog tool `fn:wait` in the standard
+  `agent_runtime` tool set at level `read`, so every role holds it without a
+  grant. Wait budgets are tracked **per task** (each delegated subtask has its
+  own budget, and child waits do not count against the parent task's budget):
+  all waits in one task share a cumulative budget bounded by
+  `agent.max_wait_minutes_without_approval` (default `20` minutes).
+- `long_wait(minutes, reason)` is its own catalog tool `fn:long_wait` outside
+  every standard tool set and starter profile at level `write`, bounded by
+  `agent.max_wait_minutes_with_approval` (default `1440` minutes / 24 hours per
+  task, hard ceiling `1440`). Agents reach it only through `find_tools` +
+  `request_access` (or lasting `SubjectKind.SCHEDULE` access on a recurring
+  job). Both limits are team-wide and `operator_only` so agents cannot raise
+  their own wait budget.
+
+Both tools pause the task with a local Strands interrupt (`timed_wait`, listed
+in `task_steering_runtime._LOCAL_WAIT_KINDS` so nothing is sent to a
+requester). Before `ProgressState.WAITING` is saved (the same order access
+requests and `tool_setup_run_runtime.stage_run` use), trusted code writes the
+budget charge (`timed_wait_started` in task history, keyed by
+`access_runtime.step_tool_call_id`) and the `timed_wait` blocker record in
+`TaskRuntimeState.human_interaction_blockers` together in **one atomic
+runtime-state write** (`task_state_transitions.record_blocker_with_history`,
+with full in-memory rollback on error), using `resume_at` UTC as the single
+source of truth. A crash around pausing can therefore neither leave a budget
+charge without its blocker nor leave a `WAITING` task without its wait record.
+Moving the task to `WAITING` releases the worker's main slot so other work can
+run while the timer ticks.
+
+Once the charge, the record and `WAITING` have committed, the pause is flushed
+to disk once. An agent process defers its SQLite flushes until it sends
+something (decision 82, `storage/sqlite_connection.py` "Flushing before
+sending"), and a pause whose every interrupt waits locally (an access request,
+a setup run or a timed wait) sends nothing to a requester, so
+`task_steering_runtime.send_interrupt_request_for_result` flushes once itself,
+through the send barrier (`custom_agents.commit_flushes.flush_local_pause_commits`),
+right after `WAITING` is saved and before the setup run's pages open or the
+scheduler is woken. A pause that also asks a requester needs no separate flush:
+the send barrier flushes before its requester message is published, so a power
+loss leaves the state the agent had at its last send, as for any other work.
+Without the flush, a power cut could roll back the pause and bring the task
+back as an interrupted running turn, re-run from the start or failed as stale
+after `restart_executing_task_grace_seconds`, although it was only waiting
+(a person may decide an access request hours later). The records of all three
+kinds live in deferred stores whose WAL files the one flush makes durable, or
+in stores that flush every commit. A failed flush is logged
+(`event=local_pause_commit_flush_failed` with agent, task and pause kinds), the
+pause stays, and the process sends nothing more, as after any failed flush.
+The resume side needs no flush: if a power cut rolls back a resume, the task is
+still `WAITING` with its overdue record and recovery resumes it again.
+
+Each `scheduled_runtime._scheduler_pass` runs `resume_due_timed_waits` (capping
+its idle sleep to the next resume time and backing off overdue unresumable
+records) through `custom_agents/paused_wait_resume.py` and
+`custom_agents/task_state_transitions.py`:
+
+- **Live paused turn**: when the paused turn is still in memory, the interrupt
+  is answered with the elapsed time and current UTC timestamp (marking the
+  record `answer_held` while it waits for a busy lane, without overwriting
+  another pending answer). When the resumed turn consumes the blocker
+  (`clear_answered_blocker_with_resume_note`), trusted code atomically removes
+  the blocker and records a past-fact `resume_note(record, now=...)` via
+  `TurnStartNotes.with_live_wait_directive` (replacing any earlier live-wait
+  note in the same turn so repeated waits keep at most one stored note, and
+  restoring the blocker unmarked if the save fails so the task stays
+  recoverable). `release_turn_start_notes` releases that note when the turn
+  records its decision; if the worker crashes after clearing the blocker or
+  before recording a decision, restart recovery delivers the note so the next
+  turn knows the wait already ended and never double-charges the budget.
+- **Restart, power loss, or takeover**: `runtime_recovery.recover_runtime_after_restart`
+  clears stale `answer_held` marks (for both same-id restarts and new-id
+  takeovers), keeps not-yet-due waits `WAITING` until `resume_at`, and resumes
+  overdue waits promptly via **one atomic write**
+  (`task_state_transitions.resume_wait_from_note`, committing the past-fact
+  resume note with real elapsed minutes and exact resume time, blocker removal,
+  `timed_wait_ended` + state-change history, `ProgressState.ACCEPTED`, and
+  front-of-queue enqueue together, with clean rollback on readiness or
+  persistence failure). If a worker holding a `WAITING` timed wait dies and no
+  worker of that type is running (such as a pool worker), TeamLead's
+  `orphaned_work_takeover.take_over_orphaned_work` starts a replacement, which
+  adopts the task transactionally via `agent_liveness` /
+  `commit_task_runtime_recovery`, stays alive via `worker_holds_work`, and
+  resumes it at `resume_at`. Once a wait has ended and the resumed turn is
+  actively executing, normal executing-task restart recovery applies: if power
+  is lost during that running turn and the worker comes back after
+  `agent.restart_executing_task_grace_seconds` (900 s by default), recovery
+  fails the task as stale and notifies the requester (operators can raise or
+  unset `restart_executing_task_grace_seconds`).
+- **Recurring schedules**: in a recurring scheduled run (verified
+  scheduler-issued task context), waits that would reach or pass the schedule's
+  next fire time are refused so the next occurrence is not skipped. After a
+  long outage past both `resume_at` and `next_fire_at`, recovery resumes the
+  waiting task first; when the scheduler claims the overdue schedule, an
+  overlapping fire coalesces into the active resumed task (or starts one
+  catch-up run if the resumed task already finished) and `next_fire_at`
+  advances past now without burst-replaying missed occurrences.
+- **Stuck-task checks & wind-down**: `custom_agents/task_wait_reasons.py`
+  treats an active timer as `WaitReason.TIMED_WAIT` (with a 5-minute grace
+  window past `resume_at`) and a held answer as `WaitReason.ANSWER_HELD`, while
+  overdue unheld waits are reported as stuck. During a wind-down (after a lost
+  launch lease, or a pool worker's contract drain; `custom_agents/lease_loss_wind_down.py`),
+  `_wait_for_resumable_tasks`
+  fails any `WAITING` timed wait whose `resume_at` falls after the deadline (or
+  within the final `WIND_DOWN_POLL_SECONDS` poll margin, since the next poll
+  would come too late to resume it, with no held answer and not yet resumed)
+  immediately on entry and on each poll
+  (`timed_wait_runtime.fail_timed_wait_outlasting_deadline`, logging
+  `event=worker_wind_down_timed_wait_outlasts_deadline`), stops pending
+  delegated subtasks, clears its blocker and paused turn, and tells the
+  requester with a dedicated early-shutdown message; it then resumes waits
+  already due. A poll that runs at or after the deadline resumes nothing and
+  fails the remaining waits with the deadline message, which names why the worker wound down. Waits due before the
+  deadline still resume and finish on the winding-down worker, held answers are
+  not failed early, and waits on people (`access_request`, `tool_setup_run`)
+  keep the full timeout. A draining team lead or startup agent does not wind
+  down: it keeps its timed waits, up to 24 hours, until they end. If failing the task raises, it counts as failed only
+  when the task is FAILED in memory or archived as FAILED; a task another agent
+  took over (`custody_loss.custody_moved`) is left to that agent with no
+  message and no subtask stop (`event=timed_wait_wind_down_custody_moved`).
+  Stopping or cancelling a waiting task removes the blocker record and drops
+  the paused turn so nothing resumes later.
+
+Rationale for a paused Strands interrupt plus a saved blocker record:
+
+- **Instead of `sleep` in shell or Python**: sleeping ties up the worker's
+  execution slot and a live sandbox process for the whole wait, requires code
+  execution access, disappears across a restart, and is invisible to status
+  summaries and stuck-task checks.
+- **Instead of creating a one-time schedule**: a one-time schedule starts a
+  separate task that loses the paused turn's conversation and tool context as
+  well as the original run's signed identity and access (including a scheduled
+  job's `SubjectKind.SCHEDULE` grants), and for a recurring job a second run
+  would collide with or be coalesced by the recurring schedule.
 
 ## Authorization and credentials
 
@@ -1941,7 +2102,49 @@ one-link regular file of bounded size, and checks the digest. A link or changed
 bytes swapped in after staging are refused (Web Chat answers "no longer
 available"), so the file delivered is the file that was checked. The Photon
 sidecar reads a path, so it gets a private 0600 copy under `state/` that is
-removed after the call.
+removed after the call. Attachment media types and inline display follow one
+shared policy (`assistant_gateway/attachment_media.py`). The Web Chat page keeps
+its own copy in `chat_attachments.mjs`; a test compares the inline image list
+and runs a shared table of sample media types (malformed, mixed-case,
+whitespace-padded and non-ASCII ones included) through both parsers and kind
+rules, so the page shows a file the way the server sends it. Outgoing
+`notify_user` validation rejects malformed `content_type` strings and rejects
+explicit `kind` values that disagree with the normalized media type (only
+`image/png`, `image/jpeg`, `image/gif`, and `image/webp` have `kind="image"`),
+so an agent cannot label SVG, HTML, or arbitrary bytes as an inline image.
+The gateway runs the same check again on every notification it receives, so a
+notification in the older format (queued during an upgrade, or sent by a worker
+still on older code) arrives without the files this check refuses; each one is
+logged as `event=outgoing_attachment_skipped` and the message text is still
+delivered. No compatibility path keeps them. The older code produced these
+refused shapes: a non-raster image (SVG, HEIC, AVIF, BMP, TIFF) labelled
+`kind: image`, which older code did for every `image/*` type; an explicit
+`application/octet-stream` on a `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp`
+file, which older code called an image by its suffix; any explicit `kind` that
+disagrees with the media type, such as `kind: document` on `image/png`, or
+`kind: audio` on a file whose suffix gives no media type (such as `.caf`); and a
+`content_type` that is not a media type, such as `png`. A `.opus` file with
+`kind: audio` is refused only when it was also sent with an explicit
+`application/octet-stream` type; without a type its suffix gives `audio/opus`.
+Every `/api/web-chat/attachments/{attachment_id}` response sends
+`Content-Security-Policy: sandbox; default-src 'none'`,
+`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
+`Cross-Origin-Resource-Policy: same-origin`, `Referrer-Policy: no-referrer`,
+and a sanitized RFC 5987 `Content-Disposition` derived from the stored
+normalized media type rather than `kind`. Only allowlisted raster images open
+with `Content-Disposition: inline`; non-XML `audio/*` and `video/*` keep their
+normalized `Content-Type` so `<audio>` and `<video>` players inside Web Chat
+play normally, while sending `Content-Disposition: attachment` so opening the
+raw attachment URL in its own tab downloads the file instead of showing a
+sandbox-blocked empty player. Every other attachment type (including
+`image/svg+xml`, `text/html`, `text/javascript`, and `text/css`) is sent with
+`Content-Disposition: attachment` and `Content-Type: application/octet-stream`
+so it cannot execute as a page, script, or stylesheet on the Web Chat origin.
+Workspace image previews (`/api/web-chat/workspace/content`) also send
+`Content-Security-Policy: sandbox; default-src 'none'` alongside `nosniff`.
+PDF previews are sent without that policy only so a PDF opened directly in its
+own tab still shows in the browser's built-in PDF viewer, which needs scripts;
+the in-page preview frame is sandboxed by the page either way.
 
 Published pages (how-tos, articles, apps and work reports from
 `publish_single_page_site`) are deliverables too, so they are written into the
@@ -2091,28 +2294,32 @@ schedules are private and a change to a system schedule needs a person. So
 trusted manager code checks every schedule before each run
 (`custom_agents/stale_schedules.py`): it deletes the own schedules of people
 removed from the team and tells owners and administrators about unused ones
-through the Inbox, once per list; the run gets counts only. So that the run's
-findings reach a person, the manager signs TeamArchitect's task for its
-escalation for the owner stored on the maintenance schedule (the first user),
-with the scheduler key; a person named in the escalation itself is ignored
+through the Inbox, once per list; the run gets counts only. So that the run's findings reach a person, the lead attaches the
+scheduler-signed `owner_permit_json` from the maintenance schedule (the first
+user) to TeamArchitect's escalation task, wrapped in a `ScheduleRunIdentityV1`
+with a fresh `schedule_run_<hex>` request id; no signing key lives in the lead,
+and any person named in the escalation itself is ignored
 (`custom_agents/task_context_runtime.py`, `sign_system_escalation`).
 
 Every scheduled run takes its owner's standing and roles at the moment it runs
 from the gateway's copy of the team's people in the access store
 (`access_control/people_directory.py`, written by the gateway whenever a person
 is added, changes role, is disabled, enabled or removed, and in full at each
-start). Why a copy: the manager signs scheduled work but cannot read the
-gateway's records; before, runs used roles saved on the schedule, so a demoted
-administrator's schedules kept administrator roles and a disabled person's kept
-running. A disabled or removed owner's schedules do not run. Roles are given
-only when the owner is vouched for: a system-managed schedule, or a context the
-gateway signed for that same person saved with the schedule. The gateway still
-keeps where to reach each maintenance schedule's owner current: at each start,
-and whenever the manager becomes available again, it sends a `refresh`, and the
-manager replaces only the stored person, chat session and that session's
-conversation under the trusted-runtime permit, keeping pause, enabled state,
-cadence and next fire time (`custom_agents/schedule_context_refresh.py`). A refresh never creates a
-schedule. Memory-review schedules are installed the
+start). Why a copy: `team_services.scheduler` signs scheduled runs and standing
+permits, and verifiers resolve live roles from that copy without reading the
+gateway's private store; before, runs used roles saved on the schedule, so a
+demoted administrator's schedules kept administrator roles and a disabled
+person's kept running. A disabled or removed owner's schedules do not run.
+Roles are given only when the schedule's `owner_vouched` mark is set (or the
+schedule is system-managed); an unvouched person's schedule runs with a signed
+no-roles marker (`unvouched_run_<hex>` / `schedule_unvouched_permit:<id>`) and
+resolves with `person_roles=()`. The gateway keeps where to reach each
+maintenance schedule's owner current: at each start, and whenever the team
+services become available again, it sends `schedules.install` with
+`mode="refresh"` (`team_services/schedules.py`), replacing only the stored
+person, delivery reference, and conversation under the trusted-runtime permit
+while keeping pause, enabled state, cadence, and next fire time. A refresh
+never creates a schedule. Memory-review schedules are installed the
 same way: once (`ensure`), then refreshed, so a gateway restart no longer
 resets an operator's pause or cadence. The core-facts audit is one team
 schedule; the personal-facts audit and stale-conversation review are one pair
@@ -2165,9 +2372,21 @@ agent's grants for this person's work) and grants each one
 read-write where both may write, read-only where they may only read, or not at
 all; the command also gets read-only skill folders, a private scratch home, and
 read-only system files. Landlock rules only add access, so a folder with a
-blocked folder below it is left out entirely and the result says so, rather
-than exposing the blocked part. Control files, databases, secrets, instance
-configuration, other people's folders, and other processes stay out of reach.
+blocked folder or file below it (or a file block naming the folder itself) is
+left out entirely and the result says so, rather than exposing the blocked
+part. Before mounting, `custom_agents/code_access.py` walks every granted
+folder from its trusted root (`workspaces/` or the registered data folder)
+with `access_control.safe_open.open_directory`: folders reached through a
+symbolic link, non-directories (code mounts are folders only), and folders the
+runtime itself cannot open are skipped with a warning and a sandbox note. As
+independent layers, `custom_tools/code_sandbox.py` (`sandbox_policy`) drops
+symlinked or instance-private task and granted-read roots while passing the
+planned link-free paths unresolved to `custom_tools/code_sandbox_exec.py`,
+which opens every Landlock rule path from `/` component by component with
+`O_NOFOLLOW` and `fstat` and refuses any symbolic link with exit 126 before
+`execvp` (closing the check-then-use race). Control files, databases, secrets,
+instance configuration, other people's folders, and other processes stay out
+of reach.
 TCP connect and listen are open only when the agent and its person hold
 internet access (`fn:internet`, operation `connect`, decision D14). It sits
 with the web research tools in the `internet` tool set, which every role
@@ -2302,62 +2521,72 @@ seen at all. In OpenShell mode the supervisor ends the local
 `openshell sandbox exec` client; whether that ends the command inside the
 sandbox has not yet been verified.
 
-Who a task works for is signed, not claimed. The gateway signs a task context
-(Ed25519) naming the person and their current team roles when it admits a
-request; the manager's scheduler signs one for each scheduled run's owner
-(`access_control/identity.py`), except runs of the runtime's own maintenance
-schedule for InternalImprovementAgent, which it signs as system work for no
-person (`custom_agents/task_context_runtime.py`). The context travels unchanged on every
-delegated task, so a later hop cannot widen it. Private keys live only in the
-gateway and manager processes; every checker holds the public keys.
+Who a task works for is proven only by a protocol 1 authority token
+(`custom_transport/protocol1/authority_tokens.py`), never claimed in message
+fields. The gateway signs a root-task token with its `gateway` host certificate
+key when it admits a person's request, guidance, or answer, naming the person
+only by their opaque `person_ref` and binding the token to the root task and
+request id (`bound_to.request_id`, lifetime capped at
+`AUTHORITY_TOKEN_MAX_SECONDS`). The token travels unchanged in
+`GatewayContext.task_context` down every delegation and reply, so a later hop
+cannot widen it. No model-running process (neither the team lead nor any
+worker) holds a signing key (decision 58).
 
-Scheduled workers claim their own due schedules from the shared database, so
-the claiming agent is not always in the manager process. An agent inside it
-(the team lead, or a worker the manager started on demand) signs the run
-itself. A worker started from team composition runs as its own process
-without the scheduler key. Why not give every worker the key: a key in every
-agent process would let any one of them sign for anyone.
+The `scheduler` role and schedule signing live in the `team-services` process
+(`team_services/scheduler.py`, holding both `team_services` and `scheduler`
+roles in its host certificate; decisions 58 and 66). `team-services` maintains
+one standing scheduler-signed protocol 1 schedule permit per active vouched
+schedule (`run_permit_json`, bound as `schedule_permit:<schedule_id>`, plus
+`owner_permit_json` as `schedule_owner_permit:<schedule_id>` for system-work
+schedules that also name a vouched administrator owner), renewed within 2 days
+of its 7-day cap and re-checked whenever the schedule's owner changes. System
+work schedules (such as `internal_improvement`) get a scheduler-signed permit
+naming `schedule_id` and no person. When a worker or the team lead claims a due
+schedule, it attaches that standing permit with a fresh `schedule_run_<hex>`
+context id in `GatewayContext.schedule_run` (`custom_agents/schedule_permits.py`)
+and starts without asking `team-services`.
 
-Instead the manager signs one permit per schedule (`SchedulePermitV1`,
-`custom_agents/schedule_permits.py`; owner's decision 2026-09-27). The team
-lead's scheduler pass, in the process that holds the key, issues a permit for
-each turned-on schedule whose owner is vouched for by the same rule as a
-locally signed run (the schedule is runtime-managed, or the context saved
-with it was signed by the gateway for that person) and is active, and a
-permit for no person for the maintenance schedule of InternalImprovementAgent.
-A permit lasts 30 days and is renewed in its last 7, and re-checked when the
-schedule's owner changes; the pass is one query, at most every 30 seconds.
-The permit is kept on the schedule row (`run_permit_json`), not in the
-schedule, and needs no schedule permit to set, like the next run time. A
-worker that claims the schedule puts the permit, with a fresh context id, the
-conversation and the start time, in the run's `GatewayContext.schedule_run`
-and starts the run without contacting the manager. Why one signature per
-schedule: asking the manager for every run of every worker puts the manager
-on the path of all scheduled work and does not scale.
+Neither a root-task token nor a permit carries roles. Every enforcement point
+— the agent access hook (`custom_agents/access_runtime.py`), the secure tool
+broker gate (`secure_tool_broker/access_gate.py`), the change ledger, the
+gateway, working requests, person model runtime, runtime context, and team
+transfer — routes through the single verifier and resolver
+(`access_control/authority_verifier.py` and `access_control/task_identity.py`,
+`resolve_task_identity`). The verifier checks the Ed25519 signature against the
+issuer's host certificate, team and installation membership, current
+revocations record, validity window (at stream storage time for queued work
+per decision 52, else arrival time), and resolves `person_ref` live through the
+team's people copy (`access_control/people_directory.py`, cached 30 seconds for
+permits), so role changes, disabled or removed owners, revoked host
+certificates, and deleted or turned-off schedules take effect promptly. Bare
+schedule permits are refused anywhere a root-task token is expected.
 
-A permit names no roles, so it cannot carry stale ones. Every check of a run
-identity (`access_control/task_identity.py`, `resolve_task_identity`: the
-access hook, the broker's gate and the schedule tools all use it) verifies
-the permit, then checks live that the schedule still exists, is turned on and
-still belongs to the permit's person, and reads that person's current
-standing and roles from the gateway's copy of the team's people. These live
-facts are cached for 30 seconds per schedule and permit (bounded), so a role
-change, a disable or removal, or a deleted or turned-off schedule applies to
-the run's next check within 30 seconds. A permit and a task context are
-signed under different domains and name different record kinds, so neither
-can pass as the other.
+Only when a schedule has no usable standing permit yet (a newly installed
+schedule before permit upkeep, an expired or mismatched permit, or a heartbeat
+item) does the claiming agent ask `team-services` with `run_context.sign` on
+`svc.scheduler` (`custom_agents/scheduled_run_contexts.py`,
+`team_services/scheduler.py`). The scheduler verifies the live claim against
+the asking agent's session (`verified.frame.issuer.agent`, refusing others as
+`claim_not_held`), verifies the schedule is active and vouched (or system
+work), and returns a fresh scheduler-signed protocol 1 root-task token. If
+`svc.scheduler` refuses or does not answer, the agent does not start the run
+and releases the claim so the schedule is retried later. Schedule creation from
+both the gateway (with a command token) and agents (with a root-task token)
+runs through `schedules.install` on `svc.team` (`team_services/schedules.py`),
+recording `owner_vouched` and storing the idempotent reply in the schedule
+write transaction.
 
-Only when a schedule has no usable permit yet (the manager has not looked at
-a new schedule, or issued none for an unvouched owner) does the worker ask
-the manager over NATS (`ScheduledRunContextRequestV1` on the Core NATS subject
-`<prefix>.lead.run_context`, answered on `<prefix>.agent.<id>.run_context`),
-showing its claim. The manager signs only when the schedule row's claim holder
-and claim token match the request and the sender, takes the owner from the
-row with the same rules as above, and answers with the signed context or a
-refusal reason (`custom_agents/scheduled_run_contexts.py`). If the manager
-refuses or does not answer within 20 seconds, the worker does not start the
-run and releases the claim, so the schedule is retried later; a run without a
-signed context or permit would have every tool call refused.
+At a 0.9 instance's first 0.10 start, `instance_upgrades/authority_tokens.py`
+(invoked by the launcher after `installation-authority` is ready and before
+`team-services` or any agent starts) verifies stored 0.9 signed contexts and
+permits once with the old public keys, re-signs them with the active `gateway`
+and `team-services` host certificates, converts vouched schedule contexts into
+`owner_vouched = 1` plus fresh permits, backfills `change_requests.token_digest`,
+reports any expired or unverifiable records to administrators without silently
+dropping rows, and writes `state/upgrades/authority-tokens.json`. From the next
+start on, the three removed 0.9 signing-key variables
+(`ACCESS_GATEWAY_SIGNING_KEY`, `ACCESS_SCHEDULER_SIGNING_KEY`,
+`ACCESS_CONTEXT_VERIFY_KEYS`, and their `_FILE` forms) are refused at startup.
 
 The secure tool broker checks every agent request before it runs anything
 (`secure_tool_broker/access_gate.py`), in both authorization modes: the calling
@@ -2578,15 +2807,89 @@ cannot open or share it, and agent grants on a person's folder are refused.
 An agent working for the recipient uses what was shared with that person at
 the shared level, for file tools and sandbox mounts, through per-decision
 copies of the person's share grants (`AccessService.shared_with`); blocks on
-the agent still apply. In Cedar a file is inside each folder
-up to its root, so a grant or block on a folder covers everything below it.
+the agent still apply. In Cedar a file is inside each folder up to its root, so a grant or block on a
+folder covers everything below it. Every `TargetKind.FOLDER` block also emits a
+forbid link (`block-file:<grant_id>`) targeting `File::<id>` alongside
+`Folder::<id>` (`access_control/entities.py`), and `AccessService._evaluate`
+normalizes those ids back to `block:<grant_id>`, so blocking a file path (via
+`/access block`, `assistant_cli access block --folder`, or `restrict_access`)
+stops file tools from opening that file while siblings remain accessible and
+keeps the containing folder out of sandboxed code (`custom_agents/code_access.py`).
+Every existing path component below a registered root must match the disk's
+exact spelling (letter case and Unicode normalization) whenever files are
+accessed or access targets are created (`access_control.folders.check_exact_spelling`,
+`check_spelling_below`, `check_folder_id_spelling`, walking one `dir_fd` at a
+time with `O_NOFOLLOW`, stopping at the first mismatched component without
+opening anything below it, and probing per parent directory so case-sensitive
+filesystems do not list directories for ordinary ASCII-letter names, while
+names with no ASCII letters list the parent directly): `custom_tools/file_access.py`
+runs the check after the access decision (so unauthorized callers get no
+existence or filename oracle), `notify_user` runs the agent-side `file_access`
+decision before gateway attachment validation, `assistant_gateway/attachments.py` and
+`secure_tool_broker/task_files.py` run it on their located paths (note that
+broker-staged CLI task files check location and spelling only), and
+`custom_agents/code_access.py` skips stored folder grants whose spelling no
+longer matches disk with a structured warning and sandbox note. Non-existent
+components (new files being created or future block/grant targets) are not
+checked; if a block is stored on a path that does not exist yet and a file is
+later created under a different letter case or Unicode form, the old block
+will not match that file. At gateway startup,
+`access_control.folders.report_folder_target_problems` inspects active stored
+folder/file grants and blocks without modifying or deleting them, logging
+structured warnings and storing problem-kind-scoped deterministic
+administrators' Inbox notices (`AccessNoticeKind.FOLDER_TARGET_PROBLEM`) for
+confirmed legacy file-path grants, misspelled grants/shares, or misspelled
+blocks (targets that cannot be verified due to a transient I/O error are logged
+and checked again at the next start without storing a notice, and store errors
+are handled per item).
 `AccessService.decide_folder` decides each file use (agent side, then person
-side), and `custom_agents/folder_access.py` keeps allowed answers for 10
-seconds per folder, keyed by the access store version, so a crawl or a Python
-environment does not ask for every file while every grant, revocation or block
-still applies to the next file. `request_access`, `restrict_access`, `/access`
-and `assistant_cli access grant|block --folder` accept folders, and a worker's
-task gets a folder from TeamLead's access like a tool.
+side). `AccessService.reusable_folder_allowance` decides when a folder allowance
+covers its direct children and returns the set of blocked direct-child ids
+(skipping the second Cedar check on folder listings when neither side holds a
+one-time grant). `custom_agents/folder_access.py` keeps allowed answers for up
+to 10 seconds, keyed by team, access store version, agent, work/schedule/task,
+person, level, scope (`folder` or `file`), and target id: a folder-level entry
+holds its blocked direct-child exclusions so crawls beside a blocked sibling
+still reuse one answer per folder while blocked files fall through to Cedar,
+whereas a single-file share (or any file-only allowance) is kept only under its
+exact `file` key and never opens siblings or the parent folder. Because the
+access store version is part of every key, every grant, revocation, or block
+applies to the next file. `request_access`, `restrict_access`, `/access`,
+`assistant_cli access grant|block --folder`, and `propose_access_change` accept
+folders (and blocks accept file paths as well), and a worker's task gets a
+folder from TeamLead's access like a tool. A folder-kind access grant on a file
+path links only `Folder::<id>`, so it never opens `File::<id>` (only blocks get
+the extra file link); creating or applying a `TargetKind.FOLDER` access grant
+on an existing file path is therefore refused at creation and apply time
+(`access_control.folders.check_folder_target` across `AccessService.grant_refusal`,
+`_prepare_hand_down`, `approve_pending`, `AccessRequests.submit`,
+`GatewayAccessCommands.grant`, `assistant_cli._access_grant`, `ProposalCompiler`,
+and `ProposalApplier`), naming the containing folder to grant instead (or
+`/share` for a person's own file), while blocks on file paths and
+`TargetKind.FILE` single-file shares remain allowed. `AccessService.grant_refusal`,
+`_prepare_hand_down`, `approve_pending`, `GatewayAccessCommands.grant`, and
+`assistant_cli._access_grant` run disk checks only after authority checks pass,
+and `AccessRequests.submit` refuses `users/…` targets and agent/person blocks
+before any disk check. However, because `request_access` (`AccessRequests.submit`)
+and `propose_access_change` (`ProposalCompiler.compile`) check already-registered
+data folders when asked, an unblocked requester without read access to a
+registered data folder can still learn both the on-disk spelling of an existing
+path (up to its first mismatched component) and whether a path there is an
+existing file (refused immediately) versus missing (waits for review); newly
+proposed data folders are skipped until `ProposalApplier` runs after
+administrator approval.
+Misspelled existing targets are refused with the disk's exact spelling up to the
+first mismatched component at every grant, block, restriction, request, proposal,
+and share creation site. `AccessService._prepare_hand_down` refuses to hand on a folder when the
+grantor holds a block on a path inside it (`access_control.folders.paths_inside`,
+the rule the sandbox uses), because the worker holds no such block and would
+reach the blocked path through the folder. That refusal is
+`HandDownBlockedInside`; when a person approves a worker's folder request with
+"Keep", `AccessRequests._give_specs` catches it and gives the worker its task
+grant on the reviewer's authority, as "approve for this task only" does, and
+logs `event=approval_worker_grant_by_person` with the block ids. A block added
+after a folder was already handed on to a running task does not take that
+task's grant back; the grant ends with the task.
 
 People share and send files through `assistant_gateway/file_sharing.py`
 (`/share`, `/unshare`, `/shares`, `/send`, and the workspace browser's Share
@@ -2964,9 +3267,28 @@ staged as exact, digest-checked plans and applied with one tool,
 `apply_change` (`access_control/changes.py`, `custom_agents/change_approvals.py`).
 Agents never hold `full` access to platform tools (a standard Cedar guardrail),
 so with authorization on a person approves the exact plan in the Inbox; the
-resumed call then claims the approval once and applies the plan in the agent's
-process. With authorization off the person's conversational agreement applies
-it. One narrow class applies at once instead: a settings plan that only
+resumed call re-checks the stored request's change id, plan digest, owner and
+change kind against a fresh description, claims the approval once and applies
+the plan in the agent's process. When the same change's digest, owner or kind
+no longer matches (for example after an upgrade that tightened who may approve
+it, or if the plan file changed), trusted code uses up the approval and records
+why so a stale approval cannot be reused; a request for a different change id
+is refused without consuming that other change's approval. A request that was
+waiting before such an upgrade can still be decided by the person it named
+then, but nothing applies: the resumed call refuses it and uses up the
+approval. `ChangeApproval` carries the described or approved `plan_digest` in
+all three approval modes (person approval, held access and agreement); the
+owner and kind re-check runs only when a person-approval request resumes. Only
+`RuntimeSettingsService` compares that digest with the plan it reloads and
+refuses when it is missing or differs today; the other change services do not
+yet. For runtime settings (`custom_agents/runtime_settings_service.py`), a
+plan's decision class is the most restrictive class of its changes
+(`operator_only`, then `lead_managed`, then `user_authorized`), `describe` sets
+`owner_person_id` to the requester only when every change in the plan is
+`user_authorized` (mixed plans wait for an administrator), and `load_plan`
+refuses stored plans whose class no longer matches their changes or the
+setting registry. With authorization off the person's conversational agreement
+applies it. One narrow class applies at once instead: a settings plan that only
 switches an agent type's model (provider, model, reasoning, context window
 and input settings; `custom_agents/model_choice.py`) is the `model_choice` change on
 `fn:model_choice`, a tool only administrators hold (Cedar
@@ -3615,11 +3937,12 @@ person which command to run or asking whether to start:
    `unknown`; `set_up_tools` records the person's missing access. TeamLead
    gets the task person's states as one pinned context line
    (`custom_agents/tool_setup_runtime.tool_setup_context`, only for the
-   verified person) and uses a ready tool without checking. The broker's own
-   loop re-checks ready states nobody used or checked for
-   `security_layer.tool_setup_recheck_days` days (default 30, 0 off;
-   `secure_tool_broker/tool_setup_recheck.py`) and sends one Inbox notice per
-   problem. Rationale: a model re-checking before every use costs a call each
+   verified person) and uses a ready tool without checking. The broker's single
+   periodic janitor (`secure_tool_broker/janitor.py`, running ~10 minutes after
+   start and every 6 hours thereafter) includes the tool setup re-check for ready
+   states nobody used or checked for `security_layer.tool_setup_recheck_days`
+   days (default 30, 0 off; `secure_tool_broker/tool_setup_recheck.py`) and
+   sends one Inbox notice per problem. Rationale: a model re-checking before every use costs a call each
    time and can decide differently from run to run; a state trusted code keeps
    is cheap and deterministic, and the periodic check covers sign-ins that
    expire while nobody uses them. It runs in the broker because only the broker
@@ -3784,6 +4107,282 @@ is exempt from secret-field redaction. Other secret markers, such as
 still pass the credential-shape check. The broker derives identity from
 the signed task context and chooses the credential from the tool's account link
 on every use.
+
+### Temporary credentials and the broker janitor
+
+People can save a Sealbox-backed password, token, or auth file with an expiry
+timestamp through the broker's secure credential collection form (presets from
+15 minutes to 3 months, or a local date and time at least 5 minutes in the
+future; `secure_tool_broker/credential_expiry.py`,
+`secure_tool_broker/credential_collection_form.py`). An agent may pre-fill a
+proposed UTC `expires_at` in `SecureCredentialCollectionRequest`, or store a
+secret it already holds in a task file through `credential.capture_file`
+(`secure_tool_broker/credential_capture.py`). Only those three paths — the
+person's form submission, team transfer import (re-applying remaining TTL), and
+`credential.capture_file` — may set or clear an expiry; direct
+`credential.collect` and `credential.register_existing_source` calls cannot set
+or clear one, and non-Sealbox write sources refuse an expiry
+(`credential_expiry_unsupported_source`).
+
+- **Agent file-only capture (`secure_tool_broker/credential_capture.py`).**
+  `credential.capture_file` (`procedure:credentials`, level `write`) lets an
+  agent save an auth file or temporary secret it already holds in a task file
+  into the verified task person's Sealbox tenant without the secret ever
+  crossing a tool parameter, reply, log, or notice. Rationale for its
+  invariants:
+  - *File-only single read*: tool parameters are kept in the model's context,
+    transcripts, and logs, so passing a secret as a broker parameter would leak
+    it outside Sealbox (the one owner-accepted exception is writing a temporary
+    password an agent already holds as text to the person's `scratch/` folder
+    with the file tool and capturing it immediately; no secret is ever passed
+    to `credential.capture_file`, `credential.collect`, or other broker tools).
+    Capture parameters use a strict allowlist that rejects secret-bearing keys
+    (`capture_secret_param_rejected`) and require `credential_key` and
+    `field_name` to already be in normalized Sealbox form; the broker locates
+    the file via `secure_tool_broker.task_files.locate_task_file` (the person's
+    folder plus `team/` and `agents/`, naming refusals by `folder_id` only,
+    never host paths), requires a `BrokerAccessGate` and checks folder write
+    access (`access_gate.decide_folder_for_context`, returning
+    `capture_folder_check_unavailable` on backend/storage errors), then reads
+    the file once through `access_control.safe_open.opened_file` (no symlinks,
+    regular UTF-8 files only, non-empty, capped at the broker's 256 KiB
+    credential file limit).
+  - *Required bounded expiry*: an agent-stored secret must not outlive its
+    intended use (an explicit owner decision), so every capture requires a
+    timezone-aware UTC `expires_at` between 5 minutes and 90 days ahead
+    (`validate_capture_expiry`), reusing `collect_credential`'s Sealbox `--ttl`
+    and catalog `expires_at` storage so immediate expiry checks, the janitor,
+    link revocation, and team transfer apply identically to form-entered
+    temporary credentials.
+  - *Strict person scope, fresh-record re-capture, record locks, and agent
+    provenance*: an agent — or untrusted text that steers it — must never be
+    able to supply a secret to overwrite a person's existing credentials or
+    modify team-wide credentials. Captures work only for a verified `user` task
+    context (never system work, never team scope) and write each capture to a
+    fresh Sealbox record name (`agent-capture:<key>:<nonce>`). On re-capture of
+    the same person's own Sealbox-only `agent_file_capture` row (including
+    after team transfer or instance rename), `collect_credential` commits the
+    new catalog row and deletes the old record via
+    `allow_drop_captured_for_person=person_id` (queued under `agent_capture` if
+    deletion fails); `capture_file` never passes `allow_drop_stored_records=True`
+    and can never drop records of a person-entered, external-source, or team
+    credential. Inside `credential_key_lock`, Sealbox writes, janitor deletes,
+    and pending dropped-record retries acquire per-owner normalized Sealbox
+    record locks (`sealbox_record_locks`) in sorted order before entering
+    `_scope_catalog_lock` so aliased catalog keys cannot race. The team-key
+    check runs only pre-write, and any exception after
+    `write_credential_to_source` before catalog commit routes through
+    `_rollback_new_sealbox_writes` so a failed re-capture leaves the prior
+    record's value and TTL untouched. Both agent-callable catalog saves
+    (`credential.collect` and `credential.register_existing_source`) enforce
+    the same existing-key layout rule: over an existing key, field names and
+    secret/non-secret status per field must stay identical (no field added,
+    removed, or reclassified), only existing non-secret metadata values may
+    change, and every existing secret field either stays untouched (by omitting
+    it from the request or, in `credential.register_existing_source`, naming
+    its exact current stored env or password-manager references) or, in
+    `credential.collect` only, rotates to a store-generated value
+    (`store_generated_secret`) on its existing stored record; any other change
+    is refused before writing with `credential_replacement_form_only`.
+    Rotation never touches a field registered from an existing source
+    (`value_source="existing_source"`): that value belongs to an environment
+    variable, a password-manager item or a record the broker did not write.
+    Agents never name a stored record (`credential_record_name_not_allowed`),
+    because a name an agent picks can point at a record that belongs to
+    something else, such as the person's stored sign-in or model key in the
+    same Sealbox tenant, or another key's Bitwarden item through the broker's
+    shared Bitwarden session: `credential.collect` refuses `item_id`,
+    `item_name` and `sealbox_key` (an existing key rotates on the record or
+    Bitwarden item its fields already reference, and a new key's derived
+    Bitwarden item must not already exist), and
+    `credential.register_existing_source` refuses `sealbox_key`, every Sealbox
+    source (the broker writes every Sealbox record itself, so an agent never
+    has one of its own to register; existing Sealbox-backed fields stay
+    untouched when omitted) and any password-manager item another catalog key
+    of the same owner references. `credential.collect` also refuses secret
+    values (`allow_submitted_secrets=False`), refuses saving over an agent
+    capture (`credential_captured_key_capture_only`, next step
+    `credential.capture_file`, so the row keeps its capture provenance and stays
+    open to the next capture), and checks before the first write that every
+    rotated username-and-password Sealbox record has a username in the request
+    (`credential_rotation_username_required`), so a multi-secret rotation cannot
+    write one secret and then fail on the next. `credential.register_existing_source`
+    refuses secret-field inline values, and both actions refuse any Sealbox
+    record already referenced by another catalog key (`temporary_only=False`),
+    while first registration of a new env or password-manager key keeps
+    working. Every agent write (`credential.capture_file`,
+    `credential.collect`, `credential.register_existing_source`) records agent
+    provenance (agent type, person) rather than person approval, never
+    rewriting a captured row as person-approved.
+  - *Post-commit source deletion, timeout safety, and Inbox notice*: the secret
+    must not stay on disk in a workspace folder that agents and sandboxed code
+    can read, and the person must know when an agent stores a credential for
+    them; therefore, after catalog commit, the broker removes the source file
+    with `safe_open.remove_file(..., expected_identity=...)` so a concurrently
+    swapped file is never deleted — reporting `source_file_changed_after_read`
+    when rewritten after read (so the agent re-captures instead of deleting)
+    and `source_file_already_gone` when already removed by a concurrent capture
+    — leaves the source file untouched on refusals (dropping the "left in
+    place" note on `capture_file_not_found`), marks `credential.capture_file`
+    and `credential.collect` as `outcome_unknown` writes in `secure_cli` on
+    transport timeout/error, and sends the person one
+    `AccessNoticeKind.CREDENTIAL_CAPTURED` Inbox notice. Before writing to
+    Sealbox and again before catalog commit (inside `_make_overwrite_guard`),
+    the broker reads the person's active personal account links for
+    `credential_key` through the shared link helper
+    (`secure_tool_broker.credential_links.active_links_for_credential`, shared
+    with `secure_tool_broker.janitor`), failing closed with
+    `capture_links_check_unavailable` when the access store is missing or raises
+    and refusing pre-write with `capture_linked_field_mismatch` when the
+    captured `field_name` does not cover every injection field read by those
+    active links (Call 1 refuses before any write; Call 2 narrows the
+    concurrent link-creation window during the Sealbox write and rolls back the
+    fresh Sealbox record on refusal or read failure). After the catalog commit
+    succeeds, `capture_file_credential` reads the person's active links once
+    more (`_refresh_notice_plan_after_save`) and builds `linked_tools` and the
+    notice from that read, falling back to the pre-save set with a warning if
+    the post-save read fails (never refusing after commit). Routine unlinked
+    captures send the notice (worded as "saved" or "replaced") unless
+    `security_layer.credential_catalog.notify_on_agent_capture` is `false`;
+    captures onto a key used by any of the person's active account links (on
+    re-capture or first capture) keep the links working with the new value and
+    **always** send a notice naming the credential, the linked tools' catalog
+    display names, the expiry, and `/link <tool>` undo commands even when that
+    setting is `false`, because changing what a linked tool signs in with is not
+    routine. Owed linked notices use a deterministic `notice_id` derived from
+    the capture's fresh Sealbox record id and are persisted atomically with the
+    catalog row in `pending_capture_notices` (`CredentialCatalogStore.put_credential`),
+    cleared on successful immediate delivery, and retried idempotently by the
+    maintenance janitor (`janitor.retry_pending_capture_notices` inside
+    `clean_expired_credentials`) if immediate delivery fails or the broker
+    restarts before delivery. Success results also return `replaced` (bool) and
+    `linked_tools` (sorted catalog tool ids) so the agent can tell the person.
+
+- **Why catalog expiry checks are the primary guard and Sealbox TTL is a second
+  guard.** Every Sealbox write for a temporary credential passes `--ttl <seconds
+  remaining>` so Sealbox itself drops expired secret versions. However,
+  Sealbox's real read behavior is to delete a key's expired versions on read
+  and then return the newest remaining non-expired version. When a temporary
+  value replaces an existing lasting credential key, Sealbox alone would fall
+  back to the older version after expiry until the janitor deletes all versions
+  of that record. Therefore, every broker read path checks the catalog row's
+  `expires_at` immediately (before and after slow source reads) and refuses
+  with `credential_expired` (or `account_link_credential_expired` on linked
+  tool calls when no shared team fallback applies): metadata reads, secret
+  resolution, the in-memory `_SECRET_CACHE` (each entry carries its hard UTC
+  expiry so cached values can never serve or extend past expiry), `cli:sealbox`
+  action use (including `credential.search` and `credential.get_metadata`,
+  which hide Sealbox records owned by expired catalog entries so expired
+  secrets cannot be discovered or inspected before the janitor removes them),
+  the account-link picker (which hides expired credentials and labels active
+  temporary ones with their UTC deletion time), web API / CLI / MCP / OpenShell
+  binding paths, tool setup status, and team transfer export. Shared-record
+  alias prevention (`credential_expiry_shared_record`) forbids two catalog keys
+  in the same owner scope from referencing the same Sealbox record when either
+  key is temporary, closing both alias-read leaks and janitor data loss on
+  lasting credentials.
+- **Deleting dropped Sealbox records on overwrite.** Deleting a person's stored
+  Sealbox data requires the person's own action. Direct agent-callable saves
+  (`credential.collect` with `allow_drop_stored_records=False` and
+  `credential.register_existing_source`), and any other `collect_credential`
+  caller without `allow_drop_stored_records=True`, refuse before writing
+  anything with `credential_replacement_form_only` (and a next step directing
+  the agent to request a secure form via `secure_credential_collection_request`)
+  whenever the save would drop any Sealbox record referenced by the existing
+  row (a different `item_id`, removed secret field, or move to another source),
+  regardless of `allow_expiry_change`; saves that keep the same Sealbox records
+  proceed unchanged. `allow_expiry_change` and `allow_drop_stored_records` are
+  kept separate so a caller can set an expiry without gaining the right to drop
+  stored Sealbox records. Only the person's submitted secure form sets
+  `allow_drop_stored_records=True` (team transfer import writes directly and
+  runs its own replacement cleanup through
+  `_save_credential_and_cleanup_dropped`); both check under
+  `credential_key_lock` and `_scope_catalog_lock` whether the new row drops any
+  Sealbox record referenced by the previous row: they refuse before saving if
+  another catalog entry still references any dropped record
+  (`credential_expiry_shared_record`), retry any queued target record inline
+  before writing to Sealbox (refusing with `credential_dropped_cleanup_pending`
+  only if deletion still fails), record dropped targets in the broker-local
+  `pending_dropped_sealbox_deletes` table inside the same SQLite transaction as
+  the catalog commit, and delete every version of those dropped records while
+  still holding `_scope_catalog_lock` (so no other key can adopt them in between
+  and no earlier lasting version can outlive a later expiry). If deleting a
+  dropped record fails, the target stays in `pending_dropped_sealbox_deletes`
+  (hidden from `cli:sealbox` `credential.search`, `credential.get_metadata`, and
+  `credential.use_for_action`), the result reports `dropped_records_not_deleted`
+  with `dropped_cleanup_retry_scheduled: true` (the secure form shows a red
+  warning and keeps inline cards open; team transfer import returns a retryable
+  outcome), and the janitor retries the deletion per owner scope (isolating one
+  owner's unreadable catalog from other owners, and skipping any record that a
+  catalog entry references again).
+- **Expired and missing-row link semantics.** From the expiry instant onward,
+  an expired personal link behaves identically to a missing link: if the team
+  shares the service and holds an active, unexpired team link, work falls back
+  to the team's shared account; otherwise calls fail with
+  `account_link_credential_expired` and the `/link` command. Likewise, a link
+  whose `credential_key` has no catalog row counts as a missing link on use
+  (`account_link_missing`, falling back to a shared team account when the
+  service is shared). There is deliberately no janitor job that auto-revokes
+  links with no catalog row: during a team transfer, links are imported before
+  credentials arrive in a later batch, so auto-revoking missing-row links would
+  destroy valid links before their credentials arrive. Deleting an
+  already-expired credential by hand through `delete_credential` runs the same
+  `revoke_expired_credential_links_before_delete` hook before removing the
+  Sealbox records and catalog row so hand deletion never leaves active links
+  dangling without an expiry notice.
+- **Team transfer of temporary and expired credentials.** `broker_credentials/3`
+  carries `expires_at` on active `catalog_entry` records (import applies the
+  remaining TTL to Sealbox and refuses or retries if dropped-record deletion
+  fails) and carries entries that were already expired at export as key-only
+  `expired_catalog_entry` records with no secret values. On import, expired
+  entries are skipped without storing and the broker revokes any active
+  destination links for that owner and key with
+  `revoke_links_for_expired_credential`.
+- **Single broker janitor (`secure_tool_broker/janitor.py`).** Replaces the old
+  standalone re-check loop with one background loop running once 10 minutes
+  after start and every 6 hours thereafter (module constants, no new settings;
+  each run catches unexpected errors so the loop never stops the broker). It
+  runs isolated jobs:
+  1. *Expired temporary credentials, link revocation, and dropped-record
+     cleanup*: scans all owner scopes row-by-row (one unreadable row is logged
+     and skipped without halting other owners). For each expired row, under
+     `credential_key_lock` and after verifying `updated_at` and `expires_at`
+     have not changed (compare-and-delete so concurrently renewed or replaced
+     credentials survive untouched; if the row was rewritten concurrently while
+     still expired, the janitor reloads the row and retries up to 3 times with
+     the new `updated_at` and `expires_at`), it runs in retry-safe order:
+     revoke each active link referencing the key first with the team's system
+     role actor (`<team_id>/system`, never a fake person), and only when that
+     revocation actually changed the link (so a person who relinked
+     concurrently never gets a false expiry notice) create one deterministic
+     `AccessNoticeKind.CREDENTIAL_EXPIRED` Inbox notice (keyed by team, link
+     id, credential key, and `expires_at`, naming whether a shared team account
+     now applies and the exact `/link` command; sent to the link owner for
+     personal links or to team administrators for team/gate links). If notice
+     creation fails after revocation, the catalog row stays intact and a later
+     run finds the system-revoked link (revoked at or after `expires_at` by the
+     system actor) and delivers the missing notice once without duplicating
+     already-sent notices. Only after all link revocations and notices succeed
+     does `delete_credential` remove all Sealbox versions (`already_absent`
+     counts as deleted) and compare-and-delete the catalog row. Team transfer
+     import reuses the same `revoke_links_for_expired_credential` helper when
+     an imported temporary credential expired before import; a failed link
+     revocation during import is a retryable outcome because the import has no
+     catalog row to retry from. Finally, job 1 retries any rows queued in the
+     broker-local `pending_dropped_sealbox_deletes` table (under each owner's
+     `_scope_catalog_lock`, skipping any record a catalog entry references
+     again).
+  2. *Per-tenant Sealbox expired-secret cleanup*: runs `sealbox-cli secret
+     cleanup-expired --output json` for each tenant mapping using a strictly
+     isolated environment built by `sealbox_tenants._build_tenant_environment`
+     (allowlisted OS variables only, isolated `HOME`/`XDG_CONFIG_HOME`, never
+     inheriting `SEALBOX_TOKEN`, `SEALBOX_TOKEN_FILE`, `SEALBOX_ROOT_TOKEN_FILE`,
+     or `SEALBOX_CONFIG`), with a 90-second subprocess limit (above Sealbox's
+     10s connect + 60s request budget) that logs timeouts as an unknown server
+     outcome to be repeated next run, and warns once per run if an older
+     `sealbox-cli` lacks the subcommand.
+  3. *Periodic tool setup re-check*: runs `tool_setup_recheck.recheck_due`
+     unchanged (`security_layer.tool_setup_recheck_days == 0` disables it).
 
 ### Broker pages inside Web Chat cards
 
@@ -6188,8 +6787,9 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   instructions, `SOUL.md`, grant reasons) stays as written; a carried setting
   that names the old id, other than `transport.subject_prefix` and
   `gateway.response_queue_name`, is imported and listed for attention;
-  schedules' signed task contexts name the old id under the old key, so they
-  are dropped and signed again as for any import; plan digests of approved
+  schedules carry their `owner_vouched` flag without old signing keys (version 7
+  of the schedules section drops legacy task contexts on import), and team
+  services on the new instance issues fresh scheduler-signed permits; plan digests of approved
   specialists and skills, MCP approval records and notice ids stay as
   history. MCP record digests and a binding digest that matched are computed
   again. Credentials take the receipt's id (`import_credential_bundle`), and
@@ -6245,7 +6845,19 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   backfill records or repair schemas. The shared memory planner rejects blank
   text after trimming, and schedule planning computes a next run with the store's
   timezone rules. Editable YAML errors show their location without repeating
-  private input. These checks run before the unfinished-import marker is written.
+  private input. The `skills` section (`team_transfer.skills`) restricts unit
+  names to a single folder name and file paths to relative paths inside their
+  skill, and verifies reviewed installs in memory against their attested tree
+  digest without writing or deleting on disk
+  (`custom_agents.skill_repository.build_skill_tree_manifest_from_files`,
+  `custom_agents.skill_installation.verify_managed_skill_attestation_digest`).
+  These checks run before the unfinished-import marker is written. During apply,
+  after the marker is written, each skill is staged and checked in a sibling
+  temporary entry beside its destination and swapped in only when complete. A
+  failure the import catches restores the previous folder and attestation. A
+  process killed mid-import restores nothing and can leave a dot-named staging or
+  backup folder that the skill loader would read; the unfinished-import marker
+  (`team_transfer.runtime_guard`) keeps that instance from starting.
 - **Credentials stay with their owners.** A passphrase-derived key
   authenticates the manifest and encrypts secrets. Operator secrets from
   `team.env` travel encrypted in the file. The other sections are plain,
@@ -6289,28 +6901,30 @@ The message contract (`contracts/messages/v1`, protocol 1) has every process tha
 its messages sign them as a host, with a key of its own, and every receiver check who
 signed against records that chain to the installation's authority keys.
 
-**Where each kind of traffic runs (end of message contract phase 2).** Phase 2 moved to
+**Where each kind of traffic runs (through message contract phase 3, step 5).** Phase 2 moved to
 protocol 1 what the team services answer from shared stores, what an agent answers about
-itself, and who is live. Everything else, the work itself included, stays until phase 3 in
-the 0.9 message format: `MessageEnvelope` messages on the team's work stream
-(`<PREFIX>_WORK`) and on plain NATS subjects under the team's prefix. They name their
-sender without proving it (`agent_signature` is empty), so any process with the team's
-NATS login can send one in another's name. A person's request, a scheduled run and the
-gateway's durable commands to the lead (decision 67) still carry a signed task context,
-which proves whom the work is for (`access_control.task_identity`). The lead acts on those
-commands only with a context the gateway signed
-(`manager_control_runtime.verified_command_person`). A signed context is not tied to one
-message, so a process that holds one, such as an agent working for that person, could
-reuse it until it expires.
+itself, and who is live; phase 3 steps 1–5 added partitions, blobs, dead letters, and
+protocol 1 authority tokens, moved the scheduler role (`run_context.sign` on `svc.scheduler`
+and standing schedule permits) and `schedules.install` (`svc.team`) into `team-services`,
+and removed the old `team.env` signing keys. Remaining work traffic stays until steps 6–10
+in the 0.9 message format (`MessageEnvelope` on `<PREFIX>_WORK` and plain NATS subjects),
+carrying the protocol 1 authority token unchanged in `GatewayContext.task_context` (or
+`GatewayContext.schedule_run.permit`). Who a task or command works for is verified only from
+those protocol 1 authority tokens (`access_control.authority_verifier`,
+`access_control.task_identity`). The lead acts on gateway durable commands only with a
+gateway-signed authority token (`manager_control_runtime.verified_command_person`); custody
+holder checks move to team services in step 7a.
 
-| On protocol 1 (signed messages and records) | In the 0.9 message format until phase 3 |
+| On protocol 1 (signed messages and records) | In the 0.9 message format until phase 3 steps 6–10 |
 | --- | --- |
-| Joining, certificates, revocations (the installation authority) | Work on the work stream: people's requests, delegated tasks and what is sent about them (claims, handbacks, questions, stops, results), and notices to people and agents |
-| Agent sessions and placement (`sessions.*`) | Creating schedules, and scheduled runs and their signing (decision 66) |
-| People's memory, knowledge, topics and schedule lists and controls (`svc.team`) | The gateway's task cancel and inventory, Objectives and a person's standing, as durable commands to the lead's control mailbox (decision 67) |
-| The Tasks page's lists and removals and the context dump setting, relayed to the agent | The other three commands of decision 67, the gateway's task progress, parent-task probe and thread guidance, on `.operational` (decision 68) |
-| Asking an agent (`agent.status`, `.pause`, `.resume`, `.exit`, `task.probe`): other agents, and the gateway for `agent.status` | A lead's guidance for delegated work, through the holder's control mailbox (decision 59) |
-| The `skills.changed` team event | Queued 0.9 dead letters (`<PREFIX>_DEAD_LETTER` and `custom_agents/dead_letter_watch.py`, kept until step 10 retires 0.9 queues) |
+| Joining, certificates, revocations (the installation authority) | Work on the work stream: people's requests, delegated tasks and what is sent about them (claims, handbacks, questions, stops, results), and notices to people and agents (carrying protocol 1 authority tokens) |
+| Agent sessions and placement (`sessions.*`) | The gateway's task cancel and inventory, Objectives and a person's standing, as durable commands to the lead's control mailbox (decision 67) |
+| People's memory, knowledge, topics and schedule lists, creation (`schedules.install`) and controls (`svc.team`) | The other three commands of decision 67, the gateway's task progress, parent-task probe and thread guidance, on `.operational` (decision 68) |
+| Scheduler role (`run_context.sign` on `svc.scheduler` and scheduler-signed standing schedule permits, decision 66) | A lead's guidance for delegated work, through the holder's control mailbox (decision 59) |
+| Authority tokens for root tasks, commands, and scheduled runs (signed by `gateway` and `team-services` host certificates; no signing keys in `team.env`, decision 58) | Queued 0.9 dead letters (`<PREFIX>_DEAD_LETTER` and `custom_agents/dead_letter_watch.py`, kept until step 10 retires 0.9 queues) |
+| The Tasks page's lists and removals and the context dump setting, relayed to the agent | |
+| Asking an agent (`agent.status`, `.pause`, `.resume`, `.exit`, `task.probe`): other agents, and the gateway for `agent.status` | |
+| The `skills.changed` team event | |
 | Protocol 1 dead letters (`UA1_DLQ_<team>`, `dlq.notice`, `team.delete_person_data`, CRIT-1 sweep) | |
 | Agent and host records: who is live, who leads, busy or idle | |
 
@@ -7163,9 +7777,9 @@ so the record is where the gateway can learn it live; `AgentStatus.request_task_
 private attribute the gateway's team view sets from the record (`team_view.record_status`),
 never a field a message can set or a dump can carry. Each turn decides once, when it starts
 (`custom_agents.working_requests.turn_request_id`, kept on `TaskWork.request_task_id`):
-only a task whose signed context the gateway issued for a person, with no schedule, counts,
+only a task whose authority token the gateway issued for a person, with no schedule, counts,
 and its `root_task_id` is the gateway's own request task, which delegated tasks carry
-unchanged. A schedule-run identity or a task without a signed context is answered without
+unchanged. A schedule-run identity or a task without an authority token is answered without
 reading the store, and scheduled runs and system work report nothing. The signed
 `context_id` was not used because for a new request it is a digest of the request's task
 and files (`access_control.ownership.request_context_id`), which the gateway does not keep.
@@ -7210,13 +7824,16 @@ failed); pool workers run in the team lead's process, so the lead
 drains with them, and what they return waits in the lead's queue for a team lead on the
 installation's contract. The team lead and startup agents have no way to hand a task
 back yet (that comes with `task.handback` and the queued work of protocol 1), so they
-finish what they already admitted. The host's record says `draining` meanwhile; its
+finish what they already admitted, and they have no wind-down deadline: a timed wait they
+hold, a `long_wait` of up to 24 hours included, is kept until it ends and its task
+finishes, so the old process stays until then. The host's record says `draining` meanwhile; its
 agents' sessions are still renewed, so requests about the tasks they hold still reach them.
 Startup counts as held work until recovery finishes, so a drain cannot close controls
 before saved tasks become visible. A draining startup restores its own work and adopts
-no work from gone agents; it still resumes its own tasks whose setup run ended or whose
-access requests were decided meanwhile (`resume_ended_setup_runs`,
-`resume_decided_access_waits`). Pool-worker wind-down waits for recovery too, so it returns
+no work from gone agents; it still resumes its own tasks whose setup run ended,
+whose access requests were decided, or whose timed wait came due meanwhile
+(`resume_ended_setup_runs`, `resume_decided_access_waits`,
+`resume_due_timed_waits`). Pool-worker wind-down waits for recovery too, so it returns
 the complete set of saved tasks. Admission reads the leaf module `contract_drain_state`; drain
 execution can depend on turn and control handlers without creating an import cycle.
 Once no agent is starting or holds an unfinished task or a waiting request, the host closes their sessions
@@ -7699,7 +8316,7 @@ link from each access or change request to its step. The link is made when the
 request is stored, through the `RequestWatcher` port of
 `access_control.requests`, so the access model never imports workflow code; a
 delegated worker's request reaches its parent's step only through the shared,
-verified signed task context. `storage.access_workflow_repository` persists
+verified authority token. `storage.access_workflow_repository` persists
 plans with versions and events. The gateway's workflow page
 (`assistant_gateway.access_workflows_page`) reads each request's current status
 from the access store and decides through the access Inbox. A denied request

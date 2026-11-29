@@ -19,7 +19,6 @@ import pytest
 
 from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_OWNER
 import custom_agents.stuck_tasks as stuck_tasks_module
-from custom_agents import task_context_runtime
 from custom_agents.agent_state_store import AgentStateStore
 from custom_agents.conversation_attachments import (
     ESCALATION_RESULT_MESSAGE_TYPE,
@@ -55,8 +54,9 @@ from custom_agents.task_steering_runtime import (
     INTERRUPT_RESUMED_EVENT,
     INTERRUPT_WAITS_ON_REQUESTER_KEY,
 )
-from custom_agents import tool_setup_run_runtime
+from custom_agents import paused_wait_resume, tool_setup_run_runtime
 from custom_agents.task_wait_reasons import SavedWork, WaitReason, saved_wait_reason
+from custom_agents.timed_waits import WAIT_TOOL_NAME, timed_wait_record
 from custom_agents.tool_setup_runs import DONE, RUN_FINISHED, RUN_WAITING, TOOL_SETUP_RUN_KIND, RunPieceV1, ToolSetupRunV1
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
@@ -109,8 +109,12 @@ from storage.access_repository import AccessRepository
 from storage.stuck_work_repository import StuckWorkRepository
 from storage.tool_setup_run_repository import ToolSetupRunRepository
 from storage.worker_handback_repository import HANDBACK_STATUS_REDISPATCHED, WorkerHandbackRepository
-from tests.broker_access_support import context_signer, use_scheduler_key
-from tests.change_approval_support import use_signed_contexts
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_scheduler_task_context,
+    signed_task_context,
+    use_broker_authority_verifier,
+)
 from time_presentation import format_user_timestamp
 
 GATEWAY_ROUTE = "gateway.instance.responses"
@@ -119,8 +123,8 @@ REQUEST = "Compare ETH/BTC momentum strategies and report the backtest results"
 
 @pytest.fixture
 def lead(tmp_path, monkeypatch):
-    use_signed_contexts(monkeypatch)
-    task_context_runtime._verifier.cache_clear()
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     manager = TaskManager(db_path=str(tmp_path / "runtime.db"))
     manager.set_owner_identity(agent_id="lead", agent_name="lead", team_id="team", named_agent_type="TeamArchitect")
     yield SimpleNamespace(
@@ -137,7 +141,7 @@ def lead(tmp_path, monkeypatch):
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         _logger=logging.getLogger("stuck-tasks-test"),
     )
-    task_context_runtime._verifier.cache_clear()
+    forget_task_context_keys()
 
 
 def iso(moment: datetime) -> str:
@@ -153,7 +157,7 @@ def record(
         session_key="telegram:jordan",
         channel_name="telegram",
         chat_id="42",
-        task_context=context_signer().issue(team_id="team", person_id="jordan") if signed else None,
+        task_context=signed_task_context("jordan", team_id="team", root_task_id=task_id) if signed else None,
     )
     task = Task(
         task_id=task_id,
@@ -365,10 +369,20 @@ async def test_the_check_can_be_turned_off(lead):
 
 
 def maintenance_record(monkeypatch, at):
-    use_scheduler_key(monkeypatch)
+    from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+
     held = record("maintenance", signed=False, route="lead", at=at)
     held.meta.requester_type = RequesterType.TIMER_REQUESTER
-    task_context_runtime.sign_system_context(held.meta, team_id="team", schedule_id="maintenance-schedule")
+    held.meta.gateway_context = held.meta.gateway_context.model_copy(
+        update={
+            "canonical_user_id": None,
+            "task_context": AuthorityTokenRecord.model_validate(
+                signed_scheduler_task_context(
+                    None, team_id="team", schedule_id="maintenance-schedule", root_task_id="maintenance"
+                )
+            ),
+        }
+    )
     return held
 
 
@@ -726,10 +740,16 @@ def verified_for_nobody(task_record, sender):
     person.
     """
     if sender == "signed_for_nobody":
+        from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+
         task_record.meta.gateway_context = task_record.meta.gateway_context.model_copy(
             update={
                 "canonical_user_id": None,
-                "task_context": context_signer().issue(team_id="team", person_id=None, person_roles=()),
+                "task_context": AuthorityTokenRecord.model_validate(
+                    signed_scheduler_task_context(
+                        None, team_id="team", schedule_id="system-schedule", root_task_id=task_record.task_id
+                    )
+                ),
             }
         )
     return task_record
@@ -1016,7 +1036,7 @@ def finish_setup_with_a_live_turn(lead, monkeypatch):
     lead._pending_interrupt_responses = {}
     woken = []
     # The lane is busy (or the agent paused): the drain does not run the resume yet.
-    monkeypatch.setattr(tool_setup_run_runtime, "schedule_pending_work", woken.append)
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
     return woken
 
 
@@ -1035,7 +1055,7 @@ async def test_a_finished_setup_run_whose_answer_waits_for_a_busy_lane_is_never_
     # Review C05: the owner's own held answer is what excuses the task.
     (row,) = [row for row in manager.runtime_state_store.peek_task_runtime_by_team("team") if row.owner_agent_id == "lead"]
     work = SavedWork.from_snapshot(decode_runtime_snapshot(row.runtime_state_json), owner_agent_id="lead")
-    assert saved_wait_reason(work, work.tasks["root"]) is WaitReason.SETUP_ANSWER_HELD
+    assert saved_wait_reason(work, work.tasks["root"]) is WaitReason.ANSWER_HELD
     first = datetime.now(timezone.utc)
     await report_stuck_tasks(lead, now=first)
     await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
@@ -1285,6 +1305,33 @@ def setup_answer_held_for_the_lane(lead):
     return [record("root", state=ProgressState.WAITING)], setup_wait(held_by="lead")
 
 
+def timed_wait(resume_at: datetime, *, held_by: str | None = None):
+    """The task's timed_wait record; ``held_by`` marks its answer as held for the lane."""
+    rec = timed_wait_record(
+        interrupt_id="int-tw",
+        call_id="call-tw",
+        tool=WAIT_TOOL_NAME,
+        tool_use_id="tu-tw",
+        minutes=240,
+        reason="Portainer redeploy",
+        requested_at=iso(resume_at - timedelta(hours=4)),
+        resume_at=iso(resume_at),
+    )
+    if held_by is not None:
+        rec |= {ANSWER_HELD_AT_KEY: iso(datetime.now(timezone.utc)), ANSWER_HELD_BY_KEY: held_by}
+    return {"human_interaction_blockers": {"root": rec}}
+
+
+def running_timed_wait(lead):
+    return [record("root", state=ProgressState.WAITING)], timed_wait(datetime.now(timezone.utc) + timedelta(hours=4))
+
+
+def timed_wait_answer_held_for_the_lane(lead):
+    return [record("root", state=ProgressState.WAITING)], timed_wait(
+        datetime.now(timezone.utc) - timedelta(hours=1), held_by="lead"
+    )
+
+
 def running_plan(lead):
     lead.task_manager.plan_repository.save_plan(
         PlanRecord(
@@ -1371,6 +1418,8 @@ LEGITIMATE_WAITS = {
     # process holds its answer for the lane (task_wait_reasons, 2026-11-19).
     "setup run waiting for its page": waiting_setup_run,
     "setup answer held for the lane": setup_answer_held_for_the_lane,
+    "timed wait running": running_timed_wait,
+    "timed wait answer held for the lane": timed_wait_answer_held_for_the_lane,
     "plan in the store": running_plan,
     "retry timer in the schedule store": retry_timer,
 }
@@ -1408,6 +1457,29 @@ async def test_a_setup_run_record_that_nothing_will_resume_is_reported(lead, run
     first = datetime.now(timezone.utc)
     await report_stuck_tasks(lead, now=first)
     await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
+    assert waiting_reasons(lead) == {TASK_WAITING_ON_NOTHING}
+    assert STRANDED_TITLE in [notice.title for notice in notices(lead)]
+
+
+@pytest.mark.parametrize(
+    "held_by",
+    [None, "agent-before-restart"],
+    ids=["unheld overdue timed wait", "overdue timed wait held by an earlier process"],
+)
+@pytest.mark.asyncio
+async def test_an_overdue_timed_wait_beyond_grace_is_reported_as_waiting_on_nothing(lead, held_by):
+    """A6: an overdue timed wait beyond the grace period is reported stuck, never excused as a person decision."""
+    now = datetime.now(timezone.utc)
+    overdue_resume_at = now - timedelta(minutes=6)
+    save(
+        lead,
+        "lead",
+        "TeamArchitect",
+        [record("root", state=ProgressState.WAITING)],
+        **timed_wait(overdue_resume_at, held_by=held_by),
+    )
+    await report_stuck_tasks(lead, now=now)
+    await report_stuck_tasks(lead, now=now + PAST_THRESHOLD)
     assert waiting_reasons(lead) == {TASK_WAITING_ON_NOTHING}
     assert STRANDED_TITLE in [notice.title for notice in notices(lead)]
 

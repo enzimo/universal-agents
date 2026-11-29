@@ -24,7 +24,6 @@ from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
 from access_control.data_folders import DataFolderRegistry
 from access_control.decisions import AccessService, HandDownRefused
 from access_control.entities import agent_role_resolver
-from access_control.identity import ContextVerifier
 from access_control.proposals import ACCESS_PROPOSAL_KIND, ProposalApplier
 from access_control.requests import AccessRequests
 from custom_agents import access_request_runtime, access_runtime
@@ -48,7 +47,12 @@ from tests.task_work_support import set_agent_ref
 from secure_tool_broker.access_gate import REASON_ACCOUNT_LINK_MISSING, REASON_UNLISTED_HOST, BrokerAccessGate
 from storage.access_repository import AccessRepository
 from tests.access_decision_support import uncertain_store
-from tests.broker_access_support import agent_context, context_verify_keys
+from tests.broker_access_support import (
+    agent_context,
+    broker_authority_verifier,
+    forget_task_context_keys,
+    use_broker_authority_verifier,
+)
 from tests.test_access_request_tools import BINARY, OWNER, TEAM, Context, make_agent
 
 pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
@@ -66,7 +70,9 @@ RESTART = "https://portainer.example.test/api/stacks/1/restart"
 
 @pytest.fixture
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "credential_catalog.db"))
     access_runtime._runtime_access.cache_clear()
     instance = tmp_path / "instance"
     (instance / "control").mkdir(parents=True)
@@ -105,7 +111,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     gate = BrokerAccessGate(
         catalogs=catalogs,
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEAM,
         access=service,
         links=service.store,
@@ -252,6 +258,20 @@ def test_teamlead_goes_from_no_portainer_tool_to_boa_restarting_a_stack(world) -
 
     # Until the credential is linked, BOA's restart is refused for that reason alone.
     assert boa(gate, "post", RESTART).reason_code == REASON_ACCOUNT_LINK_MISSING
+    from secure_tool_broker.credential_catalog import CatalogCredential
+    from secure_tool_broker.credential_catalog_store import (
+        CredentialCatalogStore,
+        CredentialOwnerScope,
+        resolve_catalog_db_path,
+    )
+
+    CredentialCatalogStore(resolve_catalog_db_path()).put_credential(
+        CredentialOwnerScope.team(TEAM),
+        "team_portainer",
+        CatalogCredential(display_name="Team Portainer", purpose="test link").model_dump(
+            mode="json", exclude_none=True
+        ),
+    )
     service.store.create_link(
         AccountLinkV1(
             link_id="account_link_portainer",
@@ -377,6 +397,20 @@ def test_tool_change_proposal_end_to_end_replaces_file_enforces_gate_and_outdate
         c1.raised[0]["access_request_id"], OWNER, AccessReviewChoice.APPROVE, kept_item_ids=("grant-0",)
     )
     assert r1.applied_at_utc is not None
+    from secure_tool_broker.credential_catalog import CatalogCredential
+    from secure_tool_broker.credential_catalog_store import (
+        CredentialCatalogStore,
+        CredentialOwnerScope,
+        resolve_catalog_db_path,
+    )
+
+    catalog_store = CredentialCatalogStore(resolve_catalog_db_path())
+    for key in ("team_portainer", "team_portainer_gate"):
+        catalog_store.put_credential(
+            CredentialOwnerScope.team(TEAM),
+            key,
+            CatalogCredential(display_name=key, purpose="test link").model_dump(mode="json", exclude_none=True),
+        )
     service.store.create_link(
         AccountLinkV1(
             link_id="link_portainer_v1",
@@ -562,8 +596,8 @@ def test_tool_change_with_authorization_off_applies_with_confirmed_and_rolls_bac
 ) -> None:
     """A7: with authorization.enabled false, tool_changes shows diffs before confirmation, applies on confirmed=true, and rolls back on failure."""
 
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
-    access_runtime._runtime_access.cache_clear()
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     instance = tmp_path / "instance"
     (instance / "control").mkdir(parents=True)
     lead = make_agent(None, tmp_path, agent_type="TeamArchitect", lead=True)

@@ -110,6 +110,7 @@ from custom_agents.memory_review_runtime import memory_review_notification_instr
 from custom_agents.memory_plugins.manager import MemoryPluginManager
 from runtime_settings.governance import MAX_RETENTION_DAYS
 from runtime_settings.memory import MemoryConfig
+from runtime_settings.timed_waits import TimedWaitLimits
 from custom_agents.automation_runtime import handle_automation_message
 from custom_agents.agent_instructions import MESSAGE_FILL_NAME
 from custom_agents.agent_result_transformers import load_agent_result_transformer
@@ -181,7 +182,6 @@ from custom_agents.runtime_recovery import (
     recover_runtime_after_restart,
     should_fail_stale_executing_recovery,
 )
-from custom_agents.scheduled_run_contexts import subscribe_run_context_routes
 from custom_agents.scheduled_runtime import (
     enqueue_fired_scheduled_task,
     enqueue_heartbeat_items,
@@ -503,9 +503,6 @@ async def _subscribe_manager_control_route(
         owner_agent_id=agent.id,
     )
     agent._logger.info("[%s] NATS control route ready for %s.", agent.id, agent.id)
-    # The team lead signs scheduled runs for worker processes without the
-    # scheduler key; such a worker listens for its answers.
-    await subscribe_run_context_routes(agent, adapter, mapper)
 
 
 async def _stop_local_team_members(agent: Any) -> None:
@@ -894,6 +891,13 @@ class UniversalAgent(BaseModel):
         description=(
             "Number of later Strands messages to keep full provider reasoning traces for tool-call "
             "continuation. None disables pruning."
+        ),
+    )
+    timed_wait_limits: TimedWaitLimits = Field(
+        default_factory=TimedWaitLimits,
+        description=(
+            "How long one task may pause itself in total with wait and long_wait "
+            "(agent.max_wait_minutes_without_approval and agent.max_wait_minutes_with_approval)."
         ),
     )
     subtask_timeout_seconds: Optional[float] = Field(
@@ -1391,6 +1395,7 @@ class UniversalAgent(BaseModel):
         self.task_manager.set_owner_identity(
             self.id, self.name, self.team_id, self.named_agent_type
         )
+        self._bind_task_manager_authority_verifier()
         self.task_manager.set_activity_emitter(self.emit_activity_event)
         shared_storage_settings = self.task_manager.storage_settings
         self._conversation_store = ConversationStore(
@@ -1511,6 +1516,22 @@ class UniversalAgent(BaseModel):
 
         # Create the internal Strands Agent
         self._create_strands_agent()
+
+    def _bind_task_manager_authority_verifier(self) -> None:
+        """Pass the active agent host's verifier explicitly into TaskManager's runtime repository (C14)."""
+
+        from access_control.authority_verifier import AuthorityTokenVerifier
+        from custom_agents.access_runtime import _default_agent_trust_source
+        from storage.access_repository import AccessRepository
+
+        if _default_agent_trust_source() is None:
+            return
+        self.task_manager.runtime_state_store.set_authority_verifier(
+            AuthorityTokenVerifier(
+                _default_agent_trust_source,
+                people=AccessRepository(self.task_manager.storage_settings),
+            )
+        )
 
     def _adopt_agent_id(self, new_agent_id: str) -> None:
         """Update an auto-generated agent ID before NATS routes subscribe (A3 partition-scoped IDs)."""
@@ -3997,7 +4018,11 @@ class UniversalAgent(BaseModel):
         *,
         message_handled_at: Optional[str] = None,
         source_queue_name: Optional[str] = None,
+        message_stored_at: Optional[datetime] = None,
     ) -> None:
+        from custom_agents.access_runtime import ensure_meta_issuer_known
+
+        await ensure_meta_issuer_known(self, msg_meta)
         if isinstance(msg_content, ControlInstruction):
             await self.handle_control_message(
                 control_instruction=msg_content,
@@ -4054,6 +4079,7 @@ class UniversalAgent(BaseModel):
                 steering=msg_content,
                 msg_header=msg_header,
                 msg_meta=msg_meta,
+                message_stored_at=message_stored_at,
             )
         elif isinstance(msg_content, AfterActionReport):
             await self._handle_after_action_report(
@@ -4107,6 +4133,7 @@ class UniversalAgent(BaseModel):
                     msg_meta=msg_meta,
                     message_handled_at=message_handled_at,
                     source_queue_name=source_queue_name,
+                    message_stored_at=message_stored_at,
                 )
             else:
                 self._logger.warning(
@@ -4117,6 +4144,7 @@ class UniversalAgent(BaseModel):
                 task_query_msg=msg_content,
                 incoming_msg_header=msg_header,
                 incoming_msg_meta=msg_meta,
+                message_stored_at=message_stored_at,
             )
         elif isinstance(msg_content, SecureCredentialCollectionResult):
             await self._handle_secure_credential_collection_result(
@@ -4866,6 +4894,7 @@ class UniversalAgent(BaseModel):
         await assign_partition_agent_id(self, adapter)
         # This process's protocol 1 host gives the agent a session; it never waits for it.
         attach_agent(self, adapter)
+        self._bind_task_manager_authority_verifier()
         try:
             # A durable subscription can deliver before its setup await returns.
             # Prepare shared schedule state first; start the scheduler only after
@@ -5181,6 +5210,7 @@ class UniversalAgent(BaseModel):
                     msg_meta=msg_meta,
                     message_handled_at=datetime.now(timezone.utc).isoformat(),
                     source_queue_name=delivery.source_queue_name or delivery.logical_route,
+                    message_stored_at=delivery.stored_at,
                 )
             await delivery.ack()
         except Exception as exc:
