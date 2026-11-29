@@ -229,6 +229,7 @@ class PullRunner:
         on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
         bind_only: bool = False,
         on_handler_error: Optional[Callable[[Any, Exception], Awaitable[str]]] = None,
+        is_draining: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.name = name
         self._js = jetstream
@@ -238,6 +239,7 @@ class PullRunner:
         self._ready = ready
         self._callback = callback
         self._is_closing = is_closing
+        self._is_draining = is_draining
         self._logger = logger
         self._subscription: Any = None
         self._task: Optional[asyncio.Task[Any]] = None
@@ -421,13 +423,13 @@ class PullRunner:
     async def _deliver(self, message: Any) -> None:
         """Hand one fetched message to the callback, or give it back to the queue."""
 
-        if self._stopping or self._is_closing():
+        if self._stopping or self._is_closing() or (self._is_draining is not None and self._is_draining()):
             await self._nak(message)
             return
-        if not await self._may_ask():
-            # The receiver became busy or started draining while its fetch was open.
+        if self._policy == FetchPolicy.WHEN_READY and not await self._may_ask():
+            # Another worker may take this task while this one is busy.
             self._logger.debug(
-                "Returned a message to its queue because this receiver is no longer ready. "
+                "Returned a message to its queue because this worker is busy. "
                 "event=nats_pull_returned_to_queue subscription=%s",
                 self.name,
             )

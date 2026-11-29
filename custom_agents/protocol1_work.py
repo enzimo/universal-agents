@@ -27,7 +27,7 @@ import inspect
 import logging
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence, TypeVar
+from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence, TypeVar, get_args
 
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -50,6 +50,7 @@ from custom_messages.enums import (
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+from custom_messages.wire.models import PersonNotifyBodyReasonCode
 from custom_messages.wire.queues import QueueConsumer, agent_consumers
 from custom_transport.base import FetchPolicy
 from custom_transport.protocol1.contract_files import transport as contract_transport
@@ -97,23 +98,9 @@ _VALID_PAUSE_TRIGGERS = frozenset(
 _SIMPLE_FAILURE_CATEGORIES = frozenset(
     {"admission_refused", "budget_exhausted", "deadline_reached", "not_allowed", "error"}
 )
-PROTOCOL1_NOTIFY_REASON_CODES = frozenset(
-    {
-        "delegated_work_started",
-        "delegated_work_progress",
-        "scheduled_fire_coalesced",
-        "task_queue_near_capacity",
-        "task_queue_safety",
-        "model_provider_failover",
-        "tool_setup_workflow",
-        "messages_set_aside",
-        "work_stuck",
-        "work_recovered",
-        "schedule_run_missed",
-        "reasoning_summary_unsupported_repaired",
-        "conflict_outcome",
-        "fixed_reminder",
-    }
+# Derived directly from the generated contract model so reason codes never drift (C35).
+PROTOCOL1_NOTIFY_REASON_CODES: frozenset[str] = frozenset(
+    str(code) for code in get_args(PersonNotifyBodyReasonCode.model_fields["code"].annotation)
 )
 
 
@@ -836,10 +823,15 @@ class AgentProtocol1WorkBridge:
             return result
         return await work()
 
+    def _is_host_draining(self) -> bool:
+        """Fast synchronous drain check used by PullRunner._deliver without a cross-loop hop (C31, C34)."""
+
+        return self._host_accepting_work is not None and not self._host_accepting_work()
+
     async def _check_inbox_ready(self) -> bool:
         """Gate inbox pulls by host drain/accepting state and agent admission readiness on its loop (C30, C31)."""
 
-        if self._host_accepting_work is not None and not self._host_accepting_work():
+        if self._is_host_draining():
             return False
         if self._inbox_ready is None:
             return True
@@ -1188,6 +1180,7 @@ class AgentProtocol1WorkBridge:
             dead_letter_setter=dead_letter_setter,
             outbox=self._outbox,
             signer_agent_id=self.agent_id,
+            is_draining=self._is_host_draining,
             logger=self._logger,
         )
         return control_rx, inbox_rx

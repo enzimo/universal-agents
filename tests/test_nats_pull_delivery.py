@@ -597,3 +597,80 @@ async def test_a_failure_without_the_evidence_of_an_idle_expiry_is_still_a_warni
         assert "expected=false" in lines[1].getMessage()
     else:
         assert runner._js.added == []  # nothing to recreate
+
+
+@pytest.mark.asyncio
+async def test_c34_continuous_mailbox_delivers_when_ready_turns_false_mid_fetch():
+    """C34: A CONTINUOUS mailbox delivers a fetched message even if ready() turned false during
+    the open fetch, without consuming a delivery via nak or running ready() a second time."""
+
+    ready_calls = 0
+    is_ready = True
+
+    def ready() -> bool:
+        nonlocal ready_calls
+        ready_calls += 1
+        return is_ready
+
+    msg = _Message("m1")
+    handled: list[str] = []
+
+    class _FlippingSub(_Subscription):
+        async def fetch(self, batch, timeout):
+            nonlocal is_ready
+            result = await super().fetch(batch, timeout)
+            is_ready = False  # mailbox filled while fetch was open
+            return result
+
+    sub = _FlippingSub([[msg]])
+    runner = _runner(sub, ready=ready, policy=FetchPolicy.CONTINUOUS, handled=handled)
+    task = asyncio.create_task(runner._run())
+    try:
+        for _ in range(50):
+            if handled:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await runner.unsubscribe()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert handled == ["m1"]
+    assert msg.naked is False
+    # ready() ran before fetch (1) and on the next loop iteration (saw False), never inside _deliver.
+    assert ready_calls >= 1
+
+
+@pytest.mark.asyncio
+async def test_c34_is_draining_returns_fetched_message_without_calling_ready_again():
+    """C34: is_draining returns a fetched message via nak without invoking callback or ready()."""
+
+    ready_calls = 0
+
+    def ready() -> bool:
+        nonlocal ready_calls
+        ready_calls += 1
+        return True
+
+    msg = _Message("m_drain")
+    handled: list[str] = []
+
+    async def callback(message):
+        handled.append(message.name)
+
+    runner = PullRunner(
+        name="p1:inbox",
+        jetstream=None,
+        stream_name="S",
+        consumer_config=SimpleNamespace(durable_name="agent~a1"),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=ready,
+        callback=callback,
+        is_closing=lambda: False,
+        is_draining=lambda: True,
+        logger=logging.getLogger("test"),
+    )
+    await runner._deliver(msg)
+    assert msg.naked is True
+    assert handled == []
+    assert ready_calls == 0

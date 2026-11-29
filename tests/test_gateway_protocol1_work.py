@@ -31,6 +31,7 @@ from assistant_gateway.application.delivery_presentation import (
 from assistant_gateway.application.delivery_projection import (
     GatewayDeliveryProjection,
     GatewayDeliveryProjectionSettings,
+    ResolvedProtocol1Delivery,
 )
 from assistant_gateway.application.delivery_service import GatewayDeliveryService
 from assistant_gateway.application.manager_client import (
@@ -48,8 +49,13 @@ from assistant_gateway.delivery_receipts import is_receiptable_delivery
 from assistant_gateway.domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
 from assistant_gateway.message_host import GatewayMessageHost, prepared_gateway_host
 from assistant_gateway.protocol1_work import (
+    GatewayDeliveryReceiptDispatch,
     GatewayProtocol1WorkBridge,
+    GatewayTaskAnswerDispatch,
     GatewayTaskRequestDispatch,
+    NoAdminNoticeTargetError,
+    TargetWorkerEndedError,
+    build_delivery_receipt_body,
     build_task_request_body,
     render_task_result_outcome,
 )
@@ -104,6 +110,7 @@ def _setup_gateway_stack(
     clock: _FakeClock,
     *,
     edge_ids: tuple[str, ...] = ("web",),
+    admin_targets_resolver: Any = None,
 ) -> dict[str, Any]:
     trust, gw_id, lead_id, _nc, gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
     db_path = str(tmp_path / "gateway.db")
@@ -166,6 +173,7 @@ def _setup_gateway_stack(
         requests=request_service,
         manager_client=manager_client,
         identity_provider=lambda: gw_id,
+        admin_targets_resolver=admin_targets_resolver or (lambda: ()),
         clock=clock,
     )
     return {
@@ -1446,3 +1454,288 @@ def test_c32_prepared_gateway_host_reuses_authority_edge_validation(
     assert "event=gateway_expected_host_edges_invalid" in caplog.text
     with pytest.raises(ValueError, match="no configured protocol 1 edges"):
         overlap_host.edge_ids_for_team(TEAM)
+
+
+def test_c33_admin_notify_per_target_tracking_and_no_targets_refusal(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C33: partial failure in multi-admin notice skips already-delivered admins on retry;
+    zero admin targets raises NoAdminNoticeTargetError without acknowledging or recording replay."""
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock, edge_ids=("web",))
+    state_repo = env["state_repo"]
+    delivery_refs: DeliveryRefs = env["delivery_refs"]
+    bridge: GatewayProtocol1WorkBridge = env["bridge"]
+
+    # admin_targets_resolver is required (omitting it raises TypeError).
+    with pytest.raises(TypeError):
+        GatewayProtocol1WorkBridge(  # type: ignore[call-arg]
+            team_id=TEAM,
+            edge_ids=("web",),
+            outbox=env["outbox"],
+            replay_ledger=env["replay_ledger"],
+            projection=env["projection"],
+            requests=env["request_service"],
+            manager_client=env["manager_client"],
+            identity_provider=lambda: env["gw_id"],
+            clock=clock,
+        )
+
+    state_repo.upsert_session(
+        session_key="web:admin1:main",
+        channel_name="web",
+        user_id="admin1",
+        chat_id="chat-admin-1",
+        conversation_id="conv_a1",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="admin1",
+    )
+    state_repo.upsert_session(
+        session_key="web:admin2:main",
+        channel_name="web",
+        user_id="admin2",
+        chat_id="chat-admin-2",
+        conversation_id="conv_a2",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="admin2",
+    )
+    admin1 = state_repo.get_session("web:admin1:main")
+    admin2 = state_repo.get_session("web:admin2:main")
+    assert admin1 is not None and admin2 is not None
+    target1 = ResolvedProtocol1Delivery(
+        session_key="web:admin1:main",
+        session=admin1,
+        delivery_ref=delivery_refs.ref("web:admin1:main"),
+        conversation_id="conv_a1",
+        correlation_id=None,
+        scheduled_job_id=None,
+        original_message_id=None,
+        owner_canonical_user_id="admin1",
+        request_record=None,
+    )
+    target2 = ResolvedProtocol1Delivery(
+        session_key="web:admin2:main",
+        session=admin2,
+        delivery_ref=delivery_refs.ref("web:admin2:main"),
+        conversation_id="conv_a2",
+        correlation_id=None,
+        scheduled_job_id=None,
+        original_message_id=None,
+        owner_canonical_user_id="admin2",
+        request_record=None,
+    )
+
+    signed_no_target = sign_durable_frame(
+        identity=env["lead_id"],
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "notice_no_admin",
+            "recipient": {"type": "administrators"},
+            "text": "Urgent alert with no admin target",
+            "urgency": "normal",
+            "reason": {"source": "code", "code": "messages_set_aside"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        agent="lead",
+        issued_at=clock.now,
+    )
+    (edge_rx,) = bridge.build_edge_receivers(
+        js=env["js"],
+        live=env["gw_live"],
+        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
+        installation=INSTALLATION,
+        runtime_id=env["gw_id"].runtime,
+    )
+
+    # 1. Zero admin targets: raises NoAdminNoticeTargetError, logs error, NOT recorded as delivered.
+    no_target_msg = _FakeJetStreamMsg(
+        subject=signed_no_target.subject,
+        data=signed_no_target.frame_bytes,
+        headers=signed_no_target.headers,
+        stream=edge_rx.spec.stream,
+        seq=1,
+        timestamp=clock.now,
+    )
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(NoAdminNoticeTargetError, match="notice_no_admin"):
+            asyncio.run(edge_rx._handle_message(no_target_msg))
+    assert not no_target_msg.is_acked
+    assert "event=gateway_admin_notify_no_target" in caplog.text
+    assert env["replay_ledger"].lookup(
+        verify_frame(
+            signed_no_target.frame_bytes,
+            trust=env["trust"],
+            receiver=Receiver(INSTALLATION, TEAM, "edge", "web", env["gw_id"].runtime),
+            arrived_on=signed_no_target.subject,
+            now=clock.now,
+            replay=lambda _k: None,
+            headers=signed_no_target.headers,
+        ).replay_key
+    ) is None
+
+    # 2. Two admin targets: second fails on first attempt, succeeds on retry -> first gets exactly 1 copy!
+    delivered_sessions: list[str] = []
+    fail_admin2_once = {"failed": False}
+    orig_handle = env["manager_client"].handle_response
+
+    async def _flaky_handle(envelope: MessageEnvelope) -> None:
+        session_key = envelope.msg_meta.gateway_context.session_key
+        if session_key == "web:admin2:main" and not fail_admin2_once["failed"]:
+            fail_admin2_once["failed"] = True
+            raise RuntimeError("transient chat send timeout")
+        delivered_sessions.append(str(session_key))
+        await orig_handle(envelope)
+
+    env["manager_client"].handle_response = _flaky_handle  # type: ignore[method-assign]
+    bridge._admin_targets_resolver = lambda: (target1, target2)
+
+    signed_multi = sign_durable_frame(
+        identity=env["lead_id"],
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "notice_two_admins",
+            "recipient": {"type": "administrators"},
+            "text": "Set aside alert",
+            "urgency": "normal",
+            "reason": {"source": "code", "code": "messages_set_aside"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        agent="lead",
+        issued_at=clock.now,
+    )
+    attempt1 = _FakeJetStreamMsg(
+        subject=signed_multi.subject,
+        data=signed_multi.frame_bytes,
+        headers=signed_multi.headers,
+        stream=edge_rx.spec.stream,
+        seq=2,
+        timestamp=clock.now,
+    )
+    with pytest.raises(RuntimeError, match="transient chat send timeout"):
+        asyncio.run(edge_rx._handle_message(attempt1))
+    assert not attempt1.is_acked
+    assert delivered_sessions == ["web:admin1:main"]
+
+    # Retry delivers only to admin2 and records replay cleanly.
+    attempt2 = _FakeJetStreamMsg(
+        subject=signed_multi.subject,
+        data=signed_multi.frame_bytes,
+        headers=signed_multi.headers,
+        stream=edge_rx.spec.stream,
+        seq=2,
+        timestamp=clock.now,
+    )
+    asyncio.run(edge_rx._handle_message(attempt2))
+    assert attempt2.is_acked
+    assert delivered_sessions == ["web:admin1:main", "web:admin2:main"]
+    assert not bridge._delivered_admin_targets
+
+
+def test_c35_send_task_answer_requires_explicit_role_liveness_and_worker_id(tmp_path: Path) -> None:
+    """C35: GatewayTaskAnswerDispatch has no default 'lead' role, send_task_answer requires
+    is_agent_live, and a non-lead question without asking_agent_id is refused instead of routed to lead."""
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock, edge_ids=("web",))
+    bridge: GatewayProtocol1WorkBridge = env["bridge"]
+
+    with pytest.raises(TypeError):
+        GatewayTaskAnswerDispatch(  # type: ignore[call-arg]
+            question_id="q1",
+            task_id="t1",
+            root_task_id="t1",
+            person_ref="pref_alice",
+            request_id="req_1",
+            correlation_id="corr_1",
+            text="hi",
+        )
+
+    dispatch_worker_no_id = GatewayTaskAnswerDispatch(
+        question_id="q_missing_worker",
+        task_id="t_sched_1",
+        root_task_id="t_sched_1",
+        person_ref="pref_alice",
+        request_id="req_2",
+        correlation_id="corr_2",
+        asking_agent_id="",
+        asking_agent_role="worker",
+        text="Go ahead",
+    )
+    with pytest.raises(TypeError):
+        asyncio.run(bridge.send_task_answer(dispatch_worker_no_id, current_lead_id="lead"))  # type: ignore[call-arg]
+
+    with pytest.raises(TargetWorkerEndedError, match="no recorded agent id"):
+        asyncio.run(
+            bridge.send_task_answer(
+                dispatch_worker_no_id,
+                current_lead_id="lead",
+                is_agent_live=lambda _aid: True,
+            )
+        )
+
+
+def test_gateway_send_delivery_receipt_produces_valid_signed_frame(tmp_path: Path) -> None:
+    """GatewayProtocol1WorkBridge.send_delivery_receipt signs and publishes delivery.receipt to work.team."""
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock, edge_ids=("web",))
+    bridge: GatewayProtocol1WorkBridge = env["bridge"]
+    js: _BindOnlyFakeJetStream = env["js"]
+
+    body = build_delivery_receipt_body(
+        receipt_id="deliv_rcpt_test_1",
+        delivered_message_id="0193748a-0000-7000-8000-000000000001",
+        task_id="task_cron_1",
+        conversation_id="conv_cron_1",
+        via="digest",
+        schedule_id="sched_1",
+    )
+    assert body["via"] == "digest"
+    assert body["schedule_id"] == "sched_1"
+    with pytest.raises(ValueError, match="Unsupported delivery.receipt via"):
+        build_delivery_receipt_body(
+            receipt_id="r1",
+            delivered_message_id="0193748a-0000-7000-8000-000000000001",
+            task_id="t1",
+            conversation_id="c1",
+            via="unknown",
+        )
+
+    res = asyncio.run(
+        bridge.send_delivery_receipt(
+            GatewayDeliveryReceiptDispatch(
+                receipt_id="deliv_rcpt_test_1",
+                delivered_message_id="0193748a-0000-7000-8000-000000000001",
+                task_id="task_cron_1",
+                conversation_id="conv_cron_1",
+                via="immediate",
+                schedule_id="sched_1",
+            )
+        )
+    )
+    assert res.published is True
+    assert len(js.published) == 1
+    subject, payload, headers = js.published[0]
+    assert subject.endswith(".work.team")
+    assert headers[HEADER_KIND] == "delivery.receipt"
+    verified = verify_frame(
+        payload,
+        trust=env["trust"],
+        receiver=Receiver(INSTALLATION, TEAM, "team_services", TEAM, "team-services"),
+        arrived_on=subject,
+        now=clock.now,
+        replay=lambda _k: None,
+        headers=headers,
+    )
+    assert verified.frame.kind == "delivery.receipt"
+    assert verified.raw["body"]["receipt_id"] == "deliv_rcpt_test_1"
+    assert verified.raw["body"]["via"] == "immediate"
+    assert verified.raw["body"]["task_id"] == "task_cron_1"
+    assert verified.raw["body"]["conversation_id"] == "conv_cron_1"
+    assert verified.raw["body"]["schedule_id"] == "sched_1"

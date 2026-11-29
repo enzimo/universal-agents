@@ -164,6 +164,15 @@ class BlobIndexRepository:
                 PRIMARY KEY (team_id, sha256)
             )"""
             )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS protocol1_blob_request_tasks (
+                team_id TEXT NOT NULL,
+                root_task_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                recorded_at_utc TEXT NOT NULL,
+                PRIMARY KEY (team_id, root_task_id)
+            )"""
+            )
             conn.commit()
 
     def _connect(self) -> Any:
@@ -254,6 +263,83 @@ class BlobIndexRepository:
             conn.commit()
         assert row is not None
         return _row_to_owner(row)
+
+    def set_request_expiry(
+        self,
+        team_id: str,
+        request_id: str,
+        expires_at_utc: datetime,
+    ) -> int:
+        """Update ``expires_at_utc`` for every blob owner row belonging to ``request_id`` (A5)."""
+
+        clean_request = str(request_id or "").strip()
+        if not clean_request:
+            return 0
+        p = self.dialect.bind
+        exp_text = _iso_utc(expires_at_utc)
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"""UPDATE protocol1_blob_owners
+                    SET expires_at_utc = {p}
+                    WHERE team_id = {p} AND owner_kind = 'request' AND owner_id = {p}""",
+                (exp_text, team_id, clean_request),
+            )
+            conn.commit()
+            return int(cursor.rowcount or 0)
+
+    def record_request_task(
+        self,
+        team_id: str,
+        *,
+        root_task_id: str,
+        request_id: str,
+        recorded_at_utc: datetime,
+    ) -> None:
+        """Persist ``root_task_id -> request_id`` from ``task.request`` copies for ``task.result`` retention."""
+
+        clean_task = str(root_task_id or "").strip()
+        clean_req = str(request_id or "").strip()
+        if not clean_task or not clean_req:
+            return
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""INSERT INTO protocol1_blob_request_tasks (
+                    team_id, root_task_id, request_id, recorded_at_utc
+                ) VALUES ({p}, {p}, {p}, {p})
+                ON CONFLICT(team_id, root_task_id) DO UPDATE SET
+                    request_id = excluded.request_id,
+                    recorded_at_utc = excluded.recorded_at_utc""",
+                (team_id, clean_task, clean_req, _iso_utc(recorded_at_utc)),
+            )
+            conn.commit()
+
+    def pop_request_id_for_task(self, team_id: str, root_task_id: str) -> Optional[str]:
+        """Return and remove the ``request_id`` recorded for ``root_task_id``, or ``None``."""
+
+        clean_task = str(root_task_id or "").strip()
+        if not clean_task:
+            return None
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            row = conn.execute(
+                f"""SELECT request_id FROM protocol1_blob_request_tasks
+                    WHERE team_id = {p} AND root_task_id = {p}""",
+                (team_id, clean_task),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+            conn.execute(
+                f"""DELETE FROM protocol1_blob_request_tasks
+                    WHERE team_id = {p} AND root_task_id = {p}""",
+                (team_id, clean_task),
+            )
+            conn.commit()
+            return str(row["request_id"])
 
     def has_owners(self, team_id: str, sha256: str) -> bool:
         """Whether at least one owner row remains for ``(team_id, sha256)``."""

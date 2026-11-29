@@ -17,8 +17,8 @@ Covers:
 - A6 / C04 / C06 / C11: unified team.delete_person_data authorization, blob + DLQ deletion,
   bounded time budget returning retry_later with cumulative progress counts and single background
   continuation joined by repeat calls without re-running blob deletion.
-- C05: LegacyNatsChatNoticeSender produces real UserNotification envelopes accepted by
-  GatewayManagerClient as unsolicited autonomous notifications.
+- C05: Protocol1AdminNoticeSender produces signed protocol 1 person.notify frames
+  (recipient: administrators) delivered through GatewayProtocol1WorkBridge to GatewayManagerClient.
 """
 
 from __future__ import annotations
@@ -38,19 +38,18 @@ import pytest
 
 from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
+from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
 from assistant_gateway.application.manager_client import (
     GatewayManagerClient,
     GatewayManagerClientSettings,
 )
-from custom_agents.stuck_work import ChatRoute
+from assistant_gateway.protocol1_work import decode_person_notify_envelope
 from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding, TeamPersonV1
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext
 from custom_messages.wire.encoding import b64url
-from custom_messages.wire.frame import VerifiedAuthority, VerifiedFrame
+from custom_messages.wire.frame import HEADER_KIND, Receiver, VerifiedAuthority, VerifiedFrame, verify_frame
 from custom_messages.wire.kinds import MAX_FRAME_BYTES
-from custom_messages.transport_codec import decode_envelope
 from custom_transport.protocol1.dead_letters import (
     JS_ERR_NO_MESSAGE_FOUND,
     JS_ERR_STREAM_NOT_FOUND,
@@ -62,14 +61,14 @@ from custom_transport.protocol1.dead_letters import (
 )
 from custom_transport.protocol1.live import LiveHost
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from custom_transport.subjects import NatsSubjectMapper
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings, resolve_storage_settings
+from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from team_services.blobs import PersonDeleteResult
 from team_services.dead_letters import (
     DEAD_LETTER_NOTICE_REASON,
     DeadLetterService,
-    LegacyNatsChatNoticeSender,
+    Protocol1AdminNoticeSender,
     TeamPersonDataOperations,
     TeamPersonDepartureService,
     _VerifiedNoticeItem,
@@ -810,40 +809,26 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
         await asyncio.sleep(0.01)
 
 
-# -- C05: LegacyNatsChatNoticeSender integration with real GatewayManagerClient ------------------
+# -- C05: Protocol1AdminNoticeSender integration with real GatewayManagerClient ------------------
 
 
 @pytest.mark.asyncio
-async def test_c05_legacy_chat_sender_envelope_reaches_gateway_manager_client_unsolicited(
+async def test_c05_protocol1_admin_notice_sender_reaches_gateway_manager_client_unsolicited(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """C05: Real UserNotification envelope from LegacyNatsChatNoticeSender is accepted by GatewayManagerClient."""
+    """C05: Protocol1AdminNoticeSender publishes signed protocol 1 person.notify frames
+    (recipient: administrators, zero chat fields) accepted by GatewayManagerClient."""
 
     nc = DlqFakeNatsConnection()
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    people = PeopleDirectory(access, TEAM)
-    response_route = f"{TEAM}_gateway_response"
-    mapper = NatsSubjectMapper(team_id=TEAM, subject_prefix="ua", user_queue_name=response_route)
-    route = ChatRoute(
-        routing_key=response_route,
-        gateway_context=GatewayContext(
-            gateway_instance_name="inst-1",
-            session_key="default",
-            channel_name="telegram",
-            user_id=ADMIN_ID,
-            canonical_user_id=ADMIN_ID,
-            chat_id="chat-admin-1",
-            delivery_mode="agent_notification",
-        ),
-    )
-    sender = LegacyNatsChatNoticeSender(
-        nc_fn=lambda: nc,
-        mapper=mapper,
-        people=people,
-        owner_person_id=ADMIN_ID,
-        route_fn=lambda: route,
+    ts_live, _worker_live = _make_hosts(nc)
+    outbox_repo = Protocol1DurableOutboxRepository(_storage(tmp_path))
+    sender = Protocol1AdminNoticeSender(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        outbox_repository=outbox_repo,
+        edges_fn=lambda: ("web",),
+        clock=lambda: NOW,
     )
 
     ok = await sender.send_notice(
@@ -855,11 +840,42 @@ async def test_c05_legacy_chat_sender_envelope_reaches_gateway_manager_client_un
     assert ok is True
     assert len(nc.jetstream().published) == 1
     subject, payload, headers = nc.jetstream().published[0]
-    assert subject == mapper.gateway_response_subject(response_route)
-    assert headers["Nats-Msg-Id"] == "p1_dlq:test123"
+    assert subject == f"ua.v1.{TEAM}.team-services-1.work.edge.web"
+    assert headers[HEADER_KIND] == "person.notify"
+    raw_frame = json.loads(payload.decode("utf-8"))
+    assert raw_frame["body"]["recipient"] == {"type": "administrators"}
+    assert raw_frame["body"]["reason"] == {"source": "code", "code": DEAD_LETTER_NOTICE_REASON}
+    assert "chat_id" not in payload.decode("utf-8")
 
-    # Feed the real decoded envelope into GatewayManagerClient's response pipeline -> arrives at on_unsolicited!
-    envelope = decode_envelope(payload)
+    # Verify the signed frame as the gateway edge and feed it into GatewayManagerClient.
+    verified = verify_frame(
+        payload,
+        trust=fixtures.trust_store(),
+        receiver=Receiver(INSTALLATION, TEAM, "edge", "web", "gateway"),
+        arrived_on=subject,
+        now=NOW,
+        replay=lambda _k: None,
+        headers=headers,
+    )
+    admin_session = SimpleNamespace(
+        session_key="web:admin:main",
+        channel_name="web",
+        user_id=ADMIN_ID,
+        chat_id="chat-admin-1",
+        thread_id=None,
+    )
+    resolved = ResolvedProtocol1Delivery(
+        session_key="web:admin:main",
+        session=admin_session,  # type: ignore[arg-type]
+        delivery_ref="dr_admin0000000000000001",
+        conversation_id=None,
+        correlation_id=None,
+        scheduled_job_id=None,
+        original_message_id=None,
+        owner_canonical_user_id=ADMIN_ID,
+        request_record=None,
+    )
+    envelope = decode_person_notify_envelope(verified, resolved=resolved)
     received: list[MessageEnvelope] = []
 
     async def on_unsolicited(env: MessageEnvelope) -> None:
@@ -871,7 +887,7 @@ async def test_c05_legacy_chat_sender_envelope_reaches_gateway_manager_client_un
             user_display_name="Admin",
             team_id=TEAM,
             manager_named_agent_type="TeamArchitect",
-            response_route=response_route,
+            response_route="web",
             initial_manager_id="lead-1",
         ),
         id_generator=SimpleNamespace(new_id=lambda: "id-1"),
@@ -885,10 +901,29 @@ async def test_c05_legacy_chat_sender_envelope_reaches_gateway_manager_client_un
     assert delivered.msg_content.reason == DEAD_LETTER_NOTICE_REASON
     assert delivered.msg_meta is not None
     assert delivered.msg_meta.gateway_context is not None
-    assert delivered.msg_meta.gateway_context.delivery_mode == "autonomous"
     assert delivered.msg_meta.gateway_context.chat_id == "chat-admin-1"
 
-    # Publish failure logs event=protocol1_dlq_chat_failed and returns False.
+    # Multi-edge sends distinct notice_ids (and distinct Nats-Msg-Ids) so UA1_EDGE_WORK does not deduplicate.
+    multi_sender = Protocol1AdminNoticeSender(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        outbox_repository=outbox_repo,
+        edges_fn=lambda: ("web", "chat"),
+        clock=lambda: NOW,
+    )
+    before = len(nc.jetstream().published)
+    assert await multi_sender.send_notice(
+        title="Alert", text="Multi-edge details", notice_id="p1_dlq:multi1", reason=DEAD_LETTER_NOTICE_REASON
+    ) is True
+    added = nc.jetstream().published[before:]
+    assert len(added) == 2
+    assert {item[0] for item in added} == {
+        f"ua.v1.{TEAM}.team-services-1.work.edge.web",
+        f"ua.v1.{TEAM}.team-services-1.work.edge.chat",
+    }
+    assert added[0][2]["Nats-Msg-Id"] != added[1][2]["Nats-Msg-Id"]
+
+    # Publish failure logs event=protocol1_dlq_chat_failed and returns False (while keeping durable outbox row).
     nc.jetstream().fail_on.append((subject, RuntimeError("nats publish refused")))
     with caplog.at_level(logging.ERROR):
         failed = await sender.send_notice(
@@ -900,9 +935,23 @@ async def test_c05_legacy_chat_sender_envelope_reaches_gateway_manager_client_un
         for r in caplog.records
     )
 
-    # Demoted / inactive owner receives no chat alert.
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_MEMBER,)))
-    assert await sender.send_notice(title="t", text="x", notice_id="p1_dlq:nonadmin", reason=DEAD_LETTER_NOTICE_REASON) is False
+    # No configured gateway edges returns False and logs event=protocol1_dlq_chat_failed.
+    caplog.clear()
+    no_edge_sender = Protocol1AdminNoticeSender(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        outbox_repository=outbox_repo,
+        edges_fn=lambda: (),
+        clock=lambda: NOW,
+    )
+    with caplog.at_level(logging.ERROR):
+        assert await no_edge_sender.send_notice(
+            title="t", text="x", notice_id="p1_dlq:noedges", reason=DEAD_LETTER_NOTICE_REASON
+        ) is False
+    assert any(
+        "event=protocol1_dlq_chat_failed" in r.getMessage() and "p1_dlq:noedges" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 # -- C19, C20, C22 fixes -------------------------------------------------------------------------

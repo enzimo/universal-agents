@@ -22,6 +22,12 @@ from topic_tags import TOPIC_TAG_MAX, normalize_topic_tag, normalize_topic_tags
 from storage.operation_outcomes import (
     CommandOutcome, StoredOutcome, ensure_outcome_table, stored_outcome, save_refusal, purge_expired,
 )
+from storage.protocol1_replay_ledger import (
+    ReplayAdmission,
+    ReplayStatus,
+    admit_once,
+    ensure_replay_ledger_table,
+)
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
@@ -319,6 +325,17 @@ class ConversationRepository(Protocol):
         delivered_at: Optional[str] = None,
     ) -> Optional[dict[str, Any]]: ...
 
+    def apply_protocol1_delivery_receipt(
+        self,
+        *,
+        task_id: str,
+        conversation_id: str,
+        delivery_state: str,
+        delivery_via: str,
+        delivered_at: str,
+        replay_admission: ReplayAdmission,
+    ) -> tuple[Optional[dict[str, Any]], ReplayStatus]: ...
+
     def list_conversations(
         self,
         *,
@@ -544,6 +561,7 @@ class _RelationalConversationRepository:
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             ensure_outcome_table(conn)
+            ensure_replay_ledger_table(conn, self._dialect)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS conversation_threads (
@@ -1598,6 +1616,73 @@ class _RelationalConversationRepository:
             )
             conn.commit()
         return self.get_turn_by_task_id(row["task_id"])
+
+    def apply_protocol1_delivery_receipt(
+        self,
+        *,
+        task_id: str,
+        conversation_id: str,
+        delivery_state: str,
+        delivery_via: str,
+        delivered_at: str,
+        replay_admission: ReplayAdmission,
+    ) -> tuple[Optional[dict[str, Any]], ReplayStatus]:
+        """Atomically record ``replay_admission`` and mark the conversation turn delivered (C03)."""
+
+        matched_task_id: Optional[str] = None
+        p = self._dialect.bind
+
+        def _apply(conn: Any) -> None:
+            nonlocal matched_task_id
+            row = conn.execute(
+                f"""
+                SELECT conversation_id, task_id
+                FROM conversation_task_links
+                WHERE conversation_id = {p} AND task_id = {p}
+                LIMIT 1
+                """,
+                (conversation_id, task_id),
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    f"""
+                    SELECT conversation_id, task_id
+                    FROM conversation_task_links
+                    WHERE task_id = {p}
+                    ORDER BY updated_at DESC
+                    LIMIT 1
+                    """,
+                    (task_id,),
+                ).fetchone()
+            if row is None:
+                return
+            matched_task_id = str(row["task_id"])
+            conn.execute(
+                f"""
+                UPDATE conversation_task_links
+                SET delivery_state = {p}, delivery_via = {p}, delivered_at = {p}, updated_at = {p}
+                WHERE conversation_id = {p} AND task_id = {p}
+                """,
+                (
+                    delivery_state,
+                    delivery_via,
+                    delivered_at,
+                    utc_now_iso(),
+                    row["conversation_id"],
+                    row["task_id"],
+                ),
+            )
+
+        with self._connect() as conn:
+            conn.begin_write()
+            status = admit_once(conn, self._dialect, replay_admission, _apply)
+            if status is ReplayStatus.NEW:
+                conn.commit()
+            else:
+                conn.rollback()
+        if status is not ReplayStatus.NEW or matched_task_id is None:
+            return None, status
+        return self.get_turn_by_task_id(matched_task_id), status
 
     def list_conversations(
         self,

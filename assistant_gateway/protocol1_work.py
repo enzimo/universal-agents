@@ -30,7 +30,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Literal, Mapping, Optional, Sequence
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence, get_args
 
 from assistant_gateway.application.delivery_projection import (
     DeliveryPersonMismatch,
@@ -65,6 +65,7 @@ from custom_messages.enums import (
 )
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, VerifiedFrame
+from custom_messages.wire.models import DeliveryReceiptBody
 from custom_messages.wire.queues import edge_consumer
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
@@ -108,6 +109,9 @@ PROTOCOL1_GATEWAY_ORIGINS = frozenset(
     }
 )
 PROTOCOL1_ANSWER_DECISIONS = frozenset(decision.value for decision in TaskQueryDecision)
+PROTOCOL1_DELIVERY_RECEIPT_VIA: frozenset[str] = frozenset(
+    str(via) for via in get_args(DeliveryReceiptBody.model_fields["via"].annotation)
+)
 
 
 def default_origin_for_delivery_mode(delivery_mode: str) -> str:
@@ -643,8 +647,58 @@ def build_task_answer_body(
     return body
 
 
+def build_delivery_receipt_body(
+    *,
+    receipt_id: str,
+    delivered_message_id: str,
+    task_id: str,
+    conversation_id: str,
+    via: str,
+    schedule_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a protocol 1 ``delivery.receipt`` body (no chat fields)."""
+
+    clean_receipt = str(receipt_id or "").strip()
+    clean_msg = str(delivered_message_id or "").strip()
+    clean_task = str(task_id or "").strip()
+    clean_conv = str(conversation_id or "").strip()
+    if not clean_receipt or not clean_msg or not clean_task or not clean_conv:
+        raise ValueError(
+            "delivery.receipt requires non-empty receipt_id, delivered_message_id, task_id, and conversation_id"
+        )
+    normalized_via = str(via or "").strip().lower()
+    if normalized_via not in PROTOCOL1_DELIVERY_RECEIPT_VIA:
+        raise ValueError(f"Unsupported delivery.receipt via value {via!r}")
+    body: dict[str, Any] = {
+        "receipt_id": clean_receipt,
+        "delivered_message_id": clean_msg,
+        "task_id": clean_task,
+        "conversation_id": clean_conv,
+        "via": normalized_via,
+    }
+    if schedule_id and str(schedule_id).strip():
+        body["schedule_id"] = str(schedule_id).strip()
+    return body
+
+
 class TargetWorkerEndedError(RuntimeError):
     """Raised when answering a question from a non-lead worker that has already ended (C06)."""
+
+
+class NoAdminNoticeTargetError(RuntimeError):
+    """Raised when an administrator ``person.notify`` has no resolvable administrator target (C33)."""
+
+
+@dataclass(frozen=True)
+class GatewayDeliveryReceiptDispatch:
+    """Inputs for one protocol 1 ``delivery.receipt`` dispatch to ``work.team``."""
+
+    receipt_id: str
+    delivered_message_id: str
+    task_id: str
+    conversation_id: str
+    via: str
+    schedule_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -672,7 +726,7 @@ class GatewayTaskRequestDispatch:
 
 @dataclass(frozen=True)
 class GatewayTaskAnswerDispatch:
-    """Inputs for one protocol 1 ``task.answer`` dispatch from the gateway to the asking agent."""
+    """Inputs for one protocol 1 ``task.answer`` dispatch from the gateway to the asking agent (C35)."""
 
     question_id: str
     task_id: str
@@ -680,8 +734,8 @@ class GatewayTaskAnswerDispatch:
     person_ref: str
     request_id: str
     correlation_id: str
-    asking_agent_id: Optional[str] = None
-    asking_agent_role: str = "lead"
+    asking_agent_id: Optional[str]
+    asking_agent_role: str
     text: Optional[str] = None
     text_file: Optional[Mapping[str, Any]] = None
     attachments: Sequence[Mapping[str, Any]] = ()
@@ -704,12 +758,14 @@ class GatewayProtocol1WorkBridge:
         requests: GatewayRequestService,
         manager_client: GatewayManagerClient,
         identity_provider: Callable[[], HostIdentity],
-        admin_targets_resolver: Optional[Callable[[], Sequence[ResolvedProtocol1Delivery]]] = None,
+        admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
         if not edge_ids:
             raise ValueError("GatewayProtocol1WorkBridge requires at least one configured edge id")
+        if admin_targets_resolver is None:
+            raise ValueError("GatewayProtocol1WorkBridge requires admin_targets_resolver")
         self.team_id = team_id
         self.edge_ids = tuple(edge_ids)
         self._outbox = outbox
@@ -724,6 +780,8 @@ class GatewayProtocol1WorkBridge:
         # Keys of frames whose chat delivery already succeeded while the subsequent
         # replay-ledger write failed, so redeliveries never send a duplicate reply (C27).
         self._delivered_unrecorded: dict[tuple[str, str, str, int, str], None] = {}
+        # Per-frame set of administrator session keys already delivered across retries (C33).
+        self._delivered_admin_targets: dict[tuple[str, str, str, int, str], set[str]] = {}
 
     @property
     def primary_edge(self) -> str:
@@ -785,29 +843,69 @@ class GatewayProtocol1WorkBridge:
             },
         )
 
+    async def send_delivery_receipt(
+        self,
+        dispatch: GatewayDeliveryReceiptDispatch,
+    ) -> PublishAttemptResult:
+        """Sign and enqueue a protocol 1 ``delivery.receipt`` to ``work.team`` (parity row 12)."""
+
+        identity = self._identity_provider()
+        body = build_delivery_receipt_body(
+            receipt_id=dispatch.receipt_id,
+            delivered_message_id=dispatch.delivered_message_id,
+            task_id=dispatch.task_id,
+            conversation_id=dispatch.conversation_id,
+            via=dispatch.via,
+            schedule_id=dispatch.schedule_id,
+        )
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": "team_services",
+            "id": self.team_id,
+        }
+        return await self._outbox.enqueue_and_publish(
+            kind="delivery.receipt",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            correlation={
+                "receipt_id": dispatch.receipt_id,
+                "task_id": dispatch.task_id,
+                "conversation_id": dispatch.conversation_id,
+            },
+        )
+
     async def send_task_answer(
         self,
         dispatch: GatewayTaskAnswerDispatch,
         *,
         current_lead_id: Optional[str],
-        is_agent_live: Optional[Callable[[str], bool]] = None,
+        is_agent_live: Callable[[str], bool],
     ) -> PublishAttemptResult:
-        """Sign and enqueue a protocol 1 ``task.answer`` to the asking agent (C06).
+        """Sign and enqueue a protocol 1 ``task.answer`` to the asking agent (C06, C35).
 
         Questions asked by the team lead route to ``current_lead_id`` (so answers survive a
         lead restart). Questions asked by a non-lead worker route only to that worker while it
-        is still live; if that worker has ended, raises ``TargetWorkerEndedError`` instead of
-        redirecting to the team lead.
+        is still live; if ``asking_agent_id`` is missing or that worker has ended, raises
+        ``TargetWorkerEndedError`` instead of redirecting to the team lead.
         """
 
-        role = str(dispatch.asking_agent_role or "lead").strip().lower()
-        if role == "lead" or not dispatch.asking_agent_id:
+        role = str(dispatch.asking_agent_role or "").strip().lower()
+        if not role:
+            raise ValueError("GatewayTaskAnswerDispatch requires a non-empty asking_agent_role")
+        if role == "lead":
             if not current_lead_id or not current_lead_id.strip():
                 raise RuntimeError("No live team lead is currently available to receive task.answer.")
             target_agent_id = current_lead_id.strip()
         else:
-            target_agent_id = dispatch.asking_agent_id.strip()
-            if is_agent_live is not None and not is_agent_live(target_agent_id):
+            target_agent_id = str(dispatch.asking_agent_id or "").strip()
+            if not target_agent_id:
+                raise TargetWorkerEndedError(
+                    f"Question {dispatch.question_id!r} came from a non-lead worker with no recorded agent id, "
+                    "so this answer cannot be routed safely."
+                )
+            if not is_agent_live(target_agent_id):
                 raise TargetWorkerEndedError(
                     f"The worker ({target_agent_id}) that asked question {dispatch.question_id!r} "
                     "is no longer running, so this answer cannot be delivered to it."
@@ -911,6 +1009,7 @@ class GatewayProtocol1WorkBridge:
             )
             return ReplayStatus.NEW
         self._delivered_unrecorded.pop(key, None)
+        self._delivered_admin_targets.pop(key, None)
         return status
 
     def _resolve_delivery_or_refuse(
@@ -999,17 +1098,33 @@ class GatewayProtocol1WorkBridge:
         body: Mapping[str, Any],
         task_id: str,
     ) -> ReplayStatus:
-        targets = list(self._admin_targets_resolver()) if self._admin_targets_resolver is not None else []
+        targets = list(self._admin_targets_resolver())
         if not targets:
-            self._logger.warning(
-                "Gateway received an administrator person.notify with no resolvable administrator target. "
+            notice_id = str(body.get("notice_id") or delivery.verified.frame.message_id)
+            self._logger.error(
+                "Gateway received an administrator person.notify with no resolvable administrator target; "
+                "refusing silent acknowledgement so the notice is retried and reported. "
                 "event=gateway_admin_notify_no_target notice_id=%s message_id=%s",
-                body.get("notice_id") or "-",
+                notice_id,
                 delivery.verified.frame.message_id,
             )
+            raise NoAdminNoticeTargetError(
+                f"No resolvable administrator target for notice {notice_id}"
+            )
+        key = self._delivery_key(delivery)
+        already_sent = self._delivered_admin_targets.get(key)
+        if already_sent is None:
+            if len(self._delivered_admin_targets) >= _MAX_UNRECORDED_DELIVERIES:
+                oldest = next(iter(self._delivered_admin_targets))
+                self._delivered_admin_targets.pop(oldest, None)
+            already_sent = set()
+            self._delivered_admin_targets[key] = already_sent
         for target in targets:
+            if target.session_key in already_sent:
+                continue
             envelope = decode_person_notify_envelope(delivery.verified, resolved=target)
             await self._manager_client.handle_response(envelope)
+            already_sent.add(target.session_key)
         return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=None)
 
     async def _handle_person_notify(self, delivery: DurableDelivery) -> ReplayStatus:
@@ -1112,7 +1227,7 @@ def create_gateway_protocol1_work_bridge(
     requests: GatewayRequestService,
     manager_client: GatewayManagerClient,
     identity_provider: Callable[[], HostIdentity],
-    admin_targets_resolver: Optional[Callable[[], Sequence[ResolvedProtocol1Delivery]]] = None,
+    admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
     partitions: Optional[int] = None,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
@@ -1144,13 +1259,17 @@ def create_gateway_protocol1_work_bridge(
 
 
 __all__ = [
+    "GatewayDeliveryReceiptDispatch",
     "GatewayProtocol1WorkBridge",
     "GatewayTaskAnswerDispatch",
     "GatewayTaskRequestDispatch",
+    "NoAdminNoticeTargetError",
     "PROTOCOL1_ANSWER_DECISIONS",
     "PROTOCOL1_DELIVERY_MODES",
+    "PROTOCOL1_DELIVERY_RECEIPT_VIA",
     "PROTOCOL1_GATEWAY_ORIGINS",
     "TargetWorkerEndedError",
+    "build_delivery_receipt_body",
     "build_task_answer_body",
     "build_task_request_body",
     "create_gateway_protocol1_work_bridge",

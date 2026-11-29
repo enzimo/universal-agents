@@ -8,8 +8,8 @@ Implements step 4's team-services responsibilities (``contracts/messages/v1/READ
   summarizes permanently invalid notices, commits the administrators' ``AccessNoticeV1`` and
   per-``(team_id, issuer_runtime, copy_id)`` + per-original receipts atomically in
   ``AccessRepository``, sends one chat notice through the injectable ``ChatNoticeSender`` port
-  (defaulting to a legacy ``UserNotification`` envelope until step 6 moves it to
-  ``person.notify``), and holds a batch with ``+WPI`` whenever storing the Inbox notice and
+  (protocol 1 ``person.notify`` with ``recipient: {"type": "administrators"}`` via
+  ``Protocol1AdminNoticeSender``), and holds a batch with ``+WPI`` whenever storing the Inbox notice and
   receipts fails so outages never burn ``dlq~<team>`` deliveries and recovery cannot duplicate
   chat alerts. If the process crashes after committing the Inbox notice and receipts but before
   the chat send completes, that batch's chat copy is lost (the Inbox notice is durable; a
@@ -40,7 +40,7 @@ import logging
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Collection, Mapping, Optional, Protocol, Sequence
+from typing import Any, Callable, Collection, Mapping, Optional, Protocol, Sequence, get_args
 
 from nats.errors import TimeoutError as NatsTimeoutError
 from nats.js.errors import NotFoundError
@@ -48,23 +48,17 @@ from pydantic import TypeAdapter, ValidationError
 
 from access_control.people import PERSON_ROLE_ADMIN, is_administrator
 from access_control.people_directory import PeopleDirectory, PersonNow
-from custom_agents.stuck_work import ChatRoute
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1, PersonStanding
-from custom_messages.contracts.delivery_v1 import UserNotification
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.enums import RequesterType
 from custom_messages.wire.encoding import b64url
 from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, INSTALLATION_SCOPE
-from custom_messages.wire.models import RuntimeId
+from custom_messages.wire.models import PersonNotifyBodyReasonCode, RuntimeId
 from custom_messages.wire.queues import (
     edge_from_work_subject,
     edge_stream_name,
     edge_subjects_filter,
 )
 from custom_messages.wire.refusals import FrameRefused
-from custom_messages.transport_codec import encode_envelope
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.dead_letters import (
     DEFAULT_NEAR_EXPIRY_MARGIN_SECONDS,
@@ -97,17 +91,16 @@ from custom_transport.protocol1.dead_letters import (
     message_stored_timestamp_ns,
     parse_dlq_notice_subject,
     parse_dlq_raw_subject,
-    publish_jetstream_message,
     raw_copy_names_person,
     stream_info,
     stream_subject_counts,
     sweep_exhausted_streams,
 )
-from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
+from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
 from custom_transport.protocol1.joining import AUTHORITY_RUNTIME
-from custom_transport.protocol1.live import LiveHost, answer_headers
-from custom_transport.subjects import NatsSubjectMapper
+from custom_transport.protocol1.live import LiveHost, answer_headers, utc_now
 from storage.access_repository import AccessRepository
+from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from team_services.blobs import LEAD_HOST_ROLE, BlobService
 from team_services.people import GATEWAY_ROLE, command_person
 from team_services.service import OperationFamily
@@ -143,6 +136,11 @@ TEAM_PERSON_DATA_SIDE_BY_SIDE_KINDS = frozenset(TEAM_PERSON_DATA_KINDS)
 
 _DEPARTED_STANDINGS = frozenset({PersonStanding.DISABLED, PersonStanding.REMOVED})
 _SHORT_TEXT_MAX = 500
+_LONG_TEXT_MAX = 32768
+_RECORD_ID_MAX = 128
+_NOTIFY_REASON_CODES: frozenset[str] = frozenset(
+    str(code) for code in get_args(PersonNotifyBodyReasonCode.model_fields["code"].annotation)
+)
 _INBOX_TITLE_MAX = 400
 _INBOX_SUMMARY_MAX = 4000
 _RUNTIME_ID_ADAPTER: TypeAdapter[str] = TypeAdapter(RuntimeId)
@@ -469,101 +467,129 @@ def format_dlq_admin_notice(
     )
 
 
-class LegacyNatsChatNoticeSender:
-    """Send administrator dead-letter chat notices as legacy ``UserNotification`` envelopes (C05).
+def _edge_notice_id(notice_id: str, edge_id: str, *, multi_edge: bool) -> str:
+    clean = str(notice_id or "").strip()
+    if not multi_edge:
+        return clean[:_RECORD_ID_MAX]
+    suffix = f":{edge_id}"
+    return f"{clean[: _RECORD_ID_MAX - len(suffix)]}{suffix}"
 
-    Replaced by ``person.notify`` once step 6 moves gateway notifications onto protocol 1.
+
+class Protocol1AdminNoticeSender:
+    """Send administrator dead-letter alerts as protocol 1 ``person.notify`` frames to gateway edges.
+
+    Replaces the pre-step-6a ``LegacyNatsChatNoticeSender`` with durable protocol 1 outbox
+    delivery carrying ``recipient: {"type": "administrators"}`` and zero chat fields.
     """
 
     def __init__(
         self,
         *,
-        nc_fn: Callable[[], Any],
-        mapper: NatsSubjectMapper,
-        people: PeopleDirectory,
-        owner_person_id: str,
-        route_fn: Callable[[], Optional[ChatRoute]],
-        sender_id: str = TEAM_SERVICES_RUNTIME,
+        team_id: str,
+        live_fn: Callable[[], Optional[LiveHost]],
+        outbox_repository: Protocol1DurableOutboxRepository,
+        edges_fn: Callable[[], Sequence[str]],
+        owner_scope: Optional[str] = None,
+        clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
-        self._nc_fn = nc_fn
-        self._mapper = mapper
-        self._people = people
-        self._owner_person_id = owner_person_id
-        self._route_fn = route_fn
-        self._sender_id = sender_id
+        self._team_id = team_id
+        self._live_fn = live_fn
+        self._outbox_repository = outbox_repository
+        self._edges_fn = edges_fn
+        self._owner_scope = owner_scope or f"team_services:{team_id}"
+        self._clock = clock
         self._logger = logger
 
-    def _active_admin_route(self) -> Optional[ChatRoute]:
-        person = self._people.person(self._owner_person_id)
-        if not person.active or not is_administrator(person.roles):
-            return None
-        return self._route_fn()
-
-    def build_envelope(
-        self,
-        route: ChatRoute,
+    @staticmethod
+    def build_body(
         *,
         title: str,
         text: str,
         notice_id: str,
         reason: str,
-    ) -> MessageEnvelope:
-        context = route.gateway_context.model_copy(
-            update={
-                "scheduled_job_id": None,
-                "schedule_owner_agent_id": None,
-                "heartbeat_source_id": None,
-                "delivery_mode": "autonomous",
-            }
+    ) -> dict[str, Any]:
+        combined = f"{title}\n\n{text}".strip()
+        if len(combined) > _LONG_TEXT_MAX:
+            combined = combined[: _LONG_TEXT_MAX - 3] + "..."
+        clean_reason = str(reason or "").strip()
+        reason_obj: dict[str, Any] = (
+            {"source": "code", "code": clean_reason}
+            if clean_reason in _NOTIFY_REASON_CODES
+            else {"source": "agent", "note": _short_message(clean_reason or DEAD_LETTER_NOTICE_REASON)}
         )
-        return MessageEnvelope(
-            msg_content=UserNotification(
-                text=f"{title}\n\n{text}",
-                urgency="normal",
-                reason=reason,
-                source_task_id=None,
-                source_agent_id=self._sender_id,
-                source_agent_name="Team Services",
-            ),
-            msg_meta=MessageMeta(
-                from_agent_name="Team Services",
-                msg_correlation_id=notice_id,
-                requester_type=RequesterType.AGENT_REQUESTER,
-                is_response_requested=False,
-                gateway_context=context,
-            ),
-            msg_header=MessageHeader(
-                from_agent_id=self._sender_id,
-                to_routing_path=route.routing_key,
-                response_routing_key=self._sender_id,
-                idempotency_key=notice_id,
-            ),
-        )
+        return {
+            "notice_id": notice_id,
+            "recipient": {"type": "administrators"},
+            "text": combined,
+            "urgency": "normal",
+            "reason": reason_obj,
+        }
 
     async def send_notice(self, *, title: str, text: str, notice_id: str, reason: str) -> bool:
         try:
-            route = await asyncio.to_thread(self._active_admin_route)
-            if route is None:
+            live = self._live_fn()
+            if live is None:
+                self._logger.error(
+                    "Could not send the dead-letter administrator notice because LiveHost is unavailable. "
+                    "event=protocol1_dlq_chat_failed team=%s notice_id=%s",
+                    self._team_id,
+                    notice_id,
+                )
                 return False
-            nc = self._nc_fn()
-            if nc is None:
+            edges = tuple(dict.fromkeys(str(edge).strip() for edge in self._edges_fn() if str(edge).strip()))
+            if not edges:
+                self._logger.error(
+                    "Could not send the dead-letter administrator notice because no gateway edge is configured. "
+                    "event=protocol1_dlq_chat_failed team=%s notice_id=%s",
+                    self._team_id,
+                    notice_id,
+                )
                 return False
-            envelope = self.build_envelope(route, title=title, text=text, notice_id=notice_id, reason=reason)
-            subject = self._mapper.route_subject(route.routing_key, envelope=envelope)
-            payload = encode_envelope(envelope)
-            headers = {
-                "Nats-Msg-Id": notice_id,
-                "UA-Message-Class": "UserNotification",
-                "UA-Correlation-Id": notice_id,
-                "UA-From-Agent": self._sender_id,
-            }
-            await publish_jetstream_message(nc, subject, payload, headers=headers)
-            return True
+            js = jetstream_for_host(live)
+            outbox = Protocol1DurableOutbox(
+                self._outbox_repository,
+                js,
+                owner_scope=self._owner_scope,
+                identity_provider=lambda: live.identity,
+                clock=self._clock,
+                logger=self._logger,
+            )
+            multi_edge = len(edges) > 1
+            any_published = False
+            for edge_id in edges:
+                per_edge_id = _edge_notice_id(notice_id, edge_id, multi_edge=multi_edge)
+                body = self.build_body(title=title, text=text, notice_id=per_edge_id, reason=reason)
+                audience = {
+                    "installation": live.identity.installation,
+                    "team": self._team_id,
+                    "target": "edge",
+                    "id": edge_id,
+                }
+                result = await outbox.enqueue_and_publish(
+                    kind="person.notify",
+                    team=self._team_id,
+                    body=body,
+                    audience=audience,
+                    correlation={"notice_id": per_edge_id, "edge_id": edge_id},
+                )
+                if result.published:
+                    any_published = True
+                else:
+                    self._logger.error(
+                        "Could not publish the dead-letter administrator notice immediately; kept in durable outbox. "
+                        "event=protocol1_dlq_chat_failed team=%s notice_id=%s edge_id=%s status=%s",
+                        self._team_id,
+                        per_edge_id,
+                        edge_id,
+                        result.status,
+                    )
+            return any_published
         except Exception:
             self._logger.error(
-                "Could not send the dead-letter chat notice to administrators. "
-                "event=protocol1_dlq_chat_failed notice_id=%s",
+                "Could not send the dead-letter administrator notice to gateway edges. "
+                "event=protocol1_dlq_chat_failed team=%s notice_id=%s",
+                self._team_id,
                 notice_id,
                 exc_info=True,
             )
@@ -2772,8 +2798,8 @@ __all__ = [
     "DeadLetterMaintenanceReport",
     "DeadLetterService",
     "FormattedAdminNotice",
-    "LegacyNatsChatNoticeSender",
     "PersonDataDeleteReply",
+    "Protocol1AdminNoticeSender",
     "RawCopyScanReport",
     "TeamPersonDataOperations",
     "TeamPersonDepartureService",

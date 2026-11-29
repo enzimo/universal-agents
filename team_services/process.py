@@ -56,15 +56,17 @@ from custom_transport.protocol1.delivery_refs import DeliveryRefs
 from storage.knowledge_repository import create_knowledge_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from default_values import TRANSPORT_DEFAULTS
-from custom_agents.instance_delivery_context import owner_route_from_config
-from custom_agents.stuck_work import ChatRoute
+from installation_authority.expected_hosts import read_expected_hosts, validate_expected_host_edges
+from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger
 from team_services.blobs import BlobOperations, BlobService
 from team_services.dead_letters import (
     DeadLetterService,
-    LegacyNatsChatNoticeSender,
+    Protocol1AdminNoticeSender,
     TeamPersonDataOperations,
     TeamPersonDepartureService,
 )
+from team_services.work_inbox import TeamWorkInbox
 from team_services.lock import LockLost, SingleInstanceLock
 from team_services.knowledge import KnowledgeOperations
 from team_services.memory import MemoryOperations
@@ -414,23 +416,45 @@ def team_operations(
     if host is not None:
         assert scheduler is not None
         families.append(scheduler.family())
-        mapper = NatsSubjectMapper(
-            team_id=config.manager.team_id,
-            subject_prefix=config.transport.subject_prefix,
-            user_queue_name=config.manager.response_queue_name,
-        )
-        def _owner_chat_route() -> Optional[ChatRoute]:
-            found = owner_route_from_config(config, config.user.canonical_user_id)
-            return None if found is None else ChatRoute(routing_key=found[0], gateway_context=found[1])
+        team_id = config.manager.team_id
+        outbox_repo = Protocol1DurableOutboxRepository(storage)
+        replay_ledger = Protocol1ReplayLedger(storage, receiver_scope=f"team~{team_id}")
+        outbox_scope = f"team_services:{team_id}"
 
-        chat_sender = LegacyNatsChatNoticeSender(
-            nc_fn=lambda: host.nc,
-            mapper=mapper,
-            people=people,
-            owner_person_id=config.user.canonical_user_id,
-            route_fn=_owner_chat_route,
+        def _gateway_edges() -> tuple[str, ...]:
+            try:
+                hosts = read_expected_hosts(config.layout.trust_expected_hosts_path)
+                return validate_expected_host_edges(hosts, teams=(team_id,)).get(team_id, ())
+            except Exception:
+                _LOGGER.warning(
+                    "Could not read configured gateway edges from expected-hosts.json. "
+                    "event=team_services_gateway_edges_unreadable team=%s",
+                    team_id,
+                    exc_info=True,
+                )
+                return ()
+
+        chat_sender = Protocol1AdminNoticeSender(
+            team_id=team_id,
+            live_fn=lambda: host.live,
+            outbox_repository=outbox_repo,
+            edges_fn=_gateway_edges,
+            owner_scope=outbox_scope,
+            clock=clock,
             logger=_LOGGER,
         )
+        work_inbox = TeamWorkInbox(
+            team_id=team_id,
+            live_fn=lambda: host.live,
+            conversations=conversations,
+            outbox_repository=outbox_repo,
+            replay_ledger=replay_ledger,
+            blobs=blob_service,
+            owner_scope=outbox_scope,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        families.append(work_inbox.family())
         dead_letters = DeadLetterService(
             team_id=config.manager.team_id,
             live_fn=lambda: host.live,

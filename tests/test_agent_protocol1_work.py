@@ -1672,6 +1672,7 @@ def test_task_question_and_task_answer_roundtrip_and_ended_worker_refusal(tmp_pa
                 selected_choice_ids=("pdf",),
             ),
             current_lead_id="lead",
+            is_agent_live=lambda _aid: True,
         )
     )
     assert ans_res.published is True
@@ -1868,3 +1869,16 @@ def test_person_notify_roundtrip_person_and_administrators(tmp_path: Path) -> No
     refusals = [p for p in gw_js.published if p[2].get(HEADER_KIND) == "delivery.refused"]
     assert len(refusals) == 1
     assert json.loads(refusals[0][1].decode())["body"]["reason"] == "task_unknown"
+
+
+def test_c35_notify_reason_codes_derived_from_generated_contract_model() -> None:
+    """C35: PROTOCOL1_NOTIFY_REASON_CODES is derived directly from generated PersonNotifyBodyReasonCode."""
+
+    from typing import get_args
+
+    from custom_agents.protocol1_work import PROTOCOL1_NOTIFY_REASON_CODES
+    from custom_messages.wire.models import PersonNotifyBodyReasonCode
+
+    expected = frozenset(get_args(PersonNotifyBodyReasonCode.model_fields["code"].annotation))
+    assert expected
+    assert PROTOCOL1_NOTIFY_REASON_CODES == expected

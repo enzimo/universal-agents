@@ -412,6 +412,76 @@ class BlobService:
             remaining = store_full
         return deleted, failed
 
+    async def mark_request_ended(
+        self,
+        request_id: str,
+        *,
+        ended_at: Optional[datetime] = None,
+    ) -> int:
+        """Start the retention countdown for every blob owned by ``request_id`` from ``ended_at`` (A5)."""
+
+        clean_request = str(request_id or "").strip()
+        if not clean_request:
+            return 0
+        end_utc = _utc(self._clock() if ended_at is None else ended_at)
+        expires_at = end_utc + timedelta(days=self._retention_days)
+        async with self._lock:
+            updated = await asyncio.to_thread(
+                self._repository.set_request_expiry,
+                self._team_id,
+                clean_request,
+                expires_at,
+            )
+        if updated:
+            self._logger.info(
+                "Updated blob retention expiry after request ended. "
+                "event=blob_request_ended team=%s request_id=%s owners_updated=%d expires_at=%s",
+                self._team_id,
+                clean_request,
+                updated,
+                format_timestamp(expires_at),
+            )
+        return updated
+
+    async def record_request_task(
+        self,
+        *,
+        root_task_id: str,
+        request_id: str,
+        recorded_at: Optional[datetime] = None,
+    ) -> None:
+        """Record ``root_task_id -> request_id`` so terminal ``task.result`` copies end retention."""
+
+        when = _utc(self._clock() if recorded_at is None else recorded_at)
+        async with self._lock:
+            await asyncio.to_thread(
+                self._repository.record_request_task,
+                self._team_id,
+                root_task_id=root_task_id,
+                request_id=request_id,
+                recorded_at_utc=when,
+            )
+
+    async def mark_request_ended_for_task(
+        self,
+        task_id: str,
+        *,
+        ended_at: Optional[datetime] = None,
+    ) -> int:
+        """Resolve ``task_id`` to its ``request_id`` (if recorded) and start blob retention from ``ended_at``."""
+
+        clean_task = str(task_id or "").strip()
+        if not clean_task:
+            return 0
+        async with self._lock:
+            mapped_request_id = await asyncio.to_thread(
+                self._repository.pop_request_id_for_task,
+                self._team_id,
+                clean_task,
+            )
+        target_request_id = mapped_request_id or clean_task
+        return await self.mark_request_ended(target_request_id, ended_at=ended_at)
+
     async def _cleanup_departed_indexed_people(self) -> int:
         """Safety net: delete blobs for any departed person still holding indexed owner rows."""
 

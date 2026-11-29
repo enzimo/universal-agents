@@ -296,6 +296,7 @@ class Protocol1DurableReceiver:
         signer_agent_id: Optional[str] = None,
         on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
         is_closing: Callable[[], bool] = lambda: False,
+        is_draining: Optional[Callable[[], bool]] = None,
         pause_on_revocations_seconds: float = DEFAULT_REVOCATIONS_PAUSE_SECONDS,
         wpi_interval_seconds: Optional[float] = None,
         logger: logging.Logger = _LOGGER,
@@ -340,6 +341,7 @@ class Protocol1DurableReceiver:
             on_stopped=on_stopped,
             bind_only=True,
             on_handler_error=self._on_handler_error,
+            is_draining=is_draining,
         )
 
     @property
