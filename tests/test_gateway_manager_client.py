@@ -632,6 +632,7 @@ async def test_task_progress_distinguishes_offline_lead_from_reconnecting_messag
             canonical_user_id=lambda _route: "u1",
             manager_principal=lambda _route: SimpleNamespace(canonical_user_id="u1"),
             build_gateway_context=lambda **_kw: None,
+            ensure_signer_ready=lambda: asyncio.sleep(0),
         ),
         local_responses=GatewayLocalResponseFactory(
             settings=GatewayLocalResponseSettings(

@@ -170,6 +170,21 @@ class GatewayManagerClient:
         return self._outbound_transport is not None
 
     @property
+    def outbound_connected(self) -> bool:
+        """Whether the outbound manager transport is currently connected.
+
+        When an explicit ``outbound_transport`` was injected independently of
+        ``_runtime`` (for example in gateway unit tests), reflects that
+        transport instead of an unstarted default runtime.
+        """
+
+        if self._outbound_runtime is not None:
+            return self._outbound_runtime.connected
+        if self._outbound_transport is not None:
+            return bool(getattr(self._outbound_transport, "connected", True))
+        return False
+
+    @property
     def pending_response_ids(self) -> tuple[str, ...]:
         """Return a snapshot of correlations awaiting manager responses."""
 

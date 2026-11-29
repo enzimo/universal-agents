@@ -125,7 +125,7 @@ class GatewayDeferredDeliveryApplication:
         )
         if receipt_envelope is None:
             return
-        if not getattr(self._manager, "connected", True):
+        if not getattr(self._manager, "outbound_connected", getattr(self._manager, "connected", True)):
             self._log_dropped_receipt(envelope, delivery_state=delivery_state, delivery_via=delivery_via)
             return
         try:
