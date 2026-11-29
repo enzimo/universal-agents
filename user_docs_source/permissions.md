@@ -934,6 +934,16 @@ set and sandboxed code, and anything else needs a grant. For a personal login, s
 own Google or GitHub sign-in, the person counts as its owner, so only the
 agent needs a grant.
 
+Local files a `gog` command reads or writes (`drive upload`, `--attach`,
+`--out` and similar) are decided too, file by file, for the same agent and
+person, by the same rules as the agent's own file tools. A block on a file or
+folder, or a folder the person may not use, refuses the command with
+`access_denied` before it runs. Every agent's standard access already
+includes the shared `team/` and `agents/` folders, so a worker's narrower
+handed-on access does not limit these files there. Credential files (such as `.env`,
+`team.env`, `.ssh` keys or `.pem` files) are always refused, as they are for
+the file tools, so no grant lets a command upload or overwrite one.
+
 Last, if the tool uses a stored credential, the broker picks it through an
 [account link](#account-links).
 

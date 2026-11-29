@@ -21,9 +21,9 @@ from access_control import safe_open
 from access_control.entities import AGENT_ROLE_SYSTEM
 from access_control.ownership import RESOURCE_FILE_PATH, WORKSPACE_FILE_READ, private_access
 from access_control.safe_open import UnsafePath
-from access_control.sensitive_paths import is_sensitive_path
+from access_control.sensitive_paths import SENSITIVE_PATH_DENIED, is_sensitive_path
 from custom_tools import file_access
-from custom_tools.path_policy import PathPolicyError, SENSITIVE_PATH_DENIED
+from custom_tools.path_policy import PathPolicyError
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.single_page_site_tools import website_base_url
 from custom_tools.workspace_scope import current_workspace_scope

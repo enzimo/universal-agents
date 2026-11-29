@@ -2086,7 +2086,8 @@ CLI files (`secure_tool_broker/task_files.py`) and the gateway workspace
 browser use `safe_open` too. Sensitive names (env files such as `team.env`, SSH private
 keys, `.pem` files, credential folders such as `.ssh`) come from one list,
 `access_control/sensitive_paths.py`, used by the file tools, the shell tool's
-path arguments, attachments in both directions and the workspace browser, so
+path arguments, attachments in both directions, the workspace browser and the
+broker's staged CLI files, so
 no check refuses a name another one lets through. `notify_user` attachments
 (from the person's folder, `team/`, `agents/`, a data folder, or something
 shared with the person, when the agent-side decision allowed reading it) are
@@ -2360,7 +2361,34 @@ The broker and the runtime share the catalog package, which imports only
 contracts, because the broker never imports agent code. The broker checks
 every `gh`/`gog` command line with one unambiguous parser and runs exactly the
 checked arguments; local files named by a command are copied through a private
-folder and limited to the requesting person's folders.
+folder and limited to the requesting person's folders. Credential names
+(`access_control/sensitive_paths.py`) are refused first, for every input,
+output and file written below an output folder, before any access decision,
+with the file tools' `sensitive_path_denied` code. Each remaining file is
+also decided by the access service (`secure_tool_broker/task_files.py` through
+`BrokerAccessGate.decide_folder_for_context`), with the same verified agent and
+person as the broker's action check, by the same rules as the agent's file
+tools. In a default install every role's standard access already includes
+writing in `team/` and `agents/`, so what usually refuses a file there is a
+block or the person's own access, not a worker's hand-on limit. The broker
+runs outside the code sandbox with the credentials, so this check is the only
+one between an agent's file and, for example, Google Drive. Inputs are decided
+for read and outputs for write before the command runs, without spending
+one-time grants; the inputs' uses are spent right before the process starts,
+after the person's sign-in is ready, so any refusal before that (another file,
+a missing Google sign-in) leaves them for a retry. After the command runs,
+every file it wrote (each file below an output folder, because the CLI picks
+those names) is decided again, all before any is written, so a block added
+while the command ran, or one on a single file name, a credential name or a
+misspelling refuses the whole publish and writes nothing. Files are then
+written one by one, so a failure while writing (for example, a target that is
+now a hard-linked file or a folder) can leave earlier files written; the
+error reply lists them in `local_files_written`. All checks of one broker call
+share one operation id, so a one-time grant counts that call as one use however
+many files it names; uses of different one-time grants are spent one at a
+time, not in one transaction. With authorization off the decision
+returns nothing and only the folder limits apply; a broker without an access
+gate refuses every local file.
 
 Agent-run shell and Python commands execute in a Linux Landlock sandbox outside
 OpenShell mode. Path checks on command text cannot contain code that builds
@@ -2826,8 +2854,8 @@ names with no ASCII letters list the parent directly): `custom_tools/file_access
 runs the check after the access decision (so unauthorized callers get no
 existence or filename oracle), `notify_user` runs the agent-side `file_access`
 decision before gateway attachment validation, `assistant_gateway/attachments.py` and
-`secure_tool_broker/task_files.py` run it on their located paths (note that
-broker-staged CLI task files check location and spelling only), and
+`secure_tool_broker/task_files.py` runs it after the file's access decision,
+like the file tools, and
 `custom_agents/code_access.py` skips stored folder grants whose spelling no
 longer matches disk with a structured warning and sandbox note. Non-existent
 components (new files being created or future block/grant targets) are not

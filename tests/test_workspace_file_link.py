@@ -16,11 +16,8 @@ from access_control.entities import PersonPrincipal
 from custom_messages.contracts.access_v2 import AccessLevel
 from custom_tools import file_access
 from custom_tools.non_interactive_file_tools import workspace_file_link
-from custom_tools.path_policy import (
-    PERSON_WORKSPACE_DENIED,
-    PROTECTED_RUNTIME_CONTROL_DENIED,
-    SENSITIVE_PATH_DENIED,
-)
+from access_control.sensitive_paths import SENSITIVE_PATH_DENIED
+from custom_tools.path_policy import PERSON_WORKSPACE_DENIED, PROTECTED_RUNTIME_CONTROL_DENIED
 from custom_tools.registry import FILES_PROVIDER
 from runtime_settings.instance_layout import InstanceLayout, person_folder_name
 from storage.access_repository import AccessRepository

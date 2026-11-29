@@ -97,6 +97,8 @@ PERSON_OWNED_BY_NOBODY = "person-owned:nobody"
 
 # The tool id recorded on file and folder decisions (the catalog's file tools).
 FILES_TOOL_ID = "fn:files"
+# Shared reason code for access refusals across the broker and access helpers.
+REASON_ACCESS_DENIED = "access_denied"
 # Running code outside any sandbox (decision D9): the code sandbox launcher
 # (custom_agents.code_access) and jobs on a host-execution profile
 # (runtime_hosting.authorization) decide this operation at full.
@@ -817,13 +819,17 @@ class AccessService:
         task_id: str | None,
         consume: bool = True,
         hand_on_for_task: bool = False,
+        operation_id: str | None = None,
     ) -> AccessDecisionV1:
         """Decide one file or folder use (``target_id`` from ``access_control.folders``).
 
         Same order as ``decide``: the agent side, with the task's person in the
         context so the agent may use that person's own folder; then the person
         side, so an agent never exceeds its person. ``hand_on_for_task`` as in
-        ``decide``, for the folder used (a file's own folder).
+        ``decide``, for the folder used (a file's own folder). ``operation_id``
+        (as in ``decide``) names one operation (for example one broker call) so
+        several folder checks for that operation share one use of any one-time
+        grant.
         """
 
         chain = folder_chain(target_id)
@@ -857,7 +863,9 @@ class AccessService:
         if agent is not None:
 
             def agent_side() -> tuple[_SideResult, list[GrantV1]]:
-                grants = self._principal_grants(agent, task_id=task_id, person_id=person_id)
+                grants = self._principal_grants(
+                    agent, task_id=task_id, person_id=person_id, operation_id=operation_id
+                )
                 grants += self.shared_with(agent, person, task_id)
                 result = self._evaluate(
                     principal=agent.uid(),
@@ -927,7 +935,7 @@ class AccessService:
         consumed: tuple[str, ...] = ()
         if consume and agent_result is not None:
             try:
-                consumed = self._consume(agent_result.grant_ids, agent_grants)
+                consumed = self._consume(agent_result.grant_ids, agent_grants, operation_id=operation_id)
             except AccessStoreConflict as exc:
                 return self._finish(
                     AccessDecisionV1(
@@ -2067,6 +2075,7 @@ def _merge_entities(entities: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 __all__ = [
     "FILES_TOOL_ID",
+    "REASON_ACCESS_DENIED",
     "UNCONFINED_EXECUTION_OPERATION",
     "UNCONFINED_EXECUTION_TOOL_ID",
     "AccessDenied",
