@@ -240,6 +240,64 @@ class PullRunner:
     def durable_name(self) -> str:
         return str(self._config.durable_name)
 
+    async def drain_until_empty(
+        self,
+        *,
+        batch: int = 10,
+        timeout: float = 0.25,
+        max_batches: int = 100,
+    ) -> int:
+        """Bind to an existing pull consumer and drain currently queued messages until empty.
+
+        Returns ``0`` when the consumer does not exist (already deleted). Stops early if
+        ``_may_ask()`` turns false, the runner is stopping, or a redelivered stream sequence
+        repeats within the same drain pass.
+        """
+
+        from nats.js.errors import NotFoundError
+
+        try:
+            sub = await self._js.pull_subscribe_bind(
+                durable=self.durable_name, stream=self._stream_name
+            )
+        except NotFoundError:
+            return 0
+
+        handled = 0
+        seen_seqs: set[int] = set()
+        try:
+            for _ in range(max(1, int(max_batches))):
+                if self._stopping or self._is_closing() or not self._may_ask():
+                    break
+                try:
+                    messages = await sub.fetch(max(1, int(batch)), timeout=timeout)
+                except TimeoutError:
+                    break
+                if not messages:
+                    break
+                repeated, count = await self._drain_batch(messages, seen_seqs)
+                handled += count
+                if repeated or not self._may_ask():
+                    break
+        finally:
+            with contextlib.suppress(Exception):
+                await sub.unsubscribe()
+        return handled
+
+    async def _drain_batch(self, messages: Any, seen_seqs: set[int]) -> tuple[bool, int]:
+        count = 0
+        for message in messages:
+            seq = getattr(getattr(getattr(message, "metadata", None), "sequence", None), "stream", None)
+            if isinstance(seq, int):
+                if seq in seen_seqs:
+                    return True, count
+                seen_seqs.add(seq)
+            await self._deliver(message)
+            count += 1
+            if not self._may_ask():
+                return False, count
+        return False, count
+
     async def start(self) -> None:
         """Make sure the consumer exists (unless ``bind_only``), bind to it and start asking."""
 

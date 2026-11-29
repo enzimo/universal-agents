@@ -260,6 +260,35 @@ def render_task_result_outcome(body: Mapping[str, Any]) -> tuple[str, ProgressSt
     return renderer(outcome, summary)
 
 
+# Request kinds originating from timers/schedules/background triggers (parity row 12 / C26).
+_TIMER_REQUEST_KINDS = frozenset(
+    {
+        "cron",
+        "heartbeat",
+        "automation",
+        "deferred",
+        "memory_review",
+        "internal_improvement",
+        "knowledge_curation",
+        "autonomous",
+    }
+)
+_MAX_UNRECORDED_DELIVERIES = 1024
+
+
+def _resolve_envelope_origin(resolved: ResolvedProtocol1Delivery) -> tuple[RequesterType, str]:
+    """Derive ``(requester_type, delivery_mode)`` strictly from gateway records (C26)."""
+
+    if resolved.request_record is not None:
+        kind = str(resolved.request_record.request_kind or "").strip().lower()
+        if kind in _TIMER_REQUEST_KINDS:
+            return RequesterType.TIMER_REQUESTER, kind
+        return RequesterType.USER_REQUESTER, DELIVERY_MODE_INTERACTIVE
+    if resolved.scheduled_job_id:
+        return RequesterType.TIMER_REQUESTER, "cron"
+    return RequesterType.AGENT_REQUESTER, "autonomous"
+
+
 def decode_task_result_envelope(
     verified: VerifiedFrame,
     *,
@@ -270,6 +299,7 @@ def decode_task_result_envelope(
 
     Every chat field on the returned ``GatewayContext`` comes strictly from ``resolved.session``
     and ``resolved.request_record`` on the gateway side, never from the wire frame.
+    ``requester_type`` and ``delivery_mode`` also come strictly from gateway records (C26).
     """
 
     body = verified.raw.get("body")
@@ -290,6 +320,7 @@ def decode_task_result_envelope(
         errors=[error_text] if error_text else None,
     )
     session = resolved.session
+    requester_type, delivery_mode = _resolve_envelope_origin(resolved)
     gateway_context = GatewayContext(
         session_key=session.session_key,
         delivery_ref=resolved.delivery_ref,
@@ -298,15 +329,12 @@ def decode_task_result_envelope(
         canonical_user_id=resolved.owner_canonical_user_id,
         chat_id=session.chat_id,
         thread_id=session.thread_id,
-        delivery_mode=(
-            DELIVERY_MODE_INTERACTIVE
-            if resolved.request_record is not None and resolved.request_record.request_kind == "interactive"
-            else ("cron" if resolved.scheduled_job_id else DELIVERY_MODE_INTERACTIVE)
-        ),
+        delivery_mode=delivery_mode,
         scheduled_job_id=resolved.scheduled_job_id,
         original_message_id=resolved.original_message_id,
     )
-    sender_id = verified.frame.issuer.agent or verified.frame.issuer.runtime
+    issuer_agent = verified.frame.issuer.agent
+    sender_id = issuer_agent if isinstance(issuer_agent, str) and issuer_agent else verified.frame.issuer.runtime
     return MessageEnvelope(
         msg_content=task,
         msg_header=MessageHeader(
@@ -320,7 +348,7 @@ def decode_task_result_envelope(
             from_agent_name=sender_id,
             msg_correlation_id=resolved.correlation_id,
             conversation_id=resolved.conversation_id,
-            requester_type=RequesterType.AGENT_REQUESTER,
+            requester_type=requester_type,
             is_response_requested=False,
             gateway_context=gateway_context,
         ),
@@ -378,6 +406,9 @@ class GatewayProtocol1WorkBridge:
         self._identity_provider = identity_provider
         self._clock = clock
         self._logger = logger
+        # Keys of frames whose chat delivery already succeeded while the subsequent
+        # replay-ledger write failed, so redeliveries never send a duplicate reply (C27).
+        self._delivered_unrecorded: dict[tuple[str, str, str, int, str], None] = {}
 
     @property
     def primary_edge(self) -> str:
@@ -452,18 +483,64 @@ class GatewayProtocol1WorkBridge:
         )
         raise DeliveryRefused("edge_not_allowed")
 
+    @staticmethod
+    def _delivery_key(delivery: DurableDelivery) -> tuple[str, str, str, int, str]:
+        admission = delivery.admission
+        return (
+            admission.receiver_scope,
+            admission.installation,
+            admission.runtime,
+            admission.membership_epoch,
+            admission.message_id,
+        )
+
+    def _record_delivered_replay(
+        self,
+        delivery: DurableDelivery,
+        *,
+        task_id: str,
+        delivery_ref: Optional[str],
+    ) -> ReplayStatus:
+        """Persist replay after successful user delivery; never trigger redelivery spam on write failure (C27)."""
+
+        key = self._delivery_key(delivery)
+        try:
+            status = self._replay_ledger.record_standalone(delivery.admission)
+        except Exception as exc:  # noqa: BLE001 - user delivery already succeeded; log and ack
+            if len(self._delivered_unrecorded) >= _MAX_UNRECORDED_DELIVERIES:
+                oldest = next(iter(self._delivered_unrecorded))
+                self._delivered_unrecorded.pop(oldest, None)
+            self._delivered_unrecorded[key] = None
+            self._logger.error(
+                "Gateway delivered protocol 1 task.result but failed to write its replay record; "
+                "acknowledging to prevent duplicate delivery to the person. "
+                "event=gateway_task_result_replay_write_failed task_id=%s message_id=%s delivery_ref=%s error=%s",
+                task_id or "-",
+                delivery.verified.frame.message_id,
+                delivery_ref or "-",
+                exc,
+            )
+            return ReplayStatus.NEW
+        self._delivered_unrecorded.pop(key, None)
+        return status
+
     async def _handle_task_result(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
         body = verified.raw.get("body")
         if not isinstance(body, Mapping):
             raise DeliveryRefused("task_unknown")
         task_id = str(body.get("task_id") or "")
-        delivery_ref = body.get("delivery_ref")
+        raw_delivery_ref = body.get("delivery_ref")
+        delivery_ref = str(raw_delivery_ref) if isinstance(raw_delivery_ref, str) and raw_delivery_ref else None
+        key = self._delivery_key(delivery)
+        if key in self._delivered_unrecorded:
+            return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+
         conversation_id = body.get("conversation_id")
         request_record = self._requests.get_by_task_id(task_id) if task_id else None
         try:
             resolved = self._projection.resolve_protocol1_delivery(
-                delivery_ref=str(delivery_ref) if isinstance(delivery_ref, str) and delivery_ref else None,
+                delivery_ref=delivery_ref,
                 task_id=task_id or None,
                 conversation_id=(
                     str(conversation_id) if isinstance(conversation_id, str) and conversation_id else None
@@ -484,7 +561,7 @@ class GatewayProtocol1WorkBridge:
 
         envelope = decode_task_result_envelope(verified, resolved=resolved)
         await self._manager_client.handle_response(envelope)
-        return self._replay_ledger.record_standalone(delivery.admission)
+        return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
     def build_edge_receivers(
         self,

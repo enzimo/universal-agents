@@ -29,10 +29,8 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from custom_messages.wire.frame import ReplayKey, VerifiedFrame
-from custom_transport.protocol1.replay import accepted_until
 from storage.config import StorageSettings
 from storage.postgres_connection import (
     PROTOCOL1_OUTBOX_WRITE_LOCK_KEY,
@@ -42,6 +40,9 @@ from storage.postgres_connection import (
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
+
+if TYPE_CHECKING:
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame
 
 
 class ReplayStatus(StrEnum):
@@ -69,6 +70,8 @@ class ReplayAdmission:
 
     @property
     def replay_key(self) -> ReplayKey:
+        from custom_messages.wire.frame import ReplayKey
+
         return ReplayKey(
             installation=self.installation,
             runtime=self.runtime,
@@ -84,6 +87,8 @@ class ReplayAdmission:
         *,
         now: datetime,
     ) -> "ReplayAdmission":
+        from custom_transport.protocol1.replay import accepted_until
+
         if not receiver_scope or not receiver_scope.strip():
             raise ValueError("receiver_scope must be a non-empty string")
         key = verified.replay_key

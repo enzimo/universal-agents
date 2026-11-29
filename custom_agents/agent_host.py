@@ -310,6 +310,9 @@ class _HostedAgent:
     close_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Departure reason recorded by _close so late-opening sessions preserve "handed_over" (F8/CR-8).
     close_reason: Optional[str] = None
+    # Protocol 1 durable work bridge (control~ + agent~ pull receivers + durable outbox drainer).
+    work_bridge: Optional[Any] = None
+    work_task: Optional[asyncio.Task[Any]] = None
 
     def placement_key(self, team: str) -> str:
         return f"{team}.{self.agent.id}"
@@ -383,7 +386,8 @@ class AgentProcessHost:
             self._task = self.loop.create_task(self._run(), name="agent_process_host")
 
     def attach(self, agent: Any, *, agent_type: str, definition: str, nc: Any,
-               state: tuple[str, bool] = ("starting", True)) -> None:
+               state: tuple[str, bool] = ("starting", True),
+               work_bridge: Optional[Any] = None) -> None:
         """Start the host on the first agent's connection, and open this agent's session; returns at once."""
 
         self.ensure_started(nc)
@@ -391,8 +395,43 @@ class AgentProcessHost:
         with self._draws_lock:
             self._recent_draws.pop(str(agent.id), None)
         hosted = _HostedAgent(agent, agent_type, definition, display_name=str(getattr(agent, "name", "") or "")[:80],
-                              state=state[0], accepting_work=state[1])
+                              state=state[0], accepting_work=state[1], work_bridge=work_bridge)
         self.loop.call_soon_threadsafe(self._spawn, lambda: self._open(hosted), "open_session")
+
+    def attach_work_bridge(self, agent_id: str, work_bridge: Any) -> None:
+        """Attach (and start once the session is open) a protocol 1 durable work bridge for ``agent_id``."""
+
+        if self.loop is None or self.loop.is_closed():
+            return
+        try:
+            self.loop.call_soon_threadsafe(self._bind_work_bridge, str(agent_id), work_bridge)
+        except RuntimeError:
+            return
+
+    def _bind_work_bridge(self, agent_id: str, work_bridge: Any) -> None:
+        hosted = self.agents.get(agent_id)
+        if hosted is None:
+            return
+        hosted.work_bridge = work_bridge
+        self._start_work_bridge(hosted)
+
+    def _start_work_bridge(self, hosted: _HostedAgent) -> None:
+        if (
+            hosted.work_bridge is None
+            or hosted.work_task is not None
+            or self.host is None
+            or hosted.session is None
+            or hosted.left is None
+            or hosted.left.is_set()
+        ):
+            return
+        host = self.host
+        stop = hosted.left
+        bridge = hosted.work_bridge
+        hosted.work_task = self._spawn(
+            lambda: bridge.run(host, stop),
+            f"work_bridge_{hosted.agent.id}",
+        )
 
     def usable_partitions(self) -> frozenset[int]:
         """Thread-safe snapshot of partitions this host owns and may currently use for new agents."""
@@ -1063,6 +1102,7 @@ class AgentProcessHost:
             return
         hosted.written = None  # its record names the session it holds now
         await self._write_record(hosted)
+        self._start_work_bridge(hosted)
 
     def _attached(self, hosted: _HostedAgent) -> bool:
         """Whether to keep asking for the agent's session: it is attached, the host runs and does not drain."""
@@ -1294,6 +1334,17 @@ class AgentProcessHost:
     async def _finish_session(self, hosted: _HostedAgent, session: Optional[str], reason: str) -> bool:
         """Close the captured session, also when a replacement arrives during an await."""
 
+        if hosted.work_task is not None:
+            task = hosted.work_task
+            hosted.work_task = None
+            if not task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+                except asyncio.TimeoutError:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                except Exception:
+                    pass
         if hosted.subscription is not None:
             try:
                 await hosted.subscription.unsubscribe()

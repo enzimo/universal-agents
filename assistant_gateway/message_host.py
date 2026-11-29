@@ -40,8 +40,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 from custom_messages.wire.authority_bindings import AUTHORITY_TOKEN_MAX_LIFETIME_SECONDS, AuthorityTokenRecord
@@ -96,6 +98,44 @@ def gateway_profile(
     )
 
 
+def _read_expected_host_edges(
+    path: Path,
+    runtime: str,
+    teams: tuple[str, ...],
+) -> dict[str, tuple[str, ...]]:
+    """Read this gateway's configured per-team edges from ``trust/expected-hosts.json`` (C28).
+
+    Returns an empty mapping when the file or host entry is absent (never inventing a
+    runtime-id fallback) so missing edges reach ``edge_ids_for_team``'s plain refusal.
+    """
+
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(document, Mapping) or document.get("version") != 1:
+        raise ValueError(f"{path} has an unknown expected-hosts format")
+    hosts = document.get("hosts")
+    if not isinstance(hosts, Mapping):
+        return {}
+    entry = hosts.get(runtime)
+    if not isinstance(entry, Mapping):
+        return {}
+    raw_edges = entry.get("edges")
+    if not isinstance(raw_edges, Mapping):
+        return {}
+    allowed_teams = set(teams)
+    result: dict[str, tuple[str, ...]] = {}
+    for team_name, routes in sorted(raw_edges.items()):
+        team_str = str(team_name)
+        if team_str not in allowed_teams or not isinstance(routes, (list, tuple)):
+            continue
+        cleaned = tuple(sorted({str(route) for route in routes if str(route).strip()}))
+        if cleaned:
+            result[team_str] = cleaned
+    return result
+
+
 def prepared_gateway_host(
     layout: InstanceLayout,
     team: str,
@@ -108,7 +148,8 @@ def prepared_gateway_host(
     """The gateway service's host when the launcher prepared this instance's message hosts, else ``None``.
 
     Without the launcher's bootstrap bundle the gateway cannot join, so it runs no host and
-    says so once.
+    says so once. When ``edges`` is omitted, reads the launcher's ``trust/expected-hosts.json``
+    entry for ``runtime`` rather than inventing a runtime-id fallback (C28).
     """
 
     if not layout.trust_bootstrap_path.exists():
@@ -118,7 +159,9 @@ def prepared_gateway_host(
         return None
     team_tuple = tuple(sorted(set(teams))) if teams is not None else (team,)
     resolved_edges = (
-        dict(edges) if edges is not None else {team_name: (runtime,) for team_name in team_tuple}
+        dict(edges)
+        if edges is not None
+        else _read_expected_host_edges(layout.trust_expected_hosts_path, runtime, team_tuple)
     )
     return GatewayMessageHost(
         layout,

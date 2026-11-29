@@ -37,7 +37,14 @@ from assistant_gateway.application.manager_client import (
     GatewayManagerClient,
     GatewayManagerClientSettings,
 )
+from assistant_gateway.application.pending_questions import GatewayPendingQuestions
 from assistant_gateway.application.request_service import GatewayRequestService
+from assistant_gateway.application.unsolicited_delivery import (
+    GatewayUnsolicitedDeliveryApplication,
+    GatewayUnsolicitedDeliverySettings,
+)
+from assistant_gateway.delivery import GatewayDeliveryPolicy, GatewayQuietHoursPolicy
+from assistant_gateway.delivery_receipts import is_receiptable_delivery
 from assistant_gateway.domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
 from assistant_gateway.message_host import GatewayMessageHost, prepared_gateway_host
 from assistant_gateway.protocol1_work import (
@@ -49,7 +56,7 @@ from assistant_gateway.protocol1_work import (
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import ProgressState
+from custom_messages.enums import ProgressState, RequesterType
 from custom_messages.wire.frame import HEADER_KIND, HEADER_MSG_ID, Receiver, verify_frame
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
@@ -107,11 +114,11 @@ def _setup_gateway_stack(
     delivery_refs = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789")
     delivery_service = GatewayDeliveryService(
         repository=state_repo,
-        unit_of_work_factory=state_repo.delivery_unit_of_work,
+        unit_of_work_factory=state_repo,
     )
     request_service = GatewayRequestService(
         repository=state_repo,
-        unit_of_work_factory=state_repo.request_unit_of_work,
+        unit_of_work_factory=state_repo,
     )
     projection = GatewayDeliveryProjection(
         settings=GatewayDeliveryProjectionSettings(default_session_key="default_sess"),
@@ -808,16 +815,40 @@ def test_render_task_result_outcome_covers_every_contract_state() -> None:
 
 
 def test_gateway_message_host_edge_configuration(tmp_path: Path) -> None:
-    """GatewayMessageHost defaults single-gateway edges to runtime id and refuses empty edges."""
+    """C28: prepared_gateway_host reads edges from expected-hosts.json and refuses empty edges."""
 
     layout = InstanceLayout(tmp_path)
     layout.trust_bootstrap_path.parent.mkdir(parents=True, exist_ok=True)
     layout.trust_bootstrap_path.write_text("{}", encoding="utf-8")
 
-    host = prepared_gateway_host(layout, TEAM)
-    assert host is not None
-    assert host.edge_ids_for_team(TEAM) == ("gateway",)
-    assert host.primary_edge_id(TEAM) == "gateway"
+    # Without expected-hosts.json, no silent runtime-id fallback is invented.
+    unconfigured_host = prepared_gateway_host(layout, TEAM)
+    assert unconfigured_host is not None
+    with pytest.raises(ValueError, match="no configured protocol 1 edges"):
+        unconfigured_host.edge_ids_for_team(TEAM)
+
+    # With expected-hosts.json (written by the launcher), prepared_gateway_host loads those exact edges.
+    layout.trust_expected_hosts_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "hosts": {
+                    "gateway": {
+                        "key_id": "k1",
+                        "public_key": "pk1",
+                        "roles": ["gateway"],
+                        "teams": [TEAM],
+                        "edges": {TEAM: ["web", "telegram"]},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = prepared_gateway_host(layout, TEAM)
+    assert loaded is not None
+    assert loaded.edge_ids_for_team(TEAM) == ("telegram", "web")
+    assert loaded.primary_edge_id(TEAM) == "telegram"
 
     multi = GatewayMessageHost(layout, TEAM, runtime_id="gateway-web", edges={TEAM: ("web", "telegram")})
     assert multi.edge_ids_for_team(TEAM) == ("telegram", "web")
@@ -826,3 +857,521 @@ def test_gateway_message_host_edge_configuration(tmp_path: Path) -> None:
     unconfigured = GatewayMessageHost(layout, TEAM, runtime_id="gateway-empty", edges={})
     with pytest.raises(ValueError, match="no configured protocol 1 edges"):
         unconfigured.edge_ids_for_team(TEAM)
+
+
+def test_c25_missing_delivery_ref_refused_and_cross_session_schedule_id_stripped(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C25: task.result without delivery_ref is refused even for known schedules/requests;
+    a cross-session schedule conversation_id never labels another person's result."""
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock)
+    state_repo = env["state_repo"]
+    request_service: GatewayRequestService = env["request_service"]
+    delivery_service: GatewayDeliveryService = env["delivery_service"]
+    delivery_refs: DeliveryRefs = env["delivery_refs"]
+    projection: GatewayDeliveryProjection = env["projection"]
+    bridge: GatewayProtocol1WorkBridge = env["bridge"]
+    js: _BindOnlyFakeJetStream = env["js"]
+
+    state_repo.upsert_session(
+        session_key="telegram:alice:sched",
+        channel_name="telegram",
+        user_id="tg_alice",
+        chat_id="555",
+        conversation_id="conv_sched_alice",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="alice",
+    )
+    delivery_service.upsert_scheduled_target(
+        scheduled_job_id="sched_alice_1",
+        session_key="telegram:alice:sched",
+        conversation_id="conv_sched_alice",
+        owner_canonical_user_id="alice",
+    )
+    request_service.record(
+        correlation_id="corr_alice_known",
+        session_key="telegram:alice:sched",
+        request_kind=REQUEST_KIND_INTERACTIVE,
+        request_text="Alice known request",
+        conversation_id="conv_sched_alice",
+        followup_to_task_id=None,
+        active_task_id="task_alice_known",
+        run_state=RUN_STATE_RUNNING,
+    )
+    state_repo.upsert_session(
+        session_key="telegram:bob:main",
+        channel_name="telegram",
+        user_id="tg_bob",
+        chat_id="777",
+        conversation_id="conv_bob",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="bob",
+    )
+
+    edge_receiver = bridge.build_edge_receivers(
+        js=js,
+        live=env["gw_live"],
+        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
+        installation=INSTALLATION,
+        runtime_id="gateway-1",
+    )[0]
+
+    # 1. Missing delivery_ref with known schedule conversation_id is refused.
+    no_ref_sched = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_never_started",
+        delivery_ref=None,
+        conversation_id="conv_sched_alice",
+        answer_text="Injected into schedule",
+    )
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(
+            edge_receiver._handle_message(
+                _FakeJetStreamMsg(
+                    subject=no_ref_sched.subject,
+                    data=no_ref_sched.frame_bytes,
+                    headers=no_ref_sched.headers,
+                    stream=edge_receiver.spec.stream,
+                    seq=1,
+                    timestamp=clock.now,
+                )
+            )
+        )
+    assert env["unsolicited"] == []
+    assert "event=gateway_missing_delivery_ref" in caplog.text
+    refusals = [p for p in js.published if p[2].get(HEADER_KIND) == "delivery.refused"]
+    assert len(refusals) == 1
+    assert json.loads(refusals[0][1].decode())["body"]["reason"] == "task_unknown"
+
+    # 2. Missing delivery_ref with known request task_id is also refused.
+    no_ref_req = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_alice_known",
+        delivery_ref=None,
+        conversation_id="conv_sched_alice",
+        answer_text="Injected by task_id",
+    )
+    asyncio.run(
+        edge_receiver._handle_message(
+            _FakeJetStreamMsg(
+                subject=no_ref_req.subject,
+                data=no_ref_req.frame_bytes,
+                headers=no_ref_req.headers,
+                stream=edge_receiver.spec.stream,
+                seq=2,
+                timestamp=clock.now,
+            )
+        )
+    )
+    assert env["unsolicited"] == []
+    refusals = [p for p in js.published if p[2].get(HEADER_KIND) == "delivery.refused"]
+    assert len(refusals) == 2
+
+    # 3. Valid delivery_ref for Bob carrying Alice's schedule conversation_id delivers to Bob
+    #    WITHOUT Alice's scheduled_job_id (neither on decoded envelope nor after projection.project).
+    bob_with_alice_conv = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_bob_1",
+        delivery_ref=delivery_refs.ref("telegram:bob:main"),
+        conversation_id="conv_sched_alice",
+        answer_text="Bob's own message",
+    )
+    asyncio.run(
+        edge_receiver._handle_message(
+            _FakeJetStreamMsg(
+                subject=bob_with_alice_conv.subject,
+                data=bob_with_alice_conv.frame_bytes,
+                headers=bob_with_alice_conv.headers,
+                stream=edge_receiver.spec.stream,
+                seq=3,
+                timestamp=clock.now,
+            )
+        )
+    )
+    assert len(env["unsolicited"]) == 1
+    bob_env = env["unsolicited"][0]
+    assert bob_env.msg_meta.gateway_context.session_key == "telegram:bob:main"
+    assert bob_env.msg_meta.gateway_context.scheduled_job_id is None
+    assert bob_env.msg_meta.gateway_context.delivery_mode != "cron"
+    projected = projection.project(envelope=bob_env, rendered_text="Bob's own message", request_record=None)
+    assert projected.session_key == "telegram:bob:main"
+    assert projected.scheduled_job_id is None
+
+
+def test_c26_unsolicited_delivery_receipts_interactive_continuations_and_quiet_hours(
+    tmp_path: Path,
+) -> None:
+    """C26 / A4: scheduled and timer results produce delivery receipts and defer in quiet hours;
+    late interactive replies and continuations deliver immediately as interactive."""
+
+    from datetime import datetime
+
+    clock = _FakeClock()  # 04:30 UTC (valid within fixture trust store revocations)
+    env = _setup_gateway_stack(tmp_path, clock)
+    state_repo = env["state_repo"]
+    request_service: GatewayRequestService = env["request_service"]
+    delivery_service: GatewayDeliveryService = env["delivery_service"]
+    delivery_refs: DeliveryRefs = env["delivery_refs"]
+    projection: GatewayDeliveryProjection = env["projection"]
+    js: _BindOnlyFakeJetStream = env["js"]
+
+    emitted_events: list[Any] = []
+    sent_receipts: list[tuple[MessageEnvelope, str, str]] = []
+    quiet_state = {"end_hour": 4}  # 22:00..04:00 -> 04:30 UTC is outside quiet hours
+
+    class _Output:
+        async def emit(self, event: Any) -> None:
+            emitted_events.append(event)
+
+    class _Receipts:
+        async def send_receipt(
+            self,
+            *,
+            envelope: MessageEnvelope,
+            delivery_state: str,
+            delivery_via: str,
+            delivered_at: str,
+        ) -> None:
+            if is_receiptable_delivery(envelope):
+                sent_receipts.append((envelope, delivery_state, delivery_via))
+
+    class _ClockAdapter:
+        def now_utc(self) -> datetime:
+            return clock.now
+
+    class _PolicyProvider:
+        def current_delivery_policy(self) -> GatewayDeliveryPolicy:
+            return GatewayDeliveryPolicy(
+                quiet_hours=GatewayQuietHoursPolicy(
+                    enabled=True,
+                    start_hour_local=22,
+                    end_hour_local=quiet_state["end_hour"],
+                    allow_urgent_delivery=True,
+                ),
+                digest_delivery_hour_local=8,
+                urgent_keywords=("urgent",),
+            )
+
+    output = _Output()
+    clock_adapter = _ClockAdapter()
+    unsolicited_app = GatewayUnsolicitedDeliveryApplication(
+        settings=GatewayUnsolicitedDeliverySettings(requester_timezone="UTC"),
+        requests=request_service,
+        questions=GatewayPendingQuestions(
+            repository=state_repo,
+            sessions=state_repo,
+            event_output=output,
+            clock=clock_adapter,
+            timeout_seconds=300.0,
+        ),
+        sessions=state_repo,
+        projection=projection,
+        presentation=GatewayDeliveryPresentation(),
+        delivery=delivery_service,
+        policies=_PolicyProvider(),
+        receipts=_Receipts(),
+        event_output=output,
+        clock=clock_adapter,
+    )
+
+    async def on_unsolicited(envelope: MessageEnvelope) -> None:
+        await unsolicited_app.deliver(unsolicited_app.prepare(envelope))
+
+    env["manager_client"]._on_unsolicited = on_unsolicited
+
+    state_repo.upsert_session(
+        session_key="telegram:alice:sched",
+        channel_name="telegram",
+        user_id="tg_alice",
+        chat_id="555",
+        conversation_id="conv_sched",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="alice",
+    )
+    delivery_service.upsert_scheduled_target(
+        scheduled_job_id="sched_daily_1",
+        session_key="telegram:alice:sched",
+        conversation_id="conv_sched",
+        owner_canonical_user_id="alice",
+    )
+    state_repo.upsert_session(
+        session_key="web:alice:chat",
+        channel_name="web",
+        user_id="alice",
+        chat_id="web-1",
+        conversation_id="conv_web",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="alice",
+    )
+    request_service.record(
+        correlation_id="corr_heartbeat_1",
+        session_key="web:alice:chat",
+        request_kind="heartbeat",
+        request_text="Heartbeat check",
+        conversation_id="conv_web",
+        followup_to_task_id=None,
+        active_task_id="task_heartbeat_1",
+    )
+    request_service.record(
+        correlation_id="corr_interactive_late",
+        session_key="web:alice:chat",
+        request_kind=REQUEST_KIND_INTERACTIVE,
+        request_text="Late interactive task",
+        conversation_id="conv_web",
+        followup_to_task_id=None,
+        active_task_id="task_interactive_late",
+        run_state=RUN_STATE_RUNNING,
+    )
+    request_service.record(
+        correlation_id="corr_cont_1",
+        session_key="web:alice:chat",
+        request_kind="interactive_query_response",
+        request_text="Continued interactive task",
+        conversation_id="conv_web",
+        followup_to_task_id=None,
+        active_task_id="task_cont_1",
+    )
+
+    edge_receiver = env["bridge"].build_edge_receivers(
+        js=js,
+        live=env["gw_live"],
+        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
+        installation=INSTALLATION,
+        runtime_id="gateway-1",
+    )[0]
+
+    # 1. Outside quiet hours (14:00 UTC): scheduled result delivers immediately AND produces a delivery receipt.
+    sched_day = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_sched_day",
+        delivery_ref=delivery_refs.ref("telegram:alice:sched"),
+        conversation_id="conv_sched",
+        answer_text="Afternoon digest",
+    )
+    asyncio.run(
+        edge_receiver._handle_message(
+            _FakeJetStreamMsg(
+                subject=sched_day.subject,
+                data=sched_day.frame_bytes,
+                headers=sched_day.headers,
+                stream=edge_receiver.spec.stream,
+                seq=1,
+                timestamp=clock.now,
+            )
+        )
+    )
+    assert len(emitted_events) == 1
+    assert emitted_events[0].scheduled_job_id == "sched_daily_1"
+    assert len(sent_receipts) == 1
+    assert sent_receipts[0][0].msg_meta.requester_type == RequesterType.TIMER_REQUESTER
+    assert sent_receipts[0][0].msg_meta.gateway_context.delivery_mode == "cron"
+    assert sent_receipts[0][1:] == ("delivered", "immediate")
+
+    # 2. Switch quiet hours to 22:00..07:00 so 04:30 UTC is inside quiet hours.
+    quiet_state["end_hour"] = 7
+
+    # 2a. Scheduled result during quiet hours is deferred (not emitted immediately).
+    sched_night = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_sched_night",
+        delivery_ref=delivery_refs.ref("telegram:alice:sched"),
+        conversation_id="conv_sched",
+        answer_text="Night digest",
+    )
+    asyncio.run(
+        edge_receiver._handle_message(
+            _FakeJetStreamMsg(
+                subject=sched_night.subject,
+                data=sched_night.frame_bytes,
+                headers=sched_night.headers,
+                stream=edge_receiver.spec.stream,
+                seq=2,
+                timestamp=clock.now,
+            )
+        )
+    )
+    assert len(emitted_events) == 1  # still 1; deferred!
+    assert len(state_repo.list_pending_deliveries()) == 1
+
+    # 2b. Heartbeat request result preserves TIMER_REQUESTER + delivery_mode="heartbeat" and defers in quiet hours.
+    hb_night = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_heartbeat_1",
+        delivery_ref=delivery_refs.ref("web:alice:chat"),
+        conversation_id="conv_web",
+        answer_text="Routine heartbeat summary",
+    )
+    asyncio.run(
+        edge_receiver._handle_message(
+            _FakeJetStreamMsg(
+                subject=hb_night.subject,
+                data=hb_night.frame_bytes,
+                headers=hb_night.headers,
+                stream=edge_receiver.spec.stream,
+                seq=3,
+                timestamp=clock.now,
+            )
+        )
+    )
+    assert len(emitted_events) == 1
+    deferred = state_repo.list_pending_deliveries()
+    assert len(deferred) == 2
+    assert any(item.origin_kind == "heartbeat" for item in deferred)
+
+    # 2c. Late interactive reply during quiet hours delivers immediately as USER_REQUESTER / interactive.
+    late_interactive = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_interactive_late",
+        delivery_ref=delivery_refs.ref("web:alice:chat"),
+        conversation_id="conv_web",
+        answer_text="Late interactive answer",
+    )
+    asyncio.run(
+        edge_receiver._handle_message(
+            _FakeJetStreamMsg(
+                subject=late_interactive.subject,
+                data=late_interactive.frame_bytes,
+                headers=late_interactive.headers,
+                stream=edge_receiver.spec.stream,
+                seq=4,
+                timestamp=clock.now,
+            )
+        )
+    )
+    assert len(emitted_events) == 2
+    assert emitted_events[1].text == "Late interactive answer"
+
+    # 2d. Interactive continuation (request_kind="interactive_query_response") restores interactive and delivers now.
+    continuation = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_cont_1",
+        delivery_ref=delivery_refs.ref("web:alice:chat"),
+        conversation_id="conv_web",
+        answer_text="Continued interactive answer",
+    )
+    asyncio.run(
+        edge_receiver._handle_message(
+            _FakeJetStreamMsg(
+                subject=continuation.subject,
+                data=continuation.frame_bytes,
+                headers=continuation.headers,
+                stream=edge_receiver.spec.stream,
+                seq=5,
+                timestamp=clock.now,
+            )
+        )
+    )
+    assert len(emitted_events) == 3
+    assert emitted_events[2].text == "Continued interactive answer"
+
+
+def test_c27_replay_write_failure_after_delivery_acks_and_never_duplicates(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C27: if record_standalone fails after handle_response succeeds, the gateway logs, acks,
+    and never re-sends the reply on redelivery."""
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock)
+    state_repo = env["state_repo"]
+    delivery_refs: DeliveryRefs = env["delivery_refs"]
+    replay_ledger: Protocol1ReplayLedger = env["replay_ledger"]
+    bridge: GatewayProtocol1WorkBridge = env["bridge"]
+    js: _BindOnlyFakeJetStream = env["js"]
+
+    state_repo.upsert_session(
+        session_key="telegram:alice:chat",
+        channel_name="telegram",
+        user_id="tg_alice",
+        chat_id="555",
+        conversation_id="conv_c27",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="alice",
+    )
+
+    real_record = replay_ledger.record_standalone
+    attempts = {"count": 0}
+
+    def flaky_record(admission: Any) -> Any:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("sqlite database is locked")
+        return real_record(admission)
+
+    replay_ledger.record_standalone = flaky_record  # type: ignore[method-assign]
+
+    edge_receiver = bridge.build_edge_receivers(
+        js=js,
+        live=env["gw_live"],
+        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
+        installation=INSTALLATION,
+        runtime_id="gateway-1",
+    )[0]
+
+    signed = _sign_task_result(
+        lead_id=env["lead_id"],
+        clock=clock,
+        task_id="task_c27",
+        delivery_ref=delivery_refs.ref("telegram:alice:chat"),
+        conversation_id="conv_c27",
+        answer_text="Deliver once only",
+    )
+    msg1 = _FakeJetStreamMsg(
+        subject=signed.subject,
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=edge_receiver.spec.stream,
+        seq=1,
+        timestamp=clock.now,
+    )
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(edge_receiver._handle_message(msg1))
+
+    assert len(env["unsolicited"]) == 1
+    assert msg1.is_acked and not msg1.nak_calls
+    assert "event=gateway_task_result_replay_write_failed" in caplog.text
+
+    # Simulated redelivery before replay row persisted: must NOT re-send to the person.
+    msg2 = _FakeJetStreamMsg(
+        subject=signed.subject,
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=edge_receiver.spec.stream,
+        seq=1,
+        timestamp=clock.now,
+    )
+    asyncio.run(edge_receiver._handle_message(msg2))
+    assert len(env["unsolicited"]) == 1
+    assert msg2.is_acked and not msg2.nak_calls
+    assert attempts["count"] == 2
+
+    # Third redelivery now hits the persisted replay ledger directly.
+    msg3 = _FakeJetStreamMsg(
+        subject=signed.subject,
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=edge_receiver.spec.stream,
+        seq=1,
+        timestamp=clock.now,
+    )
+    asyncio.run(edge_receiver._handle_message(msg3))
+    assert len(env["unsolicited"]) == 1
+    assert msg3.is_acked and not msg3.nak_calls
+    assert attempts["count"] == 2

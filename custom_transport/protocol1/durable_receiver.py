@@ -292,6 +292,7 @@ class Protocol1DurableReceiver:
         dead_letter_setter: DeadLetterSetter,
         hold_tracker: Optional[DeadLetterHoldTracker] = None,
         outbox: Optional[Protocol1DurableOutbox] = None,
+        signer_agent_id: Optional[str] = None,
         on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
         is_closing: Callable[[], bool] = lambda: False,
         pause_on_revocations_seconds: float = DEFAULT_REVOCATIONS_PAUSE_SECONDS,
@@ -302,6 +303,11 @@ class Protocol1DurableReceiver:
         self._js = js
         self._live = live
         self._receiver = receiver
+        self._signer_agent_id = (
+            signer_agent_id
+            if signer_agent_id is not None
+            else (receiver.id if receiver.target == "agent" else None)
+        )
         self._replay_ledger = replay_ledger
         self._receiver_scope = replay_ledger.receiver_scope
         self._handler = handler
@@ -365,6 +371,28 @@ class Protocol1DurableReceiver:
         self._stop.set()
         await self._runner.unsubscribe()
         if drain_holds:
+            await self._hold_tracker.drain()
+
+    async def drain_until_empty(
+        self,
+        *,
+        batch: int = 10,
+        timeout: float = 0.25,
+        max_batches: int = 100,
+    ) -> int:
+        """Bind to an authority-owned consumer and drain queued messages until empty (decision 92).
+
+        Delegates to ``PullRunner.drain_until_empty`` so all JetStream bind/fetch calls stay
+        inside ``custom_transport.nats_pull`` (ADR-019).
+        """
+
+        try:
+            return await self._runner.drain_until_empty(
+                batch=batch,
+                timeout=timeout,
+                max_batches=max_batches,
+            )
+        finally:
             await self._hold_tracker.drain()
 
     async def _handle_message(self, message: Any) -> None:
@@ -570,7 +598,7 @@ class Protocol1DurableReceiver:
                 reply_edge=refused.reply_edge,
             )
             body = _delivery_refused_body(verified, refused)
-            agent = self._receiver.id if self._receiver.target == "agent" else None
+            agent = self._signer_agent_id
             refusal_status, _ = await self._outbox.enqueue_and_publish_with_replay(
                 replay_admission=delivery.admission,
                 kind="delivery.refused",
@@ -588,7 +616,7 @@ class Protocol1DurableReceiver:
                     reply_edge=refused.reply_edge,
                 )
                 body = _delivery_refused_body(verified, refused)
-                agent = self._receiver.id if self._receiver.target == "agent" else None
+                agent = self._signer_agent_id
                 await self._outbox.enqueue_and_publish(
                     kind="delivery.refused",
                     team=self._receiver.team,
