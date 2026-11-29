@@ -42,6 +42,7 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any
 
+from access_control.requests import refused_when_applied_text
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
@@ -65,13 +66,21 @@ ACCESS_DECISION_RESPONSE_KIND = "access_request_decision"
 
 
 def decision_response(request: AccessRequestV1) -> dict[str, Any]:
-    """The interrupt answer: a wake-up signal; the tool re-reads the store."""
+    """The interrupt answer: a wake-up signal; the tool re-reads the store.
 
-    return {
+    A request refused when applied also carries its reason, so a task resumed
+    from a directive after a restart (no tool call to re-read the store)
+    learns why nothing was granted.
+    """
+
+    response: dict[str, Any] = {
         "kind": ACCESS_DECISION_RESPONSE_KIND,
         "access_request_id": request.request_id,
         "status": request.status.value,
     }
+    if request.status is AccessRequestStatus.REFUSED:
+        response["reason"] = refused_when_applied_text(request)
+    return response
 
 
 def _matching_interrupt(agent: Any, task_id: str, request_id: str) -> Any | None:

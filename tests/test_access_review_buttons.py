@@ -37,6 +37,7 @@ from assistant_gateway.adapter_host.gateway_application import (
 from assistant_gateway.adapter_host.remote_host import RemoteGatewayApplication
 from assistant_gateway.application.access_review_service import GatewayAccessReviewControls
 from assistant_gateway.application.access_reviews import (
+    CLOSED_TEXT,
     NOT_LINKED_TEXT,
     AccessReviewDecisionRequestV1,
     AccessReviewOutcome,
@@ -432,3 +433,53 @@ def test_channel_command_wire_contract_accepts_the_review_command() -> None:
         arguments={"request_id": "access_req_1", "choice": "approve"},
         received_at_utc=datetime.now(timezone.utc),
     )
+
+
+@pytest.mark.asyncio
+async def test_an_approval_refused_when_applied_says_why_and_closes_the_buttons(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F9 / R3: a press approves, applying is refused; the chat says why and the agent is told.
+
+    The folder check is made to refuse here; the real file-path and spelling
+    refusals are covered in tests/test_access_request_apply_refusal.py.
+    """
+
+    from access_control.decisions import FolderTargetRefused
+
+    reason = "Folder grants only open folders: 'data/reports/q1.csv' is a file."
+
+    def _refuse(self: AccessService, target: TargetRefV1, *, for_block: bool = False) -> None:
+        raise FolderTargetRefused(reason)
+
+    monkeypatch.setattr(AccessService, "check_folder_target", _refuse)
+    request = _ask(harness, "conv-tg")
+    event = await _announced(harness)
+    app = TelegramInteractiveApp(telegram_config(tmp_path), application=harness.application, bridge=SimpleNamespace())
+    app._app = _FakeApp()
+    await app.deliver_event(event)
+    rows = app._app.bot.sent_messages[0]["reply_markup"].inline_keyboard
+    approve = _telegram_query(rows[1][0], user_id=111, text=event.text)
+
+    await app._on_review_callback(SimpleNamespace(callback_query=approve), SimpleNamespace())
+
+    stored = harness.inbox.requests().service.store.get_request(request.request_id)
+    assert stored.status is AccessRequestStatus.REFUSED and stored.apply_error == reason
+    assert stored.grant_ids == ()
+    [(route, envelope)] = harness.manager.published
+    assert route == WORKER.agent_id and envelope.msg_content.request_id == request.request_id
+    expected = (
+        "Approved by Owner One, but it could not be applied, so nothing was given: "
+        "Folder grants only open folders: 'data/reports/q1.csv' is a file."
+    )
+    approve.edit_message_text.assert_awaited_once_with(text=f"{event.text}\n\n{expected}", reply_markup=None)
+
+    # The card shows the reason, and a later press says the request is closed.
+    view = await harness.inbox.review("owner-1", request.request_id)
+    assert view is not None and view["status"] == "refused" and view["apply_error"] == reason
+    later = _telegram_query(rows[3][0], user_id=111, text=event.text)
+    await app._on_review_callback(SimpleNamespace(callback_query=later), SimpleNamespace())
+    later.edit_message_text.assert_awaited_once_with(
+        text=f"{event.text}\n\n{CLOSED_TEXT[AccessRequestStatus.REFUSED.value]}", reply_markup=None
+    )
+    assert len(harness.manager.published) == 1, "a closed request wakes nobody again"

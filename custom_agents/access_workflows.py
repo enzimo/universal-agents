@@ -159,6 +159,10 @@ def _outcome(request: AccessRequestV1) -> str:
         return OUTCOME_DENIED
     if request.status is AccessRequestStatus.WITHDRAWN:
         return OUTCOME_WITHDRAWN
+    if request.status is AccessRequestStatus.REFUSED:
+        # Approved, then refused when applied: nothing was granted, and the
+        # step stays open so the agent can ask again with a corrected target.
+        return OUTCOME_APPLY_FAILED
     if request.kind is AccessRequestKind.CHANGE:
         if request.apply_error:
             return OUTCOME_APPLY_FAILED
@@ -722,6 +726,7 @@ class AccessWorkflowService:
                 "level": request.level.value,
                 "change_id": request.change.change_id if request.change is not None else None,
                 "decision": request.decision.value if request.decision else None,
+                "apply_error": request.apply_error or None,
                 "created_at_utc": request.created_at_utc.isoformat(),
                 "decided_at_utc": request.decided_at_utc.isoformat() if request.decided_at_utc else None,
             }

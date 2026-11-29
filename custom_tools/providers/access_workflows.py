@@ -29,6 +29,7 @@ from strands.types.tools import ToolContext
 
 from access_control.decisions import HandDownRefused
 from access_control.identity import IdentityRejected
+from access_control.requests import refused_when_applied_text
 from custom_agents.access_workflows import (
     AccessWorkflowService,
     WorkflowRequester,
@@ -274,6 +275,8 @@ def _batch_result(service: AccessWorkflowService, record: AccessWorkflowV2, stor
         AccessRequestStatus.WITHDRAWN: "Withdrawn; nothing was approved.",
         AccessRequestStatus.WAITING: "Still waiting for a person. Do not stage it again.",
     }
+    if request is not None and status is AccessRequestStatus.REFUSED:
+        messages[status] = f"{refused_when_applied_text(request)} Nothing was changed."
     if status is AccessRequestStatus.DENIED and any(request_id in step.request_ids for step in record.steps):
         service.record_denial(record.workflow_id, request_id)
     return {

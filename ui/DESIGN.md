@@ -1212,8 +1212,11 @@ that leads to it (owner's request 2026-10-12).
   stays open, the card collapses to one line with the outcome, such as
   **Approved for this task**, **Approved reading only**, or **Denied**, and the
   list refreshes. Decided lines stay until the next Inbox open or Refresh. A
-  request whose task ended first reads **Withdrawn**. On failure, keep the card
-  and the note, and show the error on the card's message line.
+  request whose task ended first reads **Withdrawn**. An approval that trusted
+  code refused when applying it (for example, the folder named is a file)
+  reads **Approved, not applied** in the denied style, followed by the
+  gateway's reason; chat buttons close with the same reason. On failure, keep
+  the card and the note, and show the error on the card's message line.
 - The gateway decides which choices a card offers and binds each button to its
   outcome with a stable choice key, not its label. The browser sends back only
   the chosen key, each grant's Keep setting, and the note. Agent text never
@@ -1526,7 +1529,8 @@ The live implementation uses the shared `workflow_graph.mjs` renderer in chat
 and on `/workflows/<id>`. It presents a validated dependency graph, reasons,
 agent-reported progress, information dialogs, and diagnostic downloads. Each
 step lists its linked access and change requests with their current status in
-words (waiting, approved, approved and applied, denied, withdrawn); a waiting
+words (waiting, approved, approved and applied, approved but applying it
+failed, denied, withdrawn); a waiting
 request links to its Inbox review. A denied step reads **Denied: it will not be
 asked for again**. Requests that matched no single step are listed separately.
 Setup pages a step waits for (sign-ins, account links, the team's sign-in app)

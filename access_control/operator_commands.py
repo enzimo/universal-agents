@@ -34,6 +34,7 @@ from access_control.people import is_administrator
 from access_control.grant_entries import entry_key, lasting_order
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
+    AccessRequestStatus,
     AccountLinkV1,
     LinkOwnerKind,
     DelegationMode,
@@ -388,9 +389,11 @@ def visible_to(person: PersonPrincipal, grant: GrantV1) -> bool:
 def describe_request(requests: Any, request: Any) -> str:
     """One line for an access request: who asks for what, for whom, and why."""
 
-    from access_control.requests import LEVEL_WORDS
+    from access_control.requests import LEVEL_WORDS, refused_when_applied_text
 
     outcome = request.status.value + (f" ({request.decision.value})" if request.decision else "")
+    if request.status is AccessRequestStatus.REFUSED:
+        outcome += f" [{refused_when_applied_text(request)}]"
     if request.change is not None:
         effect = "; ".join(request.change.effect)
         return f"{request.request_id} {outcome}: {request.requester_name} asks to make a change: {effect}"

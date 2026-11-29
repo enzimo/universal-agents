@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from access_control import folders
 from access_control import proposals as proposals_mod
 from access_control import safe_open
 from access_control.account_sharing import TeamAccountSharing
@@ -39,12 +40,15 @@ from access_control.proposals import (
     ProposalApplier,
     ProposalCompiler,
 )
+from access_control.operator_commands import describe_request
 from access_control.requests import (
     DECISION_NOT_SAVED,
+    REFUSED_WHEN_APPLIED,
     AccessRequests,
     DecisionRecoveryPending,
 )
 from assistant_gateway.access_inbox import GatewayAccessInboxSettings, GatewayAccessRequestsSource
+from custom_tools.providers.access_proposals import _result as proposal_result
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessProposalV1,
@@ -264,6 +268,11 @@ def test_r3_regular_request_file_target_refused_at_apply_closes_and_queues_resol
         service.store.mark_resolution_sent(req_id)
         assert req_id not in [r.request_id for r in service.store.unsent_resolutions(TEAM)]
 
+        # /access lists it with why applying was refused.
+        line = describe_request(requests, stored)
+        assert line.startswith(f"{req_id} refused (approve) [{REFUSED_WHEN_APPLIED}: ")
+        assert "Grant the folder 'data/reports' instead" in line
+
         # A second decision on the closed REFUSED request is refused cleanly.
         with pytest.raises(HandDownRefused, match="already refused"):
             requests.decide(req_id, ADMIN, AccessReviewChoice.APPROVE)
@@ -412,6 +421,10 @@ def test_r3_proposal_compile_and_store_refusals_close_with_full_rollback(
         assert finished_compile.status is AccessRequestStatus.REFUSED
         assert "Grant the folder 'data/newext' instead." in finished_compile.apply_error
         assert finished_compile.grant_ids == ()
+        # propose_access_change's resumed call returns the refusal with its reason.
+        told = proposal_result(finished_compile)
+        assert told["status"] == "refused" and told["reason"] == finished_compile.apply_error
+        assert told["message"].startswith(REFUSED_WHEN_APPLIED) and "Nothing in the proposal was applied" in told["message"]
         assert all(rec.name != "newext" for rec in source.data_folders().records())
         assert not service.store.list_team(TEAM)
         assert compile_req.request_id in [r.request_id for r in service.store.unsent_resolutions(TEAM)]
@@ -890,5 +903,65 @@ def test_c11_refused_close_after_claim_was_taken_over_stores_nothing(
         assert not service.store.list_team(TEAM)
         assert not inbox.finished
         assert req.request_id not in [r.request_id for r in service.store.unsent_resolutions(TEAM)]
+    finally:
+        source.close()
+
+
+def test_c12_startup_scan_reports_unopenable_data_folder_root_as_unverifiable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C12: a stored grant on a data folder whose root cannot be opened is 'unverifiable', not 'file_target'.
+
+    The startup scan logs it and checks again at the next start; it stores no
+    admin notice claiming the grant names a file.
+    """
+
+    layout, storage, reports_dir = _setup_instance(tmp_path)
+    real_entry_status = safe_open.entry_status
+
+    def _entry_status(root: Path, parts: tuple[str, ...]) -> Any:
+        if Path(root).resolve() == reports_dir.resolve() and not parts:
+            raise safe_open.UnsafePath(
+                "The folder is unavailable", reason=safe_open.REASON_ROOT_UNAVAILABLE
+            ) from OSError(errno.EIO, "Input/output error")
+        return real_entry_status(root, parts)
+
+    source, inbox = _gateway_source(layout, storage)
+    try:
+        service = _requests_with_inbox(source, inbox).service
+        now = service.clock()
+        grant = GrantV1(
+            grant_id="grant-reports-root",
+            team_id=TEAM,
+            kind=GrantKind.ACCESS,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="agent-type/TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.UNTIL_REVOKED,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
+            created_at_utc=now,
+        )
+        service.store.create(grant)
+        roots = service.current_folder_roots()
+        assert roots is not None
+
+        monkeypatch.setattr(safe_open, "entry_status", _entry_status)
+        problems = folders.folder_target_problems(roots, [grant], now=now)
+        assert [(p.grant.grant_id, p.problem) for p in problems] == [(grant.grant_id, "unverifiable")]
+
+        with caplog.at_level(logging.WARNING):
+            reported = folders.report_folder_target_problems(roots, service.store, TEAM, now=now)
+        assert reported == []
+        assert "event=folder_target_unverifiable" in caplog.text
+        assert "event=ineffective_folder_grant_found" not in caplog.text
+        page = service.store.notice_page(
+            TEAM, person_id=ADMIN.person_id, roles=("admin",), unread_only=False, offset=0, limit=20
+        )
+        assert not list(page.notices)
+
+        # With the root readable again, the same grant is fine.
+        monkeypatch.setattr(safe_open, "entry_status", real_entry_status)
+        clear_spelling_cache()
+        assert folders.folder_target_problems(roots, [grant], now=now) == []
     finally:
         source.close()

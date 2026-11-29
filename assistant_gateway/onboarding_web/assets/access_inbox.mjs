@@ -280,9 +280,25 @@ export function reviewCardModel(review, formatTime = localTime) {
   };
 }
 
+// Approved, then refused when trusted code applied it (for example the folder
+// named is a file): nothing was given, and the reason comes from the server.
+export const REFUSED_WHEN_APPLIED_LABEL = "Approved, not applied";
+
+function refusedReason(review) {
+  const reason = text(review && review.apply_error).replace(/\.+$/, "");
+  return reason ? ` ${reason}.` : "";
+}
+
 /** What a saved decision did, from the review the server returned. `kept` is the Keep box. */
 export function decisionOutcome(choice, review, kept) {
   const status = text(review && review.status);
+  if (status === "refused") {
+    return {
+      label: REFUSED_WHEN_APPLIED_LABEL,
+      tone: "denied",
+      explanation: `Your approval was saved, but it could not be applied, so no access was given.${refusedReason(review)} The agent will be told.`,
+    };
+  }
   if (status === "denied") {
     return { label: "Denied", tone: "denied", explanation: "Your decision was saved. No access was given, and the agent will be told." };
   }
@@ -322,6 +338,13 @@ export function storedDecisionOutcome(review, formatTime = localTime) {
     return { label, tone: "granted", explanation: decided };
   }
   if (status === "denied") return { label: "Denied", tone: "denied", explanation: `${decided} No access was given.` };
+  if (status === "refused") {
+    return {
+      label: REFUSED_WHEN_APPLIED_LABEL,
+      tone: "denied",
+      explanation: `${decided} It could not be applied, so no access was given.${refusedReason(review)}`,
+    };
+  }
   if (status === "withdrawn") {
     return { label: "Withdrawn", tone: "waiting", explanation: "The task that asked for this ended first, so nothing was given." };
   }

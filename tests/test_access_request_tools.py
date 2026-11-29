@@ -656,3 +656,64 @@ async def test_two_peoples_overlapping_turns_are_each_decided_for_their_own_pers
 
     assert owner_turn == [True, True, True]
     assert member_turn == [False, False, False]
+
+
+@pytest.mark.asyncio
+async def test_an_approval_refused_when_applied_resumes_the_task_with_the_refusal(
+    storage, tmp_path, monkeypatch
+) -> None:
+    """F9 / R3: a request a person approves but trusted code refuses when applying ends REFUSED.
+
+    The live turn is answered through its interrupt, the resumed request_access
+    call returns the refusal with its reason (nothing granted), and after a
+    restart the task resumes from a directive that carries the reason. The
+    folder check is made to refuse here; the real file-path and spelling
+    refusals are covered in tests/test_access_request_apply_refusal.py.
+    """
+
+    from access_control.decisions import FolderTargetRefused
+    from access_control.requests import REFUSED_WHEN_APPLIED
+    from custom_agents import task_steering_runtime
+
+    reason = "Folder grants only open folders: 'data/reports/q1.csv' is a file."
+
+    def _refuse(self, target, *, for_block=False):
+        raise FolderTargetRefused(reason)
+
+    worker, request_id, task_id = await _waiting_on_request(storage, tmp_path)
+    monkeypatch.setattr(AccessService, "check_folder_target", _refuse)
+    requests = access_runtime.runtime_requests(worker)
+    refused = requests.decide(request_id, OWNER, AccessReviewChoice.APPROVE)
+    assert refused.status is AccessRequestStatus.REFUSED and refused.apply_error == reason
+    assert refused.grant_ids == ()
+
+    # The live turn is answered through its interrupt with the refusal.
+    steered = AsyncMock()
+    monkeypatch.setattr(task_steering_runtime, "handle_task_steering_message", steered)
+    message = AccessRequestResolvedV1(message_id="m-refused", team_id=TEAM, request_id=request_id)
+    await access_request_runtime.handle_access_request_resolved(
+        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
+    )
+    response = steered.await_args.kwargs["steering"].interrupt_responses[0]["response"]
+    assert response["status"] == "refused" and reason.rstrip(".") in response["reason"]
+
+    # The resumed tool call reads the store and returns the refusal; it does not ask again.
+    context = Context()
+    context.responses[tools.ACCESS_REQUEST_INTERRUPT_NAME] = response
+    result = call(tools.request_access, tool_id="fn:schedules", level="write", reason="Track", tool_context=context)
+    assert result["status"] == "refused" and result["reason"] == reason and result["grant_ids"] == []
+    assert result["message"].startswith(f"{REFUSED_WHEN_APPLIED}: {reason}")
+    assert len(requests.service.store.list_requests(TEAM)) == 1
+    assert not decide(worker, "create_scheduled_job", {}).allowed
+
+    # After a restart there is no live turn: the directive carries the reason.
+    worker._interrupted_turn_sessions.clear()
+    await access_request_runtime.handle_access_request_resolved(
+        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
+    )
+    manager = worker.task_manager
+    assert get_human_interaction_blocker(manager, task_id) is None
+    assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
+    directive = manager.read_runtime_resume_directive(task_id) or ""
+    assert '"status": "refused"' in directive and "data/reports/q1.csv" in directive
+    await asyncio.wait_for(worker._pending_work_task, 2)

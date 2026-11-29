@@ -150,6 +150,22 @@ def before_work_ids(request: AccessRequestV1) -> bool:
     return request.lifetime in TASK_BOUND_LIFETIMES and not request.work_id
 
 
+REFUSED_WHEN_APPLIED = "Approved, but refused when applied"
+
+
+def refused_when_applied_text(request: AccessRequestV1) -> str:
+    """Why an approved request ended REFUSED, as one sentence starting with ``REFUSED_WHEN_APPLIED``.
+
+    A request is REFUSED when a person approved it and the checks run while
+    applying it (a folder grant naming a file, a misspelled path) refused it;
+    ``apply_error`` holds the reason. Agent tool results, the restart
+    directive and ``/access`` use this text, each adding what to do next.
+    """
+
+    reason = (request.apply_error or "it could not be applied").strip().rstrip(".")
+    return f"{REFUSED_WHEN_APPLIED}: {reason}."
+
+
 class AccessInbox(Protocol):
     """Where reviews and notices go (the gateway's Inbox, in production)."""
 
@@ -1848,6 +1864,7 @@ __all__ = [
     "BLOCKABLE_SUBJECTS",
     "BLOCKABLE_TARGETS",
     "LEVEL_WORDS",
+    "REFUSED_WHEN_APPLIED",
     "ACCESS_PROPOSAL_CHANGE",
     "APPLIED_AT_DECISION",
     "AccessInbox",
@@ -1857,4 +1874,5 @@ __all__ = [
     "FILE_DELIVERY_CHANGE",
     "RequestOutcome",
     "RequestWatcher",
+    "refused_when_applied_text",
 ]
