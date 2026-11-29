@@ -197,6 +197,79 @@ must name `memory`. These lists cannot select individual actions; use
 [access blocks](permissions.md) for operation-specific restrictions. MCP server
 tools are not filtered by these lists and their names are refused.
 
+When `agent.tool_presentation` is `index` or `index_and_scripts`, `call_tool`
+and `describe_tools` are kept automatically alongside any non-empty
+`agent.tool_allowlist` so allowed indexed tools remain callable. An empty
+allowlist (`[]`) still allows no tools, and `agent.tool_blocklist` still
+applies.
+
+## How agents' tools are shown
+
+`agent.tool_presentation` decides how the model sees an agent's tools:
+
+- `index_and_scripts` (default): only a small core keeps full tool definitions
+  (messages to the person, files, finding and calling tools, asking for access,
+  the plan, the task queue, and a few frequently needed catalog functions marked
+  `always_shown` in `ua_definitions/access/tools/functions.yaml`, such as
+  `memory`, `get_known_agents`, and `get_available_agent_types`). Every other
+  tool the agent holds is listed in one line in its instructions with its
+  required inputs, key optional inputs marked in the catalog (`key_inputs`), and
+  a count of its remaining optional inputs (`describe_tools` returns the full
+  schema). The agent calls any indexed function in one step through
+  `call_tool(name, inputs)` or directly by name without loading its group first
+  and without counting against `max_tools_per_request`. Agents may also run a
+  short Python script (`run_tool_script`) that chains read-only tool lookups in
+  one step; the script runs in the code sandbox with no files, TCP closed by
+  Landlock, and all socket creation (`socket`, `socketpair`, `io_uring_setup`,
+  covering both UDP and TCP even through `ctypes`, and the same calls made
+  through 32-bit or x32 system call forms) blocked by a Linux seccomp-bpf
+  filter. If the sandbox is off or a host cannot apply Landlock
+  network control (ABI 4+) and the seccomp socket filter, tool scripts are
+  treated as off automatically with one logged warning and agents use the tool
+  index directly. Tools already in the agent's tool list and MCP server tools
+  are still called directly; MCP server tools load on their own before the
+  agent's next model call once it has access, and `use_tools` loads a group's
+  full definitions when the agent wants them.
+- `index`: the same core and one-line tool index as `index_and_scripts`, without
+  `run_tool_script`.
+- `full_definitions`: every tool the agent holds is sent with its full
+  definition, except the catalog's `on_request` groups, which wait for
+  `use_tools` or a skill activation (`call_tool`, `describe_tools`, and
+  `run_tool_script` are withheld).
+
+Measured first-request system prompt size per role
+(`scripts/measure_tool_context.py`, `o200k_base` tokens, including each role's
+bundled skills menu): the **base prompt** is before appending the tool index or
+loadable-tools list, and **as-sent (`index_and_scripts`)** includes the one-line
+tool index appended to the system prompt:
+
+| Role | Representative agent | Base system prompt (vs pre-adoption `release/0.10`) | As-sent system prompt in `index_and_scripts` (vs pre-adoption `release/0.10`) |
+| --- | --- | ---: | ---: |
+| `worker` | `WebResearchAgent` | 4,761 tokens / 22,605 chars (749 skills menu; -47.5% tokens) | 5,735 tokens (4,761 base + 974 index; -36.7% vs 9,060) |
+| `team_lead` | `TeamArchitect` | 9,586 tokens / 46,057 chars (1,213 skills menu; -50.5% tokens) | 12,752 tokens (9,586 base + 3,166 index; -36.1% vs 19,948) |
+| `system` | `InternalImprovementAgent` | 6,092 tokens / 29,292 chars (749 skills menu; -41.4% tokens) | 7,416 tokens (6,092 base + 1,324 index; -28.6% vs 10,391) |
+
+Measured first-request tool definitions, as-sent system prompt, and combined
+first-request total per role (`scripts/measure_tool_context.py`, `o200k_base`
+tokens):
+
+| Role | `full_definitions` | `index` | `index_and_scripts` (default) |
+| --- | ---: | ---: | ---: |
+| `worker` | 11,960 tool tokens (47 shown; 4,761 as-sent prompt; 16,721 total) | 3,734 tool + 868 index tokens (20 shown, 29 indexed; 5,629 as-sent prompt; 9,363 total) | 3,986 tool + 974 index tokens (21 shown, 29 indexed; 5,735 as-sent prompt; 9,721 total) |
+| `team_lead` | 18,936 tool + 585 loadable tokens (77 shown; 10,171 as-sent prompt; 29,107 total) | 5,467 tool + 2,934 index tokens (26 shown, 98 indexed; 12,520 as-sent prompt; 17,987 total) | 5,719 tool + 3,166 index tokens (27 shown, 98 indexed; 12,752 as-sent prompt; 18,471 total) |
+| `system` | 15,430 tool tokens (57 shown; 6,092 as-sent prompt; 21,522 total) | 4,652 tool + 1,189 index tokens (21 shown, 38 indexed; 7,281 as-sent prompt; 11,933 total) | 4,904 tool + 1,324 index tokens (22 shown, 38 indexed; 7,416 as-sent prompt; 12,320 total) |
+
+Skills that name the tool groups they use (`ua-tools`, see [Skills](skills.md))
+work in every setting. With `full_definitions`, activating such a skill loads
+its groups for the task, within the model's tool cap. With `index` and
+`index_and_scripts` the groups are not loaded, because the index already lists
+their functions; the skill result tells the agent to call them through
+`call_tool`.
+
+Access does not change with this setting: every tool call is still checked,
+including calls made through `call_tool`, direct calls to indexed functions, and
+calls made inside `run_tool_script`.
+
 ## Instance Folders
 
 Only the instance root is configurable (`instance_root` in

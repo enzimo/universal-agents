@@ -716,3 +716,33 @@ def test_version_17_export_upgrades_with_capture_notice_default_and_v18_carries_
     assert not plan2.by_outcome(RecordOutcome.REFUSED)
     imported_v18 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
     assert imported_v18.security_layer.credential_catalog.notify_on_agent_capture is False
+
+
+def test_version_18_export_upgrades_with_the_default_tool_presentation_and_v19_carries_it(tmp_path: Path) -> None:
+    """Settings v19 adds agent.tool_presentation with v18 forward conversion."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    class ExportedAsV18(SettingsSection):
+        schema_version = 18
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("heartbeat", "enabled"), value=False)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path, _config = _old_instance(tmp_path / "src-v18")
+    target = tmp_path / "from-v18"
+    plan = _import(_export(tmp_path / "src-v18", path, ExportedAsV18()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    assert GatewayInstanceConfig.load(target / "instance_config.yaml").agent.tool_presentation == "index_and_scripts"
+
+    def with_index(config: Any) -> None:
+        config.agent.tool_presentation = "index"
+
+    path2, _config2 = _old_instance(tmp_path / "src-v19", with_index)
+    out2 = _export(tmp_path / "src-v19", path2)
+    assert {record.dotted: record.value for record in _records(out2)} == {"agent.tool_presentation": "index"}
+    target2 = tmp_path / "to-v19"
+    plan2 = _import(out2, target2, dry_run=False)
+    assert not plan2.by_outcome(RecordOutcome.REFUSED)
+    assert GatewayInstanceConfig.load(target2 / "instance_config.yaml").agent.tool_presentation == "index"

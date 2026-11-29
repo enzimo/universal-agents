@@ -5174,7 +5174,84 @@ automatically hand on, using `AccessService.may_hand_on_for_task`: it shares
 the actual delegation checks but writes nothing. The call's access decision
 still rechecks and creates the task grant. A default tool grants no access,
 and a successful load reports only functions the agent's definition and
-operator settings offer. TeamLead asks for a
+operator settings offer. A skill may name the groups its procedure uses in its
+`SKILL.md` frontmatter (`metadata: {ua-tools: "..."}`); activating it runs the
+same per-group load (`custom_tools/providers/tool_loading.py`
+`load_skill_tool_groups`), names groups the agent lacks as not available without
+suggesting `request_access` (a declaration says what the skill can use, not what
+one task needs), and never loads an MCP server, whose tools load on their own
+from access. With `agent.tool_presentation` (default `index_and_scripts`; `index` and
+`full_definitions` remain selectable in `runtime_settings/tool_presentation_contract.py`),
+held tools outside the catalog's `always_shown` groups and per-function
+`always_shown` entries (`ua_definitions/access/tools/functions.yaml`, such as
+`memory`, `get_known_agents`, and `get_available_agent_types`—kept in full
+because live runs showed models skipping or mis-calling `memory` when it lived
+only in the index, while `fn:agent_management`'s rarer control functions stay
+indexed) wait in a compact one-line prompt index (`custom_agents/tool_index.py`,
+`custom_agents/tool_signatures.py`). Each index line shows required inputs plus
+catalog-declared optional `key_inputs` (suffix `?`, validated against each
+tool's real JSON schema in `tests/test_access_catalog.py`) so models do not have
+to guess common optional fields like `query` (`knowledge_search`, `searxng`) or
+`objective_id` (`objectives`), and omits functions marked `pauses_task: true` (such as `wait` and `long_wait`) from
+`run_tool_script` because scripts cannot pause on a Strands interrupt. Tool scripts
+(`custom_agents/tool_script_runtime.py`) run inside the Landlock sandbox with no
+folders, TCP closed, and a Linux seccomp-bpf filter (`custom_tools/code_sandbox_exec.py`)
+denying `socket`, `socketpair`, and `io_uring_setup`, every non-native system call
+ABI and, on x86_64, every x32 call (x32 calls share the native ABI tag and would
+otherwise skip the per-call checks), so UDP, TCP, and other sockets
+stay blocked even through `ctypes`; when a host cannot provide Landlock ABI 4 or
+the seccomp socket filter (or the operator turned the sandbox off), tool scripts are
+treated as off with one logged warning (`event=tool_scripts_unavailable`) and
+`run_tool_script` and `[script]` marks are withheld. In `full_definitions`,
+`call_tool`, `describe_tools`, and `run_tool_script` are all withheld. In index
+setups, a non-empty `agent.tool_allowlist` keeps `call_tool` and `describe_tools`
+automatically so indexed tools remain callable (`[]` still allows no tools, and
+`agent.tool_blocklist` still applies).
+
+The always-shown `call_tool(name, inputs)` (`custom_agents/tool_calling.py`)
+reaches any indexed function in one model step without paying a `use_tools`
+round-trip first: its hook decides `call_tool` itself with `decide_call`, then
+rewrites the call to the real function before every other hook so the access
+hook, approvals, the trail, and changes-first ordering act on that function.
+Live runs showed recurring model call shapes that `call_tool` now handles
+directly (each logged with a structured `event=`): a single-function group id
+(`fn:calculator`, or a multi-function group narrowed to one function by the
+agent's tool settings) unwraps to that function through one agent-aware resolver
+(`custom_agents/tool_loading.py::group_target_resolver`) shared by `CallToolHook`,
+`ChangesFirstToolExecutor`, and every stream/history reader; a multi-function group id returns
+that group's index lines and signatures (with a complete `request_access` hint
+when unheld); an active `StructuredOutputTool` turn decision is rewritten in
+place so Strands `extract_result` captures it instead of derailing on a refusal;
+`describe_tools` and `find_tools` forward directly; recursion into `call_tool`
+and `use_tools` stays refused. While streaming tool inputs,
+`StreamingToolUseUnwrapper` (`custom_agents/tool_use_unwrap.py`) caches partial
+target extraction per `toolUseId` in O(1) and parses JSON once at completion so
+large inputs do not stall the event loop and repeated `"name"` keys report only
+the function that runs. Direct calls by name to indexed functions also run
+through `OnRequestToolHook` (`custom_agents/tool_loading.py`) without loading
+their group into `LoadedTools` or consuming a `max_tools_per_request` slot,
+keeping the same authorization-off guard and appending the full signature on
+errors just like `call_tool`; skills then report their catalog groups as
+callable through `call_tool` instead of loading their definitions.
+
+To cut per-call input tokens alongside tool indexing, task-specific guidance
+that only some requests need lives in bundled skills under
+`custom_agents/skill_templates/` attached by `custom_agents/strands_team.py`:
+`STANDARD_RUNTIME_SKILL_DIRS` for all skills-enabled agents (`xurl`, `hf-cli`,
+`secure-credential-workflows`, `runtime-operations-workflows`,
+`shell-execution-workflows`, `convert-documents-to-markdown`, and
+`publishing-and-user-guides`) and `TEAM_ARCHITECT_SKILL_DIRS` for TeamArchitect
+(`long-horizon-plan-execution`, `team-settings-and-channels`,
+`team-capabilities-and-integrations`, and `scheduled-specialist-coverage`). Every-task
+rules—safety, access, approvals, `apply_change`, refusal handling, and never-do
+rules—stay in the always-sent prompts (`custom_agents/agent_instructions.py`,
+`ua_definitions/agent_definitions/prompts/team_architect.md`) with one-line
+pointers telling agents when to open each skill. `ToolIndexHook` replaces only its
+own block in the current system prompt so `AgentSkills`'s `<available_skills>` menu
+stays intact on first invocation and across index updates. `scripts/measure_tool_context.py`
+and `tests/test_tool_presentation_budget.py` measure both system prompt tokens
+and tool definition/index tokens per role so future edits cannot silently erode
+either budget. TeamLead asks for a
 higher cap with the runtime setting `model.max_tools_per_request`
 (`custom_agents/model_tool_limit.py`), for its own model or, with
 `target_agent_type`, a worker type's (workers at their cap report it in their

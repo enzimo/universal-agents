@@ -567,6 +567,11 @@
           "title": "Tool Blocklist",
           "type": "array"
         },
+        "tool_presentation": {
+          "default": "index_and_scripts",
+          "title": "Tool Presentation",
+          "type": "string"
+        },
         "turn_action_outbox": {
           "additionalProperties": true,
           "title": "Turn Action Outbox",
@@ -967,6 +972,18 @@
           ],
           "default": null,
           "title": "Tool Blocklist"
+        },
+        "tool_presentation": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tool Presentation"
         },
         "turn_action_outbox": {
           "anyOf": [

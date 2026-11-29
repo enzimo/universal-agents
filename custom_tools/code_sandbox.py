@@ -39,6 +39,7 @@ import logging
 import os
 import platform
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -109,6 +110,7 @@ _SUPPORTED_MACHINES = {"x86_64", "amd64", "aarch64", "arm64"}
 _HELPER_NAME = "code_sandbox_exec"
 
 _status_logged = False
+_socket_block_cache: bool | None = None
 _status_lock = threading.Lock()
 
 
@@ -168,6 +170,61 @@ def landlock_abi() -> int:
         ctypes.c_uint32(_LANDLOCK_CREATE_RULESET_VERSION),
     )
     return abi if abi > 0 else 0
+
+
+def socket_block_available() -> bool:
+    """Whether this host can apply the seccomp-bpf socket filter (blocking UDP, TCP, and other sockets).
+
+    Runs ``code_sandbox_exec.py --check-socket-block`` once per process so the
+    check works safely in multithreaded runtimes and proves the real filter
+    installs and rejects ``socket(AF_INET, SOCK_DGRAM)`` with ``EPERM``.
+    """
+
+    global _socket_block_cache
+    with _status_lock:
+        if _socket_block_cache is not None:
+            return _socket_block_cache
+    if sys.platform != "linux" or platform.machine().lower() not in _SUPPORTED_MACHINES:
+        available = False
+    else:
+        try:
+            helper = _helper_path()
+            completed = subprocess.run(
+                [sys.executable, "-I", "-S", str(helper), "--check-socket-block"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            available = completed.returncode == 0
+        except (CodeSandboxUnavailable, OSError, subprocess.SubprocessError):
+            available = False
+    with _status_lock:
+        _socket_block_cache = available
+    return available
+
+
+def tool_script_sandbox_refusal(env: Mapping[str, str] | None = None) -> str | None:
+    """Why the sandbox cannot isolate a tool script here, or None when Landlock and seccomp socket blocking hold."""
+
+    status = code_sandbox_status(env)
+    if status.mode != CODE_SANDBOX_REQUIRED:
+        return (
+            "Tool scripts need the code sandbox, and the operator turned it off "
+            "(security_layer.code_execution.sandbox). Call the tools directly instead."
+        )
+    if not status.available or status.landlock_abi < NETWORK_LANDLOCK_ABI:
+        return (
+            "Tool scripts need a sandbox that also closes the network (Landlock ABI "
+            f"{NETWORK_LANDLOCK_ABI}, Linux 6.7 or later); this system has ABI {status.landlock_abi}. "
+            "Call the tools directly instead."
+        )
+    if not socket_block_available():
+        return (
+            "Tool scripts need a seccomp socket filter so scripts cannot open UDP or other "
+            "network sockets; this system cannot apply it. Call the tools directly instead."
+        )
+    return None
 
 
 def code_sandbox_status(env: Mapping[str, str] | None = None) -> CodeSandboxStatus:
@@ -352,6 +409,7 @@ def sandbox_policy(
     read_only_roots: Sequence[str] = (),
     granted_read_roots: Sequence[str] = (),
     network: bool = False,
+    block_sockets: bool = False,
 ) -> dict[str, Any]:
     """Paths granted to one sandboxed command, and whether it may use the network.
 
@@ -401,6 +459,7 @@ def sandbox_policy(
         + _without_protected_parents(write, protected, kind="write", layout=layout),
         "device": device,
         "network": bool(network),
+        **({"block_sockets": True} if block_sockets else {}),
     }
 
 
@@ -448,6 +507,7 @@ def prepare_sandboxed_command(
     granted_read_roots: Sequence[str] = (),
     unconfined: bool = False,
     scratch_dir: str | None = None,
+    block_sockets: bool = False,
 ) -> SandboxedCommand:
     """Wrap one command in the sandbox, or return it unchanged when disabled.
 
@@ -482,6 +542,11 @@ def prepare_sandboxed_command(
             "internet access for this work, so code cannot run here: tell the person, who can lift "
             "the block, or ask the operator to run a newer kernel."
         )
+    if block_sockets and not socket_block_available():
+        raise CodeSandboxUnavailable(
+            "This system cannot apply the seccomp socket filter needed to block UDP and other "
+            "non-local sockets."
+        )
     helper = _helper_path()
     owned = scratch_dir is None
     scratch_dir = tempfile.mkdtemp(prefix="ua-code-sandbox-") if scratch_dir is None else scratch_dir
@@ -494,6 +559,7 @@ def prepare_sandboxed_command(
             read_only_roots=read_only_roots,
             granted_read_roots=granted_read_roots,
             network=network,
+            block_sockets=block_sockets,
         )
         child_env, dropped = _without_ungranted_path_variables(env, policy)
         if dropped:
@@ -601,4 +667,6 @@ __all__ = [
     "sandbox_denial_note",
     "sandbox_link_refusal_path",
     "sandbox_policy",
+    "socket_block_available",
+    "tool_script_sandbox_refusal",
 ]

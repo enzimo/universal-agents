@@ -490,7 +490,16 @@ def step_tool_call_id(
     ``strands_agent.messages`` asked for ``tool_use_id``.
     """
 
-    step = _step_tracking_id(getattr(strands_agent, "messages", None), tool_use_id) if tool_use_id else None
+    from custom_tools.tool_script_context import script_parent_tool_use_id
+
+    messages = getattr(strands_agent, "messages", None)
+    step = _step_tracking_id(messages, tool_use_id) if tool_use_id else None
+    if step is None and tool_use_id:
+        parent_id = script_parent_tool_use_id()
+        if parent_id:
+            # Inner tool-script calls derive their toolUseId from the outer run_tool_script call,
+            # which is the call present in the model's message history.
+            step = _step_tracking_id(messages, parent_id)
     if step is None:
         logger.warning(
             "A tool call is not in the agent's model history, so it has no step-bound call id. "
