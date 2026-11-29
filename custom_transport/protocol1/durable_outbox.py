@@ -320,6 +320,7 @@ class Protocol1DurableOutbox:
         partitions: Optional[int] = None,
         publish_timeout_seconds: float = DEFAULT_PUBLISH_TIMEOUT_SECONDS,
         periodic_warning_interval_seconds: float = PERIODIC_WARNING_INTERVAL_SECONDS,
+        run_on_js_loop: Optional[Callable[[Awaitable[Any]], Awaitable[Any]]] = None,
         logger: logging.Logger = _LOGGER,
     ) -> None:
         if not owner_scope or not owner_scope.strip():
@@ -333,9 +334,28 @@ class Protocol1DurableOutbox:
         self._partitions = partitions
         self._publish_timeout_seconds = float(publish_timeout_seconds)
         self._periodic_warning_interval_seconds = max(1.0, float(periodic_warning_interval_seconds))
+        self._run_on_js_loop = run_on_js_loop
         self._logger = logger
         self._in_flight: set[str] = set()
         self._wakeup = asyncio.Event()
+        self._drainer_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _signal_wakeup(self) -> None:
+        loop = self._drainer_loop
+        if loop is None or loop.is_closed():
+            self._wakeup.set()
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            self._wakeup.set()
+        else:
+            try:
+                loop.call_soon_threadsafe(self._wakeup.set)
+            except RuntimeError:
+                pass
 
     @classmethod
     def for_draining(
@@ -491,7 +511,7 @@ class Protocol1DurableOutbox:
             tracestate=tracestate,
         )
         stored = self._repo.enqueue(new_entry)
-        self._wakeup.set()
+        self._signal_wakeup()
         return stored
 
     def enqueue_with_replay(
@@ -527,7 +547,7 @@ class Protocol1DurableOutbox:
         )
         status, stored = self._repo.enqueue_with_replay(new_entry, replay_admission)
         if stored is not None:
-            self._wakeup.set()
+            self._signal_wakeup()
         return status, stored
 
     def _build_copy_frame(
@@ -718,13 +738,20 @@ class Protocol1DurableOutbox:
     ) -> Optional[PublishAttemptResult]:
         try:
             await before_send()
-            js = self._resolve_js()
-            await js.publish(
-                subject,
-                payload,
-                headers=dict(headers),
-                timeout=self._publish_timeout_seconds,
-            )
+
+            async def _publish_once() -> None:
+                js = self._resolve_js()
+                await js.publish(
+                    subject,
+                    payload,
+                    headers=dict(headers),
+                    timeout=self._publish_timeout_seconds,
+                )
+
+            if self._run_on_js_loop is not None:
+                await self._run_on_js_loop(_publish_once())
+            else:
+                await _publish_once()
             return None
         except Exception as exc:
             reason = _classify_publish_error(exc) or REASON_UNEXPECTED_ERROR
@@ -989,34 +1016,38 @@ class Protocol1DurableOutbox:
     ) -> None:
         """Continuously drain due outbox entries until ``stop`` is set; transient errors never stop the loop."""
 
-        while not stop.is_set():
-            self._wakeup.clear()
-            try:
-                await self.drain_once(limit=batch_limit)
-            except Exception:
-                self._logger.exception(
-                    "Protocol 1 durable outbox drain iteration failed; continuing. "
-                    "event=protocol1_outbox_drain_error owner_scope=%s",
-                    self.owner_scope,
-                )
-            if stop.is_set():
-                break
-            stop_wait = asyncio.create_task(stop.wait())
-            wake_wait = asyncio.create_task(self._wakeup.wait())
-            try:
-                await asyncio.wait(
-                    (stop_wait, wake_wait),
-                    timeout=poll_interval_seconds,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            finally:
-                for task in (stop_wait, wake_wait):
-                    if not task.done():
-                        task.cancel()
-                        try:
-                            await task
-                        except asyncio.CancelledError:
-                            pass
+        self._drainer_loop = asyncio.get_running_loop()
+        try:
+            while not stop.is_set():
+                self._wakeup.clear()
+                try:
+                    await self.drain_once(limit=batch_limit)
+                except Exception:
+                    self._logger.exception(
+                        "Protocol 1 durable outbox drain iteration failed; continuing. "
+                        "event=protocol1_outbox_drain_error owner_scope=%s",
+                        self.owner_scope,
+                    )
+                if stop.is_set():
+                    break
+                stop_wait = asyncio.create_task(stop.wait())
+                wake_wait = asyncio.create_task(self._wakeup.wait())
+                try:
+                    await asyncio.wait(
+                        (stop_wait, wake_wait),
+                        timeout=poll_interval_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for task in (stop_wait, wake_wait):
+                        if not task.done():
+                            task.cancel()
+                            try:
+                                await task
+                            except asyncio.CancelledError:
+                                pass
+        finally:
+            self._drainer_loop = None
 
 
 __all__ = [

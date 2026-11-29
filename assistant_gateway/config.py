@@ -114,7 +114,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_INSTANCE_ROOT = Path.home() / GATEWAY_DEFAULTS.instance_root_name.value
 
 
-INSTANCE_CONFIG_SCHEMA_VERSION = 15
+INSTANCE_CONFIG_SCHEMA_VERSION = 16
 
 
 DIRECTLY_COMPATIBLE_INSTANCE_CONFIG_VERSIONS = {INSTANCE_CONFIG_SCHEMA_VERSION}
@@ -1095,10 +1095,6 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "interactive_apps.plugins.builtin.internal_website.settings.attachments.max_file_bytes": "Maximum accepted Web Chat attachment size in bytes.",
     "interactive_apps.plugins.builtin.internal_website.settings.attachments.retention_days": "Days the gateway keeps a file people send in any chat app (state/uploads and its record) before deleting it; 0 keeps them. Administrators can also change it in Settings > Team.",
     "interactive_apps.plugins.builtin.internal_website.settings.attachments.allowed_kinds": "Attachment kinds accepted by Web Chat.",
-    "interactive_apps.plugins.builtin.internal_website.settings.attachments.nats_object_bucket": "NATS Object Store bucket for team-lead-coordinated remote copies.",
-    "interactive_apps.plugins.builtin.internal_website.settings.attachments.nats_object_ttl_seconds": "Retention seconds for NATS Object Store attachment copies.",
-    "interactive_apps.plugins.builtin.internal_website.settings.attachments.nats_object_max_bytes": "Optional max bytes for the attachment Object Store bucket.",
-    "interactive_apps.plugins.builtin.internal_website.settings.attachments.remote_copy_enabled": "Allow gateway-owned on-demand mirroring to NATS Object Store.",
     "interactive_apps.plugins.builtin.telegram.settings": "Telegram app settings.",
     "interactive_apps.plugins.builtin.discord.settings": "Discord app settings.",
     "interactive_apps.plugins.builtin.whatsapp.settings": "WhatsApp app settings.",
@@ -1589,6 +1585,17 @@ def _migrate_instance_config_dict(
             + replicas_step(replicas)
         )
         version = 15
+
+    if version == 15:
+        from runtime_settings.interactive_apps import drop_retired_ua_attachments_settings
+
+        removed_keys = drop_retired_ua_attachments_settings(migrated)
+        migrated["schema_version"] = 16
+        applied_steps.append(
+            "15 -> 16: remove retired ua_attachments object-store settings replaced by UA1_BLOBS"
+            + (f"; removed {', '.join(removed_keys)}" if removed_keys else "")
+        )
+        version = 16
 
     return migrated, tuple(applied_steps)
 

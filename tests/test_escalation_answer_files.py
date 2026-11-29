@@ -161,6 +161,9 @@ def _worker(tmp_path: Path, layout: InstanceLayout, *, agent_id: str = WORKER_ID
     sequences = itertools.count(1)
     agent.team_comms = SimpleNamespace(send_message=AsyncMock(side_effect=lambda **_kwargs: next(sequences)))
     agent._conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / f"{agent_id}_artifacts")
+    from tests.test_conversation_attachments_regression import _TestUploadDirBlobStore
+
+    agent._blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
     agent._create_context_engine()
     return agent
 
@@ -834,7 +837,7 @@ async def test_a_worker_keeps_files_only_from_its_escalations_results_and_only_f
     assert (entry.details["message_id"], entry.details["message_type"]) == ("task_escalation", ESCALATION_RESULT_MESSAGE_TYPE)
     [refused] = _messages(caplog, "result_file_refused")
     assert f"reason=not_an_escalation attachment_id={other.attachment_id} task_id=task_work subtask_id=task_helper" in refused
-    [outside] = _messages(caplog, "attachment_outside_upload_folders")
+    [outside] = _messages(caplog, "attachment_missing_blob_ref")
     assert "task_id=task_work" in outside
 
 

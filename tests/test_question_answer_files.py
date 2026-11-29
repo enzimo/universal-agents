@@ -605,7 +605,7 @@ async def test_records_outside_the_upload_folders_are_not_kept_with_an_answer(
 
     assert asking_lead.task_manager.get_task_queries(TASK)[-1].attachments == [notes]
     assert _own(asking_lead.task_manager, asking_lead._conversation_store) == [notes.attachment_id]
-    assert _messages(caplog, "attachment_outside_upload_folders")
+    assert _messages(caplog, "attachment_missing_blob_ref")
 
 
 @pytest.mark.asyncio

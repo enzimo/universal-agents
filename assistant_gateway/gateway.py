@@ -37,10 +37,6 @@ from assistant_gateway.application.activity_notices import (
     GatewayActivityNoticeCoordinator,
     GatewayActivityNoticeRoutingApplication,
 )
-from assistant_gateway.application.attachment_replication import (
-    GatewayAttachmentReplicationApplication,
-    GatewayAttachmentReplicationSettings,
-)
 from assistant_gateway.application.automated_submission import (
     GatewayAutomatedSubmissionApplication,
     GatewayAutomatedSubmissionSettings,
@@ -795,31 +791,17 @@ def _build_delivery_projection(
 ) -> GatewayDeliveryProjection:
     """Compose ``GatewayDeliveryProjection`` and publish the owner's opaque default delivery_ref."""
 
-    from custom_transport.protocol1.delivery_refs import (
-        default_target_session_key,
-        write_owner_default_delivery_ref,
-    )
+    from assistant_gateway.protocol1_work import publish_owner_default_delivery_ref
 
-    proactive_default_key = default_target_session_key(
+    proactive_default_key = publish_owner_default_delivery_ref(
+        config.layout,
+        team_id=config.manager.team_id,
+        owner_canonical_user_id=config.user.canonical_user_id,
         proactive_base_session_key=config.heartbeat.session_key,
         interactive_default_session_key=config.user.default_session_key,
+        delivery_refs=delivery_refs,
+        logger=logger,
     )
-    if delivery_refs is not None and proactive_default_key:
-        try:
-            write_owner_default_delivery_ref(
-                config.layout,
-                team_id=config.manager.team_id,
-                owner_canonical_user_id=config.user.canonical_user_id,
-                default_session_key=proactive_default_key,
-                delivery_refs=delivery_refs,
-            )
-        except OSError as exc:
-            logger.warning(
-                "Could not publish owner default delivery_ref on gateway startup. "
-                "event=gateway_default_delivery_ref_write_failed team=%s error=%s",
-                config.manager.team_id,
-                exc,
-            )
 
     def _resolve_default_target_session() -> Any:
         from assistant_gateway.application.session_service import GatewaySessionRoute
@@ -991,7 +973,7 @@ def _gateway_protocol1_work_bridge(
         local_path = (
             record.local_path
             if record is not None and getattr(record, "local_path", None)
-            else attachment.local_path()
+            else None
         )
         if not local_path:
             raise FileNotFoundError(
@@ -1371,17 +1353,6 @@ class UserGateway:
                 identity_repository=self.identity_repository,
                 delivery_service=self._delivery_service,
             )
-        )
-        attachment_settings = config.interactive_apps.internal_website.attachments
-        self.attachment_replication = GatewayAttachmentReplicationApplication(
-            settings=GatewayAttachmentReplicationSettings(
-                enabled=attachment_settings.remote_copy_enabled,
-                bucket=attachment_settings.nats_object_bucket,
-                ttl_seconds=float(attachment_settings.nats_object_ttl_seconds),
-                max_bytes=attachment_settings.nats_object_max_bytes,
-            ),
-            delivery=self._delivery_service,
-            manager=self._manager_client,
         )
         self.proactive_delivery = GatewayProactiveDeliveryApplication(
             settings=GatewayProactiveDeliverySettings(

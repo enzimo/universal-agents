@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from custom_messages.enums import (
@@ -270,12 +270,29 @@ class ModelTaskRequestPayload(BaseModel):
         )
 
 
+class ModelTaskAnswer(BaseModel):
+    """Model-facing task answer without runtime-only attachment fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    message_class: Literal["TaskAnswer"] = Field(
+        default="TaskAnswer", description="Task Answer"
+    )
+    answer: str = Field(description="The final answer string.")
+    tools_used: List[str] = Field(
+        default_factory=list, description="List of tools used to produce the answer."
+    )
+
+    def to_task_answer(self) -> TaskAnswer:
+        return TaskAnswer(answer=self.answer, tools_used=list(self.tools_used))
+
+
 class ModelTaskResponsePayload(BaseModel):
     """Slim model-facing task response payload."""
 
     model_config = ConfigDict(extra="forbid")
 
-    answer: Union[TaskAnswer, str] = Field(description="Required user-visible answer text or TaskAnswer.")
+    answer: Union[ModelTaskAnswer, str] = Field(description="Required user-visible answer text or TaskAnswer.")
     errors: Optional[List[str]] = Field(default=None, description="Optional error list.")
     task_plan: Optional[str] = Field(default=None, description="Optional high-level plan summary.")
     thoughts_info: Optional[Union[List[Any], str]] = Field(
@@ -283,10 +300,20 @@ class ModelTaskResponsePayload(BaseModel):
         description="Optional concise notes relevant to the response.",
     )
 
+    @field_validator("answer", mode="before")
+    @classmethod
+    def _coerce_task_answer(cls, value: Any) -> Any:
+        if isinstance(value, TaskAnswer):
+            if value.attachments:
+                raise ValueError("Model task responses cannot carry attachments directly")
+            return ModelTaskAnswer(answer=value.answer, tools_used=list(value.tools_used))
+        return value
+
     def to_structured_task_payload(self) -> StructuredTaskPayload:
+        answer = self.answer.to_task_answer() if isinstance(self.answer, ModelTaskAnswer) else self.answer
         return StructuredTaskPayload(
             task_type=MessageMetaType.RESPONSE,
-            answer=self.answer,
+            answer=answer,
             errors=self.errors,
             task_plan=self.task_plan,
             thoughts_info=self.thoughts_info,

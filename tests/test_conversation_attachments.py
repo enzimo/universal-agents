@@ -11,16 +11,13 @@ reading bytes only from this host's upload folder.
 
 from __future__ import annotations
 
-import errno
+import hashlib
 import logging
-import os
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from access_control import safe_open
-from assistant_gateway.config import GatewayInstanceConfig
 from custom_agents.conversation_attachments import (
     CONVERSATION_ATTACHMENTS_HEADING,
     INVENTORY_LIMIT,
@@ -29,17 +26,15 @@ from custom_agents.conversation_attachments import (
     REQUEST_FILES_NOT_KEPT_NOTE,
     TASK_FILES_EVENT,
     TASK_FILES_KEY,
-    UPLOAD_FILE_MISSING,
+    UPLOAD_CORRUPTED,
     UPLOAD_NO_LOCAL_COPY,
-    UPLOAD_NOT_ON_THIS_HOST,
-    UPLOAD_OUTSIDE_FOLDERS,
     UPLOAD_UNREADABLE,
     UNRECORDED_TURNS_NOTE,
     AttachmentSelectionError,
     LocatedUpload,
     TaskAttachments,
     UnavailableUpload,
-    UploadFolder,
+    has_valid_blob_ref,
     inventory_text,
     keep_upload_files,
     locate_upload,
@@ -49,10 +44,11 @@ from custom_agents.conversation_attachments import (
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.task_manager import TaskManager, TaskResultUpdate
 from custom_agents.task_records import TaskInfo
-from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
 from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
+from custom_transport.protocol1.blobs import BlobCorrupted, BlobDeleted, BlobTooLarge
 from runtime_settings.instance_layout import InstanceLayout
 from runtime_settings.interactive_apps import AdapterHostSettings
 from storage.sqlite_connection import connect_sqlite
@@ -78,25 +74,31 @@ def store(tmp_path: Path) -> ConversationStore:
 
 
 def _upload(folder: Path, attachment_id: str, *, name: str = "", data: bytes = b"file bytes") -> UserTaskAttachment:
-    """A file the gateway stored in ``folder``, with its record."""
+    """A file backed by a canonical protocol 1 ``UA1_BLOBS`` reference."""
 
-    path = folder / "web_session" / f"{attachment_id}.bin"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
-    return _record(attachment_id, path, name=name)
+    del folder
+    return _record(attachment_id, Path("blob"), name=name, data=data)
 
 
-def _record(attachment_id: str, path: Path | None, *, name: str = "") -> UserTaskAttachment:
-    refs = [AttachmentStorageRef(storage_type="local", path=str(path))] if path is not None else []
-    return UserTaskAttachment(
+def _record(
+    attachment_id: str,
+    path: Path | None,
+    *,
+    name: str = "",
+    data: bytes = b"file bytes",
+) -> UserTaskAttachment:
+    att = UserTaskAttachment(
         attachment_id=attachment_id,
         filename=name or f"{attachment_id}.png",
         content_type="image/png",
         kind="image",
-        size_bytes=10,
-        sha256="0" * 64,
-        storage_refs=refs,
+        size_bytes=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+        storage_refs=[],
     )
+    if path is None:
+        return att
+    return att.to_blob_attachment()
 
 
 def _thread(store: ConversationStore, *, conversation_id: str = CONVERSATION, owner: str | None = ANN) -> None:
@@ -553,175 +555,132 @@ def test_a_workers_returned_files_entry_does_not_become_its_leads_file(tmp_path:
     assert scope.find(["att_bobs_scan"]) == ([], ["att_bobs_scan"])
 
 
-# --- Reading bytes only from this host's upload folder -----------------------------------------
+# --- Reading bytes exclusively from UA1_BLOBS with SHA-256 verification ------------------------
 
 
-def test_only_files_in_the_upload_folder_or_without_a_local_copy_are_kept(layout, tmp_path, caplog) -> None:
-    upload_folder = UploadFolder.for_instance(layout.root)
-    inside = _upload(layout.uploads_dir, "att_inside")
-    no_copy = _record("att_no_copy", None)
-    outside = _record("att_outside", layout.root / "state" / "secrets.db")
-    climbing = _record("att_climbing", layout.uploads_dir / ".." / "elsewhere.png")
+class _InMemoryBlobStore:
+    def __init__(self, payloads: dict[str, bytes] | None = None) -> None:
+        self.payloads: dict[str, bytes] = dict(payloads or {})
+
+    async def get(self, ref: dict[str, Any], *, max_bytes: int | None = None) -> bytes:
+        del max_bytes
+        sha = str(ref["sha256"])
+        if sha not in self.payloads:
+            raise BlobDeleted(f"Blob {sha} was deleted.")
+        return self.payloads[sha]
+
+
+def test_only_files_with_valid_blob_refs_are_kept(layout, caplog) -> None:
+    valid = _upload(layout.uploads_dir, "att_valid", data=b"photo bytes")
+    no_blob = _record("att_no_blob", None)
+    valid_ref = valid.blob_ref()
+    assert valid_ref is not None
+    mismatched_sha = valid.model_copy(update={"attachment_id": "att_bad_sha", "sha256": "0" * 64})
+    mismatched_size = valid.model_copy(update={"attachment_id": "att_bad_size", "size_bytes": 999})
 
     with caplog.at_level(logging.WARNING, logger=MODULE_LOGGER):
         kept = keep_upload_files(
-            [inside, no_copy, outside, climbing], upload_folder, task_id=CURRENT, conversation_id=CONVERSATION
+            [valid, no_blob, mismatched_sha, mismatched_size],
+            task_id=CURRENT,
+            conversation_id=CONVERSATION,
         )
-        without_folder = keep_upload_files([inside, no_copy], None, task_id=CURRENT, conversation_id=None)
 
-    assert _ids(kept) == ["att_inside", "att_no_copy"]
-    assert _ids(without_folder) == ["att_no_copy"]
-    refused = [record.getMessage() for record in caplog.records if "event=attachment_outside_upload_folders" in record.getMessage()]
+    assert _ids(kept) == ["att_valid"]
+    assert has_valid_blob_ref(valid) and points_into_upload_folder(valid)
+    assert not has_valid_blob_ref(no_blob)
+    assert not has_valid_blob_ref(mismatched_sha)
+    assert not has_valid_blob_ref(mismatched_size)
+    refused = [record.getMessage() for record in caplog.records if "event=attachment_missing_blob_ref" in record.getMessage()]
     assert len(refused) == 3
     assert any(
-        f"attachment_id=att_outside task_id={CURRENT} conversation_id={CONVERSATION}" in message
+        f"attachment_id=att_no_blob task_id={CURRENT} conversation_id={CONVERSATION}" in message
         for message in refused
     )
-    assert all("so it was not saved" in message for message in refused)
 
 
-def test_an_upload_inside_the_upload_folder_is_located(layout) -> None:
-    upload_folder = UploadFolder.for_instance(layout.root)
+def test_a_blob_upload_is_located_and_verified_by_sha256(layout) -> None:
     photo = _upload(layout.uploads_dir, "att_photo", data=b"photo bytes")
+    blob_ref = photo.blob_ref()
+    assert blob_ref is not None
+    blobs = _InMemoryBlobStore({str(blob_ref["sha256"]): b"photo bytes"})
 
-    located = locate_upload(photo, upload_folder, task_id=CURRENT, conversation_id=CONVERSATION)
+    located = locate_upload(photo, task_id=CURRENT, conversation_id=CONVERSATION, blob_store=blobs)
 
-    assert located == LocatedUpload(
-        Path(photo.local_path()).resolve(), len(b"photo bytes"), layout.uploads_dir.resolve()
-    )
+    assert isinstance(located, LocatedUpload)
+    assert located.path == Path("att_photo.png")
+    assert located.size_bytes == len(b"photo bytes")
     assert located.read_bytes(max_bytes=100) == b"photo bytes"
     with located.reader() as reader:
         assert reader.read() == b"photo bytes"
 
 
-def test_a_located_upload_is_read_without_following_a_link_swapped_in_later(layout) -> None:
-    upload_folder = UploadFolder.for_instance(layout.root)
+def test_a_blob_upload_with_tampered_bytes_is_refused_by_sha256_check(layout) -> None:
     photo = _upload(layout.uploads_dir, "att_photo", data=b"photo bytes")
-    located = locate_upload(photo, upload_folder, task_id=CURRENT, conversation_id=CONVERSATION)
+    blob_ref = photo.blob_ref()
+    assert blob_ref is not None
+    blobs = _InMemoryBlobStore({str(blob_ref["sha256"]): b"TAMPERED!!!"})
+    located = locate_upload(photo, task_id=CURRENT, conversation_id=CONVERSATION, blob_store=blobs)
     assert isinstance(located, LocatedUpload)
-    secret = layout.state_dir / "secret.db"
-    secret.write_bytes(b"not an upload")
-    # After the check, the upload is replaced by a link to a file outside the folder.
-    located.path.unlink()
-    os.symlink(secret, located.path)
 
-    with pytest.raises(safe_open.UnsafePath) as refused:
+    with pytest.raises(BlobCorrupted, match="SHA-256"):
         located.read_bytes(max_bytes=100)
-    assert refused.value.reason == safe_open.REASON_LINK
-    with pytest.raises(safe_open.UnsafePath):
+    with pytest.raises(BlobCorrupted, match="SHA-256"):
         with located.reader():
             pass
 
 
-def test_a_located_upload_that_grew_past_the_limit_is_refused(layout) -> None:
+def test_a_located_blob_upload_over_the_limit_is_refused(layout) -> None:
     photo = _upload(layout.uploads_dir, "att_photo", data=b"photo bytes")
-    located = locate_upload(photo, UploadFolder.for_instance(layout.root), task_id=CURRENT, conversation_id=None)
+    blob_ref = photo.blob_ref()
+    assert blob_ref is not None
+    blobs = _InMemoryBlobStore({str(blob_ref["sha256"]): b"photo bytes"})
+    located = locate_upload(photo, task_id=CURRENT, conversation_id=None, blob_store=blobs)
     assert isinstance(located, LocatedUpload)
 
-    with pytest.raises(safe_open.UnsafePath) as refused:
+    with pytest.raises(BlobTooLarge):
         located.read_bytes(max_bytes=4)
-    assert refused.value.reason == safe_open.REASON_TOO_LARGE
 
 
-def test_a_deleted_upload_says_to_send_it_again(layout, caplog) -> None:
+def test_a_deleted_blob_raises_blob_deleted(layout) -> None:
     photo = _upload(layout.uploads_dir, "att_photo")
-    Path(photo.local_path()).unlink()
+    blobs = _InMemoryBlobStore()
+    located = locate_upload(photo, task_id=CURRENT, conversation_id=CONVERSATION, blob_store=blobs)
+    assert isinstance(located, LocatedUpload)
 
-    with caplog.at_level(logging.INFO, logger=MODULE_LOGGER):
-        result = locate_upload(photo, UploadFolder.for_instance(layout.root), task_id=CURRENT, conversation_id=CONVERSATION)
-
-    assert isinstance(result, UnavailableUpload) and result.reason == UPLOAD_FILE_MISSING
-    assert "send it again" in result.message and str(layout.root) not in result.message
-    assert "event=attachment_upload_missing attachment_id=att_photo" in caplog.text
+    with pytest.raises(BlobDeleted):
+        located.read_bytes(max_bytes=100)
 
 
-def test_a_file_where_the_session_folder_should_be_is_a_fault_not_a_deletion(layout, caplog) -> None:
-    """#137 delta F2: looking inside a file raises NotADirectoryError, which no clean-up produces.
+def test_locate_upload_without_blob_store_reports_unreadable(layout, caplog) -> None:
+    photo = _upload(layout.uploads_dir, "att_photo")
 
-    So it is not told as deleted ("send it again"): it is unreadable here and logged with the error
-    number, without the path.
-    """
-
-    photo = _record("att_photo", layout.uploads_dir / "session_file" / "att_photo.bin")
-    layout.uploads_dir.mkdir(parents=True, exist_ok=True)
-    (layout.uploads_dir / "session_file").write_bytes(b"not a folder")
-
-    with caplog.at_level(logging.INFO, logger=MODULE_LOGGER):
-        result = locate_upload(photo, UploadFolder.for_instance(layout.root), task_id=CURRENT, conversation_id=CONVERSATION)
+    with caplog.at_level(logging.WARNING, logger=MODULE_LOGGER):
+        result = locate_upload(photo, task_id=CURRENT, conversation_id=CONVERSATION, blob_store=None)
 
     assert isinstance(result, UnavailableUpload) and result.reason == UPLOAD_UNREADABLE
-    assert "event=attachment_upload_missing" not in caplog.text
-    assert (
-        f"event=attachment_upload_unreadable attachment_id=att_photo task_id={CURRENT} conversation_id={CONVERSATION} "
-        f"error_type=NotADirectoryError errno={errno.ENOTDIR}"
-    ) in caplog.text
-    assert "session_file" not in caplog.text and str(layout.root) not in result.message
+    assert f"event=attachment_blob_store_unavailable attachment_id=att_photo task_id={CURRENT}" in caplog.text
 
 
-def test_an_upload_folder_missing_on_this_host_means_another_host(tmp_path: Path, layout) -> None:
-    other_host = InstanceLayout.at(tmp_path / "worker_host")  # its state/uploads was never created
-    photo = _record("att_photo", other_host.uploads_dir / "web_session" / "att_photo.bin")
+def test_a_record_without_a_blob_ref_is_reported(layout) -> None:
+    no_blob = _record("att_no_blob", None)
 
-    result = locate_upload(photo, UploadFolder.for_instance(other_host.root), task_id=CURRENT, conversation_id=None)
-
-    assert isinstance(result, UnavailableUpload) and result.reason == UPLOAD_NOT_ON_THIS_HOST
-
-
-def test_a_record_without_a_local_copy_is_reported(layout) -> None:
-    remote = _record("att_remote", None)
-    remote.storage_refs.append(AttachmentStorageRef(storage_type="nats_object", bucket="uploads", object_name="att_remote"))
-
-    result = locate_upload(remote, UploadFolder.for_instance(layout.root), task_id=CURRENT, conversation_id=None)
+    result = locate_upload(no_blob, task_id=CURRENT, conversation_id=None, blob_store=_InMemoryBlobStore())
 
     assert isinstance(result, UnavailableUpload) and result.reason == UPLOAD_NO_LOCAL_COPY
 
 
-@pytest.mark.parametrize("trick", ["outside", "dot_dot", "link"])
-def test_a_record_pointing_outside_the_upload_folders_is_refused(layout, caplog, trick: str) -> None:
-    secret = layout.state_dir / "secret.db"
-    secret.write_bytes(b"not an upload")
-    if trick == "outside":
-        path = secret
-    elif trick == "dot_dot":
-        path = layout.uploads_dir / ".." / "secret.db"
-    else:
-        path = layout.uploads_dir / "web_session" / "looks_like_an_upload.png"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(secret, path)
-    record = _record("att_forged", path)
+def test_a_record_with_inconsistent_blob_digest_metadata_is_refused(layout, caplog) -> None:
+    photo = _upload(layout.uploads_dir, "att_forged", data=b"photo bytes")
+    forged = photo.model_copy(update={"sha256": "0" * 64})
 
     with caplog.at_level(logging.WARNING, logger=MODULE_LOGGER):
-        result = locate_upload(record, UploadFolder.for_instance(layout.root), task_id=CURRENT, conversation_id=CONVERSATION)
+        result = locate_upload(forged, task_id=CURRENT, conversation_id=CONVERSATION, blob_store=_InMemoryBlobStore())
 
-    assert isinstance(result, UnavailableUpload) and result.reason == UPLOAD_OUTSIDE_FOLDERS
-    assert str(secret) not in result.message
+    assert isinstance(result, UnavailableUpload) and result.reason == UPLOAD_CORRUPTED
     assert (
-        f"event=attachment_outside_upload_folders attachment_id=att_forged task_id={CURRENT} "
+        f"event=attachment_blob_digest_refused attachment_id=att_forged task_id={CURRENT} "
         f"conversation_id={CONVERSATION}"
     ) in caplog.text
-
-
-def test_only_state_uploads_is_trusted_even_with_an_adapter_host_transfer_folder(layout, caplog) -> None:
-    """D2: one upload folder. A file left in the adapter host's transfer folder is refused, not read."""
-
-    config = GatewayInstanceConfig.create(
-        instance_name="files", instance_root=str(layout.root), team_id="team", timezone="UTC"
-    )
-    config.interactive_apps.adapter_host.upload_dir = "transfers/adapter-uploads"
-    saved = config.save()
-    adapter_folder = layout.root / "transfers" / "adapter-uploads"
-    adapter_folder.mkdir(parents=True)
-    agent = type("Agent", (), {"id": "lead", "instance_root": str(layout.root), "instance_config_path": str(saved)})()
-
-    upload_folder = UploadFolder.for_agent(agent)
-
-    assert upload_folder.path == layout.uploads_dir.resolve()
-    photo = _upload(adapter_folder, "att_adapter")
-    with caplog.at_level(logging.WARNING, logger=MODULE_LOGGER):
-        result = locate_upload(photo, upload_folder, task_id=CURRENT, conversation_id=None)
-    assert isinstance(result, UnavailableUpload) and result.reason == UPLOAD_OUTSIDE_FOLDERS
-    assert not points_into_upload_folder(photo, upload_folder)
-    assert "event=attachment_outside_upload_folders attachment_id=att_adapter" in caplog.text
 
 
 def test_the_adapter_host_upload_folder_resolves_under_the_instance_root(tmp_path: Path) -> None:

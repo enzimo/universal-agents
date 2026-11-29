@@ -370,8 +370,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional
 
-from pydantic import ValidationError
-
 from access_control import safe_open
 from assistant_gateway.adapter_host.domain import AdapterInboxRecord
 from assistant_gateway.adapter_host.repository import AdapterHostRepository
@@ -382,13 +380,12 @@ from assistant_gateway.contracts.adapter_host_v1 import (
 )
 from assistant_gateway.domain.delivery import SENT_FILE_ATTACHMENT_ID_PREFIX, AttachmentRecord
 from assistant_gateway.inbound_attachments import safe_attachment_session_dir_name, sanitize_attachment_filename
-from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.task_v1 import TaskSteering
 from id_generation import RANDOM_ID_SUFFIX_LENGTH, new_id_suffix
 from runtime_settings.instance_layout import SCRATCH_DIRNAME, SCRATCH_SENT_DIRNAME, InstanceLayout
 from storage.adapter_host_repository import create_adapter_host_repository
 from storage.conversation_repository import ConversationRepository, create_conversation_repository
 from storage.gateway_state_repository import GatewayStateRepository, create_gateway_state_repository
+from storage.turn_attachments import LegacyLocalAttachment, decode_legacy_steering_attachments
 
 logger = logging.getLogger(__name__)
 
@@ -701,7 +698,7 @@ class _Entry:
 
     conversation_id: str
     task_id: str
-    attachment: UserTaskAttachment
+    attachment: LegacyLocalAttachment
     path: Path
 
     @property
@@ -714,7 +711,7 @@ class _HeldEntry:
     """One held guidance copy's record of a file in the transfer folder (``gateway_held_guidance``)."""
 
     correlation_id: str
-    attachment: UserTaskAttachment
+    attachment: LegacyLocalAttachment
     path: Path
 
 
@@ -1477,9 +1474,8 @@ class _Step:
         """
 
         for held in self._gateway.list_held_guidance():
-            try:
-                attachments = TaskSteering.model_validate_json(held.steering_json).attachments
-            except ValidationError:
+            attachments = decode_legacy_steering_attachments(held.steering_json)
+            if attachments is None:
                 logger.warning(
                     "A held guidance copy could not be read, so its files are not moved with it. "
                     "event=adapter_host_files_held_guidance_unreadable correlation_id=%s",
@@ -1487,7 +1483,7 @@ class _Step:
                 )
                 continue
             for attachment in attachments:
-                raw = attachment.local_path()
+                raw = attachment.local_path
                 path = self._in_transfer(raw)
                 if path is not None:
                     yield _HeldEntry(held.correlation_id, attachment, path)
@@ -1506,7 +1502,7 @@ class _Step:
             turns = self._conversations.scan_turn_attachments(after=after, limit=_BATCH)
             for conversation_id, task_id, attachments in turns:
                 for attachment in attachments:
-                    raw = attachment.local_path()
+                    raw = attachment.local_path
                     path = self._in_transfer(raw)
                     if path is not None:
                         yield _Entry(conversation_id, task_id, attachment, path)

@@ -492,18 +492,8 @@ class WebChatAttachmentSettings(BaseModel):
             INTERACTIVE_APP_DEFAULTS.internal_website_attachment_allowed_kinds.value
         )
     )
-    nats_object_bucket: str = (
-        INTERACTIVE_APP_DEFAULTS.internal_website_attachment_nats_object_bucket.value
-    )
-    nats_object_ttl_seconds: int = INTERACTIVE_APP_DEFAULTS.internal_website_attachment_nats_object_ttl_seconds.value
-    nats_object_max_bytes: Optional[int] = (
-        INTERACTIVE_APP_DEFAULTS.internal_website_attachment_nats_object_max_bytes.value
-    )
-    remote_copy_enabled: bool = (
-        INTERACTIVE_APP_DEFAULTS.internal_website_attachment_remote_copy_enabled.value
-    )
 
-    @field_validator("max_file_bytes", "nats_object_ttl_seconds", mode="before")
+    @field_validator("max_file_bytes", mode="before")
     @classmethod
     def _normalize_positive_int(cls, value: Any, info: Any) -> int:
         try:
@@ -517,35 +507,6 @@ class WebChatAttachmentSettings(BaseModel):
                 f"interactive_apps.plugins.builtin.internal_website.settings.attachments.{info.field_name} must be >= 1."
             )
         return parsed
-
-    @field_validator("nats_object_max_bytes", mode="before")
-    @classmethod
-    def _normalize_optional_positive_int(cls, value: Any) -> Optional[int]:
-        if value in (None, ""):
-            return None
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "interactive_apps.plugins.builtin.internal_website.settings.attachments.nats_object_max_bytes must be an integer."
-            ) from exc
-        if parsed < 1:
-            raise ValueError(
-                "interactive_apps.plugins.builtin.internal_website.settings.attachments.nats_object_max_bytes must be >= 1."
-            )
-        return parsed
-
-    @field_validator("nats_object_bucket", mode="before")
-    @classmethod
-    def _normalize_required_string(cls, value: Any, info: Any) -> str:
-        normalized = str(value or "").strip()
-        if not normalized:
-            default_value = getattr(
-                INTERACTIVE_APP_DEFAULTS,
-                f"internal_website_attachment_{info.field_name}",
-            ).value
-            return str(default_value)
-        return normalized
 
     @field_validator("allowed_kinds", mode="before")
     @classmethod
@@ -1127,3 +1088,53 @@ class InteractiveAppsSettings(BaseModel):
     @internal_website.setter
     def internal_website(self, value: InternalWebsiteAppSettings) -> None:
         self.require_plugin(BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID).settings = value
+
+
+RETIRED_UA_ATTACHMENTS_KEYS: tuple[str, ...] = (
+    "nats_object_bucket",
+    "nats_object_ttl_seconds",
+    "nats_object_max_bytes",
+    "remote_copy_enabled",
+)
+RETIRED_UA_ATTACHMENTS_SETTINGS: tuple[tuple[str, ...], ...] = tuple(
+    (
+        "interactive_apps",
+        "plugins",
+        BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
+        "settings",
+        "attachments",
+        key,
+    )
+    for key in RETIRED_UA_ATTACHMENTS_KEYS
+)
+
+
+def drop_retired_ua_attachments_settings(config: dict[str, Any]) -> list[str]:
+    """Remove the retired ``ua_attachments`` settings replaced by protocol 1 ``UA1_BLOBS``."""
+
+    removed: list[str] = []
+    interactive = config.get("interactive_apps")
+    if not isinstance(interactive, dict):
+        return removed
+    candidate_dicts: list[dict[str, Any]] = []
+    plugins = interactive.get("plugins")
+    if isinstance(plugins, dict):
+        website = plugins.get(BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID)
+        if isinstance(website, dict):
+            settings = website.get("settings")
+            if isinstance(settings, dict):
+                attachments = settings.get("attachments")
+                if isinstance(attachments, dict):
+                    candidate_dicts.append(attachments)
+    legacy_website = interactive.get("internal_website")
+    if isinstance(legacy_website, dict):
+        legacy_attachments = legacy_website.get("attachments")
+        if isinstance(legacy_attachments, dict):
+            candidate_dicts.append(legacy_attachments)
+    for attachments in candidate_dicts:
+        for key in RETIRED_UA_ATTACHMENTS_KEYS:
+            if key in attachments:
+                attachments.pop(key, None)
+                if key not in removed:
+                    removed.append(key)
+    return removed

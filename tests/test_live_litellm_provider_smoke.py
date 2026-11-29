@@ -48,7 +48,7 @@ from custom_agents.structured_llm_messages import (
     ModelAgentTurnDecision,
     TaskResponseAction,
 )
-from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.enums import MessageMetaType
 from custom_tools.providers.runtime_settings import plan_runtime_settings_change
 from model_providers.endpoints import openai_compatible_endpoint
@@ -567,8 +567,7 @@ def test_live_litellm_team_lead_passes_an_earlier_file_to_a_specialist_by_id(tmp
         UserTaskAttachment(
             attachment_id=attachment_id, filename=filename, content_type=content_type, kind=kind, size_bytes=2048,
             sha256="ab" * 32,
-            storage_refs=[AttachmentStorageRef(storage_type="local", path=str(tmp_path / "uploads" / attachment_id))],
-        )
+        ).to_blob_attachment()
         for attachment_id, filename, content_type, kind in (
             ("att_photo_1", "photo.png", "image/png", "image"),
             ("att_notes_1", "notes.txt", "text/plain", "document"),

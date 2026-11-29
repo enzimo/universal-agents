@@ -22,6 +22,7 @@ per test): 0.9.13 used the same table definitions for both.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from collections.abc import Callable, Iterator
@@ -41,7 +42,7 @@ from custom_agents.conversation_attachments import (
     inventory_text,
 )
 from custom_agents.conversation_store import ConversationStore
-from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import Task
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.postgres_connection import connect_postgres
@@ -70,10 +71,39 @@ def _statements() -> list[str]:
     return [line for line in text.splitlines() if line.strip() and not line.startswith("--")]
 
 
+def _strip_legacy_local_refs(value: Any) -> Any:
+    """Strip 0.9.13 ``storage_type='local'`` refs as the 0.10 first-start upgrade does."""
+
+    if isinstance(value, dict):
+        if "storage_refs" in value and isinstance(value["storage_refs"], list):
+            kept = [
+                ref
+                for ref in value["storage_refs"]
+                if isinstance(ref, dict) and ref.get("storage_type") == "blob"
+            ]
+            return {**value, "storage_refs": kept}
+        return {k: _strip_legacy_local_refs(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_strip_legacy_local_refs(item) for item in value]
+    return value
+
+
 def _load(connect: Callable[[], Any]) -> None:
     with connect() as conn:
         for statement in _statements():
             conn.execute(statement)
+        rows = conn.execute(
+            "SELECT conversation_id, task_id, attachments_json FROM conversation_task_links WHERE attachments_json IS NOT NULL"
+        ).fetchall()
+        for row in rows:
+            conv_id, task_id, raw_json = row[0], row[1], row[2]
+            cleaned = json.dumps(_strip_legacy_local_refs(json.loads(raw_json)))
+            conn.execute(
+                "UPDATE conversation_task_links SET attachments_json = %s WHERE conversation_id = %s AND task_id = %s"
+                if "psycopg" in type(conn).__module__
+                else "UPDATE conversation_task_links SET attachments_json = ? WHERE conversation_id = ? AND task_id = ?",
+                (cleaned, conv_id, task_id),
+            )
         conn.commit()
 
 
@@ -110,7 +140,8 @@ def instance(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[_Instan
 
 
 def _held_request() -> Task:
-    return Task.model_validate_json((FIXTURES / "0.9.13-task-with-files.json").read_text())
+    raw = json.loads((FIXTURES / "0.9.13-task-with-files.json").read_text())
+    return Task.model_validate(_strip_legacy_local_refs(raw))
 
 
 def _ids(attachments: Any) -> list[str]:
@@ -128,7 +159,8 @@ def test_turns_0_9_13_saved_list_their_files_and_say_which_request_files_are_unk
     ]
     menu = listed[0].attachment
     assert (menu.filename, menu.caption, menu.origin) == ("menu.png", "caption of menu.png", "web_chat")
-    assert menu.local_path() == "/instance/state/uploads/web_session/att_menu.png"
+    assert not hasattr(menu, "local_path")
+    assert menu.blob_ref() is None
     assert _ids(entry.attachment for entry in store.list_turn_attachments(CONVERSATION, attachment_ids=["att_invoice"])) == [
         "att_invoice"
     ]
@@ -147,8 +179,8 @@ def test_a_turn_0_9_13_saved_takes_new_files_after_the_upgrade(instance: _Instan
         size_bytes=3,
         sha256="2" * 64,
         created_at="2026-11-16T09:00:00+00:00",
-        storage_refs=[AttachmentStorageRef(storage_type="local", path="/instance/state/uploads/web_session/att_later.png")],
-    )
+        storage_refs=[],
+    ).to_blob_attachment()
 
     added = store.merge_turn_attachments(conversation_id=CONVERSATION, task_id="task_3", attachments=[later])
 

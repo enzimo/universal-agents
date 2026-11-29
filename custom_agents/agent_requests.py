@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping, Optional, Union
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Union
 
 _PROCESS_HOST: Optional[Any] = None
 
@@ -145,10 +145,29 @@ async def ask_team(
     )
 
 
-def agent_blob_store(agent: Any, *, timeout: float = 30.0) -> Optional[Any]:
-    """A ``ClientBlobStore`` over this process's host when available, else ``None``."""
+def host_loop_runner(host: Any) -> Optional[Callable[[Awaitable[Any]], Awaitable[Any]]]:
+    """Return an async marshaler onto ``host.loop`` when ``host`` owns an event loop (C58)."""
 
-    host = process_host()
+    on_host_loop = getattr(host, "_on_host_loop", None)
+    if not callable(on_host_loop):
+        return None
+
+    async def _run_on_host_loop(coro: Awaitable[Any]) -> Any:
+        if getattr(host, "loop", None) is None:
+            return await coro
+        return await on_host_loop(coro)
+
+    return _run_on_host_loop
+
+
+def blob_store_for_host(
+    host: Any,
+    *,
+    team: str = "",
+    timeout: float = 30.0,
+) -> Optional[Any]:
+    """Build a loop-safe ``ClientBlobStore`` directly from ``host`` when available, else ``None`` (C58)."""
+
     if host is None:
         return None
     if hasattr(host, "blob_store"):
@@ -158,13 +177,22 @@ def agent_blob_store(agent: Any, *, timeout: float = 30.0) -> Optional[Any]:
     from custom_transport.protocol1.ids import new_message_id
     from custom_transport.protocol1.knowledge_blobs import ClientBlobStore
 
-    team = str(getattr(agent, "team_id", "") or getattr(host, "team", "") or "")
+    resolved_team = str(team or getattr(host, "team", "") or "")
     return ClientBlobStore(
         get_js=host.blob_store_handle,
-        team=team,
+        team=resolved_team,
         register=lambda body: host.register_blob(body, timeout=timeout),
         request_ids=new_message_id,
+        run_on_js_loop=host_loop_runner(host),
     )
+
+
+def agent_blob_store(agent: Any, *, host: Any = None, timeout: float = 30.0) -> Optional[Any]:
+    """A loop-safe ``ClientBlobStore`` over ``host`` (or this process's host) when available, else ``None``."""
+
+    resolved_host = host if host is not None else process_host()
+    team = str(getattr(agent, "team_id", "") or getattr(resolved_host, "team", "") or "")
+    return blob_store_for_host(resolved_host, team=team, timeout=timeout)
 
 
 async def ask_each(agent: Any, kind: str, body: Mapping[str, Any], targets: Iterable[str], *,

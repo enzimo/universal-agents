@@ -91,7 +91,7 @@
     {
       "filename": "GatewayInstanceConfig.schema.json",
       "model": "GatewayInstanceConfig",
-      "sha256": "c0e2749d9252ab75598b65e829386435b612dbea636808f91bfcd911311957ab"
+      "sha256": "f9ab5e8eabfa180b7d5b0896b865da8c7f6d8f9c531b538f4eb8a51b7000a70d"
     },
     {
       "filename": "AgentCatalogDocument.schema.json",
@@ -156,7 +156,7 @@
     {
       "filename": "ScheduledMessage.schema.json",
       "model": "ScheduledMessage",
-      "sha256": "a82eb7d1d41423dc36036fd7250b1caddee815e1093091ea30975b677bc520c3"
+      "sha256": "4d26d1a502a488750612367325fc63c5e0621423d55f56bd6b67fa0406b9e136"
     },
     {
       "filename": "ScheduleWorkerBindingV1.schema.json",
@@ -216,7 +216,7 @@
         "GatewayInstanceConfig"
       ],
       "record_model": "SettingV1",
-      "schema_version": 18
+      "schema_version": 19
     },
     {
       "name": "operator_secrets",

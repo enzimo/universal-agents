@@ -56,7 +56,6 @@ _VALID_ATTACHMENT_KINDS = frozenset({"image", "document", "audio", "video", "oth
 _VALID_NOTIFY_KINDS = frozenset({"auto", "image", "document", "audio", "video"})
 
 _ROOT_REQUEST_PREVIEW_SUFFIX = "\n\n[Full request stored in work.root_request blob]"
-_REPLIED_TEXT_PREVIEW_SUFFIX = "\n\n[Truncated; full replied message in work.root_request blob]"
 
 
 def sha256_b64url_from_hex(hex_digest: str) -> str:
@@ -124,32 +123,60 @@ def normalize_notify_kind(kind: Optional[str]) -> str:
     return "document"
 
 
+def _clean_nonempty(value: Any) -> Optional[str]:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _schedule_run_owner_fields(schedule_run: Any) -> tuple[Optional[str], Optional[str]]:
+    """Extract ``(request_id, person_ref)`` from a ``ScheduleRunIdentityV1`` or mapping."""
+
+    if schedule_run is None:
+        return None, None
+    if isinstance(schedule_run, Mapping):
+        permit = schedule_run.get("permit")
+        context_id = _clean_nonempty(schedule_run.get("context_id"))
+    else:
+        permit = getattr(schedule_run, "permit", None)
+        context_id = _clean_nonempty(getattr(schedule_run, "context_id", None))
+    if isinstance(permit, Mapping):
+        person_ref = _clean_nonempty(permit.get("person"))
+    elif permit is not None:
+        person_ref = _clean_nonempty(getattr(permit, "person", None))
+    else:
+        person_ref = None
+    return context_id, person_ref
+
+
 def blob_owner_from_authority(
     authority: Any,
     *,
+    schedule_run: Any = None,
     fallback_agent_id: Optional[str] = None,
 ) -> BlobOwner:
-    """Derive a ``BlobOwner`` from an authority token record/mapping, else system ``fallback_agent_id``."""
+    """Derive a ``BlobOwner`` from a root-task authority token or scheduled-run identity, else ``fallback_agent_id``."""
 
     person_ref: Optional[str] = None
     request_id: Optional[str] = None
     if isinstance(authority, Mapping):
-        raw_person = authority.get("person")
-        person_ref = str(raw_person).strip() if isinstance(raw_person, str) and raw_person.strip() else None
+        person_ref = _clean_nonempty(authority.get("person"))
         bound = authority.get("bound_to")
         if isinstance(bound, Mapping) and bound.get("type") == "root_task":
-            raw_req = bound.get("request_id")
-            request_id = str(raw_req).strip() if isinstance(raw_req, str) and raw_req.strip() else None
+            request_id = _clean_nonempty(bound.get("request_id"))
     elif authority is not None:
-        raw_person = getattr(authority, "person", None)
-        person_ref = str(raw_person).strip() if isinstance(raw_person, str) and raw_person.strip() else None
+        person_ref = _clean_nonempty(getattr(authority, "person", None))
         bound = getattr(authority, "bound_to", None)
         if getattr(bound, "type", None) == "root_task":
-            raw_req = getattr(bound, "request_id", None)
-            request_id = str(raw_req).strip() if isinstance(raw_req, str) and raw_req.strip() else None
+            request_id = _clean_nonempty(getattr(bound, "request_id", None))
 
     if request_id and person_ref:
         return BlobOwner(request_id=request_id, person_ref=person_ref)
+
+    sched_request_id, sched_person_ref = _schedule_run_owner_fields(schedule_run)
+    if sched_request_id and sched_person_ref:
+        return BlobOwner(request_id=sched_request_id, person_ref=sched_person_ref)
+
     if fallback_agent_id and str(fallback_agent_id).strip():
         return BlobOwner(agent_id=str(fallback_agent_id).strip())
     raise ValueError("Cannot build BlobOwner without either (request_id, person_ref) or agent_id.")
@@ -209,13 +236,15 @@ def needs_root_request_blob(
     instructions: str,
     replied_message: Optional[RepliedMessage] = None,
 ) -> bool:
-    """Whether a root request's text or replied message exceeds the inline ``long_text`` limit."""
+    """Whether a root request's instructions exceed the inline ``long_text`` limit.
 
-    if len(instructions) > INLINE_TEXT_MAX_CHARS:
-        return True
-    if replied_message is not None and len(replied_message.text) > INLINE_TEXT_MAX_CHARS:
-        return True
-    return False
+    ``RepliedMessage`` and ``common.schema.json#/$defs/replied_message`` already cap
+    ``text`` and ``quoted_text`` at 16,000 characters, so only ``instructions`` can
+    exceed ``INLINE_TEXT_MAX_CHARS`` (32,768).
+    """
+
+    del replied_message
+    return len(instructions) > INLINE_TEXT_MAX_CHARS
 
 
 def _truncate_with_suffix(text: str, *, limit: int, suffix: str) -> str:
@@ -279,19 +308,7 @@ async def encode_root_request_text(
         limit=INLINE_TEXT_MAX_CHARS,
         suffix=_ROOT_REQUEST_PREVIEW_SUFFIX,
     )
-    inline_replied = replied_message
-    if replied_message is not None and len(replied_message.text) > INLINE_TEXT_MAX_CHARS:
-        inline_replied = replied_message.model_copy(
-            update={
-                "text": _truncate_with_suffix(
-                    replied_message.text,
-                    limit=INLINE_TEXT_MAX_CHARS,
-                    suffix=_REPLIED_TEXT_PREVIEW_SUFFIX,
-                ),
-                "shortened": True,
-            }
-        )
-    return inline_instructions, inline_replied, dict(ref)
+    return inline_instructions, replied_message, dict(ref)
 
 
 async def decode_root_request_blob(

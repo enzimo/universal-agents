@@ -1,21 +1,8 @@
 {
   "$defs": {
     "AttachmentStorageRef": {
-      "description": "Structured reference to attachment bytes stored outside NATS messages.",
+      "description": "Structured reference to attachment bytes stored in protocol 1 ``UA1_BLOBS``.",
       "properties": {
-        "bucket": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "NATS Object Store bucket when storage_type is nats_object.",
-          "title": "Bucket"
-        },
         "media_type": {
           "anyOf": [
             {
@@ -26,7 +13,7 @@
             }
           ],
           "default": null,
-          "description": "MIME media type recorded on the protocol 1 blob_ref when storage_type is blob.",
+          "description": "MIME media type recorded on the protocol 1 blob_ref.",
           "title": "Media Type"
         },
         "name": {
@@ -39,34 +26,8 @@
             }
           ],
           "default": null,
-          "description": "Optional filename recorded on the protocol 1 blob_ref when storage_type is blob.",
+          "description": "Optional filename recorded on the protocol 1 blob_ref.",
           "title": "Name"
-        },
-        "object_name": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "NATS Object Store object name when storage_type is nats_object.",
-          "title": "Object Name"
-        },
-        "path": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Local filesystem path when storage_type is local.",
-          "title": "Path"
         },
         "sha256": {
           "anyOf": [
@@ -78,7 +39,7 @@
             }
           ],
           "default": null,
-          "description": "Unpadded base64url SHA-256 digest in UA1_BLOBS when storage_type is blob.",
+          "description": "Unpadded base64url SHA-256 digest in UA1_BLOBS.",
           "title": "Sha256"
         },
         "size": {
@@ -91,23 +52,17 @@
             }
           ],
           "default": null,
-          "description": "Exact byte size in UA1_BLOBS when storage_type is blob.",
+          "description": "Exact byte size in UA1_BLOBS.",
           "title": "Size"
         },
         "storage_type": {
-          "description": "Storage backend for this attachment reference.",
-          "enum": [
-            "local",
-            "nats_object",
-            "blob"
-          ],
+          "const": "blob",
+          "default": "blob",
+          "description": "Storage backend for this attachment reference (protocol 1 UA1_BLOBS).",
           "title": "Storage Type",
           "type": "string"
         }
       },
-      "required": [
-        "storage_type"
-      ],
       "title": "AttachmentStorageRef",
       "type": "object"
     },

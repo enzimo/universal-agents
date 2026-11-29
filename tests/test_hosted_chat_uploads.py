@@ -37,8 +37,8 @@ from assistant_gateway.contracts.adapter_host_v1 import (
 from assistant_gateway.inbound_attachments import InboundAttachmentStoragePolicy, gateway_inbound_attachment_policy
 from assistant_gateway.interactive_apps.host_ports import LocalInteractiveAppAttachmentStore
 from assistant_gateway.translation import ChannelInboundMessage
-from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
-from custom_agents.conversation_attachments import LocatedUpload, UploadFolder, locate_upload
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_agents.conversation_attachments import LocatedUpload, locate_upload
 from tests.test_gateway_adapter_host_phase4 import ADAPTER_ID, NOW, PLUGIN_ID, _peer, _registration, _service
 from tests.test_gateway_question_queue import TELEGRAM_ID, _Chat, _two_requests_ask
 
@@ -137,19 +137,30 @@ async def test_a_hosted_chats_file_is_saved_in_the_gateways_uploads_and_sent_wit
     assert (answer.task_query_id, answer.message) == (first.task_query_id, "Here is the receipt")
     [file] = answer.attachments
     uploads_dir = hosted.chat.config.layout.uploads_dir
-    saved = Path(file.local_path() or "")
+    assert not hasattr(file, "local_path")
+    assert file.blob_ref() is not None
+    # The gateway knows it as its own upload (retention, clean-up and departure use this record).
+    record = hosted.chat.store.get_attachment(file.attachment_id)
+    assert record is not None
+    saved = Path(record.local_path)
     # Saved in the chat session's folder of state/uploads, under an id the gateway gave it.
     assert saved.parent.parent == uploads_dir.resolve()
     assert saved.read_bytes() == PHOTO
     assert (file.filename, file.content_type, file.kind, file.origin) == ("receipt.png", "image/png", "image", "telegram")
     assert file.attachment_id.startswith("att_") and file.attachment_id != sent.attachment_id
-    # The file tools open it by id from state/uploads, the one upload folder.
-    upload_folder = UploadFolder.for_instance(hosted.chat.config.layout.root)
-    located = locate_upload(file, upload_folder, task_id=first.task_query_id, conversation_id=None)
-    assert isinstance(located, LocatedUpload) and located.read_bytes(max_bytes=len(PHOTO)) == PHOTO
-    # The gateway knows it as its own upload (retention, clean-up and departure use this record).
-    record = hosted.chat.store.get_attachment(file.attachment_id)
-    assert record is not None and Path(record.local_path) == saved
+    # The file tools validate its UA1_BLOBS reference with a blob store.
+    class _SingleBlobStore:
+        async def get(self, ref: Any, *, max_bytes: int | None = None) -> bytes:
+            del ref, max_bytes
+            return PHOTO
+
+    located = locate_upload(
+        file,
+        task_id=first.task_query_id,
+        conversation_id=None,
+        blob_store=_SingleBlobStore(),
+    )
+    assert isinstance(located, LocatedUpload) and await located.read_bytes_async(max_bytes=len(PHOTO)) == PHOTO
     # The transfer copy is gone: the file is kept once, for the retention period.
     assert hosted.transfer_copies() == []
 
@@ -243,17 +254,23 @@ async def test_the_adapter_host_removes_its_own_copy_of_a_persons_file_once_it_i
     channel_file = tmp_path / "signal-cli" / "attachments" / "photo.png"
     channel_file.parent.mkdir(parents=True)
     channel_file.write_bytes(PHOTO)
-    channel_attachment = stored.attachment.model_copy(
-        update={"attachment_id": "att_signal", "storage_refs": [AttachmentStorageRef(storage_type="local", path=str(channel_file))]}
-    )
+    channel_attachment = stored.attachment.model_copy(update={"attachment_id": "att_signal"})
     # Neither is a file the store wrote for that attachment, though one is in its folder.
     outgoing = files_dir / "att_outgoing"
     outgoing.write_bytes(PHOTO)
-    misnamed = stored.attachment.model_copy(
-        update={"attachment_id": "att_other", "storage_refs": [AttachmentStorageRef(storage_type="local", path=str(outgoing))]}
-    )
+    misnamed = stored.attachment.model_copy(update={"attachment_id": "att_other"})
     runtime = _RecordingRuntime(upload_fails=upload_fails)
-    bridge = RemoteChannelBridge(lambda: runtime, plugin_id=PLUGIN_ID, adapter_instance_id=ADAPTER_ID, inbound_files_dir=files_dir)
+    bridge = RemoteChannelBridge(
+        lambda: runtime,
+        plugin_id=PLUGIN_ID,
+        adapter_instance_id=ADAPTER_ID,
+        inbound_files_dir=files_dir,
+        staged_local_paths={
+            stored.attachment.attachment_id: stored.local_path,
+            channel_attachment.attachment_id: channel_file,
+            misnamed.attachment_id: outgoing,
+        },
+    )
     assert stored.local_path.is_file()
 
     if upload_fails:

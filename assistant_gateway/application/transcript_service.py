@@ -90,8 +90,6 @@ class TranscriptTaskAttachmentInput(Protocol):
     @property
     def caption(self) -> str | None: ...
 
-    def local_path(self) -> str | None: ...
-
 
 class TranscriptNotificationAttachmentInput(Protocol):
     """Response attachment fields needed by presentation projection.
@@ -336,7 +334,8 @@ class GatewayTranscriptService:
                 unit_of_work.commit()
                 return TranscriptAcceptance(message=message, created=False)
             for attachment in attachments:
-                local_path = attachment.local_path()
+                existing = unit_of_work.delivery.get_attachment(attachment.attachment_id)
+                local_path = existing.local_path if existing is not None and existing.local_path else None
                 if local_path is None:
                     raise ValueError(
                         "Web Chat attachments require a validated local storage reference."

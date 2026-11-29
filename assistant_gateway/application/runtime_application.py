@@ -472,9 +472,13 @@ class GatewayRuntimeApplication:
         correlation_id: str | None = None,
         expires_at: str | None = None,
         owner_canonical_user_id: str | None = None,
+        local_path: str | None = None,
     ) -> None:
-        local_path = attachment.local_path()
-        if local_path is None:
+        resolved_local_path = str(local_path or "").strip() or None
+        if resolved_local_path is None:
+            existing = self._delivery_repository.get_attachment(attachment.attachment_id)
+            resolved_local_path = existing.local_path if existing is not None and existing.local_path else None
+        if resolved_local_path is None:
             raise ValueError(
                 "Inbound attachments must include a validated local storage reference."
             )
@@ -488,7 +492,7 @@ class GatewayRuntimeApplication:
             kind=attachment.kind,
             size_bytes=attachment.size_bytes,
             sha256=attachment.sha256,
-            local_path=local_path,
+            local_path=resolved_local_path,
             expires_at=expires_at,
             owner_canonical_user_id=owner_canonical_user_id,
         )

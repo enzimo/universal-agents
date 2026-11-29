@@ -229,10 +229,27 @@ def _make_harness(tmp_path: Path, *, retention_days: int = 7) -> dict[str, Any]:
 
     staged_reader = gateway_staged_attachment_reader(config)
 
+    def _register_upload(stored: Any) -> UserTaskAttachment:
+        att = stored.attachment
+        gw_store.upsert_attachment(
+            attachment_id=att.attachment_id,
+            session_key=session_key,
+            conversation_id="conv_blob",
+            correlation_id=None,
+            filename=att.filename,
+            content_type=att.content_type,
+            kind=att.kind,
+            size_bytes=att.size_bytes,
+            sha256=att.sha256,
+            local_path=str(stored.local_path),
+            owner_canonical_user_id=ALICE_ID,
+        )
+        return att
+
     def _load_gw_attachment(att: UserTaskAttachment) -> bytes:
-        local = att.local_path()
-        assert local is not None
-        return staged_reader.read_bytes(local, att.sha256)
+        record = gw_delivery.get_attachment(att.attachment_id)
+        assert record is not None and record.local_path
+        return staged_reader.read_bytes(record.local_path, record.sha256)
 
     def _stage_outbound(
         data: bytes,
@@ -341,6 +358,9 @@ def _make_harness(tmp_path: Path, *, retention_days: int = 7) -> dict[str, Any]:
         "admitted_requests": admitted_requests,
         "admitted_answers": admitted_answers,
         "received_gateway_envelopes": received_gateway_envelopes,
+        "register_upload": _register_upload,
+        "gw_delivery": gw_delivery,
+        "projection": projection,
     }
 
 
@@ -388,7 +408,7 @@ async def test_request_with_attachments_uploads_to_ua1_blobs_with_owner_headers_
         origin="web_chat",
         caption="Architecture sketch",
     )
-    source_att = stored.attachment
+    source_att = h["register_upload"](stored)
     blob_att = source_att.to_blob_attachment()
     task_for_id = Task(task_id="task_att_1", task_type=MessageMetaType.REQUEST, problem_statement="Check diagram", attachments=[blob_att])
     req_id = request_context_id(task_for_id)
@@ -460,7 +480,7 @@ async def test_request_with_attachments_uploads_to_ua1_blobs_with_owner_headers_
         "media_type": "image/png",
         "name": "diagram.png",
     }
-    assert admitted_task.attachments[0].local_path() is None
+    assert not hasattr(admitted_task.attachments[0], "local_path")
     assert request_context_id(admitted_task) == req_id
     assert delivery.verified.authority is not None
     assert delivery.verified.authority.token.bound_to.request_id == req_id
@@ -522,6 +542,7 @@ async def test_oversized_root_request_and_answer_round_trip_and_refuse_corrupted
         conversation_id="conv_blob",
         origin="web_chat",
     )
+    h["register_upload"](stored_ans)
     long_answer = "B" * (INLINE_TEXT_MAX_CHARS + 750) + "-ANSWER-END"
     ans_for_id = TaskQuery(
         task_query_id="q_big_1",
@@ -722,15 +743,17 @@ async def test_blob_retention_after_request_ends_and_immediate_deletion_on_perso
 
     # 1. Retention after request ends via work.team task.request + task.result copies.
     data1 = b"retention-test-attachment-bytes"
-    att1 = store_inbound_attachment_bytes(
-        data=data1,
-        filename="ret.txt",
-        content_type="text/plain",
-        config=h["config"],
-        session_key=h["session_key"],
-        conversation_id="conv_blob",
-        origin="web_chat",
-    ).attachment
+    att1 = h["register_upload"](
+        store_inbound_attachment_bytes(
+            data=data1,
+            filename="ret.txt",
+            content_type="text/plain",
+            config=h["config"],
+            session_key=h["session_key"],
+            conversation_id="conv_blob",
+            origin="web_chat",
+        )
+    )
     req1_id = request_context_id(
         Task(task_id="task_ret_1", task_type=MessageMetaType.REQUEST, problem_statement="Ret", attachments=[att1.to_blob_attachment()])
     )
@@ -800,15 +823,17 @@ async def test_blob_retention_after_request_ends_and_immediate_deletion_on_perso
     # Reset clock within test cert window for fresh signing.
     h["clock"].now = START
     data2 = b"departure-immediate-delete-bytes"
-    att2 = store_inbound_attachment_bytes(
-        data=data2,
-        filename="dep.txt",
-        content_type="text/plain",
-        config=h["config"],
-        session_key=h["session_key"],
-        conversation_id="conv_blob",
-        origin="web_chat",
-    ).attachment
+    att2 = h["register_upload"](
+        store_inbound_attachment_bytes(
+            data=data2,
+            filename="dep.txt",
+            content_type="text/plain",
+            config=h["config"],
+            session_key=h["session_key"],
+            conversation_id="conv_blob",
+            origin="web_chat",
+        )
+    )
     req2_id = request_context_id(
         Task(task_id="task_dep_2", task_type=MessageMetaType.REQUEST, problem_statement="Dep", attachments=[att2.to_blob_attachment()])
     )
@@ -844,3 +869,647 @@ async def test_blob_retention_after_request_ends_and_immediate_deletion_on_perso
     assert dep_result.blobs_deleted == 1
     meta_after = await stat_blob(h["blob_js"], TEAM, sha2)
     assert meta_after is not None and meta_after.deleted
+
+
+@pytest.mark.asyncio
+async def test_c57_scheduled_run_blobs_carry_person_and_request_headers_and_delete_on_departure(
+    tmp_path: Path,
+) -> None:
+    """C57: scheduled runs without task_context tag outbound blobs with schedule_run person+request and delete on departure."""
+    from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
+    from custom_messages.contracts.access_v2 import AuthorityTokenRecord, ScheduleRunIdentityV1
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_transport.protocol1.authority_tokens import schedule_permit_token
+
+    h = _make_harness(tmp_path)
+    alice_dir = h["config"].workspace_path / "users" / ALICE_ID
+    alice_dir.mkdir(parents=True, exist_ok=True)
+    result_file = alice_dir / "sched_report.png"
+    result_bytes = b"\x89PNG\r\n\x1a\nscheduled-result-artifact"
+    result_file.write_bytes(result_bytes)
+    notify_file = alice_dir / "sched_alert.png"
+    notify_bytes = b"\x89PNG\r\n\x1a\nscheduled-notify-attachment"
+    notify_file.write_bytes(notify_bytes)
+
+    from tests.test_protocol1_durable_receiver import example_identity
+
+    scheduler_id = example_identity("scheduler-1", "test-scheduler-key-1", 1)
+    permit_dict = schedule_permit_token(
+        scheduler_id,
+        team=TEAM,
+        schedule_id="sched_daily_1",
+        person_ref=ALICE_REF,
+        issued=h["clock"](),
+    )
+    run_id = "schedule_run_c57_1"
+    schedule_run = ScheduleRunIdentityV1(
+        permit=AuthorityTokenRecord.model_validate(permit_dict),
+        context_id=run_id,
+        conversation_id="conv_sched",
+        started_at_utc=h["clock"](),
+    )
+    gw_ctx = GatewayContext(
+        delivery_ref=h["alice_delivery_ref"],
+        canonical_user_id=ALICE_ID,
+        task_context=None,
+        schedule_run=schedule_run,
+    )
+    agent_stub = SimpleNamespace(
+        id=LEAD_ID,
+        team_id=TEAM,
+        _protocol1_work_bridge=h["agent_bridge"],
+        _protocol1_default_edge=EDGE_ID,
+        task_manager=None,
+    )
+
+    # 1. Scheduled task.result with oversized answer text + result artifact.
+    long_text = "S" * (INLINE_TEXT_MAX_CHARS + 400) + "-SCHED-END"
+    result_task = Task(
+        task_id="task_sched_1",
+        task_type=MessageMetaType.RESPONSE,
+        problem_statement="",
+        task_state=[(ProgressState.COMPLETED, h["clock"]().isoformat())],
+        answer=TaskAnswer(
+            answer=long_text,
+            attachments=[
+                UserNotificationAttachment(
+                    path=str(result_file),
+                    filename="sched_report.png",
+                    content_type="image/png",
+                    kind="image",
+                )
+            ],
+        ),
+    )
+    result_env = MessageEnvelope(
+        msg_header=MessageHeader(from_id=LEAD_ID, to_id=f"{TEAM}_gateway_response"),
+        msg_meta=MessageMeta(conversation_id="conv_sched", gateway_context=gw_ctx),
+        msg_content=result_task,
+    )
+    assert await dispatch_gateway_protocol1_outbound(
+        agent_stub, envelope=result_env, routing_key=f"{TEAM}_gateway_response"
+    )
+
+    # 2. Scheduled person.notify with attachment.
+    notice = UserNotification(
+        notification_id="notice_sched_1",
+        text="Scheduled update",
+        urgency="normal",
+        reason="scheduled_update",
+        source_task_id="task_sched_1",
+        attachments=[
+            UserNotificationAttachment(
+                path=str(notify_file),
+                filename="sched_alert.png",
+                content_type="image/png",
+                kind="image",
+            )
+        ],
+    )
+    notify_env = MessageEnvelope(
+        msg_header=MessageHeader(from_id=LEAD_ID, to_id=f"{TEAM}_gateway_response"),
+        msg_meta=MessageMeta(conversation_id="conv_sched", gateway_context=gw_ctx),
+        msg_content=notice,
+    )
+    assert await dispatch_gateway_protocol1_outbound(
+        agent_stub, envelope=notify_env, routing_key=f"{TEAM}_gateway_response"
+    )
+
+    expected_shas = [
+        sha256_unpadded(long_text.encode("utf-8")),
+        sha256_unpadded(result_bytes),
+        sha256_unpadded(notify_bytes),
+    ]
+    for digest in expected_shas:
+        meta = await stat_blob(h["blob_js"], TEAM, digest)
+        assert meta is not None and not meta.deleted
+        assert meta.headers[HEADER_PERSON] == [ALICE_REF]
+        assert meta.headers[HEADER_REQUEST] == [run_id]
+        owners = h["blob_repo"].list_owners(TEAM, digest)
+        assert len(owners) == 1
+        assert owners[0].person_ref == ALICE_REF
+        assert owners[0].owner_id == run_id
+
+    # Mark Alice departed and verify all 3 scheduled-run blobs are deleted immediately.
+    h["access_repo"].record_person(
+        TeamPersonV1(
+            person_ref=ALICE_REF,
+            team_id=TEAM,
+            person_id=ALICE_ID,
+            roles=(),
+            standing=PersonStanding.DISABLED,
+            changed_at_utc=h["clock"](),
+        )
+    )
+    dep = await h["blob_service"].delete_person(ALICE_REF)
+    assert dep.outcome == "ok"
+    assert dep.blobs_deleted == 3
+    for digest in expected_shas:
+        meta_after = await stat_blob(h["blob_js"], TEAM, digest)
+        assert meta_after is not None and meta_after.deleted
+
+
+@pytest.mark.asyncio
+async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_two_loops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C58: build_agent_protocol1_work_bridge wires blob_store from host and marshals JS/blob calls onto host.loop."""
+    import asyncio
+    import threading
+
+    from custom_agents import agent_requests
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+    from custom_transport.protocol1.blobs import BlobOwner
+
+    h = _make_harness(tmp_path)
+    # Deliberately clear global _PROCESS_HOST so bridge MUST wire from passed host.
+    monkeypatch.setattr(agent_requests, "_PROCESS_HOST", None)
+
+    agent_loop = asyncio.get_running_loop()
+    host_loop = asyncio.new_event_loop()
+    loop_ready = threading.Event()
+
+    def _run_host_loop() -> None:
+        asyncio.set_event_loop(host_loop)
+        loop_ready.set()
+        host_loop.run_forever()
+
+    thread = threading.Thread(target=_run_host_loop, daemon=True)
+    thread.start()
+    assert loop_ready.wait(timeout=5.0)
+
+    call_loops: list[tuple[str, asyncio.AbstractEventLoop]] = []
+
+    class _LoopCheckingBlobJS:
+        def __init__(self, inner: FakeJetStream) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            attr = getattr(self._inner, name)
+            if not callable(attr):
+                return attr
+
+            async def _checked(*args: Any, **kwargs: Any) -> Any:
+                call_loops.append((f"blob:{name}", asyncio.get_running_loop()))
+                assert asyncio.get_running_loop() is host_loop
+                return await attr(*args, **kwargs)
+
+            return _checked
+
+    class _LoopCheckingOutboxJS:
+        def __init__(self, inner: _FakeOutboxJS) -> None:
+            self._inner = inner
+
+        async def publish(self, subject: str, payload: bytes, **kwargs: Any) -> Any:
+            call_loops.append(("publish", asyncio.get_running_loop()))
+            assert asyncio.get_running_loop() is host_loop
+            return await self._inner.publish(subject, payload, **kwargs)
+
+    host_outbox_js = _FakeOutboxJS()
+    checked_blob_js = _LoopCheckingBlobJS(h["blob_js"])
+    checked_outbox_js = _LoopCheckingOutboxJS(host_outbox_js)
+
+    class _TwoLoopHost:
+        loop = host_loop
+        profile = SimpleNamespace(runtime="agent-1")
+        host = SimpleNamespace(
+            identity=h["lead_id"],
+            nc=SimpleNamespace(jetstream=lambda: checked_outbox_js),
+        )
+
+        async def _on_host_loop(self, coro: Any) -> Any:
+            if asyncio.get_running_loop() is host_loop:
+                return await coro
+            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, host_loop))
+
+        def protocol1_identity(self) -> Any:
+            return h["lead_id"]
+
+        def protocol1_jetstream(self) -> Any:
+            return checked_outbox_js
+
+        async def blob_store_handle(self) -> Any:
+            return checked_blob_js
+
+        async def register_blob(self, body: dict[str, Any], *, timeout: float = 30.0) -> Any:
+            _ = timeout
+
+            async def _do() -> Any:
+                call_loops.append(("register_blob", asyncio.get_running_loop()))
+                assert asyncio.get_running_loop() is host_loop
+                raw_owner = body["owner"]
+                owner = (
+                    BlobOwner(request_id=raw_owner["request_id"], person_ref=body.get("person"))
+                    if raw_owner.get("type") == "request"
+                    else BlobOwner(agent_id=raw_owner["agent_id"], person_ref=body.get("person"))
+                )
+                res = await h["blob_service"].register(
+                    sha256=body["sha256"],
+                    size=int(body["size"]),
+                    owner=owner,
+                )
+                return {"outcome": res.outcome, "present": res.present, "message": res.message}
+
+            return await self._on_host_loop(_do())
+
+    try:
+        alice_dir = h["config"].workspace_path / "users" / ALICE_ID
+        alice_dir.mkdir(parents=True, exist_ok=True)
+        chart_file = alice_dir / "two_loop.png"
+        chart_file.write_bytes(b"\x89PNG\r\n\x1a\ntwo-loop-bytes")
+
+        agent_stub = SimpleNamespace(
+            id=LEAD_ID,
+            team_id=TEAM,
+            instance_root=str(h["config"].instance_root),
+            instance_config_path=str(Path(h["config"].instance_root) / "instance_config.yaml"),
+            task_manager=SimpleNamespace(
+                db_path=str(tmp_path / "shared.db"),
+                storage_settings=h["storage"],
+            ),
+            _runtime_storage_settings=h["storage"],
+        )
+        host_stub = _TwoLoopHost()
+
+        admitted_two_loop: list[DecodedProtocol1TaskRequest] = []
+
+        async def _on_req_two_loop(decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
+            admitted_two_loop.append(decoded)
+            return ReplayStatus.NEW
+
+        bridge = build_agent_protocol1_work_bridge(
+            agent_stub,
+            host_stub,
+            inbox_ready=lambda: None,
+            on_admitted=lambda: None,
+        )
+        bridge._on_task_request = _on_req_two_loop
+        bridge._clock = h["clock"]
+        assert bridge._blob_store is not None
+
+        # Outbound task.result (oversized + artifact) called from agent_loop != host_loop.
+        assert asyncio.get_running_loop() is agent_loop
+        assert agent_loop is not host_loop
+        authority = root_task_token(
+            h["gw_id"],
+            team=TEAM,
+            person_ref=ALICE_REF,
+            root_task_id="task_2loop_1",
+            request_id="req_2loop_1",
+            issued=h["clock"](),
+        )
+        long_ans = "L" * (INLINE_TEXT_MAX_CHARS + 300) + "-2LOOP"
+        await bridge.send_task_result(
+            task=Task(
+                task_id="task_2loop_1",
+                task_type=MessageMetaType.RESPONSE,
+                problem_statement="",
+                task_state=[(ProgressState.COMPLETED, h["clock"]().isoformat())],
+                answer=TaskAnswer(
+                    answer=long_ans,
+                    attachments=[
+                        UserNotificationAttachment(
+                            path=str(chart_file),
+                            filename="two_loop.png",
+                            content_type="image/png",
+                            kind="image",
+                        )
+                    ],
+                ),
+            ),
+            reply_edge=EDGE_ID,
+            delivery_ref=h["alice_delivery_ref"],
+            conversation_id="conv_2loop",
+            authority=authority,
+            person_id=ALICE_ID,
+        )
+        assert len(host_outbox_js.published) >= 2
+
+        # Outbound person.notify with attachment from agent_loop != host_loop.
+        await bridge.send_person_notify(
+            notification=UserNotification(
+                notification_id="notify_2loop_1",
+                text="Two-loop chart",
+                urgency="normal",
+                reason="test",
+                source_task_id="task_2loop_1",
+                attachments=[
+                    UserNotificationAttachment(
+                        path=str(chart_file),
+                        filename="two_loop.png",
+                        content_type="image/png",
+                        kind="image",
+                    )
+                ],
+            ),
+            reply_edge=EDGE_ID,
+            delivery_ref=h["alice_delivery_ref"],
+            conversation_id="conv_2loop",
+            authority=authority,
+            person_id=ALICE_ID,
+        )
+
+        # Inbound oversized task.request decoded on agent_loop -> blob get marshaled onto host_loop.
+        long_prompt = "P" * (INLINE_TEXT_MAX_CHARS + 250) + "-PROMPT-2LOOP"
+        await h["gw_bridge"].send_task_request(
+            GatewayTaskRequestDispatch(
+                task_id="task_2loop_in",
+                manager_id=LEAD_ID,
+                instructions=long_prompt,
+                delivery_ref=h["alice_delivery_ref"],
+                person_ref=ALICE_REF,
+                request_id="req_2loop_in",
+                correlation_id="corr_2loop_in",
+                conversation_id="conv_2loop",
+            )
+        )
+        req_pub = h["gw_outbox_js"].published[-1]
+        req_delivery = _verify_published(
+            req_pub,
+            trust=h["trust_store"],
+            receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
+            scope=f"agent:{TEAM}:{LEAD_ID}",
+            now=h["clock"](),
+        )
+        assert await bridge.handle_inbox_delivery(req_delivery) is ReplayStatus.NEW
+        assert len(admitted_two_loop) == 1
+        assert admitted_two_loop[0].envelope.msg_content.problem_statement == long_prompt
+
+        # Every single JetStream / register_blob / publish operation ran on host_loop.
+        ops = {op for op, _lp in call_loops}
+        assert {"register_blob", "publish"}.issubset(ops)
+        assert any(op.startswith("blob:") for op in ops)
+        assert all(lp is host_loop for _op, lp in call_loops)
+    finally:
+        host_loop.call_soon_threadsafe(host_loop.stop)
+        thread.join(timeout=5.0)
+        host_loop.close()
+
+
+@pytest.mark.asyncio
+async def test_c59_missing_stager_raises_and_sensitive_blob_filenames_stage_safely(tmp_path: Path) -> None:
+    """C59: missing outbound_attachment_stager fails explicitly instead of dropping files; sensitive names stage safely."""
+    from access_control.sensitive_paths import sensitive_reason
+
+    h = _make_harness(tmp_path)
+    alice_dir = h["config"].workspace_path / "users" / ALICE_ID
+    alice_dir.mkdir(parents=True, exist_ok=True)
+    chart_file = alice_dir / "chart.png"
+    chart_file.write_bytes(b"\x89PNG\r\n\x1a\nc59-chart")
+
+    authority = root_task_token(
+        h["gw_id"],
+        team=TEAM,
+        person_ref=ALICE_REF,
+        root_task_id="task_c59_1",
+        request_id="req_c59_1",
+        issued=h["clock"](),
+    )
+    await h["agent_bridge"].send_person_notify(
+        notification=UserNotification(
+            notification_id="notice_c59_1",
+            text="File attached",
+            urgency="normal",
+            reason="share",
+            source_task_id="task_c59_1",
+            attachments=[
+                UserNotificationAttachment(
+                    path=str(chart_file),
+                    filename="chart.png",
+                    content_type="image/png",
+                    kind="image",
+                )
+            ],
+        ),
+        reply_edge=EDGE_ID,
+        delivery_ref=h["alice_delivery_ref"],
+        conversation_id="conv_blob",
+        authority=authority,
+        person_id=ALICE_ID,
+    )
+    notify_pub = h["agent_outbox_js"].published[-1]
+    notify_delivery = _verify_published(
+        notify_pub,
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "edge", EDGE_ID, h["gw_id"].runtime),
+        scope=f"gw:{TEAM}",
+        now=h["clock"](),
+    )
+
+    # 1. Missing stager must raise RuntimeError rather than silently delivering without files.
+    h["gw_bridge"]._outbound_attachment_stager = None
+    with pytest.raises(RuntimeError, match="outbound_attachment_stager"):
+        await h["gw_bridge"].handle_edge_delivery(notify_delivery)
+
+    # 2. Sensitive filenames (.env, cert.pem, priv.key, id_rsa) stage safely and pass the resolver.
+    resolver = ConfigGatewayDeliveryAttachmentResolver(config=h["config"])
+    for bad_name in (".env", "cert.pem", "priv.key", "id_rsa", ".env.production"):
+        staged = stage_verified_blob_attachment(
+            b"safe-blob-payload",
+            filename=bad_name,
+            content_type="text/plain",
+            kind="document",
+            caption=None,
+            config=h["config"],
+            person_id=ALICE_ID,
+        )
+        assert staged.filename == "attachment"
+        assert sensitive_reason(Path(staged.path)) is None
+        resolved = resolver.resolve(
+            UserNotification(
+                notification_id=f"n_{bad_name}",
+                text="Test",
+                urgency="normal",
+                reason="test",
+                attachments=[staged],
+            ),
+            person_id=ALICE_ID,
+        )
+        assert len(resolved) == 1
+        assert Path(resolved[0].path).read_bytes() == b"safe-blob-payload"
+
+
+@pytest.mark.asyncio
+async def test_c60_partial_file_result_preserves_missing_note_and_needs_root_request_blob_limits(
+    tmp_path: Path,
+) -> None:
+    """C60: partial task.result with form='file' keeps the '(Incomplete: ...)' note; replied_message uses 16,000 limit."""
+    from custom_transport.protocol1.work_blobs import needs_root_request_blob
+
+    h = _make_harness(tmp_path)
+    h["gw_requests"].record(
+        correlation_id="corr_c60_1",
+        session_key=h["session_key"],
+        request_kind="interactive",
+        request_text="Do multi-step work",
+        conversation_id="conv_blob",
+        followup_to_task_id=None,
+        active_task_id="task_c60_1",
+    )
+    authority = root_task_token(
+        h["gw_id"],
+        team=TEAM,
+        person_ref=ALICE_REF,
+        root_task_id="task_c60_1",
+        request_id="req_c60_1",
+        issued=h["clock"](),
+    )
+    long_partial = "P" * (INLINE_TEXT_MAX_CHARS + 500) + "-PARTIAL-BODY"
+    partial_task = Task(
+        task_id="task_c60_1",
+        task_type=MessageMetaType.RESPONSE,
+        problem_statement="",
+        task_state=[(ProgressState.PARTIAL, h["clock"]().isoformat())],
+        answer=TaskAnswer(answer=long_partial),
+        errors=["Waiting on vendor approval"],
+    )
+    await h["agent_bridge"].send_task_result(
+        task=partial_task,
+        reply_edge=EDGE_ID,
+        delivery_ref=h["alice_delivery_ref"],
+        conversation_id="conv_blob",
+        authority=authority,
+        person_id=ALICE_ID,
+    )
+    res_pub = h["agent_outbox_js"].published[-1]
+    res_wire = json.loads(res_pub.payload.decode("utf-8"))
+    assert res_wire["body"]["outcome"]["state"] == "partial"
+    assert res_wire["body"]["outcome"]["answer"]["form"] == "file"
+
+    res_delivery = _verify_published(
+        res_pub,
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "edge", EDGE_ID, h["gw_id"].runtime),
+        scope=f"gw:{TEAM}",
+        now=h["clock"](),
+    )
+    assert await h["gw_bridge"].handle_edge_delivery(res_delivery) is ReplayStatus.NEW
+    delivered = h["received_gateway_envelopes"][-1].msg_content
+    assert isinstance(delivered, Task)
+    assert delivered.answer is not None
+    assert delivered.answer.answer.startswith(long_partial)
+    assert "\n\n(Incomplete: Waiting on vendor approval)" in delivered.answer.answer
+
+    # needs_root_request_blob only trips when instructions exceed INLINE_TEXT_MAX_CHARS.
+    max_replied = RepliedMessage(author="requester", text="r" * 16_000, quoted_text="q" * 16_000)
+    assert needs_root_request_blob(instructions="x" * INLINE_TEXT_MAX_CHARS, replied_message=max_replied) is False
+    assert needs_root_request_blob(instructions="x" * (INLINE_TEXT_MAX_CHARS + 1), replied_message=None) is True
+
+
+@pytest.mark.asyncio
+async def test_unit9_part2_local_path_and_ua_attachments_gone_and_agent_tools_read_ua1_blobs(
+    tmp_path: Path,
+) -> None:
+    """Unit 9 Part 2: ua_attachments & local_path are gone; agent tools read UA1_BLOBS and refuse corrupted digests."""
+    import importlib
+
+    from pydantic import ValidationError
+
+    from custom_messages.contracts.attachments_v1 import AttachmentStorageRef
+    from custom_tools.user_attachment_tools import inspect_user_attachment
+    from runtime_settings.interactive_apps import WebChatAttachmentSettings
+    from tests.task_work_support import use_agent
+    from tests.test_conversation_attachments_regression import _lead
+
+    # 1. Retired contracts and modules are gone.
+    assert not hasattr(UserTaskAttachment, "local_path")
+    with pytest.raises(ValidationError):
+        AttachmentStorageRef(storage_type="local", path="/tmp/legacy.png")  # type: ignore[arg-type,call-arg]
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("assistant_gateway.application.attachment_replication")
+    for retired in (
+        "nats_object_bucket",
+        "nats_object_ttl_seconds",
+        "nats_object_max_bytes",
+        "remote_copy_enabled",
+    ):
+        assert retired not in WebChatAttachmentSettings.model_fields
+
+    # 2. Agent attachment tools read a protocol 1 UA1_BLOBS upload and refuse a corrupted digest.
+    h = _make_harness(tmp_path)
+    text_bytes = b"Protocol 1 blob line 1\nProtocol 1 blob line 2\n"
+    stored = store_inbound_attachment_bytes(
+        data=text_bytes,
+        filename="notes.txt",
+        content_type="text/plain",
+        config=h["config"],
+        session_key=h["session_key"],
+        conversation_id="conv_blob",
+        origin="web_chat",
+    )
+    source_att = h["register_upload"](stored)
+    blob_att = source_att.to_blob_attachment()
+    req_id = request_context_id(
+        Task(task_id="task_u9_1", task_type=MessageMetaType.REQUEST, problem_statement="Read notes", attachments=[blob_att])
+    )
+    await h["gw_bridge"].send_task_request(
+        GatewayTaskRequestDispatch(
+            task_id="task_u9_1",
+            manager_id=LEAD_ID,
+            instructions="Read notes",
+            delivery_ref=h["alice_delivery_ref"],
+            person_ref=ALICE_REF,
+            request_id=req_id,
+            correlation_id="corr_u9_1",
+            conversation_id="conv_blob",
+            source_attachments=(source_att,),
+        )
+    )
+    req_pub = h["gw_outbox_js"].published[-1]
+    req_delivery = _verify_published(
+        req_pub,
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
+        scope=f"agent:{TEAM}:{LEAD_ID}",
+        now=h["clock"](),
+    )
+    assert await h["agent_bridge"].handle_inbox_delivery(req_delivery) is ReplayStatus.NEW
+    admitted_task = h["admitted_requests"][-1].envelope.msg_content
+    assert isinstance(admitted_task, Task)
+
+    # Wire a lead agent holding that task with h["blob_store"] (real UA1_BLOBS FakeJetStream).
+    from access_control.authority_verifier import (
+        AuthorityTokenVerifier,
+        get_process_verifier,
+        set_process_verifier,
+    )
+
+    prev_verifier = get_process_verifier()
+    set_process_verifier(
+        AuthorityTokenVerifier(
+            lambda: h["trust_store"],
+            people=lambda: h["access_repo"],
+            installation=h["installation"],
+            clock=h["clock"],
+        )
+    )
+    try:
+        lead = _lead(tmp_path / "lead_u9", h["config"].layout)
+        lead.team_id = TEAM
+        lead.task_manager.set_owner_identity(LEAD_ID, "Lead", TEAM, "TeamArchitect")
+        lead._blob_store = h["blob_store"]
+        lead.task_manager.add_task(
+            admitted_task,
+            h["admitted_requests"][-1].envelope.msg_header,
+            h["admitted_requests"][-1].envelope.msg_meta,
+            owner_person_id=ALICE_ID,
+        )
+        use_agent(lead, "task_u9_1")
+
+        res = inspect_user_attachment._tool_func(attachment_id=blob_att.attachment_id)
+        assert res["status"] == "success"
+        payload = json.loads(res["content"][0]["text"])
+        assert "Protocol 1 blob line 1" in json.dumps(payload["inspection"])
+        assert "storage_refs" not in json.dumps(payload)
+
+        # Corrupt the blob bytes behind UA1_BLOBS -> inspect_user_attachment refuses with reason=corrupted!
+        lead._blob_store = _TamperedBlobStore(h["blob_store"])
+        bad_res = inspect_user_attachment._tool_func(attachment_id=blob_att.attachment_id)
+        assert bad_res["status"] == "error"
+        bad_payload = json.loads(bad_res["content"][0]["text"])
+        assert bad_payload["result"] == "refused"
+        assert bad_payload["reason"] == "corrupted"
+    finally:
+        set_process_verifier(prev_verifier)

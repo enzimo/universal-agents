@@ -16,7 +16,7 @@ from typing import Optional
 AttachmentKind = Literal["image", "document", "audio", "video", "other"]
 
 
-AttachmentStorageType = Literal["local", "nats_object", "blob"]
+AttachmentStorageType = Literal["blob"]
 
 
 AttachmentOrigin = Literal[
@@ -32,37 +32,27 @@ _VALID_KINDS = frozenset({"image", "document", "audio", "video", "other"})
 
 
 class AttachmentStorageRef(BaseModel):
-    """Structured reference to attachment bytes stored outside NATS messages."""
+    """Structured reference to attachment bytes stored in protocol 1 ``UA1_BLOBS``."""
 
     storage_type: AttachmentStorageType = Field(
-        description="Storage backend for this attachment reference."
-    )
-    path: Optional[str] = Field(
-        default=None, description="Local filesystem path when storage_type is local."
-    )
-    bucket: Optional[str] = Field(
-        default=None,
-        description="NATS Object Store bucket when storage_type is nats_object.",
-    )
-    object_name: Optional[str] = Field(
-        default=None,
-        description="NATS Object Store object name when storage_type is nats_object.",
+        default="blob",
+        description="Storage backend for this attachment reference (protocol 1 UA1_BLOBS).",
     )
     sha256: Optional[str] = Field(
         default=None,
-        description="Unpadded base64url SHA-256 digest in UA1_BLOBS when storage_type is blob.",
+        description="Unpadded base64url SHA-256 digest in UA1_BLOBS.",
     )
     size: Optional[int] = Field(
         default=None,
-        description="Exact byte size in UA1_BLOBS when storage_type is blob.",
+        description="Exact byte size in UA1_BLOBS.",
     )
     media_type: Optional[str] = Field(
         default=None,
-        description="MIME media type recorded on the protocol 1 blob_ref when storage_type is blob.",
+        description="MIME media type recorded on the protocol 1 blob_ref.",
     )
     name: Optional[str] = Field(
         default=None,
-        description="Optional filename recorded on the protocol 1 blob_ref when storage_type is blob.",
+        description="Optional filename recorded on the protocol 1 blob_ref.",
     )
 
 
@@ -91,12 +81,6 @@ class UserTaskAttachment(BaseModel):
     caption: Optional[str] = Field(
         default=None, description="Optional user-supplied attachment caption."
     )
-
-    def local_path(self) -> Optional[str]:
-        for ref in self.storage_refs:
-            if ref.storage_type == "local" and ref.path:
-                return ref.path
-        return None
 
     def blob_ref(self) -> Optional[Dict[str, Any]]:
         """Return the protocol 1 ``UA1_BLOBS`` ``blob_ref`` mapping when backed by a blob."""

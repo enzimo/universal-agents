@@ -445,8 +445,9 @@ async def test_whatsapp_app_routes_media_attachment_to_manager(
     assert attachment.origin == "whatsapp"
     assert attachment.kind == "image"
     assert attachment.caption == "see image"
-    assert attachment.local_path()
-    assert gateway.state_store.get_attachment(attachment.attachment_id) is not None
+    assert attachment.blob_ref() is not None
+    stored_att = gateway.state_store.get_attachment(attachment.attachment_id)
+    assert stored_att is not None and stored_att.local_path
 
 
 @pytest.mark.asyncio

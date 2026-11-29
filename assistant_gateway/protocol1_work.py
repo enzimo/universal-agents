@@ -282,51 +282,94 @@ def _render_failure_message(failure: Mapping[str, Any]) -> str:
     return "The task failed before producing an answer."
 
 
-def _render_completed(outcome: Mapping[str, Any], summary: str) -> tuple[str, ProgressState, Optional[str]]:
+def _render_completed(
+    outcome: Mapping[str, Any],
+    summary: str,
+    answer_text_override: Optional[str] = None,
+) -> tuple[str, ProgressState, Optional[str]]:
     answer = outcome.get("answer")
-    text = _extract_answer_text(answer) if isinstance(answer, Mapping) else ""
+    text = (
+        answer_text_override
+        if answer_text_override is not None
+        else (_extract_answer_text(answer) if isinstance(answer, Mapping) else "")
+    )
     return text or summary, ProgressState.COMPLETED, None
 
 
-def _render_partial(outcome: Mapping[str, Any], summary: str) -> tuple[str, ProgressState, Optional[str]]:
+def _render_partial(
+    outcome: Mapping[str, Any],
+    summary: str,
+    answer_text_override: Optional[str] = None,
+) -> tuple[str, ProgressState, Optional[str]]:
     answer = outcome.get("answer")
-    text = _extract_answer_text(answer) if isinstance(answer, Mapping) else ""
+    text = (
+        answer_text_override
+        if answer_text_override is not None
+        else (_extract_answer_text(answer) if isinstance(answer, Mapping) else "")
+    )
     missing = str(outcome.get("missing") or "").strip()
     if text and missing:
         return f"{text}\n\n(Incomplete: {missing})", ProgressState.PARTIAL, None
     return text or missing or summary, ProgressState.PARTIAL, None
 
 
-def _render_failed(outcome: Mapping[str, Any], summary: str) -> tuple[str, ProgressState, Optional[str]]:
+def _render_failed(
+    outcome: Mapping[str, Any],
+    summary: str,
+    answer_text_override: Optional[str] = None,
+) -> tuple[str, ProgressState, Optional[str]]:
+    del answer_text_override
     failure = outcome.get("failure")
     err = _render_failure_message(failure) if isinstance(failure, Mapping) else (summary or "Task failed.")
     return err, ProgressState.FAILED, err
 
 
-def _render_cancelled(outcome: Mapping[str, Any], summary: str) -> tuple[str, ProgressState, Optional[str]]:
+def _render_cancelled(
+    outcome: Mapping[str, Any],
+    summary: str,
+    answer_text_override: Optional[str] = None,
+) -> tuple[str, ProgressState, Optional[str]]:
+    del answer_text_override
     reason = str(outcome.get("reason") or "stopped")
     return summary or f"Task was cancelled ({reason}).", ProgressState.CANCELLED, None
 
 
-def _render_paused(outcome: Mapping[str, Any], summary: str) -> tuple[str, ProgressState, Optional[str]]:
+def _render_paused(
+    outcome: Mapping[str, Any],
+    summary: str,
+    answer_text_override: Optional[str] = None,
+) -> tuple[str, ProgressState, Optional[str]]:
+    del answer_text_override
     detail = str(outcome.get("detail") or "").strip()
     trigger = str(outcome.get("trigger") or "paused")
     return detail or summary or f"Task paused ({trigger}).", ProgressState.PAUSED, None
 
 
-def _render_yielded(outcome: Mapping[str, Any], summary: str) -> tuple[str, ProgressState, Optional[str]]:
+def _render_yielded(
+    outcome: Mapping[str, Any],
+    summary: str,
+    answer_text_override: Optional[str] = None,
+) -> tuple[str, ProgressState, Optional[str]]:
+    del answer_text_override
     reason = str(outcome.get("reason") or "").strip()
     return reason or summary or "Task yielded.", ProgressState.PAUSED, None
 
 
-def _render_rejected(outcome: Mapping[str, Any], summary: str) -> tuple[str, ProgressState, Optional[str]]:
+def _render_rejected(
+    outcome: Mapping[str, Any],
+    summary: str,
+    answer_text_override: Optional[str] = None,
+) -> tuple[str, ProgressState, Optional[str]]:
+    del answer_text_override
     detail = str(outcome.get("detail") or "").strip()
     reason = str(outcome.get("reason") or "not_allowed")
     err = detail or summary or f"Task was rejected ({reason})."
     return err, ProgressState.FAILED, err
 
 
-_OUTCOME_RENDERERS: Mapping[str, Callable[[Mapping[str, Any], str], tuple[str, ProgressState, Optional[str]]]] = {
+_OUTCOME_RENDERERS: Mapping[
+    str, Callable[[Mapping[str, Any], str, Optional[str]], tuple[str, ProgressState, Optional[str]]]
+] = {
     "completed": _render_completed,
     "partial": _render_partial,
     "failed": _render_failed,
@@ -337,7 +380,11 @@ _OUTCOME_RENDERERS: Mapping[str, Callable[[Mapping[str, Any], str], tuple[str, P
 }
 
 
-def render_task_result_outcome(body: Mapping[str, Any]) -> tuple[str, ProgressState, Optional[str]]:
+def render_task_result_outcome(
+    body: Mapping[str, Any],
+    *,
+    answer_text_override: Optional[str] = None,
+) -> tuple[str, ProgressState, Optional[str]]:
     """Map protocol 1 ``task.result.outcome`` to ``(rendered_text, progress_state, error)``."""
 
     outcome = body.get("outcome")
@@ -348,7 +395,7 @@ def render_task_result_outcome(body: Mapping[str, Any]) -> tuple[str, ProgressSt
     renderer = _OUTCOME_RENDERERS.get(state)
     if renderer is None:
         return summary, ProgressState.FAILED, f"Unknown task outcome state {state!r}."
-    return renderer(outcome, summary)
+    return renderer(outcome, summary, answer_text_override)
 
 
 # Request kinds originating from timers/schedules/background triggers (parity row 12 / C26).
@@ -417,9 +464,10 @@ def decode_task_result_envelope(
     if not isinstance(body, Mapping):
         raise ValueError("task.result frame body must be a mapping")
     task_id = str(body["task_id"])
-    rendered_text, progress_state, error_text = render_task_result_outcome(body)
-    if answer_text_override is not None:
-        rendered_text = answer_text_override
+    rendered_text, progress_state, error_text = render_task_result_outcome(
+        body,
+        answer_text_override=answer_text_override,
+    )
 
     issued_at_iso = str(verified.raw.get("issued_at") or format_timestamp(utc_now()))
     staged_attachments = list(attachments)
@@ -1225,6 +1273,18 @@ class GatewayProtocol1WorkBridge:
                 message_id,
             )
             raise DeliveryRefused("task_unknown", task_id=task_id or None)
+        if self._outbound_attachment_stager is None:
+            self._logger.error(
+                "Gateway cannot stage protocol 1 %s blob attachments because outbound_attachment_stager is not configured. "
+                "event=gateway_edge_attachment_stager_unavailable kind=%s task_id=%s message_id=%s",
+                frame_kind,
+                frame_kind,
+                task_id or "-",
+                message_id,
+            )
+            raise RuntimeError(
+                f"Gateway cannot stage protocol 1 {frame_kind} blob attachments without an outbound_attachment_stager."
+            )
         staged: list[UserNotificationAttachment] = []
         for item in raw_items:
             if not isinstance(item, Mapping):
@@ -1250,17 +1310,16 @@ class GatewayProtocol1WorkBridge:
                     exc,
                 )
                 raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
-            if self._outbound_attachment_stager is not None:
-                staged_item = await asyncio.to_thread(
-                    self._outbound_attachment_stager,
-                    data,
-                    filename=blob.get("name"),
-                    content_type=blob.get("media_type"),
-                    kind=str(item.get("kind") or "auto"),
-                    caption=item.get("caption"),
-                    person_id=person_id,
-                )
-                staged.append(staged_item)
+            staged_item = await asyncio.to_thread(
+                self._outbound_attachment_stager,
+                data,
+                filename=blob.get("name"),
+                content_type=blob.get("media_type"),
+                kind=str(item.get("kind") or "auto"),
+                caption=item.get("caption"),
+                person_id=person_id,
+            )
+            staged.append(staged_item)
         return staged
 
     async def _resolve_result_blobs(
@@ -1558,6 +1617,46 @@ class GatewayProtocol1WorkBridge:
                 await receiver.stop()
 
 
+def publish_owner_default_delivery_ref(
+    layout: Any,
+    *,
+    team_id: str,
+    owner_canonical_user_id: Optional[str],
+    proactive_base_session_key: Optional[str],
+    interactive_default_session_key: Optional[str],
+    delivery_refs: Any,
+    logger: logging.Logger = _LOGGER,
+) -> Optional[str]:
+    """Compute the owner's proactive default session key and publish its opaque delivery_ref."""
+
+    from custom_transport.protocol1.delivery_refs import (
+        default_target_session_key,
+        write_owner_default_delivery_ref,
+    )
+
+    proactive_default_key = default_target_session_key(
+        proactive_base_session_key=proactive_base_session_key or "",
+        interactive_default_session_key=interactive_default_session_key or "",
+    )
+    if delivery_refs is not None and proactive_default_key:
+        try:
+            write_owner_default_delivery_ref(
+                layout,
+                team_id=team_id,
+                owner_canonical_user_id=owner_canonical_user_id or "",
+                default_session_key=proactive_default_key,
+                delivery_refs=delivery_refs,
+            )
+        except OSError as exc:
+            logger.warning(
+                "Could not publish owner default delivery_ref on gateway startup. "
+                "event=gateway_default_delivery_ref_write_failed team=%s error=%s",
+                team_id,
+                exc,
+            )
+    return proactive_default_key
+
+
 def jetstream_provider_for_message_host(message_host: Any) -> Callable[[], Any]:
     """Return a lazy JetStream resolver for a gateway's ``GatewayMessageHost``."""
 
@@ -1641,5 +1740,6 @@ __all__ = [
     "decode_task_result_envelope",
     "default_origin_for_delivery_mode",
     "jetstream_provider_for_message_host",
+    "publish_owner_default_delivery_ref",
     "render_task_result_outcome",
 ]

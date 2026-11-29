@@ -486,7 +486,9 @@ def stage_verified_blob_attachment(
     raw_name = Path(str(filename or "attachment").replace("\\", "/")).name.strip()
     safe_name = raw_name if raw_name not in {"", ".", ".."} else "attachment"
     if _is_sensitive_path(Path(safe_name)):
-        safe_name = f"blob_{safe_name}"
+        safe_name = "attachment"
+    if _is_sensitive_path(Path(safe_name)):
+        raise ValueError(f"Refused unsafe staged attachment filename: {safe_name!r}")
     resolved_ct = resolve_attachment_content_type(content_type, filename=safe_name)
     resolved_kind = attachment_kind_for_content_type(resolved_ct)
 

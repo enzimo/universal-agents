@@ -90,7 +90,7 @@ from pydantic import ValidationError
 from access_control.authority_verifier import IdentityRejected, VerifiedTaskToken
 from custom_agents.instance_delivery_context import configured_owner_route, has_delivery_ref
 from custom_agents.agent_liveness import LivenessPurpose, owner_liveness, parse_utc, retain_decisions
-from custom_agents.conversation_attachments import TaskAttachments, UploadFolder, points_into_upload_folder
+from custom_agents.conversation_attachments import TaskAttachments, has_valid_blob_ref
 from custom_agents.durable_owner_scope import manager_durable_scope_id
 from custom_agents.liveness_observation import heartbeat_checks_deferred
 from custom_agents.task_steering_runtime import GUIDANCE_ACCEPTED_EVENT, GUIDANCE_STEERING_KEY
@@ -594,12 +594,11 @@ class StuckTasks:
         ``state/uploads`` (``UploadFolder``, the folder the file tools open)
         is one to send again.
         """
-        uploads = UploadFolder.for_agent(self.agent)
         files_by_request: dict[str, dict[str, str]] = {}  # request task id -> attachment id -> file name
         for task in held.values():
             try:
                 sent = [*TaskAttachments.load(task.record, None).own, *_guidance_files(task.record.task)]
-                old = [attachment for attachment in sent if not points_into_upload_folder(attachment, uploads)]
+                old = [attachment for attachment in sent if not has_valid_blob_ref(attachment)]
             except Exception as exc:
                 # The error's text may name a stored path, so only its type is logged.
                 logger.warning(

@@ -716,3 +716,96 @@ def test_version_17_export_upgrades_with_capture_notice_default_and_v18_carries_
     assert not plan2.by_outcome(RecordOutcome.REFUSED)
     imported_v18 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
     assert imported_v18.security_layer.credential_catalog.notify_on_agent_capture is False
+
+
+def test_version_18_export_drops_retired_ua_attachments_settings_in_v19(tmp_path: Path) -> None:
+    """Settings v19 retires the ua_attachments object-store settings and drops them on import from v18."""
+
+    import yaml
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.interactive_apps import BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID
+
+    class ExportedAsV18WithRetiredAttachments(SettingsSection):
+        schema_version = 18
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            records = [
+                SettingV1(
+                    path=(
+                        "interactive_apps",
+                        "plugins",
+                        BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
+                        "settings",
+                        "attachments",
+                        "nats_object_bucket",
+                    ),
+                    value="ua_attachments",
+                ),
+                SettingV1(
+                    path=(
+                        "interactive_apps",
+                        "plugins",
+                        BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
+                        "settings",
+                        "attachments",
+                        "nats_object_ttl_seconds",
+                    ),
+                    value=604800,
+                ),
+                SettingV1(
+                    path=(
+                        "interactive_apps",
+                        "plugins",
+                        BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
+                        "settings",
+                        "attachments",
+                        "nats_object_max_bytes",
+                    ),
+                    value=10 * 1024 * 1024,
+                ),
+                SettingV1(
+                    path=(
+                        "interactive_apps",
+                        "plugins",
+                        BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
+                        "settings",
+                        "attachments",
+                        "remote_copy_enabled",
+                    ),
+                    value=True,
+                ),
+                SettingV1(path=("heartbeat", "enabled"), value=False),
+            ]
+            return SectionExport(records=[record.model_dump(mode="json") for record in records])
+
+    path, _config = _old_instance(tmp_path / "src-v18")
+    target = tmp_path / "to-v19"
+    plan = _import(_export(tmp_path / "src-v18", path, ExportedAsV18WithRetiredAttachments()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported.heartbeat.enabled is False
+
+    # Also verify schema version 15 -> 16 migration on instance_config.yaml drops the 4 retired keys.
+    cfg_path = target / "instance_config.yaml"
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw_cfg["schema_version"] = 15
+    raw_cfg["interactive_apps"]["plugins"][BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID]["settings"]["attachments"].update(
+        {
+            "nats_object_bucket": "ua_attachments",
+            "nats_object_ttl_seconds": 86400,
+            "nats_object_max_bytes": 1024 * 1024,
+            "remote_copy_enabled": True,
+        }
+    )
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+    migrated = GatewayInstanceConfig.load(cfg_path)
+    assert migrated.schema_version == 16
+    att_settings = migrated.interactive_apps.internal_website.attachments
+    for retired in (
+        "nats_object_bucket",
+        "nats_object_ttl_seconds",
+        "nats_object_max_bytes",
+        "remote_copy_enabled",
+    ):
+        assert not hasattr(att_settings, retired)

@@ -57,6 +57,7 @@ from custom_transport.protocol1.blobs import (
     BlobCorrupted,
     BlobDeleted,
     BlobNotFound,
+    BlobOwner,
     BlobTooLarge,
 )
 from custom_transport.protocol1.contract_files import transport as contract_transport
@@ -1072,6 +1073,8 @@ class AgentProtocol1WorkBridge:
         raw_attachments: Sequence[UserNotificationAttachment],
         *,
         authority: Optional[Mapping[str, Any]],
+        schedule_run: Any = None,
+        blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str],
     ) -> list[dict[str, Any]]:
         if not raw_attachments:
@@ -1087,7 +1090,11 @@ class AgentProtocol1WorkBridge:
             )
         from id_generation import new_id
 
-        owner = blob_owner_from_authority(authority, fallback_agent_id=self.agent_id)
+        owner = blob_owner or blob_owner_from_authority(
+            authority,
+            schedule_run=schedule_run,
+            fallback_agent_id=self.agent_id,
+        )
         encoded: list[dict[str, Any]] = []
         for item in raw_attachments:
             data, filename, content_type, kind = await asyncio.to_thread(
@@ -1142,6 +1149,8 @@ class AgentProtocol1WorkBridge:
         pause_detail: Optional[str] = None,
         failure_category: str = "error",
         authority: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
+        blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Sign once with this agent's session, enqueue (copy-first to ``work.team``), and publish ``task.result``."""
@@ -1156,7 +1165,11 @@ class AgentProtocol1WorkBridge:
             if resolved_answer_blob is None:
                 raw_answer = _answer_text_from_task(task).strip()
                 if len(raw_answer) > _LONG_TEXT_MAX:
-                    owner = blob_owner_from_authority(authority, fallback_agent_id=self.agent_id)
+                    owner = blob_owner or blob_owner_from_authority(
+                        authority,
+                        schedule_run=schedule_run,
+                        fallback_agent_id=self.agent_id,
+                    )
                     resolved_answer_blob = await encode_long_text_blob(
                         self._blob_store,
                         raw_answer,
@@ -1171,6 +1184,8 @@ class AgentProtocol1WorkBridge:
                 resolved_artifacts = await self._upload_result_artifacts(
                     task.answer.attachments,
                     authority=authority,
+                    schedule_run=schedule_run,
+                    blob_owner=blob_owner,
                     person_id=person_id,
                 )
         body = build_task_result_body(
@@ -1257,6 +1272,8 @@ class AgentProtocol1WorkBridge:
         raw_attachments: Sequence[UserNotificationAttachment],
         *,
         authority: Optional[Mapping[str, Any]],
+        schedule_run: Any = None,
+        blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str],
     ) -> list[dict[str, Any]]:
         if not raw_attachments:
@@ -1270,7 +1287,11 @@ class AgentProtocol1WorkBridge:
             raise RuntimeError(
                 "Sending person.notify attachments on protocol 1 requires an outgoing attachment loader."
             )
-        owner = blob_owner_from_authority(authority, fallback_agent_id=self.agent_id)
+        owner = blob_owner or blob_owner_from_authority(
+            authority,
+            schedule_run=schedule_run,
+            fallback_agent_id=self.agent_id,
+        )
         encoded: list[dict[str, Any]] = []
         for item in raw_attachments:
             data, filename, content_type, kind = await asyncio.to_thread(
@@ -1303,6 +1324,8 @@ class AgentProtocol1WorkBridge:
         conversation_id: Optional[str] = None,
         attachments: Sequence[Mapping[str, Any]] = (),
         authority: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
+        blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Sign once with this agent's session, enqueue, and publish ``person.notify`` to ``reply_edge``."""
@@ -1315,6 +1338,8 @@ class AgentProtocol1WorkBridge:
             wire_attachments = await self._upload_notify_attachments(
                 notification.attachments,
                 authority=authority,
+                schedule_run=schedule_run,
+                blob_owner=blob_owner,
                 person_id=person_id,
             )
         body = build_person_notify_body(
@@ -1707,6 +1732,7 @@ def create_agent_protocol1_work_bridge(
     gone_agent_ids: Sequence[str] = (),
     partitions: Optional[int] = None,
     run_on_agent_loop: Optional[AgentLoopRunner] = None,
+    run_on_js_loop: Optional[Callable[[Awaitable[Any]], Awaitable[Any]]] = None,
     host_accepting_work: Optional[Callable[[], bool]] = None,
     blob_store: Optional[BlobStore] = None,
     outgoing_attachment_loader: Optional[
@@ -1725,6 +1751,7 @@ def create_agent_protocol1_work_bridge(
         identity_provider=identity_provider,
         clock=clock,
         partitions=partitions,
+        run_on_js_loop=run_on_js_loop,
         logger=logger,
     )
     return AgentProtocol1WorkBridge(
@@ -1903,6 +1930,7 @@ async def dispatch_gateway_protocol1_outbound(
             )
         token = getattr(gw_ctx, "task_context", None)
         authority = token.model_dump(mode="json", exclude_none=True) if isinstance(token, AuthorityTokenRecord) else None
+        schedule_run = getattr(gw_ctx, "schedule_run", None)
         await bridge.send_task_result(
             task=content,
             reply_edge=reply_edge,
@@ -1910,6 +1938,7 @@ async def dispatch_gateway_protocol1_outbound(
             conversation_id=conversation_id,
             custody_version=_task_custody_version_for(agent, content.task_id),
             authority=authority,
+            schedule_run=schedule_run,
             person_id=getattr(gw_ctx, "canonical_user_id", None),
         )
         return True
@@ -1932,6 +1961,7 @@ async def dispatch_gateway_protocol1_outbound(
     assert isinstance(content, UserNotification)
     token = getattr(gw_ctx, "task_context", None)
     authority = token.model_dump(mode="json", exclude_none=True) if isinstance(token, AuthorityTokenRecord) else None
+    schedule_run = getattr(gw_ctx, "schedule_run", None)
     await bridge.send_person_notify(
         notification=content,
         reply_edge=reply_edge,
@@ -1939,6 +1969,7 @@ async def dispatch_gateway_protocol1_outbound(
         for_administrators=for_administrators,
         conversation_id=conversation_id,
         authority=authority,
+        schedule_run=schedule_run,
         person_id=getattr(gw_ctx, "canonical_user_id", None),
     )
     return True
@@ -1992,7 +2023,7 @@ def build_agent_protocol1_work_bridge(
 
     from assistant_gateway.attachments import read_outgoing_attachment_bytes
     from assistant_gateway.config import GatewayInstanceConfig
-    from custom_agents.agent_requests import agent_blob_store
+    from custom_agents.agent_requests import agent_blob_store, blob_store_for_host, host_loop_runner
     from storage.access_repository import AccessRepository
 
     team_id = str(getattr(agent, "team_id", "") or host.team)
@@ -2083,6 +2114,10 @@ def build_agent_protocol1_work_bridge(
             on_admitted()
         return status
 
+    resolved_blob_store = blob_store_for_host(host, team=team_id)
+    if resolved_blob_store is None:
+        resolved_blob_store = agent_blob_store(agent)
+
     return create_agent_protocol1_work_bridge(
         team_id=team_id,
         agent_id=agent_id,
@@ -2096,7 +2131,8 @@ def build_agent_protocol1_work_bridge(
         inbox_ready=inbox_ready,
         person_resolver=_person_resolver,
         gone_agent_ids=gone_agent_ids,
-        blob_store=agent_blob_store(agent),
+        run_on_js_loop=host_loop_runner(host),
+        blob_store=resolved_blob_store,
         outgoing_attachment_loader=_load_outgoing_attachment,
         logger=getattr(agent, "_logger", _LOGGER),
     )

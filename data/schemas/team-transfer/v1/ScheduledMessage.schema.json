@@ -1,9 +1,9 @@
 {
   "$defs": {
     "AttachmentStorageRef": {
-      "description": "Structured reference to attachment bytes stored outside NATS messages.",
+      "description": "Structured reference to attachment bytes stored in protocol 1 ``UA1_BLOBS``.",
       "properties": {
-        "bucket": {
+        "media_type": {
           "anyOf": [
             {
               "type": "string"
@@ -13,10 +13,10 @@
             }
           ],
           "default": null,
-          "description": "NATS Object Store bucket when storage_type is nats_object.",
-          "title": "Bucket"
+          "description": "MIME media type recorded on the protocol 1 blob_ref.",
+          "title": "Media Type"
         },
-        "object_name": {
+        "name": {
           "anyOf": [
             {
               "type": "string"
@@ -26,10 +26,10 @@
             }
           ],
           "default": null,
-          "description": "NATS Object Store object name when storage_type is nats_object.",
-          "title": "Object Name"
+          "description": "Optional filename recorded on the protocol 1 blob_ref.",
+          "title": "Name"
         },
-        "path": {
+        "sha256": {
           "anyOf": [
             {
               "type": "string"
@@ -39,22 +39,30 @@
             }
           ],
           "default": null,
-          "description": "Local filesystem path when storage_type is local.",
-          "title": "Path"
+          "description": "Unpadded base64url SHA-256 digest in UA1_BLOBS.",
+          "title": "Sha256"
+        },
+        "size": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Exact byte size in UA1_BLOBS.",
+          "title": "Size"
         },
         "storage_type": {
-          "description": "Storage backend for this attachment reference.",
-          "enum": [
-            "local",
-            "nats_object"
-          ],
+          "const": "blob",
+          "default": "blob",
+          "description": "Storage backend for this attachment reference (protocol 1 UA1_BLOBS).",
           "title": "Storage Type",
           "type": "string"
         }
       },
-      "required": [
-        "storage_type"
-      ],
       "title": "AttachmentStorageRef",
       "type": "object"
     },
@@ -1760,6 +1768,14 @@
           "title": "Answer",
           "type": "string"
         },
+        "attachments": {
+          "description": "Staged file artifacts delivered alongside this answer.",
+          "items": {
+            "$ref": "#/$defs/UserNotificationAttachment"
+          },
+          "title": "Attachments",
+          "type": "array"
+        },
         "message_class": {
           "const": "TaskAnswer",
           "default": "TaskAnswer",
@@ -2129,6 +2145,99 @@
         "interrupted_at_utc"
       ],
       "title": "TaskRedispatchNoticeV1",
+      "type": "object"
+    },
+    "UserNotificationAttachment": {
+      "description": "Local file attachment reference for gateway-delivered user notifications.",
+      "properties": {
+        "caption": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional per-attachment caption.",
+          "title": "Caption"
+        },
+        "content_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional MIME content type, for example image/png.",
+          "title": "Content Type"
+        },
+        "filename": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional user-visible filename. Defaults to the basename of path.",
+          "title": "Filename"
+        },
+        "kind": {
+          "default": "auto",
+          "description": "Attachment kind derived from content_type (inline raster images are image, non-XML audio/video are audio/video, everything else is document). Leave as auto or match the resolved content_type; mismatches are rejected.",
+          "enum": [
+            "auto",
+            "image",
+            "document",
+            "audio",
+            "video"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "path": {
+          "description": "Absolute local file path readable by the gateway process.",
+          "title": "Path",
+          "type": "string"
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "SHA-256 of the gateway's staged copy, set by the gateway when it copies the file. Every reader refuses a copy whose bytes no longer match; a value sent by an agent is ignored.",
+          "title": "Sha256"
+        },
+        "size_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Resolved file size in bytes.",
+          "title": "Size Bytes"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "title": "UserNotificationAttachment",
       "type": "object"
     },
     "UserTaskAttachment": {

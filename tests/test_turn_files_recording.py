@@ -70,7 +70,7 @@ from custom_agents.task_steering_runtime import (
     consume_pending_proactive_guidance_message,
     handle_task_steering_message,
 )
-from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskSteering
 from custom_messages.enums import (
@@ -154,8 +154,9 @@ def _upload(
 
 
 def _outside(layout: InstanceLayout) -> UserTaskAttachment:
-    """A record naming a file outside the upload folder, as a faulty sender could."""
+    """A record lacking a valid UA1_BLOBS reference, as a faulty or legacy sender could send."""
 
+    del layout
     return UserTaskAttachment(
         attachment_id=OUTSIDE,
         filename="tasks.db",
@@ -163,7 +164,7 @@ def _outside(layout: InstanceLayout) -> UserTaskAttachment:
         kind="document",
         size_bytes=1,
         sha256="0" * 64,
-        storage_refs=[AttachmentStorageRef(storage_type="local", path=str(layout.root / "state" / "tasks.db"))],
+        storage_refs=[],
     )
 
 
@@ -261,7 +262,7 @@ async def test_admission_keeps_the_requests_files_but_not_records_outside_the_up
     assert agent._conversation_store.get_turn_by_task_id(TASK)["attachments_recorded"] is False
     listed = agent._conversation_store.list_turn_attachments(CONVERSATION)
     assert [entry.attachment for entry in listed] == [page]
-    assert _messages(caplog, "attachment_outside_upload_folders")[0].endswith(
+    assert _messages(caplog, "attachment_missing_blob_ref")[0].endswith(
         f"attachment_id={OUTSIDE} task_id={TASK} conversation_id={CONVERSATION}"
     )
 
@@ -288,7 +289,7 @@ async def test_guidance_files_are_kept_before_it_is_acknowledged_and_survive_rea
     assert _own(lead.task_manager, lead._conversation_store) == [first_page, page_two.attachment_id]
     # The record outside the upload folder is dropped everywhere, with a warning.
     assert lead._pending_proactive_task_steering[TASK][0].attachments == [page_two]
-    assert _messages(caplog, "attachment_outside_upload_folders")
+    assert _messages(caplog, "attachment_missing_blob_ref")
     assert _messages(caplog, "conversation_turn_attachments_merged")
 
     # The model reads the guidance with its files named by id, never by path.
@@ -991,7 +992,7 @@ async def test_history_views_name_kept_files_without_where_their_bytes_are(
     assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED] * 2
     history = lead.task_manager.get_task_info(TASK).task.execution_history
     stored = json.dumps([entry.details for entry in history])
-    assert all(str(file.local_path()) in stored for file in files)
+    assert all(str(file.blob_ref()["sha256"]) in stored for file in files)
 
     use_agent(lead, TASK)
     # Strands runs these synchronous tools off the event loop that owns the task manager.
@@ -1027,6 +1028,6 @@ async def test_history_views_name_kept_files_without_where_their_bytes_are(
             # The recovery view keeps no runtime ids (its own rule), so it names files by their other fields.
             assert (file.filename if view == "recovery" else file.attachment_id) in text, view
         assert "image/png" in text, view
-    # The views filter copies: the stored records still say where the bytes are.
+    # The views filter copies: the stored records still keep their UA1_BLOBS references.
     after = json.dumps([entry.details for entry in lead.task_manager.get_task_info(TASK).task.execution_history])
-    assert all(str(file.local_path()) in after for file in files)
+    assert all(str(file.blob_ref()["sha256"]) in after for file in files)

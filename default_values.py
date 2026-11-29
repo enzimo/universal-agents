@@ -1342,30 +1342,6 @@ class InteractiveAppDefaultValues:
             onboarding_overridable=False,
         )
     )
-    internal_website_attachment_nats_object_bucket: DefaultValue[str] = default_value(
-        "ua_attachments",
-        "NATS Object Store bucket for on-demand remote attachment copies.",
-        onboarding_overridable=False,
-    )
-    internal_website_attachment_nats_object_ttl_seconds: DefaultValue[int] = (
-        default_value(
-            86400,
-            "NATS Object Store retention for on-demand attachment copies.",
-            onboarding_overridable=False,
-        )
-    )
-    internal_website_attachment_nats_object_max_bytes: DefaultValue[Optional[int]] = (
-        default_value(
-            None,
-            "Optional maximum NATS Object Store bytes for remote attachment copies.",
-            onboarding_overridable=False,
-        )
-    )
-    internal_website_attachment_remote_copy_enabled: DefaultValue[bool] = default_value(
-        True,
-        "Whether the gateway can mirror Web Chat attachments to NATS Object Store on request.",
-        onboarding_overridable=False,
-    )
     group_policy: DefaultValue[str] = default_value(
         "mention",
         "Default group-chat policy for Telegram and Discord adapters.",

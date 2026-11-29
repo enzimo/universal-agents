@@ -466,48 +466,34 @@ def _attachment_image_format(attachment: Any, path: Path) -> ImageFormat | None:
     return DIRECT_MODEL_IMAGE_SUFFIX_FORMATS.get(path.suffix.lower())
 
 
-def _attachment_local_path(attachment: Any) -> Path | None:
-    local_path = None
-    if hasattr(attachment, "local_path"):
-        try:
-            local_path = attachment.local_path()
-        except Exception:
-            local_path = None
-    if not local_path:
-        for ref in list(getattr(attachment, "storage_refs", None) or []):
-            if getattr(ref, "storage_type", None) == "local" and getattr(
-                ref, "path", None
-            ):
-                local_path = ref.path
-                break
-    if not local_path:
-        return None
-    return Path(str(local_path)).expanduser().resolve()
-
-
-def _direct_image_input(
+async def _direct_image_input(
     attachment: UserTaskAttachment,
-    upload_folder: UploadFolder,
+    upload_folder: Optional[UploadFolder] = None,
     *,
     task_id: str,
     conversation_id: Optional[str],
+    blob_store: Optional[Any] = None,
 ) -> tuple[list[ContentBlock], dict[str, Any]]:
     """One image upload as the turn's native input: a label and an image block, and its diagnostic.
 
-    The bytes are read the way the attachment tools read uploads
-    (``custom_agents.conversation_attachments``): only from inside this host's
-    upload folder, where the record's resolved path must lie, then opened
-    from that folder without following links. A delegated task's records are
-    not vouched for by the gateway, so a record pointing anywhere else is
-    skipped (``locate_upload`` logs ``event=attachment_outside_upload_folders``),
-    and the size is checked before anything is read.
+    Reads the image exclusively from protocol 1 ``UA1_BLOBS`` with SHA-256 and
+    size verification (``locate_upload`` + ``LocatedUpload.read_bytes_async``);
+    any digest mismatch, missing blob, or oversized image is refused/skipped.
     """
+
+    from custom_transport.protocol1.blobs import BlobError
 
     attachment_id = attachment.attachment_id
     filename = attachment.filename or attachment_id or "image"
     content_type = _attachment_content_type(attachment)
     noted: dict[str, Any] = {"attachment_id": attachment_id, "filename": filename}
-    located = locate_upload(attachment, upload_folder, task_id=task_id, conversation_id=conversation_id)
+    located = locate_upload(
+        attachment,
+        upload_folder,
+        task_id=task_id,
+        conversation_id=conversation_id,
+        blob_store=blob_store,
+    )
     if isinstance(located, UnavailableUpload):
         return [], {**noted, "status": "skipped", "reason": located.reason}
     image_format = _attachment_image_format(attachment, located.path)
@@ -522,8 +508,8 @@ def _direct_image_input(
             "max_bytes": DIRECT_MODEL_IMAGE_MAX_BYTES,
         }
     try:
-        image_bytes = located.read_bytes(max_bytes=DIRECT_MODEL_IMAGE_MAX_BYTES)
-    except OSError as exc:
+        image_bytes = await located.read_bytes_async(max_bytes=DIRECT_MODEL_IMAGE_MAX_BYTES)
+    except (OSError, BlobError) as exc:
         reason = getattr(exc, "reason", type(exc).__name__)
         logger.warning(
             "An image upload could not be read safely, so the model does not see it. "
@@ -560,16 +546,6 @@ def _attachment_debug_summary(
     summary: list[dict[str, Any]] = []
     values = list(attachments or [])
     for attachment in values[:max_items]:
-        local_path = _attachment_local_path(attachment)
-        local_exists = None
-        local_size_bytes = None
-        if local_path is not None:
-            try:
-                local_exists = local_path.exists() and local_path.is_file()
-                local_size_bytes = local_path.stat().st_size if local_exists else None
-            except OSError:
-                local_exists = False
-                local_size_bytes = None
         summary.append(
             {
                 "attachment_id": str(getattr(attachment, "attachment_id", "") or ""),
@@ -584,9 +560,6 @@ def _attachment_debug_summary(
                     str(getattr(ref, "storage_type", "") or "")
                     for ref in list(getattr(attachment, "storage_refs", None) or [])
                 ],
-                "local_path": str(local_path) if local_path is not None else None,
-                "local_exists": local_exists,
-                "local_size_bytes": local_size_bytes,
             }
         )
     if len(values) > max_items:
@@ -1074,34 +1047,36 @@ class LLMTurnExecutor:
         if not self._direct_images(turn.prompt_content):
             return [], []
         if turn.direct_images is None:
-            turn.direct_images = await asyncio.to_thread(
-                self._collect_direct_model_image_blocks,
+            turn.direct_images = await self._collect_direct_model_image_blocks(
                 turn.prompt_content,
                 conversation_id=getattr(turn.msg_meta, "conversation_id", None),
             )
         return turn.direct_images
 
-    def _collect_direct_model_image_blocks(
+    async def _collect_direct_model_image_blocks(
         self, msg_content: ContentType, *, conversation_id: Optional[str] = None
     ) -> tuple[list[ContentBlock], list[dict[str, Any]]]:
         """The image uploads on the turn's message as native image blocks, and one diagnostic per image.
 
-        Only when the model takes image input. Each image is read the way the
-        attachment tools read uploads (``_direct_image_input``). Blocking: a
-        turn calls it at most once, in a thread (``_direct_images_for_attempt``).
+        Only when the model takes image input. Each image is read from ``UA1_BLOBS``
+        with SHA-256 and size verification (``_direct_image_input``).
         """
+
+        from custom_agents.conversation_attachments import resolve_agent_blob_store
 
         images = self._direct_images(msg_content)
         if not images:
             return [], []
-        # The turn's settings carry the instance root UploadFolder reads.
-        upload_folder = UploadFolder.for_agent(self.settings)
+        blob_store, _loop = resolve_agent_blob_store(self.settings)
         task_id = str(getattr(msg_content, "task_id", "") or "")
         blocks: list[ContentBlock] = []
         diagnostics: list[dict[str, Any]] = []
         for attachment in images:
-            image_blocks, diagnostic = _direct_image_input(
-                attachment, upload_folder, task_id=task_id, conversation_id=conversation_id
+            image_blocks, diagnostic = await _direct_image_input(
+                attachment,
+                task_id=task_id,
+                conversation_id=conversation_id,
+                blob_store=blob_store,
             )
             blocks.extend(image_blocks)
             diagnostics.append(diagnostic)

@@ -30,7 +30,7 @@ from access_control.ownership import (
     steering_context_id,
 )
 from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX, TaskContextV1
-from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
 from custom_messages.enums import MessageMetaType, TaskSteeringType
 
@@ -280,17 +280,17 @@ def test_only_work_for_a_person_keeps_the_files_its_escalations_answers_brought(
     assert all("resource_id=task_run" in message for message in refused)
 
 
-def _file(attachment_id: str = "att_1", path: str = "/uploads/web/att_1.png") -> UserTaskAttachment:
+def _file(attachment_id: str = "att_1", sha256: str = "a" * 64) -> UserTaskAttachment:
     return UserTaskAttachment(
         attachment_id=attachment_id,
         filename="page.png",
         content_type="image/png",
         kind="image",
         size_bytes=3,
-        sha256="a" * 64,
+        sha256=sha256,
         created_at="2026-11-12T00:00:00+00:00",
-        storage_refs=[AttachmentStorageRef(storage_type="local", path=path)],
-    )
+        storage_refs=[],
+    ).to_blob_attachment()
 
 
 def _guidance(key: str = "corr_guidance", files: list[UserTaskAttachment] | None = None) -> TaskSteering:
@@ -374,7 +374,7 @@ def test_a_message_context_id_names_one_message_and_its_files_exactly() -> None:
         steering_context_id(_guidance(files=[])),  # its files left out
         steering_context_id(_guidance(files=[_file(), _file("att_2")])),  # a file added
         steering_context_id(_guidance(files=[_file("att_bob")])),  # another file id
-        steering_context_id(_guidance(files=[_file(path="/uploads/web/bobs.png")])),  # same id, other bytes
+        steering_context_id(_guidance(files=[_file(sha256="b" * 64)])),  # same id, other bytes
         steering_context_id(_guidance(files=[_file().model_copy(update={"filename": "other.png"})])),
         request_context_id(request),
         # A request whose task id is the guidance's key: the kinds still differ.

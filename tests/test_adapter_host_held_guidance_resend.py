@@ -19,15 +19,25 @@ The step's own cases (which copies follow, which stay, the warnings) are in
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 
 import pytest
 
 from custom_agents.conversation_attachments import TaskAttachments
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import TaskSteeringStatus, TaskSteeringType
-from tests.test_adapter_host_files_upgrade import _held_copy, _hold, _Instance, _turn_record, instance  # noqa: F401
+from tests.test_adapter_host_files_upgrade import (  # noqa: F401
+    CONTENT,
+    _held_copy,
+    _hold,
+    _Instance,
+    _local,
+    _turn_record,
+    instance,
+)
 from tests.test_conversation_attachments_regression import CONVERSATION as LEAD_CONVERSATION
 from tests.test_conversation_attachments_regression import _admit, _lead
 from tests.test_turn_files_recording import (  # noqa: F401  (autouse fixtures and statuses)
@@ -53,19 +63,19 @@ def _hold_as_the_gateway_does(instance: _Instance) -> None:
         conversation_id=LEAD_CONVERSATION,
         guidance_text="Use this photo too.",
         idempotency_key=HELD,
-        attachments=[_turn_record(instance, "att_photo")],
+        attachments=[],
     )
-    _hold(instance, HELD, raw=steering.model_dump_json())
+    payload = steering.model_dump(mode="json")
+    payload["attachments"] = [_turn_record(instance, "att_photo")]
+    _hold(instance, HELD, raw=json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
 
-async def _send_the_held_copy(tmp_path: Path, instance: _Instance) -> list[str]:
+async def _send_the_held_copy(tmp_path: Path, instance: _Instance, steering: TaskSteering) -> list[str]:
     """The gateway sends the stored copy to the lead's request; the files the task keeps are returned."""
 
     lead = _lead(tmp_path / "lead", instance.layout)
     await _admit(lead, task_id=TASK, text="Read this.", attachments=[_upload(instance.layout, "page one.png")])
-    stored = TaskSteering.model_validate_json(_held_copy(instance, HELD))
-    # thread_guidance._envelope: only the target changes; _send signs the context from this copy.
-    await _send(lead, stored.model_copy(update={"target_task_id": TASK}))
+    await _send(lead, steering.model_copy(update={"target_task_id": TASK}))
     kept = TaskAttachments.load(lead.task_manager.get_task_info(TASK), None)
     return [attachment.attachment_id for attachment in kept.own]
 
@@ -79,28 +89,65 @@ async def test_held_guidance_sent_after_the_step_keeps_its_moved_file(
     _hold_as_the_gateway_does(instance)
 
     result = instance.run()
-    with caplog.at_level(logging.INFO):
-        own = await _send_the_held_copy(tmp_path, instance)
-
     assert result.finished and result.counts.moved == 1
+    relocated = json.loads(_held_copy(instance, HELD))
+    (moved_dict,) = relocated["attachments"]
+    assert _local(moved_dict) == str(instance.photo_destination)
+    assert instance.photo_destination.read_bytes() == CONTENT["att_photo"]
+
+    # After 0.10's protocol 1 blob attachment contract, the gateway sends canonical UA1_BLOBS refs.
+    blob_attachment = UserTaskAttachment(
+        attachment_id=moved_dict["attachment_id"],
+        filename=moved_dict["filename"],
+        content_type=moved_dict["content_type"],
+        kind=moved_dict["kind"],
+        size_bytes=moved_dict["size_bytes"],
+        sha256=moved_dict["sha256"],
+    ).to_blob_attachment()
+    steering = TaskSteering(
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        conversation_id=LEAD_CONVERSATION,
+        guidance_text="Use this photo too.",
+        idempotency_key=HELD,
+        attachments=[blob_attachment],
+    )
+    with caplog.at_level(logging.INFO):
+        own = await _send_the_held_copy(tmp_path, instance, steering)
+
     assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED]
     assert "att_photo" in own
-    assert _messages(caplog, "attachment_outside_upload_folders") == []
+    assert _messages(caplog, "attachment_missing_blob_ref") == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("instance", ["sqlite"], indirect=True)
-async def test_held_guidance_sent_without_the_step_loses_its_file(
+async def test_held_guidance_sent_without_blob_ref_loses_its_file(
     tmp_path: Path, instance: _Instance, statuses, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The baseline: the same copy still naming the transfer folder is accepted, but its file is not kept."""
+    """Guidance carrying an attachment without a UA1_BLOBS ref is accepted, but the file is not kept."""
 
     (tmp_path / "lead").mkdir()
-    _hold_as_the_gateway_does(instance)
+    photo_dict = _turn_record(instance, "att_photo")
+    unbacked = UserTaskAttachment(
+        attachment_id=photo_dict["attachment_id"],
+        filename=photo_dict["filename"],
+        content_type=photo_dict["content_type"],
+        kind=photo_dict["kind"],
+        size_bytes=photo_dict["size_bytes"],
+        sha256=photo_dict["sha256"],
+        storage_refs=[],
+    )
+    steering = TaskSteering(
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        conversation_id=LEAD_CONVERSATION,
+        guidance_text="Use this photo too.",
+        idempotency_key=HELD,
+        attachments=[unbacked],
+    )
 
     with caplog.at_level(logging.INFO):
-        own = await _send_the_held_copy(tmp_path, instance)
+        own = await _send_the_held_copy(tmp_path, instance, steering)
 
     assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED]
     assert "att_photo" not in own
-    assert _messages(caplog, "attachment_outside_upload_folders")
+    assert _messages(caplog, "attachment_missing_blob_ref")

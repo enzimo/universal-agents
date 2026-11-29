@@ -42,11 +42,14 @@ from .schema_setup import begin_schema_setup
 from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 from .turn_attachments import (
+    LegacyLocalAttachment,
     NewestFilesFirst,
     TurnAttachment,
     attachment_summary,
+    decode_legacy_local_attachments,
     decode_turn_attachments,
     encode_turn_attachments,
+    merge_stored_turn_attachments,
     merge_unique,
     relocate_turn_attachment,
 )
@@ -284,7 +287,7 @@ class ConversationRepository(Protocol):
 
     def scan_turn_attachments(
         self, *, after: Optional[tuple[str, str]] = None, limit: int = TURN_ATTACHMENT_SCAN_BATCH_ROWS
-    ) -> list[tuple[str, str, list[UserTaskAttachment]]]: ...
+    ) -> list[tuple[str, str, list[LegacyLocalAttachment]]]: ...
 
     def relocate_turn_attachment(
         self, turns: Sequence[tuple[str, str]], attachment_id: str, *, local_path: Optional[str]
@@ -1270,11 +1273,12 @@ class _RelationalConversationRepository:
             ).fetchone()
             if row is None:
                 return None
-            stored = decode_turn_attachments(
-                row["attachments_json"], logger=self._logger, conversation_id=conversation_id, task_id=task_id
-            )
-            merged, added = merge_unique(
-                stored, attachments, logger=self._logger, conversation_id=conversation_id, task_id=task_id
+            encoded, added = merge_stored_turn_attachments(
+                row["attachments_json"],
+                attachments,
+                logger=self._logger,
+                conversation_id=conversation_id,
+                task_id=task_id,
             )
             if added:
                 conn.execute(
@@ -1283,7 +1287,7 @@ class _RelationalConversationRepository:
                     SET attachments_json = {bind}, updated_at = {bind}
                     WHERE conversation_id = {bind} AND task_id = {bind}
                     """,
-                    (encode_turn_attachments(merged), utc_now_iso(), conversation_id, task_id),
+                    (encoded, utc_now_iso(), conversation_id, task_id),
                 )
         return added
 
@@ -1379,14 +1383,14 @@ class _RelationalConversationRepository:
 
     def scan_turn_attachments(
         self, *, after: Optional[tuple[str, str]] = None, limit: int = TURN_ATTACHMENT_SCAN_BATCH_ROWS
-    ) -> list[tuple[str, str, list[UserTaskAttachment]]]:
+    ) -> list[tuple[str, str, list[LegacyLocalAttachment]]]:
         """One batch of every conversation's turns that recorded files: ``(conversation_id, task_id, files)``.
 
         Ordered by conversation and task id; ``after`` is the last pair of the
         previous batch. For the upgrade step that moves files out of the
         adapter host's transfer folder (``instance_upgrades.adapter_host_files``),
-        which reads every turn once. The records are complete, storage
-        references included: trusted callers only.
+        which reads every turn once. The records decode 0.9.13 local storage
+        references for upgrade callers only.
         """
 
         bind = self._dialect.bind
@@ -1409,7 +1413,7 @@ class _RelationalConversationRepository:
             (
                 str(row["conversation_id"]),
                 str(row["task_id"]),
-                decode_turn_attachments(
+                decode_legacy_local_attachments(
                     row["attachments_json"],
                     logger=self._logger,
                     conversation_id=str(row["conversation_id"]),

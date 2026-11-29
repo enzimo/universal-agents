@@ -46,7 +46,7 @@ from custom_agents.task_human_interaction_blockers import (
     record_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_agents.task_message_runtime import SECURE_CREDENTIAL_RESULT_EVENT
 from custom_agents.task_steering_runtime import (
     GUIDANCE_ACCEPTED_EVENT,
@@ -104,7 +104,6 @@ from custom_messages.enums import (
 )
 from custom_messages.records.plans import PlanRecord, PlanStepRecord
 from custom_messages.system_schedules import PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX
-from runtime_settings.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.stuck_work_repository import StuckWorkRepository
 from storage.tool_setup_run_repository import ToolSetupRunRepository
@@ -482,15 +481,15 @@ def incidents_besides_waiting_on_nothing(lead):
 
 
 def stored_file(lead, attachment_id, filename, *, folder, exists=True):
-    """A file record as the gateway saved it, its copy under ``folder`` of the instance."""
-    path = InstanceLayout.at(lead.instance_root).root / folder / f"{attachment_id}_{filename}"
-    if exists:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"data")
-    return UserTaskAttachment(
+    """A file record: valid UA1_BLOBS ref when in ``UPLOADS_FOLDER``, else a pre-upgrade record without a blob ref."""
+    del lead, exists
+    att = UserTaskAttachment(
         attachment_id=attachment_id, filename=filename, size_bytes=4, sha256="0" * 64, origin="telegram",
-        storage_refs=[AttachmentStorageRef(storage_type="local", path=str(path))],
+        storage_refs=[],
     )
+    if folder == UPLOADS_FOLDER:
+        return att.to_blob_attachment()
+    return att
 
 
 # Where 0.9's adapter host kept a hosted chat app's files (``interactive_apps`` ``upload_dir``).
@@ -816,28 +815,38 @@ async def test_files_this_instance_stored_are_not_reported_as_sent_before_the_up
 @pytest.mark.asyncio
 async def test_the_check_reads_no_upload_so_a_fault_reading_one_is_not_logged_on_every_pass(lead, caplog, monkeypatch):
     kept = stored_file(lead, "att_kept", "report.pdf", folder=UPLOADS_FOLDER)
-    real_stat, target = os.stat, os.path.realpath(kept.local_path())
+    calls = []
 
-    def denied(value, *args, **kwargs):  # the uploads disk refuses this file
-        if os.fspath(value) == target:
+    class _ExplodingBlobStore:
+        async def get(self, *_args, **_kwargs):
+            calls.append(True)
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
-        return real_stat(value, *args, **kwargs)
 
-    monkeypatch.setattr(os, "stat", denied)
+    lead._blob_store = _ExplodingBlobStore()
     save(lead, "lead", "TeamArchitect", [record("root", state=ProgressState.WAITING, files=[kept])])
     caplog.set_level(logging.INFO)
     now = datetime.now(timezone.utc)
     for minute in range(2):
         await report_stuck_tasks(lead, now=now + timedelta(minutes=minute))
 
+    assert calls == []
     assert "attachment_upload_unreadable" not in caplog.text
     assert not notices(lead) and not admin_notices(lead) and not chats(lead) and not incidents_besides_waiting_on_nothing(lead)
 
 @pytest.mark.asyncio
-async def test_a_task_whose_files_cannot_be_checked_is_skipped_and_other_notices_still_go_out(lead, caplog):
+async def test_a_task_whose_files_cannot_be_checked_is_skipped_and_other_notices_still_go_out(lead, caplog, monkeypatch):
     unreadable = stored_file(lead, "att_bad", "bad.png", folder=ADAPTER_HOST_FOLDER, exists=False)
-    unreadable.storage_refs[0].path += "\x00"  # os.path.realpath raises ValueError
     old = stored_file(lead, "att_old", "photo.png", folder=ADAPTER_HOST_FOLDER)
+    from custom_agents import stuck_tasks as stuck_tasks_mod
+
+    real_check = stuck_tasks_mod.has_valid_blob_ref
+
+    def _boom_on_bad(attachment):
+        if attachment.attachment_id == "att_bad":
+            raise ValueError("corrupted record")
+        return real_check(attachment)
+
+    monkeypatch.setattr(stuck_tasks_mod, "has_valid_blob_ref", _boom_on_bad)
     save(lead, "worker-1", "WebResearchAgent", [record("root", files=[unreadable])])  # no heartbeat: gone
     save(lead, "lead", "TeamArchitect", [record("other", state=ProgressState.WAITING, files=[old])])
     await report_stuck_tasks(lead, now=datetime.now(timezone.utc) + timedelta(minutes=11))

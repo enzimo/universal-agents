@@ -290,10 +290,10 @@ async def test_a_name_nats_py_refuses_is_not_kept_for_the_end(
 INSTALLATION_WIDE_BUCKETS = {"KV_UA1_AGENTS", "KV_UA1_CERTS", "KV_UA1_HOSTS", "KV_UA1_LOCKS", "KV_UA1_PLACEMENT"}
 
 
-async def test_the_shared_names_are_the_contracts_names_without_a_team_and_the_websites_default() -> None:
+async def test_the_shared_names_are_the_contracts_names_without_a_team() -> None:
     names = shared_stream_names(NatsTransportConfig(servers=["nats://127.0.0.1:4222"]))
 
-    assert names == INSTALLATION_WIDE_BUCKETS | {"OBJ_UA1_BLOBS", "OBJ_ua_attachments"}
+    assert names == INSTALLATION_WIDE_BUCKETS | {"OBJ_UA1_BLOBS"}
 
 
 async def test_buckets_every_installation_shares_are_neither_marked_nor_deleted(
