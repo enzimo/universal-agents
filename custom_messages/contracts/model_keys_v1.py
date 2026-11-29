@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from model_providers.endpoints import EndpointKind, endpoint_address
+from custom_messages.endpoints import EndpointKind, endpoint_address
 
 # The /auth provider and methods that open the model key page.
 MODEL_KEY_AUTH_PROVIDER = "model"

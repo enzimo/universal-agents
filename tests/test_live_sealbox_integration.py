@@ -501,7 +501,7 @@ def _model_key_state(monkeypatch):
 
 def _model_key_entry(value):
     from datetime import datetime, timezone
-    from model_providers.endpoints import EndpointKind
+    from custom_messages.endpoints import EndpointKind
     from secure_tool_broker.model_keys import StoredModelKey
 
     return StoredModelKey(

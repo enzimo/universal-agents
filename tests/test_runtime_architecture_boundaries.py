@@ -360,8 +360,10 @@ def test_cross_process_message_kernel_does_not_import_runtime_hosts() -> None:
         "custom_agents",
         "custom_tools",
         "custom_transport",
+        "model_providers",
         "secure_tool_broker",
         "storage",
+        "team_transfer",
     )
     violations: list[tuple[str, str]] = []
     for path in (REPO_ROOT / "custom_messages").rglob("*.py"):

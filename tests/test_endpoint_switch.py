@@ -198,7 +198,7 @@ def test_an_endpoint_with_a_password_in_it_is_refused(lead, monkeypatch) -> None
 
 def test_a_refusal_for_an_address_without_a_key_names_the_saved_endpoints(lead, monkeypatch) -> None:
     from custom_messages.contracts.model_keys_v1 import SavedEndpointsV1, SavedEndpointV1
-    from model_providers.endpoints import EndpointKind
+    from custom_messages.endpoints import EndpointKind
 
     _keys(monkeypatch, ModelKeys(None, env_lookup={}.get))
     saved = SavedEndpointV1(
@@ -220,7 +220,7 @@ def test_the_configuration_view_lists_saved_endpoints_and_how_to_switch(monkeypa
 
     from custom_agents.runtime_configuration_context import model_endpoints_context
     from custom_messages.contracts.model_keys_v1 import SavedEndpointsV1, SavedEndpointV1
-    from model_providers.endpoints import EndpointKind
+    from custom_messages.endpoints import EndpointKind
 
     now = datetime.now(timezone.utc)
     saved = SavedEndpointsV1(

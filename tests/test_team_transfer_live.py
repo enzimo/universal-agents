@@ -117,7 +117,7 @@ def run(base: Path) -> None:
 
     # Credentials as the old broker stored them (file backend).
     os.environ.update({k: v for k, v in broker_env(config).items() if k.startswith(("SECURE_TOOL_BROKER", "TEAM_INSTANCE"))})
-    from model_providers.endpoints import EndpointKind
+    from custom_messages.endpoints import EndpointKind
     from secure_tool_broker.credential_state_store import write_credential_state
     from secure_tool_broker.model_keys import TEAM_SCOPE, ModelKeyStore, StoredModelKey
     assert write_credential_state("github.token", GITHUB, owner_id="usr_ana").status == "success"

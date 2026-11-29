@@ -87,8 +87,8 @@ from custom_messages.contracts.status_v1 import (
     StatusReportV1,
     StatusSeverity,
 )
+from custom_messages.endpoints import EndpointKind
 from model_providers.endpoints import (
-    EndpointKind,
     display_host,
     embedding_endpoint,
     openai_compatible_endpoint,

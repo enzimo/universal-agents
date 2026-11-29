@@ -197,7 +197,7 @@ def test_a_hand_over_file_that_is_not_valid_is_kept_and_reported(instance: Path,
 @pytest.mark.asyncio
 async def test_onboarding_model_keys_become_the_teams_keys_only_for_an_administrator(instance: Path, broker, caplog) -> None:
     from custom_messages.contracts.access_v2 import OnboardingModelKeyV1
-    from model_providers.endpoints import EndpointKind
+    from custom_messages.endpoints import EndpointKind
 
     model_key = OnboardingModelKeyV1(
         address="https://openrouter.ai/api/v1", kind=EndpointKind.OPENAI_COMPATIBLE, model_id="deepseek/x", value="sk-onboarding-key-001"
@@ -402,7 +402,7 @@ async def _first_start_with_a_model_key(instance: Path, running, *, roles: tuple
     from custom_messages.contracts.access_v2 import OnboardingModelKeyV1
     from custom_messages.contracts.control_v1 import AgentStatus
     from custom_messages.enums import MessageMetaType
-    from model_providers.endpoints import EndpointKind
+    from custom_messages.endpoints import EndpointKind
     from storage.access_repository import AccessRepository
 
     address ="https://openrouter.ai/api/v1"

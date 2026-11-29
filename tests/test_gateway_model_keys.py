@@ -24,7 +24,8 @@ from assistant_gateway.application.commands.context import GatewayActorContext
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.model_key_endpoints import configured_model_endpoints
 from custom_messages.contracts.model_keys_v1 import ConnectionPurposeV1, ModelKeyEndpointUseV1
-from model_providers.endpoints import EndpointKind, InvalidEndpointAddress, display_host, endpoint_address
+from custom_messages.endpoints import EndpointKind, InvalidEndpointAddress, endpoint_address
+from model_providers.endpoints import display_host
 from secure_tool_broker.redaction import redact_text
 
 ACTOR = GatewayActorContext(channel_name="website", user_id="u", chat_id="c", canonical_user_id="usr_alice")

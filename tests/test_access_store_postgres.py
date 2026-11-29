@@ -40,7 +40,7 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1, PersonSettingsV1
-from model_providers.endpoints import EndpointKind
+from custom_messages.endpoints import EndpointKind
 from storage.access_repository import AccessRepository, AccessStoreConflict, DecisionInProgress
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.person_departure_repository import PersonDepartureRepository

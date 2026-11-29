@@ -57,7 +57,8 @@ from model_providers.connection_test import (
     failure_explanation,
     run_connection_test,
 )
-from model_providers.endpoints import EndpointKind, openai_compatible_endpoint
+from custom_messages.endpoints import EndpointKind
+from model_providers.endpoints import openai_compatible_endpoint
 
 logger = logging.getLogger(__name__)
 

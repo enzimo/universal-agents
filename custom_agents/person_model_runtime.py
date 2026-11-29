@@ -66,7 +66,8 @@ from access_control.person_settings import PersonSettings
 from access_control.task_identity import resolve_task_identity
 from custom_agents.model_keys import ModelKeyError
 from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
-from model_providers.endpoints import EndpointKind, display_host
+from custom_messages.endpoints import EndpointKind
+from model_providers.endpoints import display_host
 from runtime_hosting.turn_context import turn_scoped
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings

@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from model_providers.connection_test import ConnectionTestRequest, check_endpoint_address
-from model_providers.endpoints import EndpointKind
+from custom_messages.endpoints import EndpointKind
 
 
 class _Bifrost(BaseHTTPRequestHandler):

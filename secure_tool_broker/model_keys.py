@@ -59,7 +59,8 @@ from custom_messages.contracts.model_keys_v1 import (
     SavedEndpointV1,
     StoredKeyState,
 )
-from model_providers.endpoints import WELL_KNOWN_PROVIDERS, EndpointKind, endpoint_address
+from custom_messages.endpoints import EndpointKind, endpoint_address
+from model_providers.endpoints import WELL_KNOWN_PROVIDERS
 from secure_tool_broker.credential_state import credential_owner_context
 from secure_tool_broker.credential_state_store import read_credential_state, write_credential_state
 from secure_tools.providers import ToolResult
