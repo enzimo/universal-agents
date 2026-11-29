@@ -1,0 +1,911 @@
+"""Tests for Unit 10: step 6a first-start gateway-work upgrade (A8, plan 13C.9)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from nats.js.errors import NotFoundError
+
+from access_control.people import PERSON_ROLE_ADMIN
+from assistant_gateway.config import GatewayInstanceConfig
+from custom_messages.contracts.access_v2 import AccessNoticeKind
+from custom_messages.wire.kinds import MAX_FRAME_BYTES
+from custom_transport.protocol1.dead_letters import DeadLetterSetter
+from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
+from custom_transport.protocol1.host_keys import ensure_host_keys
+from custom_transport.protocol1.work_blobs import canonical_sha256_b64url
+from docker.launch_headless import prepare_gateway_work_for_launch
+from installation_authority.expected_hosts import (
+    ExpectedHost,
+    read_expected_hosts,
+    write_expected_hosts,
+)
+from instance_upgrades.gateway_work import (
+    DeadLetterRoomInsufficientError,
+    GatewayWorkUpgradeIssue,
+    LEGACY_CHAT_FIELDS,
+    backfill_expected_host_edges,
+    classify_legacy_work_message,
+    drain_legacy_work_stream_with_host,
+    gateway_work_upgrade_done,
+    has_pending_gateway_work_report,
+    upgrade_gateway_work,
+)
+from storage.access_repository import AccessRepository
+from storage.runtime_snapshot_layout import canonical_json, payload_digest
+from storage.sqlite_connection import connect_sqlite
+
+TEAM = "team_example"
+NOW = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _make_config(tmp_path: Path, *, team_id: str = TEAM) -> GatewayInstanceConfig:
+    root = tmp_path / "instance"
+    cfg = GatewayInstanceConfig(instance_name="inst_u10", instance_root=str(root))
+    cfg.manager.team_id = team_id
+    cfg.manager.response_queue_name = f"{team_id}_gateway_response"
+    cfg.save()
+    return cfg
+
+
+def _seed_legacy_tables(config: GatewayInstanceConfig) -> dict[str, Any]:
+    """Populate realistic pre-6a agent-side and gateway-side SQLite tables with chat fields and local attachments."""
+
+    mgr_path = Path(config.manager_storage_settings.sqlite_path or "")
+    gw_path = Path(config.state_storage_settings.sqlite_path or "")
+    mgr_path.parent.mkdir(parents=True, exist_ok=True)
+    gw_path.parent.mkdir(parents=True, exist_ok=True)
+
+    file_bytes = b"legacy uploaded document\n"
+    sha_hex = hashlib.sha256(file_bytes).hexdigest()
+    expected_b64 = canonical_sha256_b64url(sha_hex)
+
+    def _legacy_att(att_id: str, *, include_digest: bool = True) -> dict[str, Any]:
+        return {
+            "attachment_id": att_id,
+            "filename": f"{att_id}.txt",
+            "content_type": "text/plain",
+            "kind": "document",
+            "size_bytes": len(file_bytes) if include_digest else 0,
+            "sha256": sha_hex if include_digest else "",
+            "storage_refs": [
+                {
+                    "storage_type": "local",
+                    "location": f"/old/state/uploads/{att_id}.txt",
+                    "size_bytes": len(file_bytes),
+                    "sha256": sha_hex if include_digest else "",
+                }
+            ],
+        }
+
+    def _legacy_gc(session_key: str | None, *, schedule_id: str | None = None) -> dict[str, Any]:
+        gc: dict[str, Any] = {
+            "gateway_instance_name": "inst_u10",
+            "canonical_user_id": "alice",
+            "channel_name": "signal",
+            "user_id": "+15550001111",
+            "chat_id": "+15550001111",
+            "thread_id": "thread-1",
+            "delivery_mode": "interactive",
+        }
+        if session_key is not None:
+            gc["session_key"] = session_key
+        if schedule_id is not None:
+            gc["scheduled_job_id"] = schedule_id
+        return gc
+
+    with connect_sqlite(str(mgr_path), row_factory=sqlite3.Row) as conn:
+        # active_task_runtime + active_task_runtime_records
+        conn.execute(
+            """CREATE TABLE active_task_runtime (
+                owner_agent_id TEXT PRIMARY KEY, owner_agent_name TEXT, team_id TEXT,
+                owner_named_agent_type TEXT, runtime_state_json TEXT NOT NULL, updated_at TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE active_task_runtime_records (
+                owner_agent_id TEXT NOT NULL, section TEXT NOT NULL, record_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL, payload_digest TEXT NOT NULL,
+                PRIMARY KEY (owner_agent_id, section, record_id)
+            )"""
+        )
+        snap_doc = {
+            "tasks": {
+                "task_snap_1": {
+                    "meta": {"gateway_context": _legacy_gc("signal:alice:snap")},
+                    "task": {"task_id": "task_snap_1", "attachments": [_legacy_att("att_snap")]},
+                }
+            }
+        }
+        conn.execute(
+            "INSERT INTO active_task_runtime VALUES (?, ?, ?, ?, ?, ?)",
+            ("lead_1", "Lead", TEAM, "TeamArchitect", canonical_json(snap_doc), NOW.isoformat()),
+        )
+        outbox_rec = {
+            "record_id": "out_1",
+            "meta": {"gateway_context": _legacy_gc("signal:alice:outbox")},
+        }
+        outbox_raw = canonical_json(outbox_rec)
+        conn.execute(
+            "INSERT INTO active_task_runtime_records VALUES (?, ?, ?, ?, ?)",
+            ("lead_1", "turn_action_outbox", "out_1", outbox_raw, payload_digest(outbox_raw)),
+        )
+        # Unconvertible chat fields (no session_key, no delivery_ref) in active_task_runtime_records
+        unconv_rec = {"meta": {"gateway_context": _legacy_gc(None)}}
+        unconv_raw = canonical_json(unconv_rec)
+        conn.execute(
+            "INSERT INTO active_task_runtime_records VALUES (?, ?, ?, ?, ?)",
+            ("lead_1", "tasks", "task_unconv", unconv_raw, payload_digest(unconv_raw)),
+        )
+
+        # retired_task_runtime
+        conn.execute(
+            """CREATE TABLE retired_task_runtime (
+                archive_id TEXT PRIMARY KEY, owner_agent_id TEXT, owner_agent_name TEXT, team_id TEXT,
+                owner_named_agent_type TEXT, runtime_state_json TEXT NOT NULL, records_json TEXT NOT NULL,
+                updated_at TEXT, retired_at TEXT, reason TEXT
+            )"""
+        )
+        retired_rec_payload = canonical_json({"meta": {"gateway_context": _legacy_gc("signal:alice:retired_rec")}})
+        retired_records = [
+            {
+                "section": "tasks",
+                "record_id": "t_ret_1",
+                "payload_json": retired_rec_payload,
+                "payload_digest": payload_digest(retired_rec_payload),
+            }
+        ]
+        conn.execute(
+            "INSERT INTO retired_task_runtime VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "arch_1",
+                "lead_old",
+                "Lead",
+                TEAM,
+                "TeamArchitect",
+                canonical_json({"meta": {"gateway_context": _legacy_gc("signal:alice:retired")}}),
+                canonical_json(retired_records),
+                NOW.isoformat(),
+                NOW.isoformat(),
+                "retired",
+            ),
+        )
+
+        # agent_deferred_messages (1 convertible Task, 1 obsolete UserNotification, 1 obsolete DeliveryReceipt)
+        conn.execute(
+            """CREATE TABLE agent_deferred_messages (
+                owner_agent_id TEXT PRIMARY KEY, owner_agent_name TEXT, team_id TEXT,
+                owner_named_agent_type TEXT, messages_json TEXT NOT NULL, updated_at TEXT
+            )"""
+        )
+        deferred_list = [
+            {
+                "msg_header": {"message_id": "msg_def_task"},
+                "msg_meta": {"gateway_context": _legacy_gc("signal:alice:deferred")},
+                "msg_content": {"task_id": "task_def_1", "attachments": [_legacy_att("att_def")]},
+            },
+            {
+                "msg_header": {"message_id": "msg_def_notif"},
+                "msg_meta": {"gateway_context": _legacy_gc("signal:alice:notif")},
+                "msg_content": {"notification_id": "n1", "urgency": "normal", "text": "Hi"},
+            },
+            {
+                "msg_header": {"message_id": "msg_def_receipt"},
+                "msg_meta": {},
+                "msg_content": {
+                    "task_id": "t_rcpt",
+                    "conversation_id": "conv_rcpt",
+                    "delivery_via": "interactive",
+                    "delivered_at": NOW.isoformat(),
+                },
+            },
+        ]
+        conn.execute(
+            "INSERT INTO agent_deferred_messages VALUES (?, ?, ?, ?, ?, ?)",
+            ("lead_1", "Lead", TEAM, "TeamArchitect", canonical_json(deferred_list), NOW.isoformat()),
+        )
+
+        # worker_task_handbacks
+        conn.execute(
+            """CREATE TABLE worker_task_handbacks (
+                handback_id TEXT PRIMARY KEY, team_id TEXT, payload_json TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO worker_task_handbacks VALUES (?, ?, ?)",
+            ("hb_1", TEAM, canonical_json({"meta": {"gateway_context": _legacy_gc("signal:alice:hb")}})),
+        )
+
+        # scheduled_messages
+        conn.execute(
+            """CREATE TABLE scheduled_messages (
+                schedule_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, schedule_json TEXT,
+                claim_team_id TEXT, owner_canonical_user_id TEXT, delivery_ref TEXT
+            )"""
+        )
+        sched_payload = {
+            "schedule_id": "sched_1",
+            "conversation_id": "conv_sched_1",
+            "gateway_context": _legacy_gc("signal:alice:sched1", schedule_id="sched_1"),
+        }
+        conn.execute(
+            "INSERT INTO scheduled_messages VALUES (?, ?, ?, ?, ?, ?)",
+            ("sched_1", canonical_json(sched_payload), None, TEAM, "alice", None),
+        )
+
+        # scheduled_run_problems
+        conn.execute(
+            """CREATE TABLE scheduled_run_problems (
+                team_id TEXT NOT NULL, schedule_id TEXT NOT NULL, failed_task_id TEXT NOT NULL,
+                failed_json TEXT NOT NULL, recovered_json TEXT, PRIMARY KEY (team_id, schedule_id)
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO scheduled_run_problems VALUES (?, ?, ?, ?, ?)",
+            (
+                TEAM,
+                "sched_1",
+                "task_sf_1",
+                canonical_json({"meta": {"gateway_context": _legacy_gc("signal:alice:prob_f")}}),
+                canonical_json({"meta": {"gateway_context": _legacy_gc("signal:alice:prob_r")}}),
+            ),
+        )
+
+        # schedule_worker_bindings
+        conn.execute(
+            """CREATE TABLE schedule_worker_bindings (
+                schedule_id TEXT PRIMARY KEY, team_id TEXT, payload_json TEXT,
+                previous_binding_json TEXT, pending_schedule_json TEXT
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO schedule_worker_bindings VALUES (?, ?, ?, ?, ?)",
+            (
+                "sched_1",
+                TEAM,
+                canonical_json({"gateway_context": _legacy_gc("signal:alice:bind")}),
+                None,
+                canonical_json({"gateway_context": _legacy_gc("signal:alice:pending_bind")}),
+            ),
+        )
+
+        # completed_tasks
+        conn.execute(
+            """CREATE TABLE completed_tasks (
+                archive_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, team_id TEXT, task_data TEXT
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO completed_tasks VALUES (?, ?, ?, ?)",
+            (
+                "comp_1",
+                "task_done_1",
+                TEAM,
+                canonical_json({"gateway_context": _legacy_gc("signal:alice:archive")}),
+            ),
+        )
+
+        # conversation_task_links (chat fields + valid local attachment + digest-less local attachment)
+        conn.execute(
+            """CREATE TABLE conversation_task_links (
+                conversation_id TEXT NOT NULL, task_id TEXT NOT NULL,
+                gateway_context_json TEXT, attachments_json TEXT,
+                PRIMARY KEY (conversation_id, task_id)
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO conversation_task_links VALUES (?, ?, ?, ?)",
+            (
+                "conv_1",
+                "task_1",
+                canonical_json(_legacy_gc("signal:alice:conv1")),
+                canonical_json([_legacy_att("att_ok"), _legacy_att("att_nodigest", include_digest=False)]),
+            ),
+        )
+
+        # person_held_rows (nested JSON strings + pinned memory chat keys)
+        conn.execute(
+            """CREATE TABLE person_held_rows (
+                held_row_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, person_id TEXT NOT NULL,
+                position INTEGER NOT NULL, source_table TEXT NOT NULL, row_json TEXT NOT NULL, held_at TEXT NOT NULL
+            )"""
+        )
+        held_conv_row = {
+            "conversation_id": "conv_held",
+            "task_id": "task_held",
+            "gateway_context_json": canonical_json(_legacy_gc("signal:alice:held")),
+            "attachments_json": canonical_json([_legacy_att("att_held")]),
+        }
+        held_pinned_row = {
+            "fact_uuid": "fact_held_1",
+            "source_gateway_session_key": "signal:alice:held_pin",
+            "source_channel_name": "signal",
+            "source_chat_id": "+15550001111",
+            "source_thread_id": "t_held",
+        }
+        conn.execute(
+            "INSERT INTO person_held_rows VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("hr_1", TEAM, "bob", 1, "conversation_task_links", canonical_json(held_conv_row), NOW.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO person_held_rows VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("hr_2", TEAM, "bob", 2, "pinned_memory_facts_active", canonical_json(held_pinned_row), NOW.isoformat()),
+        )
+
+        # pinned_memory_facts_active & pinned_memory_fact_events
+        conn.execute(
+            """CREATE TABLE pinned_memory_facts_active (
+                bank TEXT NOT NULL, team_id TEXT NOT NULL, canonical_user_id TEXT NOT NULL,
+                memory_id INTEGER NOT NULL, fact_text TEXT NOT NULL,
+                source_gateway_session_key TEXT, source_channel_name TEXT,
+                source_chat_id TEXT, source_thread_id TEXT,
+                PRIMARY KEY (bank, team_id, canonical_user_id, memory_id)
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO pinned_memory_facts_active VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("usermem", TEAM, "alice", 1, "Likes coffee", "signal:alice:pin", "signal", "+1555", "th1"),
+        )
+        conn.execute(
+            """CREATE TABLE pinned_memory_fact_events (
+                event_id TEXT PRIMARY KEY, team_id TEXT NOT NULL,
+                before_json TEXT NOT NULL, after_json TEXT NOT NULL,
+                source_gateway_session_key TEXT, source_channel_name TEXT,
+                source_chat_id TEXT, source_thread_id TEXT
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO pinned_memory_fact_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "ev_1",
+                TEAM,
+                canonical_json({"source_gateway_session_key": "signal:alice:ev", "channel_name": "signal"}),
+                canonical_json({"source_chat_id": "+1555", "fact_text": "Likes coffee"}),
+                "signal:alice:ev",
+                "signal",
+                "+1555",
+                "th1",
+            ),
+        )
+        conn.commit()
+
+    # Gateway DB: gateway_held_guidance with legacy storage_type="local" attachment (no gateway_scheduled_targets yet!).
+    with connect_sqlite(str(gw_path), row_factory=sqlite3.Row) as conn:
+        conn.execute(
+            """CREATE TABLE gateway_held_guidance (
+                correlation_id TEXT PRIMARY KEY, target_correlation_id TEXT NOT NULL,
+                session_key TEXT NOT NULL, conversation_id TEXT, steering_json TEXT NOT NULL, created_at TEXT NOT NULL
+            )"""
+        )
+        steering_doc = {
+            "steering_type": "proactive_guidance",
+            "guidance_text": "See attached",
+            "attachments": [_legacy_att("att_guide")],
+        }
+        conn.execute(
+            "INSERT INTO gateway_held_guidance VALUES (?, ?, ?, ?, ?, ?)",
+            ("corr_g1", "corr_r1", "signal:alice:g1", "conv_1", canonical_json(steering_doc), NOW.isoformat()),
+        )
+        conn.commit()
+
+    return {"expected_b64": expected_b64, "sha_hex": sha_hex, "mgr_path": mgr_path, "gw_path": gw_path}
+
+
+def test_fresh_instance_writes_marker_without_touching_nats_and_second_start_is_noop(
+    tmp_path: Path,
+) -> None:
+    config = _make_config(tmp_path)
+    nats_called = False
+
+    def _forbid_nats(_cfg: Any, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+        nonlocal nats_called
+        nats_called = True
+        raise AssertionError("Fresh instance should not touch NATS")
+
+    # prepare_gateway_work_for_launch on a fresh instance writes the marker without NATS and returns None.
+    hook = prepare_gateway_work_for_launch(config, config.config_path, {})
+    assert hook is None
+    assert gateway_work_upgrade_done(config)
+    assert not has_pending_gateway_work_report(config)
+    assert not nats_called
+
+    marker_before = config.layout.gateway_work_upgrade_path.read_text(encoding="utf-8")
+    # Second start sees marker and does nothing.
+    res2 = upgrade_gateway_work(config, drain_work_stream=_forbid_nats, now=NOW)
+    assert res2.already_done is True
+    assert not nats_called
+    assert config.layout.gateway_work_upgrade_path.read_text(encoding="utf-8") == marker_before
+
+
+def test_expected_hosts_edge_backfill_populates_missing_gateway_edges_only(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    gw_keys, _ = ensure_host_keys(config.layout, "gateway")
+    lead_keys, _ = ensure_host_keys(config.layout, "manager")
+    gw2_keys, _ = ensure_host_keys(config.layout, "gateway-web")
+    write_expected_hosts(
+        config.layout.trust_expected_hosts_path,
+        {
+            "gateway": ExpectedHost(
+                "gateway", gw_keys.key_id, gw_keys.public_key_text, frozenset({"gateway"}), frozenset({TEAM}), edges={}
+            ),
+            "gateway-web": ExpectedHost(
+                "gateway-web",
+                gw2_keys.key_id,
+                gw2_keys.public_key_text,
+                frozenset({"gateway"}),
+                frozenset({TEAM}),
+                edges={TEAM: ("web",)},
+            ),
+            "manager": ExpectedHost(
+                "manager", lead_keys.key_id, lead_keys.public_key_text, frozenset({"lead_host"}), frozenset({TEAM})
+            ),
+        },
+    )
+
+    backfilled = backfill_expected_host_edges(config.layout, team_id=TEAM)
+    assert backfilled == ["gateway"]
+    reloaded = read_expected_hosts(config.layout.trust_expected_hosts_path)
+    assert reloaded["gateway"].edges == {TEAM: ("gateway",)}
+    assert reloaded["gateway-web"].edges == {TEAM: ("web",)}
+    assert reloaded["manager"].edges == {}
+    # Second call changes nothing.
+    assert backfill_expected_host_edges(config.layout, team_id=TEAM) == []
+
+
+def test_upgrade_converts_all_agent_chat_fields_legacy_attachments_and_notifies_unconvertible(
+    tmp_path: Path,
+) -> None:
+    config = _make_config(tmp_path)
+    seeded = _seed_legacy_tables(config)
+    ensure_delivery_ref_key(config.layout)
+    refs = DeliveryRefs.load(config.layout, TEAM)
+
+    # First-start launch hook returns a callable on an existing instance without the marker.
+    hook = prepare_gateway_work_for_launch(config, config.config_path, {})
+    assert hook is not None
+
+    result = upgrade_gateway_work(config, check_nats=False, now=NOW)
+    assert result.already_done is False
+    assert result.had_legacy_data is True
+    assert result.notice_stored is True
+    assert result.counts.chat_contexts_converted >= 10
+    assert result.counts.chat_contexts_unconvertible == 1
+    assert result.counts.pinned_memory_rows_cleared >= 3
+    assert result.counts.scheduled_targets_backfilled == 1
+    assert result.counts.attachments_converted == 5  # snap, def, conv_ok, held, guide
+    assert result.counts.attachments_unconvertible == 1  # att_nodigest
+    assert result.counts.deferred_messages_removed == 2  # UserNotification + DeliveryReceipt
+
+    # Verify ZERO legacy chat fields remain anywhere in the manager DB and delivery_refs match.
+    with connect_sqlite(str(seeded["mgr_path"]), row_factory=sqlite3.Row) as conn:
+        snap = json.loads(conn.execute("SELECT runtime_state_json FROM active_task_runtime").fetchone()[0])
+        snap_gc = snap["tasks"]["task_snap_1"]["meta"]["gateway_context"]
+        assert snap_gc["delivery_ref"] == refs.ref("signal:alice:snap")
+        assert not (set(LEGACY_CHAT_FIELDS) & set(snap_gc))
+        assert snap["tasks"]["task_snap_1"]["task"]["attachments"][0]["storage_refs"][0] == {
+            "storage_type": "blob",
+            "location": seeded["expected_b64"],
+            "size_bytes": len(b"legacy uploaded document\n"),
+            "sha256": seeded["sha_hex"],
+        }
+
+        # active_task_runtime_records payload_digest recomputed
+        out_row = conn.execute(
+            "SELECT payload_json, payload_digest FROM active_task_runtime_records WHERE record_id = 'out_1'"
+        ).fetchone()
+        assert out_row["payload_digest"] == payload_digest(out_row["payload_json"])
+        out_doc = json.loads(out_row["payload_json"])
+        assert out_doc["meta"]["gateway_context"]["delivery_ref"] == refs.ref("signal:alice:outbox")
+        assert not (set(LEGACY_CHAT_FIELDS) & set(out_doc["meta"]["gateway_context"]))
+
+        # unconvertible task had chat fields stripped (never left behind)
+        unconv_doc = json.loads(
+            conn.execute(
+                "SELECT payload_json FROM active_task_runtime_records WHERE record_id = 'task_unconv'"
+            ).fetchone()[0]
+        )
+        assert not (set(LEGACY_CHAT_FIELDS) & set(unconv_doc["meta"]["gateway_context"]))
+
+        # retired_task_runtime state + nested records_json + digest
+        ret_row = conn.execute("SELECT runtime_state_json, records_json FROM retired_task_runtime").fetchone()
+        ret_state = json.loads(ret_row["runtime_state_json"])
+        assert ret_state["meta"]["gateway_context"]["delivery_ref"] == refs.ref("signal:alice:retired")
+        ret_recs = json.loads(ret_row["records_json"])
+        assert ret_recs[0]["payload_digest"] == payload_digest(ret_recs[0]["payload_json"])
+        assert json.loads(ret_recs[0]["payload_json"])["meta"]["gateway_context"]["delivery_ref"] == refs.ref(
+            "signal:alice:retired_rec"
+        )
+
+        # agent_deferred_messages kept converted Task and dropped obsolete UserNotification + DeliveryReceipt
+        deferred = json.loads(conn.execute("SELECT messages_json FROM agent_deferred_messages").fetchone()[0])
+        assert len(deferred) == 1
+        assert deferred[0]["msg_header"]["message_id"] == "msg_def_task"
+        assert deferred[0]["msg_meta"]["gateway_context"]["delivery_ref"] == refs.ref("signal:alice:deferred")
+        assert deferred[0]["msg_content"]["attachments"][0]["storage_refs"][0]["storage_type"] == "blob"
+
+        # scheduled_messages updated both JSON and delivery_ref column
+        sched_row = conn.execute("SELECT payload_json, delivery_ref FROM scheduled_messages").fetchone()
+        assert sched_row["delivery_ref"] == refs.ref("signal:alice:sched1")
+        assert not (set(LEGACY_CHAT_FIELDS) & set(json.loads(sched_row["payload_json"])["gateway_context"]))
+
+        # scheduled_run_problems + schedule_worker_bindings + completed_tasks + handbacks
+        prob = conn.execute("SELECT failed_json, recovered_json FROM scheduled_run_problems").fetchone()
+        assert json.loads(prob["failed_json"])["meta"]["gateway_context"]["delivery_ref"] == refs.ref(
+            "signal:alice:prob_f"
+        )
+        assert json.loads(prob["recovered_json"])["meta"]["gateway_context"]["delivery_ref"] == refs.ref(
+            "signal:alice:prob_r"
+        )
+        bind = conn.execute("SELECT payload_json, pending_schedule_json FROM schedule_worker_bindings").fetchone()
+        assert json.loads(bind["payload_json"])["gateway_context"]["delivery_ref"] == refs.ref("signal:alice:bind")
+        assert json.loads(bind["pending_schedule_json"])["gateway_context"]["delivery_ref"] == refs.ref(
+            "signal:alice:pending_bind"
+        )
+        comp = json.loads(conn.execute("SELECT task_data FROM completed_tasks").fetchone()[0])
+        assert comp["gateway_context"]["delivery_ref"] == refs.ref("signal:alice:archive")
+        hb = json.loads(conn.execute("SELECT payload_json FROM worker_task_handbacks").fetchone()[0])
+        assert hb["meta"]["gateway_context"]["delivery_ref"] == refs.ref("signal:alice:hb")
+
+        # conversation_task_links
+        ctl = conn.execute("SELECT gateway_context_json, attachments_json FROM conversation_task_links").fetchone()
+        assert json.loads(ctl["gateway_context_json"])["delivery_ref"] == refs.ref("signal:alice:conv1")
+        atts = json.loads(ctl["attachments_json"])
+        assert atts[0]["storage_refs"][0]["storage_type"] == "blob"
+        assert atts[0]["storage_refs"][0]["location"] == seeded["expected_b64"]
+        assert atts[1]["storage_refs"] == []
+
+        # person_held_rows
+        held_rows = {
+            r["held_row_id"]: json.loads(r["row_json"])
+            for r in conn.execute("SELECT held_row_id, row_json FROM person_held_rows").fetchall()
+        }
+        held_gc = json.loads(held_rows["hr_1"]["gateway_context_json"])
+        assert held_gc["delivery_ref"] == refs.ref("signal:alice:held")
+        assert not (set(LEGACY_CHAT_FIELDS) & set(held_gc))
+        assert json.loads(held_rows["hr_1"]["attachments_json"])[0]["storage_refs"][0]["storage_type"] == "blob"
+        assert held_rows["hr_2"]["source_gateway_session_key"] is None
+        assert held_rows["hr_2"]["source_chat_id"] is None
+
+        # pinned memory chat columns + event JSON cleared
+        pin = conn.execute(
+            "SELECT source_gateway_session_key, source_channel_name, source_chat_id, source_thread_id "
+            "FROM pinned_memory_facts_active"
+        ).fetchone()
+        assert tuple(pin) == (None, None, None, None)
+        ev = conn.execute(
+            "SELECT before_json, after_json, source_gateway_session_key, source_chat_id FROM pinned_memory_fact_events"
+        ).fetchone()
+        assert ev["source_gateway_session_key"] is None and ev["source_chat_id"] is None
+        assert json.loads(ev["before_json"])["source_gateway_session_key"] is None
+        assert json.loads(ev["after_json"])["source_chat_id"] is None
+
+    # Verify gateway DB: gateway_held_guidance converted + gateway_scheduled_targets backfilled!
+    with connect_sqlite(str(seeded["gw_path"]), row_factory=sqlite3.Row) as conn:
+        steering = json.loads(conn.execute("SELECT steering_json FROM gateway_held_guidance").fetchone()[0])
+        assert steering["attachments"][0]["storage_refs"][0]["storage_type"] == "blob"
+        assert steering["attachments"][0]["storage_refs"][0]["location"] == seeded["expected_b64"]
+        target = conn.execute(
+            "SELECT session_key, conversation_id, owner_canonical_user_id FROM gateway_scheduled_targets "
+            "WHERE scheduled_job_id = 'sched_1'"
+        ).fetchone()
+        assert target is not None
+        assert target["session_key"] == "signal:alice:sched1"
+        assert target["conversation_id"] == "conv_sched_1"
+        assert target["owner_canonical_user_id"] == "alice"
+
+    # Verify durable administrator Access Inbox notice recorded all 4 issues.
+    access_repo = AccessRepository(config.manager_storage_settings)
+    notices = [n for n, _read in access_repo.notices_for(TEAM, person_id="admin_1", roles=(PERSON_ROLE_ADMIN,))]
+    upgrade_notices = [n for n in notices if n.kind is AccessNoticeKind.GATEWAY_WORK_UPGRADE]
+    assert len(upgrade_notices) == 1
+    # Regular members do not receive admin-only upgrade notices.
+    assert [
+        n for n, _read in access_repo.notices_for(TEAM, person_id="member_1", roles=("member",))
+        if n.kind is AccessNoticeKind.GATEWAY_WORK_UPGRADE
+    ] == []
+    notice = upgrade_notices[0]
+    assert notice.recipient_roles == (PERSON_ROLE_ADMIN,)
+    assert "task_unconv" in notice.summary
+    assert "att_nodigest" in notice.summary
+    assert "msg_def_notif" in notice.summary
+    assert "msg_def_receipt" in notice.summary
+
+    # Second start changes nothing and returns None from launcher hook.
+    assert prepare_gateway_work_for_launch(config, config.config_path, {}) is None
+    res2 = upgrade_gateway_work(config, check_nats=False, now=NOW)
+    assert res2.already_done is True
+
+
+class _FakeStreamJS:
+    """Minimal JetStream double for <prefix>_WORK and UA1_DLQ_<team> upgrade tests."""
+
+    def __init__(self, *, dlq_max_bytes: int = 10 * 1024 * 1024, dlq_used_bytes: int = 0) -> None:
+        self.streams: dict[str, dict[int, tuple[str, bytes, datetime]]] = {}
+        self.consumers: dict[str, set[str]] = {}
+        self.dlq_max_bytes = dlq_max_bytes
+        self.dlq_used_bytes = dlq_used_bytes
+        self.published: list[tuple[str, bytes, dict[str, str]]] = []
+        self.deleted_seqs: list[tuple[str, int]] = []
+
+    def add_work_msg(self, stream: str, seq: int, subject: str, payload: bytes) -> None:
+        self.streams.setdefault(stream, {})[seq] = (subject, payload, NOW)
+
+    async def stream_info(self, name: str) -> Any:
+        if name.startswith("UA1_DLQ_"):
+            return SimpleNamespace(
+                config=SimpleNamespace(max_bytes=self.dlq_max_bytes),
+                state=SimpleNamespace(bytes=self.dlq_used_bytes, messages=0, first_seq=0, last_seq=0),
+            )
+        msgs = self.streams.get(name)
+        if msgs is None:
+            raise NotFoundError(code=404, err_code=10059, description="stream not found")
+        seqs = sorted(msgs)
+        return SimpleNamespace(
+            config=SimpleNamespace(max_bytes=-1),
+            state=SimpleNamespace(
+                bytes=sum(len(v[1]) for v in msgs.values()),
+                messages=len(seqs),
+                first_seq=seqs[0] if seqs else 0,
+                last_seq=seqs[-1] if seqs else 0,
+            ),
+        )
+
+    async def get_msg(self, stream: str, *, seq: int) -> Any:
+        msgs = self.streams.get(stream, {})
+        if seq not in msgs:
+            raise NotFoundError(code=404, err_code=10037, description="no message found")
+        subject, data, ts = msgs[seq]
+        return SimpleNamespace(subject=subject, data=data, time=ts, seq=seq)
+
+    async def publish(self, subject: str, payload: bytes, *, timeout: float = 5.0, headers: Any = None) -> Any:
+        del timeout
+        self.published.append((subject, payload, dict(headers or {})))
+        self.dlq_used_bytes += len(payload)
+        return SimpleNamespace(stream=f"UA1_DLQ_{TEAM}", seq=len(self.published))
+
+    async def delete_msg(self, stream: str, seq: int) -> bool:
+        self.streams.get(stream, {}).pop(seq, None)
+        self.deleted_seqs.append((stream, seq))
+        return True
+
+    async def delete_consumer(self, stream: str, consumer: str) -> bool:
+        group = self.consumers.get(stream, set())
+        if consumer not in group:
+            raise NotFoundError(code=404, err_code=10014, description="consumer not found")
+        group.remove(consumer)
+        return True
+
+
+def _fake_live_host(js: _FakeStreamJS) -> Any:
+    from custom_transport.protocol1.live import LiveHost
+    from tests.test_protocol1_durable_receiver import example_identity
+    from tests.test_protocol1_trust_kernel import fixtures
+
+    gw_id = example_identity("gateway-1", "test-gateway-key-1", 1)
+
+    class _FakeNC:
+        def jetstream(self) -> _FakeStreamJS:
+            return js
+
+    return LiveHost(_FakeNC(), gw_id, fixtures.trust_store(), clock=lambda: NOW)
+
+
+@pytest.mark.asyncio
+async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_untouched() -> None:
+    prefix = TEAM
+    work_stream = f"{TEAM.upper()}_WORK"
+
+    moved_payloads = [
+        # 1. Gateway request on deleted .lead.work
+        (1, f"{prefix}.lead.work", json.dumps({
+            "msg_meta": {"requester_type": "user_requester", "msg_correlation_id": "corr_req_1"},
+            "msg_content": {"message_class": "Task", "task_id": "t_req_1", "task_type": "request"},
+        }).encode()),
+        # 2. Task result on gateway response subject
+        (2, f"{prefix}.gateway.{TEAM}_gateway_response.response", json.dumps({
+            "msg_meta": {"msg_correlation_id": "corr_res_1"},
+            "msg_content": {"message_class": "Task", "task_id": "t_res_1", "task_type": "response"},
+        }).encode()),
+        # 3. TaskQuery question on gateway response subject
+        (3, f"{prefix}.gateway.{TEAM}_gateway_response.response", json.dumps({
+            "msg_meta": {"msg_correlation_id": "corr_q_1"},
+            "msg_content": {"message_class": "TaskQuery", "task_query_id": "q_1", "parent_task_id": "t_res_1"},
+        }).encode()),
+        # 4. Person's TaskQuery answer addressed to agent.<id>.work
+        (4, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_meta": {"requester_type": "user_requester", "msg_correlation_id": "corr_ans_1"},
+            "msg_content": {"message_class": "TaskQuery", "task_query_id": "q_1", "parent_task_id": "t_res_1"},
+        }).encode()),
+        # 5. UserNotification
+        (5, f"{prefix}.gateway.{TEAM}_gateway_response.response", json.dumps({
+            "msg_meta": {"msg_correlation_id": "corr_n_1"},
+            "msg_content": {"message_class": "UserNotification", "notification_id": "n_1", "urgency": "normal", "text": "hi"},
+        }).encode()),
+        # 6. DeliveryReceipt
+        (6, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_meta": {},
+            "msg_content": {
+                "message_class": "DeliveryReceipt",
+                "task_id": "t_1",
+                "conversation_id": "c_1",
+                "delivery_via": "interactive",
+                "delivered_at": NOW.isoformat(),
+            },
+        }).encode()),
+        # 7. Oversized moved message (> MAX_FRAME_BYTES -> raw.stored = False)
+        (7, f"{prefix}.lead.work", (b'{"msg_content":{"message_class":"Task","task_id":"t_big","pad":"' + b"x" * MAX_FRAME_BYTES + b'"}}')),
+    ]
+
+    kept_payloads = [
+        # 10. TaskSteering stays untouched
+        (10, f"{prefix}.agent.lead_1.control", json.dumps({
+            "msg_content": {"message_class": "TaskSteering", "steering_type": "proactive_guidance"},
+        }).encode()),
+        # 11. Credential collection form on gateway response stays untouched (step 6b)
+        (11, f"{prefix}.gateway.{TEAM}_gateway_response.response", json.dumps({
+            "msg_content": {"message_class": "SecureCredentialCollectionRequest", "collection_id": "col_1"},
+        }).encode()),
+        # 12. Tool setup request on gateway response stays untouched (step 6b)
+        (12, f"{prefix}.gateway.{TEAM}_gateway_response.response", json.dumps({
+            "msg_content": {"message_class": "ToolSetupRequestV1", "setup_request_id": "ts_1"},
+        }).encode()),
+        # 13. Delegated worker task on type.<worker>.work stays untouched (step 7a)
+        (13, f"{prefix}.type.researcher.work", json.dumps({
+            "msg_meta": {"requester_type": "agent_requester"},
+            "msg_content": {"message_class": "Task", "task_id": "t_sub_1", "parent_task_id": "t_root_1", "task_type": "request"},
+        }).encode()),
+    ]
+
+    # Verify classification directly.
+    for _seq, subj, raw in moved_payloads:
+        moved, _cls = classify_legacy_work_message(subject=subj, raw_bytes=raw, prefix=prefix)
+        assert moved is True, subj
+    for _seq, subj, raw in kept_payloads:
+        moved, _cls = classify_legacy_work_message(subject=subj, raw_bytes=raw, prefix=prefix)
+        assert moved is False, subj
+
+    # 1. Insufficient UA1_DLQ room stops with a plain error and changes NOTHING.
+    tight_js = _FakeStreamJS(dlq_max_bytes=1024, dlq_used_bytes=900)
+    tight_js.consumers[work_stream] = {f"{TEAM}_{TEAM}", f"lead_{TEAM}"}
+    for seq, subj, raw in (*moved_payloads, *kept_payloads):
+        tight_js.add_work_msg(work_stream, seq, subj, raw)
+    with pytest.raises(DeadLetterRoomInsufficientError, match="Nothing in the old work stream was changed"):
+        await drain_legacy_work_stream_with_host(
+            js=tight_js,
+            setter=DeadLetterSetter(_fake_live_host(tight_js)),
+            team_id=TEAM,
+            subject_prefix=prefix,
+            now=NOW,
+        )
+    assert tight_js.published == []
+    assert tight_js.deleted_seqs == []
+    assert set(tight_js.streams[work_stream]) == {seq for seq, _, _ in (*moved_payloads, *kept_payloads)}
+    assert f"lead_{TEAM}" in tight_js.consumers[work_stream]
+
+    # 2. Sufficient UA1_DLQ room sets aside all 7 moved messages, deletes only those sequences, deletes lead consumer,
+    #    and leaves all 4 non-moved messages untouched!
+    roomy_js = _FakeStreamJS(dlq_max_bytes=10 * 1024 * 1024)
+    roomy_js.consumers[work_stream] = {f"{TEAM}_{TEAM}", f"lead_{TEAM}", "other_worker_consumer"}
+    for seq, subj, raw in (*moved_payloads, *kept_payloads):
+        roomy_js.add_work_msg(work_stream, seq, subj, raw)
+
+    set_aside, deleted_consumers, issues = await drain_legacy_work_stream_with_host(
+        js=roomy_js,
+        setter=DeadLetterSetter(_fake_live_host(roomy_js)),
+        team_id=TEAM,
+        subject_prefix=prefix,
+        now=NOW,
+    )
+    assert set_aside == 7
+    assert deleted_consumers == 2
+    assert len(issues) == 7
+    assert roomy_js.consumers[work_stream] == {"other_worker_consumer"}
+    assert set(roomy_js.streams[work_stream]) == {10, 11, 12, 13}
+    assert [seq for _s, seq in roomy_js.deleted_seqs] == [1, 2, 3, 4, 5, 6, 7]
+
+    # Check dlq.notice frames: 6 raw copies + 7 notices (oversized #7 has raw.stored=False).
+    raw_pubs = [p for p in roomy_js.published if ".dlq.raw." in p[0]]
+    notice_pubs = [p for p in roomy_js.published if ".dlq.notice." in p[0]]
+    assert len(raw_pubs) == 6
+    assert len(notice_pubs) == 7
+    notices_by_seq = {
+        json.loads(payload)["body"]["original"]["stream_sequence"]: json.loads(payload)["body"]
+        for _subj, payload, _hdrs in notice_pubs
+    }
+    for seq in range(1, 7):
+        assert notices_by_seq[seq]["reason"] == "upgrade_old_format"
+        assert notices_by_seq[seq]["raw"]["stored"] is True
+    assert notices_by_seq[7]["reason"] == "upgrade_old_format"
+    assert notices_by_seq[7]["raw"]["stored"] is False
+
+
+def test_pending_report_recovers_notice_after_crash_and_cli_subcommand_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Crash-safe pending report delivers Access Inbox notice on retry, and CLI upgrade gateway-work runs idempotently."""
+    import subprocess
+    import sys
+
+    from instance_upgrades.gateway_work import _write_pending_report
+
+    config = _make_config(tmp_path)
+    _seed_legacy_tables(config)
+
+    # Simulate a crash after DB commit / before Access Inbox notice by writing a pending report.
+    pending_issue = GatewayWorkUpgradeIssue(
+        category="queued_message_set_aside",
+        table=f"{TEAM.upper()}_WORK",
+        record_id="seq:99",
+        reason="upgrade_old_format",
+        detail="class=Task, copy_id=deadbeef, task_id=task_crashed",
+    )
+    _write_pending_report(
+        config.layout.gateway_work_pending_report_path,
+        team_id=TEAM,
+        issues=[pending_issue],
+        now=NOW,
+    )
+    assert has_pending_gateway_work_report(config)
+    # Launcher sees the pending report and schedules the upgrade hook.
+    assert prepare_gateway_work_for_launch(config, config.config_path, {}) is not None
+
+    # Run via real CLI subcommand (`assistant_cli.py upgrade gateway-work --config ... --skip-nats`).
+    repo_root = Path(__file__).resolve().parents[1]
+    run1 = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "assistant_cli.py"),
+            "upgrade",
+            "gateway-work",
+            "--config",
+            str(config.config_path),
+            "--skip-nats",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run1.returncode == 0, run1.stderr + run1.stdout
+    assert gateway_work_upgrade_done(config)
+    assert not has_pending_gateway_work_report(config)
+
+    notices = [
+        n
+        for n, _read in AccessRepository(config.manager_storage_settings).notices_for(
+            TEAM, person_id="admin_1", roles=(PERSON_ROLE_ADMIN,)
+        )
+    ]
+    upgrade_notices = [n for n in notices if n.kind is AccessNoticeKind.GATEWAY_WORK_UPGRADE]
+    assert len(upgrade_notices) == 1
+    assert "task_crashed" in upgrade_notices[0].summary
+    assert "seq:99" in upgrade_notices[0].summary
+
+    # Second CLI invocation reports already completed and changes nothing.
+    marker_before = config.layout.gateway_work_upgrade_path.read_text(encoding="utf-8")
+    run2 = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "assistant_cli.py"),
+            "upgrade",
+            "gateway-work",
+            "--config",
+            str(config.config_path),
+            "--skip-nats",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run2.returncode == 0, run2.stderr + run2.stdout
+    assert "already completed" in run2.stdout
+    assert config.layout.gateway_work_upgrade_path.read_text(encoding="utf-8") == marker_before
+    del monkeypatch

@@ -1610,6 +1610,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Proceed even if the 0.9 signing/verify keys are missing (clears unverifiable contexts and reports them to administrators)",
     )
+    gateway_work = upgrade_commands.add_parser(
+        "gateway-work",
+        help="Convert agent-side chat fields and legacy attachments, backfill gateway edges, and set aside old queued gateway work (one-time)",
+    )
+    gateway_work.add_argument("--config", required=True, help="Path to instance_config.yaml")
+    gateway_work.add_argument(
+        "--skip-nats",
+        action="store_true",
+        help="Only upgrade local databases and trust files without inspecting the legacy NATS work stream",
+    )
 
     migrate_config = subparsers.add_parser(
         "migrate-config",
@@ -2682,6 +2692,45 @@ def _upgrade_authority_tokens(args: argparse.Namespace) -> None:
             "Remove these obsolete signing-key variables from team.env or Docker secrets before the next restart: "
             + ", ".join(result.removed_keys_still_set)
         )
+
+
+def _upgrade_gateway_work(args: argparse.Namespace) -> None:
+    """``upgrade gateway-work`` (``instance_upgrades.gateway_work``).
+
+    Runs once at the first start of step 6a after ``installation-authority`` is ready and
+    ``upgrade authority-tokens`` has succeeded. Converts stored agent-side chat fields to
+    opaque ``delivery_ref`` values, converts legacy local attachment refs to ``UA1_BLOBS``
+    refs, backfills missing gateway edges in ``expected-hosts.json``, sets aside old queued
+    gateway<->agent messages from ``<prefix>_WORK`` into ``UA1_DLQ_<team>`` with reason
+    ``upgrade_old_format``, and deletes the obsolete ``lead_<team>`` consumer.
+    """
+
+    from instance_upgrades.gateway_work import (
+        DeadLetterRoomInsufficientError,
+        upgrade_gateway_work,
+    )
+
+    config = GatewayInstanceConfig.load_for_process(args.config)
+    try:
+        result = upgrade_gateway_work(
+            config,
+            check_nats=not bool(getattr(args, "skip_nats", False)),
+        )
+    except (DeadLetterRoomInsufficientError, ValueError, RuntimeError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if result.already_done:
+        print("Step 6a gateway-work upgrade was already completed for this team.")
+        return
+    if not result.had_legacy_data:
+        print("No legacy agent-side chat fields, local attachment refs, or old queued gateway work found; marked upgrade complete.")
+        return
+    counts = result.counts
+    print(
+        f"Converted {counts.chat_contexts_converted} chat context(s), cleared {counts.pinned_memory_rows_cleared} pinned memory row(s), "
+        f"backfilled {counts.scheduled_targets_backfilled} scheduled target(s) and {counts.expected_hosts_backfilled} gateway host edge(s), "
+        f"converted {counts.attachments_converted} legacy attachment ref(s), removed {counts.deferred_messages_removed} obsolete deferred message(s), "
+        f"set aside {counts.queued_messages_set_aside} old queued message(s), and deleted {counts.obsolete_consumers_deleted} obsolete consumer(s)."
+    )
 
 
 def _upgrade_adapter_host_files(args: argparse.Namespace) -> None:
@@ -5684,6 +5733,8 @@ def main() -> None:
     if args.command == "upgrade":
         if args.upgrade_command == "authority-tokens":
             _upgrade_authority_tokens(args)
+        elif args.upgrade_command == "gateway-work":
+            _upgrade_gateway_work(args)
         else:
             _upgrade_adapter_host_files(args)
         return

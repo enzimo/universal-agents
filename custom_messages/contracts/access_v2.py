@@ -1484,6 +1484,7 @@ class AccessNoticeKind(StrEnum):
     SAVED_OUTPUT_RETENTION = "saved_output_retention"  # saved tool outputs will start being deleted after the grace period (custom_agents.output_retention)
     STORAGE_USAGE = "storage_usage"  # the data the team stores for you passed another step (assistant_gateway.storage_usage)
     AUTHORITY_TOKEN_UPGRADE = "authority_token_upgrade"  # stored contexts or permits that could not be converted at the 0.10 first start (instance_upgrades.authority_tokens)
+    GATEWAY_WORK_UPGRADE = "gateway_work_upgrade"  # stored chat fields, legacy attachments, or old queued gateway work handled at the step 6a first start (instance_upgrades.gateway_work)
     CREDENTIAL_EXPIRED = "credential_expired"  # a temporary credential expired and its account or gate link was revoked (secure_tool_broker.janitor)
     CREDENTIAL_CAPTURED = "credential_captured"  # an agent captured a temporary credential from a task file (secure_tool_broker.credential_capture)
 

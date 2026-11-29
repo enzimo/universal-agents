@@ -159,6 +159,8 @@ ADAPTER_HOST_FILES_WITHOUT_RECORDS_FILENAME = "adapter-host-files.without-record
 PROTOCOL1_IDS_CHECK_FILENAME = "protocol1-ids.json"
 AUTHORITY_TOKENS_UPGRADE_FILENAME = "authority-tokens.json"
 AUTHORITY_TOKENS_PENDING_REPORT_FILENAME = "authority-tokens-pending-report.json"
+GATEWAY_WORK_UPGRADE_FILENAME = "gateway-work.json"
+GATEWAY_WORK_PENDING_REPORT_FILENAME = "gateway-work-pending-report.json"
 # /upgrade: team exports the supervisor wrote, and the requests it reads
 # (team_transfer.export_requests).
 EXPORTS_DIRNAME = "exports"
@@ -836,6 +838,24 @@ class InstanceLayout:
         notice is stored)."""
 
         return self.state_dir / UPGRADES_DIRNAME / AUTHORITY_TOKENS_PENDING_REPORT_FILENAME
+
+    @property
+    def gateway_work_upgrade_path(self) -> Path:
+        """The record that the one-time step 6a gateway-work upgrade finished at the first start.
+
+        Written by ``instance_upgrades.gateway_work`` once agent-side chat fields, legacy local
+        attachment rows, expected-host edges, and old queued gateway<->agent messages in
+        ``<prefix>_WORK`` have been handled (or immediately on a fresh install). Under ``state/``,
+        so no agent tool or sandboxed code can reach it."""
+
+        return self.state_dir / UPGRADES_DIRNAME / GATEWAY_WORK_UPGRADE_FILENAME
+
+    @property
+    def gateway_work_pending_report_path(self) -> Path:
+        """Durable list of step 6a upgrade items requiring an administrator Access Inbox notice,
+        written atomically before committing so a crash or notice-store error never loses the report."""
+
+        return self.state_dir / UPGRADES_DIRNAME / GATEWAY_WORK_PENDING_REPORT_FILENAME
 
     @property
     def storage_levels_path(self) -> Path:
