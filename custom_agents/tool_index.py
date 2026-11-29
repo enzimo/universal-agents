@@ -200,15 +200,20 @@ def described(name: str, tool: Any, catalog: Any, *, scripts: bool) -> dict[str,
 
 
 class ToolIndexHook(HookProvider):
-    """Before every model call, keep the index in the Strands agent's system prompt equal to what it holds."""
+    """Before every model call, keep the index in the Strands agent's system prompt equal to what it holds.
+
+    Replaces only its own previously injected block in the current system prompt
+    so blocks added by other hooks or plugins (such as AgentSkills'
+    ``<available_skills>`` menu) stay intact across invocations and index updates.
+    """
 
     name = "tool_index"
 
-    def __init__(self, agent: Any, parts: Any, base_prompt: str) -> None:
+    def __init__(self, agent: Any, parts: Any) -> None:
         self.agent = agent
         self.parts = parts
-        self.base_prompt = base_prompt
         self._text: str | None = None
+        self._injected: str = ""
 
     def register_hooks(self, registry: HookRegistry, **_: Any) -> None:
         registry.add_callback(BeforeModelCallEvent, self.before_model_call, order=TOOL_INDEX_HOOK_ORDER)
@@ -216,10 +221,10 @@ class ToolIndexHook(HookProvider):
     def before_model_call(self, event: BeforeModelCallEvent) -> None:
         try:
             text = self.current_text()
-            if text == self._text:
+            if self._is_current(event.agent, text):
                 return
+            self._apply(event.agent, text)
             self._text = text
-            event.agent.system_prompt = f"{self.base_prompt}\n\n{text}" if text else self.base_prompt
             logger.info(
                 "The agent's tool index changed. event=tool_index_applied agent_id=%s lines=%d",
                 getattr(self.agent, "id", None),
@@ -230,6 +235,48 @@ class ToolIndexHook(HookProvider):
                 "Could not update the agent's tool index. event=tool_index_failed agent_id=%s",
                 getattr(self.agent, "id", None),
             )
+
+    def _is_current(self, strands_agent: Any, text: str) -> bool:
+        if text != self._text:
+            return False
+        if not text:
+            return True
+        content = getattr(strands_agent, "system_prompt_content", None)
+        if isinstance(content, list):
+            return {"text": self._injected} in content
+        current = str(getattr(strands_agent, "system_prompt", None) or "")
+        return bool(self._injected and self._injected in current)
+
+    def _apply(self, strands_agent: Any, text: str) -> None:
+        content = getattr(strands_agent, "system_prompt_content", None)
+        if isinstance(content, list):
+            blocks = list(content)
+            if self._injected:
+                previous = {"text": self._injected}
+                if previous in blocks:
+                    blocks.remove(previous)
+            if text:
+                blocks.append({"text": text})
+                self._injected = text
+            else:
+                self._injected = ""
+            strands_agent.system_prompt = blocks
+            return
+
+        current = str(getattr(strands_agent, "system_prompt", None) or "")
+        if self._injected and self._injected in current:
+            had_prefix_gap = self._injected.startswith("\n\n")
+            at_start = current.startswith(self._injected)
+            current = current.replace(self._injected, "", 1)
+            if at_start and not had_prefix_gap and current.startswith("\n\n"):
+                current = current[2:]
+        if text:
+            block = f"\n\n{text}" if current else text
+            strands_agent.system_prompt = f"{current}{block}"
+            self._injected = block
+        else:
+            strands_agent.system_prompt = current
+            self._injected = ""
 
     def current_text(self) -> str:
         from custom_agents.access_runtime import runtime_access

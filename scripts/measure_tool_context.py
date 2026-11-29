@@ -187,23 +187,24 @@ def main() -> int:
     logging.disable(logging.CRITICAL)
     prompts = measure_prompts()
     prompt_by_role = {row.role: row for row in prompts}
-    print("System prompts (base + definition + backstory + bundled skills XML):")
+    print("Base system prompts (base + definition + backstory + bundled skills XML, before tool index / loadable list):")
     print(f"{'role':<10} {'agent_type':<26} {'chars':>7} {'tokens':>7} {'skills_tok':>10}")
     for prow in prompts:
         print(
             f"{prow.role:<10} {prow.agent_type:<26} {prow.chars:>7} {prow.tokens:>7} {prow.skills_xml_tokens:>10}"
         )
     print()
-    print("Tool definitions + index/loadable text + system prompt:")
+    print("First-request breakdown (base prompt, as-sent system prompt with index/loadable, and tool definitions):")
     print(
-        f"{'role':<10} {'presentation':<18} {'prompt':>7} {'shown':>5} {'tools':>7} "
+        f"{'role':<10} {'presentation':<18} {'base_sys':>8} {'sys_sent':>8} {'shown':>5} {'tools':>7} "
         f"{'indexed':>7} {'index':>6} {'loadable':>8} {'tool_tot':>8} {'req_tot':>8}"
     )
     for row in measure():
         prompt_tokens = prompt_by_role[row.role].tokens
-        req_total = prompt_tokens + row.shown_tokens + row.index_tokens + row.loadable_tokens
+        sys_sent = prompt_tokens + row.index_tokens + row.loadable_tokens
+        req_total = sys_sent + row.shown_tokens
         print(
-            f"{row.role:<10} {row.presentation:<18} {prompt_tokens:>7} {row.shown:>5} {row.shown_tokens:>7} "
+            f"{row.role:<10} {row.presentation:<18} {prompt_tokens:>8} {sys_sent:>8} {row.shown:>5} {row.shown_tokens:>7} "
             f"{row.indexed:>7} {row.index_tokens:>6} {row.loadable_tokens:>8} {row.total_tokens:>8} {req_total:>8}"
         )
     return 0

@@ -61,7 +61,7 @@ from strands.hooks import (
 from strands.tools.structured_output.structured_output_tool import StructuredOutputTool
 
 from custom_agents.runtime_guardrails import STRUCTURED_OUTPUT_TOOL_NAMES
-from custom_agents.tool_loading import group_functions, offered
+from custom_agents.tool_loading import CALL_TOOL_PLUGIN_TOOLS, group_callable_functions, offered
 from custom_agents.tool_presentation import CALL_TOOL_NAME, index_enabled, scripts_enabled, withheld_functions
 from custom_agents.tool_signatures import append_signature_hint_on_error
 from custom_agents.tool_use_unwrap import checked_target_name, resolve_tool_use
@@ -73,8 +73,6 @@ logger = logging.getLogger(__name__)
 CALL_TOOL_EXCLUDED_FUNCTIONS = frozenset({CALL_TOOL_NAME, "use_tools"})
 # Tool-loading helpers forwarded directly when a model wraps them in call_tool.
 CALL_TOOL_TOOL_LOADING_FORWARDED = frozenset({"describe_tools", "find_tools"})
-# Catalog tools owned by Strands plugins rather than providers; always called directly, never through call_tool.
-CALL_TOOL_PLUGIN_TOOLS = frozenset({"fn:skills"})
 # Strictly before Strands' HookOrder.SDK_FIRST (-100), OnRequestToolHook (-10), steering (0), and AccessDecisionHook (+inf).
 CALL_TOOL_HOOK_ORDER = -200.0
 
@@ -409,10 +407,7 @@ class CallToolHook(HookProvider):
             )
             event.cancel_tool = f"{target} is a plugin tool group; call its tool directly, not through call_tool."
             return None
-        candidates = sorted(
-            (group_functions(self.agent, catalog, target) & set(catalog.functions))
-            - withheld_functions(self.agent, catalog)
-        )
+        candidates = group_callable_functions(self.agent, catalog, target)
         if not candidates:
             logger.info(
                 "call_tool received a group id with no callable functions. "

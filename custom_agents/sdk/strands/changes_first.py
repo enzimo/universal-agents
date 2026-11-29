@@ -49,7 +49,7 @@ from strands.types._events import ToolInterruptEvent, ToolResultEvent, TypedEven
 from strands.types.tools import ToolResult, ToolUse
 from typing_extensions import override
 
-from custom_agents.tool_use_unwrap import resolve_tool_use
+from custom_agents.tool_use_unwrap import NameResolver, resolve_tool_use
 from custom_messages.enums import ChangeRecordKind
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -70,9 +70,15 @@ RecordKindOf = Callable[[str, Mapping[str, Any]], ChangeRecordKind | None]
 class ChangesFirstToolExecutor(ConcurrentToolExecutor):
     """Record changes first, one at a time; the rest of the step is skipped once one fails."""
 
-    def __init__(self, record_kind_of: RecordKindOf) -> None:
+    def __init__(
+        self,
+        record_kind_of: RecordKindOf,
+        *,
+        resolve_name: NameResolver | None = None,
+    ) -> None:
         super().__init__()
         self._record_kind_of = record_kind_of
+        self._resolve_name = resolve_name
 
     def _split(self, tool_uses: list[ToolUse]) -> tuple[list[ToolUse], list[ToolUse]]:
         """The step's record changes and its other calls, each in the model's order."""
@@ -80,7 +86,7 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
         changes: list[ToolUse] = []
         others: list[ToolUse] = []
         for tool_use in tool_uses:
-            resolved = resolve_tool_use(tool_use)
+            resolved = resolve_tool_use(tool_use, resolve_name=self._resolve_name)
             # A valid name decides, even when call_tool's inputs are unusable: such a record change is refused
             # (CallToolHook cancels it) and must stop the step like a direct call with unreadable arguments.
             kind = self._record_kind_of(resolved.name, resolved.inputs or {}) if resolved.name else None
@@ -107,7 +113,14 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
                 paused = paused or isinstance(event, ToolInterruptEvent)
                 yield event
             if paused or not _succeeded(tool_results, tool_use):
-                for skipped in _skip(agent, tool_use, paused, changes[index + 1 :] + others, tool_results):
+                for skipped in _skip(
+                    agent,
+                    tool_use,
+                    paused,
+                    changes[index + 1 :] + others,
+                    tool_results,
+                    resolve_name=self._resolve_name,
+                ):
                     yield skipped
                 others = []  # skipped above
                 break
@@ -117,13 +130,19 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
         _keep_call_order(tool_results, first_result, tool_uses)
 
 
-def _display_name(tool_use: ToolUse) -> str:
-    resolved = resolve_tool_use(tool_use)
+def _display_name(tool_use: ToolUse, *, resolve_name: NameResolver | None = None) -> str:
+    resolved = resolve_tool_use(tool_use, resolve_name=resolve_name)
     return resolved.name or str(tool_use.get("name") or "")
 
 
 def _skip(
-    agent: "Agent", failed: ToolUse, paused: bool, skipped: list[ToolUse], tool_results: list[ToolResult]
+    agent: "Agent",
+    failed: ToolUse,
+    paused: bool,
+    skipped: list[ToolUse],
+    tool_results: list[ToolResult],
+    *,
+    resolve_name: NameResolver | None = None,
 ) -> list[ToolResultEvent]:
     """Give each skipped call its "not run" result, and log why the step stopped."""
 
@@ -137,10 +156,10 @@ def _skip(
             "A change in a model step did not go through; skipped the step's later calls. "
             "event=changes_first_step_stopped agent=%s tool=%s tool_use_id=%s outcome=%s skipped=%s",
             getattr(agent, "name", ""),
-            _display_name(failed),
+            _display_name(failed, resolve_name=resolve_name),
             failed["toolUseId"],
             "paused" if paused else "failed",
-            ",".join(_display_name(tool_use) for tool_use in skipped),
+            ",".join(_display_name(tool_use, resolve_name=resolve_name) for tool_use in skipped),
         )
     return events
 

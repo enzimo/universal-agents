@@ -268,7 +268,7 @@ def prompt_after_call(agent, registry, hook) -> str:
 
     strands = SimpleNamespace(tool_registry=registry, system_prompt="BASE")
     next_model_call(hook, registry)
-    ToolIndexHook(agent, main_parts(agent), "BASE").before_model_call(SimpleNamespace(agent=strands))
+    ToolIndexHook(agent, main_parts(agent)).before_model_call(SimpleNamespace(agent=strands))
     return strands.system_prompt
 
 
@@ -370,16 +370,17 @@ def test_with_full_definitions_nothing_changes(storage, tmp_path) -> None:
 
     assert "knowledge_search" in shown and "memory" in shown
     assert "call_tool" not in shown, "call_tool is withheld in full_definitions mode"
+    assert "describe_tools" not in shown, "describe_tools is withheld in full_definitions mode"
     assert "objectives" not in shown, "the catalog's on_request groups still wait"
 
-    # C11: find_tools and describe_tools leave out functions this setting withholds.
+    # C11 + F9: find_tools and describe_tools leave out functions this setting withholds.
     found = json.loads(tool_loading.find_tools(query="find_tools"))["tools"]
     [loading_group] = [item for item in found if item["tool_id"] == "fn:tool_loading"]
     assert loading_group["in_your_tool_list"] is True
-    assert loading_group["functions"] == ["describe_tools", "find_tools", "use_tools"]
+    assert loading_group["functions"] == ["find_tools", "use_tools"]
 
-    described = json.loads(tool_loading.describe_tools(names=["call_tool", "run_tool_script"]))["tools"]
-    assert [entry["name"] for entry in described] == ["call_tool", "run_tool_script"]
+    described = json.loads(tool_loading.describe_tools(names=["call_tool", "describe_tools", "run_tool_script"]))["tools"]
+    assert [entry["name"] for entry in described] == ["call_tool", "describe_tools", "run_tool_script"]
     for entry in described:
         assert entry["error"] == tool_loading.WITHHELD_FUNCTION_ERROR
         assert "you_hold_it" not in entry and "signature" not in entry
@@ -418,3 +419,69 @@ def test_a_call_by_name_gets_a_standard_function_the_definition_does_not_list(st
     OnRequestToolHook(lead, main_parts(lead)).before_tool_call(event)
 
     assert tool_name(event.selected_tool) == "get_self_status"
+
+
+def test_tool_index_hook_preserves_real_skills_menu_on_first_call_and_index_changes(monkeypatch) -> None:
+    """F1: ToolIndexHook replaces only its own block so AgentSkills' <available_skills> stays intact."""
+
+    from strands import Agent, Skill
+
+    from custom_agents.sdk.strands.skills import PromptBoundedAgentSkills
+    from custom_agents.strands_parts import StrandsParts
+    from custom_agents.tool_loading import LoadedTools
+    from tests.test_call_tool import ScriptedStepsModel
+
+    seen_prompts: list[str] = []
+
+    class RecordingModel(ScriptedStepsModel):
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            seen_prompts.append(str(system_prompt or ""))
+            async for event in super().stream(messages, tool_specs=tool_specs, system_prompt=system_prompt, **kwargs):
+                yield event
+
+    monkeypatch.setattr("custom_agents.access_runtime.runtime_access", lambda _a: SimpleNamespace(catalog=CATALOG))
+    sync = SimpleNamespace(held_functions=frozenset({"knowledge_search"}))
+    parts = StrandsParts(agent=None, loaded=LoadedTools(), sync=sync)
+    runtime_agent = SimpleNamespace(
+        id="agent-f1",
+        named_agent_type="",
+        default_tools=(),
+        tools=(),
+        tool_filter={"tool_presentation": TOOL_PRESENTATION_INDEX},
+    )
+    plugin = PromptBoundedAgentSkills(
+        skills=[Skill(name="team-settings-and-channels", description="Settings skill.", instructions="Stage settings.")]
+    )
+    model = RecordingModel([])
+    strands_agent = Agent(
+        system_prompt="BASE PROMPT",
+        model=model,
+        callback_handler=None,
+        hooks=[ToolIndexHook(runtime_agent, parts)],
+        plugins=[plugin],
+    )
+
+    # 1. First invocation: both skills menu and initial tool index are sent.
+    strands_agent("first")
+    # 2. Second invocation with unchanged index: both stay, with no duplicates.
+    strands_agent("second")
+    # 3. Third invocation after held tools change: skills menu stays, old index replaced by new.
+    sync.held_functions = frozenset({"calculator"})
+    strands_agent("third")
+    # 4. Fourth invocation with no indexed tools left: index removed, skills menu still intact.
+    sync.held_functions = frozenset()
+    strands_agent("fourth")
+
+    assert len(seen_prompts) == 4
+    for index, prompt in enumerate(seen_prompts, 1):
+        assert prompt.startswith("BASE PROMPT"), f"call {index} lost base prompt"
+        assert prompt.count("<available_skills>") == 1, f"call {index} missing or duplicated skills menu"
+        assert "<name>team-settings-and-channels</name>" in prompt, f"call {index} missing skill entry"
+
+    assert seen_prompts[0].count("Your other tools:") == 1
+    assert "- knowledge_search(" in seen_prompts[0]
+    assert seen_prompts[1].count("Your other tools:") == 1
+    assert "- knowledge_search(" in seen_prompts[1]
+    assert seen_prompts[2].count("Your other tools:") == 1
+    assert "- calculator(" in seen_prompts[2] and "- knowledge_search(" not in seen_prompts[2]
+    assert "Your other tools:" not in seen_prompts[3]

@@ -50,8 +50,16 @@ async def run_tool_script(code: str, tool_context: ToolContext) -> dict[str, Any
         agent = get_agent_ref()
         if agent is None:
             return _result("error", {"error": "No agent is running this tool."})
+        parent_tool_use_id = str((getattr(tool_context, "tool_use", None) or {}).get("toolUseId") or "")
         try:
-            run = await run_script(agent, tool_context.agent, tool_context.invocation_state, code, tool_stop=tool_stop)
+            run = await run_script(
+                agent,
+                tool_context.agent,
+                tool_context.invocation_state,
+                code,
+                tool_stop=tool_stop,
+                parent_tool_use_id=parent_tool_use_id,
+            )
         except ScriptRefused as exc:
             return _result("error", {"error": str(exc)})
         payload = run.payload()

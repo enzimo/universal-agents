@@ -746,23 +746,22 @@ class ToolCatalog:
             source=ClassificationSource.TRUSTED if level else ClassificationSource.UNREVIEWED,
         )
 
-    def record_kind(self, function: str, arguments: Mapping[str, Any] | None = None) -> ChangeRecordKind | None:
-        """The kind of record a function call changes, when its changes run first in a model step.
+    def single_function_group_target(self, target: str, *, exclude_groups: frozenset[str] = frozenset({"fn:skills"})) -> str:
+        """Resolve a catalog tool group id with exactly one offered function to that function; otherwise return ``target``."""
 
-        Also resolves a single-function catalog tool group id (for example
-        ``fn:changes`` -> ``apply_change``) because ``call_tool`` unwraps
-        single-function group ids to their function before execution.
-        """
+        if ":" not in target or target not in self.tools or target.startswith("mcp:") or target in exclude_groups:
+            return target
+        candidates = [
+            name
+            for name, item in self.functions.items()
+            if item.tool_id == target and name not in self.not_offered
+        ]
+        return candidates[0] if len(candidates) == 1 else target
+
+    def record_kind(self, function: str, arguments: Mapping[str, Any] | None = None) -> ChangeRecordKind | None:
+        """The kind of record a function call changes, when its changes run first in a model step."""
 
         binding = self.functions.get(function)
-        if binding is None and function in self.tools:
-            candidates = [
-                name
-                for name, item in self.functions.items()
-                if item.tool_id == function and name not in self.not_offered
-            ]
-            if len(candidates) == 1:
-                binding = self.functions[candidates[0]]
         if binding is None:
             return None
         if binding.argument is None:

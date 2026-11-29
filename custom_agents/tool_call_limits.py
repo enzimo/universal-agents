@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from custom_agents.tool_use_unwrap import (
     CALL_TOOL_NAME,
+    NameResolver,
     StreamingToolUseUnwrapper,
     UnwrappedToolUse,
     unwrap_tool_use,
@@ -38,7 +39,12 @@ def format_tool_count_summary(tool_sequence: List[str]) -> str:
     )
 
 
-def collect_recent_strands_tool_transcript(strands_agent: Any, *, max_blocks: int = 8) -> List[Dict[str, Any]]:
+def collect_recent_strands_tool_transcript(
+    strands_agent: Any,
+    *,
+    max_blocks: int = 8,
+    resolve_name: Optional[NameResolver] = None,
+) -> List[Dict[str, Any]]:
     messages = getattr(strands_agent, "messages", None)
     if not messages:
         return []
@@ -54,7 +60,7 @@ def collect_recent_strands_tool_transcript(strands_agent: Any, *, max_blocks: in
                 continue
             if "toolUse" in content_block and isinstance(content_block["toolUse"], dict):
                 tool_use = content_block["toolUse"]
-                unwrapped = unwrap_tool_use(tool_use)
+                unwrapped = unwrap_tool_use(tool_use, resolve_name=resolve_name)
                 tool_name = unwrapped.name or tool_use.get("name")
                 tool_input = unwrapped.inputs if unwrapped.unwrapped and unwrapped.inputs is not None else tool_use.get("input")
                 input_keys = sorted(str(key) for key in tool_input.keys()) if isinstance(tool_input, dict) else None
@@ -127,6 +133,7 @@ class ToolCallLimitCallbackHandler:
         delegate: Optional[Callable[..., None]] = None,
         raise_on_exceeded: bool = True,
         cancel_callback: Optional[Callable[[], None]] = None,
+        resolve_name: Optional[NameResolver] = None,
     ) -> None:
         self.max_tool_calls = max_tool_calls
         self.delegate = delegate
@@ -137,7 +144,8 @@ class ToolCallLimitCallbackHandler:
         self._tool_index_by_key: Dict[str, int] = {}
         self._limit_checked: set[str] = set()  # tool keys whose limit check ran (once per call)
         self._limit_error_key: Optional[str] = None
-        self._unwrapper = StreamingToolUseUnwrapper()
+        self._resolve_name = resolve_name
+        self._unwrapper = StreamingToolUseUnwrapper(resolve_name=resolve_name)
         self.limit_error: Optional[ToolCallLimitExceeded] = None
 
     @staticmethod

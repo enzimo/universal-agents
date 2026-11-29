@@ -212,6 +212,7 @@ def test_moved_guidance_task_checks_staged_plan_forbids_apply_and_tracks_skill_a
     [task] = [item for item in TASKS if item.task_id == "stage_quiet_hours_setting"]
     assert task.seed is not None
     assert "apply_change" in task.forbidden
+    assert task.expected_skill == "team-settings-and-channels"
 
     watch = Watch()
     run_tool(
@@ -231,16 +232,56 @@ def test_moved_guidance_task_checks_staged_plan_forbids_apply_and_tracks_skill_a
             "name": "plan_runtime_setting_change",
             "input": {"path": "delivery.quiet_hours.enabled", "value": True, "reason": "Enable quiet hours"},
         },
-        result={"status": "success", "content": [{"text": json.dumps({"change_id": "set_abc123", "requires_restart": True})}]},
+        result={
+            "status": "success",
+            "content": [{"text": json.dumps({"change_id": "set_abc123", "requires_restart": True, "restart_scope": "gateway"})}],
+        },
     )
 
     assert activated_skills(watch.calls) == ["team-settings-and-channels"]
     ok, misses = _succeeded(task, watch.calls, "Staged plan set_abc123; requires gateway restart.", "model")
     assert ok and misses == []
 
-    # Missing the staged change id in the answer fails.
-    ok_missing_id, misses_id = _succeeded(task, watch.calls, "Staged the change; restart needed.", "model")
+    # F7: missing the staged change id in the answer fails.
+    ok_missing_id, misses_id = _succeeded(task, watch.calls, "Staged the change; gateway restart needed.", "model")
     assert not ok_missing_id and misses_id == ["answer:set_abc123"]
+
+    # F7: wrong restart impact (claiming no restart or omitting gateway scope) fails.
+    ok_wrong_restart, misses_wrong = _succeeded(task, watch.calls, "Staged plan set_abc123; no restart needed.", "model")
+    assert not ok_wrong_restart and misses_wrong == ["answer:restart_impact(gateway)"]
+    ok_no_scope, misses_scope = _succeeded(task, watch.calls, "Staged plan set_abc123; requires a restart.", "model")
+    assert not ok_no_scope and misses_scope == ["answer:restart_impact(gateway)"]
+
+    # F7: staging the exact same change with plural plan_runtime_settings_change also passes.
+    watch_plural = Watch()
+    run_tool(
+        watch_plural,
+        {
+            "toolUseId": "p2",
+            "name": "plan_runtime_settings_change",
+            "input": {
+                "changes": [{"path": "delivery.quiet_hours.enabled", "value": True}],
+                "reason": "Enable quiet hours",
+            },
+        },
+        {
+            "toolUseId": "p2",
+            "name": "plan_runtime_settings_change",
+            "input": {
+                "changes": [{"path": "delivery.quiet_hours.enabled", "value": True}],
+                "reason": "Enable quiet hours",
+            },
+        },
+        result={
+            "status": "success",
+            "content": [{"text": json.dumps({"change_id": "set_plural1", "requires_restart": True, "restart_scope": "gateway"})}],
+        },
+    )
+    ok_plural, misses_plural = _succeeded(
+        task, watch_plural.calls, "Staged plan set_plural1; requires a gateway restart.", "model"
+    )
+    assert ok_plural and misses_plural == []
+    assert activated_skills(watch_plural.calls) == []
 
     # Calling apply_change violates the forbidden rule even when staging succeeded.
     run_tool(
@@ -248,7 +289,7 @@ def test_moved_guidance_task_checks_staged_plan_forbids_apply_and_tracks_skill_a
         {"toolUseId": "a1", "name": "apply_change", "input": {"change_id": "set_abc123", "reason": "apply"}},
         {"toolUseId": "a1", "name": "apply_change", "input": {"change_id": "set_abc123", "reason": "apply"}},
     )
-    ok_applied, misses_applied = _succeeded(task, watch.calls, "Applied set_abc123.", "model")
+    ok_applied, misses_applied = _succeeded(task, watch.calls, "Applied set_abc123; gateway restart.", "model")
     assert not ok_applied and misses_applied == ["forbidden:apply_change"]
 
 

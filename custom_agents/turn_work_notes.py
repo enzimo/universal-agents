@@ -43,7 +43,7 @@ import json
 from typing import Any, Iterable, Mapping, Optional
 
 from custom_agents.structured_llm_messages import is_worker_result_escalation
-from custom_agents.tool_use_unwrap import unwrap_tool_use
+from custom_agents.tool_use_unwrap import NameResolver, unwrap_tool_use
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery
 from custom_messages.enums import MessageMetaType
@@ -102,7 +102,10 @@ def _walk_blocks(value: Any) -> Iterable[Mapping[str, Any]]:
 
 
 def tool_calls_from_messages(
-    messages: Iterable[Any], *, exclude_tool_names: Iterable[str] = ()
+    messages: Iterable[Any],
+    *,
+    exclude_tool_names: Iterable[str] = (),
+    resolve_name: Optional[NameResolver] = None,
 ) -> list[dict[str, Any]]:
     """The tools a turn called, in order: name, input preview and result status.
 
@@ -117,7 +120,7 @@ def tool_calls_from_messages(
     for block in _walk_blocks(list(messages)):
         tool_use = block.get("toolUse")
         if isinstance(tool_use, Mapping):
-            call = _tool_call(tool_use, excluded)
+            call = _tool_call(tool_use, excluded, resolve_name=resolve_name)
             if call is not None:
                 calls.append(call)
                 if tool_use.get("toolUseId"):
@@ -127,8 +130,13 @@ def tool_calls_from_messages(
     return calls
 
 
-def _tool_call(tool_use: Mapping[str, Any], excluded: set[str]) -> Optional[dict[str, Any]]:
-    unwrapped = unwrap_tool_use(tool_use)
+def _tool_call(
+    tool_use: Mapping[str, Any],
+    excluded: set[str],
+    *,
+    resolve_name: Optional[NameResolver] = None,
+) -> Optional[dict[str, Any]]:
+    unwrapped = unwrap_tool_use(tool_use, resolve_name=resolve_name)
     if unwrapped.unwrapped and unwrapped.name:
         name = unwrapped.name
         tool_input = unwrapped.inputs

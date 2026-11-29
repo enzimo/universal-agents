@@ -335,3 +335,54 @@ def test_a_skill_on_disk_declares_ua_tools_in_its_frontmatter_metadata(tmp_path:
     loaded = Skill.from_file(folder / "SKILL.md")
 
     assert declared_skill_tool_ids(loaded.metadata) == [OBJECTIVES, HEARTBEAT]
+
+
+@pytest.mark.parametrize("presentation", [TOOL_PRESENTATION_INDEX_AND_SCRIPTS, "full_definitions"])
+def test_f13_opening_real_bundled_guidance_skills_on_real_agents_matches_held_access(
+    storage, tmp_path: Path, presentation: str
+) -> None:
+    """F13: activate all four bundled guidance skills on real agents and verify their ua-tools reports."""
+
+    from custom_agents.strands_team import (
+        PUBLISHING_AND_USER_GUIDES_SKILL_DIR,
+        SCHEDULED_SPECIALIST_COVERAGE_SKILL_DIR,
+        TEAM_CAPABILITIES_AND_INTEGRATIONS_SKILL_DIR,
+        TEAM_SETTINGS_AND_CHANNELS_SKILL_DIR,
+    )
+
+    lead = lead_agent(storage, tmp_path)
+    lead.tool_filter = {"tool_presentation": presentation}
+    model_view(lead)
+
+    settings_result = activate(Skill.from_file(TEAM_SETTINGS_AND_CHANNELS_SKILL_DIR / "SKILL.md"))
+    assert "# Team Settings And Channels" in settings_result
+    if presentation == TOOL_PRESENTATION_INDEX_AND_SCRIPTS:
+        assert "In your tool index, nothing to load: fn:runtime_settings, fn:runtime_control, fn:model_lookup." in settings_result
+    else:
+        assert "Loaded for this task: fn:runtime_settings." in settings_result
+
+    caps_result = activate(Skill.from_file(TEAM_CAPABILITIES_AND_INTEGRATIONS_SKILL_DIR / "SKILL.md"))
+    assert "# Team Capabilities And Integrations" in caps_result
+    if presentation == TOOL_PRESENTATION_INDEX_AND_SCRIPTS:
+        assert "In your tool index, nothing to load: fn:capabilities, fn:team_skill_plans, fn:tool_setup." in caps_result
+    else:
+        assert "Loaded for this task: fn:capabilities, fn:team_skill_plans." in caps_result
+
+    # TeamArchitect does not hold fn:schedules or fn:publishing by standard grant: both report Not available,
+    # and the skill prose accurately states they require access rather than claiming they are made available.
+    sched_result = activate(Skill.from_file(SCHEDULED_SPECIALIST_COVERAGE_SKILL_DIR / "SKILL.md"))
+    assert "# Scheduled Specialist Coverage" in sched_result
+    assert "is made available when you activate this" not in sched_result
+    assert "- Not available to you: fn:schedules." in sched_result
+
+    pub_lead_result = activate(Skill.from_file(PUBLISHING_AND_USER_GUIDES_SKILL_DIR / "SKILL.md"))
+    assert "# Publishing And User Guides" in pub_lead_result
+    assert "is made available when you activate this" not in pub_lead_result
+    assert "- Not available to you: fn:publishing." in pub_lead_result
+
+    worker = worker_agent(storage, tmp_path)
+    worker.tool_filter = {"tool_presentation": presentation}
+    model_view(worker)
+    pub_worker_result = activate(Skill.from_file(PUBLISHING_AND_USER_GUIDES_SKILL_DIR / "SKILL.md"))
+    assert "# Publishing And User Guides" in pub_worker_result
+    assert "- Not available to you: fn:publishing." in pub_worker_result

@@ -182,12 +182,17 @@ def _build_agent(
         CallToolHook(ua_agent),
         *(extra_hooks or []),
     ]
+    from custom_agents.tool_loading import group_target_resolver
+
     inner = Agent(
         model=ScriptedStepsModel(steps),
         tools=[call_tool, *(registry_tools or [])],
         callback_handler=callback_handler,
         hooks=hooks,
-        tool_executor=ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
+        tool_executor=ChangesFirstToolExecutor(
+            builtin_tool_catalog().record_kind,
+            resolve_name=group_target_resolver(ua_agent),
+        ),
     )
     parts.agent = inner
     ua_agent._strands_parts = parts
@@ -1646,3 +1651,135 @@ def test_di3_duplicate_name_key_reports_only_final_function_in_limits_and_update
         }
     )
     assert emitted2 == ["memory"]
+
+
+@needs_cedar
+def test_f3_narrowed_group_id_through_call_tool_runs_changes_first_and_stops_siblings(storage) -> None:
+    """F3: when tool settings narrow fn:memory to one function (memory), ChangesFirstToolExecutor runs it first."""
+
+    lead = _make_ua_agent(
+        storage,
+        agent_type="TeamArchitect",
+        lead=True,
+        mode=TOOL_PRESENTATION_INDEX_AND_SCRIPTS,
+        tool_filter={"tool_blocklist": ["resolve_memory_review_job", "topic_tags"]},
+    )
+    sibling_ran: list[str] = []
+
+    @tool
+    def sibling_read() -> str:
+        """Read-only sibling that must be skipped when the narrowed fn:memory change fails."""
+        sibling_ran.append("ran")
+        return "ok"
+
+    # Put sibling_read BEFORE the failing fn:memory change in the model's step:
+    # changes-first must still run fn:memory (-> memory) first and skip sibling_read.
+    inner, _parts = _build_agent(
+        lead,
+        [
+            [
+                ("s-read", "sibling_read", {}),
+                ("s-mem", CALL_TOOL_NAME, {"name": "fn:memory", "inputs": {"action": "create", "bank": "coremem"}}),
+            ]
+        ],
+        registry_tools=[sibling_read],
+    )
+    asyncio.run(inner.invoke_async("go"))
+
+    [step] = _tool_results_by_step(inner)
+    assert step["s-mem"]["status"] == "error"
+    assert step["s-read"]["status"] == "error" and "Not run:" in _result_text(step["s-read"])
+    assert sibling_ran == []
+
+
+def test_f4_readers_record_real_function_name_for_single_function_and_narrowed_group_ids() -> None:
+    """F4: work notes, limit handler, activity trail, and filtered-result naming store the real function, not the group id."""
+
+    from custom_agents.filtered_tool_result_context import FilteredToolResultConversationManager
+    from custom_agents.tool_loading import group_target_resolver
+
+    # 1. Catalog single-function group id (fn:wait -> wait) without needing an explicit agent resolver.
+    wait_use = {"toolUseId": "w-1", "name": CALL_TOOL_NAME, "input": {"name": "fn:wait", "inputs": {"seconds": 1}}}
+    messages = [{"role": "assistant", "content": [{"toolUse": wait_use}]}]
+    assert [c["tool"] for c in tool_calls_from_messages(messages)] == ["wait"]
+    assert FilteredToolResultConversationManager._tool_name_for(messages, "w-1") == "wait"
+
+    emitted: list[str] = []
+    activity = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted.append(kw["details"]["tool_name"]),
+        task_id="t-f4",
+    )
+    limits = ToolCallLimitCallbackHandler(max_tool_calls=5, delegate=activity)
+    _stream(limits, "w-2", CALL_TOOL_NAME, ['{"name": "fn:wait", ', '"inputs": {"seconds": 1}}'])
+    assert limits.tool_sequence == ["wait"]
+    assert limits.tool_observations[0]["name"] == "wait"
+    assert emitted == ["wait"]
+
+    # 2. Agent-narrowed group id (fn:memory with two functions blocklisted -> memory) via group_target_resolver.
+    narrowed_agent = SimpleNamespace(
+        id="agent-f4",
+        authorization_config={"enabled": True},
+        tools=(),
+        tool_filter={
+            "tool_presentation": TOOL_PRESENTATION_INDEX_AND_SCRIPTS,
+            "tool_blocklist": ["resolve_memory_review_job", "topic_tags"],
+        },
+    )
+    resolve_name = group_target_resolver(narrowed_agent, catalog=CATALOG)
+    mem_use = {"toolUseId": "m-1", "name": CALL_TOOL_NAME, "input": {"name": "fn:memory", "inputs": {"action": "list"}}}
+    mem_messages = [{"role": "assistant", "content": [{"toolUse": mem_use}]}]
+    assert [c["tool"] for c in tool_calls_from_messages(mem_messages, resolve_name=resolve_name)] == ["memory"]
+
+    emitted_mem: list[str] = []
+    activity_mem = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted_mem.append(kw["details"]["tool_name"]),
+        task_id="t-f4-mem",
+        resolve_name=resolve_name,
+    )
+    limits_mem = ToolCallLimitCallbackHandler(
+        max_tool_calls=5, delegate=activity_mem, resolve_name=resolve_name
+    )
+    _stream(limits_mem, "m-2", CALL_TOOL_NAME, ['{"name": "fn:memory", ', '"inputs": {"action": "list"}}'])
+    assert limits_mem.tool_sequence == ["memory"]
+    assert emitted_mem == ["memory"]
+
+
+def test_f5_non_empty_tool_allowlist_keeps_call_tool_and_describe_tools_in_index_setups() -> None:
+    """F5: an operator tool_allowlist without call_tool/describe_tools keeps them in index modes so indexed tools work."""
+
+    from custom_agents.team_config_helpers import filter_agent_tool_names
+    from custom_agents.tool_loading import offered_names
+
+    all_names = {"calculator", "knowledge_search", "call_tool", "describe_tools", "find_tools", "use_tools"}
+    # Index setup + non-empty allowlist: keeps allowed tools plus call_tool and describe_tools.
+    indexed_agent = SimpleNamespace(
+        id="a-allow",
+        tool_filter={
+            "tool_presentation": TOOL_PRESENTATION_INDEX_AND_SCRIPTS,
+            "tool_allowlist": ["calculator"],
+        },
+    )
+    assert offered_names(indexed_agent, all_names) == {"calculator", "call_tool", "describe_tools"}
+    # Empty allowlist still means no tools.
+    empty_agent = SimpleNamespace(
+        id="a-empty",
+        tool_filter={"tool_presentation": TOOL_PRESENTATION_INDEX_AND_SCRIPTS, "tool_allowlist": []},
+    )
+    assert offered_names(empty_agent, all_names) == set()
+    # Explicit tool_blocklist still removes call_tool.
+    blocked_agent = SimpleNamespace(
+        id="a-block",
+        tool_filter={
+            "tool_presentation": TOOL_PRESENTATION_INDEX_AND_SCRIPTS,
+            "tool_allowlist": ["calculator"],
+            "tool_blocklist": ["call_tool"],
+        },
+    )
+    assert offered_names(blocked_agent, all_names) == {"calculator", "describe_tools"}
+    # full_definitions does not add call_tool or describe_tools to an allowlist.
+    full_agent = SimpleNamespace(
+        id="a-full",
+        tool_filter={"tool_presentation": TOOL_PRESENTATION_FULL_DEFINITIONS, "tool_allowlist": ["calculator"]},
+    )
+    assert offered_names(full_agent, all_names) == {"calculator"}
+    assert filter_agent_tool_names(all_names, tool_allowlist=["calculator"], keep_index_tools=False) == {"calculator"}

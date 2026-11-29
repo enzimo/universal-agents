@@ -883,11 +883,19 @@ class FilteredToolResultConversationManager(ConversationManager):
 
     @staticmethod
     def _tool_name_for(messages: list[dict[str, Any]], tool_use_id: str) -> str:
+        from custom_tools.runtime_context import get_agent_ref
+
+        runtime_agent = get_agent_ref()
+        resolve_name = None
+        if runtime_agent is not None:
+            from custom_agents.tool_loading import group_target_resolver
+
+            resolve_name = group_target_resolver(runtime_agent)
         for message in messages:
             for content in message.get("content", []) or []:
                 tool_use = content.get("toolUse") if isinstance(content, dict) else None
                 if isinstance(tool_use, dict) and tool_use.get("toolUseId") == tool_use_id:
-                    unwrapped = unwrap_tool_use(tool_use)
+                    unwrapped = unwrap_tool_use(tool_use, resolve_name=resolve_name)
                     return unwrapped.name or str(tool_use.get("name") or "unknown")
         return "unknown"
 

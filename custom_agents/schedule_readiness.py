@@ -98,6 +98,11 @@ def prospective_worker_config(
     skills = SkillInstallationSettings.from_mapping(
         config.get("skill_installation_config")
     )
+    from runtime_settings.tool_presentation_contract import (
+        DEFAULT_TOOL_PRESENTATION,
+        TOOL_PRESENTATION_FULL_DEFINITIONS,
+    )
+
     config["tools"] = filter_agent_tools(
         config.get("tools", ()),
         authorization_enabled=authorization_enabled(config.get("authorization_config")),
@@ -105,6 +110,8 @@ def prospective_worker_config(
         and skills.enabled,
         tool_allowlist=config.get("tool_allowlist"),
         tool_blocklist=config.get("tool_blocklist"),
+        keep_index_tools=(config.get("tool_presentation") or DEFAULT_TOOL_PRESENTATION)
+        != TOOL_PRESENTATION_FULL_DEFINITIONS,
     )
     return config
 

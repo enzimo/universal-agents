@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 _IN_TOOL_SCRIPT: ContextVar[bool] = ContextVar("ua_tool_script_call", default=False)
+_SCRIPT_PARENT_TOOL_USE_ID: ContextVar[str] = ContextVar("ua_tool_script_parent_tool_use_id", default="")
 
 
 def in_tool_script() -> bool:
@@ -29,15 +30,23 @@ def in_tool_script() -> bool:
     return _IN_TOOL_SCRIPT.get()
 
 
+def script_parent_tool_use_id() -> str:
+    """The outer ``run_tool_script`` toolUseId for the active script call, or empty when none."""
+
+    return _SCRIPT_PARENT_TOOL_USE_ID.get()
+
+
 @contextmanager
-def tool_script_call() -> Iterator[None]:
+def tool_script_call(parent_tool_use_id: str = "") -> Iterator[None]:
     """Mark the tool calls made inside this block as a tool script's."""
 
     token = _IN_TOOL_SCRIPT.set(True)
+    parent_token = _SCRIPT_PARENT_TOOL_USE_ID.set(str(parent_tool_use_id or ""))
     try:
         yield
     finally:
+        _SCRIPT_PARENT_TOOL_USE_ID.reset(parent_token)
         _IN_TOOL_SCRIPT.reset(token)
 
 
-__all__ = ["in_tool_script", "tool_script_call"]
+__all__ = ["in_tool_script", "script_parent_tool_use_id", "tool_script_call"]

@@ -569,12 +569,19 @@ def create_strands_agent(config: dict):
         # How the model is shown its tools (custom_agents.tool_presentation).
         "tool_presentation": config.get("tool_presentation"),
     }
+    from runtime_settings.tool_presentation_contract import (
+        DEFAULT_TOOL_PRESENTATION,
+        TOOL_PRESENTATION_FULL_DEFINITIONS,
+    )
+
     tools = filter_agent_tools(
         tools,
         authorization_enabled=authorization_on,
         skill_installation_enabled=skill_installation_enabled,
         tool_allowlist=config.get("tool_allowlist"),
         tool_blocklist=config.get("tool_blocklist"),
+        keep_index_tools=(config.get("tool_presentation") or DEFAULT_TOOL_PRESENTATION)
+        != TOOL_PRESENTATION_FULL_DEFINITIONS,
     )
     if not authorization_on:
         omitted_access_tools = sorted(

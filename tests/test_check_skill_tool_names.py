@@ -86,7 +86,7 @@ def test_a_declared_mcp_server_is_reported_as_not_checked_without_failing(tmp_pa
         "tickets",
         "metadata:\n  ua-tools: mcp:tickets mcp:my-crm fn:objectives\n",
         "Search with `tickets_search(query='open')`, count with `len(items)`, sort with `sorted(items)`, "
-        "and inspect `my_crm_lookup(id='1')` or `mcp_custom_ping()`.",
+        "and inspect `my_crm_lookup(id='1')`.",
         reference="Also check `tickets_get(id='2')` and `dict(a=1)`.\n",
     )
 
@@ -98,7 +98,6 @@ def test_a_declared_mcp_server_is_reported_as_not_checked_without_failing(tmp_pa
     assert "mcp:my-crm is an MCP server id" in messages
     assert "tickets_search() looks like an MCP tool call" in messages
     assert "my_crm_lookup() looks like an MCP tool call" in messages
-    assert "mcp_custom_ping() looks like an MCP tool call" in messages
     assert "tickets_get() looks like an MCP tool call" in messages
     assert "len() is a Python builtin" in messages
     assert "sorted() is a Python builtin" in messages
@@ -107,6 +106,27 @@ def test_a_declared_mcp_server_is_reported_as_not_checked_without_failing(tmp_pa
     out = capsys.readouterr().out
     assert "not-checked: mcp:tickets is an MCP server id" in out
     assert "not-checked: len() is a Python builtin" in out
+
+
+def test_undeclared_mcp_prefix_typos_fail_as_unknown_functions(tmp_path: Path) -> None:
+    """F15: typos like mcp_conections() must not be silently skipped as MCP calls."""
+
+    write_skill(
+        tmp_path,
+        "mcp-typo",
+        "metadata:\n  ua-tools: fn:capabilities\n",
+        "Inspect servers with `mcp_conections(action='list')` or `mcp_custom_ping()`.",
+    )
+
+    findings = check([tmp_path])
+
+    assert [(f.kind, f.fails) for f in findings] == [
+        (KIND_UNKNOWN_FUNCTION, True),
+        (KIND_UNKNOWN_FUNCTION, True),
+    ]
+    assert "mcp_conections() is not a tool function (closest: mcp_connections" in findings[0].message
+    assert "mcp_custom_ping() is not a tool function" in findings[1].message
+    assert main([str(tmp_path)]) == 1
 
 
 def test_the_command_exits_1_with_findings_0_when_clean_and_2_on_bad_arguments(tmp_path: Path, capsys) -> None:

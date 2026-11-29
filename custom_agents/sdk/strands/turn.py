@@ -46,7 +46,7 @@ from custom_agents.activity_callbacks import (
     TerminalReasoningCallbackHandler,
     TerminalReasoningDiagnosticsCallbackHandler,
 )
-from custom_agents.tool_use_unwrap import StreamingToolUseUnwrapper
+from custom_agents.tool_use_unwrap import NameResolver, StreamingToolUseUnwrapper
 from custom_agents.context_engine import (
     AssembledContext,
     ContextAssemblyRequest,
@@ -229,6 +229,7 @@ async def _finalize_objective_work_invocation(
     msg_content: ContentType,
     active_task_id: Optional[str],
     tool_stop: ToolStop,
+    resolve_tool_name: Optional[NameResolver] = None,
 ) -> Optional[Task]:
     """Account one bounded invocation and produce a durable-yield response if needed.
 
@@ -304,9 +305,10 @@ async def _finalize_objective_work_invocation(
         checkpoint_handler = ToolCallLimitCallbackHandler(
             max_tool_calls=max(1, session.budget.checkpoint_reserve_tool_calls),
             raise_on_exceeded=True,
+            resolve_name=resolve_tool_name,
         )
 
-        checkpoint_unwrapper = StreamingToolUseUnwrapper()
+        checkpoint_unwrapper = StreamingToolUseUnwrapper(resolve_name=resolve_tool_name)
 
         def checkpoint_callback(**callback_kwargs: Any) -> None:
             current_tool_use = callback_kwargs.get("current_tool_use") or {}
@@ -824,6 +826,7 @@ class LLMTurnExecutor:
         logger: logging.Logger,
         tasks: TurnTaskOperations,
         effects: TurnRuntimeEffects,
+        resolve_tool_name: Optional[NameResolver] = None,
     ) -> None:
         self.read_settings = settings
         self.model = model
@@ -832,6 +835,7 @@ class LLMTurnExecutor:
         self.logger = logger
         self.tasks = tasks
         self.effects = effects
+        self.resolve_tool_name = resolve_tool_name
 
     @property
     def settings(self) -> TurnRuntimeSettings:
@@ -2560,6 +2564,7 @@ class LLMTurnExecutor:
                 cancel_callback=None
                 if turn.work_session is not None
                 else getattr(self.model(), "cancel", None),
+                resolve_name=self.resolve_tool_name,
             )
             callbacks.append(turn.tool_call_limit_handler)
         terminal_reasoning_enabled = self._terminal_reasoning_enabled()
@@ -2599,6 +2604,7 @@ class LLMTurnExecutor:
             ActivityPhaseCallbackHandler(
                 emit_activity=self.effects.emit_activity_event,
                 task_id=turn.active_task_id,
+                resolve_name=self.resolve_tool_name,
             )
         )
         turn.callback_handler = CompositeCallbackHandler(*callbacks)
@@ -3110,6 +3116,7 @@ class LLMTurnExecutor:
         tool_calls = tool_calls_from_messages(
             list(getattr(model, "messages", None) or []),
             exclude_tool_names=(turn.turn_decision_tool_name,),
+            resolve_name=self.resolve_tool_name,
         )
         sent = sent_items(decision) if decision is not None else []
         if not tool_calls and not sent:
@@ -3172,6 +3179,7 @@ class LLMTurnExecutor:
                 msg_content=turn.msg_content,
                 active_task_id=turn.active_task_id,
                 tool_stop=self._require_tool_stop(turn),
+                resolve_tool_name=self.resolve_tool_name,
             )
             if work_yield_response is not None:
                 return work_yield_response

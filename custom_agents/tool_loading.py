@@ -61,7 +61,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -94,6 +94,8 @@ ON_REQUEST_TOOL_HOOK_ORDER = -10.0
 _STATE_ATTRIBUTE = "_loaded_tools"
 # SKILL.md frontmatter: metadata: {ua-tools: "fn:access_workflows fn:changes"} names the groups a skill needs.
 SKILL_TOOLS_METADATA_KEY = "ua-tools"
+# Catalog tools owned by Strands plugins rather than providers; always called directly, never through call_tool.
+CALL_TOOL_PLUGIN_TOOLS = frozenset({"fn:skills"})
 
 
 def declared_skill_tool_ids(metadata: Any, *, skill_name: str = "") -> list[str]:
@@ -219,6 +221,7 @@ def _filter_settings(agent: Any) -> dict[str, Any]:
         "skill_installation_enabled": bool(settings.get("skill_installation_enabled", True)),
         "tool_allowlist": settings.get("tool_allowlist"),
         "tool_blocklist": settings.get("tool_blocklist"),
+        "keep_index_tools": index_enabled(agent),
     }
 
 
@@ -420,6 +423,46 @@ def group_functions(agent: Any, catalog: Any, tool_id: str) -> set[str]:
     if not authorization_enabled(getattr(agent, "authorization_config", None)):
         names &= {tool_name(tool) for tool in getattr(agent, "tools", ()) or ()}
     return offered_names(agent, names)
+
+
+def group_callable_functions(agent: Any, catalog: Any, tool_id: str) -> list[str]:
+    """Sorted catalog functions callable through ``call_tool`` for ``tool_id`` on this agent.
+
+    Applies operator tool settings (allow/block lists, skill installation),
+    authorization-off definition restriction, and presentation-withheld
+    functions. Returns ``[]`` for MCP servers, plugin tool groups, and unknown
+    group ids. Shared by ``CallToolHook``, ``ChangesFirstToolExecutor``, and
+    all tool-use readers so a narrowed group resolves identically everywhere.
+    """
+
+    if tool_id not in catalog.tools or tool_id.startswith("mcp:") or tool_id in CALL_TOOL_PLUGIN_TOOLS:
+        return []
+    return sorted((group_functions(agent, catalog, tool_id) & set(catalog.functions)) - withheld_functions(agent, catalog))
+
+
+def resolve_group_target(agent: Any, catalog: Any, target: str) -> str:
+    """Resolve a single-function catalog group id to its callable function for this agent; else ``target``."""
+
+    if ":" not in target or target not in catalog.tools:
+        return target
+    candidates = group_callable_functions(agent, catalog, target)
+    return candidates[0] if len(candidates) == 1 else target
+
+
+def group_target_resolver(agent: Any, catalog: Any | None = None) -> Callable[[str], str]:
+    """Return ``target -> function name`` resolving single-function group ids for ``agent``."""
+
+    def _resolve(target: str) -> str:
+        if ":" not in target:
+            return target
+        active_catalog = catalog
+        if active_catalog is None:
+            from custom_agents.access_runtime import runtime_access
+
+            active_catalog = runtime_access(agent).catalog
+        return resolve_group_target(agent, active_catalog, target)
+
+    return _resolve
 
 
 def loadable_functions(agent: Any, catalog: Any, tool_id: str) -> set[str]:
@@ -729,6 +772,7 @@ def unknown_tool_refusal(agent: Any, registry: Any, name: str) -> str | None:
     )
 
 __all__ = [
+    "CALL_TOOL_PLUGIN_TOOLS",
     "LOADED_TOOL_IDLE_MODEL_CALLS",
     "LoadedTools",
     "OBJECTIVES_TOOL_ID",
@@ -737,8 +781,10 @@ __all__ = [
     "ToolLimitHook",
     "declared_skill_tool_ids",
     "definition_tool_ids",
+    "group_callable_functions",
     "group_of",
     "group_functions",
+    "group_target_resolver",
     "hidden_tool_ids",
     "is_hidden",
     "loadable_tool_ids",
@@ -749,6 +795,7 @@ __all__ = [
     "loadable_functions",
     "projected_names",
     "registry_names",
+    "resolve_group_target",
     "shown_count",
     "shown_names",
     "tool_limit",

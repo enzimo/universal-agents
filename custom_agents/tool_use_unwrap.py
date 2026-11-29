@@ -18,15 +18,33 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from custom_agents.tool_presentation import CALL_TOOL_NAME
 
+NameResolver = Callable[[str], str]
+
 MAX_TOOL_NAME_CHARS = 128
 _VALID_TOOL_NAME = re.compile(rf"[A-Za-z0-9_.:-]{{1,{MAX_TOOL_NAME_CHARS}}}")
 _JSON_DECODER = json.JSONDecoder()
+
+
+def _default_group_target(name: str) -> str:
+    """Resolve a catalog single-function group id when no agent-bound resolver was passed."""
+
+    if ":" not in name:
+        return name
+    from custom_agents.default_tools import builtin_tool_catalog
+
+    return builtin_tool_catalog().single_function_group_target(name)
+
+
+def _apply_name_resolver(name: str, resolve_name: NameResolver | None, *, default_catalog: bool) -> str:
+    if resolve_name is not None:
+        return resolve_name(name)
+    return _default_group_target(name) if default_catalog else name
 
 
 def is_valid_tool_name(name: str) -> bool:
@@ -92,7 +110,7 @@ def _parse_inner_inputs(target_name: str, raw_inner: Any) -> tuple[dict[str, Any
     )
 
 
-def resolve_tool_use(tool_use: Any) -> ResolvedCall:
+def resolve_tool_use(tool_use: Any, *, resolve_name: NameResolver | None = None) -> ResolvedCall:
     """Resolve what function a tool use really calls; total over any input type and never raises."""
 
     if not isinstance(tool_use, Mapping):
@@ -126,9 +144,10 @@ def resolve_tool_use(tool_use: Any) -> ResolvedCall:
             unwrapped=True,
             error="call_tool 'name' must be a tool function name.",
         )
-    inner_inputs, error, parsed_from_json = _parse_inner_inputs(target_name, raw_input.get("inputs"))
+    resolved_target = _apply_name_resolver(target_name, resolve_name, default_catalog=False)
+    inner_inputs, error, parsed_from_json = _parse_inner_inputs(resolved_target, raw_input.get("inputs"))
     return ResolvedCall(
-        name=target_name,
+        name=resolved_target,
         inputs=inner_inputs,
         unwrapped=True,
         error=error,
@@ -194,22 +213,30 @@ def _ends_with_closing_brace(text: str) -> bool:
     return idx >= 0 and text[idx] == "}"
 
 
-def _unwrap_mapping_input(raw_input: Mapping[str, Any]) -> UnwrappedToolUse:
+def _unwrap_mapping_input(
+    raw_input: Mapping[str, Any], *, resolve_name: NameResolver | None = None
+) -> UnwrappedToolUse:
     resolved = resolve_tool_use({"name": CALL_TOOL_NAME, "input": raw_input})
     if resolved.name:
+        target = _apply_name_resolver(resolved.name, resolve_name, default_catalog=True)
         inputs = raw_input.get("inputs") if resolved.error else resolved.inputs
-        return UnwrappedToolUse(name=resolved.name, inputs=inputs, unwrapped=True, complete=True)
+        return UnwrappedToolUse(name=target, inputs=inputs, unwrapped=True, complete=True)
     return UnwrappedToolUse(name=None, inputs=None, unwrapped=True, complete=True)
 
 
-def _validated_partial_name(text: str) -> tuple[str | None, bool]:
+def _validated_partial_name(
+    text: str, *, resolve_name: NameResolver | None = None
+) -> tuple[str | None, bool]:
     partial_name, awaiting = _extract_top_level_json_string_field_state(text, "name")
-    if partial_name is not None and not is_valid_tool_name(partial_name):
-        partial_name = None
+    if partial_name is not None:
+        if not is_valid_tool_name(partial_name):
+            partial_name = None
+        else:
+            partial_name = _apply_name_resolver(partial_name, resolve_name, default_catalog=True)
     return partial_name, awaiting
 
 
-def unwrap_tool_use(tool_use: Any) -> UnwrappedToolUse:
+def unwrap_tool_use(tool_use: Any, *, resolve_name: NameResolver | None = None) -> UnwrappedToolUse:
     """Read the real function name and inputs from history or streaming ``tool_use`` data; never raises."""
 
     if not isinstance(tool_use, Mapping):
@@ -222,7 +249,7 @@ def unwrap_tool_use(tool_use: Any) -> UnwrappedToolUse:
     if outer_name != CALL_TOOL_NAME:
         return UnwrappedToolUse(name=outer_name, inputs=raw_input, unwrapped=False, complete=True)
     if isinstance(raw_input, Mapping):
-        return _unwrap_mapping_input(raw_input)
+        return _unwrap_mapping_input(raw_input, resolve_name=resolve_name)
     if isinstance(raw_input, str):
         if _ends_with_closing_brace(raw_input):
             try:
@@ -231,9 +258,9 @@ def unwrap_tool_use(tool_use: Any) -> UnwrappedToolUse:
                 parsed = None
             else:
                 if isinstance(parsed, Mapping):
-                    return _unwrap_mapping_input(parsed)
+                    return _unwrap_mapping_input(parsed, resolve_name=resolve_name)
                 return UnwrappedToolUse(name=None, inputs=None, unwrapped=True, complete=True)
-        partial_name, _awaiting = _validated_partial_name(raw_input)
+        partial_name, _awaiting = _validated_partial_name(raw_input, resolve_name=resolve_name)
         return UnwrappedToolUse(name=partial_name, inputs=None, unwrapped=True, complete=False)
     return UnwrappedToolUse(name=None, inputs=None, unwrapped=True, complete=True)
 
@@ -262,8 +289,9 @@ class StreamingToolUseUnwrapper:
     actually runs).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, resolve_name: NameResolver | None = None) -> None:
         self._entries: dict[str, _StreamEntry] = {}
+        self._resolve_name = resolve_name
 
     def reset(self) -> None:
         self._entries.clear()
@@ -279,12 +307,12 @@ class StreamingToolUseUnwrapper:
         if outer_name != CALL_TOOL_NAME:
             return UnwrappedToolUse(name=outer_name, inputs=raw_input, unwrapped=False, complete=True)
         if isinstance(raw_input, Mapping):
-            return _unwrap_mapping_input(raw_input)
+            return _unwrap_mapping_input(raw_input, resolve_name=self._resolve_name)
         if not isinstance(raw_input, str):
             return UnwrappedToolUse(name=None, inputs=None, unwrapped=True, complete=True)
         tool_use_id = tool_use.get("toolUseId")
         if not tool_use_id:
-            return unwrap_tool_use(tool_use)
+            return unwrap_tool_use(tool_use, resolve_name=self._resolve_name)
         return self._unwrap_str_stream(str(tool_use_id), raw_input)
 
     def _unwrap_str_stream(self, key: str, raw_input: str) -> UnwrappedToolUse:
@@ -305,7 +333,11 @@ class StreamingToolUseUnwrapper:
         if same_stream and entry is not None:
             return self._advance_partial(entry, raw_input, text_len)
 
-        partial_name, awaiting = _validated_partial_name(raw_input) if '"name"' in raw_input else (None, False)
+        partial_name, awaiting = (
+            _validated_partial_name(raw_input, resolve_name=self._resolve_name)
+            if '"name"' in raw_input
+            else (None, False)
+        )
         self._store(
             key,
             _StreamEntry(
@@ -325,7 +357,7 @@ class StreamingToolUseUnwrapper:
         except (TypeError, ValueError):
             return None
         result = (
-            _unwrap_mapping_input(parsed)
+            _unwrap_mapping_input(parsed, resolve_name=self._resolve_name)
             if isinstance(parsed, Mapping)
             else UnwrappedToolUse(name=None, inputs=None, unwrapped=True, complete=True)
         )
@@ -340,8 +372,7 @@ class StreamingToolUseUnwrapper:
         )
         return result
 
-    @staticmethod
-    def _advance_partial(entry: _StreamEntry, raw_input: str, text_len: int) -> UnwrappedToolUse:
+    def _advance_partial(self, entry: _StreamEntry, raw_input: str, text_len: int) -> UnwrappedToolUse:
         prev_len = entry.last_len
         entry.last_len = text_len
         if len(entry.head) < _STREAM_HEAD_CHARS:
@@ -352,7 +383,9 @@ class StreamingToolUseUnwrapper:
                 or (entry.awaiting_name_value and '"' in raw_input[prev_len:])
             )
             if should_scan:
-                entry.partial_name, entry.awaiting_name_value = _validated_partial_name(raw_input)
+                entry.partial_name, entry.awaiting_name_value = _validated_partial_name(
+                    raw_input, resolve_name=self._resolve_name
+                )
         return UnwrappedToolUse(name=entry.partial_name, inputs=None, unwrapped=True, complete=False)
 
     def _store(self, key: str, entry: _StreamEntry) -> None:
@@ -364,6 +397,7 @@ class StreamingToolUseUnwrapper:
 __all__ = [
     "CALL_TOOL_NAME",
     "MAX_TOOL_NAME_CHARS",
+    "NameResolver",
     "ResolvedCall",
     "StreamingToolUseUnwrapper",
     "UnwrappedToolUse",

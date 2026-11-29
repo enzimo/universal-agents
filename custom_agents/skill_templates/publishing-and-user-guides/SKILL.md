@@ -11,9 +11,11 @@ Use this skill before publishing a generated single-page website with
 `publish_single_page_site` or when answering multi-user onboarding, `/user`,
 `/accounts`, or `/setup` questions.
 
-Publishing (`fn:publishing`) is made available when you activate this skill:
-with full tool definitions it is loaded, and with a tool index you call its
-function through `call_tool`; the activation result says which.
+Publishing (`fn:publishing`) is declared on this skill and requires access:
+when you hold it, activating this skill loads it with full tool definitions or
+leaves its function callable through `call_tool` with a tool index; otherwise
+the activation result reports it as not available (request access only when a
+task actually needs to publish).
 
 ## Generated Website Information Shapes
 

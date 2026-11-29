@@ -23,8 +23,8 @@ argument:
   ```name()```, in ``SKILL.md`` and ``references/*.md`` outside fenced code
   blocks, is a catalog function, a catalog dispatcher or another agent tool.
   Dotted names (``json.loads()``) are not checked; Python builtins (``len()``)
-  and MCP tool calls matching a declared ``mcp:<server>`` prefix (or ``mcp_``)
-  are reported as ``not-checked`` without failing.
+  and MCP tool calls matching a declared ``mcp:<server>`` prefix are reported
+  as ``not-checked`` without failing.
 
 Usable on any skill folder, including the sibling ua-skills repository.
 Prints ``path:line: kind: message`` per finding; exits 0 when clean (or with
@@ -192,8 +192,6 @@ def _declared_mcp_prefixes(lines: list[str]) -> set[str]:
 
 
 def _is_mcp_tool_call(name: str, mcp_prefixes: Iterable[str]) -> bool:
-    if name.startswith("mcp_"):
-        return True
     return any(name.startswith(f"{prefix}_") for prefix in mcp_prefixes)
 
 
@@ -207,8 +205,8 @@ def check_calls(
     """Findings for backticked calls to names that are no agent tool.
 
     Python builtins (such as ``len()``) and MCP tool calls matching a declared
-    ``mcp:<server>`` prefix (or ``mcp_``) are reported as ``not-checked``
-    without failing the check.
+    ``mcp:<server>`` prefix are reported as ``not-checked`` without failing
+    the check.
     """
 
     prefixes = tuple(mcp_prefixes)

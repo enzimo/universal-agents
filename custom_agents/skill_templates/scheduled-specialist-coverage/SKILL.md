@@ -11,11 +11,13 @@ Use this skill when creating recurring specialist work, authorizing tools for a
 scheduled job, changing an existing schedule, repairing an unclaimed or orphaned
 occurrence, or changing a runtime-managed schedule.
 
-Schedule management (`fn:schedules`) is made available when you activate this
-skill: with full tool definitions it is loaded, and with a tool index you call
-its functions through `call_tool`; the activation result says which. If
-eligibility repair needs a runtime setting change (`fn:runtime_settings`), call
-its functions through `call_tool` when in your tool index or load the group with
+Schedule management (`fn:schedules`) is declared on this skill and requires
+access: when you hold it, activating this skill loads it with full tool
+definitions or leaves its functions callable through `call_tool` with a tool
+index; otherwise the activation result reports it as not available (request
+access when a task needs to manage schedules). If eligibility repair needs a
+runtime setting change (`fn:runtime_settings`), call its functions through
+`call_tool` when in your tool index or load the group with
 `use_tools(tool_ids=['fn:runtime_settings'])`.
 
 Load `runtime-operations-workflows` and its scheduled-worker repair reference

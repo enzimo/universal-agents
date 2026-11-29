@@ -6,7 +6,7 @@ import json
 import sys
 from typing import Any, Callable, Dict, Optional, TextIO
 
-from custom_agents.tool_use_unwrap import StreamingToolUseUnwrapper
+from custom_agents.tool_use_unwrap import NameResolver, StreamingToolUseUnwrapper
 from custom_messages.enums import TaskActivityStage, TaskActivityType
 
 _FINGERPRINT_EDGE_CHARS = 64
@@ -35,6 +35,7 @@ class ActivityPhaseCallbackHandler:
         *,
         emit_activity: Callable[..., None],
         task_id: Optional[str],
+        resolve_name: Optional[NameResolver] = None,
     ) -> None:
         self.emit_activity = emit_activity
         self.task_id = task_id
@@ -44,7 +45,7 @@ class ActivityPhaseCallbackHandler:
         # it, so a later step that reuses the id (some model servers do) is reported again, even
         # with the same input.
         self._streaming: Optional[tuple[tuple[str, str], tuple[int, str, str]]] = None
-        self._unwrapper = StreamingToolUseUnwrapper()
+        self._unwrapper = StreamingToolUseUnwrapper(resolve_name=resolve_name)
 
     def __call__(self, **kwargs: Any) -> None:
         if kwargs.get("message") is not None:

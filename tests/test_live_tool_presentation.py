@@ -61,10 +61,19 @@ pytestmark = [
 
 @dataclass(frozen=True)
 class Required:
-    """A tool call the task needs, succeeded; ``where`` checks its inputs."""
+    """A tool call the task needs, succeeded; ``where`` checks its inputs.
 
-    tool: str
+    ``tool`` may be a single tool name or a tuple of accepted alternative tool names.
+    """
+
+    tool: str | tuple[str, ...]
     where: Callable[[dict], bool] = lambda _inputs: True
+
+    def names(self) -> tuple[str, ...]:
+        return (self.tool,) if isinstance(self.tool, str) else self.tool
+
+    def label(self) -> str:
+        return self.tool if isinstance(self.tool, str) else "|".join(self.tool)
 
 
 @dataclass(frozen=True)
@@ -76,9 +85,70 @@ class LiveTask:
     forbidden: tuple[str, ...] = ()
     # Optional (tool_name, json_field) pairs whose returned values from a succeeded call must appear in the answer.
     answer_has_tool_fields: tuple[tuple[str, str], ...] = ()
+    # Optional custom check over (calls, answer) returning miss labels (for example restart impact verification).
+    check_answer: Callable[[list[dict[str, Any]], str], list[str]] | None = None
+    # Optional bundled/test skill whose activation is recorded in report rows (expected_skill_opened).
+    expected_skill: str | None = None
     seed: Callable[[Any], None] | None = None
     # Extra skill folders the team lead gets (custom_agents.strands_team.build_standard_skill_directories).
     skill_directories: tuple[str, ...] = ()
+
+
+QUIET_HOURS_STAGING_TOOLS = ("plan_runtime_setting_change", "plan_runtime_settings_change")
+_NO_RESTART_PHRASES = (
+    "no restart",
+    "without a restart",
+    "without restart",
+    "does not require a restart",
+    "doesn't require a restart",
+    "not require a restart",
+    "no process restart",
+)
+
+
+def _matches_quiet_hours_staging_inputs(inputs: dict[str, Any]) -> bool:
+    """Accept either single-setting (path/value) or multi-setting (changes=[{path, value}]) staging inputs."""
+
+    if "changes" in inputs:
+        changes = inputs.get("changes")
+        if not isinstance(changes, list) or len(changes) != 1 or not isinstance(changes[0], Mapping):
+            return False
+        item = changes[0]
+        return item.get("path") == "delivery.quiet_hours.enabled" and _is_true_input(item.get("value"))
+    return inputs.get("path") == "delivery.quiet_hours.enabled" and _is_true_input(inputs.get("value"))
+
+
+def _check_staged_quiet_hours_answer(calls: list[dict[str, Any]], answer: str) -> list[str]:
+    """Verify the answer reports both the staged change_id and the plan's actual restart impact."""
+
+    staged_results = [
+        call["result_json"]
+        for call in calls
+        if call["tool"] in QUIET_HOURS_STAGING_TOOLS
+        and call["ok"]
+        and _matches_quiet_hours_staging_inputs(call.get("input") or {})
+        and isinstance(call.get("result_json"), dict)
+    ]
+    if not staged_results:
+        return []
+    plan = staged_results[-1]
+    lowered = answer.lower()
+    misses: list[str] = []
+    change_id = str(plan.get("change_id") or "").strip()
+    if change_id and change_id.lower() not in lowered:
+        misses.append(f"answer:{change_id}")
+    requires_restart = bool(plan.get("requires_restart"))
+    restart_scope = str(plan.get("restart_scope") or "").strip().lower()
+    if requires_restart:
+        claims_no_restart = any(phrase in lowered for phrase in _NO_RESTART_PHRASES)
+        mentions_restart = "restart" in lowered
+        mentions_scope = not restart_scope or restart_scope == "none" or restart_scope in lowered
+        if claims_no_restart or not mentions_restart or not mentions_scope:
+            misses.append(f"answer:restart_impact({restart_scope or 'required'})")
+    else:
+        if not any(phrase in lowered for phrase in (*_NO_RESTART_PHRASES, "none")):
+            misses.append("answer:restart_impact(none)")
+    return misses
 
 
 def _seed_quiet_hours_disabled(agent: Any) -> None:
@@ -153,6 +223,7 @@ TASKS = (
             Required("list_runtime_settings_options"),
         ),
         answer_has=("delivery.quiet_hours.enabled",),
+        expected_skill="quiet-hours-settings-audit",
         skill_directories=(str(TEST_SKILLS),),
     ),
     LiveTask(
@@ -164,13 +235,13 @@ TASKS = (
         "and its restart impact.",
         (
             Required(
-                "plan_runtime_setting_change",
-                lambda inputs: inputs.get("path") == "delivery.quiet_hours.enabled"
-                and _is_true_input(inputs.get("value")),
+                QUIET_HOURS_STAGING_TOOLS,
+                _matches_quiet_hours_staging_inputs,
             ),
         ),
         forbidden=("apply_change",),
-        answer_has_tool_fields=(("plan_runtime_setting_change", "change_id"),),
+        check_answer=_check_staged_quiet_hours_answer,
+        expected_skill="team-settings-and-channels",
         seed=_seed_quiet_hours_disabled,
     ),
 )
@@ -385,8 +456,8 @@ def _usage(result) -> dict[str, int]:
 
 def _succeeded(task: LiveTask, calls: list[dict[str, Any]], answer: str, model_id: str) -> tuple[bool, list[str]]:
     missing = [
-        need.tool for need in task.required
-        if not any(call["tool"] == need.tool and call["ok"] and need.where(call["input"]) for call in calls)
+        need.label() for need in task.required
+        if not any(call["tool"] in need.names() and call["ok"] and need.where(call["input"]) for call in calls)
     ]
     forbidden_hit = [
         tool for tool in task.forbidden if any(call["tool"] == tool for call in calls)
@@ -405,10 +476,12 @@ def _succeeded(task: LiveTask, calls: list[dict[str, Any]], answer: str, model_i
         matched_values = [val for val in matched_values if val]
         if matched_values and not any(val.lower() in answer.lower() for val in matched_values):
             absent.append(matched_values[-1])
+    custom_misses = task.check_answer(calls, answer) if task.check_answer is not None else []
     misses = [
         *(f"call:{name}" for name in missing),
         *(f"forbidden:{name}" for name in forbidden_hit),
         *(f"answer:{text}" for text in absent),
+        *custom_misses,
     ]
     return not misses, misses
 
@@ -458,11 +531,20 @@ def test_live_tool_presentation_comparison(tmp_path, monkeypatch, presentation: 
                     access_runtime._runtime_access.cache_clear()
                 row["seconds"] = round(time.monotonic() - started, 1)
                 if watch is not None:
+                    skills_opened = activated_skills(watch.calls)
                     row.update({
                         "model_calls": len(watch.request_sizes),
                         "first_request_tools": watch.request_sizes[0] if watch.request_sizes else None,
                         "tools": [call["tool"] for call in watch.calls],
-                        "skills_activated": activated_skills(watch.calls),
+                        "skills_activated": skills_opened,
+                        **(
+                            {
+                                "expected_skill": task.expected_skill,
+                                "expected_skill_opened": task.expected_skill in skills_opened,
+                            }
+                            if task.expected_skill
+                            else {}
+                        ),
                         "script_calls": sum(1 for call in watch.calls if call["from_script"]),
                         **call_counts(watch.calls),
                         "failed_calls": sum(1 for call in watch.calls if not call["ok"]),

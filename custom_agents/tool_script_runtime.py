@@ -12,11 +12,15 @@ would need its own credential and a second place where access is decided.
 What a script can reach (ua-architecture ``plans/tool_index_and_scripts_plan.md``):
 
 - **Nothing directly.** It runs in the Landlock sandbox
-  (``custom_tools.code_sandbox``) with no task folders, no granted folders and
-  the network closed; its only way out is two inherited pipes. No credential
-  exists for it to read. When the operator turned the sandbox off, or the
-  kernel cannot close the network, scripts are refused: running one
-  unconfined would give every agent arbitrary code.
+  (``custom_tools.code_sandbox``) with no task folders, no granted folders,
+  TCP closed by Landlock, and ``socket``/``socketpair``/``io_uring_setup``
+  denied by a Linux seccomp-bpf filter (blocking UDP, TCP, and other sockets
+  even through ``ctypes``); its only way out is two inherited pipes. No
+  credential exists for it to read. When the operator turned the sandbox off,
+  the kernel lacks Landlock network control, or the host cannot apply the
+  seccomp socket filter, tool scripts are treated as off with one logged
+  warning and any call is refused: running one unconfined would give every
+  agent arbitrary code or unguarded network access.
 - **Only read-level calls, checked here first** (``check_call``): the function
   must be one the agent holds for this work, offered by the operator's tool
   settings, callable from scripts (``custom_agents.tool_index.script_inputs``:
@@ -107,22 +111,9 @@ class ScriptRun:
 def sandbox_refusal() -> str | None:
     """Why the sandbox cannot hold a tool script here, or None when it can."""
 
-    from custom_tools.code_sandbox import NETWORK_LANDLOCK_ABI, code_sandbox_status
-    from runtime_settings.code_sandbox_contract import CODE_SANDBOX_REQUIRED
+    from custom_tools.code_sandbox import tool_script_sandbox_refusal
 
-    status = code_sandbox_status()
-    if status.mode != CODE_SANDBOX_REQUIRED:
-        return (
-            "Tool scripts need the code sandbox, and the operator turned it off "
-            "(security_layer.code_execution.sandbox). Call the tools directly instead."
-        )
-    if not status.available or status.landlock_abi < NETWORK_LANDLOCK_ABI:
-        return (
-            "Tool scripts need a sandbox that also closes the network (Landlock ABI "
-            f"{NETWORK_LANDLOCK_ABI}, Linux 6.7 or later); this system has ABI {status.landlock_abi}. "
-            "Call the tools directly instead."
-        )
-    return None
+    return tool_script_sandbox_refusal()
 
 
 def check_call(agent: Any, catalog: Any, name: Any, inputs: Any, held: set[str]) -> str | None:
@@ -195,8 +186,38 @@ def _error_text(result: dict[str, Any]) -> str:
     return " ".join(texts).strip() or "The tool call failed."
 
 
+def _clear_inner_interrupts(
+    interrupt_state: Any,
+    event: Any,
+    prior_interrupt_ids: set[str],
+    was_activated: bool,
+) -> None:
+    """Remove only the interrupts raised by this inner script call so sibling turn interrupts survive."""
+
+    if interrupt_state is None:
+        return
+    interrupts = getattr(interrupt_state, "interrupts", None)
+    if isinstance(interrupts, dict):
+        emitted_ids = {
+            str(getattr(item, "id", ""))
+            for item in (getattr(event, "interrupts", None) or ())
+            if getattr(item, "id", None)
+        }
+        to_remove = emitted_ids | (set(interrupts) - prior_interrupt_ids)
+        for interrupt_id in to_remove:
+            interrupts.pop(interrupt_id, None)
+        if not interrupts and not was_activated:
+            interrupt_state.activated = False
+
+
 async def execute_call(
-    strands_agent: Any, invocation_state: dict[str, Any], name: str, inputs: dict[str, Any]
+    strands_agent: Any,
+    invocation_state: dict[str, Any],
+    name: str,
+    inputs: dict[str, Any],
+    *,
+    parent_tool_use_id: str = "",
+    call_index: int = 0,
 ) -> tuple[bool, Any, list[str]]:
     """Run one call through Strands' tool executor, as a script's call; (succeeded, value or error text, notes).
 
@@ -216,14 +237,22 @@ async def execute_call(
     from custom_tools.tool_script_context import tool_script_call
     from id_generation import new_id
 
-    tool_use = cast(ToolUse, {"toolUseId": new_id("tooluse_script"), "name": name, "input": dict(inputs)})
+    inner_tool_use_id = (
+        f"{parent_tool_use_id}#script:{call_index}"
+        if parent_tool_use_id
+        else new_id("tooluse_script")
+    )
+    tool_use = cast(ToolUse, {"toolUseId": inner_tool_use_id, "name": name, "input": dict(inputs)})
     results: list[ToolResult] = []
     # A copy shares the turn's request state (call budget) and ToolStop, but Strands' updates stay here.
     state = dict(invocation_state or {})
-    with tool_script_call():
+    interrupt_state = getattr(strands_agent, "_interrupt_state", None)
+    prior_interrupt_ids = set(getattr(interrupt_state, "interrupts", None) or ()) if interrupt_state is not None else set()
+    was_activated = bool(getattr(interrupt_state, "activated", False)) if interrupt_state is not None else False
+    with tool_script_call(parent_tool_use_id=parent_tool_use_id):
         async for event in ToolExecutor._stream(strands_agent, tool_use, results, state):
             if isinstance(event, ToolInterruptEvent):
-                strands_agent._interrupt_state.deactivate()
+                _clear_inner_interrupts(interrupt_state, event, prior_interrupt_ids, was_activated)
                 return False, f"{name} needs a person's decision, which cannot happen inside a script; call it directly.", []
     if not results:
         return False, f"{name} returned no result.", []
@@ -272,6 +301,8 @@ class _Session:
     held: set[str]
     run: ScriptRun
     limits: ScriptLimits
+    parent_tool_use_id: str = ""
+    next_call_index: int = 0
 
 
 async def run_script(
@@ -282,15 +313,17 @@ async def run_script(
     *,
     tool_stop: Any = None,
     limits: ScriptLimits = ScriptLimits(),
+    parent_tool_use_id: str = "",
 ) -> ScriptRun:
     """Run one tool script for the agent's current turn; raises ``ScriptRefused`` when it cannot start."""
 
     from custom_agents.access_runtime import runtime_access
     from custom_agents.strands_parts import current_parts
     from custom_agents.tool_index import held_functions
-    from custom_agents.tool_presentation import scripts_enabled
+    from custom_agents.tool_presentation import presentation
+    from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX_AND_SCRIPTS
 
-    if not scripts_enabled(agent):
+    if presentation(agent) != TOOL_PRESENTATION_INDEX_AND_SCRIPTS:
         raise ScriptRefused("Tool scripts are not on for this team (agent.tool_presentation). Call the tools directly.")
     if not str(code or "").strip():
         raise ScriptRefused("The script is empty. Write a function body that calls tools.<name>(...) and returns a value.")
@@ -300,8 +333,14 @@ async def run_script(
     if refusal:
         raise ScriptRefused(refusal)
     session = _Session(
-        agent, strands_agent, invocation_state, runtime_access(agent).catalog,
-        held_functions(agent, current_parts(agent)), ScriptRun(), limits,
+        agent,
+        strands_agent,
+        invocation_state,
+        runtime_access(agent).catalog,
+        held_functions(agent, current_parts(agent)),
+        ScriptRun(),
+        limits,
+        parent_tool_use_id=parent_tool_use_id,
     )
     scratch = Path(tempfile.mkdtemp(prefix="ua-tool-script-"))
     try:
@@ -343,6 +382,7 @@ async def _run_in(scratch: Path, session: _Session, code: str, tool_stop: Any) -
             env={"PATH": os.defpath, "LANG": "C.UTF-8"},
             network=False,
             scratch_dir=str(scratch),
+            block_sockets=True,
         )
         process = await asyncio.create_subprocess_exec(
             *command.argv,
@@ -470,8 +510,16 @@ async def _answer(session: _Session, message: dict[str, Any]) -> dict[str, Any]:
             refusal,
         )
         return {"ok": False, "error": refusal}
+    session.next_call_index += 1
     try:
-        ok, value, notes = await execute_call(session.strands_agent, session.invocation_state, str(name), dict(inputs or {}))
+        ok, value, notes = await execute_call(
+            session.strands_agent,
+            session.invocation_state,
+            str(name),
+            dict(inputs or {}),
+            parent_tool_use_id=session.parent_tool_use_id,
+            call_index=session.next_call_index,
+        )
     except Exception as exc:  # noqa: BLE001 - one failed call fails in the script, not the turn
         logger.exception(
             "A tool script's call failed. event=tool_script_call_failed agent_id=%s tool=%s", getattr(agent, "id", None), name

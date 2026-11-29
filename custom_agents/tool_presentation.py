@@ -21,9 +21,11 @@ every setting (``custom_agents.tool_loading.hidden_tool_ids``).
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Mapping
 from typing import Any
 
+from custom_tools.code_sandbox import tool_script_sandbox_refusal
 from runtime_settings.tool_presentation_contract import (
     DEFAULT_TOOL_PRESENTATION,
     TOOL_PRESENTATION_FULL_DEFINITIONS,
@@ -36,6 +38,22 @@ logger = logging.getLogger(__name__)
 # Built per catalog object and setting: the catalog is replaced, never changed in place, when it reloads.
 # Each entry keeps its catalog alive, so a new catalog can never reuse a cached id.
 _GROUPS_CACHE: dict[tuple[int, str], tuple[Any, Mapping[str, frozenset[str]]]] = {}
+_LOGGED_SCRIPT_UNAVAILABLE_REASONS: set[str] = set()
+_LOGGED_SCRIPT_UNAVAILABLE_LOCK = threading.Lock()
+
+
+def _log_scripts_unavailable_once(reason: str) -> None:
+    """Log once per refusal reason when tool scripts are treated as off on this host."""
+
+    with _LOGGED_SCRIPT_UNAVAILABLE_LOCK:
+        if reason in _LOGGED_SCRIPT_UNAVAILABLE_REASONS:
+            return
+        _LOGGED_SCRIPT_UNAVAILABLE_REASONS.add(reason)
+    logger.warning(
+        "Tool scripts are unavailable on this host and will be treated as off; agents will use the tool index directly. "
+        "event=tool_scripts_unavailable reason=%s",
+        reason,
+    )
 
 
 def presentation(agent: Any) -> str:
@@ -62,31 +80,47 @@ def index_enabled(agent: Any) -> bool:
 
 
 def scripts_enabled(agent: Any) -> bool:
-    """Whether the agent may call its read-level tools from ``run_tool_script``."""
+    """Whether the agent may call its read-level tools from ``run_tool_script``.
 
-    return presentation(agent) == TOOL_PRESENTATION_INDEX_AND_SCRIPTS
+    Treated as off (with one logged warning per reason) when this host cannot
+    provide the Landlock + seccomp socket-blocking sandbox tool scripts need.
+    """
+
+    if presentation(agent) != TOOL_PRESENTATION_INDEX_AND_SCRIPTS:
+        return False
+    refusal = tool_script_sandbox_refusal()
+    if refusal is not None:
+        _log_scripts_unavailable_once(refusal)
+        return False
+    return True
 
 
 TOOL_SCRIPTS_TOOL_ID = "fn:tool_scripts"
 CALL_TOOL_NAME = "call_tool"
+DESCRIBE_TOOLS_NAME = "describe_tools"
+# Index-setup helpers kept available whenever a non-empty operator allowlist is used with the tool index,
+# and withheld in full_definitions where every shown tool already carries its full schema.
+INDEX_MECHANISM_TOOLS = frozenset({CALL_TOOL_NAME, DESCRIBE_TOOLS_NAME})
 
 
 def withheld_functions(agent: Any, catalog: Any) -> frozenset[str]:
     """Functions never shown to this agent for its tool presentation setting.
 
-    - ``call_tool`` is shown only when the tool index is on (``index`` or
-      ``index_and_scripts``); ``full_definitions`` withholds it.
+    - ``call_tool`` and ``describe_tools`` are shown only when the tool index is
+      on (``index`` or ``index_and_scripts``); ``full_definitions`` withholds
+      both because every shown tool already carries its full schema.
     - ``fn:tool_scripts`` functions (``run_tool_script``) are shown only when
-      tool scripts are on (``index_and_scripts``).
+      tool scripts are on and available on this host (``scripts_enabled``).
 
     Every agent holds ``fn:tool_loading`` and ``fn:tool_scripts`` by its role,
-    so the setting, not a grant, decides whether the model sees them; both
-    ``CallToolHook`` and ``run_tool_script`` also refuse when their mode is off.
+    so the setting (and host sandbox availability), not a grant, decides whether
+    the model sees them; ``CallToolHook`` and ``run_tool_script`` also refuse
+    when their mode is off.
     """
 
     withheld: set[str] = set()
     if not index_enabled(agent):
-        withheld.add(CALL_TOOL_NAME)
+        withheld.update(INDEX_MECHANISM_TOOLS)
     if not scripts_enabled(agent):
         withheld.update(
             name for name, binding in catalog.functions.items() if binding.tool_id == TOOL_SCRIPTS_TOOL_ID
@@ -123,6 +157,8 @@ def on_request_groups(agent: Any, catalog: Any) -> Mapping[str, frozenset[str]]:
 
 __all__ = [
     "CALL_TOOL_NAME",
+    "DESCRIBE_TOOLS_NAME",
+    "INDEX_MECHANISM_TOOLS",
     "index_enabled",
     "on_request_groups",
     "presentation",

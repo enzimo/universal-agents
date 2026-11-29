@@ -150,12 +150,136 @@ try:
     socket.create_connection(("127.0.0.1", {port}), timeout=2)
     return "connected"
 except OSError as exc:
-    return "refused"
+    return ("refused", exc.errno)
 """
     try:
-        assert sandboxed(code, monkeypatch)["result"] == "refused"
+        result = sandboxed(code, monkeypatch)["result"]
+        assert result[0] == "refused"
     finally:
         listener.close()
+
+
+@needs_sandbox
+def test_a_script_cannot_send_udp_or_open_sockets_via_ctypes(monkeypatch) -> None:
+    """F2: seccomp socket filter blocks UDP, IPv6, and raw ctypes socket() calls in tool scripts."""
+
+    udp_listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_listener.bind(("127.0.0.1", 0))
+    udp_listener.settimeout(0.2)
+    port = udp_listener.getsockname()[1]
+    code = f"""
+import ctypes, errno, socket
+
+outcomes = {{}}
+for label, family, kind in (
+    ("udp4", socket.AF_INET, socket.SOCK_DGRAM),
+    ("tcp4", socket.AF_INET, socket.SOCK_STREAM),
+    ("udp6", socket.AF_INET6, socket.SOCK_DGRAM),
+    ("unix", socket.AF_UNIX, socket.SOCK_STREAM),
+):
+    try:
+        s = socket.socket(family, kind)
+        if label == "udp4":
+            s.sendto(b"leaked", ("127.0.0.1", {port}))
+        s.close()
+        outcomes[label] = "allowed"
+    except OSError as exc:
+        outcomes[label] = exc.errno
+
+libc = ctypes.CDLL(None, use_errno=True)
+fd = libc.socket(socket.AF_INET, socket.SOCK_DGRAM, 0)
+outcomes["ctypes_udp"] = ("allowed", fd) if fd >= 0 else ("denied", ctypes.get_errno())
+return outcomes
+"""
+    try:
+        payload = sandboxed(code, monkeypatch)
+        assert payload["status"] == "success", payload
+        outcomes = payload["result"]
+        import errno as _errno
+
+        for label in ("udp4", "tcp4", "udp6", "unix"):
+            assert outcomes[label] == _errno.EPERM, (label, outcomes)
+        assert outcomes["ctypes_udp"] == ["denied", _errno.EPERM]
+        with pytest.raises(socket.timeout):
+            udp_listener.recvfrom(64)
+    finally:
+        udp_listener.close()
+
+
+@pytest.mark.parametrize(
+    ("patch_target", "patch_value", "match"),
+    [
+        (
+            "code_sandbox_status",
+            lambda env=None: SimpleNamespace(mode="off", available=False, landlock_abi=0),
+            "operator turned it off",
+        ),
+        (
+            "code_sandbox_status",
+            lambda env=None: SimpleNamespace(mode="required", available=True, landlock_abi=3),
+            "Landlock ABI 4",
+        ),
+        ("socket_block_available", lambda: False, "seccomp socket filter"),
+    ],
+)
+def test_scripts_are_treated_as_off_with_one_warning_when_host_cannot_isolate_them(
+    monkeypatch, caplog, patch_target: str, patch_value, match: str
+) -> None:
+    """F2 + F6: when sandbox_refusal() gives a reason, scripts_enabled is False, run_tool_script is withheld, and one warning is logged."""
+
+    import logging
+
+    from custom_agents import tool_presentation
+    from custom_agents.tool_index import index_text
+    from custom_tools import code_sandbox
+    from custom_tools.tool_lookup import trusted_tools
+
+    monkeypatch.setattr(code_sandbox, patch_target, patch_value)
+    monkeypatch.setattr(tool_presentation, "_LOGGED_SCRIPT_UNAVAILABLE_REASONS", set())
+    agent = scripts_agent()
+
+    with caplog.at_level(logging.WARNING, logger="custom_agents.tool_presentation"):
+        assert tool_presentation.scripts_enabled(agent) is False
+        assert tool_presentation.scripts_enabled(agent) is False
+        assert "run_tool_script" in tool_presentation.withheld_functions(agent, CATALOG)
+        rendered = index_text(CATALOG, {"knowledge_search"}, trusted_tools(), scripts=tool_presentation.scripts_enabled(agent))
+        assert "[script" not in rendered and "run_tool_script" not in rendered
+
+    warnings = [r for r in caplog.records if "event=tool_scripts_unavailable" in r.getMessage()]
+    assert len(warnings) == 1 and match in warnings[0].getMessage()
+    with pytest.raises(ScriptRefused, match=match):
+        asyncio.run(run_script(agent, None, {}, "return 1"))
+
+
+def test_a_pausing_inner_script_call_preserves_sibling_turn_interrupts(monkeypatch) -> None:
+    """F12: a ToolInterruptEvent from an inner script call removes only its own interrupt id."""
+
+    from strands.interrupt import Interrupt, _InterruptState
+    from strands.tools.executors._executor import ToolExecutor
+    from strands.types._events import ToolInterruptEvent
+
+    from custom_agents.tool_script_runtime import execute_call
+
+    sibling = Interrupt(id="sibling-interrupt", name="approval", reason="sibling approval")
+    inner_interrupt = Interrupt(id="inner-interrupt", name="approval", reason="inner approval")
+    interrupt_state = _InterruptState(interrupts={"sibling-interrupt": sibling}, activated=True)
+    strands_agent = SimpleNamespace(_interrupt_state=interrupt_state)
+
+    async def fake_stream(agent, tool_use, tool_results, invocation_state):
+        del tool_results, invocation_state
+        agent._interrupt_state.interrupts[inner_interrupt.id] = inner_interrupt
+        agent._interrupt_state.activate()
+        yield ToolInterruptEvent(tool_use, [inner_interrupt])
+
+    monkeypatch.setattr(ToolExecutor, "_stream", staticmethod(fake_stream))
+
+    ok, message, notes = asyncio.run(
+        execute_call(strands_agent, {}, "wait", {}, parent_tool_use_id="outer-1", call_index=1)
+    )
+
+    assert ok is False and "cannot happen inside a script" in message and notes == []
+    assert list(interrupt_state.interrupts) == ["sibling-interrupt"]
+    assert interrupt_state.activated is True
 
 
 @needs_sandbox
@@ -188,7 +312,9 @@ return {"status_kind": type(status).__name__, "config_kind": type(config).__name
 
 
 @needs_sandbox
-def test_a_real_team_lead_chains_index_tools_in_one_script_without_loading_them(tmp_path, monkeypatch) -> None:
+def test_a_real_team_lead_chains_index_tools_in_one_script_without_loading_them(tmp_path, monkeypatch, caplog) -> None:
+    import logging
+
     from strands.hooks import BeforeToolCallEvent
     from strands.models import Model
 
@@ -198,6 +324,7 @@ def test_a_real_team_lead_chains_index_tools_in_one_script_without_loading_them(
     seen: list[list[str]] = []
     results: list[dict] = []
     decided: list[str] = []
+    op_ids: list[tuple[str, str | None]] = []
 
     class Scripted(Model):
         config: dict = {}
@@ -229,7 +356,9 @@ def test_a_real_team_lead_chains_index_tools_in_one_script_without_loading_them(
     original = access_runtime.AccessDecisionHook.before_tool_call
 
     async def watched(self, event: BeforeToolCallEvent) -> None:
-        decided.append(str(event.tool_use.get("name")))
+        name = str(event.tool_use.get("name"))
+        decided.append(name)
+        op_ids.append((name, access_runtime.call_operation_id(self.agent, event)))
         await original(self, event)
 
     monkeypatch.setattr(access_runtime.AccessDecisionHook, "before_tool_call", watched)
@@ -247,7 +376,8 @@ def test_a_real_team_lead_chains_index_tools_in_one_script_without_loading_them(
     set_agent_ref(agent)
     inner = agent._strands_agent
 
-    inner("How am I doing, and what is 17 times 3?")
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        inner("How am I doing, and what is 17 times 3?")
 
     first, second = seen
     [payload] = results
@@ -267,6 +397,10 @@ def test_a_real_team_lead_chains_index_tools_in_one_script_without_loading_them(
     assert payload["calls"][3]["refused"] is True
     assert {"run_tool_script", "get_self_status", "calculator"} <= set(decided), "the access hook saw every call"
     assert "knowledge_write" not in decided, "refused before it reached any hook"
+    # F11: inner calls derive step-bound operation ids from the outer run_tool_script call, with zero warnings.
+    assert "event=tool_call_without_model_step" not in caplog.text
+    inner_op_ids = [op_id for name, op_id in op_ids if name != "run_tool_script"]
+    assert len(inner_op_ids) == 3 and all(inner_op_ids) and len(set(inner_op_ids)) == 3
     assert "get_self_status" not in second and "calculator" not in second, "a script loads nothing"
     assert loaded_tools(agent).loaded() == frozenset()
     access_runtime._runtime_access.cache_clear()
