@@ -5478,9 +5478,12 @@ processes that looked healthy but never received work again.
   The client callbacks log `event=nats_disconnected`, `event=nats_reconnected`
   and `event=nats_closed_unexpected` with the server (credentials removed from
   its address), the attempt and the last error; repeated reconnect errors are
-  thinned. After a reconnect the adapter checks the streams again
-  (`event=nats_reconnect_topology_mismatch` when they differ) and keeps the
-  connection either way.
+  thinned. After a reconnect the adapter checks the streams again, because the
+  server it reached may have lost its JetStream state: streams that are missing
+  or changed close the client (`event=nats_reconnect_topology_mismatch`), so
+  the process exits and its restart sets them up again; a check that keeps
+  failing for another reason is retried a few times and then logged
+  (`event=nats_reconnect_topology_check_failed`) with the connection kept.
 - **Real connected state.** `connected` is True only while the client is
   connected, never while it is reconnecting. A publish during a reconnect
   waits up to 10 seconds (`PUBLISH_RECONNECT_WAIT_SECONDS`) and then raises
