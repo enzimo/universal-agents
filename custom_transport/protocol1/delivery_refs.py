@@ -65,6 +65,26 @@ class DeliveryRefs:
         return DELIVERY_REF_PREFIX + base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
 
 
+def default_target_session_key(
+    *,
+    proactive_base_session_key: str,
+    interactive_default_session_key: str,
+) -> str:
+    """Dedicated proactive session key for the owner's configured default delivery target (C54).
+
+    Never aliases ``user.default_session_key`` (which interactive CLI and unscoped
+    requests own), so resolving ``notify_user(target='default')`` or fallback owner
+    notices never overwrites an active CLI session in SQLite and never gets matched as
+    the active interactive CLI session.
+    """
+
+    base = str(proactive_base_session_key or "").strip()
+    interactive = str(interactive_default_session_key or "").strip()
+    if base and base != interactive:
+        return base
+    return f"{interactive or 'default'}:default_target"
+
+
 def write_owner_default_delivery_ref(
     layout: InstanceLayout,
     *,
@@ -73,10 +93,11 @@ def write_owner_default_delivery_ref(
     default_session_key: str,
     delivery_refs: Optional[DeliveryRefs] = None,
 ) -> str:
-    """Compute and publish the configured owner's opaque default delivery reference.
+    """Compute and publish the configured owner's opaque default-target delivery reference.
 
-    Called only by trusted gateway/launcher code that already owns ``default_session_key``
-    and ``trust/delivery-ref-key.json``. Persists only the opaque ``dr_`` reference (never
+    Called only by trusted gateway/launcher code that already owns the dedicated proactive
+    default-target session key (``default_target_session_key``) and
+    ``trust/delivery-ref.key.json``. Persists only the opaque ``dr_`` reference (never
     the raw session key or key material) to ``layout.default_delivery_ref_path`` so agent
     runtimes can route default-target and fallback owner notices on protocol 1.
     """

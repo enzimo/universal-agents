@@ -153,17 +153,26 @@ def request_chat_route(
     so it is used only for a verified ``person_id``: work verified for nobody
     (an unsigned request, or a chat app's request on a team with gateway users
     off) reaches only its own chat, the one it came from, or no chat.
+    A ``GatewayContext`` without a non-empty ``delivery_ref`` (for instance a
+    pre-upgrade 0.9 message whose legacy chat fields were dropped on decode)
+    cannot be routed on protocol 1, so it falls through to the configured
+    owner route (when that carries a ``delivery_ref``) or returns ``None``.
     """
     context = getattr(meta, "gateway_context", None)
     route = getattr(header, "response_routing_key", None)
-    if context is not None and route and route not in agent_ids:
+    delivery_ref = str(getattr(context, "delivery_ref", None) or "").strip()
+    if context is not None and delivery_ref and route and route not in agent_ids:
         return ChatRoute(route, context)
     configured = (
         configured_owner_route(getattr(agent, "instance_config_path", None), person_id)
         if person_id
         else None
     )
-    return ChatRoute(*configured) if configured else None
+    if configured:
+        configured_route, configured_context = configured
+        if str(getattr(configured_context, "delivery_ref", None) or "").strip():
+            return ChatRoute(configured_route, configured_context)
+    return None
 
 
 def stuck_task_settings(agent: Any) -> StuckTaskSettings:

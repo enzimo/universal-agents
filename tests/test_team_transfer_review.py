@@ -67,6 +67,12 @@ def backup(tmp_path):
         manager_agent_id=None,
     )
     for key in ("sched_first", "sched_second"):
+        people.upsert_scheduled_target(
+            scheduled_job_id=key,
+            session_key="sess_ana",
+            conversation_id=f"conv_{key}",
+            owner_canonical_user_id="usr_ana",
+        )
         if key == "sched_first":
             store.add(
                 _schedule(key, "usr_ana", repeat_count=5), remaining_count_override=2
@@ -139,7 +145,7 @@ def test_two_edited_batches_preserve_ids_and_do_not_repeat_memories(backup):
         files,
         lambda r: (
             r.section in {"settings", "people"}
-            or r.key in {schedule.key, first_memory.key, "session/sess_ana"}
+            or r.key in {schedule.key, "scheduled_target/sched_first", first_memory.key, "session/sess_ana"}
         ),
         confirm=True,
     )
@@ -157,7 +163,7 @@ def test_two_edited_batches_preserve_ids_and_do_not_repeat_memories(backup):
 
     choose(
         files,
-        lambda r: r.section != "schedules" or r.key == "schedule/sched_second",
+        lambda r: r.section != "schedules" or r.key in {"schedule/sched_second", "scheduled_target/sched_second"},
         confirm=True,
     )
     write_batch(files)
@@ -209,7 +215,7 @@ def test_later_batch_is_refused_while_the_runtime_lock_is_held(backup):
     write_batch(files)
     choose(
         files,
-        lambda r: r.key in {"schedule/sched_first", "session/sess_ana"},
+        lambda r: r.key in {"schedule/sched_first", "scheduled_target/sched_first", "session/sess_ana"},
         confirm=True,
     )
     from runtime_hosting.process_run import acquire_process_run
@@ -256,7 +262,7 @@ async def test_browser_requires_private_token_and_validated_exact_review(backup)
                     "section": r.section,
                     "key": r.key,
                     "selected": r.section in {"settings", "people"}
-                    or r.key in {"schedule/sched_first", "session/sess_ana"},
+                    or r.key in {"schedule/sched_first", "scheduled_target/sched_first", "session/sess_ana"},
                     "confirmed": r.key == "schedule/sched_first",
                     "text": files.text(r),
                 },
@@ -315,7 +321,7 @@ def test_schedule_repeat_edits_set_actual_remaining_runs(
         files,
         lambda r: (
             r.section in {"settings", "people"}
-            or r.key in {record.key, "session/sess_ana"}
+            or r.key in {record.key, "scheduled_target/sched_first", "session/sess_ana"}
         ),
         confirm=True,
     )
@@ -443,7 +449,11 @@ def test_schedule_requires_its_session_and_validation_changes_no_stored_state(ba
         before_version = conn.execute("PRAGMA schema_version").fetchone()[0]
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
             conn.execute("CREATE TABLE unintended (id TEXT)")
-    choose(files, lambda r: r.key == "schedule/sched_first", confirm=True)
+    choose(
+        files,
+        lambda r: r.key in {"schedule/sched_first", "scheduled_target/sched_first"},
+        confirm=True,
+    )
     choices, overrides = files.choices(require_confirmation=True)
     plan, _ = plan_import(
         reader,
@@ -453,6 +463,10 @@ def test_schedule_requires_its_session_and_validation_changes_no_stored_state(ba
         overrides=overrides,
         allow_existing=True,
     )
+    by_key = {r.key: r for r in plan.records if r.section == "schedules"}
+    assert by_key["scheduled_target/sched_first"].outcome is RecordOutcome.REFUSED
+    assert "chat session sess_ana" in by_key["scheduled_target/sched_first"].reason
+    assert by_key["schedule/sched_first"].outcome is RecordOutcome.REFUSED
     assert any("chat session sess_ana" in r.reason for r in plan.records)
     with read_only_repositories(), connect_sqlite(db) as conn:
         assert (
@@ -550,7 +564,7 @@ def test_invalid_later_edits_are_refused_without_blocking_the_instance(backup, i
         edited = (files.text(record).replace("interval_ms: 3600000", "interval_ms: null")
                   .replace("cron_expression: null", "cron_expression: '0 0 31 2 *'")
                   .replace("cron_timezone: null", "cron_timezone: UTC"))
-        selected = {record.key, "session/sess_ana"}
+        selected = {record.key, "scheduled_target/sched_first", "session/sess_ana"}
     original = files.text(record)
     (directory / record.file).write_text(edited)
     choose(files, lambda row: row.key in selected, confirm=True)
@@ -581,7 +595,8 @@ async def test_browser_returns_an_editable_yaml_error_and_allows_correction(back
     record = next(row for row in files.review.records if row.key == key)
     original = files.text(record)
     invalid = "value: [unterminated\n" if section == "settings" else original.replace("cron_expression: null", "cron_expression: [unterminated")
-    choose(files, lambda row: row.section in {"settings", "people"} or row.key in {key, "session/sess_ana"})
+    extra_keys = {key, "scheduled_target/sched_first", "session/sess_ana"} if section == "schedules" else {key, "session/sess_ana"}
+    choose(files, lambda row: row.section in {"settings", "people"} or row.key in extra_keys)
     headers = {"X-Transfer-Token": "test-token"}
     async with TestClient(TestServer(build_review_app(files, "test-token"))) as client:
         payload = dict(section=section, key=key, selected=True, text=invalid, confirmed=section == "schedules")
@@ -608,7 +623,11 @@ async def test_browser_schedule_confirmation_names_submitted_text_despite_an_ext
     record = next(row for row in files.review.records if row.key == "schedule/sched_first")
     reviewed = files.text(record)
     external = reviewed.replace("Run sched_first", "Externally changed instructions")
-    choose(files, lambda row: row.section in {"settings", "people"} or row.key in {record.key, "session/sess_ana"})
+    choose(
+        files,
+        lambda row: row.section in {"settings", "people"}
+        or row.key in {record.key, "scheduled_target/sched_first", "session/sess_ana"},
+    )
     write_bytes = safe_open.write_bytes
 
     def external_save(root, parts, data):

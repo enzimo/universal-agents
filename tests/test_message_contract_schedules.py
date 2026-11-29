@@ -153,7 +153,10 @@ def test_exact_detail_preserves_instruction_ledger_and_owner_scope(agent: Any, t
     raw = read_runtime_detail(created["schedule_id"])
     assert set(raw) == DETAIL_FIELDS | {"gateway_context"}, "Review new runtime fields before allowing them into detail."
     assert raw["gateway_context"]["canonical_user_id"], "The raw runtime context must exercise the privacy exclusion."
-    assert raw["gateway_context"]["chat_id"] is None, "schedules.install never stores raw chat_id in gateway_context."
+    for forbidden in ("session_key", "channel_name", "user_id", "chat_id", "thread_id"):
+        assert forbidden not in raw["gateway_context"], (
+            f"schedules.install never stores raw {forbidden} in gateway_context."
+        )
     safe = {key: raw[key] for key in DETAIL_FIELDS}
     text = json.dumps(safe, ensure_ascii=False, sort_keys=True)
     assert len(text) > 16384

@@ -723,6 +723,7 @@ class GatewayProtocol1WorkBridge:
         manager_client: GatewayManagerClient,
         identity_provider: Callable[[], HostIdentity],
         admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
+        person_id_resolver: Optional[Callable[[str], Optional[str]]] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -739,6 +740,7 @@ class GatewayProtocol1WorkBridge:
         self._manager_client = manager_client
         self._identity_provider = identity_provider
         self._admin_targets_resolver = admin_targets_resolver
+        self._person_id_resolver = person_id_resolver
         self._clock = clock
         self._logger = logger
         # Keys of frames whose chat delivery already succeeded while the subsequent
@@ -1003,6 +1005,55 @@ class GatewayProtocol1WorkBridge:
         self._delivered_admin_targets.pop(key, None)
         return status
 
+    def _authority_context(
+        self,
+        verified: VerifiedFrame,
+        *,
+        kind: str,
+        task_id: Optional[str],
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Extract verified ``(canonical_user_id, root_task_id)`` from ``verified.authority`` (C53).
+
+        When a verified authority token names a person via ``person_ref``, resolve it to
+        ``canonical_user_id`` through the gateway's people directory and refuse delivery
+        if unknown so cross-person notices cannot bypass owner binding even when
+        ``gateway_requests`` has no row for ``task_id``.
+        """
+
+        authority = verified.authority
+        if authority is None:
+            return None, None
+        token = authority.token
+        root_task_id: Optional[str] = None
+        bound_to = getattr(token, "bound_to", None)
+        if getattr(bound_to, "type", None) == "root_task":
+            raw_root = getattr(bound_to, "id", None)
+            if isinstance(raw_root, str) and raw_root.strip():
+                root_task_id = raw_root.strip()
+        raw_person = getattr(token, "person", None)
+        if not isinstance(raw_person, str) or not raw_person.strip():
+            return None, root_task_id
+        person_ref = raw_person.strip()
+        resolved_person = (
+            self._person_id_resolver(person_ref)
+            if self._person_id_resolver is not None
+            else None
+        )
+        if not resolved_person or not resolved_person.strip():
+            self._logger.warning(
+                "Gateway refused protocol 1 %s because its verified authority token named an unknown person_ref. "
+                "event=gateway_edge_authority_person_unknown kind=%s task_id=%s root_task_id=%s "
+                "message_id=%s person_ref=%s",
+                kind,
+                kind,
+                task_id or "-",
+                root_task_id or "-",
+                verified.frame.message_id,
+                person_ref,
+            )
+            raise DeliveryRefused("task_unknown", task_id=task_id or None)
+        return resolved_person.strip(), root_task_id
+
     def _resolve_delivery_or_refuse(
         self,
         *,
@@ -1012,14 +1063,19 @@ class GatewayProtocol1WorkBridge:
         conversation_id: Optional[str],
         message_id: str,
         require_request_session_match: bool = True,
+        person_id: Optional[str] = None,
+        root_task_id: Optional[str] = None,
     ) -> ResolvedProtocol1Delivery:
         request_record = self._requests.get_by_task_id(task_id) if task_id else None
+        if request_record is None and root_task_id and root_task_id != task_id:
+            request_record = self._requests.get_by_task_id(root_task_id)
         try:
             return self._projection.resolve_protocol1_delivery(
                 delivery_ref=delivery_ref,
                 task_id=task_id or None,
                 conversation_id=conversation_id,
                 request_record=request_record,
+                person_id=person_id,
                 message_id=message_id,
                 require_request_session_match=require_request_session_match,
             )
@@ -1173,6 +1229,11 @@ class GatewayProtocol1WorkBridge:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
         if str(recipient.get("type") or "") == "administrators":
             return await self._deliver_admin_notify(delivery, body=body, task_id=task_id)
+        person_id, root_task_id = self._authority_context(
+            verified,
+            kind="person.notify",
+            task_id=task_id or None,
+        )
         raw_conv = body.get("conversation_id")
         resolved = self._resolve_delivery_or_refuse(
             kind="person.notify",
@@ -1181,6 +1242,8 @@ class GatewayProtocol1WorkBridge:
             conversation_id=str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None,
             message_id=verified.frame.message_id,
             require_request_session_match=False,
+            person_id=person_id,
+            root_task_id=root_task_id,
         )
         envelope = decode_person_notify_envelope(verified, resolved=resolved)
         await self._manager_client.handle_response(envelope)
@@ -1272,6 +1335,7 @@ def create_gateway_protocol1_work_bridge(
     manager_client: GatewayManagerClient,
     identity_provider: Callable[[], HostIdentity],
     admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
+    person_id_resolver: Optional[Callable[[str], Optional[str]]] = None,
     partitions: Optional[int] = None,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
@@ -1297,6 +1361,7 @@ def create_gateway_protocol1_work_bridge(
         manager_client=manager_client,
         identity_provider=identity_provider,
         admin_targets_resolver=admin_targets_resolver,
+        person_id_resolver=person_id_resolver,
         clock=clock,
         logger=logger,
     )

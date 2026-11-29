@@ -522,7 +522,10 @@ def save_schedule(
         payload_header=MessageHeader(from_agent_id="gateway", to_routing_path=MANAGER_ID),
         payload_meta=MessageMeta(
             gateway_context=GatewayContext(
-                canonical_user_id=owner, task_context=signed, heartbeat_source_id=heartbeat_source_id
+                canonical_user_id=owner,
+                delivery_ref=f"dr_{schedule_id}",
+                task_context=signed,
+                heartbeat_source_id=heartbeat_source_id,
             )
         ),
         interval_ms=86_400_000,  # daily, until removed

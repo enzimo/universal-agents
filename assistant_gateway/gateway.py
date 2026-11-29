@@ -795,15 +795,22 @@ def _build_delivery_projection(
 ) -> GatewayDeliveryProjection:
     """Compose ``GatewayDeliveryProjection`` and publish the owner's opaque default delivery_ref."""
 
-    if delivery_refs is not None and config.user.default_session_key:
-        from custom_transport.protocol1.delivery_refs import write_owner_default_delivery_ref
+    from custom_transport.protocol1.delivery_refs import (
+        default_target_session_key,
+        write_owner_default_delivery_ref,
+    )
 
+    proactive_default_key = default_target_session_key(
+        proactive_base_session_key=config.heartbeat.session_key,
+        interactive_default_session_key=config.user.default_session_key,
+    )
+    if delivery_refs is not None and proactive_default_key:
         try:
             write_owner_default_delivery_ref(
                 config.layout,
                 team_id=config.manager.team_id,
                 owner_canonical_user_id=config.user.canonical_user_id,
-                default_session_key=config.user.default_session_key,
+                default_session_key=proactive_default_key,
                 delivery_refs=delivery_refs,
             )
         except OSError as exc:
@@ -833,8 +840,8 @@ def _build_delivery_projection(
                 chat_id=f"cli:{config.instance_name}",
             )
         return session_service.resolve_session(
-            requested_session_key=config.user.default_session_key,
-            default_session_key=config.user.default_session_key,
+            requested_session_key=proactive_default_key,
+            default_session_key=proactive_default_key,
             manager_agent_id=manager_id_provider(),
             owner_canonical_user_id=owner,
             default_owner_canonical_user_id=owner,
@@ -845,6 +852,7 @@ def _build_delivery_projection(
     return GatewayDeliveryProjection(
         settings=GatewayDeliveryProjectionSettings(
             default_session_key=config.user.default_session_key,
+            default_target_session_key=proactive_default_key,
         ),
         sessions=sessions,
         delivery=delivery,
@@ -985,6 +993,7 @@ def _gateway_protocol1_work_bridge(
             identity_repository=identity_repository,
             delivery_refs=getattr(projection, "_delivery_refs", None),
         ),
+        person_id_resolver=_person_references(config).person_id,
         logger=logger,
     )
     message_host.attach_work_bridge(bridge)

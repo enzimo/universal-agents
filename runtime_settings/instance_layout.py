@@ -545,11 +545,12 @@ class InstanceLayout:
     def default_delivery_ref_path(self) -> Path:
         """Opaque delivery reference for the configured owner's default notification target.
 
-        Written by the launcher or gateway from ``default_session_key`` and the instance's
-        delivery-reference key (``custom_transport.protocol1.delivery_refs``). Holds only
-        the opaque ``dr_`` reference, team id, and owner id — never the raw session key or
-        key material — so agent runtimes can address default-target notices on protocol 1
-        without seeing chat details.
+        Written by the launcher or gateway from the dedicated proactive default-target
+        session key (``default_target_session_key``) and the instance's delivery-reference
+        key (``custom_transport.protocol1.delivery_refs``). Holds only the opaque ``dr_``
+        reference, team id, and owner id — never the raw session key or key material — so
+        agent runtimes can address default-target notices on protocol 1 without seeing
+        chat details.
         """
 
         return self.runtime_dir / DEFAULT_DELIVERY_REF_FILENAME

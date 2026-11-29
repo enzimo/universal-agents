@@ -43,6 +43,7 @@ def _write_config(
     notification_routing_mode: str = "source_thread_or_default",
 ) -> Path:
     from custom_transport.protocol1.delivery_refs import (
+        default_target_session_key,
         ensure_delivery_ref_key,
         write_owner_default_delivery_ref,
     )
@@ -67,16 +68,23 @@ def _write_config(
         config.layout,
         team_id=config.manager.team_id,
         owner_canonical_user_id=config.user.canonical_user_id,
-        default_session_key=config.user.default_session_key,
+        default_session_key=default_target_session_key(
+            proactive_base_session_key=config.heartbeat.session_key,
+            interactive_default_session_key=config.user.default_session_key,
+        ),
     )
     return saved
 
 
 def _expected_default_delivery_ref(config_path: Path) -> str:
-    from custom_transport.protocol1.delivery_refs import DeliveryRefs
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs, default_target_session_key
 
     config = GatewayInstanceConfig.load(config_path)
-    return DeliveryRefs.load(config.layout, config.manager.team_id).ref(config.user.default_session_key)
+    target_key = default_target_session_key(
+        proactive_base_session_key=config.heartbeat.session_key,
+        interactive_default_session_key=config.user.default_session_key,
+    )
+    return DeliveryRefs.load(config.layout, config.manager.team_id).ref(target_key)
 
 
 def _fake_agent(

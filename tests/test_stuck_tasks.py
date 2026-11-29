@@ -781,7 +781,7 @@ async def test_unverified_work_with_no_chat_of_its_own_never_uses_a_configured_p
 
     def configured_route(config_path, person_id):  # the configured user's chat, as instance config gives it
         asked.append(person_id)
-        return "gateway.instance.owner", GatewayContext(session_key="telegram:owner", channel_name="telegram")
+        return "gateway.instance.owner", GatewayContext(delivery_ref="dr_telegram_owner")
 
     monkeypatch.setattr(stuck_tasks_module, "configured_owner_route", configured_route)
     old = stored_file(lead, "att_old", "photo.png", folder=ADAPTER_HOST_FOLDER)

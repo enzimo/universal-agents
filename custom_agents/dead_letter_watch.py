@@ -171,12 +171,48 @@ def dead_letter_notice_id(team_id: str, records: Sequence[DeadLetterRecord]) -> 
     return f"dead_letters:{sha256(identity.encode()).hexdigest()}"
 
 
+def _protocol1_admin_chat(agent: Any) -> ChatRoute | None:
+    """Protocol 1 administrator notice route, independent of the initial owner's standing (C55).
+
+    On protocol 1, dead-letter chat notices emit ``person.notify`` with
+    ``recipient={"type": "administrators"}`` so the gateway delivers to every
+    currently active administrator (or records the Status finding if none exist).
+    """
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from custom_messages.contracts.routing_v1 import GatewayContext
+
+    path = getattr(agent, "instance_config_path", None)
+    instance_name: str | None = None
+    route = ""
+    if path:
+        config = GatewayInstanceConfig.load_for_process(path)
+        instance_name = config.instance_name
+        route = str(config.manager.response_queue_name or "").strip()
+    if not route:
+        route = str(getattr(agent, "_protocol1_default_edge", None) or "").strip()
+    if not route:
+        return None
+    return ChatRoute(
+        route,
+        GatewayContext(
+            gateway_instance_name=instance_name,
+            delivery_mode="agent_notification",
+        ),
+    )
+
+
 async def _send_chat(agent: Any, message: StuckMessage, notice_id: str) -> bool:
     """A chat failure must not undo successful durable Inbox reporting."""
 
     try:
+        route_loader = (
+            _protocol1_admin_chat
+            if getattr(agent, "_protocol1_work_bridge", None) is not None
+            else _owner_chat
+        )
         route = await agent.task_manager.operations_runtime.run(
-            partial(_owner_chat, agent)
+            partial(route_loader, agent)
         )
         return await send_chat_notice(
             agent,

@@ -64,14 +64,12 @@ LONG_AGO = "2020-01-01T00:00:00+00:00"
 TELEGRAM = {"channel_name": "telegram", "user_id": "tg-42", "chat_id": "42"}
 
 
-def _schedule(schedule_id: str, owner: str | None, *, session: str | None = "sess_ana", delivery_ref: str | None = None, **fields: Any) -> ScheduledMessage:
+def _schedule(schedule_id: str, owner: str | None, *, delivery_ref: str | None = None, **fields: Any) -> ScheduledMessage:
     context = GatewayContext(
         gateway_instance_name="alpha",
         canonical_user_id=owner,
-        session_key=session,
         delivery_ref=delivery_ref,
         delivery_mode="proactive",
-        **(TELEGRAM if session is not None else {}),
     )
     values: dict[str, Any] = {
         "schedule_id": schedule_id,
@@ -129,7 +127,7 @@ def _schedules(store: ScheduleStore, heartbeat_source: str) -> None:
                    cron_timezone="Europe/Lisbon", paused_until=FAR_FUTURE, next_fire_at=None), True),
         (_schedule("sched_once_past", "usr_ana", interval_ms=None, repeat_count=1), True),
         (_schedule("sched_once_future", "usr_ana", interval_ms=None, repeat_count=1, next_fire_at=FAR_FUTURE), True),
-        (_schedule("sched_gone", "usr_gone", session="sess_gone"), True),
+        (_schedule("sched_gone", "usr_gone"), True),
         (_schedule("sched_unvouched", "usr_ana"), False),
         (_schedule("sched_worker", "usr_ana", claim_named_agent_type=WORKER), True),
         (launcher, False),
@@ -289,14 +287,12 @@ def test_agent_installed_member_recurring_schedule_carries_chat_target_via_deliv
     member_sched = _schedule(
         "sched_ben_weekly",
         "usr_ben",
-        session=None,
         delivery_ref=old_ref,
         payload_meta=MessageMeta(
             conversation_id="conv_ben_weekly_dedicated",
             gateway_context=GatewayContext(
                 gateway_instance_name="alpha",
                 canonical_user_id="usr_ben",
-                session_key=None,
                 delivery_ref=old_ref,
                 delivery_mode="proactive",
             ),

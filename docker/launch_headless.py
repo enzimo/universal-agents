@@ -3343,14 +3343,21 @@ def main() -> int:
     )
     if stopped_or_refused is not None:
         return stopped_or_refused
-    if config.user.default_session_key and config.layout.trust_delivery_ref_key_path.exists():
-        from custom_transport.protocol1.delivery_refs import write_owner_default_delivery_ref
+    if config.layout.trust_delivery_ref_key_path.exists():
+        from custom_transport.protocol1.delivery_refs import (
+            default_target_session_key,
+            write_owner_default_delivery_ref,
+        )
 
+        proactive_default_key = default_target_session_key(
+            proactive_base_session_key=config.heartbeat.session_key,
+            interactive_default_session_key=config.user.default_session_key,
+        )
         write_owner_default_delivery_ref(
             config.layout,
             team_id=config.manager.team_id,
             owner_canonical_user_id=config.user.canonical_user_id,
-            default_session_key=config.user.default_session_key,
+            default_session_key=proactive_default_key,
         )
 
     return run_supervised(

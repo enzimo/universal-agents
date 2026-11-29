@@ -33,6 +33,7 @@ class GatewayDeliveryProjectionSettings:
     """Stable fallback settings for inbound delivery projection."""
 
     default_session_key: str
+    default_target_session_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -328,6 +329,10 @@ class GatewayDeliveryProjection:
 
         if not metadata.delivery_ref or self._delivery_refs is None:
             return None
+        default_session = self._match_default_target_session_ref(metadata.delivery_ref)
+        if default_session is not None:
+            self._refuse_other_persons_session(metadata, default_session)
+            return default_session
         person_id = (
             getattr(metadata.gateway_context, "canonical_user_id", None)
             if metadata.gateway_context is not None
@@ -504,6 +509,21 @@ class GatewayDeliveryProjection:
         resolved session belongs to another person.
         """
 
+        if (
+            person_id
+            and request_record is not None
+            and request_record.owner_canonical_user_id
+            and request_record.owner_canonical_user_id != person_id
+        ):
+            self._logger.error(
+                "Protocol 1 verified authority person disagreed with stored request owner; refusing delivery. "
+                "event=gateway_delivery_request_owner_mismatch person_id=%s request_owner=%s task_id=%s message_id=%s",
+                person_id,
+                request_record.owner_canonical_user_id,
+                task_id or "-",
+                message_id or "-",
+            )
+            raise DeliveryPersonMismatch(person_id)
         expected_owner = person_id or (
             request_record.owner_canonical_user_id if request_record is not None else None
         )
@@ -661,13 +681,13 @@ class GatewayDeliveryProjection:
                 message_id=message_id,
             )
 
-        session = self._match_direct_session_ref(
-            delivery_ref=delivery_ref,
-            request_record=request_record,
-            scheduled_job_id=scheduled_job_id,
-        )
+        session = self._match_default_target_session_ref(delivery_ref)
         if session is None:
-            session = self._match_default_target_session_ref(delivery_ref)
+            session = self._match_direct_session_ref(
+                delivery_ref=delivery_ref,
+                request_record=request_record,
+                scheduled_job_id=scheduled_job_id,
+            )
         if session is None:
             session = self._scan_sessions_for_delivery_ref(
                 delivery_ref=delivery_ref,
@@ -705,16 +725,17 @@ class GatewayDeliveryProjection:
     def _match_default_target_session_ref(self, delivery_ref: str) -> SessionRecord | None:
         """Resolve the owner's configured default target ONLY when ``delivery_ref`` matches its exact HMAC."""
 
-        if self._delivery_refs is None or not self._settings.default_session_key:
+        target_key = self._settings.default_target_session_key
+        if self._delivery_refs is None or not target_key:
             return None
         if not hmac.compare_digest(
-            self._delivery_refs.ref(self._settings.default_session_key),
+            self._delivery_refs.ref(target_key),
             delivery_ref,
         ):
             return None
         if self._resolve_default_target_session is not None:
             return self._resolve_default_target_session()
-        return self._sessions.get_session(self._settings.default_session_key)
+        return self._sessions.get_session(target_key)
 
     def _match_direct_session_ref(
         self,

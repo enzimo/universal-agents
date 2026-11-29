@@ -863,7 +863,8 @@ def _require_related_records(records, planned, known, context):
     for decision in planned:
         record = parsed[decision.key]
         if (
-            record.kind
+            decision.outcome is not RecordOutcome.REFUSED
+            and record.kind
             in {
                 ScheduleRecordKind.SCHEDULE,
                 ScheduleRecordKind.SCHEDULED_TARGET,
