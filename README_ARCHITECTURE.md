@@ -3785,6 +3785,39 @@ still pass the credential-shape check. The broker derives identity from
 the signed task context and chooses the credential from the tool's account link
 on every use.
 
+Catalog credentials never read process environment variables, `team.env`, or
+`*_FILE` pointers (`secure_tool_broker/credential_catalog.py`). The broker's
+environment holds internal secrets such as the gateway signing key and the
+broker token. If an agent could point a catalog key at an environment variable,
+a brokered action could send those secrets out, and an unset name would tell the
+agent which variables exist.
+
+`credential.register_existing_source` follows three rules:
+
+- It accepts only the registered password-manager sources (`bitwarden`,
+  `onepassword`, `keepass`, `vault`, `sealbox`). A request that names
+  `source: env` or an environment variable is refused before any lookup with
+  `credential_env_source_unsupported`.
+- It only adds new keys. An existing `credential_key` is refused with
+  `credential_key_already_exists`, first by a lookup and again inside the SQLite
+  insert (`CredentialCatalogStore.insert_credential_if_absent`), so two
+  concurrent requests cannot both write. Before this change the action silently
+  overwrote the entry; the person now replaces a credential through the broker's
+  own form.
+- New entries are recorded as registered by an agent, not as approved by the
+  person.
+
+Catalog entries saved by older versions with `source: env` are no longer
+resolved: using one fails with `credential_env_source_removed`, and the person
+can still delete it through the deletion form. The broker logs one warning per
+such entry, naming owner, key, field and variable name but never a value
+(`warn_legacy_env_catalog_entry`), at startup and when a team transfer imports
+the entry (`secure_tool_broker/credential_transfer.py`). Neither refuses to
+start or import. `CatalogSourceRef` keeps its `env_var` and `file_fallback`
+fields and its `source` field description unchanged but unused, so the frozen
+`broker_credentials/2` team-transfer format does not change and the warning can
+still name the old variable.
+
 ### Broker pages inside Web Chat cards
 
 When Web Chat needs a credential, sign-in, account link, model key or the

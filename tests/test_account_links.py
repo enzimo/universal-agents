@@ -1013,7 +1013,7 @@ async def test_gate_link_form_is_admin_only_ignores_sharing_and_works_with_auth_
     gitea_tool = catalogs.current().tools["http:gitea"]
     TeamAccountSharing(store, TEST_TEAM).choose_tool(gitea_tool, AccountSharing.PRIVATE, by="admin-1")
 
-    saved_env_values: dict[str, dict[str, str]] = {}
+    collected_values: dict[str, dict[str, str]] = {}
     from tests.broker_web_support import fake_sealbox
 
     held = fake_sealbox(monkeypatch)
@@ -1029,7 +1029,7 @@ async def test_gate_link_form_is_admin_only_ignores_sharing_and_works_with_auth_
         from secure_tools.providers import ToolResult
 
         key = spec["credential_key"]
-        saved_env_values[key] = dict(values)
+        collected_values[key] = dict(values)
         existing = load_catalog(scope=scope)
         fields = {}
         for field_spec in spec["fields"]:
@@ -1172,7 +1172,7 @@ async def test_gate_link_form_is_admin_only_ignores_sharing_and_works_with_auth_
         TEST_TEAM, "http:public_gated", LinkOwnerKind.TEAM, TEST_TEAM, purpose=LinkPurpose.GATE
     )
     assert stored_docs_gate is not None
-    assert saved_env_values["http-gitea-gate"] == {"client_secret": "CF-TOP-SECRET"}
+    assert collected_values["http-gitea-gate"] == {"client_secret": "CF-TOP-SECRET"}
 
 
 @pytest.mark.asyncio

@@ -1719,8 +1719,21 @@ service. Built-in templates live in `ua_definitions/credential_templates/builtin
 approved agent-customized variants default to
 `<instance_root>/credential_template_overrides.yaml`; see
 `ua_definitions/credential_templates/credential_template_overrides.example.yaml` for a
-non-secret override example. Existing bootstrap env or Docker-secret
-credentials are registered by user-named env var, not copied into the catalog.
+non-secret override example.
+
+Workflow credentials in the catalog never read process environment variables,
+`team.env`, or Docker secrets. `credential.register_existing_source` accepts
+only registered password-manager sources (`bitwarden`, `onepassword`, `keepass`,
+`vault`, `sealbox`) for new keys and refuses to replace an existing key. To add
+or replace a credential, enter it through the broker's secure form or `/link`
+(which saves a new copy in the instance's credential store rather than keeping
+an external password-manager reference), or register a password-manager item
+under a new key. Existing catalog rows whose source was `env` are no longer
+resolved (they fail closed with `credential_env_source_removed`), and the broker
+logs a warning naming each affected owner, key, field, and variable name at
+startup and during team-transfer import; re-enter each credential through the
+broker's form or `/link`, or remove the obsolete row through the broker's
+deletion form.
 
 To store reusable broker auth payloads in Vault or Bitwarden instead of
 long-lived broker files, configure:

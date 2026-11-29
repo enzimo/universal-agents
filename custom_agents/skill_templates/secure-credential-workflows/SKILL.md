@@ -311,11 +311,24 @@ When a workflow needs a new named credential:
 - If no catalog metadata exists but the user names the exact key to repair,
   reuse that key.
 - Do not invent a new credential key unless the user asks for a separate
-  credential.
-- Bootstrap credentials already supplied through `team.env`, a broker env file,
-  or Docker secrets should be registered by user-named env var with
-  `credential_catalog.credential.register_existing_source`; do not scan env
-  vars or ask the user to paste the secret.
+  credential or is pointing a new key at an existing password-manager item.
+- `credential_catalog.credential.register_existing_source` only registers a new
+  `credential_key` backed by an existing password-manager item (Bitwarden,
+  1Password, KeePass, Vault, or Sealbox). It refuses environment variables and
+  `team.env` (`credential_env_source_unsupported`) and refuses to replace an
+  existing `credential_key` (`credential_key_already_exists`, leaving the stored
+  entry unchanged).
+- To replace or repair an existing `credential_key` — including an entry that
+  points at an external password-manager item or an old env-backed entry — start
+  a `secure_credential_collection_request` with the same `credential_key` so the
+  person enters the new value in the broker's secure form (which saves a new
+  copy in the instance store rather than keeping an external password-manager
+  reference), or register the password-manager item under a new
+  `credential_key`. For an old env-backed entry (`credential_env_source_removed`),
+  the person can also delete it through the broker's deletion form first, or
+  link a fresh credential with `/link`.
+- Never ask the broker to read a catalog credential from an environment
+  variable, `team.env`, or a Docker secret.
 
 ## Deleting Credentials
 
@@ -563,11 +576,14 @@ raw credential in any field.
   - New instances default to `write_source="sealbox"`: username/password fields
     become Sealbox credential records, custom secret fields become Sealbox
     secrets, and the catalog retains only source refs.
-  - `credential.register_existing_source` maps a catalog `field_name` to a
-    password-manager source `item_id` or `item_name` and `field_ref`. A spaced
-    manager item name such as `team-nats-agents :: default :: home_assistant`
-    is valid as `item_name`, but do not reuse it as the catalog key. `::` is
-    valid inside a catalog key; ` :: ` with spaces is not.
+  - `credential.register_existing_source` creates a new catalog entry mapping a
+    catalog `field_name` to an existing password-manager source `item_id` or
+    `item_name` and `field_ref`. It refuses environment variables / `team.env`
+    (`credential_env_source_unsupported`) and refuses to replace an existing
+    `credential_key` (`credential_key_already_exists`). A spaced manager item
+    name such as `team-nats-agents :: default :: home_assistant` is valid as
+    `item_name`, but do not reuse it as the catalog key. `::` is valid inside a
+    catalog key; ` :: ` with spaces is not.
   - `credential.bind_for_openshell` takes the `tool_id` whose linked account
     code should use and returns a `lease_id`; release it afterward with
     `credential.release_openshell_binding` and that `lease_id`. See OpenShell

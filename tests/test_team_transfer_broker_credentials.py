@@ -31,7 +31,7 @@ X_APP = '{"client_id": "team-app", "client_secret": "team-app-secret-value"}'
 MODEL_KEY = "sk-team-model-key-value"
 BW_SESSION = "bitwarden-session-value"
 STORED_API_KEY = "team-api-key-kept-in-sealbox"
-ENV_API_KEY = "api-key-from-the-environment"
+EXTERNAL_API_KEY = "api-key-from-external-manager"
 
 
 class _FakeSealboxCli:
@@ -457,7 +457,7 @@ def test_export_refuses_a_stored_field_it_cannot_read_from_the_store(
             name = "bitwarden"
 
             def get_secret(self, _request):
-                return ENV_API_KEY
+                return EXTERNAL_API_KEY
 
         real_get_source = get_credential_source
         monkeypatch.setattr(
@@ -483,7 +483,7 @@ def test_export_refuses_a_stored_field_it_cannot_read_from_the_store(
     with pytest.raises(RuntimeError, match="Could not read the credential mixed_api field api_key") as raised:
         export_credentials(TEST_TEAM, [])
     assert reason in str(raised.value)
-    assert ENV_API_KEY not in str(raised.value)
+    assert EXTERNAL_API_KEY not in str(raised.value)
 
 
 def test_distinct_catalog_names_keep_distinct_imported_secrets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
