@@ -208,6 +208,7 @@ class _VerifiedNoticeItem:
     raw_sha256: str = ""
     old_envelope: Optional[OldEnvelopeSummary] = None
     person_labels: tuple[str, ...] = ()
+    is_admin_notify: bool = False
 
 
 @dataclass(frozen=True)
@@ -329,6 +330,22 @@ def _ns_to_datetime(ts_ns: int) -> datetime:
 def _notice_id_for_receipts(team_id: str, receipt_keys: Sequence[tuple[str, str]]) -> str:
     canonical = json.dumps([team_id, sorted(set(receipt_keys))], separators=(",", ":"))
     return f"p1_dlq:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"[:120]
+
+
+def _raw_copy_is_admin_notify(raw_bytes: bytes) -> bool:
+    """Return whether a raw set-aside frame is an administrators ``person.notify`` (C36 loop guard)."""
+
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+        return False
+    if not isinstance(parsed, Mapping) or parsed.get("kind") != "person.notify":
+        return False
+    body = parsed.get("body")
+    if not isinstance(body, Mapping):
+        return False
+    recipient = body.get("recipient")
+    return isinstance(recipient, Mapping) and recipient.get("type") == "administrators"
 
 
 def _verified_item_kind(item: _VerifiedNoticeItem) -> str:
@@ -1124,9 +1141,10 @@ class DeadLetterService:
         raw_sha256 = str(raw_info["sha256"])
         raw_status = "not_stored"
         old_envelope: Optional[OldEnvelopeSummary] = None
+        is_admin_notify = False
 
         if raw_stored:
-            raw_status, old_envelope = await self._verify_raw_copy(
+            raw_status, old_envelope, is_admin_notify = await self._verify_raw_copy(
                 live.nc,
                 issuer_runtime=issuer_runtime,
                 copy_id=copy_id,
@@ -1167,6 +1185,7 @@ class DeadLetterService:
             raw_sha256=raw_sha256,
             old_envelope=old_envelope,
             person_labels=person_labels,
+            is_admin_notify=is_admin_notify,
         )
 
     async def _verify_raw_copy(
@@ -1181,13 +1200,13 @@ class DeadLetterService:
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
         departed_delivery_refs: frozenset[str] = frozenset(),
-    ) -> tuple[str, Optional[OldEnvelopeSummary]]:
+    ) -> tuple[str, Optional[OldEnvelopeSummary], bool]:
         raw_subj = dlq_raw_subject(self._team_id, issuer_runtime, copy_id)
         stored = await get_stream_message(
             nc, self._dlq_stream, last_by_subj=raw_subj, timeout=self._api_timeout_seconds
         )
         if stored is None:
-            return "missing", None
+            return "missing", None, False
 
         # C04/F9: Check departed standing immediately when fetching any raw copy; delete straight away
         # and never surface departed upgrade_old_format prompt text in administrator notices.
@@ -1206,15 +1225,15 @@ class DeadLetterService:
                 issuer_runtime,
                 copy_id,
             )
-            return "departed_deleted", None
+            return "departed_deleted", None, False
 
         actual_sha = b64url(hashlib.sha256(stored.data).digest())
         if len(stored.data) != expected_size or actual_sha != expected_sha256:
-            return "mismatch", None
+            return "mismatch", None, False
 
         if reason == "upgrade_old_format":
-            return "ok", extract_old_envelope_summary(stored.data)
-        return "ok", None
+            return "ok", extract_old_envelope_summary(stored.data), False
+        return "ok", None, _raw_copy_is_admin_notify(stored.data)
 
     async def _dedupe_and_filter_batch(
         self,
@@ -1418,6 +1437,50 @@ class DeadLetterService:
     def _forget_chat_sent(self, notice_id: str) -> None:
         self._chat_sent_notice_ids.pop(notice_id, None)
 
+    async def _maybe_send_batch_chat_notice(
+        self,
+        *,
+        notice_id: str,
+        formatted: FormattedAdminNotice,
+        current_verified: Sequence[_VerifiedNoticeItem],
+        invalid_items: Sequence[_InvalidNoticeItem],
+        inbox_ok: bool,
+        inbox_created: bool,
+    ) -> None:
+        """Send a chat copy unless every set-aside item is already an administrator ``person.notify`` (C36)."""
+
+        admin_notify_only = (
+            not invalid_items
+            and bool(current_verified)
+            and all(item.is_admin_notify for item in current_verified)
+        )
+        if admin_notify_only:
+            if inbox_ok and inbox_created:
+                self._logger.warning(
+                    "Suppressed chat alert for a set-aside batch containing only administrator "
+                    "person.notify frames (kept in the administrators' Inbox only). "
+                    "event=protocol1_dlq_admin_notify_chat_suppressed team=%s notice_id=%s count=%d",
+                    self._team_id,
+                    notice_id,
+                    len(current_verified),
+                )
+            return
+        chat_sender = self._chat_sender
+        if (
+            chat_sender is None
+            or notice_id in self._chat_sent_notice_ids
+            or (inbox_ok and not inbox_created)
+        ):
+            return
+        chat_ok = await chat_sender.send_notice(
+            title=formatted.title,
+            text=formatted.text,
+            notice_id=notice_id,
+            reason=DEAD_LETTER_NOTICE_REASON,
+        )
+        if chat_ok:
+            self._remember_chat_sent(notice_id)
+
     async def _deliver_holding_on_outage(
         self,
         *,
@@ -1447,20 +1510,14 @@ class DeadLetterService:
                 original_keys=original_keys,
                 alias_receipts=alias_receipts,
             )
-            chat_sender = self._chat_sender
-            if (
-                chat_sender is not None
-                and notice_id not in self._chat_sent_notice_ids
-                and (not inbox_ok or inbox_created)
-            ):
-                chat_ok = await chat_sender.send_notice(
-                    title=formatted.title,
-                    text=formatted.text,
-                    notice_id=notice_id,
-                    reason=DEAD_LETTER_NOTICE_REASON,
-                )
-                if chat_ok:
-                    self._remember_chat_sent(notice_id)
+            await self._maybe_send_batch_chat_notice(
+                notice_id=notice_id,
+                formatted=formatted,
+                current_verified=current_verified,
+                invalid_items=invalid_items,
+                inbox_ok=inbox_ok,
+                inbox_created=inbox_created,
+            )
             if not inbox_ok:
                 # C22: Keep holding until Inbox + receipts commit so recovery scan cannot duplicate chat alerts.
                 raise _ReportingUnavailableError(

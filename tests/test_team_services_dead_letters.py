@@ -2260,3 +2260,111 @@ async def test_c18_team_services_sweep_warns_and_notifies_admins_on_consumerless
     # Repeat sweep is idempotent (no duplicate notice for the same first_seq).
     await service.sweep_work_streams()
     assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 1
+
+
+@pytest.mark.asyncio
+async def test_c36_dead_letter_service_suppresses_chat_for_set_aside_admin_notify_frames(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C36: DeadLetterService keeps set-aside administrators person.notify frames in Inbox only
+    and never sends a chat copy back out (breaking any feedback loop), while still sending chat
+    copies for non-admin person.notify frames."""
+
+    nc = DlqFakeNatsConnection()
+    ts_live, worker_live = _make_hosts(nc)
+    access = AccessRepository(_storage(tmp_path, "c36_loop.db"))
+    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
+    people = PeopleDirectory(access, TEAM)
+    chat = RecordingChatSender()
+    service = DeadLetterService(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        access_repository=access,
+        people=people,
+        chat_sender=chat,
+        clock=lambda: NOW,
+    )
+
+    # 1. Set-aside administrators person.notify (messages_set_aside + lead work_stuck):
+    #    Inbox notice is stored, warning logged, chat_sender NOT called!
+    admin_dlq_frame = json.dumps(
+        {
+            "protocol": "1.0-pre",
+            "kind": "person.notify",
+            "message_id": "019a0000-0000-7000-8000-00000000c361",
+            "body": {
+                "notice_id": "p1_dlq:loop_test:slack",
+                "recipient": {"type": "administrators"},
+                "text": "1 message(s) could not be handled and were set aside",
+                "urgency": "normal",
+                "reason": {"source": "code", "code": "messages_set_aside"},
+            },
+        }
+    ).encode("utf-8")
+    lead_admin_frame = json.dumps(
+        {
+            "protocol": "1.0-pre",
+            "kind": "person.notify",
+            "message_id": "019a0000-0000-7000-8000-00000000c362",
+            "body": {
+                "notice_id": "lead_stuck_notice_1",
+                "recipient": {"type": "administrators"},
+                "text": "Work is stuck waiting on tool access",
+                "urgency": "normal",
+                "reason": {"source": "code", "code": "work_stuck"},
+            },
+        }
+    ).encode("utf-8")
+    _, deliv1 = await _emit_set_aside_into_dlq(
+        nc,
+        worker_live,
+        raw_bytes=admin_dlq_frame,
+        reason="handler_failed",
+        original_subject=f"ua.v1.{TEAM}.team-services-1.work.edge.slack",
+        original_seq=101,
+    )
+    _, deliv2 = await _emit_set_aside_into_dlq(
+        nc,
+        worker_live,
+        raw_bytes=lead_admin_frame,
+        reason="handler_failed",
+        original_subject=f"ua.v1.{TEAM}.lead-host-1.work.edge.slack",
+        original_seq=102,
+    )
+    with caplog.at_level(logging.WARNING):
+        reported = await service.process_delivered_notices([deliv1, deliv2])
+    assert reported == 2
+    assert deliv1.ack_calls == 1 and deliv2.ack_calls == 1
+    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 1
+    assert chat.sent == []
+    assert "event=protocol1_dlq_admin_notify_chat_suppressed" in caplog.text
+
+    # 2. A normal non-admin person.notify (targeting a person's delivery_ref) STILL triggers chat_sender.
+    user_notify_frame = json.dumps(
+        {
+            "protocol": "1.0-pre",
+            "kind": "person.notify",
+            "message_id": "019a0000-0000-7000-8000-00000000c363",
+            "body": {
+                "notice_id": "user_notice_1",
+                "recipient": {"type": "delivery_ref", "delivery_ref": "dr_alice_0123456789abcdef"},
+                "text": "Your scheduled summary is ready",
+                "urgency": "normal",
+                "reason": {"source": "agent", "note": "scheduled_update"},
+            },
+        }
+    ).encode("utf-8")
+    _, deliv3 = await _emit_set_aside_into_dlq(
+        nc,
+        worker_live,
+        raw_bytes=user_notify_frame,
+        reason="handler_failed",
+        original_subject=f"ua.v1.{TEAM}.lead-host-1.work.edge.web",
+        original_seq=103,
+    )
+    reported_user = await service.process_delivered_notices([deliv3])
+    assert reported_user == 1
+    assert deliv3.ack_calls == 1
+    assert len(chat.sent) == 1
+    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 2

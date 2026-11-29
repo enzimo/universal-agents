@@ -24,6 +24,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal, Optional
 
 from storage.config import StorageSettings
@@ -32,15 +33,24 @@ from storage.postgres_connection import (
     connect_postgres,
     ensure_storage_parent_dir,
 )
+from storage.protocol1_replay_ledger import (
+    ReplayAdmission,
+    ReplayStatus,
+    admit_once,
+    ensure_replay_ledger_table,
+)
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE
 from storage.sqlite_connection import connect_sqlite
 
 BlobOwnerKind = Literal["request", "agent"]
 PendingDeleteReason = Literal["expired", "person_departed"]
+AllowedRequestHolderRole = Literal["lead", "any_agent"]
+RequestTaskEndOutcome = Literal["updated", "unmapped", "unauthorized", "duplicate", "conflict"]
 
 _VALID_OWNER_KINDS = frozenset({"request", "agent"})
 _VALID_DELETE_REASONS = frozenset({"expired", "person_departed"})
+_VALID_HOLDER_ROLES = frozenset({"lead", "any_agent"})
 
 
 class BlobSizeMismatch(ValueError):
@@ -84,6 +94,16 @@ class PersonOwnerRemoval:
     owners_removed: int
     unowned_sha256s: tuple[str, ...]
     kept_sha256s: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RequestTaskEndResult:
+    """Outcome of atomically ending a root task's blob retention mapping (C37)."""
+
+    outcome: RequestTaskEndOutcome
+    replay_status: ReplayStatus
+    request_id: Optional[str] = None
+    owners_updated: int = 0
 
 
 def _iso_utc(moment: datetime) -> str:
@@ -169,16 +189,32 @@ class BlobIndexRepository:
                 team_id TEXT NOT NULL,
                 root_task_id TEXT NOT NULL,
                 request_id TEXT NOT NULL,
+                allowed_holder_role TEXT NOT NULL DEFAULT 'lead',
                 recorded_at_utc TEXT NOT NULL,
                 PRIMARY KEY (team_id, root_task_id)
             )"""
             )
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_protocol1_blob_request_tasks_recorded
+                ON protocol1_blob_request_tasks(team_id, recorded_at_utc)"""
+            )
+            ensure_replay_ledger_table(conn, self.dialect)
             conn.commit()
 
     def _connect(self) -> Any:
         if self.settings.postgres_dsn:
             return connect_postgres(self.settings.postgres_dsn, write_lock_key=BLOB_INDEX_WRITE_LOCK_KEY)
         return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
+
+    def shares_storage(self, other: StorageSettings) -> bool:
+        """Whether this repository and ``other`` point to the same SQLite or PostgreSQL store."""
+
+        mine = self.settings
+        if mine.postgres_dsn or other.postgres_dsn:
+            return bool(mine.postgres_dsn and other.postgres_dsn and mine.postgres_dsn == other.postgres_dsn)
+        if not mine.sqlite_path or not other.sqlite_path:
+            return False
+        return Path(mine.sqlite_path).resolve() == Path(other.sqlite_path).resolve()
 
     def close(self) -> None:
         """No persistent connection is held open; provided for OperationFamily.close symmetry."""
@@ -264,6 +300,22 @@ class BlobIndexRepository:
         assert row is not None
         return _row_to_owner(row)
 
+    def _update_request_expiry_in_tx(
+        self,
+        conn: Any,
+        team_id: str,
+        request_id: str,
+        expires_at_utc: datetime,
+    ) -> int:
+        p = self.dialect.bind
+        cursor = conn.execute(
+            f"""UPDATE protocol1_blob_owners
+                SET expires_at_utc = {p}
+                WHERE team_id = {p} AND owner_kind = 'request' AND owner_id = {p}""",
+            (_iso_utc(expires_at_utc), team_id, request_id),
+        )
+        return int(cursor.rowcount or 0)
+
     def set_request_expiry(
         self,
         team_id: str,
@@ -275,18 +327,11 @@ class BlobIndexRepository:
         clean_request = str(request_id or "").strip()
         if not clean_request:
             return 0
-        p = self.dialect.bind
-        exp_text = _iso_utc(expires_at_utc)
         with self._connect() as conn:
             conn.begin_write()
-            cursor = conn.execute(
-                f"""UPDATE protocol1_blob_owners
-                    SET expires_at_utc = {p}
-                    WHERE team_id = {p} AND owner_kind = 'request' AND owner_id = {p}""",
-                (exp_text, team_id, clean_request),
-            )
+            updated = self._update_request_expiry_in_tx(conn, team_id, clean_request, expires_at_utc)
             conn.commit()
-            return int(cursor.rowcount or 0)
+            return updated
 
     def record_request_task(
         self,
@@ -295,51 +340,173 @@ class BlobIndexRepository:
         root_task_id: str,
         request_id: str,
         recorded_at_utc: datetime,
-    ) -> None:
-        """Persist ``root_task_id -> request_id`` from ``task.request`` copies for ``task.result`` retention."""
+        allowed_holder_role: AllowedRequestHolderRole = "lead",
+        replay_admission: Optional[ReplayAdmission] = None,
+    ) -> ReplayStatus:
+        """Persist ``root_task_id -> (request_id, allowed_holder_role)`` atomically with optional replay (C37)."""
 
+        if allowed_holder_role not in _VALID_HOLDER_ROLES:
+            raise ValueError(f"invalid allowed_holder_role: {allowed_holder_role!r}")
         clean_task = str(root_task_id or "").strip()
         clean_req = str(request_id or "").strip()
-        if not clean_task or not clean_req:
-            return
         p = self.dialect.bind
-        with self._connect() as conn:
-            conn.begin_write()
+
+        def _apply(conn: Any) -> None:
+            if not clean_task or not clean_req:
+                return
             conn.execute(
                 f"""INSERT INTO protocol1_blob_request_tasks (
-                    team_id, root_task_id, request_id, recorded_at_utc
-                ) VALUES ({p}, {p}, {p}, {p})
+                    team_id, root_task_id, request_id, allowed_holder_role, recorded_at_utc
+                ) VALUES ({p}, {p}, {p}, {p}, {p})
                 ON CONFLICT(team_id, root_task_id) DO UPDATE SET
                     request_id = excluded.request_id,
+                    allowed_holder_role = excluded.allowed_holder_role,
                     recorded_at_utc = excluded.recorded_at_utc""",
-                (team_id, clean_task, clean_req, _iso_utc(recorded_at_utc)),
+                (team_id, clean_task, clean_req, allowed_holder_role, _iso_utc(recorded_at_utc)),
             )
-            conn.commit()
 
-    def pop_request_id_for_task(self, team_id: str, root_task_id: str) -> Optional[str]:
-        """Return and remove the ``request_id`` recorded for ``root_task_id``, or ``None``."""
+        with self._connect() as conn:
+            conn.begin_write()
+            if replay_admission is not None:
+                status = admit_once(conn, self.dialect, replay_admission, _apply)
+                if status is ReplayStatus.NEW:
+                    conn.commit()
+                else:
+                    conn.rollback()
+                return status
+            _apply(conn)
+            conn.commit()
+            return ReplayStatus.NEW
+
+    def has_request_task(self, team_id: str, root_task_id: str) -> bool:
+        """Whether a root-task-to-request mapping row currently exists for ``(team_id, root_task_id)``."""
 
         clean_task = str(root_task_id or "").strip()
         if not clean_task:
-            return None
+            return False
         p = self.dialect.bind
         with self._connect() as conn:
-            conn.begin_write()
             row = conn.execute(
-                f"""SELECT request_id FROM protocol1_blob_request_tasks
+                f"""SELECT 1 FROM protocol1_blob_request_tasks
+                    WHERE team_id = {p} AND root_task_id = {p} LIMIT 1""",
+                (team_id, clean_task),
+            ).fetchone()
+        return row is not None
+
+    @staticmethod
+    def _sender_authorized_for_holder_role(
+        allowed_holder_role: str,
+        *,
+        sender_is_lead: bool,
+        sender_is_team_services: bool,
+        sender_is_agent: bool,
+    ) -> bool:
+        if sender_is_team_services:
+            return True
+        if allowed_holder_role == "lead":
+            return sender_is_lead
+        if allowed_holder_role == "any_agent":
+            return sender_is_agent
+        return False
+
+    def end_request_for_task(
+        self,
+        team_id: str,
+        *,
+        root_task_id: str,
+        expires_at_utc: datetime,
+        sender_is_lead: bool,
+        sender_is_team_services: bool,
+        sender_is_agent: bool,
+        replay_admission: Optional[ReplayAdmission] = None,
+    ) -> RequestTaskEndResult:
+        """Atomically look up mapping, verify sender role, update expiry, delete mapping, and record replay (C37)."""
+
+        clean_task = str(root_task_id or "").strip()
+        p = self.dialect.bind
+        outcome: RequestTaskEndOutcome = "unmapped"
+        matched_request_id: Optional[str] = None
+        owners_updated = 0
+
+        def _apply(conn: Any) -> None:
+            nonlocal outcome, matched_request_id, owners_updated
+            if not clean_task:
+                return
+            row = conn.execute(
+                f"""SELECT request_id, allowed_holder_role FROM protocol1_blob_request_tasks
                     WHERE team_id = {p} AND root_task_id = {p}""",
                 (team_id, clean_task),
             ).fetchone()
             if row is None:
-                conn.rollback()
-                return None
+                outcome = "unmapped"
+                return
+            req_id = str(row["request_id"])
+            allowed_role = str(row["allowed_holder_role"])
+            if not self._sender_authorized_for_holder_role(
+                allowed_role,
+                sender_is_lead=sender_is_lead,
+                sender_is_team_services=sender_is_team_services,
+                sender_is_agent=sender_is_agent,
+            ):
+                outcome = "unauthorized"
+                matched_request_id = req_id
+                return
+            owners_updated = self._update_request_expiry_in_tx(conn, team_id, req_id, expires_at_utc)
             conn.execute(
                 f"""DELETE FROM protocol1_blob_request_tasks
                     WHERE team_id = {p} AND root_task_id = {p}""",
                 (team_id, clean_task),
             )
+            matched_request_id = req_id
+            outcome = "updated"
+
+        with self._connect() as conn:
+            conn.begin_write()
+            if replay_admission is not None:
+                status = admit_once(conn, self.dialect, replay_admission, _apply)
+                if status is ReplayStatus.NEW:
+                    conn.commit()
+                    return RequestTaskEndResult(
+                        outcome=outcome,
+                        replay_status=status,
+                        request_id=matched_request_id,
+                        owners_updated=owners_updated,
+                    )
+                conn.rollback()
+                return RequestTaskEndResult(
+                    outcome="duplicate" if status is ReplayStatus.DUPLICATE else "conflict",
+                    replay_status=status,
+                )
+            _apply(conn)
             conn.commit()
-            return str(row["request_id"])
+            return RequestTaskEndResult(
+                outcome=outcome,
+                replay_status=ReplayStatus.NEW,
+                request_id=matched_request_id,
+                owners_updated=owners_updated,
+            )
+
+    def prune_expired_request_tasks(self, team_id: str, before_utc: datetime) -> int:
+        """Delete stale root-task mappings older than ``before_utc`` with no remaining request owners (C37)."""
+
+        p = self.dialect.bind
+        cutoff_text = _iso_utc(before_utc)
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"""DELETE FROM protocol1_blob_request_tasks
+                    WHERE team_id = {p}
+                      AND recorded_at_utc <= {p}
+                      AND NOT EXISTS (
+                          SELECT 1 FROM protocol1_blob_owners
+                          WHERE team_id = protocol1_blob_request_tasks.team_id
+                            AND owner_kind = 'request'
+                            AND owner_id = protocol1_blob_request_tasks.request_id
+                      )""",
+                (team_id, cutoff_text),
+            )
+            conn.commit()
+            return int(cursor.rowcount or 0)
 
     def has_owners(self, team_id: str, sha256: str) -> bool:
         """Whether at least one owner row remains for ``(team_id, sha256)``."""
@@ -617,6 +784,7 @@ class BlobIndexRepository:
 
 
 __all__ = [
+    "AllowedRequestHolderRole",
     "BlobIndexRepository",
     "BlobOwnerConflict",
     "BlobOwnerKind",
@@ -625,4 +793,6 @@ __all__ = [
     "PendingBlobDelete",
     "PendingDeleteReason",
     "PersonOwnerRemoval",
+    "RequestTaskEndOutcome",
+    "RequestTaskEndResult",
 ]

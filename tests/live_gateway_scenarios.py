@@ -55,10 +55,8 @@ from assistant_gateway.interactive_apps.contracts import (
 from assistant_gateway.interactive_apps.manager import InteractiveAppManager
 from assistant_gateway.interactive_apps.registry import InteractiveAppRegistry
 from assistant_gateway.translation import ChannelInboundMessage
-from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.schedule_store import ScheduleStore
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from config_loader import load_config
 from live_db_fixtures import provision_db, suite_default_db_path
 from live_storage_utils import (
@@ -69,7 +67,7 @@ from live_storage_utils import (
 )
 from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres
-from id_generation import new_id, new_id_suffix
+from id_generation import new_id_suffix
 
 
 logging.basicConfig(
@@ -80,15 +78,6 @@ logger = logging.getLogger(__name__)
 TEST_RESULTS_ROOT = PROJECT_ROOT / "test_results" / "gateway_live"
 LIVE_BRIDGE_TELEGRAM_USER_ID = "user_1"
 MANAGED_GATEWAY_RESPONSE_TIMEOUT_SECONDS = 150
-AUTOMATION_QUIET_DIGEST_EXPECTED_TEXT = (
-    "quiet hours digest follow-up scheduled for later"
-)
-AUTOMATION_URGENT_OVERRIDE_EXPECTED_TEXT = (
-    "urgent: critical outage detected, investigate immediately"
-)
-AUTOMATION_DIGEST_RELEASE_EXPECTED_TEXT = (
-    "quiet hours digest release ready for tomorrow"
-)
 
 
 class _LiveRegistryProbeApp(BaseInteractiveApp):
@@ -279,15 +268,6 @@ async def _wait_for_request_status(
         return request
 
     return await _wait_until(_status_matches, timeout_seconds=timeout_seconds)
-
-
-async def _send_automation_seed_message(gateway: UserGateway, *, expected_phrase: str):
-    response = await gateway.send_user_message(f"Reply with exactly {expected_phrase}")
-    expected = expected_phrase.lower().strip().rstrip(".")
-    actual = response.text.lower().strip().rstrip(".")
-    if expected not in actual:
-        raise AssertionError(f"Unexpected automation seed response: {response.text}")
-    return response
 
 
 def _write_managed_manager_config(
@@ -2011,409 +1991,6 @@ async def run_test_48(
             _write_json(result_dir / "cleanup.json", {"processes": cleanup})
 
 
-async def run_test_49(
-    result_dir: Path,
-    team_id: str,
-    *,
-    env_path: str | None,
-    config_path: str | None,
-) -> None:
-    manager_storage = _prepare_managed_manager_storage(49)
-    manager_config_path = _write_managed_manager_config(
-        result_dir,
-        memory_graph_enabled=False,
-        embedding_provider="local",
-        base_config_path=config_path,
-    )
-    manager = await _start_managed_manager(
-        team_id=team_id,
-        result_dir=result_dir,
-        env_path=env_path,
-        storage_settings=manager_storage,
-        extra_env={"MEMORY_GRAPH_ENABLED": "false"},
-        config_path=manager_config_path,
-    )
-    config = GatewayInstanceConfig.create(
-        instance_name="live_gateway_automation_quiet_digest",
-        instance_root=str(result_dir / "instance"),
-        team_id=team_id,
-        timezone="America/Chicago",
-        heartbeat_enabled=False,
-        quiet_hours_enabled=True,
-        quiet_start_hour_local=0,
-        quiet_end_hour_local=0,
-        request_timeout_seconds=MANAGED_GATEWAY_RESPONSE_TIMEOUT_SECONDS,
-    )
-    _apply_manager_storage(config, 49)
-    _apply_state_storage(config, result_dir, 49)
-    bootstrap_instance(config)
-
-    outputs: list[str] = []
-    try:
-        async with UserGateway(
-            config,
-            output_sink=lambda text: outputs.append(text),
-        ) as gateway:
-            await _wait_for_manager_route(gateway, manager)
-            seed = await _send_automation_seed_message(
-                gateway,
-                expected_phrase="automation quiet digest seed ready.",
-            )
-            baseline_output_count = len(outputs)
-
-            correlation_id = await gateway.submit_automation(
-                automation_id=new_id("auto_quiet_dig"),
-                hook_name="quiet_hours_digest_followup",
-                original_envelope=seed.raw_envelope,
-                rendered_original_user_text="Low-priority follow-up reminder for tomorrow's housekeeping review.",
-                allowed_decisions=["defer_to_digest", "send_now"],
-                decision_instructions=(
-                    "Quiet hours are active and this follow-up is low priority. "
-                    "Do not interrupt the user now. Choose the later digest path and "
-                    "return exactly this text with no markdown: "
-                    f"{AUTOMATION_QUIET_DIGEST_EXPECTED_TEXT}"
-                ),
-            )
-            request = await _wait_for_request_status(
-                gateway,
-                correlation_id=correlation_id,
-                expected_status="deferred",
-            )
-            pending = await _wait_until(
-                lambda: gateway.state_store.list_pending_deliveries(),
-                timeout_seconds=120.0,
-            )
-            pending_texts = [item.rendered_text for item in pending]
-            if not any(
-                AUTOMATION_QUIET_DIGEST_EXPECTED_TEXT in text.lower()
-                for text in pending_texts
-            ):
-                raise AssertionError(
-                    f"Expected digest-oriented deferred text, got: {pending_texts!r}"
-                )
-            if len(outputs) != baseline_output_count:
-                raise AssertionError(
-                    f"Expected no immediate automation delivery during quiet hours, got outputs: {outputs!r}"
-                )
-
-            _write_json(
-                result_dir / "result.json",
-                {
-                    "manager": manager.snapshot(),
-                    "seed_response": {
-                        "text": seed.text,
-                        "conversation_id": seed.conversation_id,
-                        "task_id": seed.task_id,
-                    },
-                    "automation": {
-                        "correlation_id": correlation_id,
-                        "request_status": request.status,
-                        "decision_instructions": (
-                            "Quiet hours are active and this follow-up is low priority. "
-                            "Do not interrupt the user now. Choose the later digest path."
-                        ),
-                    },
-                    "pending_deliveries": _serialize_pending_deliveries(pending),
-                    "outputs": outputs,
-                },
-            )
-    finally:
-        cleanup: list[dict] = []
-        with contextlib.suppress(Exception):
-            returncode = await manager.stop()
-            cleanup.append({**manager.snapshot(), "returncode": returncode})
-        if cleanup:
-            _write_json(result_dir / "cleanup.json", {"processes": cleanup})
-
-
-async def run_test_50(
-    result_dir: Path,
-    team_id: str,
-    *,
-    env_path: str | None,
-    config_path: str | None,
-) -> None:
-    manager_storage = _prepare_managed_manager_storage(50)
-    manager_config_path = _write_managed_manager_config(
-        result_dir,
-        memory_graph_enabled=False,
-        embedding_provider="local",
-        base_config_path=config_path,
-    )
-    manager = await _start_managed_manager(
-        team_id=team_id,
-        result_dir=result_dir,
-        env_path=env_path,
-        storage_settings=manager_storage,
-        extra_env={"MEMORY_GRAPH_ENABLED": "false"},
-        config_path=manager_config_path,
-    )
-    config = GatewayInstanceConfig.create(
-        instance_name="live_gateway_automation_quiet_urgent",
-        instance_root=str(result_dir / "instance"),
-        team_id=team_id,
-        timezone="America/Chicago",
-        heartbeat_enabled=False,
-        quiet_hours_enabled=True,
-        quiet_start_hour_local=0,
-        quiet_end_hour_local=0,
-        request_timeout_seconds=MANAGED_GATEWAY_RESPONSE_TIMEOUT_SECONDS,
-    )
-    _apply_manager_storage(config, 50)
-    _apply_state_storage(config, result_dir, 50)
-    bootstrap_instance(config)
-
-    outputs: list[str] = []
-    try:
-        async with UserGateway(
-            config,
-            output_sink=lambda text: outputs.append(text),
-        ) as gateway:
-            await _wait_for_manager_route(gateway, manager)
-            seed = await _send_automation_seed_message(
-                gateway,
-                expected_phrase="automation urgent override seed ready.",
-            )
-            baseline_output_count = len(outputs)
-
-            correlation_id = await gateway.submit_automation(
-                automation_id=new_id("auto_quiet_urg"),
-                hook_name="quiet_hours_urgent_override",
-                original_envelope=seed.raw_envelope,
-                rendered_original_user_text="Critical production outage follow-up that should wake the user.",
-                allowed_decisions=["defer_to_digest", "send_now"],
-                decision_instructions=(
-                    "This is a real critical outage. Override quiet hours and send immediately. "
-                    "Return exactly this text with no markdown: "
-                    f"{AUTOMATION_URGENT_OVERRIDE_EXPECTED_TEXT}"
-                ),
-            )
-            request = await _wait_for_request_status(
-                gateway,
-                correlation_id=correlation_id,
-                expected_status="delivered",
-            )
-            delivered_text = await _wait_until(
-                lambda: next(
-                    (
-                        text
-                        for text in outputs[baseline_output_count:]
-                        if AUTOMATION_URGENT_OVERRIDE_EXPECTED_TEXT in text.lower()
-                    ),
-                    None,
-                ),
-                timeout_seconds=120.0,
-            )
-            pending = gateway.state_store.list_pending_deliveries()
-            if pending:
-                raise AssertionError(
-                    f"Expected urgent override to bypass deferral, found pending deliveries: {pending!r}"
-                )
-
-            _write_json(
-                result_dir / "result.json",
-                {
-                    "manager": manager.snapshot(),
-                    "seed_response": {
-                        "text": seed.text,
-                        "conversation_id": seed.conversation_id,
-                        "task_id": seed.task_id,
-                    },
-                    "automation": {
-                        "correlation_id": correlation_id,
-                        "request_status": request.status,
-                        "decision_instructions": "Critical outage should bypass quiet hours with urgent wording.",
-                    },
-                    "delivered_text": delivered_text,
-                    "pending_deliveries": _serialize_pending_deliveries(pending),
-                    "outputs": outputs,
-                },
-            )
-    finally:
-        cleanup: list[dict] = []
-        with contextlib.suppress(Exception):
-            returncode = await manager.stop()
-            cleanup.append({**manager.snapshot(), "returncode": returncode})
-        if cleanup:
-            _write_json(result_dir / "cleanup.json", {"processes": cleanup})
-
-
-async def run_test_51(
-    result_dir: Path,
-    team_id: str,
-    *,
-    env_path: str | None,
-    config_path: str | None,
-) -> None:
-    manager_storage = _prepare_managed_manager_storage(51)
-    manager_config_path = _write_managed_manager_config(
-        result_dir,
-        memory_graph_enabled=False,
-        embedding_provider="local",
-        base_config_path=config_path,
-    )
-    manager = await _start_managed_manager(
-        team_id=team_id,
-        result_dir=result_dir,
-        env_path=env_path,
-        storage_settings=manager_storage,
-        extra_env={"MEMORY_GRAPH_ENABLED": "false"},
-        config_path=manager_config_path,
-    )
-    config = GatewayInstanceConfig.create(
-        instance_name="live_gateway_automation_digest_release",
-        instance_root=str(result_dir / "instance"),
-        team_id=team_id,
-        timezone="America/Chicago",
-        heartbeat_enabled=False,
-        quiet_hours_enabled=True,
-        quiet_start_hour_local=0,
-        quiet_end_hour_local=0,
-        request_timeout_seconds=MANAGED_GATEWAY_RESPONSE_TIMEOUT_SECONDS,
-    )
-    _apply_manager_storage(config, 51)
-    state_storage = _apply_state_storage(config, result_dir, 51)
-    bootstrap_instance(config)
-
-    outputs: list[str] = []
-    try:
-        async with UserGateway(
-            config,
-            output_sink=lambda text: outputs.append(text),
-        ) as gateway:
-            await _wait_for_manager_route(gateway, manager)
-            seed = await _send_automation_seed_message(
-                gateway,
-                expected_phrase="automation digest release seed ready.",
-            )
-            baseline_output_count = len(outputs)
-
-            correlation_id = await gateway.submit_automation(
-                automation_id=new_id("auto_digest_rel"),
-                hook_name="quiet_hours_digest_release",
-                original_envelope=seed.raw_envelope,
-                rendered_original_user_text="Non-urgent after-hours note that should be bundled into the digest.",
-                allowed_decisions=["defer_to_digest", "send_now"],
-                decision_instructions=(
-                    "Quiet hours are active and this is not urgent. "
-                    "Return exactly this text with no markdown: "
-                    f"{AUTOMATION_DIGEST_RELEASE_EXPECTED_TEXT}"
-                ),
-            )
-            await _wait_for_request_status(
-                gateway,
-                correlation_id=correlation_id,
-                expected_status="deferred",
-            )
-            pending = await _wait_until(
-                lambda: gateway.state_store.list_pending_deliveries(),
-                timeout_seconds=120.0,
-            )
-            deferred_item = next(
-                (
-                    item
-                    for item in pending
-                    if item.correlation_id == correlation_id
-                    and AUTOMATION_DIGEST_RELEASE_EXPECTED_TEXT
-                    in item.rendered_text.lower()
-                ),
-                None,
-            )
-            if deferred_item is None:
-                raise AssertionError(
-                    f"Expected deferred automation payload for {correlation_id}, got: {pending!r}"
-                )
-
-            envelope = MessageEnvelope.model_validate_json(deferred_item.payload_json)
-            task_id = getattr(envelope.msg_content, "task_id", None)
-            if not task_id:
-                raise AssertionError(
-                    "Expected deferred automation payload to preserve a task_id for delivery receipt checks."
-                )
-
-            conversation_store = ConversationStore(
-                db_path=manager_storage.sqlite_path or "",
-                storage_settings=manager_storage, artifacts_dir=Path(manager_storage.sqlite_path or "").parent / "conversation_artifacts",
-            )
-            turn_before = await _wait_until(
-                lambda: conversation_store.get_turn_by_task_id(task_id),
-                timeout_seconds=120.0,
-            )
-            if turn_before.get("delivery_state") != "pending_gateway":
-                raise AssertionError(
-                    f"Expected pending_gateway before digest release, got: {turn_before}"
-                )
-
-            forced_due_at = _force_all_pending_deliveries_due(state_storage)
-            released_batches = await gateway.release_due_deliveries()
-            if not released_batches:
-                raise AssertionError(
-                    "Expected forced-due deferred delivery to release as a digest batch."
-                )
-
-            await _wait_for_request_status(
-                gateway,
-                correlation_id=correlation_id,
-                expected_status="delivered",
-            )
-            turn_after = await _wait_until(
-                lambda: conversation_store.get_turn_by_task_id(task_id),
-                timeout_seconds=120.0,
-            )
-            if (
-                turn_after.get("delivery_state") != "delivered"
-                or turn_after.get("delivery_via") != "digest"
-            ):
-                raise AssertionError(
-                    f"Expected digest delivery receipt to mark the turn delivered, got: {turn_after}"
-                )
-            if gateway.state_store.list_pending_deliveries():
-                raise AssertionError(
-                    "Expected no pending deliveries after forced digest release."
-                )
-            digest_output = await _wait_until(
-                lambda: next(
-                    (
-                        text
-                        for text in outputs[baseline_output_count:]
-                        if "[Deferred Delivery:" in text
-                        and AUTOMATION_DIGEST_RELEASE_EXPECTED_TEXT in text.lower()
-                    ),
-                    None,
-                ),
-                timeout_seconds=120.0,
-            )
-
-            _write_json(
-                result_dir / "result.json",
-                {
-                    "manager": manager.snapshot(),
-                    "seed_response": {
-                        "text": seed.text,
-                        "conversation_id": seed.conversation_id,
-                        "task_id": seed.task_id,
-                    },
-                    "automation": {
-                        "correlation_id": correlation_id,
-                        "forced_due_at": forced_due_at,
-                        "released_batches": released_batches,
-                        "deferred_task_id": task_id,
-                    },
-                    "turn_before_release": turn_before,
-                    "turn_after_release": turn_after,
-                    "digest_output": digest_output,
-                    "outputs": outputs,
-                },
-            )
-    finally:
-        cleanup: list[dict] = []
-        with contextlib.suppress(Exception):
-            returncode = await manager.stop()
-            cleanup.append({**manager.snapshot(), "returncode": returncode})
-        if cleanup:
-            _write_json(result_dir / "cleanup.json", {"processes": cleanup})
-
-
 async def run_test_52(
     result_dir: Path,
     team_id: str,
@@ -3001,9 +2578,6 @@ async def main() -> None:
             46,
             47,
             48,
-            49,
-            50,
-            51,
             52,
             53,
             54,
@@ -3080,27 +2654,6 @@ async def main() -> None:
         )
     elif args.test == 48:
         await run_test_48(
-            result_dir,
-            args.team_id,
-            env_path=args.env,
-            config_path=args.config,
-        )
-    elif args.test == 49:
-        await run_test_49(
-            result_dir,
-            args.team_id,
-            env_path=args.env,
-            config_path=args.config,
-        )
-    elif args.test == 50:
-        await run_test_50(
-            result_dir,
-            args.team_id,
-            env_path=args.env,
-            config_path=args.config,
-        )
-    elif args.test == 51:
-        await run_test_51(
             result_dir,
             args.team_id,
             env_path=args.env,

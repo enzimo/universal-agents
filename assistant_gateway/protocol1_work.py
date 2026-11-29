@@ -27,7 +27,9 @@ scheduled targets, and ``GatewayManagerClient``) and protocol 1 durable frames:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, get_args
@@ -685,8 +687,17 @@ class TargetWorkerEndedError(RuntimeError):
     """Raised when answering a question from a non-lead worker that has already ended (C06)."""
 
 
-class NoAdminNoticeTargetError(RuntimeError):
-    """Raised when an administrator ``person.notify`` has no resolvable administrator target (C33)."""
+@dataclass(frozen=True)
+class AdminNotifyNoTarget:
+    """Recorded when an administrator ``person.notify`` arrives on an edge with no admin session (C36)."""
+
+    team_id: str
+    edge_id: str
+    notice_id: str
+    message_id: str
+    reason: Optional[str]
+    text: str
+    observed_at_utc: datetime
 
 
 @dataclass(frozen=True)
@@ -759,6 +770,7 @@ class GatewayProtocol1WorkBridge:
         manager_client: GatewayManagerClient,
         identity_provider: Callable[[], HostIdentity],
         admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
+        on_admin_notify_no_target: Optional[Callable[[AdminNotifyNoTarget], Any]] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -775,6 +787,7 @@ class GatewayProtocol1WorkBridge:
         self._manager_client = manager_client
         self._identity_provider = identity_provider
         self._admin_targets_resolver = admin_targets_resolver
+        self._on_admin_notify_no_target = on_admin_notify_no_target
         self._clock = clock
         self._logger = logger
         # Keys of frames whose chat delivery already succeeded while the subsequent
@@ -782,6 +795,13 @@ class GatewayProtocol1WorkBridge:
         self._delivered_unrecorded: dict[tuple[str, str, str, int, str], None] = {}
         # Per-frame set of administrator session keys already delivered across retries (C33).
         self._delivered_admin_targets: dict[tuple[str, str, str, int, str], set[str]] = {}
+        # Bounded recent record of admin notices arriving on an edge with no admin session (C36).
+        self._admin_notify_no_target_events: deque[AdminNotifyNoTarget] = deque(maxlen=64)
+
+    def admin_notify_no_target_events(self) -> tuple[AdminNotifyNoTarget, ...]:
+        """Recent administrator notices acknowledged on an edge with no admin session (Status/Inbox, C36)."""
+
+        return tuple(self._admin_notify_no_target_events)
 
     @property
     def primary_edge(self) -> str:
@@ -1091,6 +1111,52 @@ class GatewayProtocol1WorkBridge:
         await self._manager_client.handle_response(envelope)
         return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
+    async def _record_admin_notify_no_target(
+        self,
+        delivery: DurableDelivery,
+        *,
+        body: Mapping[str, Any],
+        task_id: str,
+    ) -> ReplayStatus:
+        """Handle an administrator notice on an edge with no admin session without retrying to DLQ (C36)."""
+
+        notice_id = str(body.get("notice_id") or delivery.verified.frame.message_id)
+        edge_id = str(delivery.verified.frame.audience.id or self.primary_edge)
+        event = AdminNotifyNoTarget(
+            team_id=self.team_id,
+            edge_id=edge_id,
+            notice_id=notice_id,
+            message_id=delivery.verified.frame.message_id,
+            reason=_decode_notify_reason(body.get("reason")),
+            text=str(body.get("text") or ""),
+            observed_at_utc=self._clock(),
+        )
+        self._admin_notify_no_target_events.append(event)
+        self._logger.error(
+            "Gateway received an administrator person.notify with no resolvable administrator session on "
+            "this edge; recording Status/Inbox event and acknowledging without setting aside. "
+            "event=gateway_admin_notify_no_target team=%s edge_id=%s notice_id=%s message_id=%s",
+            self.team_id,
+            edge_id,
+            notice_id,
+            delivery.verified.frame.message_id,
+        )
+        if self._on_admin_notify_no_target is not None:
+            try:
+                outcome = self._on_admin_notify_no_target(event)
+                if inspect.isawaitable(outcome):
+                    await outcome
+            except Exception as exc:  # noqa: BLE001 - still acknowledge so admin notices never loop to DLQ
+                self._logger.error(
+                    "Failed to record no-target administrator notice callback; acknowledging anyway to prevent DLQ loop. "
+                    "event=gateway_admin_notify_no_target_callback_failed team=%s edge_id=%s notice_id=%s error=%s",
+                    self.team_id,
+                    edge_id,
+                    notice_id,
+                    exc,
+                )
+        return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=None)
+
     async def _deliver_admin_notify(
         self,
         delivery: DurableDelivery,
@@ -1100,17 +1166,7 @@ class GatewayProtocol1WorkBridge:
     ) -> ReplayStatus:
         targets = list(self._admin_targets_resolver())
         if not targets:
-            notice_id = str(body.get("notice_id") or delivery.verified.frame.message_id)
-            self._logger.error(
-                "Gateway received an administrator person.notify with no resolvable administrator target; "
-                "refusing silent acknowledgement so the notice is retried and reported. "
-                "event=gateway_admin_notify_no_target notice_id=%s message_id=%s",
-                notice_id,
-                delivery.verified.frame.message_id,
-            )
-            raise NoAdminNoticeTargetError(
-                f"No resolvable administrator target for notice {notice_id}"
-            )
+            return await self._record_admin_notify_no_target(delivery, body=body, task_id=task_id)
         key = self._delivery_key(delivery)
         already_sent = self._delivered_admin_targets.get(key)
         if already_sent is None:
@@ -1228,6 +1284,7 @@ def create_gateway_protocol1_work_bridge(
     manager_client: GatewayManagerClient,
     identity_provider: Callable[[], HostIdentity],
     admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
+    on_admin_notify_no_target: Optional[Callable[[AdminNotifyNoTarget], Any]] = None,
     partitions: Optional[int] = None,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
@@ -1253,17 +1310,18 @@ def create_gateway_protocol1_work_bridge(
         manager_client=manager_client,
         identity_provider=identity_provider,
         admin_targets_resolver=admin_targets_resolver,
+        on_admin_notify_no_target=on_admin_notify_no_target,
         clock=clock,
         logger=logger,
     )
 
 
 __all__ = [
+    "AdminNotifyNoTarget",
     "GatewayDeliveryReceiptDispatch",
     "GatewayProtocol1WorkBridge",
     "GatewayTaskAnswerDispatch",
     "GatewayTaskRequestDispatch",
-    "NoAdminNoticeTargetError",
     "PROTOCOL1_ANSWER_DECISIONS",
     "PROTOCOL1_DELIVERY_MODES",
     "PROTOCOL1_DELIVERY_RECEIPT_VIA",

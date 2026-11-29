@@ -436,3 +436,285 @@ def test_work_inbox_task_copies_start_blob_retention_on_terminal_result_and_hand
     removed_late, deleted_late = asyncio.run(blobs.expire_blobs())
     assert removed_late == 1 and deleted_late == 1
     assert not blob_repo.has_owners(TEAM, sha)
+
+
+def test_c37_blob_request_end_trust_no_guessing_atomic_rollback_and_pruning(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C37:
+    1. A worker-signed terminal task.result copy for a gateway root task cannot move blob expiry
+       or delete the mapping.
+    2. A terminal task.result copy with no mapping (even if task_id equals a request_id) changes
+       nothing and logs event=blob_request_end_unmapped.
+    3. A failure injected into expiry update rolls back the transaction (mapping and replay row
+       stay intact), and redelivery succeeds and moves expiry to ended_at + retention_days.
+    4. Unended root-task mapping rows are pruned on the same schedule as expired owners."""
+
+    clock = _FakeClock()
+    trust, gw_id, lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    worker_id = example_identity(
+        "worker-host-1",
+        "test-worker-key-1",
+        3,
+        sessions={"researcher-2": "s-researcher-2-1"},
+    )
+
+    ts_db = str(tmp_path / "team_services_c37.db")
+    ts_storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=ts_db))
+    access_repo = AccessRepository(ts_storage)
+    access_repo.record_person(
+        TeamPersonV1(
+            person_id="alice",
+            team_id=TEAM,
+            display_name="Alice",
+            roles=[PERSON_ROLE_MEMBER],
+            standing=PersonStanding.ACTIVE,
+            person_ref=PERSON_REF_ALICE,
+            changed_at_utc=format_timestamp(clock.now),
+        )
+    )
+    people = PeopleDirectory(access_repo, TEAM)
+    blob_js = FakeBlobJetStream()
+    blob_repo = BlobIndexRepository(ts_storage)
+    blobs = BlobService(
+        repository=blob_repo,
+        people=people,
+        js=blob_js,
+        team_id=TEAM,
+        retention_days=7,
+        clock=clock,
+    )
+    conversations = ConversationStore(
+        db_path=ts_db,
+        artifacts_dir=tmp_path / "conv_c37",
+        storage_settings=ts_storage,
+    )
+
+    t0 = clock.now
+    owner1 = BlobOwner(request_id="req_c37_1", person_ref=PERSON_REF_ALICE)
+    ref1 = asyncio.run(blobs.put_and_register(b"c37 payload one", owner1, media_type="text/plain", name="one.txt"))
+    sha1 = ref1["sha256"]
+    owner_unmapped = BlobOwner(request_id="req_c37_unmapped", person_ref=PERSON_REF_ALICE)
+    ref_unmapped = asyncio.run(
+        blobs.put_and_register(b"c37 unmapped payload", owner_unmapped, media_type="text/plain", name="u.txt")
+    )
+    sha_unmapped = ref_unmapped["sha256"]
+
+    ts_js = _BindOnlyFakeJetStream()
+    ts_nc = _FakeDlqNatsConnection()
+    ts_id, ts_live = _make_team_services_live(trust, ts_nc, clock)
+    ts_outbox_repo = Protocol1DurableOutboxRepository(ts_storage)
+    ts_replay = Protocol1ReplayLedger(ts_storage, receiver_scope=f"team~{TEAM}")
+    ts_outbox = Protocol1DurableOutbox(
+        ts_outbox_repo,
+        ts_js,
+        owner_scope=f"team_services:{TEAM}",
+        identity_provider=lambda: ts_id,
+        clock=clock,
+    )
+    inbox = TeamWorkInbox(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        conversations=conversations,
+        outbox_repository=ts_outbox_repo,
+        replay_ledger=ts_replay,
+        blobs=blobs,
+        clock=clock,
+    )
+    rx = inbox.build_receiver(
+        live=ts_live,
+        js=ts_js,
+        outbox=ts_outbox,
+        dead_letter_setter=DeadLetterSetter(ts_live),
+    )
+
+    # Record gateway root task mapping: task_c37_root -> req_c37_1 (allowed_holder_role='lead').
+    auth = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ALICE,
+        root_task_id="task_c37_root",
+        request_id="req_c37_1",
+        issued=t0,
+    )
+    req_copy = sign_durable_frame(
+        identity=gw_id,
+        kind="task.request",
+        team=TEAM,
+        body={
+            "task_id": "task_c37_root",
+            "work": {
+                "origin": "person_request",
+                "reply_to": {"target": "edge", "id": "web"},
+                "root_task_id": "task_c37_root",
+                "delivery_ref": "dr_alice_0123456789abcdef",
+                "delivery_mode": "interactive",
+                "topology": "hub_and_spoke",
+            },
+            "instructions": "Work on attachment",
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+        authority=auth,
+        issued_at=t0,
+    )
+    m_req = _FakeJetStreamMsg(
+        subject=req_copy.subject,
+        data=req_copy.frame_bytes,
+        headers=req_copy.headers,
+        stream=rx.spec.stream,
+        seq=1,
+        timestamp=t0,
+    )
+    asyncio.run(rx._handle_message(m_req))
+    assert m_req.is_acked
+    assert blob_repo.has_request_task(TEAM, "task_c37_root")
+
+    # 1. Worker-signed terminal task.result copy for task_c37_root leaves expiry and mapping untouched!
+    clock.advance(3600)
+    t_worker = clock.now
+    worker_res = sign_durable_frame(
+        identity=worker_id,
+        kind="task.result",
+        team=TEAM,
+        body={
+            "task_id": "task_c37_root",
+            "sequence": 1,
+            "delivery_ref": "dr_alice_0123456789abcdef",
+            "outcome": {
+                "state": "completed",
+                "custody_token": 1,
+                "answer": {"form": "text", "text": "Spoofed end"},
+            },
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+        agent="researcher-2",
+        issued_at=t_worker,
+    )
+    m_worker = _FakeJetStreamMsg(
+        subject=worker_res.subject,
+        data=worker_res.frame_bytes,
+        headers=worker_res.headers,
+        stream=rx.spec.stream,
+        seq=2,
+        timestamp=t_worker,
+    )
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(rx._handle_message(m_worker))
+    assert m_worker.is_acked
+    assert "event=blob_request_end_unauthorized_sender" in caplog.text
+    assert blob_repo.list_owners(TEAM, sha1)[0].expires_at_utc == t0 + timedelta(days=7)
+    assert blob_repo.has_request_task(TEAM, "task_c37_root")
+
+    # 2. Unmapped task.result copy (even with task_id matching request_id!) changes nothing and logs.
+    unmapped_res = sign_durable_frame(
+        identity=lead_id,
+        kind="task.result",
+        team=TEAM,
+        body={
+            "task_id": "req_c37_unmapped",
+            "sequence": 1,
+            "delivery_ref": "dr_alice_0123456789abcdef",
+            "outcome": {
+                "state": "completed",
+                "custody_token": 1,
+                "answer": {"form": "text", "text": "Subtask done"},
+            },
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+        agent="lead",
+        issued_at=t_worker,
+    )
+    m_unmapped = _FakeJetStreamMsg(
+        subject=unmapped_res.subject,
+        data=unmapped_res.frame_bytes,
+        headers=unmapped_res.headers,
+        stream=rx.spec.stream,
+        seq=3,
+        timestamp=t_worker,
+    )
+    with caplog.at_level(logging.INFO):
+        asyncio.run(rx._handle_message(m_unmapped))
+    assert m_unmapped.is_acked
+    assert "event=blob_request_end_unmapped" in caplog.text
+    assert blob_repo.list_owners(TEAM, sha_unmapped)[0].expires_at_utc == t0 + timedelta(days=7)
+
+    # 3. Failure injected into expiry update rolls back mapping deletion and replay; redelivery succeeds!
+    clock.advance(3600)
+    t_lead = clock.now
+    lead_res = sign_durable_frame(
+        identity=lead_id,
+        kind="task.result",
+        team=TEAM,
+        body={
+            "task_id": "task_c37_root",
+            "sequence": 1,
+            "delivery_ref": "dr_alice_0123456789abcdef",
+            "outcome": {
+                "state": "completed",
+                "custody_token": 1,
+                "answer": {"form": "text", "text": "Real lead answer"},
+            },
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+        agent="lead",
+        issued_at=t_lead,
+    )
+
+    orig_update = blob_repo._update_request_expiry_in_tx
+    injected = {"failed": False}
+
+    def _fail_once(conn: Any, team_id: str, request_id: str, expires_at_utc: Any) -> int:
+        if not injected["failed"]:
+            injected["failed"] = True
+            raise RuntimeError("transient db write error during expiry update")
+        return orig_update(conn, team_id, request_id, expires_at_utc)
+
+    blob_repo._update_request_expiry_in_tx = _fail_once  # type: ignore[method-assign]
+    attempt1 = _FakeJetStreamMsg(
+        subject=lead_res.subject,
+        data=lead_res.frame_bytes,
+        headers=lead_res.headers,
+        stream=rx.spec.stream,
+        seq=4,
+        timestamp=t_lead,
+    )
+    with pytest.raises(RuntimeError, match="transient db write error"):
+        asyncio.run(rx._handle_message(attempt1))
+    assert not attempt1.is_acked
+    assert blob_repo.has_request_task(TEAM, "task_c37_root")
+    assert blob_repo.list_owners(TEAM, sha1)[0].expires_at_utc == t0 + timedelta(days=7)
+
+    # Redelivery of the exact same frame now commits expiry update, deletes mapping, and records replay.
+    attempt2 = _FakeJetStreamMsg(
+        subject=lead_res.subject,
+        data=lead_res.frame_bytes,
+        headers=lead_res.headers,
+        stream=rx.spec.stream,
+        seq=4,
+        timestamp=t_lead,
+    )
+    asyncio.run(rx._handle_message(attempt2))
+    assert attempt2.is_acked
+    assert not blob_repo.has_request_task(TEAM, "task_c37_root")
+    assert blob_repo.list_owners(TEAM, sha1)[0].expires_at_utc == t_lead + timedelta(days=7)
+
+    # 4. Unended root task mapping row is pruned when owners expire on schedule.
+    asyncio.run(
+        blobs.record_request_task(
+            root_task_id="task_c37_never_ended",
+            request_id="req_c37_unmapped",
+            allowed_holder_role="lead",
+            recorded_at=t0,
+        )
+    )
+    assert blob_repo.has_request_task(TEAM, "task_c37_never_ended")
+    # Before retention expires, mapping stays (owner row still active).
+    clock.now = t0 + timedelta(days=6)
+    asyncio.run(blobs.expire_blobs())
+    assert blob_repo.has_request_task(TEAM, "task_c37_never_ended")
+    # Once retention passes, owner expires AND stale mapping row is pruned in the same expire_blobs pass.
+    clock.now = t0 + timedelta(days=7, seconds=1)
+    asyncio.run(blobs.expire_blobs())
+    assert not blob_repo.has_owners(TEAM, sha_unmapped)
+    assert not blob_repo.has_request_task(TEAM, "task_c37_never_ended")

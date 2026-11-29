@@ -19,7 +19,6 @@ import assistant_gateway.application.unsolicited_delivery as unsolicited_deliver
 import assistant_gateway.gateway as gateway_module
 import assistant_gateway.http_secure_broker as secure_broker_module
 from assistant_gateway.application.automated_submission import (
-    GatewayAutomationRequest,
     GatewayAutonomousTaskRequest,
 )
 from assistant_gateway.application.clarification import (
@@ -78,7 +77,6 @@ from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
 )
-from custom_messages.contracts.schedule_v1 import AutomationMessage
 from custom_messages.contracts.task_v1 import (
     Task,
     TaskAnswer,
@@ -6278,91 +6276,6 @@ async def test_gateway_deferred_timer_delivery_emits_receipt_on_digest_release(
     assert isinstance(published.msg_content, DeliveryReceipt)
     assert published.msg_content.task_id == "task_id_reminder_fire"
     assert published.msg_content.delivery_via == "digest"
-
-
-@pytest.mark.asyncio
-async def test_gateway_submit_automation_publishes_full_inline_automation_message(
-    tmp_path: Path,
-):
-    config = _build_test_config(tmp_path)
-    manager_transport = _CaptureGatewayManagerTransport()
-    now_utc = datetime(2026, 1, 2, 18, 0, tzinfo=timezone.utc)
-    gateway = UserGateway(
-        config,
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_transport=manager_transport,
-        clock=_FixedGatewayClock(now_utc),
-        id_generator=_FixedGatewayIds("corr_id_automation"),
-    )
-    gateway.state_store.create_session(
-        session_key="session_auto1234",
-        conversation_id="conversation_auto1234",
-        manager_agent_id=config.manager.manager_agent_id,
-        channel_name="local",
-        user_id="test-user",
-        chat_id="chat_101",
-        owner_canonical_user_id=config.user.canonical_user_id,
-    )
-    original_envelope = MessageEnvelope(
-        msg_content=Task(
-            task_id="task_original_1234",
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="Original user request",
-        ),
-        msg_meta=MessageMeta(
-            conversation_id="conversation_auto1234",
-            request_timezone="America/Chicago",
-            requester_type=RequesterType.USER_REQUESTER,
-            gateway_context=GatewayContext(
-                session_key="session_auto1234",
-                channel_name="local",
-                user_id="test-user",
-                canonical_user_id=config.user.canonical_user_id,
-                chat_id="chat_101",
-                original_message_id="orig_msg_1234",
-            ),
-        ),
-        msg_header=MessageHeader(
-            from_agent_id="gateway_queue",
-            to_routing_path="manager_1234",
-            response_routing_key="gateway_queue",
-            agent_signature="",
-        ),
-    )
-
-    correlation_id = await gateway.automated_submission.submit_automation(
-        GatewayAutomationRequest(
-            automation_id="automation_1234",
-            hook_name="after_user_reply",
-            original_envelope=original_envelope,
-            rendered_original_user_text="Original user request",
-            allowed_decisions=("reply_now", "defer"),
-            decision_instructions="Only reply if the request is actionable.",
-        )
-    )
-
-    assert correlation_id == "corr_id_automation"
-    request = gateway.state_store.get_request(correlation_id)
-    assert request is not None
-    assert request.request_kind == "automation"
-    assert request.followup_to_task_id == "task_original_1234"
-    assert len(manager_transport.durable) == 1
-    published, routing_key = manager_transport.durable[0]
-    assert routing_key == config.manager.manager_agent_id
-    assert isinstance(published.msg_content, AutomationMessage)
-    assert published.msg_content.automation_id == "automation_1234"
-    assert published.msg_content.hook_name == "after_user_reply"
-    assert published.msg_content.rendered_original_user_text == "Original user request"
-    assert published.msg_content.requester_local_time == "2026-01-02T12:00:00-06:00"
-    assert (
-        published.msg_content.original_envelope_snapshot.msg_content["task_id"]
-        == "task_original_1234"
-    )
-    assert published.msg_meta is not None
-    assert published.msg_meta.requester_type == RequesterType.TIMER_REQUESTER
-    assert published.msg_meta.followup_to_task_id == "task_original_1234"
-    assert published.msg_meta.gateway_context is not None
-    assert published.msg_meta.gateway_context.delivery_mode == "automation"
 
 
 @pytest.mark.asyncio

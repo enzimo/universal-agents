@@ -49,11 +49,11 @@ from assistant_gateway.delivery_receipts import is_receiptable_delivery
 from assistant_gateway.domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
 from assistant_gateway.message_host import GatewayMessageHost, prepared_gateway_host
 from assistant_gateway.protocol1_work import (
+    AdminNotifyNoTarget,
     GatewayDeliveryReceiptDispatch,
     GatewayProtocol1WorkBridge,
     GatewayTaskAnswerDispatch,
     GatewayTaskRequestDispatch,
-    NoAdminNoticeTargetError,
     TargetWorkerEndedError,
     build_delivery_receipt_body,
     build_task_request_body,
@@ -1456,18 +1456,20 @@ def test_c32_prepared_gateway_host_reuses_authority_edge_validation(
         overlap_host.edge_ids_for_team(TEAM)
 
 
-def test_c33_admin_notify_per_target_tracking_and_no_targets_refusal(
+def test_c33_c36_admin_notify_per_target_tracking_and_no_target_acknowledgement(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """C33: partial failure in multi-admin notice skips already-delivered admins on retry;
-    zero admin targets raises NoAdminNoticeTargetError without acknowledging or recording replay."""
+    """C33 + C36: zero admin targets logs error, records Status/Inbox event, and acknowledges
+    instead of retrying to DLQ; partial failure in multi-admin notice skips already-delivered admins."""
 
     clock = _FakeClock()
     env = _setup_gateway_stack(tmp_path, clock, edge_ids=("web",))
     state_repo = env["state_repo"]
     delivery_refs: DeliveryRefs = env["delivery_refs"]
     bridge: GatewayProtocol1WorkBridge = env["bridge"]
+    no_target_recorded: list[AdminNotifyNoTarget] = []
+    bridge._on_admin_notify_no_target = no_target_recorded.append
 
     # admin_targets_resolver is required (omitting it raises TypeError).
     with pytest.raises(TypeError):
@@ -1552,7 +1554,7 @@ def test_c33_admin_notify_per_target_tracking_and_no_targets_refusal(
         runtime_id=env["gw_id"].runtime,
     )
 
-    # 1. Zero admin targets: raises NoAdminNoticeTargetError, logs error, NOT recorded as delivered.
+    # 1. Zero admin targets (C36): logs error, records Status/Inbox event, acknowledges cleanly (no DLQ).
     no_target_msg = _FakeJetStreamMsg(
         subject=signed_no_target.subject,
         data=signed_no_target.frame_bytes,
@@ -1562,10 +1564,15 @@ def test_c33_admin_notify_per_target_tracking_and_no_targets_refusal(
         timestamp=clock.now,
     )
     with caplog.at_level(logging.ERROR):
-        with pytest.raises(NoAdminNoticeTargetError, match="notice_no_admin"):
-            asyncio.run(edge_rx._handle_message(no_target_msg))
-    assert not no_target_msg.is_acked
+        asyncio.run(edge_rx._handle_message(no_target_msg))
+    assert no_target_msg.is_acked
+    assert not no_target_msg.nak_calls
     assert "event=gateway_admin_notify_no_target" in caplog.text
+    assert len(no_target_recorded) == 1
+    assert no_target_recorded[0].notice_id == "notice_no_admin"
+    assert no_target_recorded[0].edge_id == "web"
+    assert len(bridge.admin_notify_no_target_events()) == 1
+    assert not env["gw_live"].nc.dlq_publishes
     assert env["replay_ledger"].lookup(
         verify_frame(
             signed_no_target.frame_bytes,
@@ -1576,7 +1583,7 @@ def test_c33_admin_notify_per_target_tracking_and_no_targets_refusal(
             replay=lambda _k: None,
             headers=signed_no_target.headers,
         ).replay_key
-    ) is None
+    ) is not None
 
     # 2. Two admin targets: second fails on first attempt, succeeds on retry -> first gets exactly 1 copy!
     delivered_sessions: list[str] = []
@@ -1739,3 +1746,139 @@ def test_gateway_send_delivery_receipt_produces_valid_signed_frame(tmp_path: Pat
     assert verified.raw["body"]["task_id"] == "task_cron_1"
     assert verified.raw["body"]["conversation_id"] == "conv_cron_1"
     assert verified.raw["body"]["schedule_id"] == "sched_1"
+
+
+def test_c36_two_edge_admin_notice_delivers_on_admin_edge_and_acks_without_dlq_on_empty_edge(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C36: Two gateways (edges web and slack), where only web has an admin session.
+    Protocol1AdminNoticeSender sends to both edges: web delivers & acks, slack logs
+    gateway_admin_notify_no_target, records a Status/Inbox event, acks cleanly, and
+    produces zero set-aside notices."""
+
+    from custom_transport.protocol1.live import LiveHost
+    from custom_transport.protocol1.trust_state import PersistentTrustStore
+    from team_services.dead_letters import Protocol1AdminNoticeSender
+    from tests.test_protocol1_durable_receiver import _FakeDlqNatsConnection
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    clock = _FakeClock()
+    web_env = _setup_gateway_stack(tmp_path / "web", clock, edge_ids=("web",))
+    slack_env = _setup_gateway_stack(tmp_path / "slack", clock, edge_ids=("slack",))
+
+    # Give web an admin session; slack has no admin sessions.
+    web_env["state_repo"].upsert_session(
+        session_key="web:admin1:main",
+        channel_name="web",
+        user_id="admin1",
+        chat_id="chat-admin-1",
+        conversation_id="conv_admin_web",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="admin1",
+    )
+    web_admin_session = web_env["state_repo"].get_session("web:admin1:main")
+    assert web_admin_session is not None
+    web_admin_target = ResolvedProtocol1Delivery(
+        session_key="web:admin1:main",
+        session=web_admin_session,
+        delivery_ref=web_env["delivery_refs"].ref("web:admin1:main"),
+        conversation_id="conv_admin_web",
+        correlation_id=None,
+        scheduled_job_id=None,
+        original_message_id=None,
+        owner_canonical_user_id="admin1",
+        request_record=None,
+    )
+    web_env["bridge"]._admin_targets_resolver = lambda: (web_admin_target,)
+    slack_env["bridge"]._admin_targets_resolver = lambda: ()
+    slack_no_targets: list[AdminNotifyNoTarget] = []
+    slack_env["bridge"]._on_admin_notify_no_target = slack_no_targets.append
+
+    # team_services fans out a dead-letter admin notice to both edges ("web", "slack").
+    ts_js = _BindOnlyFakeJetStream()
+    ts_nc = _FakeDlqNatsConnection()
+    ts_nc.jetstream = lambda: ts_js  # type: ignore[attr-defined]
+    ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+    ts_live = LiveHost(
+        ts_nc,
+        ts_id,
+        PersistentTrustStore(web_env["trust"], Path("/nonexistent")),
+        clock=clock,
+    )
+    ts_storage = StorageSettings(
+        backend="sqlite",
+        sqlite=SqliteStorageSettings(path=str(tmp_path / "ts_c36.db")),
+    )
+    sender = Protocol1AdminNoticeSender(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        outbox_repository=Protocol1DurableOutboxRepository(ts_storage),
+        edges_fn=lambda: ("web", "slack"),
+        clock=clock,
+    )
+    sent = asyncio.run(
+        sender.send_notice(
+            title="1 message(s) could not be handled and were set aside",
+            text="Inspect UA1_DLQ_team_example.",
+            notice_id="p1_dlq:c36_multi_edge",
+            reason="messages_set_aside",
+        )
+    )
+    assert sent is True
+    assert len(ts_js.published) == 2
+
+    by_edge = {subj.rsplit(".", 1)[-1]: (subj, data, hdrs) for subj, data, hdrs in ts_js.published}
+    assert set(by_edge) == {"web", "slack"}
+
+    # Deliver on web edge: admin receives the chat notice and message is acknowledged.
+    (web_rx,) = web_env["bridge"].build_edge_receivers(
+        js=web_env["js"],
+        live=web_env["gw_live"],
+        dead_letter_setter=DeadLetterSetter(web_env["gw_live"]),
+        installation=INSTALLATION,
+        runtime_id=web_env["gw_id"].runtime,
+    )
+    web_subj, web_data, web_hdrs = by_edge["web"]
+    web_msg = _FakeJetStreamMsg(
+        subject=web_subj,
+        data=web_data,
+        headers=web_hdrs,
+        stream=web_rx.spec.stream,
+        seq=1,
+        timestamp=clock.now,
+    )
+    asyncio.run(web_rx._handle_message(web_msg))
+    assert web_msg.is_acked
+    assert not web_env["gw_live"].nc.dlq_publishes
+    assert len(web_env["unsolicited"]) == 1
+    assert web_env["unsolicited"][0].msg_meta.gateway_context.session_key == "web:admin1:main"
+
+    # Deliver on slack edge: no admin session -> logs error, records event, acks cleanly, NO DLQ notice!
+    (slack_rx,) = slack_env["bridge"].build_edge_receivers(
+        js=slack_env["js"],
+        live=slack_env["gw_live"],
+        dead_letter_setter=DeadLetterSetter(slack_env["gw_live"]),
+        installation=INSTALLATION,
+        runtime_id=slack_env["gw_id"].runtime,
+    )
+    slack_subj, slack_data, slack_hdrs = by_edge["slack"]
+    slack_msg = _FakeJetStreamMsg(
+        subject=slack_subj,
+        data=slack_data,
+        headers=slack_hdrs,
+        stream=slack_rx.spec.stream,
+        seq=2,
+        timestamp=clock.now,
+    )
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(slack_rx._handle_message(slack_msg))
+    assert slack_msg.is_acked
+    assert not slack_msg.nak_calls
+    assert "event=gateway_admin_notify_no_target" in caplog.text
+    assert len(slack_no_targets) == 1
+    assert slack_no_targets[0].edge_id == "slack"
+    assert slack_no_targets[0].reason == "messages_set_aside"
+    assert not slack_env["unsolicited"]
+    assert not slack_env["gw_live"].nc.dlq_publishes

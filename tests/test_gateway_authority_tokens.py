@@ -29,7 +29,6 @@ from access_control.ownership import (
 )
 from access_control.task_identity import resolve_task_identity
 from assistant_gateway.application.automated_submission import (
-    GatewayAutomationRequest,
     GatewayAutonomousTaskRequest,
 )
 from assistant_gateway.application.interactive_submission import (
@@ -363,7 +362,7 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
         message_conversation_id=answer_env.msg_meta.conversation_id,
     ).allowed
 
-    # 4. Automated submission (autonomous task + automation hook).
+    # 4. Automated submission (autonomous task).
     await gateway.automated_submission.submit_autonomous_task(
         GatewayAutonomousTaskRequest(
             instruction="Run daily check",
@@ -377,25 +376,6 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
     _assert_valid_gateway_token(
         auto_env,
         expected_root_task_id=auto_env.msg_content.task_id,
-        request_id_prefix="task_context_",
-    )
-
-    await gateway.automated_submission.submit_automation(
-        GatewayAutomationRequest(
-            automation_id="auto_123",
-            hook_name="quiet_hours",
-            original_envelope=chat_env,
-            rendered_original_user_text="Check this file",
-            allowed_decisions=("deliver_now",),
-            decision_instructions="Decide",
-            session_key=session.session_key,
-            route=route,
-        )
-    )
-    automation_env = transport.durable[-1][0]
-    _assert_valid_gateway_token(
-        automation_env,
-        expected_root_task_id="auto_123",
         request_id_prefix="task_context_",
     )
 
@@ -1309,7 +1289,6 @@ async def test_gateway_refuses_unsigned_person_request_and_maintenance_waits_for
         "person_standing_command",
         "schedule_create_via_bridge",
         "autonomous_task",
-        "automation",
     ],
 )
 @pytest.mark.asyncio
@@ -1319,7 +1298,6 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
     """C21: every build_gateway_context entry point refuses unsigned publication with its defined outcome."""
 
     from assistant_gateway.application.automated_submission import (
-        GatewayAutomationRequest,
         GatewayAutonomousTaskRequest,
     )
     from assistant_gateway.application.operational_control import GatewayStopControlRequest
@@ -1478,37 +1456,6 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
         finally:
             gateway.automated_submission._requests.record = orig_record
         assert recorded == []
-    elif entry_point == "automation":
-        recorded_auto: list[Any] = []
-        orig_record_auto = gateway.automated_submission._requests.record
-        gateway.automated_submission._requests.record = lambda *a, **kw: (recorded_auto.append((a, kw)), orig_record_auto(*a, **kw))[1]
-        orig = MessageEnvelope(
-            msg_content=Task(task_id="t_orig_c21", task_type=MessageMetaType.REQUEST, problem_statement="hi"),
-            msg_header=MessageHeader(from_agent_id="gateway"),
-            msg_meta=MessageMeta(
-                gateway_context=GatewayContext(
-                    canonical_user_id=person_id,
-                    session_key=session.session_key,
-                )
-            ),
-        )
-        try:
-            with pytest.raises(GatewayAuthorityTokenUnavailable):
-                await gateway.automated_submission.submit_automation(
-                    GatewayAutomationRequest(
-                        automation_id="auto_c21",
-                        hook_name="test_hook",
-                        original_envelope=orig,
-                        rendered_original_user_text="hi",
-                        allowed_decisions=("deliver",),
-                        decision_instructions="decide",
-                        session_key=session.session_key,
-                        route=route,
-                    )
-                )
-        finally:
-            gateway.automated_submission._requests.record = orig_record_auto
-        assert recorded_auto == []
     else:
         raise AssertionError(f"Unhandled entry point: {entry_point}")
 

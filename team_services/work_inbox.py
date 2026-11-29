@@ -45,6 +45,7 @@ from custom_transport.protocol1.durable_receiver import (
 )
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from custom_transport.protocol1.live import LiveHost, utc_now
+from storage.blob_index_repository import AllowedRequestHolderRole
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from team_services.blobs import BlobService
@@ -53,6 +54,31 @@ from team_services.service import OperationFamily
 _LOGGER = logging.getLogger(__name__)
 
 _TERMINAL_OUTCOME_STATES = frozenset({"completed", "partial", "failed", "cancelled", "rejected"})
+
+
+def _allowed_holder_role_for_request_copy(
+    verified: Any,
+    work: Mapping[str, Any],
+) -> Optional[AllowedRequestHolderRole]:
+    """Return the holder role allowed to end a root request from this ``task.request`` copy (C37)."""
+
+    cert_roles = set(verified.certificate.roles) if verified.certificate is not None else set()
+    if "gateway" in cert_roles:
+        return "lead"
+    if "scheduler" in cert_roles:
+        return "any_agent" if str(work.get("origin") or "") == "schedule_run" else "lead"
+    return None
+
+
+def _task_result_sender_flags(verified: Any) -> tuple[bool, bool, bool]:
+    """Derive ``(sender_is_lead, sender_is_team_services, sender_is_agent)`` from verified cert + session (C37)."""
+
+    cert_roles = set(verified.certificate.roles) if verified.certificate is not None else set()
+    session = verified.session
+    sender_is_team_services = "team_services" in cert_roles and verified.frame.issuer.agent is None
+    sender_is_lead = "lead_host" in cert_roles and session is not None and session.agent_role == "lead"
+    sender_is_agent = session is not None and bool(cert_roles & {"lead_host", "worker_host"})
+    return sender_is_lead, sender_is_team_services, sender_is_agent
 
 
 def team_work_consumer(team_id: str) -> QueueConsumer:
@@ -171,10 +197,26 @@ class TeamWorkInbox:
             root_task_id = str(work.get("root_task_id") or "") if isinstance(work, Mapping) else ""
             bound_to = getattr(verified.authority.token, "bound_to", None)
             request_id = getattr(bound_to, "request_id", None)
-            if task_id and task_id == root_task_id and isinstance(request_id, str) and request_id:
+            allowed_role = _allowed_holder_role_for_request_copy(verified, work) if isinstance(work, Mapping) else None
+            if (
+                allowed_role is not None
+                and task_id
+                and task_id == root_task_id
+                and isinstance(request_id, str)
+                and request_id
+            ):
+                if self._blobs.shares_storage(self._replay_ledger.settings):
+                    return await self._blobs.record_request_task(
+                        root_task_id=task_id,
+                        request_id=request_id,
+                        allowed_holder_role=allowed_role,
+                        recorded_at=delivery.stored_at,
+                        replay_admission=delivery.admission,
+                    )
                 await self._blobs.record_request_task(
                     root_task_id=task_id,
                     request_id=request_id,
+                    allowed_holder_role=allowed_role,
                     recorded_at=delivery.stored_at,
                 )
         return self._replay_ledger.record_standalone(delivery.admission)
@@ -187,9 +229,23 @@ class TeamWorkInbox:
             outcome = body.get("outcome")
             state = str(outcome.get("state") or "") if isinstance(outcome, Mapping) else ""
             if task_id and state in _TERMINAL_OUTCOME_STATES:
+                sender_is_lead, sender_is_team_services, sender_is_agent = _task_result_sender_flags(verified)
+                if self._blobs.shares_storage(self._replay_ledger.settings):
+                    result = await self._blobs.mark_request_ended_for_task(
+                        task_id,
+                        ended_at=delivery.stored_at,
+                        sender_is_lead=sender_is_lead,
+                        sender_is_team_services=sender_is_team_services,
+                        sender_is_agent=sender_is_agent,
+                        replay_admission=delivery.admission,
+                    )
+                    return result.replay_status
                 await self._blobs.mark_request_ended_for_task(
                     task_id,
                     ended_at=delivery.stored_at,
+                    sender_is_lead=sender_is_lead,
+                    sender_is_team_services=sender_is_team_services,
+                    sender_is_agent=sender_is_agent,
                 )
         return self._replay_ledger.record_standalone(delivery.admission)
 

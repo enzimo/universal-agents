@@ -1457,7 +1457,6 @@ class UserGateway:
                 default_session_key=config.user.default_session_key,
                 default_owner_canonical_user_id=config.user.canonical_user_id,
             ),
-            delivery_policy=config.delivery,
             sessions=self._session_service,
             request_context=self._request_context_service,
             requests=self._request_service,

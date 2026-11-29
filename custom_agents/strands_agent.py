@@ -111,7 +111,6 @@ from custom_agents.memory_plugins.manager import MemoryPluginManager
 from runtime_settings.governance import MAX_RETENTION_DAYS
 from runtime_settings.memory import MemoryConfig
 from runtime_settings.timed_waits import TimedWaitLimits
-from custom_agents.automation_runtime import handle_automation_message
 from custom_agents.agent_instructions import MESSAGE_FILL_NAME
 from custom_agents.agent_result_transformers import load_agent_result_transformer
 from custom_agents.agent_state_store import AgentStateStore
@@ -319,10 +318,7 @@ from custom_messages.contracts.routing_v1 import (
     MessageMeta,
 )
 from custom_messages.contracts.runtime_snapshot_v3 import TURN_ACTION_DONE_STATUSES
-from custom_messages.contracts.schedule_v1 import (
-    AutomationMessage,
-    ScheduledMessage,
-)
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import (
     AfterActionReport,
     Task,
@@ -4105,13 +4101,6 @@ class UniversalAgent(BaseModel):
             await handle_access_request_resolved(
                 self,
                 message=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
-        elif isinstance(msg_content, AutomationMessage):
-            await handle_automation_message(
-                self,
-                automation_message=msg_content,
                 msg_header=msg_header,
                 msg_meta=msg_meta,
             )
