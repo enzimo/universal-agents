@@ -745,7 +745,7 @@ async def test_chat_command_without_session_key_signs_for_caller_not_default_per
 
 
 @pytest.mark.asyncio
-async def test_second_person_cannot_change_first_persons_schedule(team: Team, tmp_path: Path) -> None:
+async def test_second_person_cannot_change_first_persons_schedule(team: Team, tmp_path: Path, caplog) -> None:
     stack = _RealGatewayStack(team, tmp_path)
     ada_web = stack.open_session(stack.web_route("ada"))
     bo_web = stack.open_session(stack.web_route("bo"))
@@ -792,6 +792,23 @@ async def test_second_person_cannot_change_first_persons_schedule(team: Team, tm
         )
         assert "not found" in result.text.lower()
     assert all(kind == "schedules.list" and ref == reference_of("bo") for kind, ref, _body in stack.transport.calls)
+    stack.transport.calls.clear()
+
+    # Chat command from Bo (linked and active) naming Ada's session: the session owner check
+    # refuses it, Bo gets the reply that names this cause, and nothing reaches the manager.
+    with caplog.at_level(logging.WARNING, logger="assistant_gateway.application.manager_control_command_service"):
+        foreign_session = await stack.chat_commands.execute(
+            ManagerControlCommandRequest(
+                command="/disable schedule sched_ada",
+                current_session_key=ada_web.session_key,
+                actor=stack.telegram_actor("bo"),
+            )
+        )
+    refusals = [r.getMessage() for r in caplog.records if "schedule_control_refused_unverified" in r.getMessage()]
+    assert len(refusals) == 1 and "reason=Session not found." in refusals[0]
+    assert foreign_session.text == SCHEDULE_CONTROL_UNVERIFIED_TEXT
+    assert "belongs to another person" in foreign_session.text
+    assert stack.transport.calls == []
 
     saved = team.store.get_scheduled_message("sched_ada")
     assert saved is not None
