@@ -550,6 +550,11 @@ class GatewayInteractiveSubmissionService:
                     response_task_id=task.task_id,
                 )
             await self._request_context.ensure_signer_ready()
+            source_attachments = tuple(request.attachments)
+            if self._protocol1_work is not None and task.attachments:
+                task = task.model_copy(
+                    update={"attachments": [a.to_blob_attachment() for a in task.attachments]}
+                )
             try:
                 gateway_context = self._request_context.build_gateway_context(
                     session_key=session.session_key,
@@ -622,6 +627,7 @@ class GatewayInteractiveSubmissionService:
                 correlation_id=correlation_id,
                 request_id=request_context_id(task),
                 parallel_thread=parallel_thread,
+                source_attachments=source_attachments,
             )
             # The team lead has the request and works on it first; the agent trail shows that at once.
             self._request_sent(task.task_id)
@@ -649,6 +655,7 @@ class GatewayInteractiveSubmissionService:
         correlation_id: str,
         request_id: str,
         parallel_thread: bool,
+        source_attachments: tuple[UserTaskAttachment, ...] = (),
     ) -> None:
         try:
             if self._protocol1_work is not None:
@@ -678,6 +685,7 @@ class GatewayInteractiveSubmissionService:
                         time_zone=meta.request_timezone if meta is not None else None,
                         parallel_thread=parallel_thread,
                         replied_message=task.replied_message,
+                        source_attachments=source_attachments,
                     )
                 )
                 return

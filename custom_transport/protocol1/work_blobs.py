@@ -1,0 +1,537 @@
+"""Shared protocol 1 ``UA1_BLOBS`` codecs and verified helpers for gateway/agent work.
+
+Covers plan 13C.6 ("Blob references", question 8) and acceptance criterion A5:
+
+- Attachments of person requests (``task.request.body.attachments``) and question
+  answers (``task.answer.body.attachments``).
+- Oversized root requests (``task.request.body.work.root_request``) when the person's
+  instructions or replied message exceed ``INLINE_TEXT_MAX_CHARS`` (32,768).
+- Oversized answers on ``task.answer.body.text_file`` and
+  ``task.result.body.outcome.answer`` (``form: "file"``).
+- Files carried by results (``task.result.body.outcome.artifacts``) and notices
+  (``person.notify.body.attachments``).
+
+Every downloaded blob is checked against ``max_bytes``, exact declared ``size``, and
+exact SHA-256 digest before returning bytes; any mismatch raises ``BlobCorrupted``.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import re
+from typing import Any, Mapping, Optional, Sequence
+
+from custom_messages.contracts.attachments_v1 import (
+    AttachmentKind,
+    AttachmentStorageRef,
+    UserTaskAttachment,
+)
+from custom_messages.contracts.replied_message_v1 import RepliedMessage
+from custom_messages.wire.encoding import b64url, b64url_decode
+from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS
+from custom_transport.protocol1.blobs import (
+    BlobCorrupted,
+    BlobOwner,
+    BlobTooLarge,
+    sha256_unpadded,
+    validate_sha256,
+)
+from custom_transport.protocol1.knowledge_blobs import BlobStore
+
+TEXT_PLAIN_MEDIA_TYPE = "text/plain"
+APPLICATION_JSON_MEDIA_TYPE = "application/json"
+DEFAULT_MEDIA_TYPE = "application/octet-stream"
+
+MAX_ROOT_REQUEST_BLOB_BYTES = 4 * 1024 * 1024
+MAX_ANSWER_TEXT_BLOB_BYTES = 4 * 1024 * 1024
+MAX_TASK_ATTACHMENT_BYTES = 64 * 1024 * 1024
+MAX_OUTGOING_BLOB_BYTES = 256 * 1024 * 1024
+
+_HEX_SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
+_MEDIA_TYPE_PATTERN = re.compile(
+    r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$"
+)
+_VALID_ATTACHMENT_KINDS = frozenset({"image", "document", "audio", "video", "other"})
+_VALID_NOTIFY_KINDS = frozenset({"auto", "image", "document", "audio", "video"})
+
+_ROOT_REQUEST_PREVIEW_SUFFIX = "\n\n[Full request stored in work.root_request blob]"
+_REPLIED_TEXT_PREVIEW_SUFFIX = "\n\n[Truncated; full replied message in work.root_request blob]"
+
+
+def sha256_b64url_from_hex(hex_digest: str) -> str:
+    """Convert a 64-character hex SHA-256 digest into canonical unpadded base64url (43 chars)."""
+
+    cleaned = str(hex_digest or "").strip()
+    if not _HEX_SHA256_PATTERN.fullmatch(cleaned):
+        raise ValueError(f"invalid hex sha256 digest: {hex_digest!r}")
+    return b64url(bytes.fromhex(cleaned))
+
+
+def sha256_hex_from_b64url(b64_digest: str) -> str:
+    """Convert a canonical unpadded base64url SHA-256 digest into 64-char lowercase hex."""
+
+    validated = validate_sha256(b64_digest)
+    return b64url_decode(validated).hex()
+
+
+def canonical_sha256_b64url(digest: str) -> str:
+    """Accept either 64-char hex or 43-char unpadded base64url SHA-256; return base64url."""
+
+    cleaned = str(digest or "").strip()
+    if _HEX_SHA256_PATTERN.fullmatch(cleaned):
+        return b64url(bytes.fromhex(cleaned))
+    return validate_sha256(cleaned)
+
+
+def normalize_sha256_for_vouch(digest: str) -> str:
+    """Normalize real SHA-256 digests (hex or base64url) to unpadded base64url; keep synthetic test strings."""
+
+    cleaned = str(digest or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        return canonical_sha256_b64url(cleaned)
+    except ValueError:
+        return cleaned
+
+
+def validate_protocol1_media_type(content_type: Optional[str]) -> str:
+    """Normalize a MIME content type to satisfy ``common.schema.json#/$defs/blob_ref/media_type``."""
+
+    raw = str(content_type or "").split(";", 1)[0].strip().lower()
+    if raw and _MEDIA_TYPE_PATTERN.fullmatch(raw):
+        return raw
+    return DEFAULT_MEDIA_TYPE
+
+
+def normalize_blob_name(name: Optional[str], *, fallback: str = "attachment") -> str:
+    cleaned = str(name or "").strip() or fallback
+    return cleaned[:255]
+
+
+def normalize_attachment_kind(kind: Optional[str]) -> AttachmentKind:
+    cleaned = str(kind or "other").strip().lower()
+    if cleaned in _VALID_ATTACHMENT_KINDS:
+        return cleaned  # type: ignore[return-value]
+    return "other"
+
+
+def normalize_notify_kind(kind: Optional[str]) -> str:
+    cleaned = str(kind or "auto").strip().lower()
+    if cleaned in _VALID_NOTIFY_KINDS:
+        return cleaned
+    return "document"
+
+
+def blob_owner_from_authority(
+    authority: Any,
+    *,
+    fallback_agent_id: Optional[str] = None,
+) -> BlobOwner:
+    """Derive a ``BlobOwner`` from an authority token record/mapping, else system ``fallback_agent_id``."""
+
+    person_ref: Optional[str] = None
+    request_id: Optional[str] = None
+    if isinstance(authority, Mapping):
+        raw_person = authority.get("person")
+        person_ref = str(raw_person).strip() if isinstance(raw_person, str) and raw_person.strip() else None
+        bound = authority.get("bound_to")
+        if isinstance(bound, Mapping) and bound.get("type") == "root_task":
+            raw_req = bound.get("request_id")
+            request_id = str(raw_req).strip() if isinstance(raw_req, str) and raw_req.strip() else None
+    elif authority is not None:
+        raw_person = getattr(authority, "person", None)
+        person_ref = str(raw_person).strip() if isinstance(raw_person, str) and raw_person.strip() else None
+        bound = getattr(authority, "bound_to", None)
+        if getattr(bound, "type", None) == "root_task":
+            raw_req = getattr(bound, "request_id", None)
+            request_id = str(raw_req).strip() if isinstance(raw_req, str) and raw_req.strip() else None
+
+    if request_id and person_ref:
+        return BlobOwner(request_id=request_id, person_ref=person_ref)
+    if fallback_agent_id and str(fallback_agent_id).strip():
+        return BlobOwner(agent_id=str(fallback_agent_id).strip())
+    raise ValueError("Cannot build BlobOwner without either (request_id, person_ref) or agent_id.")
+
+
+async def fetch_verified_blob(
+    blobs: BlobStore,
+    ref: Mapping[str, Any],
+    *,
+    max_bytes: int,
+    expected_media_type: Optional[str] = None,
+) -> bytes:
+    """Fetch a ``UA1_BLOBS`` object and verify size bounds, exact size, media type, and SHA-256 digest."""
+
+    if not isinstance(ref, Mapping):
+        raise BlobCorrupted("Blob reference must be a mapping.")
+    raw_sha = ref.get("sha256")
+    if not isinstance(raw_sha, str):
+        raise BlobCorrupted("Blob reference is missing sha256.")
+    try:
+        expected_sha = validate_sha256(raw_sha)
+    except ValueError as exc:
+        raise BlobCorrupted(f"Blob reference has invalid sha256: {exc}") from exc
+
+    raw_size = ref.get("size")
+    if not isinstance(raw_size, int) or isinstance(raw_size, bool) or raw_size < 0:
+        raise BlobCorrupted(f"Blob reference has invalid size: {raw_size!r}")
+    if raw_size > max_bytes:
+        raise BlobTooLarge(
+            f"Blob size {raw_size:,} bytes exceeds the maximum allowed {max_bytes:,} bytes."
+        )
+
+    media_type = str(ref.get("media_type") or "")
+    if expected_media_type is not None and media_type != expected_media_type:
+        raise BlobCorrupted(
+            f"Blob media_type {media_type!r} does not match expected {expected_media_type!r}."
+        )
+
+    data = bytes(await blobs.get(ref, max_bytes=max_bytes))
+    if len(data) > max_bytes:
+        raise BlobTooLarge(
+            f"Downloaded blob size {len(data):,} bytes exceeds the maximum allowed {max_bytes:,} bytes."
+        )
+    if len(data) != raw_size:
+        raise BlobCorrupted(
+            f"Downloaded blob size {len(data)} bytes does not match declared size {raw_size}."
+        )
+    actual_sha = sha256_unpadded(data)
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        raise BlobCorrupted(
+            f"Downloaded blob SHA-256 digest mismatch (expected {expected_sha}, got {actual_sha})."
+        )
+    return data
+
+
+def needs_root_request_blob(
+    instructions: str,
+    replied_message: Optional[RepliedMessage] = None,
+) -> bool:
+    """Whether a root request's text or replied message exceeds the inline ``long_text`` limit."""
+
+    if len(instructions) > INLINE_TEXT_MAX_CHARS:
+        return True
+    if replied_message is not None and len(replied_message.text) > INLINE_TEXT_MAX_CHARS:
+        return True
+    return False
+
+
+def _truncate_with_suffix(text: str, *, limit: int, suffix: str) -> str:
+    if len(text) <= limit:
+        return text
+    keep = max(1, limit - len(suffix))
+    return text[:keep] + suffix
+
+
+def _serialize_replied_message_for_blob(replied: RepliedMessage) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "author": replied.author,
+        "text": replied.text,
+        "shortened": bool(replied.shortened),
+    }
+    if replied.author_name:
+        payload["author_name"] = replied.author_name
+    if replied.quoted_text:
+        payload["quoted_text"] = replied.quoted_text
+    if replied.sent_at:
+        payload["sent_at"] = replied.sent_at
+    return payload
+
+
+async def encode_root_request_text(
+    blobs: Optional[BlobStore],
+    *,
+    owner: BlobOwner,
+    instructions: str,
+    replied_message: Optional[RepliedMessage] = None,
+) -> tuple[str, Optional[RepliedMessage], Optional[dict[str, Any]]]:
+    """Keep root request inline when <= 32,768 chars, else store full payload in ``UA1_BLOBS``."""
+
+    if not needs_root_request_blob(instructions, replied_message):
+        return instructions, replied_message, None
+    if blobs is None:
+        raise RuntimeError(
+            "Oversized root request text requires UA1_BLOBS, which is not configured on this gateway."
+        )
+    blob_payload = {
+        "instructions": instructions,
+        "replied_message": (
+            _serialize_replied_message_for_blob(replied_message)
+            if replied_message is not None
+            else None
+        ),
+    }
+    encoded_bytes = json.dumps(blob_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded_bytes) > MAX_ROOT_REQUEST_BLOB_BYTES:
+        raise BlobTooLarge(
+            f"Root request payload ({len(encoded_bytes):,} bytes) exceeds {MAX_ROOT_REQUEST_BLOB_BYTES:,} bytes."
+        )
+    ref = await blobs.put(
+        encoded_bytes,
+        media_type=APPLICATION_JSON_MEDIA_TYPE,
+        owner=owner,
+        name="root_request.json",
+    )
+    inline_instructions = _truncate_with_suffix(
+        instructions,
+        limit=INLINE_TEXT_MAX_CHARS,
+        suffix=_ROOT_REQUEST_PREVIEW_SUFFIX,
+    )
+    inline_replied = replied_message
+    if replied_message is not None and len(replied_message.text) > INLINE_TEXT_MAX_CHARS:
+        inline_replied = replied_message.model_copy(
+            update={
+                "text": _truncate_with_suffix(
+                    replied_message.text,
+                    limit=INLINE_TEXT_MAX_CHARS,
+                    suffix=_REPLIED_TEXT_PREVIEW_SUFFIX,
+                ),
+                "shortened": True,
+            }
+        )
+    return inline_instructions, inline_replied, dict(ref)
+
+
+async def decode_root_request_blob(
+    blobs: BlobStore,
+    ref: Mapping[str, Any],
+) -> tuple[str, Optional[dict[str, Any]]]:
+    """Fetch, verify, and decode ``work.root_request`` back to ``(instructions, replied_message)``."""
+
+    raw = await fetch_verified_blob(
+        blobs,
+        ref,
+        max_bytes=MAX_ROOT_REQUEST_BLOB_BYTES,
+        expected_media_type=APPLICATION_JSON_MEDIA_TYPE,
+    )
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BlobCorrupted("work.root_request blob is not valid UTF-8 JSON.") from exc
+    if not isinstance(parsed, Mapping):
+        raise BlobCorrupted("work.root_request blob JSON must be an object.")
+    instructions = parsed.get("instructions")
+    if not isinstance(instructions, str) or not instructions:
+        raise BlobCorrupted("work.root_request blob JSON is missing non-empty instructions.")
+    replied = parsed.get("replied_message")
+    if replied is not None and not isinstance(replied, Mapping):
+        raise BlobCorrupted("work.root_request blob replied_message must be an object or null.")
+    return instructions, (dict(replied) if isinstance(replied, Mapping) else None)
+
+
+async def encode_long_text_blob(
+    blobs: Optional[BlobStore],
+    text: str,
+    *,
+    owner: BlobOwner,
+    name: str = "answer.txt",
+) -> dict[str, Any]:
+    """Store oversized UTF-8 text (> 32,768 chars) as a ``text/plain`` blob in ``UA1_BLOBS``."""
+
+    if blobs is None:
+        raise RuntimeError(
+            "Oversized text requires UA1_BLOBS, which is not configured on this host."
+        )
+    data = text.encode("utf-8")
+    if len(data) > MAX_ANSWER_TEXT_BLOB_BYTES:
+        raise BlobTooLarge(
+            f"Text blob ({len(data):,} bytes) exceeds maximum allowed {MAX_ANSWER_TEXT_BLOB_BYTES:,} bytes."
+        )
+    ref = await blobs.put(
+        data,
+        media_type=TEXT_PLAIN_MEDIA_TYPE,
+        owner=owner,
+        name=normalize_blob_name(name, fallback="answer.txt"),
+    )
+    return dict(ref)
+
+
+async def decode_long_text_blob(
+    blobs: BlobStore,
+    ref: Mapping[str, Any],
+    *,
+    max_bytes: int = MAX_ANSWER_TEXT_BLOB_BYTES,
+) -> str:
+    """Fetch, digest-verify, and decode a ``text/plain`` blob from ``UA1_BLOBS``."""
+
+    raw = await fetch_verified_blob(
+        blobs,
+        ref,
+        max_bytes=max_bytes,
+        expected_media_type=TEXT_PLAIN_MEDIA_TYPE,
+    )
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BlobCorrupted("Text blob is not valid UTF-8.") from exc
+
+
+def attachment_to_blob_task_attachment(attachment: UserTaskAttachment) -> UserTaskAttachment:
+    """Build the canonical blob-backed ``UserTaskAttachment`` matching protocol 1 wire decode.
+
+    Used by the gateway before computing ``request_context_id`` / ``answer_context_id`` so the
+    vouched attachment digest matches what the agent reconstructs from the protocol 1 wire
+    ``attachment`` object (no local filesystem paths).
+    """
+
+    media_type = validate_protocol1_media_type(attachment.content_type)
+    filename = normalize_blob_name(attachment.filename, fallback=attachment.attachment_id)
+    b64_sha = canonical_sha256_b64url(attachment.sha256)
+    hex_sha = sha256_hex_from_b64url(b64_sha)
+    caption = (
+        str(attachment.caption).strip()[:1000]
+        if attachment.caption and str(attachment.caption).strip()
+        else None
+    )
+    return attachment.model_copy(
+        update={
+            "filename": filename,
+            "content_type": media_type,
+            "kind": normalize_attachment_kind(attachment.kind),
+            "sha256": hex_sha,
+            "caption": caption,
+            "storage_refs": [
+                AttachmentStorageRef(
+                    storage_type="blob",
+                    sha256=b64_sha,
+                    size=int(attachment.size_bytes),
+                    media_type=media_type,
+                    name=filename,
+                )
+            ],
+        }
+    )
+
+
+def encode_protocol1_attachment(
+    attachment: UserTaskAttachment,
+    blob_ref: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Encode one ``UserTaskAttachment`` + uploaded ``blob_ref`` to ``common.schema.json#/$defs/attachment``."""
+
+    media_type = validate_protocol1_media_type(str(blob_ref.get("media_type") or attachment.content_type))
+    name = normalize_blob_name(str(blob_ref.get("name") or attachment.filename), fallback=attachment.attachment_id)
+    ref_payload: dict[str, Any] = {
+        "sha256": validate_sha256(str(blob_ref["sha256"])),
+        "size": int(blob_ref["size"]),
+        "media_type": media_type,
+        "name": name,
+    }
+    encoded: dict[str, Any] = {
+        "attachment_id": attachment.attachment_id,
+        "blob": ref_payload,
+        "kind": normalize_attachment_kind(attachment.kind),
+    }
+    if attachment.caption and str(attachment.caption).strip():
+        encoded["caption"] = str(attachment.caption).strip()[:1000]
+    return encoded
+
+
+def decode_protocol1_attachment(raw: Mapping[str, Any]) -> UserTaskAttachment:
+    """Decode one protocol 1 ``common.schema.json#/$defs/attachment`` dict into a blob-backed ``UserTaskAttachment``."""
+
+    if not isinstance(raw, Mapping):
+        raise ValueError("Protocol 1 attachment must be a mapping.")
+    attachment_id = str(raw.get("attachment_id") or "").strip()
+    blob = raw.get("blob")
+    if not attachment_id or not isinstance(blob, Mapping):
+        raise ValueError("Protocol 1 attachment requires attachment_id and blob.")
+    b64_sha = validate_sha256(str(blob.get("sha256") or ""))
+    raw_size = blob.get("size")
+    if not isinstance(raw_size, int) or isinstance(raw_size, bool) or raw_size < 0:
+        raise ValueError(f"Protocol 1 attachment blob has invalid size: {raw_size!r}")
+    media_type = validate_protocol1_media_type(str(blob.get("media_type") or ""))
+    filename = normalize_blob_name(
+        str(blob.get("name") or "") if blob.get("name") else None,
+        fallback=attachment_id,
+    )
+    kind = normalize_attachment_kind(str(raw.get("kind") or "other"))
+    raw_caption = raw.get("caption")
+    caption = str(raw_caption).strip()[:1000] if isinstance(raw_caption, str) and raw_caption.strip() else None
+    return UserTaskAttachment(
+        attachment_id=attachment_id,
+        filename=filename,
+        content_type=media_type,
+        kind=kind,
+        size_bytes=raw_size,
+        sha256=sha256_hex_from_b64url(b64_sha),
+        origin="other",
+        storage_refs=[
+            AttachmentStorageRef(
+                storage_type="blob",
+                sha256=b64_sha,
+                size=raw_size,
+                media_type=media_type,
+                name=filename,
+            )
+        ],
+        caption=caption,
+    )
+
+
+def decode_protocol1_attachments(raw_items: Any) -> list[UserTaskAttachment]:
+    """Decode a sequence of protocol 1 ``attachment`` dicts into ``UserTaskAttachment`` records."""
+
+    if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+        return []
+    return [decode_protocol1_attachment(item) for item in raw_items if isinstance(item, Mapping)]
+
+
+def encode_protocol1_notify_attachment(
+    blob_ref: Mapping[str, Any],
+    *,
+    kind: Optional[str] = "auto",
+    caption: Optional[str] = None,
+) -> dict[str, Any]:
+    """Encode one uploaded ``blob_ref`` into a ``person.notify.body.attachments`` item."""
+
+    media_type = validate_protocol1_media_type(str(blob_ref.get("media_type") or ""))
+    ref_payload: dict[str, Any] = {
+        "sha256": validate_sha256(str(blob_ref["sha256"])),
+        "size": int(blob_ref["size"]),
+        "media_type": media_type,
+    }
+    raw_name = blob_ref.get("name")
+    if isinstance(raw_name, str) and raw_name.strip():
+        ref_payload["name"] = normalize_blob_name(raw_name)
+    item: dict[str, Any] = {
+        "blob": ref_payload,
+        "kind": normalize_notify_kind(kind),
+    }
+    if caption and str(caption).strip():
+        item["caption"] = str(caption).strip()[:1000]
+    return item
+
+
+__all__ = [
+    "APPLICATION_JSON_MEDIA_TYPE",
+    "DEFAULT_MEDIA_TYPE",
+    "INLINE_TEXT_MAX_CHARS",
+    "MAX_ANSWER_TEXT_BLOB_BYTES",
+    "MAX_OUTGOING_BLOB_BYTES",
+    "MAX_ROOT_REQUEST_BLOB_BYTES",
+    "MAX_TASK_ATTACHMENT_BYTES",
+    "TEXT_PLAIN_MEDIA_TYPE",
+    "attachment_to_blob_task_attachment",
+    "blob_owner_from_authority",
+    "canonical_sha256_b64url",
+    "decode_long_text_blob",
+    "decode_protocol1_attachment",
+    "decode_protocol1_attachments",
+    "decode_root_request_blob",
+    "encode_long_text_blob",
+    "encode_protocol1_attachment",
+    "encode_protocol1_notify_attachment",
+    "encode_root_request_text",
+    "fetch_verified_blob",
+    "needs_root_request_blob",
+    "normalize_attachment_kind",
+    "normalize_blob_name",
+    "normalize_notify_kind",
+    "normalize_sha256_for_vouch",
+    "sha256_b64url_from_hex",
+    "sha256_hex_from_b64url",
+    "validate_protocol1_media_type",
+]

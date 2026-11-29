@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence, TypeVar, get_args
 
-from custom_messages.contracts.delivery_v1 import UserNotification
+from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import (
@@ -38,7 +38,7 @@ from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
 )
-from custom_messages.contracts.task_v1 import Task, TaskQuery
+from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
@@ -53,6 +53,12 @@ from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_messages.wire.models import PersonNotifyBodyReasonCode
 from custom_messages.wire.queues import QueueConsumer, agent_consumers
 from custom_transport.base import FetchPolicy
+from custom_transport.protocol1.blobs import (
+    BlobCorrupted,
+    BlobDeleted,
+    BlobNotFound,
+    BlobTooLarge,
+)
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.durable_outbox import (
@@ -67,7 +73,18 @@ from custom_transport.protocol1.durable_receiver import (
     Protocol1DurableReceiver,
 )
 from custom_transport.protocol1.identity import HostIdentity
+from custom_transport.protocol1.knowledge_blobs import BlobStore
 from custom_transport.protocol1.live import utc_now
+from custom_transport.protocol1.work_blobs import (
+    blob_owner_from_authority,
+    decode_long_text_blob,
+    decode_protocol1_attachments,
+    decode_root_request_blob,
+    encode_long_text_blob,
+    encode_protocol1_notify_attachment,
+    normalize_blob_name,
+    validate_protocol1_media_type,
+)
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import (
     Protocol1ReplayLedger,
@@ -232,6 +249,8 @@ def decode_task_request_envelope(
     receiver_agent_id: str,
     person_resolver: Optional[Callable[[str], Optional[str]]] = None,
     taken_over_from_agent_id: Optional[str] = None,
+    instructions_override: Optional[str] = None,
+    replied_message_override: Optional[Mapping[str, Any]] = None,
     stored_at: Optional[datetime] = None,
 ) -> DecodedProtocol1TaskRequest:
     """Translate a verified protocol 1 ``task.request`` into an agent-internal ``MessageEnvelope``.
@@ -250,7 +269,7 @@ def decode_task_request_envelope(
         raise ValueError("task.request body must include work context")
 
     task_id = str(body["task_id"])
-    instructions = str(body["instructions"])
+    instructions = instructions_override if instructions_override is not None else str(body["instructions"])
     origin = str(work.get("origin") or "person_request")
     root_task_id = str(work.get("root_task_id") or task_id)
     reply_target, reply_id = _parse_work_reply_to(work)
@@ -268,12 +287,15 @@ def decode_task_request_envelope(
         task_id=task_id,
         person_resolver=person_resolver,
     )
+    decoded_attachments = decode_protocol1_attachments(body.get("attachments"))
+    raw_replied = replied_message_override if replied_message_override is not None else body.get("replied_message")
 
     task = Task(
         task_id=task_id,
         task_type=MessageMetaType.REQUEST,
         problem_statement=instructions,
-        replied_message=_decode_replied_message(body.get("replied_message")),
+        replied_message=_decode_replied_message(raw_replied),
+        attachments=decoded_attachments,
     )
     gateway_context = GatewayContext(
         delivery_ref=delivery_ref,
@@ -641,6 +663,7 @@ def decode_task_answer_envelope(
     raw_text_file = body.get("text_file")
     text_file = dict(raw_text_file) if isinstance(raw_text_file, Mapping) else None
     attachments = _extract_answer_attachments(body.get("attachments"))
+    decoded_attachments = decode_protocol1_attachments(body.get("attachments"))
     answer_text = (
         answer_text_override
         if answer_text_override is not None
@@ -651,6 +674,7 @@ def decode_task_answer_envelope(
         query_type=MessageMetaType.RESPONSE,
         message=answer_text,
         replied_message=_decode_replied_message(body.get("replied_message")),
+        attachments=decoded_attachments,
         parent_task_id=task_id,
         selected_choice_ids=list(selected_choices),
     )
@@ -791,6 +815,10 @@ class AgentProtocol1WorkBridge:
         partition_count_provider: Optional[Callable[[], int]] = None,
         run_on_agent_loop: Optional[AgentLoopRunner] = None,
         host_accepting_work: Optional[Callable[[], bool]] = None,
+        blob_store: Optional[BlobStore] = None,
+        outgoing_attachment_loader: Optional[
+            Callable[[UserNotificationAttachment, Optional[str]], tuple[bytes, str, str, str]]
+        ] = None,
         drain_poll_interval: float = 0.25,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
@@ -813,6 +841,8 @@ class AgentProtocol1WorkBridge:
         self._partition_count_provider = partition_count_provider
         self._run_on_agent_loop = run_on_agent_loop
         self._host_accepting_work = host_accepting_work
+        self._blob_store = blob_store
+        self._outgoing_attachment_loader = outgoing_attachment_loader
         self._drain_poll_interval = max(0.01, float(drain_poll_interval))
         self._clock = clock
         self._logger = logger
@@ -924,12 +954,44 @@ class AgentProtocol1WorkBridge:
     ) -> ReplayStatus:
         body = delivery.verified.raw.get("body")
         task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
+        instructions_override: Optional[str] = None
+        replied_override: Optional[Mapping[str, Any]] = None
+        work = body.get("work") if isinstance(body, Mapping) else None
+        raw_root_blob = work.get("root_request") if isinstance(work, Mapping) else None
+        if isinstance(raw_root_blob, Mapping):
+            if self._blob_store is None:
+                self._logger.warning(
+                    "Agent refused protocol 1 task.request with work.root_request because UA1_BLOBS is unavailable. "
+                    "event=agent_inbox_blob_store_unavailable agent_id=%s task_id=%s message_id=%s",
+                    self.agent_id,
+                    task_id or "-",
+                    delivery.verified.frame.message_id,
+                )
+                raise DeliveryRefused("task_unknown", task_id=task_id or None)
+            try:
+                instructions_override, replied_override = await decode_root_request_blob(
+                    self._blob_store,
+                    raw_root_blob,
+                )
+            except (BlobCorrupted, BlobTooLarge, BlobDeleted, BlobNotFound) as exc:
+                self._logger.warning(
+                    "Agent refused protocol 1 task.request because its work.root_request blob failed verification. "
+                    "event=agent_inbox_blob_refused agent_id=%s task_id=%s message_id=%s sha256=%s error=%s",
+                    self.agent_id,
+                    task_id or "-",
+                    delivery.verified.frame.message_id,
+                    raw_root_blob.get("sha256", "-"),
+                    exc,
+                )
+                raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
         try:
             decoded = decode_task_request_envelope(
                 delivery.verified,
                 receiver_agent_id=self.agent_id,
                 person_resolver=self._person_resolver,
                 taken_over_from_agent_id=taken_over_from_agent_id,
+                instructions_override=instructions_override,
+                replied_message_override=replied_override,
                 stored_at=delivery.stored_at,
             )
         except (ValueError, UnknownPersonRefError) as exc:
@@ -956,12 +1018,38 @@ class AgentProtocol1WorkBridge:
         task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
         if self._on_task_answer is None:
             raise DeliveryRefused("task_unknown", task_id=task_id or None)
+        answer_text_override: Optional[str] = None
+        raw_text_file = body.get("text_file") if isinstance(body, Mapping) else None
+        if isinstance(raw_text_file, Mapping):
+            if self._blob_store is None:
+                self._logger.warning(
+                    "Agent refused protocol 1 task.answer with text_file because UA1_BLOBS is unavailable. "
+                    "event=agent_inbox_blob_store_unavailable agent_id=%s task_id=%s message_id=%s",
+                    self.agent_id,
+                    task_id or "-",
+                    delivery.verified.frame.message_id,
+                )
+                raise DeliveryRefused("task_unknown", task_id=task_id or None)
+            try:
+                answer_text_override = await decode_long_text_blob(self._blob_store, raw_text_file)
+            except (BlobCorrupted, BlobTooLarge, BlobDeleted, BlobNotFound) as exc:
+                self._logger.warning(
+                    "Agent refused protocol 1 task.answer because its text_file blob failed verification. "
+                    "event=agent_inbox_blob_refused agent_id=%s task_id=%s message_id=%s sha256=%s error=%s",
+                    self.agent_id,
+                    task_id or "-",
+                    delivery.verified.frame.message_id,
+                    raw_text_file.get("sha256", "-"),
+                    exc,
+                )
+                raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
         try:
             decoded = decode_task_answer_envelope(
                 delivery.verified,
                 receiver_agent_id=self.agent_id,
                 person_resolver=self._person_resolver,
                 taken_over_from_agent_id=taken_over_from_agent_id,
+                answer_text_override=answer_text_override,
                 stored_at=delivery.stored_at,
             )
         except (ValueError, UnknownPersonRefError) as exc:
@@ -978,6 +1066,63 @@ class AgentProtocol1WorkBridge:
         return await self._invoke_on_agent_loop(
             lambda: answer_handler(decoded, delivery.admission)
         )
+
+    async def _upload_result_artifacts(
+        self,
+        raw_attachments: Sequence[UserNotificationAttachment],
+        *,
+        authority: Optional[Mapping[str, Any]],
+        person_id: Optional[str],
+    ) -> list[dict[str, Any]]:
+        if not raw_attachments:
+            return []
+        if self._blob_store is None:
+            raise RuntimeError(
+                "Sending task.result artifacts on protocol 1 requires UA1_BLOBS, "
+                "which is not configured on this agent host."
+            )
+        if self._outgoing_attachment_loader is None:
+            raise RuntimeError(
+                "Sending task.result artifacts on protocol 1 requires an outgoing attachment loader."
+            )
+        from id_generation import new_id
+
+        owner = blob_owner_from_authority(authority, fallback_agent_id=self.agent_id)
+        encoded: list[dict[str, Any]] = []
+        for item in raw_attachments:
+            data, filename, content_type, kind = await asyncio.to_thread(
+                self._outgoing_attachment_loader,
+                item,
+                person_id,
+            )
+            media_type = validate_protocol1_media_type(content_type)
+            blob_ref = await self._blob_store.put(
+                data,
+                media_type=media_type,
+                owner=owner,
+                name=normalize_blob_name(filename, fallback="artifact"),
+            )
+            resolved_kind = kind if kind in {"image", "document", "audio", "video", "other"} else (
+                "image" if media_type.startswith("image/") else (
+                    "audio" if media_type.startswith("audio/") else (
+                        "video" if media_type.startswith("video/") else "document"
+                    )
+                )
+            )
+            artifact: dict[str, Any] = {
+                "attachment_id": new_id("att"),
+                "blob": {
+                    "sha256": str(blob_ref["sha256"]),
+                    "size": int(blob_ref["size"]),
+                    "media_type": media_type,
+                    "name": normalize_blob_name(str(blob_ref.get("name") or filename), fallback="artifact"),
+                },
+                "kind": resolved_kind,
+            }
+            if item.caption and str(item.caption).strip():
+                artifact["caption"] = str(item.caption).strip()[:1000]
+            encoded.append(artifact)
+        return encoded
 
     async def send_task_result(
         self,
@@ -996,12 +1141,38 @@ class AgentProtocol1WorkBridge:
         pause_trigger: str = "provider_overloaded",
         pause_detail: Optional[str] = None,
         failure_category: str = "error",
+        authority: Optional[Mapping[str, Any]] = None,
+        person_id: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Sign once with this agent's session, enqueue (copy-first to ``work.team``), and publish ``task.result``."""
 
         if not reply_edge or not reply_edge.strip():
             raise ValueError("send_task_result requires a non-empty reply_edge")
         identity = self._identity_provider()
+        resolved_answer_blob = answer_text_blob
+        resolved_artifacts: Sequence[Mapping[str, Any]] = artifacts
+        state = _latest_progress_state(task)
+        if state in {ProgressState.COMPLETED, ProgressState.PARTIAL}:
+            if resolved_answer_blob is None:
+                raw_answer = _answer_text_from_task(task).strip()
+                if len(raw_answer) > _LONG_TEXT_MAX:
+                    owner = blob_owner_from_authority(authority, fallback_agent_id=self.agent_id)
+                    resolved_answer_blob = await encode_long_text_blob(
+                        self._blob_store,
+                        raw_answer,
+                        owner=owner,
+                        name="answer.txt",
+                    )
+            if (
+                not resolved_artifacts
+                and isinstance(task.answer, TaskAnswer)
+                and task.answer.attachments
+            ):
+                resolved_artifacts = await self._upload_result_artifacts(
+                    task.answer.attachments,
+                    authority=authority,
+                    person_id=person_id,
+                )
         body = build_task_result_body(
             task=task,
             delivery_ref=delivery_ref,
@@ -1009,8 +1180,8 @@ class AgentProtocol1WorkBridge:
             custody_version=custody_version,
             sequence=sequence,
             summary=summary,
-            answer_text_blob=answer_text_blob,
-            artifacts=artifacts,
+            answer_text_blob=resolved_answer_blob,
+            artifacts=resolved_artifacts,
             missing=missing,
             cancel_reason=cancel_reason,
             pause_trigger=pause_trigger,
@@ -1081,6 +1252,47 @@ class AgentProtocol1WorkBridge:
             },
         )
 
+    async def _upload_notify_attachments(
+        self,
+        raw_attachments: Sequence[UserNotificationAttachment],
+        *,
+        authority: Optional[Mapping[str, Any]],
+        person_id: Optional[str],
+    ) -> list[dict[str, Any]]:
+        if not raw_attachments:
+            return []
+        if self._blob_store is None:
+            raise RuntimeError(
+                "Sending person.notify attachments on protocol 1 requires UA1_BLOBS, "
+                "which is not configured on this agent host."
+            )
+        if self._outgoing_attachment_loader is None:
+            raise RuntimeError(
+                "Sending person.notify attachments on protocol 1 requires an outgoing attachment loader."
+            )
+        owner = blob_owner_from_authority(authority, fallback_agent_id=self.agent_id)
+        encoded: list[dict[str, Any]] = []
+        for item in raw_attachments:
+            data, filename, content_type, kind = await asyncio.to_thread(
+                self._outgoing_attachment_loader,
+                item,
+                person_id,
+            )
+            blob_ref = await self._blob_store.put(
+                data,
+                media_type=validate_protocol1_media_type(content_type),
+                owner=owner,
+                name=normalize_blob_name(filename, fallback="attachment"),
+            )
+            encoded.append(
+                encode_protocol1_notify_attachment(
+                    blob_ref,
+                    kind=kind,
+                    caption=item.caption,
+                )
+            )
+        return encoded
+
     async def send_person_notify(
         self,
         *,
@@ -1091,18 +1303,26 @@ class AgentProtocol1WorkBridge:
         conversation_id: Optional[str] = None,
         attachments: Sequence[Mapping[str, Any]] = (),
         authority: Optional[Mapping[str, Any]] = None,
+        person_id: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Sign once with this agent's session, enqueue, and publish ``person.notify`` to ``reply_edge``."""
 
         if not reply_edge or not reply_edge.strip():
             raise ValueError("send_person_notify requires a non-empty reply_edge")
         identity = self._identity_provider()
+        wire_attachments: Sequence[Mapping[str, Any]] = attachments
+        if not wire_attachments and notification.attachments:
+            wire_attachments = await self._upload_notify_attachments(
+                notification.attachments,
+                authority=authority,
+                person_id=person_id,
+            )
         body = build_person_notify_body(
             notification=notification,
             delivery_ref=delivery_ref,
             for_administrators=for_administrators,
             conversation_id=conversation_id,
-            attachments=attachments,
+            attachments=wire_attachments,
         )
         audience = {
             "installation": identity.installation,
@@ -1488,6 +1708,10 @@ def create_agent_protocol1_work_bridge(
     partitions: Optional[int] = None,
     run_on_agent_loop: Optional[AgentLoopRunner] = None,
     host_accepting_work: Optional[Callable[[], bool]] = None,
+    blob_store: Optional[BlobStore] = None,
+    outgoing_attachment_loader: Optional[
+        Callable[[UserNotificationAttachment, Optional[str]], tuple[bytes, str, str, str]]
+    ] = None,
     drain_poll_interval: float = 0.25,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
@@ -1518,6 +1742,8 @@ def create_agent_protocol1_work_bridge(
         partition_count_provider=(lambda: int(partitions)) if partitions is not None else None,
         run_on_agent_loop=run_on_agent_loop,
         host_accepting_work=host_accepting_work,
+        blob_store=blob_store,
+        outgoing_attachment_loader=outgoing_attachment_loader,
         drain_poll_interval=drain_poll_interval,
         clock=clock,
         logger=logger,
@@ -1675,12 +1901,16 @@ async def dispatch_gateway_protocol1_outbound(
             raise RuntimeError(
                 f"Cannot send protocol 1 task.result for task {content.task_id} without a delivery_ref."
             )
+        token = getattr(gw_ctx, "task_context", None)
+        authority = token.model_dump(mode="json", exclude_none=True) if isinstance(token, AuthorityTokenRecord) else None
         await bridge.send_task_result(
             task=content,
             reply_edge=reply_edge,
             delivery_ref=delivery_ref,
             conversation_id=conversation_id,
             custody_version=_task_custody_version_for(agent, content.task_id),
+            authority=authority,
+            person_id=getattr(gw_ctx, "canonical_user_id", None),
         )
         return True
 
@@ -1709,6 +1939,7 @@ async def dispatch_gateway_protocol1_outbound(
         for_administrators=for_administrators,
         conversation_id=conversation_id,
         authority=authority,
+        person_id=getattr(gw_ctx, "canonical_user_id", None),
     )
     return True
 
@@ -1759,6 +1990,9 @@ def build_agent_protocol1_work_bridge(
 ) -> AgentProtocol1WorkBridge:
     """Build an ``AgentProtocol1WorkBridge`` wired to ``agent``'s direct task admission and ``host``'s identity."""
 
+    from assistant_gateway.attachments import read_outgoing_attachment_bytes
+    from assistant_gateway.config import GatewayInstanceConfig
+    from custom_agents.agent_requests import agent_blob_store
     from storage.access_repository import AccessRepository
 
     team_id = str(getattr(agent, "team_id", "") or host.team)
@@ -1767,6 +2001,18 @@ def build_agent_protocol1_work_bridge(
     access_repo = AccessRepository(storage_settings)
     scope = f"agent:{team_id}:{agent_id}"
     replay_ledger = Protocol1ReplayLedger(storage_settings, receiver_scope=scope)
+
+    def _load_outgoing_attachment(
+        item: UserNotificationAttachment,
+        person_id: Optional[str],
+    ) -> tuple[bytes, str, str, str]:
+        config_path = getattr(agent, "instance_config_path", None)
+        if not config_path:
+            raise RuntimeError(
+                "Cannot load outgoing attachment bytes without instance_config_path on this agent."
+            )
+        config = GatewayInstanceConfig.load_for_process(config_path)
+        return read_outgoing_attachment_bytes(item, config=config, person_id=person_id)
 
     def _identity_provider() -> HostIdentity:
         msg_host = getattr(host, "host", None)
@@ -1850,6 +2096,8 @@ def build_agent_protocol1_work_bridge(
         inbox_ready=inbox_ready,
         person_resolver=_person_resolver,
         gone_agent_ids=gone_agent_ids,
+        blob_store=agent_blob_store(agent),
+        outgoing_attachment_loader=_load_outgoing_attachment,
         logger=getattr(agent, "_logger", _LOGGER),
     )
 

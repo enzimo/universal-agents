@@ -88,7 +88,7 @@ from typing import Any, Iterable
 from pydantic import ValidationError
 
 from access_control.authority_verifier import IdentityRejected, VerifiedTaskToken
-from custom_agents.instance_delivery_context import configured_owner_route
+from custom_agents.instance_delivery_context import configured_owner_route, has_delivery_ref
 from custom_agents.agent_liveness import LivenessPurpose, owner_liveness, parse_utc, retain_decisions
 from custom_agents.conversation_attachments import TaskAttachments, UploadFolder, points_into_upload_folder
 from custom_agents.durable_owner_scope import manager_durable_scope_id
@@ -160,18 +160,15 @@ def request_chat_route(
     """
     context = getattr(meta, "gateway_context", None)
     route = getattr(header, "response_routing_key", None)
-    delivery_ref = str(getattr(context, "delivery_ref", None) or "").strip()
-    if context is not None and delivery_ref and route and route not in agent_ids:
+    if context is not None and has_delivery_ref(context) and route and route not in agent_ids:
         return ChatRoute(route, context)
     configured = (
         configured_owner_route(getattr(agent, "instance_config_path", None), person_id)
         if person_id
         else None
     )
-    if configured:
-        configured_route, configured_context = configured
-        if str(getattr(configured_context, "delivery_ref", None) or "").strip():
-            return ChatRoute(configured_route, configured_context)
+    if configured and has_delivery_ref(configured[1]):
+        return ChatRoute(*configured)
     return None
 
 

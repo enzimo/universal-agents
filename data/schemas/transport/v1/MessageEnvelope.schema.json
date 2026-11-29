@@ -672,6 +672,32 @@
           "description": "NATS Object Store bucket when storage_type is nats_object.",
           "title": "Bucket"
         },
+        "media_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "MIME media type recorded on the protocol 1 blob_ref when storage_type is blob.",
+          "title": "Media Type"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional filename recorded on the protocol 1 blob_ref when storage_type is blob.",
+          "title": "Name"
+        },
         "object_name": {
           "anyOf": [
             {
@@ -698,11 +724,38 @@
           "description": "Local filesystem path when storage_type is local.",
           "title": "Path"
         },
+        "sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Unpadded base64url SHA-256 digest in UA1_BLOBS when storage_type is blob.",
+          "title": "Sha256"
+        },
+        "size": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Exact byte size in UA1_BLOBS when storage_type is blob.",
+          "title": "Size"
+        },
         "storage_type": {
           "description": "Storage backend for this attachment reference.",
           "enum": [
             "local",
-            "nats_object"
+            "nats_object",
+            "blob"
           ],
           "title": "Storage Type",
           "type": "string"
@@ -4942,6 +4995,14 @@
           "description": "The final answer string.",
           "title": "Answer",
           "type": "string"
+        },
+        "attachments": {
+          "description": "Staged file artifacts delivered alongside this answer.",
+          "items": {
+            "$ref": "#/$defs/UserNotificationAttachment"
+          },
+          "title": "Attachments",
+          "type": "array"
         },
         "message_class": {
           "const": "TaskAnswer",

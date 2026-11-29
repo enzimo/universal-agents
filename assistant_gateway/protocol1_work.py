@@ -27,6 +27,7 @@ scheduled targets, and ``GatewayManagerClient``) and protocol 1 durable frames:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 from collections import deque
 from datetime import datetime, timezone
@@ -47,7 +48,8 @@ from assistant_gateway.domain.protocol1_ports import (
     TargetWorkerEndedError,
 )
 from assistant_gateway.application.request_service import GatewayRequestService
-from custom_messages.contracts.delivery_v1 import UserNotification
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import (
@@ -75,6 +77,14 @@ from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.models import DeliveryReceiptBody
 from custom_messages.wire.queues import edge_consumer
 from custom_transport.protocol1.authority_tokens import root_task_token
+from custom_transport.protocol1.blobs import (
+    BlobCorrupted,
+    BlobDeleted,
+    BlobNotFound,
+    BlobOwner,
+    BlobTooLarge,
+    sha256_unpadded,
+)
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.durable_outbox import (
     Protocol1DurableOutbox,
@@ -88,8 +98,22 @@ from custom_transport.protocol1.durable_receiver import (
     Protocol1DurableReceiver,
 )
 from custom_transport.protocol1.identity import HostIdentity
+from custom_transport.protocol1.knowledge_blobs import BlobStore
 from custom_transport.protocol1.live import utc_now
 from custom_transport.protocol1.contract_files import transport as contract_transport
+from custom_transport.protocol1.work_blobs import (
+    INLINE_TEXT_MAX_CHARS,
+    MAX_OUTGOING_BLOB_BYTES,
+    canonical_sha256_b64url,
+    decode_long_text_blob,
+    encode_long_text_blob,
+    encode_protocol1_attachment,
+    encode_root_request_text,
+    fetch_verified_blob,
+    needs_root_request_blob,
+    normalize_blob_name,
+    validate_protocol1_media_type,
+)
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 
@@ -380,6 +404,7 @@ def decode_task_result_envelope(
     *,
     resolved: ResolvedProtocol1Delivery,
     answer_text_override: Optional[str] = None,
+    attachments: Sequence[UserNotificationAttachment] = (),
 ) -> MessageEnvelope:
     """Translate a verified protocol 1 ``task.result`` frame into a gateway-internal ``MessageEnvelope``.
 
@@ -397,12 +422,17 @@ def decode_task_result_envelope(
         rendered_text = answer_text_override
 
     issued_at_iso = str(verified.raw.get("issued_at") or format_timestamp(utc_now()))
+    staged_attachments = list(attachments)
     task = Task(
         task_id=task_id,
         task_type=MessageMetaType.RESPONSE,
         problem_statement="",
         task_state=[(progress_state, issued_at_iso)],
-        answer=TaskAnswer(answer=rendered_text) if rendered_text else None,
+        answer=(
+            TaskAnswer(answer=rendered_text, attachments=staged_attachments)
+            if (rendered_text or staged_attachments)
+            else None
+        ),
         errors=[error_text] if error_text else None,
     )
     requester_type, delivery_mode = _resolve_envelope_origin(resolved)
@@ -563,6 +593,7 @@ def decode_person_notify_envelope(
     verified: VerifiedFrame,
     *,
     resolved: ResolvedProtocol1Delivery,
+    attachments: Sequence[UserNotificationAttachment] = (),
 ) -> MessageEnvelope:
     """Translate a verified protocol 1 ``person.notify`` frame into a gateway-internal ``MessageEnvelope``."""
 
@@ -577,6 +608,7 @@ def decode_person_notify_envelope(
         notification_id=str(body["notice_id"]),
         text=str(body["text"]),
         urgency=urgency,
+        attachments=list(attachments),
         reason=_decode_notify_reason(body.get("reason")),
         source_task_id=task_id,
         source_agent_id=sender_id,
@@ -724,6 +756,9 @@ class GatewayProtocol1WorkBridge:
         identity_provider: Callable[[], HostIdentity],
         admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
         person_id_resolver: Optional[Callable[[str], Optional[str]]] = None,
+        blob_store: Optional[BlobStore] = None,
+        attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
+        outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -741,6 +776,9 @@ class GatewayProtocol1WorkBridge:
         self._identity_provider = identity_provider
         self._admin_targets_resolver = admin_targets_resolver
         self._person_id_resolver = person_id_resolver
+        self._blob_store = blob_store
+        self._attachment_bytes_loader = attachment_bytes_loader
+        self._outbound_attachment_stager = outbound_attachment_stager
         self._clock = clock
         self._logger = logger
         # Keys of frames whose chat delivery already succeeded while the subsequent
@@ -780,6 +818,46 @@ class GatewayProtocol1WorkBridge:
     def primary_edge(self) -> str:
         return self.edge_ids[0]
 
+    async def _upload_source_attachments(
+        self,
+        source_attachments: Sequence[Any],
+        *,
+        owner: BlobOwner,
+    ) -> list[dict[str, Any]]:
+        if not source_attachments:
+            return []
+        if self._blob_store is None:
+            raise RuntimeError(
+                "Sending attachments on protocol 1 requires UA1_BLOBS, which is not configured on this gateway."
+            )
+        if self._attachment_bytes_loader is None:
+            raise RuntimeError(
+                "Sending attachments on protocol 1 requires an attachment bytes loader on this gateway."
+            )
+        encoded: list[dict[str, Any]] = []
+        for raw_attachment in source_attachments:
+            if not isinstance(raw_attachment, UserTaskAttachment):
+                raise TypeError(
+                    f"source_attachments must contain UserTaskAttachment records, got {type(raw_attachment).__name__}"
+                )
+            data = bytes(await asyncio.to_thread(self._attachment_bytes_loader, raw_attachment))
+            expected_sha = canonical_sha256_b64url(raw_attachment.sha256)
+            actual_sha = sha256_unpadded(data)
+            if len(data) != int(raw_attachment.size_bytes) or not hmac.compare_digest(actual_sha, expected_sha):
+                raise BlobCorrupted(
+                    f"Local attachment {raw_attachment.attachment_id!r} changed before upload to UA1_BLOBS."
+                )
+            media_type = validate_protocol1_media_type(raw_attachment.content_type)
+            filename = normalize_blob_name(raw_attachment.filename, fallback=raw_attachment.attachment_id)
+            blob_ref = await self._blob_store.put(
+                data,
+                media_type=media_type,
+                owner=owner,
+                name=filename,
+            )
+            encoded.append(encode_protocol1_attachment(raw_attachment, blob_ref))
+        return encoded
+
     async def send_task_request(self, dispatch: GatewayTaskRequestDispatch) -> PublishAttemptResult:
         """Sign and enqueue a protocol 1 ``task.request`` (copy-first) and publish to ``manager_id``.
 
@@ -793,9 +871,26 @@ class GatewayProtocol1WorkBridge:
             raise ValueError(
                 f"reply_edge {reply_edge!r} is not owned by this gateway's edges {self.edge_ids!r}"
             )
+        owner = BlobOwner(request_id=dispatch.request_id, person_ref=dispatch.person_ref)
+        instructions = dispatch.instructions
+        replied_message = dispatch.replied_message
+        root_request_blob = dispatch.root_request_blob
+        if root_request_blob is None and needs_root_request_blob(instructions, replied_message):
+            instructions, replied_message, root_request_blob = await encode_root_request_text(
+                self._blob_store,
+                owner=owner,
+                instructions=instructions,
+                replied_message=replied_message,
+            )
+        wire_attachments: Sequence[Mapping[str, Any]] = dispatch.attachments
+        if not wire_attachments and dispatch.source_attachments:
+            wire_attachments = await self._upload_source_attachments(
+                dispatch.source_attachments,
+                owner=owner,
+            )
         body = build_task_request_body(
             task_id=dispatch.task_id,
-            instructions=dispatch.instructions,
+            instructions=instructions,
             delivery_ref=dispatch.delivery_ref,
             reply_edge=reply_edge,
             delivery_mode=dispatch.delivery_mode,
@@ -804,9 +899,9 @@ class GatewayProtocol1WorkBridge:
             follows_task_id=dispatch.follows_task_id,
             time_zone=dispatch.time_zone,
             parallel_thread=dispatch.parallel_thread,
-            replied_message=dispatch.replied_message,
-            attachments=dispatch.attachments,
-            root_request_blob=dispatch.root_request_blob,
+            replied_message=replied_message,
+            attachments=wire_attachments,
+            root_request_blob=root_request_blob,
         )
         authority = root_task_token(
             identity,
@@ -905,12 +1000,29 @@ class GatewayProtocol1WorkBridge:
                 )
 
         identity = self._identity_provider()
+        owner = BlobOwner(request_id=dispatch.request_id, person_ref=dispatch.person_ref)
+        answer_text = dispatch.text
+        text_file = dispatch.text_file
+        if text_file is None and answer_text and len(answer_text) > INLINE_TEXT_MAX_CHARS:
+            text_file = await encode_long_text_blob(
+                self._blob_store,
+                answer_text,
+                owner=owner,
+                name="answer.txt",
+            )
+            answer_text = None
+        wire_attachments: Sequence[Mapping[str, Any]] = dispatch.attachments
+        if not wire_attachments and dispatch.source_attachments:
+            wire_attachments = await self._upload_source_attachments(
+                dispatch.source_attachments,
+                owner=owner,
+            )
         body = build_task_answer_body(
             question_id=dispatch.question_id,
             task_id=dispatch.task_id,
-            text=dispatch.text,
-            text_file=dispatch.text_file,
-            attachments=dispatch.attachments,
+            text=answer_text,
+            text_file=text_file,
+            attachments=wire_attachments,
             selected_choice_ids=dispatch.selected_choice_ids,
             decision=dispatch.decision,
             replied_message=dispatch.replied_message,
@@ -1092,6 +1204,109 @@ class GatewayProtocol1WorkBridge:
             )
             raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
 
+    async def _download_and_stage_blob_attachments(
+        self,
+        raw_items: Any,
+        *,
+        person_id: Optional[str],
+        frame_kind: str,
+        task_id: str,
+        message_id: str,
+    ) -> list[UserNotificationAttachment]:
+        if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)) or not raw_items:
+            return []
+        if self._blob_store is None:
+            self._logger.warning(
+                "Gateway refused protocol 1 %s carrying blob attachments because UA1_BLOBS is not configured. "
+                "event=gateway_edge_blob_store_unavailable kind=%s task_id=%s message_id=%s",
+                frame_kind,
+                frame_kind,
+                task_id or "-",
+                message_id,
+            )
+            raise DeliveryRefused("task_unknown", task_id=task_id or None)
+        staged: list[UserNotificationAttachment] = []
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                continue
+            blob = item.get("blob")
+            if not isinstance(blob, Mapping):
+                raise DeliveryRefused("task_unknown", task_id=task_id or None)
+            try:
+                data = await fetch_verified_blob(
+                    self._blob_store,
+                    blob,
+                    max_bytes=MAX_OUTGOING_BLOB_BYTES,
+                )
+            except (BlobCorrupted, BlobTooLarge, BlobDeleted, BlobNotFound) as exc:
+                self._logger.warning(
+                    "Gateway refused protocol 1 %s because an attachment blob failed verification. "
+                    "event=gateway_edge_blob_refused kind=%s task_id=%s message_id=%s sha256=%s error=%s",
+                    frame_kind,
+                    frame_kind,
+                    task_id or "-",
+                    message_id,
+                    blob.get("sha256", "-"),
+                    exc,
+                )
+                raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+            if self._outbound_attachment_stager is not None:
+                staged_item = await asyncio.to_thread(
+                    self._outbound_attachment_stager,
+                    data,
+                    filename=blob.get("name"),
+                    content_type=blob.get("media_type"),
+                    kind=str(item.get("kind") or "auto"),
+                    caption=item.get("caption"),
+                    person_id=person_id,
+                )
+                staged.append(staged_item)
+        return staged
+
+    async def _resolve_result_blobs(
+        self,
+        body: Mapping[str, Any],
+        *,
+        person_id: Optional[str],
+        task_id: str,
+        message_id: str,
+    ) -> tuple[Optional[str], list[UserNotificationAttachment]]:
+        outcome = body.get("outcome")
+        if not isinstance(outcome, Mapping) or outcome.get("state") not in {"completed", "partial"}:
+            return None, []
+        answer_text_override: Optional[str] = None
+        answer = outcome.get("answer")
+        if isinstance(answer, Mapping) and answer.get("form") == "file":
+            text_file = answer.get("text_file")
+            if self._blob_store is None or not isinstance(text_file, Mapping):
+                self._logger.warning(
+                    "Gateway refused protocol 1 task.result file answer because UA1_BLOBS or text_file is missing. "
+                    "event=gateway_edge_blob_store_unavailable kind=task.result task_id=%s message_id=%s",
+                    task_id or "-",
+                    message_id,
+                )
+                raise DeliveryRefused("task_unknown", task_id=task_id or None)
+            try:
+                answer_text_override = await decode_long_text_blob(self._blob_store, text_file)
+            except (BlobCorrupted, BlobTooLarge, BlobDeleted, BlobNotFound) as exc:
+                self._logger.warning(
+                    "Gateway refused protocol 1 task.result because its answer text_file blob failed verification. "
+                    "event=gateway_edge_blob_refused kind=task.result task_id=%s message_id=%s sha256=%s error=%s",
+                    task_id or "-",
+                    message_id,
+                    text_file.get("sha256", "-"),
+                    exc,
+                )
+                raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+        staged_artifacts = await self._download_and_stage_blob_attachments(
+            outcome.get("artifacts"),
+            person_id=person_id,
+            frame_kind="task.result",
+            task_id=task_id,
+            message_id=message_id,
+        )
+        return answer_text_override, staged_artifacts
+
     async def _handle_task_result(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
         body = verified.raw.get("body")
@@ -1112,7 +1327,18 @@ class GatewayProtocol1WorkBridge:
             conversation_id=conversation_id,
             message_id=verified.frame.message_id,
         )
-        envelope = decode_task_result_envelope(verified, resolved=resolved)
+        answer_text_override, staged_artifacts = await self._resolve_result_blobs(
+            body,
+            person_id=resolved.owner_canonical_user_id,
+            task_id=task_id,
+            message_id=verified.frame.message_id,
+        )
+        envelope = decode_task_result_envelope(
+            verified,
+            resolved=resolved,
+            answer_text_override=answer_text_override,
+            attachments=staged_artifacts,
+        )
         await self._manager_client.handle_response(envelope)
         return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
@@ -1191,6 +1417,13 @@ class GatewayProtocol1WorkBridge:
             already_sent = set()
             self._delivered_admin_targets[key] = already_sent
         delivery_refs = getattr(self._projection, "_delivery_refs", None)
+        staged_attachments = await self._download_and_stage_blob_attachments(
+            body.get("attachments"),
+            person_id=None,
+            frame_kind="person.notify",
+            task_id=task_id,
+            message_id=delivery.verified.frame.message_id,
+        )
         for target in targets:
             if target.session_key in already_sent:
                 continue
@@ -1207,7 +1440,11 @@ class GatewayProtocol1WorkBridge:
                     owner_canonical_user_id=target.owner_canonical_user_id,
                     request_record=target.request_record,
                 )
-            envelope = decode_person_notify_envelope(delivery.verified, resolved=effective_target)
+            envelope = decode_person_notify_envelope(
+                delivery.verified,
+                resolved=effective_target,
+                attachments=staged_attachments,
+            )
             await self._manager_client.handle_response(envelope)
             already_sent.add(target.session_key)
         edge_id = str(delivery.verified.frame.audience.id or self.primary_edge)
@@ -1245,7 +1482,18 @@ class GatewayProtocol1WorkBridge:
             person_id=person_id,
             root_task_id=root_task_id,
         )
-        envelope = decode_person_notify_envelope(verified, resolved=resolved)
+        staged_attachments = await self._download_and_stage_blob_attachments(
+            body.get("attachments"),
+            person_id=resolved.owner_canonical_user_id,
+            frame_kind="person.notify",
+            task_id=task_id,
+            message_id=verified.frame.message_id,
+        )
+        envelope = decode_person_notify_envelope(
+            verified,
+            resolved=resolved,
+            attachments=staged_attachments,
+        )
         await self._manager_client.handle_response(envelope)
         return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
@@ -1336,6 +1584,9 @@ def create_gateway_protocol1_work_bridge(
     identity_provider: Callable[[], HostIdentity],
     admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
     person_id_resolver: Optional[Callable[[str], Optional[str]]] = None,
+    blob_store: Optional[BlobStore] = None,
+    attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
+    outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
     partitions: Optional[int] = None,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
@@ -1362,6 +1613,9 @@ def create_gateway_protocol1_work_bridge(
         identity_provider=identity_provider,
         admin_targets_resolver=admin_targets_resolver,
         person_id_resolver=person_id_resolver,
+        blob_store=blob_store,
+        attachment_bytes_loader=attachment_bytes_loader,
+        outbound_attachment_stager=outbound_attachment_stager,
         clock=clock,
         logger=logger,
     )

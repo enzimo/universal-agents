@@ -352,3 +352,74 @@ async def test_owner_not_vouched_refusal_notifies_owner_and_administrators_c25(t
     (chat_envelope,) = chats(lead)
     assert chat_envelope.msg_content.reason == "work_stuck"
     assert "vouched" in chat_envelope.msg_content.text.lower()
+
+
+@pytest.mark.asyncio
+async def test_c56_stuck_schedule_without_delivery_ref_and_missing_default_ref_skips_protocol1_chat_cleanly(
+    tmp_path,
+):
+    """C56: owner_route_from_config and StuckSchedules.chat_route require a non-empty delivery_ref.
+
+    With AgentProtocol1WorkBridge attached, a schedule lacking delivery_ref when
+    runtime/default-delivery-ref.json is absent must skip chat cleanly instead of raising
+    ValueError inside build_person_notify_body, so the incident is still marked notified
+    and closed cleanly on recovery.
+    """
+    from assistant_gateway.config import GatewayInstanceConfig
+    from custom_agents.instance_delivery_context import owner_route_from_config
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+    from custom_agents.stuck_schedules import StuckSchedules
+
+    config = GatewayInstanceConfig.create(
+        instance_name="c56-instance",
+        instance_root=str(tmp_path / "inst"),
+        team_id="team",
+        timezone="UTC",
+    )
+    config.user.canonical_user_id = "jordan"
+    config.manager.response_queue_name = GATEWAY_ROUTE
+    config_path = config.save()
+    # Deliberately do NOT write runtime/default-delivery-ref.json.
+    assert owner_route_from_config(config, "jordan") is None
+
+    lead = make_lead(tmp_path)
+    lead.instance_config_path = str(config_path)
+    lead._protocol1_default_edge = "web"
+    lead._protocol1_work_bridge = build_agent_protocol1_work_bridge(
+        lead,
+        SimpleNamespace(team="team", profile=SimpleNamespace(runtime="host-c56"), host=None),
+        inbox_ready=lambda: True,
+        on_admitted=lambda: None,
+    )
+    add_schedule(
+        lead,
+        "legacy_no_ref",
+        due=NOW - 2 * HOUR,
+        payload_meta=MessageMeta(
+            gateway_context=GatewayContext(
+                canonical_user_id="jordan",
+                delivery_ref=None,
+                scheduled_job_id="legacy_no_ref",
+                delivery_mode="scheduled",
+            )
+        ),
+    )
+
+    schedule = lead._schedule_store.get_scheduled_message("legacy_no_ref")
+    assert StuckSchedules(lead).chat_route(schedule) is None
+
+    # Must not raise ValueError; incident must be marked notified and inbox notice recorded.
+    await report_stuck_schedules(lead, now=NOW + HOUR)
+    repo = StuckWorkRepository(lead.task_manager.storage_settings)
+    open_incidents = repo.open_incidents("team", "schedule")
+    assert len(open_incidents) == 1
+    assert open_incidents[0].notified_at_utc is not None
+    assert len(notices(lead)) == 1
+    assert not chats(lead)
+
+    # Recovery must also close the incident cleanly without raising.
+    ran = lead._schedule_store.get_scheduled_message("legacy_no_ref")
+    ran.next_fire_at = (NOW + 3 * HOUR).isoformat()
+    lead._schedule_store.add(ran)
+    await report_stuck_schedules(lead, now=NOW + 2 * HOUR)
+    assert not repo.open_incidents("team", "schedule")

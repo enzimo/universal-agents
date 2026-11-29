@@ -62,6 +62,7 @@ class GatewayTaskRequestDispatch:
     parallel_thread: bool = False
     replied_message: Any = None
     attachments: Sequence[Mapping[str, Any]] = ()
+    source_attachments: Sequence[Any] = ()
     reply_edge: Optional[str] = None
     root_request_blob: Optional[Mapping[str, Any]] = None
 
@@ -81,6 +82,7 @@ class GatewayTaskAnswerDispatch:
     text: Optional[str] = None
     text_file: Optional[Mapping[str, Any]] = None
     attachments: Sequence[Mapping[str, Any]] = ()
+    source_attachments: Sequence[Any] = ()
     selected_choice_ids: Sequence[str] = ()
     decision: Optional[str] = None
     replied_message: Any = None

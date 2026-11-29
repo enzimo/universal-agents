@@ -42,14 +42,26 @@ def default_notification_gateway_context(config: GatewayInstanceConfig) -> Gatew
     )
 
 
+def has_delivery_ref(context: GatewayContext | None) -> bool:
+    """Whether ``context`` carries a non-empty opaque ``delivery_ref`` for protocol 1."""
+
+    return bool(str(getattr(context, "delivery_ref", None) or "").strip())
+
+
 def owner_route_from_config(
     config: GatewayInstanceConfig, owner: str
 ) -> tuple[str, GatewayContext] | None:
-    """The gateway route and context of ``config``'s configured user, for ``owner`` only."""
+    """The gateway route and context of ``config``'s configured user, for ``owner`` only.
+
+    Returns ``None`` when ``runtime/default-delivery-ref.json`` has not been written (so
+    the default context carries no ``delivery_ref`` and cannot be routed on protocol 1).
+    """
 
     if config.user.canonical_user_id != owner:
         return None
     context = default_notification_gateway_context(config)
+    if not has_delivery_ref(context):
+        return None
     route = str(config.manager.response_queue_name or "").strip()
     if not route:
         return None

@@ -18,10 +18,11 @@ from assistant_gateway.attachments import (
 )
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
+from custom_messages.contracts.task_v1 import Task, TaskAnswer
 
 
 class ConfigGatewayDeliveryAttachmentResolver(GatewayDeliveryAttachmentResolver):
-    """Check notification attachments for the person, then copy them for delivery."""
+    """Check notification and result attachments for the person, then copy them for delivery."""
 
     def __init__(
         self,
@@ -38,10 +39,19 @@ class ConfigGatewayDeliveryAttachmentResolver(GatewayDeliveryAttachmentResolver)
         *,
         person_id: str | None,
     ) -> tuple[UserNotificationAttachment, ...]:
-        if not isinstance(content, UserNotification) or not content.attachments:
+        raw_attachments: list[UserNotificationAttachment] = []
+        if isinstance(content, UserNotification) and content.attachments:
+            raw_attachments = list(content.attachments)
+        elif (
+            isinstance(content, Task)
+            and isinstance(content.answer, TaskAnswer)
+            and content.answer.attachments
+        ):
+            raw_attachments = list(content.answer.attachments)
+        if not raw_attachments:
             return ()
         attachments, errors = validate_user_notification_attachments(
-            content.attachments,
+            raw_attachments,
             config=self._config,
             person_id=person_id,
         )

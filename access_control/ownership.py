@@ -62,11 +62,13 @@ that reads another task's records, such as its execution digest.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 from access_control.entities import AGENT_ROLE_SYSTEM
 from access_control.people import is_administrator, normalized_roles
@@ -344,11 +346,35 @@ def answer_context_id(answer: TaskQuery) -> str:
     return _message_context_id(_ANSWER_MESSAGE, answer.task_query_id, answer.attachments)
 
 
+_HEX_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _normalized_attachment_sha256(raw: str) -> str:
+    cleaned = str(raw or "").strip()
+    if _HEX_SHA256.fullmatch(cleaned):
+        return base64.urlsafe_b64encode(bytes.fromhex(cleaned)).rstrip(b"=").decode("ascii")
+    return cleaned
+
+
+def _vouched_attachment_fields(attachment: UserTaskAttachment) -> dict[str, Any]:
+    """Fields that identify a vouched file and its bytes across protocol 1 wire encoding."""
+    return {
+        "attachment_id": attachment.attachment_id,
+        "filename": attachment.filename,
+        "content_type": attachment.content_type,
+        "kind": attachment.kind,
+        "size_bytes": attachment.size_bytes,
+        "sha256": _normalized_attachment_sha256(attachment.sha256),
+        "caption": attachment.caption,
+        "storage_refs": [ref.model_dump(mode="json") for ref in attachment.storage_refs],
+    }
+
+
 def _message_context_id(kind: str, message_key: str, attachments: Sequence[UserTaskAttachment]) -> str:
-    # Canonical JSON of what the message is and every field of each file
-    # record, in order; 80 characters, inside TaskContextV1.context_id's 120.
+    # Canonical JSON of what the message is and every wire-preserved identifying
+    # field of each file record, in order; 80 characters, inside TaskContextV1.context_id's 120.
     material = json.dumps(
-        {"kind": kind, "key": message_key, "files": [attachment.model_dump(mode="json") for attachment in attachments]},
+        {"kind": kind, "key": message_key, "files": [_vouched_attachment_fields(a) for a in attachments]},
         sort_keys=True,
         separators=(",", ":"),
     )

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
-from custom_agents.instance_delivery_context import configured_owner_route
+from custom_agents.instance_delivery_context import configured_owner_route, has_delivery_ref
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
@@ -69,13 +69,13 @@ async def _notify_owners(agent: Any, state: QueuePressureNotifications) -> None:
         if owner in state.notified_owners:
             continue
         route, context = info.header.response_routing_key, info.meta.gateway_context
-        if not route or route == agent.id:
+        if not route or route == agent.id or not has_delivery_ref(context):
             configured = await agent.task_manager.operations_runtime.run(
                 configured_owner_route,
                 getattr(agent, "instance_config_path", None),
                 owner,
             )
-            if configured is None:
+            if configured is None or not has_delivery_ref(configured[1]):
                 continue
             route, context = configured
         await _send_warning(
@@ -93,13 +93,13 @@ async def _notify_safety_changes(agent: Any) -> None:
         if context is None or not context.canonical_user_id:
             continue
         route = info.header.response_routing_key
-        if not route or route == agent.id:
+        if not route or route == agent.id or not has_delivery_ref(context):
             recipient = await agent.task_manager.operations_runtime.run(
                 configured_owner_route,
                 getattr(agent, "instance_config_path", None),
                 context.canonical_user_id,
             )
-            if recipient is None:
+            if recipient is None or not has_delivery_ref(recipient[1]):
                 continue
             route, context = recipient
         notice_id = f"queue_safety_{entry.entry_id}"
@@ -144,14 +144,14 @@ async def _notify_safety_changes(agent: Any) -> None:
 
 
 def _owner_recipients(infos: list[Any], agent_id: str) -> dict[str, Any]:
-    """Prefer a retained chat route over self-authored work for the same owner."""
+    """Prefer a retained chat route with a delivery_ref over self-authored or unrouted work for the same owner."""
     recipients = {}
     for info in infos:
         context = info.meta.gateway_context
         route = info.header.response_routing_key
         if context is not None and context.canonical_user_id:
             if context.canonical_user_id not in recipients or (
-                route and route != agent_id
+                has_delivery_ref(context) and route and route != agent_id
             ):
                 recipients[context.canonical_user_id] = info
     return recipients

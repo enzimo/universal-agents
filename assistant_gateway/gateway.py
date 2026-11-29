@@ -939,6 +939,7 @@ def _gateway_protocol1_work_bridge(
     manager_client: GatewayManagerClient,
     session_repository: SessionRepository,
     identity_repository: IdentityRepository,
+    delivery_service: Optional[GatewayDeliveryService] = None,
 ) -> Any:
     """Build and attach ``GatewayProtocol1WorkBridge`` when this gateway runs a protocol 1 message host."""
 
@@ -960,6 +961,10 @@ def _gateway_protocol1_work_bridge(
         )
         return None
 
+    from assistant_gateway.attachments import (
+        gateway_staged_attachment_reader,
+        stage_verified_blob_attachment,
+    )
     from assistant_gateway.message_host import GatewayHostUnavailable
     from assistant_gateway.protocol1_work import (
         create_gateway_protocol1_work_bridge,
@@ -974,6 +979,49 @@ def _gateway_protocol1_work_bridge(
         if identity is None or not getattr(message_host, "_joined", False):
             raise GatewayHostUnavailable("The gateway has not joined the installation yet.")
         return identity
+
+    staged_reader = gateway_staged_attachment_reader(config)
+
+    def _load_attachment_bytes(attachment: Any) -> bytes:
+        record = (
+            delivery_service.get_attachment(attachment.attachment_id)
+            if delivery_service is not None
+            else None
+        )
+        local_path = (
+            record.local_path
+            if record is not None and getattr(record, "local_path", None)
+            else attachment.local_path()
+        )
+        if not local_path:
+            raise FileNotFoundError(
+                f"Gateway has no local upload copy for attachment {attachment.attachment_id!r}."
+            )
+        expected_sha = (
+            record.sha256
+            if record is not None and getattr(record, "sha256", None)
+            else attachment.sha256
+        )
+        return staged_reader.read_bytes(local_path, expected_sha)
+
+    def _stage_outbound_blob(
+        data: bytes,
+        *,
+        filename: Optional[str],
+        content_type: Optional[str],
+        kind: str,
+        caption: Optional[str],
+        person_id: Optional[str],
+    ) -> Any:
+        return stage_verified_blob_attachment(
+            data,
+            filename=filename,
+            content_type=content_type,
+            kind=kind,
+            caption=caption,
+            config=config,
+            person_id=person_id,
+        )
 
     scope = f"gateway:{message_host.runtime_id}:{config.manager.team_id}"
     bridge = create_gateway_protocol1_work_bridge(
@@ -994,6 +1042,13 @@ def _gateway_protocol1_work_bridge(
             delivery_refs=getattr(projection, "_delivery_refs", None),
         ),
         person_id_resolver=_person_references(config).person_id,
+        blob_store=gateway_blob_store(
+            message_host,
+            timeout_seconds=30.0,
+            team=config.manager.team_id,
+        ),
+        attachment_bytes_loader=_load_attachment_bytes,
+        outbound_attachment_stager=_stage_outbound_blob,
         logger=logger,
     )
     message_host.attach_work_bridge(bridge)
@@ -1314,6 +1369,7 @@ class UserGateway:
                 manager_client=self._manager_client,
                 session_repository=self.session_repository,
                 identity_repository=self.identity_repository,
+                delivery_service=self._delivery_service,
             )
         )
         attachment_settings = config.interactive_apps.internal_website.attachments

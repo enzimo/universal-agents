@@ -316,12 +316,18 @@ class GatewayClarificationCore:
             enforce_owner_scope=False,
         )
         presentation = self._request_context.requester_presentation_for_session(session)
+        source_attachments = tuple(attachments)
+        answer_attachments = (
+            [a.to_blob_attachment() for a in source_attachments]
+            if self._protocol1_work is not None and source_attachments
+            else list(source_attachments)
+        )
         answer = TaskQuery(
             task_query_id=task_query.task_query_id,
             query_type=MessageMetaType.RESPONSE,
             message=response_text,
             replied_message=replied_message,
-            attachments=list(attachments),
+            attachments=answer_attachments,
             parent_task_id=task_query.parent_task_id,
             choice_mode=task_query.choice_mode,
             choices=task_query.choices,
@@ -369,6 +375,7 @@ class GatewayClarificationCore:
                     asking_agent_id=resolved_agent_id,
                     asking_agent_role=resolved_role,
                     text=response_text,
+                    source_attachments=source_attachments,
                     selected_choice_ids=tuple(answer.selected_choice_ids or ()),
                     replied_message=replied_message,
                 ),

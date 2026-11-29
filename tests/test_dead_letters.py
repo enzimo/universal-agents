@@ -533,6 +533,11 @@ async def test_failed_inbox_and_chat_leave_copies_pending(lead, monkeypatch) -> 
 async def test_chat_uses_current_administrator_standing(
     lead, tmp_path, roles, standing, can_receive
 ) -> None:
+    from custom_transport.protocol1.delivery_refs import (
+        default_target_session_key,
+        ensure_delivery_ref_key,
+        write_owner_default_delivery_ref,
+    )
     from tests.test_status_page import _config
 
     config = _config(tmp_path)
@@ -541,6 +546,16 @@ async def test_chat_uses_current_administrator_standing(
     config.manager.response_queue_name = "gateway.status.responses"
     config.delivery.default_target.channel_name = "cli"
     config.save()
+    ensure_delivery_ref_key(config.layout)
+    write_owner_default_delivery_ref(
+        config.layout,
+        team_id=config.manager.team_id,
+        owner_canonical_user_id=config.user.canonical_user_id,
+        default_session_key=default_target_session_key(
+            proactive_base_session_key=config.heartbeat.session_key,
+            interactive_default_session_key=config.user.default_session_key,
+        ),
+    )
     lead.instance_config_path = config.layout.instance_config_path
     if standing is not None:
         AccessRepository(lead.task_manager.storage_settings).record_person(

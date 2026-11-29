@@ -35,7 +35,7 @@ def _request(task_id):
             msg_correlation_id=f"corr_{task_id}",
             requester_type=RequesterType.USER_REQUESTER,
             gateway_context=GatewayContext(
-                canonical_user_id="alice", session_key="session_alice"
+                canonical_user_id="alice", delivery_ref="dr_session_alice_0001"
             ),
         ),
     )
@@ -451,3 +451,86 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
             agent.team_comms.send_message.assert_awaited()
     finally:
         await close_pending_work(agent)
+
+
+@pytest.mark.asyncio
+async def test_c56_queue_pressure_and_safety_notices_skip_missing_delivery_ref_without_starving_other_owners(
+    tmp_path,
+):
+    """C56: a task lacking delivery_ref with missing default-delivery-ref.json must not raise over
+    AgentProtocol1WorkBridge or starve queue-pressure/safety notices for other owners."""
+    from unittest.mock import AsyncMock as _AsyncMock
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
+    from custom_agents.task_queue_safety import QUEUE_NOTICE_EVENT
+
+    config = GatewayInstanceConfig.create(
+        instance_name="c56-queue",
+        instance_root=str(tmp_path / "inst"),
+        team_id="test_team",
+        timezone="UTC",
+    )
+    config.user.canonical_user_id = "legacy_owner"
+    config.manager.response_queue_name = "test_team_gateway_response"
+    config_path = config.save()
+    # Deliberately do NOT write runtime/default-delivery-ref.json.
+
+    manager = TaskManager(db_path=str(tmp_path / "tasks.db"), max_queued_top_level_tasks=2)
+    manager.set_owner_identity("lead", "Lead", "test_team", "TeamArchitect")
+    agent = _make_agent(tmp_path, task_manager=manager)
+    agent.instance_config_path = str(config_path)
+    agent._protocol1_default_edge = "web"
+    bridge = _protocol1_bridge_for_agent(agent)
+    sent_notifies: list[dict] = []
+
+    async def _capture_notify(**kwargs):
+        # Exercise the real build_person_notify_body guard that raises ValueError on empty delivery_ref.
+        from custom_agents.protocol1_work import build_person_notify_body
+
+        body = build_person_notify_body(
+            notification=kwargs["notification"],
+            delivery_ref=kwargs.get("delivery_ref"),
+            for_administrators=bool(kwargs.get("for_administrators", False)),
+            conversation_id=kwargs.get("conversation_id"),
+        )
+        sent_notifies.append(body)
+        return None
+
+    bridge.send_person_notify = _AsyncMock(side_effect=_capture_notify)  # type: ignore[method-assign]
+    agent._protocol1_work_bridge = bridge
+
+    # Task 1: legacy_owner has NO delivery_ref and no default-delivery-ref.json.
+    legacy_task = Task(task_id="legacy_task", task_type=MessageMetaType.REQUEST, problem_statement="Old")
+    assert manager.add_task(
+        legacy_task,
+        MessageHeader(from_agent_id="gateway", response_routing_key="test_team_gateway_response"),
+        MessageMeta(
+            msg_correlation_id="corr_legacy",
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id="legacy_owner", delivery_ref=None),
+        ),
+        owner_person_id="legacy_owner",
+    )
+    # Task 2: alice HAS a valid delivery_ref and triggers both safety notice and >=90% queue warning.
+    alice_task, alice_header, alice_meta = _request("alice_task")
+    assert manager.add_task(alice_task, alice_header, alice_meta, owner_person_id="alice")
+
+    # Trigger safety notices on both tasks (requeued while waiting on blocker).
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for tid in ("legacy_task", "alice_task"):
+        manager.update_main_task_state(tid, ProgressState.WAITING, now_iso)
+        record_human_interaction_blocker(manager, tid, {"kind": "access_request", "access_request_id": f"req_{tid}"})
+        manager.task_state.task_queue.appendleft(tid)
+
+    await check_queue_pressure(agent)
+
+    # Alice received both her safety notice and her near-capacity warning; legacy_owner was skipped cleanly.
+    reasons = [item["reason"]["code"] for item in sent_notifies]
+    assert "task_queue_safety" in reasons
+    assert "task_queue_near_capacity" in reasons
+    assert all(item["recipient"] == {"type": "person", "delivery_ref": "dr_session_alice_0001"} for item in sent_notifies)
+    assert "alice" in agent._queue_pressure_notifications.notified_owners
+    assert "legacy_owner" not in agent._queue_pressure_notifications.notified_owners
+    alice_history = manager.get_task_info("alice_task").task.execution_history
+    assert any((entry.details or {}).get("event") == QUEUE_NOTICE_EVENT for entry in alice_history)
