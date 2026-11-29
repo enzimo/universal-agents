@@ -515,18 +515,28 @@ class NatsTransportAdapter:
 
         self._on_unexpected_close = handler
 
+    def _is_lifecycle_stopped(
+        self, lifecycle: Optional[_ConnectionLifecycle] = None
+    ) -> bool:
+        """Whether the adapter or the given connection lifecycle is closing, closed, or aborting."""
+        active = self._lifecycle
+        if self._closing or active.aborting or active.deliberate_close:
+            return True
+        if lifecycle is not None and (lifecycle.aborting or lifecycle.deliberate_close):
+            return True
+        return False
+
     @property
     def connected(self) -> bool:
         return bool(
             self._nc
-            and not self._closing
-            and not self._lifecycle.aborting
+            and not self._is_lifecycle_stopped()
             and getattr(self._nc, "is_connected", False)
         )
 
     def _is_transport_disconnected(self) -> bool:
         """Whether an active client is currently disconnected, aborting, or closing."""
-        return self._closing or self._lifecycle.aborting or (self._nc is not None and not self.connected)
+        return self._is_lifecycle_stopped() or (self._nc is not None and not self.connected)
 
     @property
     def nats_connection(self) -> Any:
@@ -1189,8 +1199,7 @@ class NatsTransportAdapter:
         lifecycle = self._lifecycle
         nc = self._nc
         if (
-            self._closing
-            or lifecycle.aborting
+            self._is_lifecycle_stopped(lifecycle)
             or nc is None
             or bool(getattr(nc, "is_closed", False))
         ):
@@ -1202,8 +1211,7 @@ class NatsTransportAdapter:
             event.clear()
         nc = self._nc
         if (
-            self._closing
-            or lifecycle.aborting
+            self._is_lifecycle_stopped(lifecycle)
             or nc is None
             or bool(getattr(nc, "is_closed", False))
         ):
@@ -1216,8 +1224,7 @@ class NatsTransportAdapter:
             raise TransportReconnectingError() from None
         nc = self._nc
         if (
-            self._closing
-            or lifecycle.aborting
+            self._is_lifecycle_stopped(lifecycle)
             or nc is None
             or bool(getattr(nc, "is_closed", False))
         ):
@@ -1235,7 +1242,7 @@ class NatsTransportAdapter:
     ) -> Any:
         opts = options or TransportPublishOptions()
         if self._nc is None:
-            if self._closing or self._lifecycle.aborting:
+            if self._is_lifecycle_stopped():
                 raise TransportClosedBeforeSendError()
             await self.connect()
         if opts.operational:
@@ -1261,7 +1268,7 @@ class NatsTransportAdapter:
         # concurrent close() during fsync cannot clear self._nc before publish().
         await before_send()
         if self._nc is None:
-            if self._closing or self._lifecycle.aborting:
+            if self._is_lifecycle_stopped():
                 raise TransportClosedBeforeSendError()
             await self.connect()
         nc, js = await self._wait_until_connected_for_publish()
@@ -1655,7 +1662,7 @@ class NatsTransportAdapter:
         async def _callback(msg: Any) -> None:
             owner = asyncio.current_task()
             assert owner is not None
-            if self._closing:
+            if self._closing or self._lifecycle.deliberate_close:
                 raise asyncio.CancelledError
             self._delivery_tasks.add(owner)
             try:
@@ -1699,7 +1706,7 @@ class NatsTransportAdapter:
                 policy=fetch_policy,
                 ready=ready,
                 callback=_callback,
-                is_closing=lambda: self._closing,
+                is_closing=lambda: self._closing or self._lifecycle.deliberate_close,
                 is_connected=lambda: self.connected,
                 is_closed=lambda: self._nc is None or bool(getattr(self._nc, "is_closed", False)),
                 logger=self._logger,

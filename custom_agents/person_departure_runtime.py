@@ -715,7 +715,7 @@ async def settle_departed_people(agent: Any, *, now: datetime | None = None) -> 
             sweep.people += 1
             sweep.problems.extend(f"{person_id}: {problem}" for problem in outcome.problems)
         elif person.standing is PersonStanding.ACTIVE:
-            outcome = PersonWorkOutcomeV1(person_id=person_id, standing=PersonStanding.ACTIVE)
+            outcome = PersonWorkOutcomeV1(standing=PersonStanding.ACTIVE)
             try:
                 await _restore_held_records(agent, person_id, outcome)
             except Exception as exc:  # noqa: BLE001 - reported; retried on the next sweep

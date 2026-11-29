@@ -1114,14 +1114,22 @@ async def test_close_awaits_force_close_task_handles_self_close_and_aborting_blo
     adapter2._close_unexpectedly(adapter2._lifecycle, fake_nc2, AuthorizationError())
     await asyncio.wait_for(handler_finished.wait(), timeout=2.0)
 
-    # F7: close() finishing while publish_subject is suspended inside before_send() raises TransportClosedBeforeSendError.
-    fake_nc3 = _FakeNatsClient()
-    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc3)
+    # F7 / C18: close() finishing while publish_subject is suspended inside before_send()
+    # must raise TransportClosedBeforeSendError and never resurrect a closed adapter.
+    created_clients: list[_FakeNatsClient] = []
+
+    def _new_fake_client() -> _FakeNatsClient:
+        client = _FakeNatsClient()
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(nats_client, "Client", _new_fake_client)
     adapter3 = NatsTransportAdapter(
         config=NatsTransportConfig(name="before-send-race", jetstream_enabled=False),
         mapper=NatsSubjectMapper(team_id="team_1"),
     )
     await adapter3.connect()
+    assert len(created_clients) == 1
 
     async def _close_during_barrier() -> None:
         await adapter3.close()
@@ -1133,6 +1141,65 @@ async def test_close_awaits_force_close_task_handles_self_close_and_aborting_blo
             envelope=_sample_envelope(),
             options=TransportPublishOptions(durable=False),
         )
+    assert len(created_clients) == 1
+    assert adapter3._nc is None
+    assert adapter3.connected is False
+    assert sum(len(client.published) for client in created_clients) == 0
+
+    # Subsequent publish() on the deliberately closed adapter must also refuse to resurrect it.
+    monkeypatch.setattr(send_barrier, "_BEFORE_SEND", None)
+    with pytest.raises(TransportClosedBeforeSendError):
+        await adapter3.publish(
+            envelope=_sample_envelope(),
+            routing_key="ops",
+            options=TransportPublishOptions(durable=False, operational=True),
+        )
+    assert len(created_clients) == 1
+    assert adapter3._nc is None
+
+    # Explicit connect() starts a new lifecycle after close(), and while close() is awaiting
+    # validate_task (deliberate_close=True, _closing still False), connected is False and
+    # _wait_until_connected_for_publish() fails closed immediately.
+    await adapter3.connect()
+    assert len(created_clients) == 2
+    assert adapter3.connected is True
+    validate_started = asyncio.Event()
+    release_validate = asyncio.Event()
+
+    async def _slow_validate() -> None:
+        validate_started.set()
+        try:
+            await release_validate.wait()
+        except asyncio.CancelledError:
+            await release_validate.wait()
+
+    adapter3._lifecycle.validate_task = asyncio.create_task(_slow_validate())
+    await asyncio.wait_for(validate_started.wait(), timeout=2.0)
+    pending_close = asyncio.create_task(adapter3.close())
+    await asyncio.sleep(0)
+    assert adapter3._lifecycle.deliberate_close is True
+    assert adapter3._closing is False
+    assert adapter3.connected is False
+    with pytest.raises(TransportClosedBeforeSendError):
+        await adapter3._wait_until_connected_for_publish()
+    release_validate.set()
+    await asyncio.wait_for(pending_close, timeout=2.0)
+    assert len(created_clients) == 2
+    assert sum(len(client.published) for client in created_clients) == 0
+
+    # A never-connected adapter (deliberate_close=False) still lazily connects on first publish.
+    adapter4 = NatsTransportAdapter(
+        config=NatsTransportConfig(name="lazy-connect", jetstream_enabled=False),
+        mapper=NatsSubjectMapper(team_id="team_1"),
+    )
+    await adapter4.publish(
+        envelope=_sample_envelope(),
+        routing_key="ops",
+        options=TransportPublishOptions(durable=False, operational=True),
+    )
+    assert len(created_clients) == 3
+    assert len(created_clients[-1].published) == 1
+    await adapter4.close()
 
 
 def test_universal_agent_wires_unexpected_close_handler_and_evaluates_callable_extra_fields(caplog) -> None:
