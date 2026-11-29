@@ -934,6 +934,12 @@ set and sandboxed code, and anything else needs a grant. For a personal login, s
 own Google or GitHub sign-in, the person counts as its owner, so only the
 agent needs a grant.
 
+Local files a `gog` command reads or writes (`drive upload`, `--attach`,
+`--out` and similar) are decided too, file by file, for the same agent and
+person, by the same rules as the agent's own file tools. A block on a file or
+folder, or a folder the agent or its person may not use, refuses the command
+with `access_denied` before it runs.
+
 Last, if the tool uses a stored credential, the broker picks it through an
 [account link](#account-links).
 

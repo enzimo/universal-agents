@@ -34,7 +34,7 @@ from typing import Protocol
 
 from access_control import safe_open
 from access_control.decisions import REASON_ACCESS_DENIED
-from access_control.folders import FolderIdError, FolderRoots, PathSpellingError, check_spelling_below
+from access_control.folders import FolderRoots, PathSpellingError, check_spelling_below
 from access_control.safe_open import UnsafePath
 from custom_messages.contracts.access_v2 import AccessDecisionV1, AccessLevel
 from runtime_settings.instance_layout import InstanceLayout, WorkspaceScope
@@ -232,7 +232,7 @@ class TaskFileStage:
             decision = self.decide_folder(target_id, is_file=is_file, level=level, consume=consume)
         except TaskFileRejected:
             raise
-        except (FolderIdError, Exception) as exc:  # noqa: BLE001 - access check fails closed on any error
+        except Exception as exc:  # noqa: BLE001 - access check fails closed on any error (FolderIdError included)
             logger.warning(
                 "Broker task file access check failed; refusing path. event=broker_task_file_access_check_failed "
                 "target_id=%s is_file=%s level=%s error_type=%s",
