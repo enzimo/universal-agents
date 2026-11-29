@@ -46,8 +46,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Callable, Protocol
 
-from access_control.decisions import AccessService, HandDownBlockedInside, HandDownRefused
-from access_control.folders import FOLDER_ROOT_USERS
+from access_control.decisions import AccessService, HandDownBlockedInside, HandDownDiskCheck, HandDownRefused
+from access_control.folders import FOLDER_ROOT_USERS, parent_folder_for_read_check
 from access_control.entities import (
     AGENT_ROLE_TEAM_LEAD,
     AGENT_ROLE_WORKER,
@@ -514,7 +514,9 @@ class AccessRequests:
         # Refuse agent and person blocks before any disk check so blocked agents
         # cannot probe which files exist or their spelling inside a blocked folder.
         self._refuse_when_blocked(requester, person, target, work_id)
-        self.service.check_folder_target(target, for_block=False)
+        can_read_parent = self._can_read_target_parent(requester, person, target, work_id)
+        if can_read_parent:
+            self.service.check_folder_target(target, for_block=False)
         name = self.target_name(target)
         person_id = person.person_id if person else None
         # hand_on: only the team lead asks for access its workers' tasks can draw on.
@@ -550,10 +552,28 @@ class AccessRequests:
         )
         self._check(request)
         if requester.role == AGENT_ROLE_WORKER and not person_lacks:
-            handed = self._lead_hands_down(request)
+            handed = self._lead_hands_down(request, disk="always" if can_read_parent else "when_active")
             if handed is not None:
                 return handed
         return self._wait_for_review(request)
+
+    def _can_read_target_parent(
+        self,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        work_id: str | None,
+    ) -> bool:
+        """Whether the requester may already read the folder holding ``target`` (gates request-time disk checks)."""
+
+        if target.kind not in {TargetKind.FOLDER, TargetKind.FILE}:
+            return False
+        return self.service.can_read_folder(
+            agent=requester,
+            person=person,
+            folder_id=parent_folder_for_read_check(target.id),
+            task_id=work_id,
+        )
 
     def _refuse_when_blocked(
         self, requester: AgentPrincipal, person: PersonPrincipal | None, target: TargetRefV1, task_id: str | None
@@ -581,7 +601,7 @@ class AccessRequests:
             "Tell the person you work for; only a person can remove the block."
         )
 
-    def _lead_hands_down(self, request: AccessRequestV1) -> RequestOutcome | None:
+    def _lead_hands_down(self, request: AccessRequestV1, *, disk: HandDownDiskCheck = "always") -> RequestOutcome | None:
         """The team lead adds access it may hand on to the worker's task (for that task only).
 
         Not in a scheduled job's run: there the worker works for the schedule,
@@ -602,7 +622,9 @@ class AccessRequests:
             for_person_id=request.person_id,
         )
         try:
-            grant = self.service.hand_down(lead, spec, task_id=request.work_id, person_id=request.person_id)
+            grant = self.service.hand_down(
+                lead, spec, task_id=request.work_id, person_id=request.person_id, disk=disk
+            )
         except HandDownRefused as exc:
             logger.info(
                 "The team lead cannot hand this access down; a person decides. "

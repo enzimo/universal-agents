@@ -193,6 +193,19 @@ def folder_chain(target_id: str) -> list[str]:
     return ["/".join(parts[:end]) for end in range(len(parts), stop - 1, -1)]
 
 
+def parent_folder_for_read_check(target_id: str) -> str:
+    """The folder whose READ access governs whether request-time disk checks may run for ``target_id``.
+
+    Returns the containing parent folder for a path below a root (for example,
+    ``data/reports/q1.csv`` -> ``data/reports`` and ``team/Finance`` -> ``team``),
+    or the root itself when ``target_id`` already names a root (for example,
+    ``data/reports`` -> ``data/reports``).
+    """
+
+    chain = folder_chain(target_id)
+    return chain[1] if len(chain) > 1 else chain[0]
+
+
 def covers(parent_id: str, child_id: str) -> bool:
     """Whether the folder ``parent_id`` is ``child_id`` or contains it."""
 
@@ -1303,6 +1316,7 @@ __all__ = [
     "grantable_folder_id",
     "is_person_folder",
     "normalize_folder_id",
+    "parent_folder_for_read_check",
     "paths_inside",
     "person_folder_id",
     "report_folder_target_problems",

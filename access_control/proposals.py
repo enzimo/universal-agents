@@ -84,7 +84,7 @@ from access_control.data_folders import (
 )
 from access_control.decision_effects import EffectJournal, OwnedFile, RemovedFile, ReplacedFile
 from access_control.proposal_clis import cli_rows, install_programs
-from access_control.proposal_errors import ProposalRefused
+from access_control.proposal_errors import ProposalFolderTargetRefused, ProposalRefused
 from access_control.tool_change_diffs import describe_injections, tool_change_rows
 from access_control.tool_removals import (
     active_grants_for_tool,
@@ -105,9 +105,11 @@ from access_control.folders import (
     FolderIdError,
     FolderRoots,
     PathSpellingError,
+    PathSpellingUnverifiableError,
     check_folder_target,
     grantable_folder_id,
     normalize_folder_id,
+    parent_folder_for_read_check,
 )
 from access_control.grant_entries import GrantPlan
 from access_control.mcp_servers import default_proposal_grants
@@ -498,6 +500,11 @@ class ProposalCompiler:
     # False at submission (skip probing inside newly proposed data folders before admin approval);
     # True in ProposalApplier at apply time (enforce disk checks on proposed data folders too).
     include_proposed_data_folders: bool = False
+    # Whether the proposing agent (and its task's person) can already read a folder.
+    # Gates submission-time on-disk file/spelling checks against existence oracles;
+    # when None at submission time, disk checks are skipped (fail-closed) and
+    # enforced by ProposalApplier at apply time.
+    can_read_folder: Callable[[str], bool] | None = None
 
     def _effective_folder_roots(self, proposal: AccessProposalV1) -> FolderRoots | None:
         if self.folder_roots is not None:
@@ -533,9 +540,15 @@ class ProposalCompiler:
         if target.kind not in {TargetKind.FOLDER, TargetKind.FILE}:
             return
         parts = normalize_folder_id(target.id).split("/")
-        if not self.include_proposed_data_folders and parts[0] == FOLDER_ROOT_DATA and parts[1] in proposed_folder_names:
-            # C04: do not probe host directories only proposed in this request before admin approval.
-            return
+        if not self.include_proposed_data_folders:
+            if parts[0] == FOLDER_ROOT_DATA and parts[1] in proposed_folder_names:
+                # C04: do not probe host directories only proposed in this request before admin approval.
+                return
+            parent_id = parent_folder_for_read_check(target.id)
+            if self.can_read_folder is None or not self.can_read_folder(parent_id):
+                # F10: skip request-time disk checks unless the requester can already read the parent folder;
+                # ProposalApplier enforces the same checks at apply time after approval.
+                return
         if roots is None:
             logger.warning(
                 "Skipping proposal folder target disk check because no folder_roots or instance_root is set. "
@@ -547,8 +560,10 @@ class ProposalCompiler:
             return
         try:
             check_folder_target(roots, target.id, for_block=for_block)
-        except (PathSpellingError, FolderGrantOnFileError, FolderIdError) as exc:
+        except PathSpellingUnverifiableError as exc:
             raise ProposalRefused(str(exc)) from exc
+        except (PathSpellingError, FolderGrantOnFileError, FolderIdError) as exc:
+            raise ProposalFolderTargetRefused(str(exc)) from exc
 
     def compile(
         self, proposal: AccessProposalV1, *, person: PersonPrincipal | None, task_id: str | None
@@ -1791,6 +1806,7 @@ __all__ = [
     "MCPRecordLookup",
     "ProposalApplier",
     "ProposalCompiler",
+    "ProposalFolderTargetRefused",
     "ProposalRefused",
     "check_tool_removal_conflicts",
     "load_changeable_tool_file",

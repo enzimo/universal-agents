@@ -750,6 +750,9 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
         grants_for_tool=lambda tool_id: active_grants_for_tool_in_store(
             service.store, service.team_id, tool_id, now=service.clock()
         ),
+        can_read_folder=lambda folder_id: service.can_read_folder(
+            agent=principal, person=person, folder_id=folder_id, task_id=principal.work_id
+        ),
     ).compile(proposal, person=person, task_id=principal.work_id)
     change_id = new_id("proposal")
     service.store.save_plan(

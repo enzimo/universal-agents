@@ -28,7 +28,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Literal
 
 from access_catalog.catalog import ToolCatalog
 from access_control.cedar import AccessEvaluationError, CedarAccessClient
@@ -38,6 +38,7 @@ from access_control.folders import (
     FolderIdError,
     FolderRoots,
     PathSpellingError,
+    PathSpellingUnverifiableError,
     check_folder_id_spelling,
     check_folder_target,
     covers,
@@ -114,8 +115,20 @@ class AccessDenied(PermissionError):
         self.decision = decision
 
 
+HandDownDiskCheck = Literal["always", "when_active", "never"]
+
+
 class HandDownRefused(PermissionError):
     """A grant could not be created or handed down; the message says why."""
+
+
+class FolderTargetRefused(HandDownRefused):
+    """A folder or file target failed a confirmed on-disk rule (file-path grant or exact-spelling mismatch).
+
+    Distinct from plain ``HandDownRefused`` (authority refusals and transient
+    ``PathSpellingUnverifiableError`` disk I/O errors) so apply-time refusal
+    closes a request as refused only when the target itself is confirmed invalid.
+    """
 
 
 class HandDownBlockedInside(HandDownRefused):
@@ -139,6 +152,21 @@ class _SideResult:
     grant_ids: tuple[str, ...]
     blocking: tuple[str, ...]
     error: str = ""
+
+
+@dataclass(frozen=True)
+class _FolderVerdict:
+    """Result of evaluating folder access across the agent and person sides without recording or consuming."""
+
+    allowed: bool
+    chain: list[str]
+    folder_id: str
+    other_person: bool
+    missing_person: bool = False
+    agent_result: _SideResult | None = None
+    agent_grants: list[GrantV1] = field(default_factory=list)
+    person_result: _SideResult | None = None
+    person_grants: list[GrantV1] = field(default_factory=list)
 
 
 def _now() -> datetime:
@@ -168,8 +196,8 @@ class AccessService:
 
         return self.folder_roots() if self.folder_roots is not None else None
 
-    def folder_target_refusal(self, target: TargetRefV1, *, for_block: bool = False) -> str | None:
-        """Why a folder or file target fails on-disk spelling or file-path grant rules, or None.
+    def check_folder_target(self, target: TargetRefV1, *, for_block: bool = False) -> None:
+        """Raise ``FolderTargetRefused`` on confirmed target defects or ``HandDownRefused`` when unverifiable.
 
         Called only after authority checks pass (no existence or spelling oracle
         for unauthorized callers). ``TargetKind.FILE`` (single-file shares) and
@@ -178,7 +206,7 @@ class AccessService:
         """
 
         if target.kind not in {TargetKind.FOLDER, TargetKind.FILE}:
-            return None
+            return
         roots = self.current_folder_roots()
         if roots is None:
             logger.warning(
@@ -188,22 +216,25 @@ class AccessService:
                 target.id,
                 for_block,
             )
-            return None
+            return
         try:
             if for_block or target.kind is TargetKind.FILE:
                 check_folder_id_spelling(roots, target.id)
             else:
                 check_folder_target(roots, target.id, for_block=False)
+        except PathSpellingUnverifiableError as exc:
+            raise HandDownRefused(str(exc)) from exc
         except (PathSpellingError, FolderGrantOnFileError, FolderIdError) as exc:
+            raise FolderTargetRefused(str(exc)) from exc
+
+    def folder_target_refusal(self, target: TargetRefV1, *, for_block: bool = False) -> str | None:
+        """Why a folder or file target fails on-disk spelling or file-path grant rules, or None."""
+
+        try:
+            self.check_folder_target(target, for_block=for_block)
+        except HandDownRefused as exc:
             return str(exc)
         return None
-
-    def check_folder_target(self, target: TargetRefV1, *, for_block: bool = False) -> None:
-        """Raise ``HandDownRefused`` when ``target`` fails on-disk spelling or file-path grant rules."""
-
-        refusal = self.folder_target_refusal(target, for_block=for_block)
-        if refusal is not None:
-            raise HandDownRefused(refusal)
 
     # -- validity -----------------------------------------------------------------
 
@@ -644,6 +675,29 @@ class AccessService:
             created_at_utc=self.clock(),
         )
 
+    def _preview_task_hand_on(
+        self,
+        agent: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        task_id: str | None,
+        *,
+        disk: HandDownDiskCheck = "never",
+    ) -> GrantV1 | None:
+        """Build the in-memory automatic task hand-down candidate without storing anything."""
+
+        prepared = self._task_hand_on_spec(agent, person, target, level, task_id)
+        if prepared is None or person is None:
+            return None
+        lead, spec = prepared
+        try:
+            return self._prepare_hand_down(
+                lead, spec, task_id=task_id, person_id=person.person_id, automatic_only=True, disk=disk
+            )
+        except HandDownRefused:
+            return None
+
     def may_hand_on_for_task(
         self,
         agent: AgentPrincipal,
@@ -656,17 +710,13 @@ class AccessService:
 
         Use the actual hand-down preparation and Cedar checks, including the
         worker's blocks and the person's access. The candidate exists only in
-        memory: no grant, audit event or one-time use is written. Every actual
-        call must still reach the decision, which rechecks and stores access.
+        memory: no grant, audit event, disk probe, or one-time use is written.
+        Every actual call must still reach the decision, which rechecks and
+        stores access.
         """
 
-        prepared = self._task_hand_on_spec(agent, person, target, level, task_id)
-        if prepared is None:
-            return False
-        lead, spec = prepared
-        try:
-            child = self._prepare_hand_down(lead, spec, task_id=task_id, person_id=person.person_id, automatic_only=True)
-        except HandDownRefused:
+        child = self._preview_task_hand_on(agent, person, target, level, task_id, disk="never")
+        if child is None or person is None:
             return False
         grants = self.agent_grants(agent, task_id=task_id, person_id=person.person_id)
         return self.holds(person, target, level, task_id=task_id) and self.holds(
@@ -806,6 +856,186 @@ class AccessService:
         )
         return result, grants
 
+    def _evaluate_agent_folder_once(
+        self,
+        agent: AgentPrincipal,
+        person: PersonPrincipal | None,
+        *,
+        resource: dict[str, str],
+        entities: list[dict[str, Any]],
+        level: AccessLevel,
+        task_id: str | None,
+        person_id: str | None,
+        extra_grants: tuple[GrantV1, ...] = (),
+    ) -> tuple[_SideResult, list[GrantV1]]:
+        grants = self._principal_grants(agent, task_id=task_id, person_id=person_id)
+        grants += self.shared_with(agent, person, task_id)
+        if extra_grants:
+            grants = [*grants, *extra_grants]
+        result = self._evaluate(
+            principal=agent.uid(),
+            principal_entities=agent_entities(agent),
+            grants=grants,
+            action=f"use.{level.value}",
+            resource=resource,
+            resource_entities=entities,
+            task_id=task_id,
+            context_person=person_id,
+        )
+        return result, grants
+
+    def _evaluate_agent_folder(
+        self,
+        agent: AgentPrincipal,
+        person: PersonPrincipal | None,
+        *,
+        folder_id: str,
+        resource: dict[str, str],
+        entities: list[dict[str, Any]],
+        level: AccessLevel,
+        task_id: str | None,
+        person_id: str | None,
+        other_person: bool,
+        hand_on_for_task: bool,
+        persist_hand_on: bool,
+    ) -> tuple[_SideResult, list[GrantV1]]:
+        result, grants = self._evaluate_agent_folder_once(
+            agent,
+            person,
+            resource=resource,
+            entities=entities,
+            level=level,
+            task_id=task_id,
+            person_id=person_id,
+        )
+        if not hand_on_for_task or result.allowed or result.blocking or other_person:
+            return result, grants
+        hand_on_target = TargetRefV1(kind=TargetKind.FOLDER, id=folder_id)
+        if persist_hand_on:
+            if self.hand_on_for_task(agent, person, hand_on_target, level, task_id) is None:
+                return result, grants
+            return self._evaluate_agent_folder_once(
+                agent,
+                person,
+                resource=resource,
+                entities=entities,
+                level=level,
+                task_id=task_id,
+                person_id=person_id,
+            )
+        candidate = self._preview_task_hand_on(agent, person, hand_on_target, level, task_id, disk="never")
+        if candidate is None:
+            return result, grants
+        return self._evaluate_agent_folder_once(
+            agent,
+            person,
+            resource=resource,
+            entities=entities,
+            level=level,
+            task_id=task_id,
+            person_id=person_id,
+            extra_grants=(candidate,),
+        )
+
+    def _evaluate_folder(
+        self,
+        *,
+        agent: AgentPrincipal | None,
+        person: PersonPrincipal | None,
+        target_id: str,
+        is_file: bool,
+        level: AccessLevel,
+        task_id: str | None,
+        hand_on_for_task: bool,
+        persist_hand_on: bool,
+    ) -> _FolderVerdict:
+        """Shared agent-and-person folder evaluation for ``decide_folder`` and ``can_read_folder``.
+
+        When ``persist_hand_on`` is ``False``, automatic task hand-on eligibility is
+        evaluated in memory with ``disk="never"`` so nothing is stored, consumed,
+        recorded, or probed on disk.
+        """
+
+        chain = folder_chain(target_id)
+        folder_id = chain[1] if is_file and len(chain) > 1 else chain[0]
+        person_id = _person_id(person)
+        system_work = person is None and agent is not None and agent.role == AGENT_ROLE_SYSTEM
+        if person is None and not system_work:
+            return _FolderVerdict(
+                allowed=False,
+                chain=chain,
+                folder_id=folder_id,
+                other_person=False,
+                missing_person=True,
+            )
+        resource, entities = folder_entities(
+            self.team_id, chain[0], is_file=is_file, owner=folder_owner(chain[0], person_id)
+        )
+        other_person = chain[0].split("/", 1)[0] == FOLDER_ROOT_USERS and folder_owner(chain[0], person_id) != person_id
+        agent_result: _SideResult | None = None
+        agent_grants: list[GrantV1] = []
+        if agent is not None:
+            agent_result, agent_grants = self._evaluate_agent_folder(
+                agent,
+                person,
+                folder_id=folder_id,
+                resource=resource,
+                entities=entities,
+                level=level,
+                task_id=task_id,
+                person_id=person_id,
+                other_person=other_person,
+                hand_on_for_task=hand_on_for_task,
+                persist_hand_on=persist_hand_on,
+            )
+            if not agent_result.allowed:
+                return _FolderVerdict(
+                    allowed=False,
+                    chain=chain,
+                    folder_id=folder_id,
+                    other_person=other_person,
+                    agent_result=agent_result,
+                    agent_grants=agent_grants,
+                )
+        person_result, person_grants = self._evaluate_person_folder(
+            person, resource=resource, entities=entities, level=level, task_id=task_id
+        )
+        return _FolderVerdict(
+            allowed=person_result.allowed,
+            chain=chain,
+            folder_id=folder_id,
+            other_person=other_person,
+            agent_result=agent_result,
+            agent_grants=agent_grants,
+            person_result=person_result,
+            person_grants=person_grants,
+        )
+
+    def can_read_folder(
+        self,
+        *,
+        agent: AgentPrincipal | None,
+        person: PersonPrincipal | None,
+        folder_id: str,
+        task_id: str | None,
+    ) -> bool:
+        """Whether ``agent`` working for ``person`` can already read ``folder_id`` (no writes, no consumption, no disk)."""
+
+        try:
+            verdict = self._evaluate_folder(
+                agent=agent,
+                person=person,
+                target_id=folder_id,
+                is_file=False,
+                level=AccessLevel.READ,
+                task_id=task_id,
+                hand_on_for_task=True,
+                persist_hand_on=False,
+            )
+        except FolderIdError:
+            return False
+        return verdict.allowed
+
     def decide_folder(
         self,
         *,
@@ -826,17 +1056,25 @@ class AccessService:
         ``decide``, for the folder used (a file's own folder).
         """
 
-        chain = folder_chain(target_id)
-        folder_id = chain[1] if is_file and len(chain) > 1 else chain[0]
+        verdict = self._evaluate_folder(
+            agent=agent,
+            person=person,
+            target_id=target_id,
+            is_file=is_file,
+            level=level,
+            task_id=task_id,
+            hand_on_for_task=hand_on_for_task,
+            persist_hand_on=True,
+        )
+        chain = verdict.chain
+        folder_id = verdict.folder_id
         base = {
             "tool_id": FILES_TOOL_ID,
             "operation": f"{'file' if is_file else 'folder'}.{level.value}",
             "level": level,
             "folder_id": chain[0],
         }
-        person_id = _person_id(person)
-        system_work = person is None and agent is not None and agent.role == AGENT_ROLE_SYSTEM
-        if person is None and not system_work:
+        if verdict.missing_person:
             return self._finish(
                 AccessDecisionV1(
                     allowed=False,
@@ -848,68 +1086,36 @@ class AccessService:
                 person,
                 task_id,
             )
-        resource, entities = folder_entities(
-            self.team_id, chain[0], is_file=is_file, owner=folder_owner(chain[0], person_id)
-        )
-        other_person = chain[0].split("/", 1)[0] == FOLDER_ROOT_USERS and folder_owner(chain[0], person_id) != person_id
-        agent_result: _SideResult | None = None
-        agent_grants: list[GrantV1] = []
-        if agent is not None:
-
-            def agent_side() -> tuple[_SideResult, list[GrantV1]]:
-                grants = self._principal_grants(agent, task_id=task_id, person_id=person_id)
-                grants += self.shared_with(agent, person, task_id)
-                result = self._evaluate(
-                    principal=agent.uid(),
-                    principal_entities=agent_entities(agent),
-                    grants=grants,
-                    action=f"use.{level.value}",
-                    resource=resource,
-                    resource_entities=entities,
-                    task_id=task_id,
-                    context_person=person_id,
-                )
-                return result, grants
-
-            agent_result, agent_grants = agent_side()
-            if (
-                hand_on_for_task
-                and not agent_result.allowed
-                and not agent_result.blocking
-                and not other_person
-                and self.hand_on_for_task(agent, person, TargetRefV1(kind=TargetKind.FOLDER, id=folder_id), level, task_id)
-                is not None
-            ):
-                agent_result, agent_grants = agent_side()
-            if not agent_result.allowed:
-                block_targets = _blocking_targets(agent_result.blocking, agent_grants)
-                return self._finish(
-                    AccessDecisionV1(
-                        allowed=False,
-                        **base,
-                        reason=_folder_refusal(
-                            agent.agent_type, level, folder_id, chain[0], agent_result, other_person, block_targets
-                        ),
-                        next_step=_folder_next_step(
-                            agent.agent_type, level, folder_id, chain[0], agent_result, other_person, block_targets
-                        ),
-                        blocking_policy_ids=agent_result.blocking,
+        agent_result = verdict.agent_result
+        agent_grants = verdict.agent_grants
+        if agent is not None and agent_result is not None and not agent_result.allowed:
+            block_targets = _blocking_targets(agent_result.blocking, agent_grants)
+            return self._finish(
+                AccessDecisionV1(
+                    allowed=False,
+                    **base,
+                    reason=_folder_refusal(
+                        agent.agent_type, level, folder_id, chain[0], agent_result, verdict.other_person, block_targets
                     ),
-                    agent,
-                    person,
-                    task_id,
-                )
-        person_result, person_grants = self._evaluate_person_folder(
-            person, resource=resource, entities=entities, level=level, task_id=task_id
-        )
+                    next_step=_folder_next_step(
+                        agent.agent_type, level, folder_id, chain[0], agent_result, verdict.other_person, block_targets
+                    ),
+                    blocking_policy_ids=agent_result.blocking,
+                ),
+                agent,
+                person,
+                task_id,
+            )
+        person_result = verdict.person_result
+        assert person_result is not None
         if not person_result.allowed:
             reason, next_step = _person_folder_refusal(
                 level,
                 folder_id,
                 chain[0],
                 bool(_blocks(person_result.blocking)),
-                other_person,
-                _blocking_targets(person_result.blocking, person_grants),
+                verdict.other_person,
+                _blocking_targets(person_result.blocking, verdict.person_grants),
             )
             return self._finish(
                 AccessDecisionV1(
@@ -1297,9 +1503,10 @@ class AccessService:
     def grant_by_person(self, person: PersonPrincipal, spec: GrantV1) -> GrantV1:
         """A person gives access they may give (see ``grant_refusal``)."""
 
-        refusal = self.grant_refusal(person, spec)
-        if refusal:
-            raise HandDownRefused(refusal)
+        authority_refusal = self.grant_authority_refusal(person, spec)
+        if authority_refusal:
+            raise HandDownRefused(authority_refusal)
+        self.check_folder_target(spec.target, for_block=spec.kind is GrantKind.BLOCK)
         grant = spec.model_copy(
             update={
                 "grant_id": new_id("grant"),
@@ -1475,8 +1682,8 @@ class AccessService:
             return f"TeamLead keeps {name} to itself: it cannot be handed on to workers."
         return None
 
-    def _grant_authority_refusal(self, person: PersonPrincipal, spec: GrantV1) -> str | None:
-        """Authority and scope checks for ``grant_refusal`` and ``approve_pending``, without touching disk."""
+    def grant_authority_refusal(self, person: PersonPrincipal, spec: GrantV1) -> str | None:
+        """Authority and scope checks for ``grant_refusal``, ``grant_by_person`` and ``approve_pending``, without touching disk."""
 
         worker_refusal = (
             self.operation_refusal(spec) or self.worker_lasting_refusal(spec) or self.person_owned_refusal(person, spec)
@@ -1536,7 +1743,7 @@ class AccessService:
           unauthorized callers never get an existence or spelling oracle.
         """
 
-        authority_refusal = self._grant_authority_refusal(person, spec)
+        authority_refusal = self.grant_authority_refusal(person, spec)
         if authority_refusal:
             return authority_refusal
         return self.folder_target_refusal(spec.target, for_block=spec.kind is GrantKind.BLOCK)
@@ -1549,20 +1756,35 @@ class AccessService:
         task_id: str | None,
         person_id: str | None = None,
         automatic_only: bool = False,
+        disk: HandDownDiskCheck = "always",
     ) -> GrantV1:
         """An agent hands on access it holds for ``person_id``'s work; returns the grant (active or pending).
 
         The child serves the same person's work as its parent (decision D13,
         rule 8 of section 5.2), so a worker never gets from a hand-down what
-        another person authorized.
+        another person authorized. ``disk`` controls on-disk folder validation:
+        ``"always"`` checks every hand-down, ``"when_active"`` checks only when
+        the resulting grant is ``ACTIVE`` (so a ``PENDING`` hand-down skips
+        probing until ``approve_pending``), and ``"never"`` skips disk checks.
         """
 
         stored = self._prepare_hand_down(
-            grantor, spec, task_id=task_id, person_id=person_id, automatic_only=automatic_only
+            grantor, spec, task_id=task_id, person_id=person_id, automatic_only=automatic_only, disk=disk
         )
         # A hand-down waiting for approval is not access yet; it joins the
         # entry when approved (approve_pending).
         return self._store_grant(stored) if stored.status is GrantStatus.ACTIVE else self.store.create(stored)
+
+    @staticmethod
+    def _automatic_hand_down_parents(grants: list[GrantV1], covering_ids: tuple[str, ...]) -> tuple[str, ...]:
+        parents = tuple(
+            grant.grant_id
+            for grant in grants
+            if grant.grant_id in covering_ids and grant.delegation_mode is DelegationMode.AUTOMATIC
+        )
+        if not parents:
+            raise HandDownRefused("The access it could come from says to ask a person each time.")
+        return parents
 
     def _prepare_hand_down(
         self,
@@ -1572,6 +1794,7 @@ class AccessService:
         task_id: str | None,
         person_id: str | None,
         automatic_only: bool,
+        disk: HandDownDiskCheck = "always",
     ) -> GrantV1:
         """Check delegation and construct its child without changing stored authority."""
 
@@ -1599,22 +1822,14 @@ class AccessService:
             raise HandDownRefused(
                 f"{grantor.agent_type} holds no {spec.level.value} access to {spec.target.id} that it may hand on."
             )
-        self.check_folder_target(spec.target, for_block=False)
         _refuse_folder_with_block_inside(grantor, spec.target, grants)
-        parents = check.grant_ids
-        if automatic_only:
-            # Only access that may be handed on without asking a person.
-            parents = tuple(
-                grant.grant_id
-                for grant in grants
-                if grant.grant_id in parents and grant.delegation_mode is DelegationMode.AUTOMATIC
-            )
-            if not parents:
-                raise HandDownRefused("The access it could come from says to ask a person each time.")
+        parents = self._automatic_hand_down_parents(grants, check.grant_ids) if automatic_only else check.grant_ids
         parent, spec = self._hand_down_parent(
             grantor, spec.model_copy(update={"for_person_id": person_id}), grants, parents
         )
         status = GrantStatus.PENDING if parent.delegation_mode is DelegationMode.ASK_OWNER else GrantStatus.ACTIVE
+        if disk == "always" or (disk == "when_active" and status is GrantStatus.ACTIVE):
+            self.check_folder_target(spec.target, for_block=False)
         child = spec.model_copy(
             update={
                 "grant_id": new_id("grant"),
@@ -1674,7 +1889,7 @@ class AccessService:
         grant = self.store.get(grant_id)
         if grant is None or grant.status is not GrantStatus.PENDING:
             raise HandDownRefused("That hand-down is not waiting for approval.")
-        if self._grant_authority_refusal(person, grant) is not None:
+        if self.grant_authority_refusal(person, grant) is not None:
             raise HandDownRefused("Only the target's approver can approve this hand-down.")
         self.check_folder_target(grant.target, for_block=grant.kind is GrantKind.BLOCK)
         actor = SubjectRefV1(kind=SubjectKind.USER, id=person.person_id)
@@ -2071,7 +2286,9 @@ __all__ = [
     "UNCONFINED_EXECUTION_TOOL_ID",
     "AccessDenied",
     "AccessService",
+    "FolderTargetRefused",
     "HandDownBlockedInside",
+    "HandDownDiskCheck",
     "HandDownRefused",
     "attenuation_problems",
 ]

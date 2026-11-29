@@ -409,6 +409,7 @@ def test_propose_access_change_refuses_existing_file_c04_no_oracle_and_apply_rol
             person=_people_lookup,
         )
         source.appliers[ACCESS_PROPOSAL_KIND] = applier
+        lead = AgentPrincipal("lead-1", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-c04")
         compiler = ProposalCompiler(
             catalog=service.catalog,
             team_id=TEAM,
@@ -418,6 +419,9 @@ def test_propose_access_change_refuses_existing_file_c04_no_oracle_and_apply_rol
             protected=protected_locations(layout.root),
             grant_exists=service.store.get,
             instance_root=layout.root,
+            can_read_folder=lambda folder_id: service.can_read_folder(
+                agent=lead, person=ADMIN, folder_id=folder_id, task_id=lead.work_id
+            ),
         )
 
         # Grant on existing file is refused at submission.
@@ -486,7 +490,6 @@ def test_propose_access_change_refuses_existing_file_c04_no_oracle_and_apply_rol
             compiled_existing.proposal.model_dump(mode="json"),
             at=service.clock(),
         )
-        lead = AgentPrincipal("lead-1", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-c04")
         req = source.requests().submit_change(
             requester=lead,
             person=ADMIN,
@@ -695,6 +698,9 @@ def test_misspelled_grant_block_and_share_are_refused_with_disk_spelling(
             protected=protected_locations(layout.root),
             grant_exists=requests.service.store.get,
             instance_root=layout.root,
+            can_read_folder=lambda folder_id: requests.service.can_read_folder(
+                agent=lead, person=ADMIN, folder_id=folder_id, task_id=lead.work_id
+            ),
         )
         with pytest.raises(ProposalRefused) as prop_grant_exc:
             compiler.compile(
