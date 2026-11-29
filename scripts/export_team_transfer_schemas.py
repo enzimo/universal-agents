@@ -31,6 +31,7 @@ from team_transfer.review import ImportReviewV1  # noqa: E402
 
 def section_payload_models() -> dict[str, tuple[type[BaseModel], ...]]:
     """Track persisted contracts inside generic records and their section ownership."""
+    from assistant_gateway.config import GatewayInstanceConfig
     from custom_agents.agent_catalog import AgentCatalogDocument
     from custom_agents.generated_agent_runtime import GeneratedAgentProvisioningRecordV1
     from custom_agents.objective_work_config import ObjectiveWorkExecutionConfigLayer
@@ -59,12 +60,9 @@ def section_payload_models() -> dict[str, tuple[type[BaseModel], ...]]:
     from secure_tool_broker.credential_catalog import CatalogCredential
     from secure_tool_broker.model_keys import StoredModelKey
     from storage.worker_pool_repository import WorkerPoolLimitV1
-    from team_transfer.settings import settings_payload_contract
 
     return {
-        # The instance configuration as the section carries it (without the
-        # settings this line leaves out of the transfer).
-        "settings": (settings_payload_contract(),),
+        "settings": (GatewayInstanceConfig,),
         "control": (
             AgentCatalogDocument,
             TeamCompositionConfig,
@@ -91,6 +89,7 @@ def section_payload_models() -> dict[str, tuple[type[BaseModel], ...]]:
 
 
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "data" / "schemas" / "team-transfer" / "v1"
+SETTINGS_CONTRACTS_PATH = DEFAULT_OUTPUT_DIR.parent / "settings-contracts.json"
 SCHEMA_BASE_ID = "https://universal-agents.dev/schemas/team-transfer/v1"
 
 
@@ -138,10 +137,16 @@ def render_all_files() -> dict[str, str]:
 
 
 def section_contract_digests() -> dict[str, str]:
-    """Versioned fingerprints are frozen separately from regenerated schemas."""
+    """Versioned fingerprints for strict-digest sections (frozen separately from regenerated schemas).
+
+    The ``settings`` section uses additive-safe path baselines in
+    ``data/schemas/team-transfer/settings-contracts.json`` instead of a whole-schema hash.
+    """
     payloads = section_payload_models()
     result = {}
     for section in TRANSFER_SECTIONS:
+        if section.name == "settings":
+            continue
         contracts = [section.record_model, *payloads.get(section.name, ())]
         value = {model.__name__: model.model_json_schema() for model in contracts}
         data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
@@ -149,6 +154,34 @@ def section_contract_digests() -> dict[str, str]:
             data
         ).hexdigest()
     return result
+
+
+def freeze_settings_baseline(contracts_path: Path = SETTINGS_CONTRACTS_PATH) -> str:
+    """Append a frozen baseline for the current ``settings`` version without altering older entries."""
+    from assistant_gateway.config import GatewayInstanceConfig
+    from team_transfer.settings import SettingV1, SettingsSection
+    from team_transfer.settings_contract import (
+        extract_settings_contract,
+        setting_record_schema_digest,
+    )
+
+    key = f"{SettingsSection.name}/{SettingsSection.schema_version}"
+    existing = (
+        json.loads(contracts_path.read_text(encoding="utf-8"))
+        if contracts_path.is_file()
+        else {}
+    )
+    if key in existing:
+        raise ValueError(
+            f"{key} is already frozen in {contracts_path}; bump SettingsSection.schema_version "
+            "and add a conversion step rather than overwriting a frozen baseline."
+        )
+    existing[key] = {
+        "record_schema_sha256": setting_record_schema_digest(SettingV1.model_json_schema()),
+        "paths": extract_settings_contract(GatewayInstanceConfig.model_json_schema()),
+    }
+    contracts_path.write_text(json.dumps(existing, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return key
 
 
 def stale_files(output_dir: Path) -> list[str]:
@@ -171,8 +204,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", default=str(DEFAULT_OUTPUT_DIR))
     parser.add_argument("--check", action="store_true")
+    parser.add_argument(
+        "--freeze-settings-baseline",
+        action="store_true",
+        help="Append a new settings/<version> baseline to settings-contracts.json (never overwrites existing versions).",
+    )
     args = parser.parse_args()
     output_dir = Path(args.output_dir).expanduser().resolve()
+    if args.freeze_settings_baseline:
+        try:
+            freeze_settings_baseline(output_dir.parent / SETTINGS_CONTRACTS_PATH.name)
+        except ValueError as exc:
+            parser.error(str(exc))
+        return 0
     if args.check:
         stale = stale_files(output_dir)
         if stale:

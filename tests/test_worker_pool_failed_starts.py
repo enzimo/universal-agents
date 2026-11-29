@@ -355,13 +355,32 @@ def test_the_hung_cutoff_follows_a_lease_longer_than_the_margin() -> None:
 
 
 def test_the_wait_doubles_with_each_failure_in_a_row_up_to_the_maximum() -> None:
-    waits = [start_retry_seconds(n) for n in range(0, 9)]
+    defaults = WorkerPoolsConfig()
+    waits = [
+        start_retry_seconds(
+            n,
+            initial_seconds=defaults.start_failure_backoff_seconds,
+            max_seconds=defaults.start_failure_max_backoff_seconds,
+        )
+        for n in range(0, 9)
+    ]
     assert waits == [0.0, 10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 600.0, 600.0]
-    assert start_retry_seconds(10_000) == 600.0
+    assert (
+        start_retry_seconds(
+            10_000,
+            initial_seconds=defaults.start_failure_backoff_seconds,
+            max_seconds=defaults.start_failure_max_backoff_seconds,
+        )
+        == 600.0
+    )
     # 11 tries in the first hour instead of the hourly limit of 60.
     elapsed, tries = 0.0, 1
     while True:
-        elapsed += start_retry_seconds(tries)
+        elapsed += start_retry_seconds(
+            tries,
+            initial_seconds=defaults.start_failure_backoff_seconds,
+            max_seconds=defaults.start_failure_max_backoff_seconds,
+        )
         if elapsed > 3600:
             break
         tries += 1
@@ -407,7 +426,7 @@ def _observed(launches, **overrides) -> PoolObservation:
     values = dict(
         failed_starts_in_row=history.failures_in_row,
         last_start_failure=history.last_failure_reason,
-        start_retry_in_seconds=start_retry_in(history, NOW),
+        start_retry_in_seconds=start_retry_in(history, NOW, settings=WorkerPoolsConfig()),
         start_recovered=history.recovered,
         starts_in_progress=history.starts_in_progress,
         uncounted_start_ends=history.uncounted_ends,
@@ -1474,7 +1493,7 @@ async def test_a_schedules_own_short_startup_timeout_does_not_count_against_the_
     assert history.failures_in_row == 0
     observation = _observation(agent_type="Worker", waiting=3, oldest_wait_seconds=60.0,
                                failed_starts_in_row=history.failures_in_row,
-                               start_retry_in_seconds=start_retry_in(history, now))
+                               start_retry_in_seconds=start_retry_in(history, now, settings=WorkerPoolsConfig()))
     assert decide(observation, team_active=0, team_limit_value=32, settings=WorkerPoolsConfig()).starts == 1
 
 

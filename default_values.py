@@ -622,6 +622,8 @@ class AgentDefaultValues:
             "max_launches_per_type_per_hour": 60,
             "scale_up_wait_seconds": 20.0,
             "max_starts_per_pass": 4,
+            "start_failure_backoff_seconds": 10.0,
+            "start_failure_max_backoff_seconds": 600.0,
             "capacity_warning_ratio": 0.95,
             "review_repeat_after_minutes": 30.0,
             "recurring_incident_count": 3,
