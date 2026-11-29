@@ -14,11 +14,13 @@ from typing import Protocol
 
 from assistant_gateway.application.access_reviews import (
     CLOSED_TEXT,
+    REFUSED_STATUS,
     DECIDED_WORDS,
     NOT_LINKED_TEXT,
     AccessReviewDecisionRequestV1,
     AccessReviewDecisionResultV1,
     AccessReviewOutcome,
+    refused_when_applied_chat_text,
 )
 from assistant_gateway.application.request_context import (
     GatewayRequestContextService,
@@ -34,6 +36,9 @@ class AccessReviewDecider(Protocol):
 
     async def request_status(self, request_id: str) -> str | None:
         """The request's current status, or None when there is no such request."""
+
+    async def request_apply_error(self, request_id: str) -> str | None:
+        """Why an approved request was refused when applied, or None."""
 
 
 class GatewayAccessReviewControls:
@@ -81,6 +86,13 @@ class GatewayAccessReviewControls:
             status,
             request.channel_name,
         )
+        if status == REFUSED_STATUS:
+            # The press decided the request, but applying it was refused: say
+            # why, and close the buttons (asking again makes a new request).
+            reason = await self._decider.request_apply_error(request.request_id)
+            return AccessReviewDecisionResultV1(
+                outcome=AccessReviewOutcome.DECIDED, text=refused_when_applied_chat_text(name, reason)
+            )
         words = DECIDED_WORDS.get(request.choice, "Decided")
         return AccessReviewDecisionResultV1(outcome=AccessReviewOutcome.DECIDED, text=f"{words} by {name}.")
 

@@ -69,6 +69,7 @@ from access_control.proposals import (
     with_tool_change_baselines,
     with_tool_removal_baselines,
 )
+from access_control.requests import refused_when_applied_text
 from access_control.stale_blocks import active_operation_blocks_for_tool
 from access_control.tool_change_diffs import tool_change_rows
 from access_control.tool_removals import (
@@ -173,38 +174,52 @@ def _link_states(store: AccessRepository | None, request: AccessRequestV1) -> li
     return states
 
 
+def _applied_result(request: AccessRequestV1, store: AccessRepository | None) -> dict[str, Any]:
+    """The result of a proposal trusted code applied, with the state of its account links."""
+
+    applied: dict[str, Any] = {
+        "status": "applied",
+        "proposal_id": request.change.change_id if request.change else None,
+        "grant_ids": list(request.grant_ids),
+        "kept_for_later_tasks": list(request.kept_item_ids),
+        "note": request.decision_note or None,
+        "message": (
+            "Applied. Tool catalog additions, changes, and removals are active now; an installed MCP server's tools appear "
+            "on the next model call of each agent that may use it, for the work of the person it serves."
+        ),
+    }
+    links = _link_states(store, request)
+    if links:
+        applied["account_links"] = links
+        applied["message"] += (
+            " account_links says which credentials were linked in the approver's forms. For an account that is "
+            "not linked, call set_up_tools for it (it opens the person's account link form), or tell them an "
+            "administrator can link the team's account with /link <tool_id> team. For a team gate credential "
+            "that is not linked, an administrator can link it with /link <tool_id> gate."
+        )
+    return applied
+
+
 def _result(request: AccessRequestV1, store: AccessRepository | None = None) -> dict[str, Any]:
     if request.status is AccessRequestStatus.GRANTED and request.applied_at_utc is not None:
-        applied: dict[str, Any] = {
-            "status": "applied",
-            "proposal_id": request.change.change_id if request.change else None,
-            "grant_ids": list(request.grant_ids),
-            "kept_for_later_tasks": list(request.kept_item_ids),
-            "note": request.decision_note or None,
-            "message": (
-                "Applied. Tool catalog additions, changes, and removals are active now; an installed MCP server's tools appear "
-                "on the next model call of each agent that may use it, for the work of the person it serves."
-            ),
-        }
-        links = _link_states(store, request)
-        if links:
-            applied["account_links"] = links
-            applied["message"] += (
-                " account_links says which credentials were linked in the approver's forms. For an account that is "
-                "not linked, call set_up_tools for it (it opens the person's account link form), or tell them an "
-                "administrator can link the team's account with /link <tool_id> team. For a team gate credential "
-                "that is not linked, an administrator can link it with /link <tool_id> gate."
-            )
-        return applied
+        return _applied_result(request, store)
     if request.status is AccessRequestStatus.DENIED:
         message = "The proposal was denied. Do not propose it again unchanged; tell the person what will not happen."
+    elif request.status is AccessRequestStatus.REFUSED:
+        message = (
+            f"{refused_when_applied_text(request)} Nothing in the proposal was applied. Correct it and propose it "
+            "again if it is still needed."
+        )
     elif request.status is AccessRequestStatus.WITHDRAWN:
         message = "The proposal was withdrawn because its task ended."
     elif request.status is AccessRequestStatus.GRANTED:
         message = f"Approved but not applied: {request.apply_error or 'the gateway could not apply it'}."
     else:
         message = "Still waiting for an administrator to decide. Do not propose it again."
-    return {"status": request.status.value, "request_id": request.request_id, "message": message}
+    result: dict[str, Any] = {"status": request.status.value, "request_id": request.request_id, "message": message}
+    if request.status is AccessRequestStatus.REFUSED:
+        result["reason"] = request.apply_error or None
+    return result
 
 
 def _mcp_store(agent: Any) -> Any:
@@ -749,6 +764,9 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
         ),
         grants_for_tool=lambda tool_id: active_grants_for_tool_in_store(
             service.store, service.team_id, tool_id, now=service.clock()
+        ),
+        can_read_folder=lambda folder_id: service.can_read_folder(
+            agent=principal, person=person, folder_id=folder_id, task_id=principal.work_id
         ),
     ).compile(proposal, person=person, task_id=principal.work_id)
     change_id = new_id("proposal")

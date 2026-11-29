@@ -5,7 +5,7 @@ import vm from "node:vm";
 import {
   ACCESS_REMOVED_LABEL, FOLLOW_UP_AFTER_LATEST, FOLLOW_UP_AFTER_REVIEW, FOLLOW_UP_EXPIRY_GRACE_MS,
   FOLLOW_UP_PAGES_BELOW, FOLLOW_UP_PAGES_IN_CONVERSATION, FOLLOW_UP_SETTLING_TEXT, LACKS_ACCESS_NOTE,
-  NEEDS_DECISION, SHOW_CONVERSATION_LABEL, WAITING_FOR_APPROVER, INBOX_COUNTS_PATH, NOTICES_READ_PATH,
+  NEEDS_DECISION, REFUSED_WHEN_APPLIED_LABEL, SHOW_CONVERSATION_LABEL, WAITING_FOR_APPROVER, INBOX_COUNTS_PATH, NOTICES_READ_PATH,
   activeFollowUpLinks, createAccessInbox, createFollowUpPageWatcher, createFollowUpWatcher, createInboxCounts,
   decidableReviewCount, decisionOutcome, emptyNoticesText, followUpCardParts, followUpLinks, followUpOutcomes,
   handOffFollowUpLinks,
@@ -257,6 +257,14 @@ test("decision outcomes follow the saved status and the chosen approval", () => 
   assert.equal(decisionOutcome("deny", { status: "denied" }).label, "Denied");
   assert.equal(decisionOutcome("approve", { status: "withdrawn" }).label, "Withdrawn");
   assert.equal(decisionOutcome("approve", undefined).label, "Decision saved");
+  // Approved, then refused when applied: the server's reason is shown, and nothing was given.
+  const refused = decisionOutcome("approve", {
+    status: "refused", apply_error: "Folder grants only open folders: 'data/reports/q1.csv' is a file.",
+  });
+  assert.equal(refused.label, REFUSED_WHEN_APPLIED_LABEL);
+  assert.equal(refused.tone, "denied");
+  assert.match(refused.explanation, /no access was given\. Folder grants only open folders: 'data\/reports\/q1\.csv' is a file\. The agent/);
+  assert.doesNotMatch(decisionOutcome("approve", { status: "refused" }).explanation, /\.\./);
 });
 
 test("notice rows show unread state in words, a readable time, and the right actions", () => {

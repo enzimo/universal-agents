@@ -452,3 +452,98 @@ def test_a_folder_request_is_shown_off_the_steps_without_an_error(lead) -> None:
     [event] = [event for event in events if event.code == "folder_request_not_on_step"]
     assert event.kind == "progress"
     assert not any(event.code == "request_not_on_step" for event in events)
+
+
+def _refuse_when_applied(agent, request_id: str, reason: str):
+    """Close a waiting request as an apply-time refusal does (``AccessRequests._close_refused``)."""
+
+    from access_control.requests import Decided
+
+    people = people_side(agent)
+    decided = Decided(reviewer=OWNER, choice=AccessReviewChoice.APPROVE, note="", at=people.service.clock())
+    return people._close_refused(request_id, decided, reason)
+
+
+def test_a_request_refused_when_applied_leaves_its_step_open_for_a_corrected_request(lead) -> None:
+    """F9 / C07: approved then refused when applied is not a denial; the agent may ask again."""
+
+    from access_control.requests import REFUSED_WHEN_APPLIED
+
+    flow = publish(lead)
+    progress(lead, flow["workflow_id"], "account", "complete", "Linked")
+    progress(lead, flow["workflow_id"], "specialist", "running")
+    first = ask_change(lead, SPECIALISTS, "first")
+    reason = "Folder grants only open folders: 'data/reports/q1.csv' is a file."
+    refused = _refuse_when_applied(lead, first.request_id, reason)
+    assert refused.status is AccessRequestStatus.REFUSED
+
+    view = run_tool(lead, tools.get_access_workflow, flow["workflow_id"])
+    [step] = [item for item in view["steps_now"] if item["step_id"] == "specialist"]
+    assert step["requests"][0]["outcome"] == "apply_failed"
+    assert step["requests"][0]["status"] == "refused" and step["requests"][0]["apply_error"] == reason
+    assert step["status"] == "A request needs attention; check each request's outcome"
+
+    # Not a denial: the step stays open, and a corrected request is accepted and linked.
+    second = ask_change(lead, SPECIALISTS, "second")
+    record = workflow(lead, flow["workflow_id"])
+    assert not record.step("specialist").blocked_by_person
+    assert record.step("specialist").request_ids == (first.request_id, second.request_id)
+
+    # The batch tool's answer for the refused request says why, without failing.
+    store = access_runtime.runtime_requests(lead).service.store
+    entry = tools._batch_result(workflow_service_for(lead), record, store, {"request_id": first.request_id})
+    assert entry["status"] == "refused" and entry["message"].startswith(f"{REFUSED_WHEN_APPLIED}: {reason}")
+    assert not workflow(lead, flow["workflow_id"]).step("specialist").blocked_by_person
+
+    # While the corrected request waits, the refused one still holds the step open.
+    held = progress(lead, flow["workflow_id"], "specialist", "complete", "Created and checked")
+    assert f"Request {first.request_id} is apply_failed" in held["reason"]
+
+    # F3: once the corrected request is approved and applied, the refused one (which granted
+    # nothing) no longer holds the step open, and the page says so while still listing it.
+    people_side(lead).decide(second.request_id, OWNER, AccessReviewChoice.APPROVE)
+    store.claim_change(second.request_id, at=second.created_at_utc)
+    done = progress(lead, flow["workflow_id"], "specialist", "complete", "Created and checked")
+    assert [step["state"] for step in done["steps"] if step["step_id"] == "specialist"] == ["complete"]
+    view = run_tool(lead, tools.get_access_workflow, flow["workflow_id"])
+    [step] = [item for item in view["steps_now"] if item["step_id"] == "specialist"]
+    assert [item["outcome"] for item in step["requests"]] == ["apply_failed", "applied"]
+    assert step["requests"][0]["apply_error"] == reason
+    assert step["status"] != "A request needs attention; check each request's outcome"
+
+
+def test_a_refused_request_still_holds_its_step_open_when_an_earlier_request_succeeded(lead) -> None:
+    """F3: only a request made after the refused one replaces it."""
+
+    flow = publish(lead)
+    progress(lead, flow["workflow_id"], "account", "complete", "Linked")
+    progress(lead, flow["workflow_id"], "specialist", "running")
+    first = ask_change(lead, SPECIALISTS, "first")
+    people_side(lead).decide(first.request_id, OWNER, AccessReviewChoice.APPROVE)
+    store = access_runtime.runtime_requests(lead).service.store
+    store.claim_change(first.request_id, at=first.created_at_utc)
+    second = ask_change(lead, SPECIALISTS, "second")
+    _refuse_when_applied(lead, second.request_id, "Folder grants only open folders: 'x' is a file.")
+
+    held = progress(lead, flow["workflow_id"], "specialist", "complete", "Created and checked")
+    assert f"Request {second.request_id} is apply_failed" in held["reason"]
+
+
+def test_a_folder_request_refused_when_applied_shows_its_reason_off_the_steps(lead) -> None:
+    flow = publish(lead)
+    requests = access_runtime.runtime_requests(lead)
+    person, task_id = access_runtime.task_person(lead, access_runtime.runtime_access(lead))
+    request = requests.submit(
+        requester=access_runtime.agent_principal(lead),
+        person=person,
+        target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports/q1.csv"),
+        level=AccessLevel.READ,
+        reason="The report data",
+        task_id=task_id,
+    ).request
+    reason = "Folder grants only open folders: 'data/reports/q1.csv' is a file."
+    _refuse_when_applied(lead, request.request_id, reason)
+
+    view = run_tool(lead, tools.get_access_workflow, flow["workflow_id"])
+    [item] = [entry for entry in view["requests_not_on_a_step"] if entry["request_id"] == request.request_id]
+    assert item["outcome"] == "apply_failed" and item["apply_error"] == reason

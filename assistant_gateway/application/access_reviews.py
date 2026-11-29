@@ -67,11 +67,24 @@ DECIDED_WORDS = {
     AccessReviewChoice.APPROVE_ALL.value: "Approved as proposed",
     AccessReviewChoice.DENY.value: "Denied",
 }
+# The status of a request a person approved that was refused when applied.
+REFUSED_STATUS = AccessRequestStatus.REFUSED.value
 CLOSED_TEXT = {
     AccessRequestStatus.GRANTED.value: "This request was already approved.",
     AccessRequestStatus.DENIED.value: "This request was already denied.",
+    AccessRequestStatus.REFUSED.value: "This request was approved, but it could not be applied, so nothing was given.",
     AccessRequestStatus.WITHDRAWN.value: "This request is no longer waiting: its task ended.",
 }
+
+
+def refused_when_applied_chat_text(name: str, reason: str | None) -> str:
+    """The chat line after a press approved a request that was then refused when applied."""
+
+    because = (reason or "").strip().rstrip(".")
+    detail = f": {because}." if because else "."
+    return f"Approved by {name}, but it could not be applied, so nothing was given{detail}"[:2000]
+
+
 NOT_LINKED_TEXT = (
     "This chat account is not linked to a gateway user, so it cannot decide requests. "
     "Link it with /user code and /user link, or decide in the Inbox."
@@ -145,10 +158,12 @@ __all__ = [
     "CLOSED_TEXT",
     "DECIDED_WORDS",
     "NOT_LINKED_TEXT",
+    "REFUSED_STATUS",
     "WEB_CHANGE_CHOICE_LABELS",
     "WEB_PROPOSAL_CHOICE_LABELS",
     "WEB_REVIEW_CHOICE_LABELS",
     "decode_review_control",
     "encode_review_control",
+    "refused_when_applied_chat_text",
     "review_choice_label",
 ]

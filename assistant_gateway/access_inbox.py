@@ -714,6 +714,8 @@ class GatewayAccessInbox:
             "decision": request.decision.value if request.decision is not None else None,
             "decided_by_name": self._decided_by_name(request),
             "decided_at_utc": request.decided_at_utc.isoformat() if request.decided_at_utc else None,
+            # Why an approved request was refused when applied (status "refused").
+            "apply_error": request.apply_error or None,
             "can_decide": can_decide,
             "choices": [{"choice": c.value, "label": labels[c.value]} for c in choices] if can_decide else [],
             "follow_up_links": follow_ups.links,
@@ -1031,6 +1033,17 @@ class GatewayAccessInbox:
             if request is None or request.team_id != self._settings.team_id:
                 return None
             return request.status.value
+
+        return await asyncio.to_thread(read)
+
+    async def request_apply_error(self, request_id: str) -> str | None:
+        """Why an approved request was refused when applied, or None (no such request, or none recorded)."""
+
+        def read() -> str | None:
+            request = self.requests().service.store.get_request(request_id)
+            if request is None or request.team_id != self._settings.team_id:
+                return None
+            return request.apply_error or None
 
         return await asyncio.to_thread(read)
 

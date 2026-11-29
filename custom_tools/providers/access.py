@@ -35,7 +35,7 @@ from strands.types.tools import ToolContext
 from access_control.decisions import HandDownRefused
 from access_control.folders import FolderIdError, grantable_folder_id
 from access_control.identity import IdentityRejected
-from access_control.requests import LEVEL_WORDS, AccessRequests
+from access_control.requests import LEVEL_WORDS, AccessRequests, refused_when_applied_text
 from access_control.standard_grants import is_standard_grant
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
@@ -211,17 +211,27 @@ def _held_level(
     return None
 
 
+def _granted_message(request: AccessRequestV1, words: str, name: str) -> str:
+    choice = request.decision.value if request.decision is not None else None
+    if choice == "approve_read":
+        return f"Approved for reading only: read access to {name}."
+    if choice == "approve_task":
+        return f"Approved for this task only: {words} access to {name}."
+    return f"Access granted: {words} access to {name}. Retry the call you needed it for."
+
+
 def _request_result(request: AccessRequestV1, requests: AccessRequests) -> str:
     name = requests.target_name(request.target)
     words = LEVEL_WORDS[request.level]
     if request.status is AccessRequestStatus.GRANTED:
-        message = f"Access granted: {words} access to {name}. Retry the call you needed it for."
-        if request.decision is not None and request.decision.value == "approve_read":
-            message = f"Approved for reading only: read access to {name}."
-        elif request.decision is not None and request.decision.value == "approve_task":
-            message = f"Approved for this task only: {words} access to {name}."
+        message = _granted_message(request, words, name)
     elif request.status is AccessRequestStatus.DENIED:
         message = f"Denied: {words} access to {name}. Do not retry; find another way or tell the person."
+    elif request.status is AccessRequestStatus.REFUSED:
+        message = (
+            f"{refused_when_applied_text(request)} Nothing was granted. If you still need it, ask again with "
+            "the corrected folder."
+        )
     elif request.status is AccessRequestStatus.WITHDRAWN:
         message = "The request was withdrawn."
     else:
@@ -232,6 +242,7 @@ def _request_result(request: AccessRequestV1, requests: AccessRequests) -> str:
             "request_id": request.request_id,
             "decision": request.decision.value if request.decision else None,
             "note": request.decision_note or None,
+            "reason": request.apply_error or None,
             "grant_ids": list(request.grant_ids),
             "message": message,
         }

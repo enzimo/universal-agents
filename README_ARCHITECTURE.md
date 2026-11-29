@@ -2898,14 +2898,45 @@ and `ProposalApplier`), naming the containing folder to grant instead (or
 `_prepare_hand_down`, `approve_pending`, `GatewayAccessCommands.grant`, and
 `assistant_cli._access_grant` run disk checks only after authority checks pass,
 and `AccessRequests.submit` refuses `users/…` targets and agent/person blocks
-before any disk check. However, because `request_access` (`AccessRequests.submit`)
-and `propose_access_change` (`ProposalCompiler.compile`) check already-registered
-data folders when asked, an unblocked requester without read access to a
-registered data folder can still learn both the on-disk spelling of an existing
-path (up to its first mismatched component) and whether a path there is an
-existing file (refused immediately) versus missing (waits for review); newly
-proposed data folders are skipped until `ProposalApplier` runs after
-administrator approval.
+before any disk check. `request_access` (`AccessRequests.submit`) and
+`propose_access_change` (`ProposalCompiler.compile`, through its
+`can_read_folder` callback) then run the file-path refusal and the
+exact-spelling check at request time only when the requester can already read
+the folder holding the named path (`access_control.folders.parent_folder_for_read_check`,
+decided by `AccessService.can_read_folder`: the same agent-side and person-side
+Cedar decision as a folder read, including what the team lead may hand on for
+the task, with no decision record and no one-time use consumed; like the real
+read, it checks only that hand-on's own folder on disk, so a folder that has
+become a file is not readable here either). Otherwise no reply depends on the
+disk: the request is stored unchanged and goes to review the same way whether
+or not the path exists. A worker that cannot read the folder holding the path
+gets from the team lead only a hand-down that waits for approval (checked when
+it is approved); one that would be active at once is not made, because it
+would need the disk check, so the request goes to a person instead
+(`HandDownDiskCheck` `"pending_only"`). Automatic hand-down of folder and file
+access is therefore limited to workers that can already read the folder
+holding the path (tools are unaffected). Newly proposed data folders are not
+checked until `ProposalApplier` runs after administrator approval.
+Rationale: the request-time checks only save a review round trip, and checking
+paths the requester cannot read gave it an existence and spelling oracle (PR
+#228 review, CRIT-1/F10). Because more defects now reach the apply step, a
+confirmed target defect found there (`FolderTargetRefused`: a file path, a
+misspelling or a malformed id; `ProposalFolderTargetRefused` from the compiler)
+closes the request as `AccessRequestStatus.REFUSED` with the reason in
+`apply_error` and nothing stored (the applier rolls back first, then
+`AccessRequests._close_refused` records the outcome in a second transaction that
+closes the request only while it still waits, keeping the `grant_ids` of a
+hand-down that waited for the approval, which closing denies), logs
+`event=access_request_closed_refused` (a refusal that leaves the request waiting
+logs `access_decision_folder_target_refused`), and the usual ids-only
+`AccessRequestResolvedV1` resumes the waiting task, which reads the reason from
+the store (`decision_response`, also in the batch restart directive). A target
+that cannot be checked right now (`PathSpellingUnverifiableError`, including a
+data folder root that cannot be opened) keeps the request waiting so a later
+approval can apply it. The Inbox shows a refused approval as **Approved, not
+applied** with the reason, chat buttons close with it, and workflows show it as
+`apply_failed`: it holds its step open until a request made after it in the
+same step succeeds (it granted nothing, so the corrected request replaces it).
 Misspelled existing targets are refused with the disk's exact spelling up to the
 first mismatched component at every grant, block, restriction, request, proposal,
 and share creation site. `AccessService._prepare_hand_down` refuses to hand on a folder when the

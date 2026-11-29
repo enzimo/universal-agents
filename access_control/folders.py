@@ -118,6 +118,16 @@ class PathSpellingUnverifiableError(PathSpellingError):
         )
 
 
+class FolderTargetUnverifiableError(PathSpellingUnverifiableError):
+    """A grant target could not be opened to check whether it is a folder.
+
+    Raised for a data folder root or path the process cannot open (permission
+    denied, a network mount that is down). The check did not run, so callers
+    treat it like any unverifiable spelling check: the request keeps waiting
+    instead of being refused as a confirmed defect.
+    """
+
+
 class FolderGrantOnFileError(FolderIdError):
     """A folder grant targeted an existing file or non-directory."""
 
@@ -191,6 +201,19 @@ def folder_chain(target_id: str) -> list[str]:
     parts = normalize_folder_id(target_id).split("/")
     stop = root_length(parts)
     return ["/".join(parts[:end]) for end in range(len(parts), stop - 1, -1)]
+
+
+def parent_folder_for_read_check(target_id: str) -> str:
+    """The folder whose READ access governs whether request-time disk checks may run for ``target_id``.
+
+    Returns the containing parent folder for a path below a root (for example,
+    ``data/reports/q1.csv`` -> ``data/reports`` and ``team/Finance`` -> ``team``),
+    or the root itself when ``target_id`` already names a root (for example,
+    ``data/reports`` -> ``data/reports``).
+    """
+
+    chain = folder_chain(target_id)
+    return chain[1] if len(chain) > 1 else chain[0]
 
 
 def covers(parent_id: str, child_id: str) -> bool:
@@ -821,13 +844,33 @@ def _parent_folder_id(canonical: str) -> str | None:
 
 
 def _unsafe_path_refusal(canonical: str, exc: safe_open.UnsafePath) -> str | None:
+    """The confirmed-defect refusal for ``exc``, None for a missing root, or raise when unverifiable.
+
+    Only a path inside a file and a link are confirmed defects. Anything else
+    (permission denied, an I/O error, a mount that is down) means the check
+    could not run, so it raises ``FolderTargetUnverifiableError`` rather than
+    returning a refusal that would close an approved request for good.
+    """
+
     if exc.reason == safe_open.REASON_ROOT_UNAVAILABLE and isinstance(exc.__cause__, FileNotFoundError):
         return None
     if exc.reason == safe_open.REASON_NOT_DIRECTORY:
         return f"Folder grants only open folders, not a path inside a file: '{canonical}'."
     if exc.reason == safe_open.REASON_LINK:
         return f"Folder grants only open real folders, not symbolic links: '{canonical}'."
-    return f"Folder grants only open accessible folders: '{canonical}' could not be checked."
+    err_no = exc.__cause__.errno if isinstance(exc.__cause__, OSError) else None
+    logger.warning(
+        "Could not open a folder grant target to check it is a folder. "
+        "event=folder_target_unverifiable target=%s reason=%s errno=%s",
+        canonical,
+        exc.reason,
+        err_no,
+    )
+    raise FolderTargetUnverifiableError(
+        f"Folder grants only open accessible folders: '{canonical}' could not be checked.",
+        typed=canonical,
+        errno_value=err_no,
+    ) from exc
 
 
 def _non_directory_refusal(canonical: str, mode: int) -> str:
@@ -853,7 +896,8 @@ def folder_grant_file_refusal(roots: FolderRoots, folder_id: str) -> str | None:
     silently do nothing because file tools check ``File::<path>``. Returns a
     plain-language message naming the folder to grant instead (or, for a file
     in a person's folder, that its owner shares it). Missing paths and real
-    directories return None.
+    directories return None. Raises ``FolderTargetUnverifiableError`` when the
+    path cannot be opened to check it.
     """
 
     canonical = normalize_folder_id(folder_id)
@@ -986,7 +1030,10 @@ def _inspect_stored_folder_grant(
     except PathSpellingError as exc:
         return FolderTargetProblem(grant=grant, problem="spelling", detail=str(exc), disk_spelling=exc.disk)
     if grant.kind is GrantKind.ACCESS and grant.target.kind is TargetKind.FOLDER:
-        refusal = folder_grant_file_refusal(roots, canonical)
+        try:
+            refusal = folder_grant_file_refusal(roots, canonical)
+        except FolderTargetUnverifiableError as exc:
+            return FolderTargetProblem(grant=grant, problem="unverifiable", detail=str(exc))
         if refusal is not None:
             suggested = None if is_person_folder(canonical) else _parent_folder_id(canonical)
             return FolderTargetProblem(
@@ -1280,6 +1327,7 @@ __all__ = [
     "FOLDER_ROOT_USERS",
     "FOLDER_TARGET_PROBLEM_NOTICE_PREFIX",
     "FolderGrantOnFileError",
+    "FolderTargetUnverifiableError",
     "FolderIdError",
     "FolderRoots",
     "FolderTargetProblem",
@@ -1303,6 +1351,7 @@ __all__ = [
     "grantable_folder_id",
     "is_person_folder",
     "normalize_folder_id",
+    "parent_folder_for_read_check",
     "paths_inside",
     "person_folder_id",
     "report_folder_target_problems",

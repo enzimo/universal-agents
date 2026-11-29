@@ -12,7 +12,9 @@ asking the requester (``ACCESS_REQUEST_INTERRUPT_KIND``). This module:
   turn) the task resumes from a directive that states the decision;
 - waits for **every** request of a batch: a workflow's batch of approvals
   pauses once for several requests (``ACCESS_REQUEST_IDS_KEY``), and the task
-  resumes only after the last of them is decided;
+  resumes only after the last of them is decided (after a restart, its
+  directive lists each request's decision and, when refused when applied,
+  the reason);
 - **finds decisions whose notice never arrived** (``resume_decided_access_waits``,
   on the agent's scheduler pass): an agent's id is new after every restart, and
   a restarted agent of the same type takes over its predecessor's waiting tasks
@@ -42,6 +44,7 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any
 
+from access_control.requests import refused_when_applied_text
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
@@ -65,13 +68,21 @@ ACCESS_DECISION_RESPONSE_KIND = "access_request_decision"
 
 
 def decision_response(request: AccessRequestV1) -> dict[str, Any]:
-    """The interrupt answer: a wake-up signal; the tool re-reads the store."""
+    """The interrupt answer: a wake-up signal; the tool re-reads the store.
 
-    return {
+    A request refused when applied also carries its reason, so a task resumed
+    from a directive after a restart (no tool call to re-read the store)
+    learns why nothing was granted.
+    """
+
+    response: dict[str, Any] = {
         "kind": ACCESS_DECISION_RESPONSE_KIND,
         "access_request_id": request.request_id,
         "status": request.status.value,
     }
+    if request.status is AccessRequestStatus.REFUSED:
+        response["reason"] = refused_when_applied_text(request)
+    return response
 
 
 def _matching_interrupt(agent: Any, task_id: str, request_id: str) -> Any | None:
@@ -96,6 +107,33 @@ def _still_waiting(agent: Any, request_ids: list[str]) -> list[str]:
         if request is not None and request.status is AccessRequestStatus.WAITING:
             waiting.append(request_id)
     return waiting
+
+
+def _batch_decisions(agent: Any, request_ids: list[str]) -> list[dict[str, Any]]:
+    """Each decided request of one pause as the agent sees it (status, and the reason when refused).
+
+    A task resumed after a restart has no tool call to re-read the store, so
+    the directive carries each request's own outcome; without it a request
+    refused when applied looks like any other and the agent asks again for
+    the same target. A request missing from the store is reported as such.
+    """
+
+    from custom_agents.access_runtime import runtime_requests
+
+    store = runtime_requests(agent).service.store
+    decisions: list[dict[str, Any]] = []
+    for request_id in request_ids:
+        request = store.get_request(request_id)
+        if request is None:
+            logger.warning(
+                "A request of a paused batch is missing from the access store. "
+                "event=access_batch_request_missing request_id=%s",
+                request_id,
+            )
+            decisions.append({"kind": ACCESS_DECISION_RESPONSE_KIND, "access_request_id": request_id, "status": "unknown"})
+            continue
+        decisions.append(decision_response(request))
+    return decisions
 
 
 async def _batch_still_waiting(agent: Any, request: AccessRequestV1, request_ids: list[str]) -> bool:
@@ -208,10 +246,12 @@ async def _resume_without_live_turn(agent: Any, request: AccessRequestV1) -> Non
     if await _batch_still_waiting(agent, request, waited):
         return
     if len(waited) > 1:
+        decisions = await run(partial(_batch_decisions, agent, waited))
         directive = (
             "The access requests this task paused for were decided while it was paused. Continue the task; "
-            "for each staged change call apply_change with its change_id (it finds its approved request), and do "
-            "not ask again for anything denied. Requests: " + json.dumps(waited)
+            "for each granted staged change call apply_change with its change_id (it finds its approved request). "
+            "Do not ask again for anything denied; ask again for a request refused when applied only with the "
+            "corrected target its reason names. Decisions: " + json.dumps(decisions, sort_keys=True)
         )
     else:
         directive = (

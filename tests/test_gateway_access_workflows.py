@@ -335,3 +335,41 @@ async def test_workflow_routes_need_sign_in_and_csrf_and_serve_their_assets(tmp_
             assert "credential_actions" not in await logs.json()
     finally:
         await gateway.close()
+
+
+def test_an_approval_refused_when_applied_is_saved_with_its_reason_and_keeps_the_step_open(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F9 / C07: the page saves the approval, shows why applying was refused, and the agent may ask again.
+
+    The folder check is made to refuse here; the real file-path and spelling
+    refusals are covered in tests/test_access_request_apply_refusal.py.
+    """
+
+    from access_control.decisions import FolderTargetRefused
+
+    reason = "Folder grants only open folders: 'data/reports/q1.csv' is a file."
+
+    def _refuse(self: AccessService, target: TargetRefV1, *, for_block: bool = False) -> None:
+        raise FolderTargetRefused(reason)
+
+    monkeypatch.setattr(AccessService, "check_folder_target", _refuse)
+    result = decide(harness, (harness.worker_request.request_id, "approve"))
+
+    assert result["all_saved"] is True
+    [saved] = result["results"]
+    assert saved["saved"] is True
+    assert saved["review"]["status"] == "refused" and saved["review"]["apply_error"] == reason
+    told = [envelope.msg_content.request_id for _route, envelope in harness.manager.published
+            if isinstance(envelope.msg_content, AccessRequestResolvedV1)]
+    assert told == [harness.worker_request.request_id]
+    research = step(read(harness), "research")
+    assert research["blocked_by_person"] is False
+    assert research["requests"][0]["outcome"] == "apply_failed"
+    assert research["requests"][0]["apply_error"] == reason
+    # Not a denial: a corrected request for the step is accepted.
+    again = harness.agents.submit(
+        requester=WORKER, person=OWNER, target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+        level=AccessLevel.READ, reason="Ask again", task_id="task-worker",
+    ).request
+    assert again is not None and again.status.value == "waiting"
