@@ -1674,6 +1674,9 @@ async def test_run_gateway_services_treats_cancelled_idle_wait_as_clean_shutdown
             events.append("app.stop")
 
     class _CancelledEvent:
+        def set(self):
+            pass
+
         async def wait(self):
             raise asyncio.CancelledError()
 
@@ -1684,7 +1687,7 @@ async def test_run_gateway_services_treats_cancelled_idle_wait_as_clean_shutdown
     monkeypatch.setattr("assistant_cli.UserGateway", FakeGateway)
     monkeypatch.setattr(
         "assistant_cli.NatsGatewayManagerRuntime.for_gateway_service",
-        lambda config: sentinel.gateway_service_runtime,
+        lambda config, **_kwargs: sentinel.gateway_service_runtime,
     )
     monkeypatch.setattr("assistant_cli.InteractiveAppManager", FakeAppManager)
     monkeypatch.setattr("assistant_cli.asyncio.Event", lambda: _CancelledEvent())
@@ -1783,6 +1786,9 @@ async def test_run_gateway_services_emits_headless_startup_notice_via_gateway(
             events.append("app.stop")
 
     class _CancelledEvent:
+        def set(self):
+            pass
+
         async def wait(self):
             raise asyncio.CancelledError()
 
@@ -1793,7 +1799,7 @@ async def test_run_gateway_services_emits_headless_startup_notice_via_gateway(
     monkeypatch.setattr("assistant_cli.UserGateway", FakeGateway)
     monkeypatch.setattr(
         "assistant_cli.NatsGatewayManagerRuntime.for_gateway_service",
-        lambda config: sentinel.gateway_service_runtime,
+        lambda config, **_kwargs: sentinel.gateway_service_runtime,
     )
     monkeypatch.setattr("assistant_cli.InteractiveAppManager", FakeAppManager)
     monkeypatch.setattr("assistant_cli.asyncio.Event", lambda: _CancelledEvent())
@@ -1883,6 +1889,9 @@ async def test_run_gateway_services_keeps_gateway_running_when_apps_do_not_start
             events.append("app.stop")
 
     class _CancelledEvent:
+        def set(self):
+            pass
+
         async def wait(self):
             raise asyncio.CancelledError()
 
@@ -1893,7 +1902,7 @@ async def test_run_gateway_services_keeps_gateway_running_when_apps_do_not_start
     monkeypatch.setattr("assistant_cli.UserGateway", FakeGateway)
     monkeypatch.setattr(
         "assistant_cli.NatsGatewayManagerRuntime.for_gateway_service",
-        lambda config: sentinel.gateway_service_runtime,
+        lambda config, **_kwargs: sentinel.gateway_service_runtime,
     )
     monkeypatch.setattr("assistant_cli.InteractiveAppManager", FakeAppManager)
     monkeypatch.setattr("assistant_cli.asyncio.Event", lambda: _CancelledEvent())
@@ -3955,3 +3964,60 @@ def test_load_gateway_instance_config_applies_env_nats_overrides(monkeypatch, tm
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+@pytest.mark.asyncio
+async def test_run_gateway_services_exits_with_code_1_after_cleanup_when_nats_closes_for_good(
+    monkeypatch, caplog
+):
+    """A gateway whose NATS connection closes for good stops and exits 1 so the supervisor restarts it."""
+
+    events: list[str] = []
+    handlers: list = []
+    config_fixture = SimpleNamespace(
+        assistant=SimpleNamespace(manager_transition_notices_enabled=False),
+        manager=SimpleNamespace(manager_agent_id="manager_1"),
+        interactive_apps=SimpleNamespace(adapter_host=SimpleNamespace(enabled=False)),
+    )
+
+    def for_gateway_service(config, *, on_unexpected_close):
+        handlers.append(on_unexpected_close)
+        return sentinel.gateway_service_runtime
+
+    class FakeGateway:
+        def __init__(self, config, output_sink, manager_runtime):
+            assert manager_runtime is sentinel.gateway_service_runtime
+            self.application = sentinel.application
+
+        async def connect(self):
+            events.append("gateway.connect")
+            # The adapter calls the handler from its closed callback.
+            handlers[0](RuntimeError("nats: 'Authorization Violation'"))
+
+        async def close(self):
+            events.append("gateway.close")
+
+    class FakeAppManager:
+        def __init__(self, loaded_config, application, output_sink, include_apps):
+            self.registry = sentinel.registry
+            self.has_enabled_apps = False
+
+        async def stop(self):
+            events.append("app.stop")
+
+    monkeypatch.setattr("assistant_cli._load_gateway_instance_config", lambda *args, **kwargs: config_fixture)
+    monkeypatch.setattr("assistant_cli._use_gateway_broker_token", lambda: None)
+    monkeypatch.setattr("assistant_cli._consume_headless_startup_notices", lambda: [])
+    monkeypatch.setattr("assistant_cli.NatsGatewayManagerRuntime.for_gateway_service", for_gateway_service)
+    monkeypatch.setattr("assistant_cli.UserGateway", FakeGateway)
+    monkeypatch.setattr("assistant_cli.InteractiveAppManager", FakeAppManager)
+    # The forced-exit watchdog would call os._exit in the test process after the grace.
+    monkeypatch.setattr("assistant_cli.DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS", 0.0)
+
+    with pytest.raises(SystemExit) as exited:
+        await _run_gateway_services("instance_config.yaml", env_path=None, include_apps=None, disable_apps=True)
+
+    assert exited.value.code == 1
+    assert events == ["gateway.connect", "app.stop", "gateway.close"]
+    assert "event=gateway_nats_close" in caplog.text
+    assert "Authorization Violation" in caplog.text

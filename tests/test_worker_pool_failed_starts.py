@@ -963,6 +963,10 @@ class _ThreadWorker:
         self._worker_launch = None
         self._exit = asyncio.Event()
         self._connect = connect
+        self.transport_closed_handler = None
+
+    def set_transport_closed_handler(self, handler) -> None:
+        self.transport_closed_handler = handler
 
     def get_exit_event(self) -> asyncio.Event:
         return self._exit
@@ -1090,6 +1094,43 @@ def test_a_worker_still_starting_when_the_runtime_stops_is_not_a_failed_start(le
     stored = _ended(repository, record)
     assert (stored.state, stored.reason) == (AgentLaunchState.FAILED, STOPPED_BY_RUNTIME)
     assert start_history([stored], THREAD_TYPE).failures_in_row == 0
+
+
+def test_a_workers_nats_connection_closed_for_good_ends_its_thread_and_records_the_crash(lead, monkeypatch, caplog) -> None:
+    """The worker stops and its end is recorded; the lead's process keeps running (strands_main exits it only
+    when the lead's own connection closes)."""
+
+    from custom_agents import strands_team
+
+    monkeypatch.setattr(strands_team, "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS", 0.0)
+
+    async def closes(worker) -> None:
+        worker.transport_closed_handler(RuntimeError("nats: 'Authorization Violation'"))
+        await worker.get_exit_event().wait()
+
+    repository, record, _ = _spawn(lead, monkeypatch, closes)
+    stored = _ended(repository, record)
+    assert (stored.state, stored.reason) == (AgentLaunchState.FAILED, f"{CRASHED_BEFORE_READY}: RuntimeError")
+    assert "event=worker_nats_close " in caplog.text
+
+
+def test_a_worker_cleanup_stuck_after_its_nats_connection_closed_is_cancelled_after_the_grace(
+    lead, monkeypatch, caplog
+) -> None:
+    """The watchdog cancels the worker's run on its own loop instead of exiting the lead's process."""
+
+    from custom_agents import strands_team
+
+    monkeypatch.setattr(strands_team, "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS", 0.2)
+
+    async def stuck(worker) -> None:
+        worker.transport_closed_handler(RuntimeError("nats: 'Authorization Violation'"))
+        await asyncio.Event().wait()  # a cleanup that never returns on the dead connection
+
+    repository, record, _ = _spawn(lead, monkeypatch, stuck)
+    stored = _ended(repository, record)
+    assert (stored.state, stored.reason) == (AgentLaunchState.FAILED, f"{CRASHED_BEFORE_READY}: CancelledError")
+    assert "event=worker_nats_close_run_cancelled " in caplog.text
 
 
 # -- the launcher's reconciliation of starts still in progress --------------------

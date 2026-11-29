@@ -561,6 +561,47 @@ def test_the_process_exits_when_it_stops_following_placements(tmp_path: Path, mo
     assert "event=installation_authority_placements_stopped error=the consumers could not be listed" in caplog.text
 
 
+def test_the_process_exits_with_code_1_at_once_when_its_nats_connection_closes_for_good(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """The adapter's unexpected-close handler stops the authority without waiting for the next upkeep tick."""
+
+    adapters: list[Any] = []
+
+    class ClosingAdapter(_Adapter):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.on_unexpected_close = kwargs["on_unexpected_close"]
+            adapters.append(self)
+
+    class Following:
+        async def start(self, _nc: Any, *, teams: Any) -> None:
+            pass
+
+        async def keep_current(self) -> None:
+            await asyncio.Event().wait()  # its next minute's check never comes in this test
+
+        async def follow_placements(self, stop: asyncio.Event) -> None:
+            adapters[0].on_unexpected_close(RuntimeError("nats: 'Authorization Violation'"))
+            await stop.wait()
+
+        async def watch_delivery_advisories(self, stop: asyncio.Event) -> None:
+            await stop.wait()
+
+    monkeypatch.setattr(authority_process, "NatsTransportAdapter", ClosingAdapter)
+    monkeypatch.setattr(authority_process, "InstallationAuthority", lambda *_args, **_kwargs: Following())
+    monkeypatch.setattr(authority_process, "load_authority_keys", lambda _layout: None)
+    monkeypatch.setattr(authority_process, "load_host_keys", lambda _layout, _runtime: None)
+    # The forced-exit watchdog would call os._exit in the test process after the grace.
+    monkeypatch.setattr(authority_process, "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS", 0.0)
+    with pytest.raises(SystemExit) as exited:
+        asyncio.run(asyncio.wait_for(authority_process.run_installation_authority(_config(tmp_path)), timeout=5))
+    assert exited.value.code == 1
+    assert adapters[0].closed
+    assert "event=installation_authority_nats_close " in caplog.text
+    assert "event=installation_authority_stopping" not in caplog.text
+
+
 def test_c26_run_installation_authority_starts_on_postgres_without_postgres_dsn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

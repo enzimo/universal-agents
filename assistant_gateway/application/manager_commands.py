@@ -136,8 +136,12 @@ class GatewayManagerCommandService:
         person. The envelope carries the actor's gateway-signed context,
         which the manager requires (``custom_agents.person_departure_runtime``).
         Raises ``RuntimeError`` when no manager is available and
-        ``TimeoutError`` when it does not answer in time; the command stays
-        queued durably either way.
+        ``TimeoutError`` when it does not answer in time. After a timeout the
+        command stays queued durably. ``TransportReconnectingError`` (a
+        ``RuntimeError``) means the message server was reconnecting and
+        nothing was sent; the manager's ``settle_departed_people`` pass
+        (``custom_agents.person_departure_runtime``) still stops the person's
+        work at its next start or maintenance run.
         """
 
         manager_id = self._require_manager_id()

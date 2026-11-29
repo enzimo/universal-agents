@@ -35,12 +35,14 @@ def format_error_summary(
 
 
 class UnexpectedCloseSignal:
-    """Shared process-level trigger for an unexpected NATS client close.
+    """Shared trigger for an unexpected NATS client close, one per process or spawned worker.
 
     Records the trigger once, logs a structured event, invokes the caller's
     graceful stop callback, and optionally arms a daemon watchdog timer that
-    forces ``os._exit(1)`` if cleanup hangs on the dead connection past the
-    grace window. Call ``cancel_deadline()`` once normal cleanup finishes.
+    calls ``force_exit_fn(1)`` (``os._exit`` by default) if cleanup hangs on
+    the dead connection past the grace window. Process entry points call
+    ``exit_if_triggered()`` after cleanup; a spawned worker thread passes a
+    ``force_exit_fn`` that cancels its own run and calls ``cancel_deadline()``.
     """
 
     def __init__(
@@ -79,8 +81,8 @@ class UnexpectedCloseSignal:
                 self.triggered = True
                 self.error = exc
             logger.error(
-                "The NATS connection closed unexpectedly; stopping so the supervisor can restart "
-                "this process. event=%s error=%s%s",
+                "The NATS connection closed unexpectedly and will not reconnect; stopping. "
+                "event=%s error=%s%s",
                 event,
                 format_error_summary(exc),
                 suffix,
@@ -105,8 +107,7 @@ class UnexpectedCloseSignal:
         def _force_exit() -> None:
             logger.error(
                 "Cleanup did not finish within %.1fs after the NATS connection closed; "
-                "forcing non-zero exit so the supervisor can restart this process. "
-                "event=%s grace_seconds=%.1f%s",
+                "forcing the stop. event=%s grace_seconds=%.1f%s",
                 grace,
                 force_event,
                 grace,
@@ -120,8 +121,27 @@ class UnexpectedCloseSignal:
             self._timer = timer
         timer.start()
 
+    def exit_if_triggered(self) -> None:
+        """After the entry point's cleanup: exit non-zero if the connection closed unexpectedly.
+
+        Raises ``SystemExit(1)`` so ``finally`` blocks still run and the
+        supervisor (``docker/launch_headless.py``) restarts the process. The
+        forced-exit watchdog stays armed on purpose: it also covers a hang
+        after this point, such as interpreter shutdown joining a stuck thread,
+        and its outcome (exit code 1) is the same.
+        """
+
+        if self.triggered:
+            raise SystemExit(1)
+
     def cancel_deadline(self) -> None:
-        """Disarm the forced-exit watchdog once graceful cleanup has finished."""
+        """Disarm the watchdog once cleanup finished, where its action must not outlive it.
+
+        Process entry points leave it armed (``exit_if_triggered``). A spawned
+        worker thread's watchdog cancels the worker's run on its event loop
+        instead of exiting the process, so the thread disarms it once that
+        loop has finished (``custom_agents.strands_team``).
+        """
 
         with self._lock:
             timer = self._timer

@@ -28,6 +28,7 @@ from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportCon
 from custom_transport.protocol1.joining import certificate_agent_types
 from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
 from custom_transport.subjects import NatsSubjectMapper
+from custom_transport.unexpected_close import DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS, UnexpectedCloseSignal
 from installation_authority.refusals import AuthorityStartRefused
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
 
@@ -87,9 +88,14 @@ async def run_installation_authority(config: GatewayInstanceConfig) -> None:
         authority_kwargs["credential_lifetime_seconds"] = credential_lifetime_seconds
     authority = InstallationAuthority(layout, load_authority_keys(layout), load_host_keys(layout, AUTHORITY_RUNTIME),
                                       **authority_kwargs)
-    adapter = NatsTransportAdapter(config=transport_config(config),
-                                   mapper=NatsSubjectMapper(team_id=config.manager.team_id), logger=_LOGGER)
     stop = asyncio.Event()
+    # A connection that closes for good stops the authority at once and exits with code 1; its upkeep
+    # check (AuthorityDisconnected) would otherwise notice only at the next minute's tick.
+    unexpected_close = UnexpectedCloseSignal(force_exit_after_seconds=DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS)
+    adapter = NatsTransportAdapter(config=transport_config(config),
+                                   mapper=NatsSubjectMapper(team_id=config.manager.team_id), logger=_LOGGER,
+                                   on_unexpected_close=unexpected_close.make_handler(
+                                       _LOGGER, event="installation_authority_nats_close", stop=stop.set))
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, stop.set)
@@ -123,6 +129,8 @@ async def run_installation_authority(config: GatewayInstanceConfig) -> None:
                           "event=installation_authority_advisories_stopped error=%s",
                           advisories.exception() if not advisories.cancelled() else "cancelled")
             raise SystemExit(1)
+        # The handler logged why (event=installation_authority_nats_close).
+        unexpected_close.exit_if_triggered()
         _LOGGER.info("The installation authority is stopping. event=installation_authority_stopping")
     finally:
         for task in tasks:

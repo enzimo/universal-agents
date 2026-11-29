@@ -674,3 +674,37 @@ async def test_c20_dead_letter_family_does_not_block_svc_team_serving_on_large_s
     assert marked == ["inst-c20"]
     stop.set()
     await asyncio.wait_for(task, timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_a_nats_connection_closed_for_good_stops_the_services_with_exit_code_1(monkeypatch, caplog) -> None:
+    """The adapter's unexpected-close handler stops serving at once; the adapter still closes."""
+
+    adapters: list[Any] = []
+
+    class ClosingAdapter(_Adapter):
+        def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
+            self.on_unexpected_close = kwargs["on_unexpected_close"]
+            adapters.append(self)
+
+    async def serve_team(_host, _team, stop, _families, **_kwargs) -> None:
+        adapters[0].on_unexpected_close(RuntimeError("nats: 'Authorization Violation'"))
+        await asyncio.wait_for(stop.wait(), timeout=5)
+
+    monkeypatch.setattr(process, "NatsTransportAdapter", ClosingAdapter)
+    monkeypatch.setattr(process, "MessageHost", lambda *_args, **_kwargs: SimpleNamespace(clock=None, nc=None))
+    monkeypatch.setattr(process, "team_operations", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(process, "serve_team", serve_team)
+    # The forced-exit watchdog would call os._exit in the test process after the grace.
+    monkeypatch.setattr(process, "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS", 0.0)
+    transport = SimpleNamespace(nats_servers=["nats://127.0.0.1:4222"], nats_url=None, subject_prefix="ua",
+                                nats_user=None, nats_password=None, credentials_file=None,
+                                nats=SimpleNamespace(credential_lifetime_seconds=3600))
+    config = SimpleNamespace(manager=SimpleNamespace(team_id="team_one", named_agent_type="TeamArchitect"),
+                             transport=transport, instance_name="test", layout=None)
+    with pytest.raises(SystemExit) as exited:
+        await process.run_team_services(config)  # type: ignore[arg-type]
+    assert exited.value.code == 1
+    assert adapters[0].closed
+    assert "event=team_services_nats_close " in caplog.text

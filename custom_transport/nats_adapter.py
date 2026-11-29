@@ -79,9 +79,13 @@ PUBLISH_RECONNECT_WAIT_SECONDS = 10.0
 # Once connect() succeeds, max_reconnect_attempts switches to -1 (unlimited).
 DEFAULT_INITIAL_CONNECT_MAX_RECONNECT_ATTEMPTS = 60
 DEFAULT_RECONNECT_TIME_WAIT_SECONDS = 2.0
-# Consecutive credential refusals during initial connect or reconnect before
-# stopping retries and failing/closing unexpectedly (matches the NATS Go client).
-_MAX_CONSECUTIVE_AUTH_REFUSALS = 2
+# Credential refusals without a successful connection in between, during
+# initial connect or reconnect, before stopping retries and failing/closing
+# unexpectedly (the NATS Go client also stops after 2). Only a successful
+# connection resets the count: the server drops the socket after refusing, and
+# nats-py often reports that drop as a separate ConnectionResetError, so
+# resetting on any other error could postpone the stop indefinitely.
+_MAX_AUTH_REFUSALS_WITHOUT_CONNECTION = 2
 # Thin out repeated connect/reconnect failure logs during long outages: log the
 # first attempt, then every N attempts or once per interval, without tracebacks.
 _RECONNECT_LOG_EVERY_ATTEMPTS = 30
@@ -164,7 +168,7 @@ class _ConnectionLifecycle:
     disconnected_logged: bool = False
     aborting: bool = False
     reconnect_attempts: int = 0
-    consecutive_auth_refusals: int = 0
+    auth_refusals_since_connected: int = 0
     last_reconnect_log_at: Optional[float] = None
     last_reconnect_log_attempt: int = 0
     fatal_error: Optional[BaseException] = None
@@ -538,7 +542,7 @@ class NatsTransportAdapter:
             lifecycle.connecting_client = None
         self._nc = nc
         lifecycle.reconnect_attempts = 0
-        lifecycle.consecutive_auth_refusals = 0
+        lifecycle.auth_refusals_since_connected = 0
         lifecycle.last_reconnect_log_at = None
         lifecycle.last_reconnect_log_attempt = 0
         options = getattr(self._nc, "options", None)
@@ -779,17 +783,17 @@ class NatsTransportAdapter:
         if nc is not None and (lifecycle.initial_connecting or is_reconnecting):
             lifecycle.reconnect_attempts += 1
             if _is_credential_refusal(exc):
-                lifecycle.consecutive_auth_refusals += 1
-                if lifecycle.consecutive_auth_refusals >= _MAX_CONSECUTIVE_AUTH_REFUSALS:
+                lifecycle.auth_refusals_since_connected += 1
+                if lifecycle.auth_refusals_since_connected >= _MAX_AUTH_REFUSALS_WITHOUT_CONNECTION:
                     if lifecycle.initial_connecting:
                         self._logger.error(
                             "NATS refused credentials repeatedly during initial connect; aborting connect. "
                             "event=nats_connect_aborted reason=credential_refused client_name=%s "
-                            "server=%s attempt=%s consecutive_refusals=%s error=%s",
+                            "server=%s attempt=%s refusals_since_connected=%s error=%s",
                             self.config.name or "",
                             _safe_server_label(nc, self.config.servers),
                             lifecycle.reconnect_attempts,
-                            lifecycle.consecutive_auth_refusals,
+                            lifecycle.auth_refusals_since_connected,
                             format_error_summary(exc),
                         )
                         options = getattr(nc, "options", None)
@@ -800,17 +804,15 @@ class NatsTransportAdapter:
                     self._logger.error(
                         "NATS refused credentials repeatedly during reconnect; closing client. "
                         "event=nats_reconnect_aborted reason=credential_refused client_name=%s "
-                        "server=%s attempt=%s consecutive_refusals=%s error=%s",
+                        "server=%s attempt=%s refusals_since_connected=%s error=%s",
                         self.config.name or "",
                         _safe_server_label(nc, self.config.servers),
                         lifecycle.reconnect_attempts,
-                        lifecycle.consecutive_auth_refusals,
+                        lifecycle.auth_refusals_since_connected,
                         format_error_summary(exc),
                     )
                     self._close_unexpectedly(lifecycle, nc, exc)
                     return
-            else:
-                lifecycle.consecutive_auth_refusals = 0
             self._log_thinned_reconnect_error(
                 lifecycle, nc, exc, initial_connect=lifecycle.initial_connecting
             )
@@ -915,7 +917,7 @@ class NatsTransportAdapter:
         lifecycle.connected_event.set()
         lifecycle.reconnecting = False
         lifecycle.disconnected_logged = False
-        lifecycle.consecutive_auth_refusals = 0
+        lifecycle.auth_refusals_since_connected = 0
         attempts = lifecycle.reconnect_attempts
         lifecycle.reconnect_attempts = 0
         lifecycle.last_reconnect_log_at = None

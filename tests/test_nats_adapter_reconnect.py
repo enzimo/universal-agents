@@ -290,21 +290,31 @@ async def test_repeated_credential_refusal_during_reconnect_closes_and_notifies_
     fake_nc.is_connected = False
     fake_nc.is_reconnecting = True
 
-    # Single auth refusal followed by a transport error resets the consecutive counter.
+    # One refusal, then a successful reconnect: only a connection resets the count.
+    await fake_nc._callbacks["error_cb"](NatsError("nats: 'Authorization Violation'"))
+    await asyncio.sleep(0)
+    assert fake_nc.is_closed is False
+    fake_nc.is_connected = True
+    fake_nc.is_reconnecting = False
+    await fake_nc._callbacks["reconnected_cb"]()
+    fake_nc.is_connected = False
+    fake_nc.is_reconnecting = True
+    await fake_nc._callbacks["disconnected_cb"]()
+
     await fake_nc._callbacks["error_cb"](NatsError("nats: 'Authorization Violation'"))
     await asyncio.sleep(0)
     assert fake_nc.is_closed is False
     assert closed_events == []
 
+    # The server drops the socket after refusing; nats-py reports that drop as its own
+    # error, and an outage in between refuses connections. Neither resets the count
+    # (live probe: resetting on them delayed the stop to 14 attempts).
+    await fake_nc._callbacks["error_cb"](ConnectionResetError(104, "Connection reset by peer"))
     await fake_nc._callbacks["error_cb"](ConnectionRefusedError("still booting"))
     await asyncio.sleep(0)
     assert fake_nc.is_closed is False
 
-    # Two consecutive auth refusals abort reconnect and close unexpectedly.
-    await fake_nc._callbacks["error_cb"](NatsError("nats: 'Authorization Violation'"))
-    await asyncio.sleep(0)
-    assert fake_nc.is_closed is False
-
+    # The second refusal without a connection in between aborts reconnect and closes unexpectedly.
     await fake_nc._callbacks["error_cb"](NatsError("nats: 'Authorization Violation'"))
     await asyncio.sleep(0.05)
 
@@ -837,3 +847,22 @@ async def test_initial_connect_fails_within_bound_on_unreachable_port() -> None:
     )
     with pytest.raises(NoServersError):
         await asyncio.wait_for(adapter.connect(), timeout=5.0)
+
+
+def test_team_comms_gives_the_unexpected_close_handler_to_its_adapter_before_and_after_creating_it() -> None:
+    """Agents install the handler before connect() creates the adapter lazily (custom_tools.comms_tools)."""
+
+    from custom_tools.comms_tools import TeamComms
+
+    def handler(_exc: Optional[BaseException]) -> None:
+        return None
+
+    def other(_exc: Optional[BaseException]) -> None:
+        return None
+
+    comms = TeamComms(team_id="team_close")
+    comms.set_unexpected_close_handler(handler)
+    adapter = comms._ensure_nats_adapter()
+    assert adapter._on_unexpected_close is handler
+    comms.set_unexpected_close_handler(other)
+    assert adapter._on_unexpected_close is other

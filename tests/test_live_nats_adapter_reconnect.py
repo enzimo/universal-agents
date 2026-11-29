@@ -444,7 +444,10 @@ async def test_live_initial_connect_aborts_after_two_credential_refusals(
         )
         with pytest.raises((AuthorizationError, NatsError)):
             await asyncio.wait_for(adapter.connect(reconcile_topology=False), timeout=5.0)
-        assert adapter._lifecycle.reconnect_attempts == 2
+        assert adapter._lifecycle.auth_refusals_since_connected == 2
+        # The second refusal stops it; the socket drop nats-py reports after a refusal
+        # may add one counted error in between, never another attempt.
+        assert adapter._lifecycle.reconnect_attempts in (2, 3)
         assert adapter.connected is False
         assert unexpected_closes == []
     finally:
