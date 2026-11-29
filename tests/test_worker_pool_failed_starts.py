@@ -1117,7 +1117,8 @@ def test_a_workers_nats_connection_closed_for_good_ends_its_thread_and_records_t
 def test_a_worker_cleanup_stuck_after_its_nats_connection_closed_is_cancelled_after_the_grace(
     lead, monkeypatch, caplog
 ) -> None:
-    """The watchdog cancels the worker's run on its own loop instead of exiting the lead's process."""
+    """The watchdog cancels the worker's run on its own loop instead of exiting the lead's process, and the
+    start record still names the closed connection (RuntimeError), not a bare cancellation."""
 
     from custom_agents import strands_team
 
@@ -1129,7 +1130,7 @@ def test_a_worker_cleanup_stuck_after_its_nats_connection_closed_is_cancelled_af
 
     repository, record, _ = _spawn(lead, monkeypatch, stuck)
     stored = _ended(repository, record)
-    assert (stored.state, stored.reason) == (AgentLaunchState.FAILED, f"{CRASHED_BEFORE_READY}: CancelledError")
+    assert (stored.state, stored.reason) == (AgentLaunchState.FAILED, f"{CRASHED_BEFORE_READY}: RuntimeError")
     assert "event=worker_nats_close_run_cancelled " in caplog.text
 
 

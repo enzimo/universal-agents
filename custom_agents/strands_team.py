@@ -1190,6 +1190,15 @@ def instantiate_agent_type(
                     ttl_task.cancel()
                     await asyncio.gather(ttl_task, return_exceptions=True)
                     await connect_task
+            except asyncio.CancelledError:
+                # After a close, a cancelled run is the watchdog's doing
+                # (_cancel_run): record the close below, not a bare
+                # cancellation, so failed-start history names the dead
+                # connection. A cancellation of this task itself (cancelling())
+                # still propagates.
+                current = asyncio.current_task()
+                if not unexpected_close.triggered or (current is not None and current.cancelling()):
+                    raise
             finally:
                 # The watchdog must not reach this loop once it has finished.
                 unexpected_close.cancel_deadline()
