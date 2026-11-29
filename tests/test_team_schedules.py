@@ -33,6 +33,7 @@ from assistant_gateway.application.manager_control_command_service import (
     GatewayManagerControlCommandService,
 )
 from assistant_gateway.application.request_context import (
+    GatewayCommandPerson,
     GatewayRequestContextService,
     GatewayRequestContextSettings,
     GatewayRequestRoute,
