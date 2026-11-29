@@ -183,7 +183,9 @@ class GatewayManagerClient:
     ) -> None:
         """Install the runtime before connection."""
 
-        if self._runtime is not None and self._runtime.connected:
+        if self._lifecycle_connected or (
+            self._runtime is not None and self._runtime.connected
+        ):
             raise RuntimeError("Cannot replace a connected gateway manager runtime.")
         self._runtime = runtime
         if use_for_outbound:
@@ -545,7 +547,14 @@ class GatewayManagerClient:
 
         if self._outbound_transport is None:
             raise RuntimeError("Gateway is not connected.")
-        if self._outbound_runtime is not None and not self._outbound_runtime.connected:
+        # Refuse sends on a gateway that was never started or already closed.
+        # Once started (_lifecycle_connected), let the transport wait out a
+        # brief reconnect or raise TransportReconnectingError.
+        if (
+            self._outbound_runtime is not None
+            and not self._lifecycle_connected
+            and not self._outbound_runtime.connected
+        ):
             raise RuntimeError("Gateway is not connected.")
         await self._outbound_transport.publish_durable(
             envelope,
@@ -557,7 +566,11 @@ class GatewayManagerClient:
 
         if self._outbound_transport is None:
             raise RuntimeError("Gateway is not connected.")
-        if self._outbound_runtime is not None and not self._outbound_runtime.connected:
+        if (
+            self._outbound_runtime is not None
+            and not self._lifecycle_connected
+            and not self._outbound_runtime.connected
+        ):
             raise RuntimeError("Gateway is not connected.")
         target = (
             envelope.msg_header.to_routing_path or RoutingType.ALL_AGENTS_ROUTE.value
@@ -584,7 +597,7 @@ class GatewayManagerClient:
             raise RuntimeError(
                 "Gateway manager runtime does not provide object storage."
             )
-        if not self._runtime.connected:
+        if not self._lifecycle_connected and not self._runtime.connected:
             await self.connect()
         return await self._runtime.put_object(
             bucket=bucket,

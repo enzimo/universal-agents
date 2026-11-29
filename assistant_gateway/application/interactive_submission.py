@@ -63,6 +63,7 @@ from assistant_gateway.domain.request_state import (
 from assistant_gateway.inbound_attachments import attachment_debug_summary
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_transport.base import TransportReconnectingError
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, MessageHeader, MessageMeta
@@ -613,6 +614,18 @@ class GatewayInteractiveSubmissionService:
     ) -> None:
         try:
             await self._manager.publish_durable(envelope, routing_key=routing_key)
+        except TransportReconnectingError:
+            # Raised before the transport accepted the message, so it will not
+            # be delivered late; release the thread so the person can retry once
+            # the message server reconnects.
+            self._requests.finish(correlation_id)
+            self._logger.warning(
+                "Gateway did not send interactive user request while the message server is reconnecting. "
+                "event=gateway_user_request_publish_reconnecting correlation_id=%s routing_key=%s",
+                correlation_id,
+                routing_key,
+            )
+            raise
         except Exception:
             # A missing publication acknowledgment does not prove the broker
             # refused the request. Keep its identity while it may be running,

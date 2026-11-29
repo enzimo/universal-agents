@@ -10,21 +10,30 @@ from types import SimpleNamespace
 from typing import Any, Optional
 
 import pytest
-from nats.errors import AuthorizationError, ConnectionClosedError, Error as NatsError, NoServersError
+from nats.errors import (
+    AuthorizationError,
+    ConnectionClosedError,
+    Error as NatsError,
+    NoServersError,
+)
+from nats.js.errors import ServiceUnavailableError
 
 import custom_transport.nats_adapter as nats_adapter_module
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_transport.base import FetchPolicy, TransportPublishOptions
+from custom_transport.base import (
+    FetchPolicy,
+    TransportPublishOptions,
+    TransportReconnectingError,
+)
 from custom_transport.nats_adapter import (
     PUBLISH_RECONNECT_WAIT_SECONDS,
     NatsTransportAdapter,
     NatsTransportConfig,
-    TransportReconnectingError,
-    UnexpectedCloseSignal,
 )
 from custom_transport.nats_pull import PullRunner
 from custom_transport.nats_topology import NatsTopologyMismatch
 from custom_transport.subjects import NatsSubjectMapper
+from custom_transport.unexpected_close import UnexpectedCloseSignal
 
 
 def _sample_envelope(message_id: str = "msg-1") -> MessageEnvelope:
@@ -65,6 +74,20 @@ class _FakeNatsClient:
         self.close_calls = 0
         self.drain_calls = 0
         self._callbacks: dict[str, Any] = {}
+        self.connect_kwargs: dict[str, Any] = {}
+
+    async def connect(self, **kwargs: Any) -> None:
+        self.connect_kwargs = dict(kwargs)
+        self.options = {
+            "allow_reconnect": kwargs.get("allow_reconnect", True),
+            "max_reconnect_attempts": kwargs.get("max_reconnect_attempts", 60),
+        }
+        self._callbacks = {
+            "disconnected_cb": kwargs.get("disconnected_cb"),
+            "reconnected_cb": kwargs.get("reconnected_cb"),
+            "closed_cb": kwargs.get("closed_cb"),
+            "error_cb": kwargs.get("error_cb"),
+        }
 
     def jetstream(self) -> "_FakeJetStream":
         return _FakeJetStream()
@@ -127,26 +150,11 @@ async def test_connected_reflects_live_client_state() -> None:
 
 @pytest.mark.asyncio
 async def test_connect_uses_bounded_initial_attempts_then_switches_to_unlimited(monkeypatch) -> None:
-    captured_kwargs: dict[str, Any] = {}
     fake_nc = _FakeNatsClient()
 
-    async def fake_connect(**kwargs: Any) -> _FakeNatsClient:
-        captured_kwargs.update(kwargs)
-        fake_nc.options = {
-            "allow_reconnect": True,
-            "max_reconnect_attempts": kwargs.get("max_reconnect_attempts", 60),
-        }
-        fake_nc._callbacks = {
-            "disconnected_cb": kwargs.get("disconnected_cb"),
-            "reconnected_cb": kwargs.get("reconnected_cb"),
-            "closed_cb": kwargs.get("closed_cb"),
-            "error_cb": kwargs.get("error_cb"),
-        }
-        return fake_nc
+    import nats.aio.client as nats_client
 
-    import nats
-
-    monkeypatch.setattr(nats, "connect", fake_connect)
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc)
 
     adapter = NatsTransportAdapter(
         config=NatsTransportConfig(
@@ -161,12 +169,12 @@ async def test_connect_uses_bounded_initial_attempts_then_switches_to_unlimited(
     await adapter.connect()
 
     # Initial connect must stay bounded (C01).
-    assert captured_kwargs["max_reconnect_attempts"] == 5
-    assert captured_kwargs["reconnect_time_wait"] == 0.25
-    assert callable(captured_kwargs["disconnected_cb"])
-    assert callable(captured_kwargs["reconnected_cb"])
-    assert callable(captured_kwargs["closed_cb"])
-    assert callable(captured_kwargs["error_cb"])
+    assert fake_nc.connect_kwargs["max_reconnect_attempts"] == 5
+    assert fake_nc.connect_kwargs["reconnect_time_wait"] == 0.25
+    assert callable(fake_nc.connect_kwargs["disconnected_cb"])
+    assert callable(fake_nc.connect_kwargs["reconnected_cb"])
+    assert callable(fake_nc.connect_kwargs["closed_cb"])
+    assert callable(fake_nc.connect_kwargs["error_cb"])
 
     # Once connected, runtime reconnects switch to the configured unlimited value.
     assert fake_nc.options["max_reconnect_attempts"] == -1
@@ -179,18 +187,9 @@ async def test_structured_disconnect_reconnect_logs_strip_credentials_and_dedupe
 ) -> None:
     fake_nc = _FakeNatsClient()
 
-    async def fake_connect(**kwargs: Any) -> _FakeNatsClient:
-        fake_nc._callbacks = {
-            "disconnected_cb": kwargs["disconnected_cb"],
-            "reconnected_cb": kwargs["reconnected_cb"],
-            "closed_cb": kwargs["closed_cb"],
-            "error_cb": kwargs["error_cb"],
-        }
-        return fake_nc
+    import nats.aio.client as nats_client
 
-    import nats
-
-    monkeypatch.setattr(nats, "connect", fake_connect)
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc)
     logger = logging.getLogger("tests.nats.reconnect.logs")
     adapter = NatsTransportAdapter(
         config=NatsTransportConfig(
@@ -234,18 +233,9 @@ async def test_structured_disconnect_reconnect_logs_strip_credentials_and_dedupe
 async def test_reconnect_errors_are_thinned_warning_without_traceback(monkeypatch, caplog) -> None:
     fake_nc = _FakeNatsClient()
 
-    async def fake_connect(**kwargs: Any) -> _FakeNatsClient:
-        fake_nc._callbacks = {
-            "disconnected_cb": kwargs["disconnected_cb"],
-            "reconnected_cb": kwargs["reconnected_cb"],
-            "closed_cb": kwargs["closed_cb"],
-            "error_cb": kwargs["error_cb"],
-        }
-        return fake_nc
+    import nats.aio.client as nats_client
 
-    import nats
-
-    monkeypatch.setattr(nats, "connect", fake_connect)
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc)
     logger = logging.getLogger("tests.nats.reconnect.thinning")
     adapter = NatsTransportAdapter(
         config=NatsTransportConfig(name="worker-1", jetstream_enabled=False),
@@ -285,18 +275,9 @@ async def test_reconnect_errors_are_thinned_warning_without_traceback(monkeypatc
 async def test_repeated_credential_refusal_during_reconnect_closes_and_notifies_once(monkeypatch) -> None:
     fake_nc = _FakeNatsClient()
 
-    async def fake_connect(**kwargs: Any) -> _FakeNatsClient:
-        fake_nc._callbacks = {
-            "disconnected_cb": kwargs["disconnected_cb"],
-            "reconnected_cb": kwargs["reconnected_cb"],
-            "closed_cb": kwargs["closed_cb"],
-            "error_cb": kwargs["error_cb"],
-        }
-        return fake_nc
+    import nats.aio.client as nats_client
 
-    import nats
-
-    monkeypatch.setattr(nats, "connect", fake_connect)
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc)
     closed_events: list[Optional[BaseException]] = []
 
     adapter = NatsTransportAdapter(
@@ -340,18 +321,9 @@ async def test_unexpected_close_calls_handler_once_and_clears_dlq_cache_while_de
 ) -> None:
     fake_nc = _FakeNatsClient()
 
-    async def fake_connect(**kwargs: Any) -> _FakeNatsClient:
-        fake_nc._callbacks = {
-            "disconnected_cb": kwargs["disconnected_cb"],
-            "reconnected_cb": kwargs["reconnected_cb"],
-            "closed_cb": kwargs["closed_cb"],
-            "error_cb": kwargs["error_cb"],
-        }
-        return fake_nc
+    import nats.aio.client as nats_client
 
-    import nats
-
-    monkeypatch.setattr(nats, "connect", fake_connect)
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc)
     seen: list[Optional[BaseException]] = []
 
     async def handler(exc: Optional[BaseException]) -> None:
@@ -378,16 +350,7 @@ async def test_unexpected_close_calls_handler_once_and_clears_dlq_cache_while_de
     deliberate_seen: list[Optional[BaseException]] = []
     fake_nc2 = _FakeNatsClient()
 
-    async def fake_connect2(**kwargs: Any) -> _FakeNatsClient:
-        fake_nc2._callbacks = {
-            "disconnected_cb": kwargs["disconnected_cb"],
-            "reconnected_cb": kwargs["reconnected_cb"],
-            "closed_cb": kwargs["closed_cb"],
-            "error_cb": kwargs["error_cb"],
-        }
-        return fake_nc2
-
-    monkeypatch.setattr(nats, "connect", fake_connect2)
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc2)
     adapter2 = NatsTransportAdapter(
         config=NatsTransportConfig(name="lead-2", jetstream_enabled=False),
         mapper=NatsSubjectMapper(team_id="team_1"),
@@ -407,18 +370,9 @@ async def test_publish_waits_for_short_reconnect_blip_and_publishes_once(monkeyp
     fake_js = _FakeJetStream()
     fake_nc.jetstream = lambda: fake_js  # type: ignore[method-assign]
 
-    async def fake_connect(**kwargs: Any) -> _FakeNatsClient:
-        fake_nc._callbacks = {
-            "disconnected_cb": kwargs["disconnected_cb"],
-            "reconnected_cb": kwargs["reconnected_cb"],
-            "closed_cb": kwargs["closed_cb"],
-            "error_cb": kwargs["error_cb"],
-        }
-        return fake_nc
+    import nats.aio.client as nats_client
 
-    import nats
-
-    monkeypatch.setattr(nats, "connect", fake_connect)
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc)
     monkeypatch.setattr(nats_adapter_module, "PUBLISH_RECONNECT_WAIT_SECONDS", 1.0)
 
     adapter = NatsTransportAdapter(
@@ -460,18 +414,9 @@ async def test_publish_during_long_outage_raises_typed_error_and_never_buffers(m
     fake_js = _FakeJetStream()
     fake_nc.jetstream = lambda: fake_js  # type: ignore[method-assign]
 
-    async def fake_connect(**kwargs: Any) -> _FakeNatsClient:
-        fake_nc._callbacks = {
-            "disconnected_cb": kwargs["disconnected_cb"],
-            "reconnected_cb": kwargs["reconnected_cb"],
-            "closed_cb": kwargs["closed_cb"],
-            "error_cb": kwargs["error_cb"],
-        }
-        return fake_nc
+    import nats.aio.client as nats_client
 
-    import nats
-
-    monkeypatch.setattr(nats, "connect", fake_connect)
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc)
     monkeypatch.setattr(nats_adapter_module, "PUBLISH_RECONNECT_WAIT_SECONDS", 0.08)
 
     adapter = NatsTransportAdapter(
@@ -502,18 +447,9 @@ async def test_publish_during_long_outage_raises_typed_error_and_never_buffers(m
 async def test_publish_wakes_immediately_with_closed_error_if_client_closes_during_wait(monkeypatch) -> None:
     fake_nc = _FakeNatsClient()
 
-    async def fake_connect(**kwargs: Any) -> _FakeNatsClient:
-        fake_nc._callbacks = {
-            "disconnected_cb": kwargs["disconnected_cb"],
-            "reconnected_cb": kwargs["reconnected_cb"],
-            "closed_cb": kwargs["closed_cb"],
-            "error_cb": kwargs["error_cb"],
-        }
-        return fake_nc
+    import nats.aio.client as nats_client
 
-    import nats
-
-    monkeypatch.setattr(nats, "connect", fake_connect)
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc)
     monkeypatch.setattr(nats_adapter_module, "PUBLISH_RECONNECT_WAIT_SECONDS", 5.0)
 
     adapter = NatsTransportAdapter(
@@ -707,56 +643,133 @@ async def _record_async(target: list[str], value: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_reconnect_validates_streams_and_closes_on_topology_mismatch_only(monkeypatch) -> None:
+async def test_reconnect_validates_streams_retries_transient_errors_and_closes_on_mismatch(
+    monkeypatch, caplog
+) -> None:
     fake_nc = _FakeNatsClient()
     fake_js = _FakeJetStream()
     fake_nc.jetstream = lambda: fake_js  # type: ignore[method-assign]
 
-    async def fake_connect(**kwargs: Any) -> _FakeNatsClient:
-        fake_nc._callbacks = {
-            "disconnected_cb": kwargs["disconnected_cb"],
-            "reconnected_cb": kwargs["reconnected_cb"],
-            "closed_cb": kwargs["closed_cb"],
-            "error_cb": kwargs["error_cb"],
-        }
-        return fake_nc
+    import nats.aio.client as nats_client
 
-    import nats
-
-    monkeypatch.setattr(nats, "connect", fake_connect)
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc)
+    monkeypatch.setattr(nats_adapter_module, "_RECONNECT_VALIDATE_RETRY_DELAYS_SECONDS", (0.01, 0.01))
+    logger = logging.getLogger("tests.nats.reconnect.validate")
     closed_events: list[Optional[BaseException]] = []
     adapter = NatsTransportAdapter(
         config=NatsTransportConfig(name="agent-topo", jetstream_enabled=True),
         mapper=NatsSubjectMapper(team_id="team_1"),
+        logger=logger,
         on_unexpected_close=lambda exc: closed_events.append(exc),
     )
 
-    validation_calls = 0
+    outcomes: list[Optional[Exception]] = [
+        None,  # initial connect()
+        # First reconnect: all 3 attempts fail transiently -> warn once, stay open.
+        ServiceUnavailableError(code=503, description="JetStream system temporarily unavailable"),
+        ServiceUnavailableError(code=503, description="JetStream system temporarily unavailable"),
+        ServiceUnavailableError(code=503, description="JetStream system temporarily unavailable"),
+        # Second reconnect (C11): transient error on attempt 1, then NatsTopologyMismatch on attempt 2 -> close.
+        ServiceUnavailableError(code=503, description="JetStream system temporarily unavailable"),
+        NatsTopologyMismatch("Stream TEAM_1_WORK is missing; start the topology owner first."),
+    ]
 
     async def validate_behavior() -> None:
-        nonlocal validation_calls
-        validation_calls += 1
-        if validation_calls == 1:
-            return
-        if validation_calls == 2:
-            raise asyncio.TimeoutError("leader election")
-        raise NatsTopologyMismatch("Stream TEAM_1_WORK is missing; start the topology owner first.")
+        outcome = outcomes.pop(0)
+        if outcome is not None:
+            raise outcome
 
     monkeypatch.setattr(adapter, "validate_streams", validate_behavior)
     await adapter.connect()
 
-    # Transient TimeoutError on reconnect does NOT close the client.
-    await fake_nc._callbacks["reconnected_cb"]()
-    await asyncio.sleep(0.05)
+    # Persistent transient errors exhaust retries, log one warning, and keep the connection open.
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        await fake_nc._callbacks["reconnected_cb"]()
+        assert adapter._lifecycle.validate_task is not None
+        await asyncio.wait_for(adapter._lifecycle.validate_task, timeout=2.0)
     assert fake_nc.is_closed is False
     assert closed_events == []
+    warnings = [r for r in caplog.records if "event=nats_reconnect_topology_check_failed" in r.getMessage()]
+    assert len(warnings) == 1
 
-    # Missing stream (NatsTopologyMismatch) closes unexpectedly and notifies handler once.
+    # Transient failure followed by NatsTopologyMismatch on retry closes unexpectedly and notifies once.
     await fake_nc._callbacks["reconnected_cb"]()
+    assert adapter._lifecycle.validate_task is not None
+    await asyncio.wait_for(adapter._lifecycle.validate_task, timeout=2.0)
     await asyncio.sleep(0.05)
     assert fake_nc.is_closed is True
     assert len(closed_events) == 1
     assert isinstance(closed_events[0], NatsTopologyMismatch)
+
+
+@pytest.mark.asyncio
+async def test_initial_connect_thins_warnings_and_aborts_on_repeated_credential_refusal(
+    monkeypatch, caplog
+) -> None:
+    """C12: initial connect uses thinned WARNING logs without tracebacks and stops on 2nd auth refusal."""
+
+    import nats.aio.client as nats_client
+
+    # Part 1: unreachable server retries log thinned WARNING without traceback.
+    fake_nc_down = _FakeNatsClient()
+
+    async def connect_unreachable(**kwargs: Any) -> None:
+        fake_nc_down.options = {"allow_reconnect": True, "max_reconnect_attempts": kwargs["max_reconnect_attempts"]}
+        error_cb = kwargs["error_cb"]
+        for _ in range(35):
+            await error_cb(ConnectionRefusedError("connection refused"))
+        raise NoServersError
+
+    fake_nc_down.connect = connect_unreachable  # type: ignore[method-assign]
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc_down)
+    logger = logging.getLogger("tests.nats.initial_connect")
+    unexpected: list[Optional[BaseException]] = []
+    adapter = NatsTransportAdapter(
+        config=NatsTransportConfig(name="startup-1", jetstream_enabled=False),
+        mapper=NatsSubjectMapper(team_id="team_1"),
+        logger=logger,
+        on_unexpected_close=lambda exc: unexpected.append(exc),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        with pytest.raises(NoServersError):
+            await adapter.connect()
+
+    connect_logs = [r for r in caplog.records if "event=nats_connect_failed" in r.getMessage()]
+    assert len(connect_logs) == 2
+    assert all(r.levelno == logging.WARNING and r.exc_info is None for r in connect_logs)
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert unexpected == []
+
+    # Part 2: repeated credential refusal during initial connect sets allow_reconnect=False on 2nd refusal.
+    caplog.clear()
+    fake_nc_auth = _FakeNatsClient()
+    attempts = 0
+
+    async def connect_bad_auth(**kwargs: Any) -> None:
+        nonlocal attempts
+        fake_nc_auth.options = {"allow_reconnect": True, "max_reconnect_attempts": kwargs["max_reconnect_attempts"]}
+        error_cb = kwargs["error_cb"]
+        for _ in range(10):
+            attempts += 1
+            err = NatsError("nats: 'Authorization Violation'")
+            await error_cb(err)
+            if not fake_nc_auth.options["allow_reconnect"]:
+                raise err
+        raise NoServersError
+
+    fake_nc_auth.connect = connect_bad_auth  # type: ignore[method-assign]
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc_auth)
+
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        with pytest.raises(NatsError, match="Authorization Violation"):
+            await adapter.connect()
+
+    assert attempts == 2
+    assert fake_nc_auth.options["allow_reconnect"] is False
+    assert any("event=nats_connect_aborted" in r.getMessage() for r in caplog.records)
+    assert not [r for r in caplog.records if r.exc_info is not None]
+    assert unexpected == []
 
 
 def test_unexpected_close_signal_watchdog_forces_exit_on_stuck_cleanup_and_cancels_on_normal_exit() -> None:

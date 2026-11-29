@@ -24,11 +24,11 @@ from custom_transport.base import (
     InboundDelivery,
     SubscriptionDelivery,
     TransportPublishOptions,
+    TransportReconnectingError,
 )
 from custom_transport.nats_adapter import (
     NatsTransportAdapter,
     NatsTransportConfig,
-    TransportReconnectingError,
 )
 from custom_transport.subjects import NatsSubjectMapper
 from tests.owned_processes import stop_owned_process
@@ -185,12 +185,19 @@ async def test_live_adapter_reconnects_after_outage_longer_than_old_window_and_r
             fetch_policy=FetchPolicy.CONTINUOUS,
         )
 
-        # Stop nats-server for longer than the old 60 * 0.05 = 3.0s reconnect window.
+        # Stop nats-server and wait until reconnect attempts strictly exceed the
+        # old 60-attempt cap (61 failed attempts evicted the server under the old
+        # setting) regardless of machine load.
+        min_attempts = nats_adapter_module.DEFAULT_INITIAL_CONNECT_MAX_RECONNECT_ATTEMPTS + 5
         server.stop()
         await _wait_until(lambda: not adapter.connected, timeout=5.0)
         assert adapter.connected is False
 
-        await asyncio.sleep(3.8)
+        await _wait_until(
+            lambda: adapter._lifecycle.reconnect_attempts > min_attempts,
+            timeout=20.0,
+        )
+        assert adapter._lifecycle.reconnect_attempts > min_attempts
         assert adapter.connected is False
         assert adapter._nc is not None and not adapter._nc.is_closed
         assert unexpected_closes == []
@@ -405,6 +412,41 @@ async def test_live_publish_blip_publishes_once_and_long_outage_raises_with_no_l
         info_after = await adapter._js.stream_info(work_stream)
         # Still only the 1 message from Case 1 — the failed Case 2 send was never buffered or delivered.
         assert info_after.state.messages == 1
+    finally:
+        if adapter is not None:
+            await adapter.close()
+        server.stop()
+
+
+async def test_live_initial_connect_aborts_after_two_credential_refusals(
+    tmp_path: Path,
+) -> None:
+    """C12: wrong credentials at initial connect fail fast after 2 refusals instead of retrying 60 times."""
+    from nats.errors import Error as NatsError
+
+    server = _RestartableNatsServer(tmp_path, user="agent", password="correct-password")
+    unexpected_closes: list[Optional[BaseException]] = []
+    adapter: Optional[NatsTransportAdapter] = None
+    try:
+        url = server.start()
+        adapter = NatsTransportAdapter(
+            config=NatsTransportConfig(
+                servers=[url],
+                name="live-c12-bad-auth",
+                user="agent",
+                password="wrong-password",
+                jetstream_enabled=False,
+                initial_connect_max_reconnect_attempts=60,
+                reconnect_time_wait_seconds=0.05,
+            ),
+            mapper=NatsSubjectMapper(team_id="team_c12"),
+            on_unexpected_close=lambda exc: unexpected_closes.append(exc),
+        )
+        with pytest.raises((AuthorizationError, NatsError)):
+            await asyncio.wait_for(adapter.connect(reconcile_topology=False), timeout=5.0)
+        assert adapter._lifecycle.reconnect_attempts == 2
+        assert adapter.connected is False
+        assert unexpected_closes == []
     finally:
         if adapter is not None:
             await adapter.close()

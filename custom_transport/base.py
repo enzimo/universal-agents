@@ -12,6 +12,20 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 DeliveryHandler = Callable[["InboundDelivery"], Awaitable[None]]
 
 
+class TransportReconnectingError(RuntimeError):
+    """Raised when a publish waits out the reconnect window while the message server is down.
+
+    The message is not passed to the transport's outbound buffer, so it is never
+    delivered later after the caller has been told the send failed.
+    """
+
+    def __init__(
+        self,
+        message: str = "The message server is reconnecting; please try again shortly.",
+    ) -> None:
+        super().__init__(message)
+
+
 class SubscriptionDelivery(StrEnum):
     """Transport delivery mode for a subscription."""
 

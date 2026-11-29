@@ -8,8 +8,6 @@ import errno
 import inspect
 import json
 import logging
-import os
-import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -29,6 +27,7 @@ from custom_transport.base import (
     SubscriptionDelivery,
     SubscriptionHandle,
     TransportPublishOptions,
+    TransportReconnectingError,
 )
 from custom_transport.dead_letters import (
     HEADER_COPY_ID,
@@ -63,6 +62,10 @@ from custom_transport.nats_consumer_state import StreamConsumerCapacity, server_
 from custom_transport.nats_topology import NatsStreamTopology, NatsTopologyMismatch
 from custom_transport.send_barrier import before_send
 from custom_transport.subjects import NatsSubjectMapper
+from custom_transport.unexpected_close import (
+    UnexpectedCloseHandler,
+    format_error_summary,
+)
 from release_version import release_version
 
 
@@ -76,17 +79,17 @@ PUBLISH_RECONNECT_WAIT_SECONDS = 10.0
 # Once connect() succeeds, max_reconnect_attempts switches to -1 (unlimited).
 DEFAULT_INITIAL_CONNECT_MAX_RECONNECT_ATTEMPTS = 60
 DEFAULT_RECONNECT_TIME_WAIT_SECONDS = 2.0
-# Consecutive credential refusals during reconnect before the client stops
-# retrying and closes unexpectedly (matches the NATS Go client).
+# Consecutive credential refusals during initial connect or reconnect before
+# stopping retries and failing/closing unexpectedly (matches the NATS Go client).
 _MAX_CONSECUTIVE_AUTH_REFUSALS = 2
-# Thin out repeated reconnect failure logs during long outages: log the first
-# attempt, then every N attempts or once per interval, without tracebacks.
+# Thin out repeated connect/reconnect failure logs during long outages: log the
+# first attempt, then every N attempts or once per interval, without tracebacks.
 _RECONNECT_LOG_EVERY_ATTEMPTS = 30
 _RECONNECT_LOG_EVERY_SECONDS = 60.0
-# Default deadline for process cleanup after an unexpected NATS close before
-# forcing os._exit(1) so a supervisor can restart a process whose cleanup hung
-# on the dead connection.
-DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS = 45.0
+# Backoff delays between transient post-reconnect stream validation retries
+# (~30 seconds total) so clustered JetStream leader elections settle before we
+# give up on verifying that streams survived the outage.
+_RECONNECT_VALIDATE_RETRY_DELAYS_SECONDS: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 15.0)
 _CREDENTIAL_REFUSAL_MARKERS = (
     "authorization violation",
     "authentication expired",
@@ -100,22 +103,6 @@ _DROPPED = "dropped"
 # Longest text taken from an unreadable message into a log line.
 _LOGGED_TEXT_LIMIT = 120
 _LOGGED_ERROR_LIMIT = 5
-
-UnexpectedCloseHandler = Callable[[Optional[BaseException]], Any]
-
-
-class TransportReconnectingError(RuntimeError):
-    """Raised when a publish waits out the reconnect window while NATS is disconnected.
-
-    The message is not passed to nats-py's outbound buffer, so it is never
-    delivered later after the caller has been told the send failed.
-    """
-
-    def __init__(
-        self,
-        message: str = "The message server is reconnecting; please try again shortly.",
-    ) -> None:
-        super().__init__(message)
 
 
 def _strip_url_credentials(raw_url: Any) -> str:
@@ -148,17 +135,6 @@ def _safe_server_label(nc: Any, fallback_servers: Iterable[str]) -> str:
     return ",".join(labels) if labels else "unknown"
 
 
-def _error_summary(exc: Optional[BaseException]) -> str:
-    """Short one-line summary of an exception for structured logs."""
-
-    if exc is None:
-        return "none"
-    text = " ".join(str(exc).split())
-    if text:
-        return f"{type(exc).__name__}: {text[:_LOGGED_TEXT_LIMIT * 2]}"
-    return type(exc).__name__
-
-
 def _is_credential_refusal(exc: BaseException) -> bool:
     """Whether NATS refused the client's credentials rather than a transient outage."""
 
@@ -182,6 +158,8 @@ class _ConnectionLifecycle:
 
     deliberate_close: bool = False
     unexpected_close_notified: bool = False
+    initial_connecting: bool = False
+    connecting_client: Any = None
     reconnecting: bool = False
     disconnected_logged: bool = False
     aborting: bool = False
@@ -193,102 +171,6 @@ class _ConnectionLifecycle:
     connected_event: asyncio.Event = field(default_factory=asyncio.Event)
     force_close_task: Optional[asyncio.Task[Any]] = None
     validate_task: Optional[asyncio.Task[Any]] = None
-
-
-class UnexpectedCloseSignal:
-    """Shared process-level trigger for an unexpected NATS client close.
-
-    Records the trigger once, logs a structured event, invokes the caller's
-    graceful stop callback, and optionally arms a daemon watchdog timer that
-    forces ``os._exit(1)`` if cleanup hangs on the dead connection past the
-    grace window. Call ``cancel_deadline()`` once normal cleanup finishes.
-    """
-
-    def __init__(
-        self,
-        *,
-        force_exit_after_seconds: Optional[float] = None,
-        force_exit_fn: Callable[[int], Any] = os._exit,
-    ) -> None:
-        self.triggered = False
-        self.error: Optional[BaseException] = None
-        self._force_exit_after_seconds = force_exit_after_seconds
-        self._force_exit_fn = force_exit_fn
-        self._lock = threading.Lock()
-        self._timer: Optional[threading.Timer] = None
-
-    def make_handler(
-        self,
-        logger: logging.Logger,
-        *,
-        event: str,
-        stop: Callable[[], Any],
-        extra_fields: Optional[dict[str, Any]] = None,
-        forced_exit_event: Optional[str] = None,
-    ) -> UnexpectedCloseHandler:
-        """Build an at-most-once unexpected-close callback for one process entry point."""
-
-        suffix = ""
-        if extra_fields:
-            suffix = " " + " ".join(f"{key}={value}" for key, value in extra_fields.items())
-        force_event = forced_exit_event or f"{event}_exit_forced"
-
-        def _on_unexpected_close(exc: Optional[BaseException]) -> None:
-            with self._lock:
-                if self.triggered:
-                    return
-                self.triggered = True
-                self.error = exc
-            logger.error(
-                "The NATS connection closed unexpectedly; stopping so the supervisor can restart "
-                "this process. event=%s error=%s%s",
-                event,
-                _error_summary(exc),
-                suffix,
-            )
-            self._arm_deadline(logger, force_event, suffix)
-            try:
-                stop()
-            except Exception:
-                logger.exception(
-                    "Unexpected-close stop callback failed. event=%s_stop_failed%s",
-                    event,
-                    suffix,
-                )
-
-        return _on_unexpected_close
-
-    def _arm_deadline(self, logger: logging.Logger, force_event: str, suffix: str) -> None:
-        grace = self._force_exit_after_seconds
-        if grace is None or grace <= 0:
-            return
-
-        def _force_exit() -> None:
-            logger.error(
-                "Cleanup did not finish within %.1fs after the NATS connection closed; "
-                "forcing non-zero exit so the supervisor can restart this process. "
-                "event=%s grace_seconds=%.1f%s",
-                grace,
-                force_event,
-                grace,
-                suffix,
-            )
-            self._force_exit_fn(1)
-
-        timer = threading.Timer(grace, _force_exit)
-        timer.daemon = True
-        with self._lock:
-            self._timer = timer
-        timer.start()
-
-    def cancel_deadline(self) -> None:
-        """Disarm the forced-exit watchdog once graceful cleanup has finished."""
-
-        with self._lock:
-            timer = self._timer
-            self._timer = None
-        if timer is not None:
-            timer.cancel()
 
 
 def _undecodable_identity(data: Any) -> tuple[Optional[str], Optional[str]]:
@@ -591,7 +473,7 @@ class NatsTransportAdapter:
 
     async def connect(self, *, reconcile_topology: bool = False) -> None:
         try:
-            import nats
+            from nats.aio.client import Client as NatsClient
         except (
             ImportError
         ) as exc:  # pragma: no cover - exercised only without optional dependency
@@ -641,7 +523,24 @@ class NatsTransportAdapter:
 
             kwargs["inbox_prefix"] = REPLY_INBOX_PREFIX.format(runtime=self.config.reply_inbox_runtime).encode("ascii")
         self._closing = False
-        self._nc = await nats.connect(**kwargs)
+        nc = NatsClient()
+        lifecycle.initial_connecting = True
+        lifecycle.connecting_client = nc
+        try:
+            await nc.connect(**kwargs)
+        except Exception:
+            lifecycle.deliberate_close = True
+            with contextlib.suppress(Exception):
+                await nc.close()
+            raise
+        finally:
+            lifecycle.initial_connecting = False
+            lifecycle.connecting_client = None
+        self._nc = nc
+        lifecycle.reconnect_attempts = 0
+        lifecycle.consecutive_auth_refusals = 0
+        lifecycle.last_reconnect_log_at = None
+        lifecycle.last_reconnect_log_attempt = 0
         options = getattr(self._nc, "options", None)
         if isinstance(options, dict):
             options["max_reconnect_attempts"] = self.config.max_reconnect_attempts
@@ -870,18 +769,34 @@ class NatsTransportAdapter:
             return
         if lifecycle.aborting:
             return
-        nc = self._nc
+        nc = self._nc or lifecycle.connecting_client
         # nats-py flips _status to CONNECTING during _process_connect_init()
         # inside _attempt_reconnect() and restores RECONNECTING only after
         # error_cb returns, so track lifecycle.reconnecting alongside nc.is_reconnecting.
         is_reconnecting = lifecycle.reconnecting or (
             nc is not None and bool(getattr(nc, "is_reconnecting", False))
         )
-        if nc is not None and is_reconnecting:
+        if nc is not None and (lifecycle.initial_connecting or is_reconnecting):
             lifecycle.reconnect_attempts += 1
             if _is_credential_refusal(exc):
                 lifecycle.consecutive_auth_refusals += 1
                 if lifecycle.consecutive_auth_refusals >= _MAX_CONSECUTIVE_AUTH_REFUSALS:
+                    if lifecycle.initial_connecting:
+                        self._logger.error(
+                            "NATS refused credentials repeatedly during initial connect; aborting connect. "
+                            "event=nats_connect_aborted reason=credential_refused client_name=%s "
+                            "server=%s attempt=%s consecutive_refusals=%s error=%s",
+                            self.config.name or "",
+                            _safe_server_label(nc, self.config.servers),
+                            lifecycle.reconnect_attempts,
+                            lifecycle.consecutive_auth_refusals,
+                            format_error_summary(exc),
+                        )
+                        options = getattr(nc, "options", None)
+                        if isinstance(options, dict):
+                            options["allow_reconnect"] = False
+                        lifecycle.aborting = True
+                        return
                     self._logger.error(
                         "NATS refused credentials repeatedly during reconnect; closing client. "
                         "event=nats_reconnect_aborted reason=credential_refused client_name=%s "
@@ -890,18 +805,25 @@ class NatsTransportAdapter:
                         _safe_server_label(nc, self.config.servers),
                         lifecycle.reconnect_attempts,
                         lifecycle.consecutive_auth_refusals,
-                        _error_summary(exc),
+                        format_error_summary(exc),
                     )
                     self._close_unexpectedly(lifecycle, nc, exc)
                     return
             else:
                 lifecycle.consecutive_auth_refusals = 0
-            self._log_thinned_reconnect_error(lifecycle, nc, exc)
+            self._log_thinned_reconnect_error(
+                lifecycle, nc, exc, initial_connect=lifecycle.initial_connecting
+            )
             return
         self._logger.error("NATS client error: %s", exc, exc_info=exc)
 
     def _log_thinned_reconnect_error(
-        self, lifecycle: _ConnectionLifecycle, nc: Any, exc: Exception
+        self,
+        lifecycle: _ConnectionLifecycle,
+        nc: Any,
+        exc: Exception,
+        *,
+        initial_connect: bool = False,
     ) -> None:
         attempt = lifecycle.reconnect_attempts
         now = time.monotonic()
@@ -915,15 +837,19 @@ class NatsTransportAdapter:
             return
         lifecycle.last_reconnect_log_at = now
         lifecycle.last_reconnect_log_attempt = attempt
+        event = "nats_connect_failed" if initial_connect else "nats_reconnect_failed"
+        phase = "initial connect" if initial_connect else "reconnect"
         self._logger.warning(
-            "NATS reconnect attempt failed; retrying. "
-            "event=nats_reconnect_failed client_name=%s server=%s attempt=%s "
+            "NATS %s attempt failed; retrying. "
+            "event=%s client_name=%s server=%s attempt=%s "
             "error_type=%s error=%s",
+            phase,
+            event,
             self.config.name or "",
             _safe_server_label(nc, self.config.servers),
             attempt,
             type(exc).__name__,
-            _error_summary(exc),
+            format_error_summary(exc),
         )
 
     def _close_unexpectedly(
@@ -952,7 +878,7 @@ class NatsTransportAdapter:
         lifecycle.reconnecting = not lifecycle.deliberate_close and not self._closing
         nc = self._nc
         server = _safe_server_label(nc, self.config.servers)
-        last_error = _error_summary(
+        last_error = format_error_summary(
             lifecycle.fatal_error or (getattr(nc, "last_error", None) if nc is not None else None)
         )
         if lifecycle.deliberate_close or self._closing:
@@ -996,7 +922,9 @@ class NatsTransportAdapter:
         lifecycle.last_reconnect_log_attempt = 0
         stats = getattr(nc, "stats", None)
         reconnects = stats.get("reconnects", 0) if isinstance(stats, dict) else 0
-        last_error = _error_summary(getattr(nc, "last_error", None) if nc is not None else None)
+        last_error = format_error_summary(
+            getattr(nc, "last_error", None) if nc is not None else None
+        )
         self._logger.info(
             "NATS connection restored. "
             "event=nats_reconnected client_name=%s server=%s attempt=%s reconnects=%s last_error=%s",
@@ -1023,33 +951,54 @@ class NatsTransportAdapter:
     async def _validate_streams_after_reconnect(
         self, lifecycle: _ConnectionLifecycle, nc: Any
     ) -> None:
-        try:
-            await self.validate_streams()
-        except asyncio.CancelledError:
-            return
-        except NatsTopologyMismatch as exc:
-            if lifecycle.deliberate_close or self._closing or self._nc is not nc:
+        attempt = 0
+        for delay in (*_RECONNECT_VALIDATE_RETRY_DELAYS_SECONDS, None):
+            if (
+                lifecycle.deliberate_close
+                or self._closing
+                or self._nc is not nc
+                or not bool(getattr(nc, "is_connected", False))
+            ):
                 return
-            self._logger.error(
-                "JetStream streams are missing or changed after NATS reconnect; closing client "
-                "so the supervisor can restart and re-establish topology. "
-                "event=nats_reconnect_topology_mismatch client_name=%s server=%s error=%s",
-                self.config.name or "",
-                _safe_server_label(nc, self.config.servers),
-                _error_summary(exc),
-            )
-            self._close_unexpectedly(lifecycle, nc, exc)
-        except Exception as exc:
-            if lifecycle.deliberate_close or self._closing or self._nc is not nc:
+            attempt += 1
+            try:
+                await self.validate_streams()
                 return
-            self._logger.warning(
-                "Could not validate JetStream streams right after NATS reconnect; keeping "
-                "connection open. event=nats_reconnect_topology_check_failed client_name=%s "
-                "server=%s error=%s",
-                self.config.name or "",
-                _safe_server_label(nc, self.config.servers),
-                _error_summary(exc),
-            )
+            except asyncio.CancelledError:
+                return
+            except NatsTopologyMismatch as exc:
+                if lifecycle.deliberate_close or self._closing or self._nc is not nc:
+                    return
+                self._logger.error(
+                    "JetStream streams are missing or changed after NATS reconnect; closing client "
+                    "so the supervisor can restart and re-establish topology. "
+                    "event=nats_reconnect_topology_mismatch client_name=%s server=%s attempt=%s error=%s",
+                    self.config.name or "",
+                    _safe_server_label(nc, self.config.servers),
+                    attempt,
+                    format_error_summary(exc),
+                )
+                self._close_unexpectedly(lifecycle, nc, exc)
+                return
+            except Exception as exc:
+                if lifecycle.deliberate_close or self._closing or self._nc is not nc:
+                    return
+                if delay is not None:
+                    if not bool(getattr(nc, "is_connected", False)):
+                        return
+                    await asyncio.sleep(delay)
+                    continue
+                self._logger.warning(
+                    "Could not validate JetStream streams after NATS reconnect (%s attempts); "
+                    "keeping connection open. event=nats_reconnect_topology_check_failed "
+                    "client_name=%s server=%s attempts=%s error=%s",
+                    attempt,
+                    self.config.name or "",
+                    _safe_server_label(nc, self.config.servers),
+                    attempt,
+                    format_error_summary(exc),
+                )
+                return
 
     async def _handle_nats_closed(self, lifecycle: _ConnectionLifecycle) -> None:
         # Unblock any publish waiting for reconnect so it fails immediately.
@@ -1077,7 +1026,7 @@ class NatsTransportAdapter:
             self.config.name or "",
             server,
             lifecycle.reconnect_attempts,
-            _error_summary(last_error),
+            format_error_summary(last_error),
         )
         self._dead_letter_subscriptions.clear()
         handler = self._on_unexpected_close

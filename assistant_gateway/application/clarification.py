@@ -198,6 +198,8 @@ class GatewayClarificationCore:
         if not parent_task_id:
             return False
         manager_id = self._manager.manager_id
+        # Conservatively keep waiting questions open while no team lead is known
+        # or while the gateway is reconnecting to the message server.
         if manager_id is None or not self._manager.connected:
             return True
         session = self._session_repository.get_session(pending_query.session_key)
