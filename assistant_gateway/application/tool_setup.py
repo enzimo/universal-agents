@@ -635,15 +635,24 @@ class GatewayToolSetups:
             instructions=instructions,
         )
 
-    async def external_step_done(self, setup_request_id: str, *, person_id: str, step_title: str) -> bool:
+    async def external_step_done(
+        self,
+        setup_request_id: str,
+        *,
+        person_id: str,
+        step_title: str,
+        step_id: str | None = None,
+    ) -> bool:
         """The person marked an external step done (the workflow page); False when it is not theirs or not waiting.
 
         ``step_title`` is the step's title the workflow page stores, which
         trusted code wrote from the catalog when the page opened (never words
-        from the browser); it is the row the person clicked. Marking a step
-        done is a ``person_action`` result like the person's own ``/link``,
-        with its own words: "You marked the Gitea setup step 'Create a Gitea
-        token' done."
+        from the browser); it is the row the person clicked. ``step_id`` is the
+        catalog step id stored on that same workflow link, used as a fallback
+        for pre-upgrade waiting rows whose ``gateway_tool_setups.step_id`` is
+        still NULL. Marking a step done is a ``person_action`` result like the
+        person's own ``/link``, with its own words: "You marked the Gitea setup
+        step 'Create a Gitea token' done."
         """
 
         record = self._setups.get_tool_setup(setup_request_id)
@@ -664,7 +673,13 @@ class GatewayToolSetups:
             )
         what = self._page_what(record, title)
         ending = PageEnding(TOOL_SETUP_COMPLETED, f"The person marked {what} done.", closing=f"You marked {what} done.")
-        return await self._finish(setup_request_id, ending, attempt=1, source=TOOL_SETUP_SOURCE_PERSON)
+        return await self._finish(
+            setup_request_id,
+            ending,
+            attempt=1,
+            source=TOOL_SETUP_SOURCE_PERSON,
+            step_id=step_id,
+        )
 
     def _page_what(self, record: ToolSetupRecord, step_title: str = "") -> str:
         """The record's page in plain words, with the tool named as its page named it."""
@@ -1100,6 +1115,7 @@ class GatewayToolSetups:
         *,
         attempt: int | None,
         source: str,
+        step_id: str | None = None,
     ) -> bool:
         """Claim the waiting record with its one result and send it; False when another path finished it.
 
@@ -1110,7 +1126,7 @@ class GatewayToolSetups:
         record = self._setups.get_tool_setup(setup_request_id)
         if record is None or record.status != SETUP_STATUS_WAITING:
             return False
-        result = self._result_for(record, ending, attempt=attempt, source=source)
+        result = self._result_for(record, ending, attempt=attempt, source=source, step_id=step_id)
         if not self._setups.finish_tool_setup(setup_request_id, status=ending.status, result_json=result.model_dump_json()):
             return False
         if ending.status == TOOL_SETUP_COMPLETED and source == TOOL_SETUP_SOURCE_TASK:
@@ -1124,7 +1140,13 @@ class GatewayToolSetups:
         return True
 
     def _result_for(
-        self, record: ToolSetupRecord, ending: PageEnding, *, attempt: int | None, source: str
+        self,
+        record: ToolSetupRecord,
+        ending: PageEnding,
+        *,
+        attempt: int | None,
+        source: str,
+        step_id: str | None = None,
     ) -> ToolSetupResultV1:
         """The task's result for a page that ended, without any address (it is addressed when sent).
 
@@ -1138,6 +1160,7 @@ class GatewayToolSetups:
                 for item in self._setups.list_tool_setups(parent_task_id=record.parent_task_id, tool_id=record.tool_id)
                 if item.kind == record.kind
             )
+        resolved_step_id = (record.step_id or step_id or "").strip() or None
         return ToolSetupResultV1(
             setup_request_id=record.setup_request_id,
             status=ending.status,
@@ -1152,7 +1175,7 @@ class GatewayToolSetups:
             reason_code=ending.reason_code,
             message=ending.message,
             link_id=ending.link_id if ending.status == TOOL_SETUP_COMPLETED else None,
-            step_id=record.step_id,
+            step_id=resolved_step_id,
         )
 
     async def _post_closing(self, record: ToolSetupRecord, ending: PageEnding, source: str) -> None:
@@ -1411,6 +1434,13 @@ class GatewayToolSetups:
         except ValidationError:
             self._mark_unsendable(record, UNSENDABLE_UNREADABLE)
             return None
+        if result.kind == TOOL_SETUP_EXTERNAL_STEP and not (result.step_id and result.step_id.strip()):
+            fallback_step_id = (record.step_id or "").strip()
+            if fallback_step_id:
+                result = result.model_copy(update={"step_id": fallback_step_id})
+            else:
+                self._mark_unsendable(record, UNSENDABLE_UNREADABLE)
+                return None
         session = self._sessions.get_session(record.session_key)
         if session is None:
             self._mark_unsendable(record, UNSENDABLE_SESSION_MISSING)

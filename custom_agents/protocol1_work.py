@@ -33,6 +33,23 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence, TypeVar, get_args
 
+from custom_messages.contracts.credentials_v1 import (
+    CREDENTIAL_DELETION_FLOWS,
+    SecureCredentialCollectionRequest,
+    SecureCredentialCollectionResult,
+    SecureCredentialFieldSpec,
+    SignupAutomationRequest,
+    TOOL_SETUP_ACCOUNT_LINK,
+    TOOL_SETUP_EXTERNAL_STEP,
+    TOOL_SETUP_OWNER_PERSON,
+    TOOL_SETUP_OWNER_TEAM,
+    TOOL_SETUP_SIGN_IN,
+    TOOL_SETUP_SOURCE_TASK,
+    TOOL_SETUP_TEAM_SIGN_IN_APP,
+    TOOL_SETUP_UNAVAILABLE,
+    ToolSetupRequestV1,
+    ToolSetupResultV1,
+)
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
@@ -52,9 +69,14 @@ from custom_messages.enums import (
     TaskQueryReason,
 )
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
-from custom_messages.wire.models import PersonNotifyBodyReasonCode
+from custom_messages.wire.models import (
+    CredentialFieldKind,
+    CredentialVisibleKind,
+    PersonNotifyBodyReasonCode,
+)
 from custom_messages.wire.queues import QueueConsumer, agent_consumers
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.base import FetchPolicy
@@ -90,6 +112,7 @@ from custom_transport.protocol1.work_blobs import (
     decode_root_request_blob,
     encode_long_text_blob,
     encode_protocol1_notify_attachment,
+    encode_template_variant_blob,
     normalize_blob_name,
     validate_protocol1_media_type,
 )
@@ -130,6 +153,23 @@ _SIMPLE_FAILURE_CATEGORIES = frozenset(
 PROTOCOL1_NOTIFY_REASON_CODES: frozenset[str] = frozenset(
     str(code) for code in get_args(PersonNotifyBodyReasonCode.model_fields["code"].annotation)
 )
+PROTOCOL1_CREDENTIAL_FIELD_KINDS: frozenset[str] = frozenset(
+    str(kind) for kind in get_args(CredentialFieldKind)
+)
+PROTOCOL1_CREDENTIAL_VISIBLE_KINDS: frozenset[str] = frozenset(
+    str(kind) for kind in get_args(CredentialVisibleKind)
+)
+PROTOCOL1_CREDENTIAL_VALUE_SOURCES: frozenset[str] = frozenset(
+    {
+        "user_input",
+        "agent_supplied_metadata",
+        "user_or_agent_supplied_metadata",
+        "store_generated_secret",
+    }
+)
+_STEP_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+_GEN_POLICY_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_CREDENTIAL_VALUE_MAX = 1000
 
 
 class UnknownPersonRefError(RuntimeError):
@@ -174,6 +214,33 @@ class DecodedProtocol1TaskAnswer:
     attachments: tuple[dict[str, Any], ...]
     person_ref: Optional[str]
     canonical_user_id: Optional[str]
+    taken_over_from_agent_id: Optional[str] = None
+    stored_at: Optional[datetime] = None
+
+
+@dataclass(frozen=True)
+class DecodedProtocol1CredentialFormResult:
+    """Decoded agent-side representation of a verified protocol 1 ``credential.form.result`` frame."""
+
+    envelope: MessageEnvelope
+    form_id: str
+    task_id: str
+    status: str
+    flow: str
+    taken_over_from_agent_id: Optional[str] = None
+    stored_at: Optional[datetime] = None
+
+
+@dataclass(frozen=True)
+class DecodedProtocol1ToolSetupResult:
+    """Decoded agent-side representation of a verified protocol 1 ``tool.setup.result`` frame."""
+
+    envelope: MessageEnvelope
+    setup_request_id: str
+    task_id: str
+    tool_id: str
+    status: str
+    kind: str
     taken_over_from_agent_id: Optional[str] = None
     stored_at: Optional[datetime] = None
 
@@ -808,12 +875,505 @@ def build_person_notify_body(
     return body
 
 
+def signup_request_to_credential_collection_request(
+    content: SignupAutomationRequest,
+) -> SecureCredentialCollectionRequest:
+    """Translate ``SignupAutomationRequest`` to ``SecureCredentialCollectionRequest`` (``manual_signup``)."""
+
+    desired_username = (
+        content.desired_username.strip()
+        if isinstance(content.desired_username, str) and content.desired_username.strip()
+        else None
+    )
+    password_field_name = str(content.password_field_name or "password").strip() or "password"
+    return SecureCredentialCollectionRequest(
+        credential_request_id=content.signup_request_id,
+        parent_task_id=content.parent_task_id,
+        service_name=content.service_name,
+        signup_url=content.signup_url,
+        credential_key=content.credential_key,
+        display_name=f"{content.service_name} Login",
+        purpose="Account created for approved agent signup workflow.",
+        store_target=content.store_target or "default",
+        flow="manual_signup",
+        fields=[
+            SecureCredentialFieldSpec(
+                name="username",
+                kind="username",
+                visibility="metadata_visible",
+                value_source="user_or_agent_supplied_metadata",
+                value=desired_username,
+            ),
+            SecureCredentialFieldSpec(
+                name=password_field_name,
+                kind="password",
+                visibility="secret",
+                value_source="user_input",
+            ),
+        ],
+        automation_steps=list(content.automation_steps),
+        user_approved=bool(content.user_approved),
+        continue_task=False,
+    )
+
+
+def _default_credential_form_fields() -> list[SecureCredentialFieldSpec]:
+    """Broker default fields when a collection request omits explicit field specs."""
+
+    return [
+        SecureCredentialFieldSpec(
+            name="username",
+            kind="username",
+            visibility="metadata_visible",
+            value_source="user_or_agent_supplied_metadata",
+            required=True,
+        ),
+        SecureCredentialFieldSpec(
+            name="password",
+            kind="password",
+            visibility="secret",
+            value_source="user_input",
+            required=True,
+        ),
+    ]
+
+
+def _encode_credential_form_field_spec(field: SecureCredentialFieldSpec) -> dict[str, Any]:
+    name = str(field.name or "").strip()
+    if not name or len(name) > 120:
+        raise ValueError(f"Invalid credential.form.request field name {field.name!r}")
+    visibility = str(field.visibility or "").strip()
+    if visibility not in {"metadata_visible", "secret"}:
+        raise ValueError(f"Unsupported credential field visibility {field.visibility!r}")
+    kind = str(field.kind or "").strip()
+    if kind not in PROTOCOL1_CREDENTIAL_FIELD_KINDS:
+        raise ValueError(f"Unsupported credential field kind {field.kind!r}")
+    value_source = str(field.value_source or "").strip()
+    if value_source not in PROTOCOL1_CREDENTIAL_VALUE_SOURCES:
+        raise ValueError(f"Unsupported credential field value_source {field.value_source!r}")
+    if visibility == "secret":
+        if field.value is not None and str(field.value) != "":
+            raise ValueError(f"Secret field {name!r} must not carry a value on the wire.")
+    else:
+        if kind not in PROTOCOL1_CREDENTIAL_VISIBLE_KINDS:
+            raise ValueError(
+                f"metadata_visible field {name!r} cannot use secret kind {kind!r}."
+            )
+    encoded: dict[str, Any] = {
+        "name": name,
+        "required": bool(field.required),
+        "kind": kind,
+        "visibility": visibility,
+        "value_source": value_source,
+    }
+    if visibility == "metadata_visible" and field.value is not None and str(field.value) != "":
+        val = str(field.value)
+        if len(val) > _CREDENTIAL_VALUE_MAX:
+            raise ValueError(f"Visible field {name!r} value exceeds {_CREDENTIAL_VALUE_MAX} characters.")
+        encoded["value"] = val
+    if field.generation_policy and field.generation_policy.strip():
+        policy = field.generation_policy.strip()
+        if not _GEN_POLICY_RE.match(policy):
+            raise ValueError(f"Invalid credential field generation_policy {policy!r}")
+        encoded["generation_policy"] = policy
+    if field.label and field.label.strip():
+        encoded["label"] = field.label.strip()[:200]
+    if field.description and field.description.strip():
+        encoded["description"] = field.description.strip()[:1000]
+    if field.placeholder and field.placeholder.strip():
+        encoded["placeholder"] = field.placeholder.strip()[:200]
+    if field.form is not None:
+        form_obj: dict[str, Any] = {"input_control": field.form.input_control}
+        if field.form.autocomplete and field.form.autocomplete.strip():
+            form_obj["autocomplete"] = field.form.autocomplete.strip()[:64]
+        accept_parts = [str(item).strip() for item in field.form.accept if str(item).strip()]
+        if accept_parts:
+            form_obj["accept"] = ",".join(accept_parts)[:200]
+        if field.form.help_text and field.form.help_text.strip():
+            form_obj["help_text"] = field.form.help_text.strip()[:1000]
+        encoded["form"] = form_obj
+    return encoded
+
+
+def _resolve_credential_form_wire_flow(request: SecureCredentialCollectionRequest) -> str:
+    raw = str(request.flow or "credential_collection").strip().lower()
+    if raw in CREDENTIAL_DELETION_FLOWS or raw == "delete":
+        return "delete"
+    if raw == "manual_signup":
+        return "manual_signup"
+    if raw == "signup":
+        has_url = bool(request.signup_url and request.signup_url.strip())
+        if has_url and request.automation_steps:
+            return "manual_signup"
+        return "collect"
+    if raw in {"credential_collection", "collect"}:
+        return "collect"
+    raise ValueError(f"Unsupported credential form flow {request.flow!r}")
+
+
+def _build_credential_form_flow_object(request: SecureCredentialCollectionRequest) -> dict[str, Any]:
+    wire_flow = _resolve_credential_form_wire_flow(request)
+    service_name = str(request.service_name or "").strip()
+    credential_key = str(request.credential_key or "").strip()
+    if not service_name or not credential_key:
+        raise ValueError("credential.form.request requires non-empty service_name and credential_key")
+    if wire_flow == "delete":
+        flow_obj: dict[str, Any] = {
+            "type": "delete",
+            "credential_key": credential_key,
+            "service_name": service_name[:200],
+        }
+        if request.source and request.source.strip():
+            flow_obj["source"] = request.source.strip()[:120]
+        if request.source_item_id and request.source_item_id.strip():
+            flow_obj["source_item_id"] = request.source_item_id.strip()[:200]
+        if request.source_item_name and request.source_item_name.strip():
+            flow_obj["source_item_name"] = request.source_item_name.strip()[:200]
+        return flow_obj
+
+    purpose = str(request.purpose or "").strip()
+    if not purpose:
+        raise ValueError(f"credential.form.request flow {wire_flow!r} requires a non-empty purpose")
+    store_target = str(request.store_target or "default").strip() or "default"
+    raw_fields = list(request.fields) if request.fields else _default_credential_form_fields()
+    if len(raw_fields) > 20:
+        raise ValueError(f"credential.form.request carries {len(raw_fields)} fields, exceeding limit of 20")
+    encoded_fields = [_encode_credential_form_field_spec(field) for field in raw_fields]
+    flow_obj = {
+        "type": wire_flow,
+        "service_name": service_name[:200],
+        "credential_key": credential_key,
+        "purpose": purpose[:_NOTE_TEXT_MAX],
+        "store_target": store_target[:200],
+        "fields": encoded_fields,
+    }
+    if request.display_name and request.display_name.strip():
+        flow_obj["display_name"] = request.display_name.strip()[:200]
+    signup_url = str(request.signup_url or "").strip()
+    if wire_flow == "manual_signup":
+        if not signup_url:
+            raise ValueError("credential.form.request manual_signup flow requires a non-empty signup_url")
+        flow_obj["signup_url"] = signup_url[:2000]
+        steps = [str(step).strip()[:_SHORT_TEXT_MAX] for step in request.automation_steps if str(step).strip()]
+        if steps:
+            flow_obj["automation_steps"] = steps[:20]
+    elif signup_url:
+        flow_obj["signup_url"] = signup_url[:2000]
+    if request.expires_at is not None:
+        flow_obj["expires_at"] = format_timestamp(request.expires_at)
+    return flow_obj
+
+
+def build_credential_form_request_body(
+    *,
+    request: SecureCredentialCollectionRequest | SignupAutomationRequest,
+    root_task_id: str,
+    delivery_ref: Optional[str] = None,
+    task_id: Optional[str] = None,
+    template_variant_blob: Optional[Mapping[str, Any]] = None,
+    require_delivery_ref: bool = True,
+) -> dict[str, Any]:
+    """Build a schema-valid protocol 1 ``credential.form.request`` body (no chat fields or secrets)."""
+
+    collection = (
+        signup_request_to_credential_collection_request(request)
+        if isinstance(request, SignupAutomationRequest)
+        else request
+    )
+    form_id = str(collection.credential_request_id or "").strip()
+    resolved_task_id = str(task_id or collection.parent_task_id or "").strip()
+    resolved_root_task_id = str(root_task_id or "").strip()
+    if not form_id or not resolved_task_id or not resolved_root_task_id:
+        raise ValueError("credential.form.request requires non-empty form_id, task_id, and root_task_id")
+    if require_delivery_ref and (not delivery_ref or not delivery_ref.strip()):
+        raise ValueError("credential.form.request to a gateway edge requires a non-empty opaque delivery_ref")
+
+    body: dict[str, Any] = {
+        "form_id": form_id,
+        "task_id": resolved_task_id,
+        "root_task_id": resolved_root_task_id,
+        "continue_task": bool(collection.continue_task),
+        "user_approved": bool(collection.user_approved),
+        "flow": _build_credential_form_flow_object(collection),
+    }
+    if delivery_ref and delivery_ref.strip():
+        body["delivery_ref"] = delivery_ref.strip()
+    if collection.template_reference is not None:
+        ref = collection.template_reference
+        ref_obj: dict[str, Any] = {
+            "template_id": ref.template_id,
+            "template_source": ref.template_source,
+            "template_version": int(ref.template_version),
+        }
+        if ref.base_template_id and ref.base_template_id.strip():
+            ref_obj["base_template_id"] = ref.base_template_id.strip()
+        body["template_reference"] = ref_obj
+    if collection.template_variant is not None:
+        if template_variant_blob is None:
+            raise ValueError(
+                "credential.form.request with template_variant requires template_variant_blob stored in UA1_BLOBS"
+            )
+        tv = collection.template_variant
+        tv_obj: dict[str, Any] = {"template": dict(template_variant_blob)}
+        if tv.template_id and tv.template_id.strip():
+            tv_obj["template_id"] = tv.template_id.strip()
+        if tv.base_template_id and tv.base_template_id.strip():
+            tv_obj["base_template_id"] = tv.base_template_id.strip()
+        if tv.augmentation_summary and tv.augmentation_summary.strip():
+            tv_obj["augmentation_summary"] = tv.augmentation_summary.strip()[:_NOTE_TEXT_MAX]
+        body["template_variant"] = tv_obj
+    if collection.save_template_variant_on_approval:
+        body["save_template_variant_on_approval"] = True
+    return body
+
+
+def build_tool_setup_request_body(
+    *,
+    request: ToolSetupRequestV1,
+    root_task_id: str,
+    delivery_ref: Optional[str] = None,
+    task_id: Optional[str] = None,
+    require_delivery_ref: bool = True,
+) -> dict[str, Any]:
+    """Build a schema-valid protocol 1 ``tool.setup.request`` body (no chat fields)."""
+
+    setup_request_id = str(request.setup_request_id or "").strip()
+    resolved_task_id = str(task_id or request.parent_task_id or "").strip()
+    resolved_root_task_id = str(root_task_id or "").strip()
+    tool_id = str(request.tool_id or "").strip()
+    reason = str(request.reason or "").strip()
+    if not setup_request_id or not resolved_task_id or not resolved_root_task_id or not tool_id or not reason:
+        raise ValueError(
+            "tool.setup.request requires non-empty setup_request_id, task_id, root_task_id, tool_id, and reason"
+        )
+    if require_delivery_ref and (not delivery_ref or not delivery_ref.strip()):
+        raise ValueError("tool.setup.request to a gateway edge requires a non-empty opaque delivery_ref")
+
+    kind = str(request.kind)
+    owner = str(request.owner)
+    if kind == TOOL_SETUP_SIGN_IN:
+        if owner != TOOL_SETUP_OWNER_PERSON:
+            raise ValueError(f"sign_in requires owner='person', got {owner!r}")
+        setup: dict[str, Any] = {"type": TOOL_SETUP_SIGN_IN, "owner": TOOL_SETUP_OWNER_PERSON}
+    elif kind == TOOL_SETUP_TEAM_SIGN_IN_APP:
+        if owner != TOOL_SETUP_OWNER_TEAM:
+            raise ValueError(f"team_sign_in_app requires owner='team', got {owner!r}")
+        setup = {"type": TOOL_SETUP_TEAM_SIGN_IN_APP, "owner": TOOL_SETUP_OWNER_TEAM}
+    elif kind == TOOL_SETUP_ACCOUNT_LINK:
+        if owner not in {TOOL_SETUP_OWNER_TEAM, TOOL_SETUP_OWNER_PERSON}:
+            raise ValueError(f"account_link requires owner 'team' or 'person', got {owner!r}")
+        setup = {"type": TOOL_SETUP_ACCOUNT_LINK, "owner": owner}
+    elif kind == TOOL_SETUP_EXTERNAL_STEP:
+        if owner not in {TOOL_SETUP_OWNER_TEAM, TOOL_SETUP_OWNER_PERSON}:
+            raise ValueError(f"external_step requires owner 'team' or 'person', got {owner!r}")
+        step_id = str(request.step_id or "").strip()
+        if not step_id or not _STEP_ID_RE.match(step_id):
+            raise ValueError(f"external_step requires a valid step_id, got {request.step_id!r}")
+        setup = {"type": TOOL_SETUP_EXTERNAL_STEP, "owner": owner, "step_id": step_id}
+    else:
+        raise ValueError(f"Unsupported tool.setup.request kind {kind!r}")
+
+    body: dict[str, Any] = {
+        "setup_request_id": setup_request_id,
+        "task_id": resolved_task_id,
+        "root_task_id": resolved_root_task_id,
+        "tool_id": tool_id,
+        "reason": reason[:_NOTE_TEXT_MAX],
+        "setup": setup,
+    }
+    if delivery_ref and delivery_ref.strip():
+        body["delivery_ref"] = delivery_ref.strip()
+    return body
+
+
+def decode_credential_form_result_envelope(
+    verified: VerifiedFrame,
+    *,
+    receiver_agent_id: str,
+    taken_over_from_agent_id: Optional[str] = None,
+    stored_at: Optional[datetime] = None,
+) -> DecodedProtocol1CredentialFormResult:
+    """Translate a verified protocol 1 ``credential.form.result`` into an agent-internal ``MessageEnvelope``."""
+
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise ValueError("credential.form.result frame body must be a mapping")
+    form_id = str(body["form_id"])
+    task_id = str(body["task_id"])
+    status = str(body["status"])
+    wire_flow = str(body["flow"])
+    internal_flow = {
+        "collect": "credential_collection",
+        "manual_signup": "manual_signup",
+        "delete": "credential_deletion",
+    }.get(wire_flow)
+    if internal_flow is None:
+        raise ValueError(f"Unsupported credential.form.result flow {wire_flow!r}")
+
+    metadata: dict[str, Any] = {"flow": internal_flow}
+    expires_at: Optional[datetime] = None
+    credential = body.get("credential")
+    if isinstance(credential, Mapping):
+        raw_fields = credential.get("fields")
+        if isinstance(raw_fields, Sequence) and not isinstance(raw_fields, (str, bytes)):
+            fields_map: dict[str, dict[str, Any]] = {}
+            for item in raw_fields:
+                if not isinstance(item, Mapping):
+                    continue
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                visibility = str(item.get("visibility") or "secret")
+                is_secret = visibility == "secret"
+                field_meta: dict[str, Any] = {
+                    "kind": str(item.get("kind") or "custom"),
+                    "visibility": visibility,
+                    "value_source": str(item.get("value_source") or "user_input"),
+                    "secret": is_secret,
+                }
+                if not is_secret and isinstance(item.get("value"), str) and item["value"]:
+                    field_meta["value"] = item["value"]
+                fields_map[name] = field_meta
+            metadata["fields"] = fields_map
+        purpose = _optional_str(credential, "purpose")
+        if purpose is not None:
+            metadata["purpose"] = purpose
+        raw_expires = _optional_str(credential, "expires_at")
+        if raw_expires is not None:
+            expires_at = parse_timestamp(raw_expires)
+            metadata["expires_at"] = raw_expires
+
+    result_content = SecureCredentialCollectionResult(
+        credential_request_id=form_id,
+        parent_task_id=task_id,
+        status=status,
+        continue_task=bool(body["continue_task"]),
+        credential_key=str(body["credential_key"]),
+        service_name=str(body["service_name"]),
+        display_name=_optional_str(body, "display_name"),
+        broker_session_id=_optional_str(body, "broker_session_id"),
+        metadata=metadata,
+        expires_at=expires_at,
+        message=str(body.get("message") or ""),
+        error=_optional_str(body, "error"),
+    )
+    _, issuer_agent = _verified_sender_gateway_info(verified)
+    sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
+    envelope = MessageEnvelope(
+        msg_content=result_content,
+        msg_header=MessageHeader(
+            message_id=verified.frame.message_id,
+            idempotency_key=verified.frame.idempotency_key,
+            from_agent_id=sender_id,
+            to_routing_path=receiver_agent_id,
+            agent_signature="",
+            stored_at=stored_at,
+        ),
+        msg_meta=MessageMeta(
+            from_agent_name=sender_id,
+            requester_type=RequesterType.USER_REQUESTER,
+            is_response_requested=False,
+            gateway_context=GatewayContext(delivery_mode=DELIVERY_MODE_INTERACTIVE),
+        ),
+    )
+    return DecodedProtocol1CredentialFormResult(
+        envelope=envelope,
+        form_id=form_id,
+        task_id=task_id,
+        status=status,
+        flow=internal_flow,
+        taken_over_from_agent_id=taken_over_from_agent_id,
+        stored_at=stored_at,
+    )
+
+
+def decode_tool_setup_result_envelope(
+    verified: VerifiedFrame,
+    *,
+    receiver_agent_id: str,
+    taken_over_from_agent_id: Optional[str] = None,
+    stored_at: Optional[datetime] = None,
+) -> DecodedProtocol1ToolSetupResult:
+    """Translate a verified protocol 1 ``tool.setup.result`` into an agent-internal ``MessageEnvelope``."""
+
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise ValueError("tool.setup.result frame body must be a mapping")
+    setup = body.get("setup")
+    if not isinstance(setup, Mapping):
+        raise ValueError("tool.setup.result body must include setup")
+    setup_request_id = str(body["setup_request_id"])
+    task_id = str(body["task_id"])
+    tool_id = str(body["tool_id"])
+    status = str(body["status"])
+    kind = str(setup["type"])
+    owner = str(setup["owner"])
+    step_id = _optional_str(setup, "step_id")
+    if kind == TOOL_SETUP_EXTERNAL_STEP and not step_id:
+        raise ValueError("tool.setup.result external_step requires setup.step_id")
+
+    result_content = ToolSetupResultV1(
+        setup_request_id=setup_request_id,
+        parent_task_id=task_id,
+        status=status,
+        tool_id=tool_id,
+        kind=kind,
+        owner=owner,
+        source=str(body["source"]),
+        attempt=int(body["attempt"]),
+        account_label=_optional_str(body, "account_label"),
+        needs_administrator=bool(body["needs_administrator"]),
+        reason_code=_optional_str(body, "reason_code"),
+        message=str(body.get("message") or ""),
+        link_id=_optional_str(body, "link_id"),
+        broker_session_id=None,
+        step_id=step_id,
+    )
+    _, issuer_agent = _verified_sender_gateway_info(verified)
+    sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
+    envelope = MessageEnvelope(
+        msg_content=result_content,
+        msg_header=MessageHeader(
+            message_id=verified.frame.message_id,
+            idempotency_key=verified.frame.idempotency_key,
+            from_agent_id=sender_id,
+            to_routing_path=receiver_agent_id,
+            agent_signature="",
+            stored_at=stored_at,
+        ),
+        msg_meta=MessageMeta(
+            from_agent_name=sender_id,
+            requester_type=RequesterType.USER_REQUESTER,
+            is_response_requested=False,
+            gateway_context=GatewayContext(delivery_mode=DELIVERY_MODE_INTERACTIVE),
+        ),
+    )
+    return DecodedProtocol1ToolSetupResult(
+        envelope=envelope,
+        setup_request_id=setup_request_id,
+        task_id=task_id,
+        tool_id=tool_id,
+        status=status,
+        kind=kind,
+        taken_over_from_agent_id=taken_over_from_agent_id,
+        stored_at=stored_at,
+    )
+
+
 TaskRequestAdmissionHandler = Callable[
     [DecodedProtocol1TaskRequest, ReplayAdmission],
     Awaitable[ReplayStatus],
 ]
 TaskAnswerAdmissionHandler = Callable[
     [DecodedProtocol1TaskAnswer, ReplayAdmission],
+    Awaitable[ReplayStatus],
+]
+CredentialFormResultAdmissionHandler = Callable[
+    [DecodedProtocol1CredentialFormResult, ReplayAdmission],
+    Awaitable[ReplayStatus],
+]
+ToolSetupResultAdmissionHandler = Callable[
+    [DecodedProtocol1ToolSetupResult, ReplayAdmission],
     Awaitable[ReplayStatus],
 ]
 TaskAnswerAuthorizer = Callable[[VerifiedFrame, DecodedProtocol1TaskAnswer], Any]
@@ -851,6 +1411,8 @@ class AgentProtocol1WorkBridge:
         on_task_request: TaskRequestAdmissionHandler,
         on_task_answer: Optional[TaskAnswerAdmissionHandler] = None,
         validate_task_answer: Optional[TaskAnswerAuthorizer] = None,
+        on_credential_form_result: Optional[CredentialFormResultAdmissionHandler] = None,
+        on_tool_setup_result: Optional[ToolSetupResultAdmissionHandler] = None,
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
         inbox_ready: Optional[Callable[[], Any]] = None,
         person_resolver: Optional[Callable[[str], Optional[str]]] = None,
@@ -877,6 +1439,8 @@ class AgentProtocol1WorkBridge:
         self._on_task_request = on_task_request
         self._on_task_answer = on_task_answer
         self._validate_task_answer = validate_task_answer
+        self._on_credential_form_result = on_credential_form_result
+        self._on_tool_setup_result = on_tool_setup_result
         self._on_control_delivery = on_control_delivery
         self._inbox_ready = inbox_ready
         self._person_resolver = person_resolver
@@ -956,6 +1520,16 @@ class AgentProtocol1WorkBridge:
             )
         if kind == "task.answer":
             return await self._handle_task_answer(
+                delivery,
+                taken_over_from_agent_id=taken_over_from_agent_id,
+            )
+        if kind == "credential.form.result":
+            return await self._handle_credential_form_result(
+                delivery,
+                taken_over_from_agent_id=taken_over_from_agent_id,
+            )
+        if kind == "tool.setup.result":
+            return await self._handle_tool_setup_result(
                 delivery,
                 taken_over_from_agent_id=taken_over_from_agent_id,
             )
@@ -1161,6 +1735,98 @@ class AgentProtocol1WorkBridge:
         answer_handler = self._on_task_answer
         return await self._invoke_on_agent_loop(
             lambda: answer_handler(decoded, delivery.admission)
+        )
+
+    async def _handle_credential_form_result(
+        self,
+        delivery: DurableDelivery,
+        *,
+        taken_over_from_agent_id: Optional[str] = None,
+    ) -> ReplayStatus:
+        verified = delivery.verified
+        body = verified.raw.get("body")
+        task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
+        sender_is_gateway, _ = _verified_sender_gateway_info(verified)
+        if not sender_is_gateway:
+            self._logger.warning(
+                "Agent refused credential.form.result from non-gateway sender. "
+                "event=agent_credential_form_result_not_gateway agent_id=%s task_id=%s message_id=%s "
+                "issuer_runtime=%s issuer_agent=%s",
+                self.agent_id,
+                task_id or "-",
+                verified.frame.message_id,
+                verified.frame.issuer.runtime,
+                verified.frame.issuer.agent or "-",
+            )
+            raise DeliveryRefused("not_holder", task_id=task_id or None)
+        if self._on_credential_form_result is None:
+            raise DeliveryRefused("task_unknown", task_id=task_id or None)
+        try:
+            decoded = decode_credential_form_result_envelope(
+                verified,
+                receiver_agent_id=self.agent_id,
+                taken_over_from_agent_id=taken_over_from_agent_id,
+                stored_at=delivery.stored_at,
+            )
+        except ValueError as exc:
+            self._logger.warning(
+                "Agent refused protocol 1 credential.form.result because its body could not be decoded. "
+                "event=agent_credential_form_result_refused agent_id=%s task_id=%s message_id=%s error=%s",
+                self.agent_id,
+                task_id or "-",
+                verified.frame.message_id,
+                exc,
+            )
+            raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+        form_handler = self._on_credential_form_result
+        return await self._invoke_on_agent_loop(
+            lambda: form_handler(decoded, delivery.admission)
+        )
+
+    async def _handle_tool_setup_result(
+        self,
+        delivery: DurableDelivery,
+        *,
+        taken_over_from_agent_id: Optional[str] = None,
+    ) -> ReplayStatus:
+        verified = delivery.verified
+        body = verified.raw.get("body")
+        task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
+        sender_is_gateway, _ = _verified_sender_gateway_info(verified)
+        if not sender_is_gateway:
+            self._logger.warning(
+                "Agent refused tool.setup.result from non-gateway sender. "
+                "event=agent_tool_setup_result_not_gateway agent_id=%s task_id=%s message_id=%s "
+                "issuer_runtime=%s issuer_agent=%s",
+                self.agent_id,
+                task_id or "-",
+                verified.frame.message_id,
+                verified.frame.issuer.runtime,
+                verified.frame.issuer.agent or "-",
+            )
+            raise DeliveryRefused("not_holder", task_id=task_id or None)
+        if self._on_tool_setup_result is None:
+            raise DeliveryRefused("task_unknown", task_id=task_id or None)
+        try:
+            decoded = decode_tool_setup_result_envelope(
+                verified,
+                receiver_agent_id=self.agent_id,
+                taken_over_from_agent_id=taken_over_from_agent_id,
+                stored_at=delivery.stored_at,
+            )
+        except ValueError as exc:
+            self._logger.warning(
+                "Agent refused protocol 1 tool.setup.result because its body could not be decoded. "
+                "event=agent_tool_setup_result_refused agent_id=%s task_id=%s message_id=%s error=%s",
+                self.agent_id,
+                task_id or "-",
+                verified.frame.message_id,
+                exc,
+            )
+            raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+        setup_handler = self._on_tool_setup_result
+        return await self._invoke_on_agent_loop(
+            lambda: setup_handler(decoded, delivery.admission)
         )
 
     async def _upload_result_artifacts(
@@ -1462,6 +2128,150 @@ class AgentProtocol1WorkBridge:
             correlation={
                 "notice_id": body["notice_id"],
                 "task_id": notification.source_task_id,
+                "agent_id": self.agent_id,
+                "reply_edge": reply_edge.strip(),
+            },
+        )
+
+    @staticmethod
+    def _resolve_root_task_from_authority(
+        authority: Mapping[str, Any],
+        *,
+        explicit_root_task_id: Optional[str],
+        kind: str,
+    ) -> str:
+        if not isinstance(authority, Mapping):
+            raise ValueError(f"{kind} requires a root_task authority token")
+        bound_to = authority.get("bound_to")
+        if not isinstance(bound_to, Mapping) or bound_to.get("type") != "root_task":
+            raise ValueError(f"{kind} authority token must be bound to root_task")
+        token_root = str(bound_to.get("id") or "").strip()
+        if not token_root:
+            raise ValueError(f"{kind} authority token is missing bound_to.id")
+        if explicit_root_task_id and explicit_root_task_id.strip() and explicit_root_task_id.strip() != token_root:
+            raise ValueError(
+                f"{kind} root_task_id {explicit_root_task_id!r} disagrees with authority bound_to.id {token_root!r}"
+            )
+        return token_root
+
+    async def send_credential_form_request(
+        self,
+        *,
+        request: SecureCredentialCollectionRequest | SignupAutomationRequest,
+        reply_edge: str,
+        delivery_ref: str,
+        authority: Mapping[str, Any],
+        task_id: Optional[str] = None,
+        root_task_id: Optional[str] = None,
+        schedule_run: Any = None,
+        blob_owner: Optional[BlobOwner] = None,
+    ) -> PublishAttemptResult:
+        """Sign once with this agent's session, upload any ``template_variant`` to ``UA1_BLOBS``, and publish ``credential.form.request``."""
+
+        if not reply_edge or not reply_edge.strip():
+            raise ValueError("send_credential_form_request requires a non-empty reply_edge")
+        resolved_root = self._resolve_root_task_from_authority(
+            authority,
+            explicit_root_task_id=root_task_id,
+            kind="credential.form.request",
+        )
+        collection = (
+            signup_request_to_credential_collection_request(request)
+            if isinstance(request, SignupAutomationRequest)
+            else request
+        )
+        template_variant_blob: Optional[dict[str, Any]] = None
+        if collection.template_variant is not None:
+            if self._blob_store is None:
+                raise RuntimeError(
+                    "Sending credential.form.request with template_variant requires UA1_BLOBS, "
+                    "which is not configured on this agent host."
+                )
+            owner = blob_owner or blob_owner_from_authority(
+                authority,
+                schedule_run=schedule_run,
+                fallback_agent_id=self.agent_id,
+            )
+            template_variant_blob = await encode_template_variant_blob(
+                self._blob_store,
+                collection.template_variant.template,
+                owner=owner,
+            )
+        body = build_credential_form_request_body(
+            request=collection,
+            root_task_id=resolved_root,
+            delivery_ref=delivery_ref,
+            task_id=task_id,
+            template_variant_blob=template_variant_blob,
+            require_delivery_ref=True,
+        )
+        identity = self._identity_provider()
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": "edge",
+            "id": reply_edge.strip(),
+        }
+        return await self._outbox.enqueue_and_publish(
+            kind="credential.form.request",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            agent=self.agent_id,
+            authority=authority,
+            correlation={
+                "form_id": body["form_id"],
+                "task_id": body["task_id"],
+                "root_task_id": resolved_root,
+                "agent_id": self.agent_id,
+                "reply_edge": reply_edge.strip(),
+            },
+        )
+
+    async def send_tool_setup_request(
+        self,
+        *,
+        request: ToolSetupRequestV1,
+        reply_edge: str,
+        delivery_ref: str,
+        authority: Mapping[str, Any],
+        task_id: Optional[str] = None,
+        root_task_id: Optional[str] = None,
+    ) -> PublishAttemptResult:
+        """Sign once with this agent's session, enqueue, and publish ``tool.setup.request`` to ``reply_edge``."""
+
+        if not reply_edge or not reply_edge.strip():
+            raise ValueError("send_tool_setup_request requires a non-empty reply_edge")
+        resolved_root = self._resolve_root_task_from_authority(
+            authority,
+            explicit_root_task_id=root_task_id,
+            kind="tool.setup.request",
+        )
+        body = build_tool_setup_request_body(
+            request=request,
+            root_task_id=resolved_root,
+            delivery_ref=delivery_ref,
+            task_id=task_id,
+            require_delivery_ref=True,
+        )
+        identity = self._identity_provider()
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": "edge",
+            "id": reply_edge.strip(),
+        }
+        return await self._outbox.enqueue_and_publish(
+            kind="tool.setup.request",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            agent=self.agent_id,
+            authority=authority,
+            correlation={
+                "setup_request_id": body["setup_request_id"],
+                "task_id": body["task_id"],
+                "root_task_id": resolved_root,
                 "agent_id": self.agent_id,
                 "reply_edge": reply_edge.strip(),
             },
@@ -1918,6 +2728,75 @@ def _unexpired_authority(
     return raw_authority if expires_at > now else None
 
 
+async def _fail_expired_tool_setup_run_piece(
+    owner_agent: Any,
+    *,
+    body: Mapping[str, Any],
+    task_id: str,
+    setup_request_id: str,
+    logger: logging.Logger,
+) -> None:
+    """Fail any waiting ``ToolSetupRunV1`` piece whose outbound ``tool.setup.request`` expired unsent (C06)."""
+
+    if owner_agent is None or not task_id or not setup_request_id:
+        return
+    setup = body.get("setup")
+    if not isinstance(setup, Mapping):
+        return
+    tool_id = str(body.get("tool_id") or "").strip()
+    kind = str(setup.get("type") or "").strip()
+    owner = str(setup.get("owner") or "").strip()
+    if not tool_id or not kind or not owner:
+        return
+    try:
+        from custom_agents.tool_setup_run_runtime import (
+            PageResultOutcome,
+            apply_page_result,
+            continue_after_page_result,
+        )
+
+        expired_result = ToolSetupResultV1(
+            setup_request_id=setup_request_id,
+            status=TOOL_SETUP_UNAVAILABLE,
+            parent_task_id=task_id,
+            tool_id=tool_id,
+            kind=kind,
+            owner=owner,
+            source=TOOL_SETUP_SOURCE_TASK,
+            attempt=1,
+            needs_administrator=False,
+            reason_code="delivery_expired",
+            message="The tool setup request expired before reaching the gateway.",
+            step_id=_optional_str(setup, "step_id"),
+        )
+        applied = await apply_page_result(owner_agent, expired_result)
+        if applied.outcome is PageResultOutcome.APPLIED:
+            task_manager = getattr(owner_agent, "task_manager", None)
+            task_info = task_manager.get_task_info(task_id) if task_manager is not None else None
+            header = getattr(task_info, "header", None)
+            meta = getattr(task_info, "meta", None)
+            await continue_after_page_result(owner_agent, expired_result, applied, header, meta)
+    except Exception:  # noqa: BLE001 - best-effort setup run recovery on outbox expiry
+        logger.warning(
+            "Could not advance ToolSetupRunV1 after expired tool.setup.request outbox entry. "
+            "event=agent_protocol1_outbox_expired_setup_update_failed task_id=%s setup_request_id=%s",
+            task_id,
+            setup_request_id,
+            exc_info=True,
+        )
+
+
+_EXPIRED_AGENT_OUTBOX_KINDS = frozenset(
+    {"task.result", "task.question", "credential.form.request", "tool.setup.request"}
+)
+_EXPIRED_OUTBOX_NOTICE_TEXT: Mapping[str, str] = {
+    "task.result": "The final answer for your task could not be delivered before it expired.",
+    "task.question": "A question for your task could not be delivered before it expired.",
+    "credential.form.request": "A secure credential form request for your task could not be delivered before it expired.",
+    "tool.setup.request": "A tool setup request for your task could not be delivered before it expired.",
+}
+
+
 async def handle_agent_outbox_expired(
     entry: DurableOutboxEntry,
     *,
@@ -1926,7 +2805,7 @@ async def handle_agent_outbox_expired(
     agent_lookup: Callable[[Optional[str]], Any],
     logger: logging.Logger = _LOGGER,
 ) -> None:
-    """Record failed delivery on task state, close unsent waiting questions, and enqueue ``person.notify`` (F14)."""
+    """Record failed delivery on task state, close unsent waiting questions/setups, and enqueue ``person.notify`` (F14, C06)."""
 
     logger.error(
         "Agent protocol 1 durable outbox entry expired unsent. "
@@ -1937,7 +2816,7 @@ async def handle_agent_outbox_expired(
         entry.task_id or "-",
         entry.last_error or "expired",
     )
-    if entry.kind not in {"task.result", "task.question"}:
+    if entry.kind not in _EXPIRED_AGENT_OUTBOX_KINDS:
         return
 
     try:
@@ -1951,6 +2830,8 @@ async def handle_agent_outbox_expired(
         return
     task_id = str(entry.task_id or body.get("task_id") or "").strip()
     question_id = str(body.get("question_id") or entry.correlation.get("question_id") or "").strip()
+    setup_request_id = str(body.get("setup_request_id") or entry.correlation.get("setup_request_id") or "").strip()
+    form_id = str(body.get("form_id") or entry.correlation.get("form_id") or "").strip()
     source_agent_id = str(entry.correlation.get("agent_id") or "").strip() or None
     reply_edge = str(entry.correlation.get("reply_edge") or "").strip()
     if not reply_edge and entry.primary_subject.startswith(f"ua.v1.{team_id}."):
@@ -1978,15 +2859,16 @@ async def handle_agent_outbox_expired(
                         ),
                     )
             if task_manager.get_task_info(task_id) is not None:
-                task_manager.log_agent_note(
-                    task_id,
-                    note,
-                    details={
-                        "event": "agent_protocol1_outbox_expired",
-                        "kind": entry.kind,
-                        "message_id": entry.message_id,
-                    },
-                )
+                details: dict[str, Any] = {
+                    "event": "agent_protocol1_outbox_expired",
+                    "kind": entry.kind,
+                    "message_id": entry.message_id,
+                }
+                if form_id:
+                    details["form_id"] = form_id
+                if setup_request_id:
+                    details["setup_request_id"] = setup_request_id
+                task_manager.log_agent_note(task_id, note, details=details)
         except Exception:  # noqa: BLE001 - best-effort local task state update
             logger.debug(
                 "Could not update local task state for expired protocol 1 outbox entry. "
@@ -1995,6 +2877,15 @@ async def handle_agent_outbox_expired(
                 entry.message_id,
                 exc_info=True,
             )
+
+    if entry.kind == "tool.setup.request":
+        await _fail_expired_tool_setup_run_piece(
+            owner_agent,
+            body=body,
+            task_id=task_id,
+            setup_request_id=setup_request_id,
+            logger=logger,
+        )
 
     recipient = body.get("recipient")
     raw_dref = body.get("delivery_ref")
@@ -2024,10 +2915,9 @@ async def handle_agent_outbox_expired(
     clock = getattr(outbox, "_clock", utc_now)
     notice_authority = _unexpired_authority(parsed_frame.get("authority"), now=clock())
     notice_id = f"outbox_expired:{entry.message_id}"
-    text = (
-        "The final answer for your task could not be delivered before it expired."
-        if entry.kind == "task.result"
-        else "A question for your task could not be delivered before it expired."
+    text = _EXPIRED_OUTBOX_NOTICE_TEXT.get(
+        entry.kind,
+        "A message for your task could not be delivered before it expired.",
     )
     notify_body = build_person_notify_body(
         notification=UserNotification(
@@ -2076,6 +2966,8 @@ def create_agent_protocol1_work_bridge(
     on_task_request: TaskRequestAdmissionHandler,
     on_task_answer: Optional[TaskAnswerAdmissionHandler] = None,
     validate_task_answer: Optional[TaskAnswerAuthorizer] = None,
+    on_credential_form_result: Optional[CredentialFormResultAdmissionHandler] = None,
+    on_tool_setup_result: Optional[ToolSetupResultAdmissionHandler] = None,
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
     inbox_ready: Optional[Callable[[], Any]] = None,
     person_resolver: Optional[Callable[[str], Optional[str]]] = None,
@@ -2133,6 +3025,8 @@ def create_agent_protocol1_work_bridge(
         on_task_request=on_task_request,
         on_task_answer=on_task_answer,
         validate_task_answer=validate_task_answer,
+        on_credential_form_result=on_credential_form_result,
+        on_tool_setup_result=on_tool_setup_result,
         on_control_delivery=on_control_delivery,
         inbox_ready=inbox_ready,
         person_resolver=person_resolver,
@@ -2628,6 +3522,30 @@ def build_agent_protocol1_work_bridge(
             on_admitted()
         return status
 
+    async def _admit_credential_form_result(
+        decoded: DecodedProtocol1CredentialFormResult,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
+            decoded.envelope,
+            replay_admission=replay_admission,
+        )
+        if status is ReplayStatus.NEW:
+            on_admitted()
+        return status
+
+    async def _admit_tool_setup_result(
+        decoded: DecodedProtocol1ToolSetupResult,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
+            decoded.envelope,
+            replay_admission=replay_admission,
+        )
+        if status is ReplayStatus.NEW:
+            on_admitted()
+        return status
+
     resolved_blob_store = blob_store_for_host(host, team=team_id)
     if resolved_blob_store is None:
         resolved_blob_store = agent_blob_store(agent)
@@ -2675,6 +3593,8 @@ def build_agent_protocol1_work_bridge(
         on_task_request=_admit_request,
         on_task_answer=_admit_answer,
         validate_task_answer=_validate_task_answer,
+        on_credential_form_result=_admit_credential_form_result,
+        on_tool_setup_result=_admit_tool_setup_result,
         inbox_ready=inbox_ready,
         person_resolver=_person_resolver,
         gone_agent_ids=gone_agent_ids,
@@ -2695,22 +3615,34 @@ __all__ = [
     "AgentLoopRunner",
     "AgentProtocol1WorkBridge",
     "ControlDeliveryHandler",
+    "CredentialFormResultAdmissionHandler",
     "DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS",
+    "DecodedProtocol1CredentialFormResult",
     "DecodedProtocol1TaskAnswer",
     "DecodedProtocol1TaskRequest",
+    "DecodedProtocol1ToolSetupResult",
+    "PROTOCOL1_CREDENTIAL_FIELD_KINDS",
+    "PROTOCOL1_CREDENTIAL_VALUE_SOURCES",
+    "PROTOCOL1_CREDENTIAL_VISIBLE_KINDS",
     "PROTOCOL1_NOTIFY_REASON_CODES",
     "TaskAnswerAdmissionHandler",
     "TaskRequestAdmissionHandler",
+    "ToolSetupResultAdmissionHandler",
     "UnknownPersonRefError",
     "build_agent_protocol1_work_bridge",
+    "build_credential_form_request_body",
     "build_person_notify_body",
     "build_task_question_body",
     "build_task_result_body",
+    "build_tool_setup_request_body",
     "create_agent_protocol1_work_bridge",
+    "decode_credential_form_result_envelope",
     "decode_task_answer_envelope",
     "decode_task_request_envelope",
+    "decode_tool_setup_result_envelope",
     "default_reply_edge_for_team",
     "dispatch_gateway_protocol1_outbound",
     "handle_agent_outbox_expired",
     "send_agent_outbound",
+    "signup_request_to_credential_collection_request",
 ]

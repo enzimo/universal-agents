@@ -925,6 +925,30 @@ class Protocol1DurableOutbox:
             raise RuntimeError("Protocol 1 JetStream handle is not connected yet")
         return js
 
+    async def publish_signed_frame(self, signed: SignedDurableFrame) -> None:
+        """Publish one already-signed durable frame directly to JetStream without persisting an outbox row.
+
+        Used by kept-result owners (``GatewayToolSetups``, ``GatewayCredentialWorkflow``) that manage
+        their own durable retries and lead-change re-addressing (#164 / C02) so no stale outbox row
+        can ever flush to an old lead after lead change.
+        """
+
+        await before_send()
+
+        async def _publish_once() -> None:
+            js = self._resolve_js()
+            await js.publish(
+                signed.subject,
+                signed.frame_bytes,
+                headers=dict(signed.headers),
+                timeout=self._publish_timeout_seconds,
+            )
+
+        if self._run_on_js_loop is not None:
+            await self._run_on_js_loop(_publish_once())
+        else:
+            await _publish_once()
+
     async def _send_saved_frame(
         self,
         *,

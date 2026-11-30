@@ -1950,3 +1950,78 @@ async def test_no_retry_starts_after_the_gateway_began_to_stop(flaky_gateway, ca
     await asyncio.sleep(0.05)
     assert len(transport.attempts) == 1, "nothing tries again after close"
     assert _setups(gateway).get_tool_setup("tool_setup_req_kept").result_state == "unsent", "kept for the next start"
+
+
+@pytest.mark.asyncio
+async def test_pre_upgrade_waiting_external_step_keeps_step_id_from_workflow_link(chat_setup_gateway) -> None:
+    """C07: pre-upgrade waiting external_step rows (step_id=NULL) preserve step_id when marked done."""
+
+    gateway, _broker, transport, _events = chat_setup_gateway
+    owner = gateway.config.user.canonical_user_id
+    setups = gateway._credential_workflow.tool_setups
+    setups.guide = _Guide()
+    _waiting_record(gateway, "http:gitea", "external_step", "person", setup_request_id="tool_setup_req_pre_upgrade")
+    assert _setups(gateway).get_tool_setup("tool_setup_req_pre_upgrade").step_id is None
+
+    # First verify step_id is persisted into result_json when kept while no lead is known.
+    gateway._manager_client._manager_id = None
+    marked = await setups.external_step_done(
+        "tool_setup_req_pre_upgrade",
+        person_id=owner,
+        step_title="Create a Gitea token",
+        step_id="create_token",
+    )
+
+    assert marked is True
+    kept = _setups(gateway).get_tool_setup("tool_setup_req_pre_upgrade")
+    assert kept is not None and kept.result_state == "unsent"
+    stored_result = ToolSetupResultV1.model_validate_json(kept.result_json or "")
+    assert stored_result.step_id == "create_token"
+
+    # Once a lead is available, resend delivers the result with step_id intact.
+    gateway._manager_client._manager_id = "lead_1"
+    sending = await setups.resend_kept_results()
+    assert sending.sent == 1
+    stored = _setups(gateway).get_tool_setup("tool_setup_req_pre_upgrade")
+    assert stored is not None and stored.result_state == "sent"
+    sent = _setup_results(transport)
+    assert len(sent) == 1
+    assert sent[0].kind == "external_step"
+    assert sent[0].step_id == "create_token"
+
+
+@pytest.mark.asyncio
+async def test_pre_upgrade_finished_external_step_without_step_id_is_marked_unsendable(
+    chat_setup_gateway, caplog
+) -> None:
+    """C07: already-finished pre-upgrade external_step rows lacking step_id are marked unsendable."""
+
+    gateway, _broker, transport, _events = chat_setup_gateway
+    setups = gateway._credential_workflow.tool_setups
+    _waiting_record(gateway, "http:gitea", "external_step", "person", setup_request_id="tool_setup_req_no_step_id")
+    legacy_result = ToolSetupResultV1(
+        setup_request_id="tool_setup_req_no_step_id",
+        status="completed",
+        parent_task_id=TASK,
+        tool_id="http:gitea",
+        kind="external_step",
+        owner="person",
+        source="person_action",
+        attempt=1,
+        message="Marked done before step 6b.",
+        step_id=None,
+    )
+    assert _setups(gateway).finish_tool_setup(
+        "tool_setup_req_no_step_id",
+        status="completed",
+        result_json=legacy_result.model_dump_json(),
+    )
+
+    with caplog.at_level("ERROR"):
+        sending = await setups.resend_kept_results()
+
+    assert (sending.sent, sending.stopped, sending.failed) == (0, None, False)
+    assert _setup_results(transport) == []
+    stored = _setups(gateway).get_tool_setup("tool_setup_req_no_step_id")
+    assert stored is not None and stored.result_state == "unsendable"
+    assert "event=gateway_tool_setup_result_unsendable" in caplog.text

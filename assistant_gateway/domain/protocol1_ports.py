@@ -88,6 +88,35 @@ class GatewayTaskAnswerDispatch:
     replied_message: Any = None
 
 
+@dataclass(frozen=True)
+class GatewayDirectPublishResult:
+    """Outcome of a direct signed JetStream publish for a gateway-owned kept result (C02)."""
+
+    published: bool
+    message_id: str
+    idempotency_key: str
+    subject: str
+    reason: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class GatewayCredentialFormResultDispatch:
+    """Inputs for one protocol 1 ``credential.form.result`` dispatch to the current team lead."""
+
+    result: Any
+    manager_id: str
+    correlation_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class GatewayToolSetupResultDispatch:
+    """Inputs for one protocol 1 ``tool.setup.result`` dispatch to the current team lead."""
+
+    result: Any
+    manager_id: str
+    correlation_id: Optional[str] = None
+
+
 @runtime_checkable
 class GatewayProtocol1WorkPort(Protocol):
     """Outbound protocol 1 durable work operations needed by gateway application services."""
@@ -104,6 +133,16 @@ class GatewayProtocol1WorkPort(Protocol):
 
     async def send_delivery_receipt(self, dispatch: GatewayDeliveryReceiptDispatch) -> Any: ...
 
+    async def send_credential_form_result(
+        self,
+        dispatch: GatewayCredentialFormResultDispatch,
+    ) -> GatewayDirectPublishResult: ...
+
+    async def send_tool_setup_result(
+        self,
+        dispatch: GatewayToolSetupResultDispatch,
+    ) -> GatewayDirectPublishResult: ...
+
     async def upload_guidance_attachments(
         self,
         source_attachments: Sequence[Any],
@@ -115,9 +154,12 @@ class GatewayProtocol1WorkPort(Protocol):
 
 __all__ = [
     "AdminNotifyNoTarget",
+    "GatewayCredentialFormResultDispatch",
     "GatewayDeliveryReceiptDispatch",
+    "GatewayDirectPublishResult",
     "GatewayProtocol1WorkPort",
     "GatewayTaskAnswerDispatch",
     "GatewayTaskRequestDispatch",
+    "GatewayToolSetupResultDispatch",
     "TargetWorkerEndedError",
 ]
