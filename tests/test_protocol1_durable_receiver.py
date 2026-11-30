@@ -1711,26 +1711,79 @@ def test_f26_post_commit_ack_failure_on_final_delivery_never_dead_letters(tmp_pa
     assert receiver.hold_tracker.active_count == 0
     assert nc.dlq_publishes == []
 
-    # Defense-in-depth: even if _on_handler_error is invoked for a message whose replay is already committed, it returns ALREADY_SETTLED.
-    verified = asyncio.run(
-        lead_live.verify(
-            signed.frame_bytes,
-            receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead"),
-            arrived_on=signed.subject,
-            now=clock.now,
-            stored_at=clock.now,
-            replay=lambda _k: None,
-            headers=signed.headers,
-        )
+    # C75: exercise a real post-commit handler exception through PullRunner._deliver on max_deliver
+    # (without manually seeding _verified_in_flight) and verify zero DLQ holds/publishes and clean map pop.
+    body2 = _load_example_body("task.request", "for-person.json")
+    body2["work"]["root_task_id"] = "task_f26_post_commit_exc"
+    authority2 = _signed_root_authority(gw_id, root_task_id=body2["work"]["root_task_id"], issued_at=clock.now)
+    signed2 = sign_durable_frame(
+        identity=gw_id, kind="task.request", team=TEAM, body=body2, audience=audience, issued_at=clock.now, authority=authority2
     )
-    receiver._verified_in_flight[id(final_msg)] = verified
-    try:
-        outcome = asyncio.run(receiver._on_handler_error(final_msg, RuntimeError("post-commit boom")))
-    finally:
-        receiver._verified_in_flight.pop(id(final_msg), None)
-    assert outcome == "already_settled"
-    assert receiver.hold_tracker.active_count == 0
+
+    async def commit_then_raise_handler(delivery: DurableDelivery) -> ReplayStatus:
+        ledger.record_standalone(delivery.admission)
+        raise RuntimeError("post-commit boom")
+
+    receiver_post_exc = Protocol1DurableReceiver(
+        spec=spec,
+        js=js,
+        live=lead_live,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead"),
+        handler=commit_then_raise_handler,
+        replay_ledger=ledger,
+        dead_letter_setter=DeadLetterSetter(lead_live),
+    )
+    post_exc_msg = _AckFailingMsg(
+        subject=arrival_subject(signed2.subject, count=8),
+        data=signed2.frame_bytes,
+        headers=signed2.headers,
+        stream=f"UA1_PART_{TEAM}~{part}",
+        seq=51,
+        timestamp=clock.now,
+        num_delivered=spec.max_deliver,
+    )
+    asyncio.run(receiver_post_exc.runner._deliver(post_exc_msg))
+    assert receiver_post_exc.hold_tracker.active_count == 0
     assert nc.dlq_publishes == []
+    assert receiver_post_exc._verified_in_flight == {}
+
+    # Contrast: a pre-commit handler exception on max_deliver DOES dead-letter and still clears _verified_in_flight.
+    body3 = _load_example_body("task.request", "for-person.json")
+    body3["work"]["root_task_id"] = "task_f26_pre_commit_exc"
+    authority3 = _signed_root_authority(gw_id, root_task_id=body3["work"]["root_task_id"], issued_at=clock.now)
+    signed3 = sign_durable_frame(
+        identity=gw_id, kind="task.request", team=TEAM, body=body3, audience=audience, issued_at=clock.now, authority=authority3
+    )
+
+    async def pre_commit_raise_handler(_delivery: DurableDelivery) -> ReplayStatus:
+        raise RuntimeError("pre-commit boom")
+
+    receiver_pre_exc = Protocol1DurableReceiver(
+        spec=spec,
+        js=js,
+        live=lead_live,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead"),
+        handler=pre_commit_raise_handler,
+        replay_ledger=ledger,
+        dead_letter_setter=DeadLetterSetter(lead_live),
+    )
+    pre_exc_msg = _FakeJetStreamMsg(
+        subject=arrival_subject(signed3.subject, count=8),
+        data=signed3.frame_bytes,
+        headers=signed3.headers,
+        stream=f"UA1_PART_{TEAM}~{part}",
+        seq=52,
+        timestamp=clock.now,
+        num_delivered=spec.max_deliver,
+    )
+
+    async def _deliver_and_drain() -> None:
+        await receiver_pre_exc.runner._deliver(pre_exc_msg)
+        await receiver_pre_exc.hold_tracker.drain()
+
+    asyncio.run(_deliver_and_drain())
+    assert receiver_pre_exc._verified_in_flight == {}
+    assert len(nc.dlq_publishes) == 2
 
 
 @pytest.mark.postgres
@@ -1854,6 +1907,39 @@ def test_c03_protocol1_replay_ledger_postgres_atomic_rollback() -> None:
         status2, stored2 = pg_outbox_repo.enqueue_with_replay(pg_entry_dup, pg_admission)
         assert status2 is ReplayStatus.DUPLICATE and stored2 is None
         assert pg_outbox_repo.get(pg_entry_dup.message_id) is None
+
+        # Verify C77 prefix-based replay pruning on PostgreSQL (departed ephemeral workers).
+        worker_ledger = Protocol1ReplayLedger(pg_settings, receiver_scope=f"agent:{TEAM}:worker-ephemeral-1")
+        other_team_ledger = Protocol1ReplayLedger(pg_settings, receiver_scope="agent:other-team:worker-1")
+        expired_worker_adm = ReplayAdmission(
+            receiver_scope=f"agent:{TEAM}:worker-ephemeral-1",
+            installation=INSTALLATION,
+            runtime="worker-host-1",
+            membership_epoch=1,
+            message_id="019a0000-0000-7000-8000-000000000104",
+            kind="task.answer",
+            frame_digest="D" * 43,
+            idempotency_key="task.answer:pg_exp",
+            admitted_at_utc=clock.now - timedelta(days=8),
+            keep_until_utc=clock.now - timedelta(hours=1),
+        )
+        other_team_adm = ReplayAdmission(
+            receiver_scope="agent:other-team:worker-1",
+            installation=INSTALLATION,
+            runtime="worker-host-2",
+            membership_epoch=1,
+            message_id="019a0000-0000-7000-8000-000000000105",
+            kind="task.answer",
+            frame_digest="E" * 43,
+            idempotency_key="task.answer:pg_other",
+            admitted_at_utc=clock.now - timedelta(days=8),
+            keep_until_utc=clock.now - timedelta(hours=1),
+        )
+        assert worker_ledger.record_standalone(expired_worker_adm) is ReplayStatus.NEW
+        assert other_team_ledger.record_standalone(other_team_adm) is ReplayStatus.NEW
+        assert worker_ledger.prune_scope_prefix(f"agent:{TEAM}:", now_utc=clock.now) == 1
+        assert worker_ledger.lookup(expired_worker_adm.replay_key) is None
+        assert other_team_ledger.lookup(other_team_adm.replay_key) == "E" * 43
     finally:
         with psycopg.connect(base_dsn, autocommit=True) as admin:
             admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')

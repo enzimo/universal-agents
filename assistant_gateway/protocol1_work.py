@@ -1737,7 +1737,6 @@ class GatewayProtocol1WorkBridge:
                 req = self._requests.get_by_task_id(entry.task_id)
             if req is None or request_task_ended(req):
                 return
-            self._requests.update_status(req.correlation_id, "failed")
             task_id = req.active_task_id or entry.task_id or req.correlation_id
             error_text = (
                 "Your request could not be delivered to the team before it expired. "
@@ -1767,7 +1766,10 @@ class GatewayProtocol1WorkBridge:
                     ),
                 ),
             )
+            # Notify the person first so a transient delivery error can be retried by _report_expired
+            # without request_task_ended(req) permanently skipping the retry (F14 / C76).
             await self._manager_client.handle_response(envelope)
+            self._requests.update_status(req.correlation_id, "failed")
             return
 
         if entry.kind == "task.answer":

@@ -3787,10 +3787,29 @@ def test_f14_gateway_outbox_on_expired_fails_request_notifies_person_and_prunes(
         )
         assert res.published is False
 
-        # Advance past frame/authority expiry and run drain_once -> on_expired fires automatically!
+        # Transient handle_response error must NOT mark req failed before delivery succeeds, so retry notifies the person (C76).
+        orig_handle_response = env["manager_client"].handle_response
+        fail_once = {"fail": True}
+
+        async def _flaky_handle_response(envelope: MessageEnvelope) -> None:
+            if fail_once["fail"]:
+                fail_once["fail"] = False
+                raise RuntimeError("transient delivery channel outage")
+            await orig_handle_response(envelope)
+
+        env["manager_client"].handle_response = _flaky_handle_response  # type: ignore[method-assign]
+
+        # Advance past frame/authority expiry: first drain_once hits transient error -> req stays non-terminal for retry.
         clock.now = clock.now + timedelta(days=10)
         assert await outbox.drain_once() == 1
-        # Second drain_once does NOT spin (0 handled).
+        req_mid = requests.get("corr_f14_1")
+        assert req_mid is not None and req_mid.status != "failed"
+        assert env["unsolicited"] == []
+
+        # Advance past report-retry backoff and drain again -> retry succeeds, delivers failure envelope, marks failed.
+        clock.now = clock.now + timedelta(seconds=10)
+        assert await outbox.drain_once() == 1
+        # Next drain_once does NOT spin (0 handled).
         assert await outbox.drain_once() == 0
 
         # Request was marked failed and person was notified via manager_client.handle_response.
@@ -3830,6 +3849,7 @@ def test_f15_gateway_bridge_partial_start_cleans_up_retries_bind_and_message_hos
     from unittest.mock import AsyncMock
     from nats.js.errors import NotFoundError
     from assistant_gateway.message_host import GatewayMessageHost
+    from custom_messages.contracts.delivery_v1 import UserNotification
     from runtime_settings.instance_layout import InstanceLayout
 
     clock = _FakeClock()
@@ -3858,13 +3878,25 @@ def test_f15_gateway_bridge_partial_start_cleans_up_retries_bind_and_message_hos
             sub.unsubscribe = _tracked_unsub  # type: ignore[method-assign]
             return sub
 
-    flaky_js = _MultiEdgeJs()
+    flaky_js = _MultiEdgeJs(per_consumer=True)
     fake_host = SimpleNamespace(
         live=gw_live,
         identity=gw_id,
         nc=SimpleNamespace(jetstream=lambda: flaky_js),
         refresh_trust=AsyncMock(),
     )
+    env["state_repo"].upsert_session(
+        session_key="web:alice:main",
+        channel_name="web",
+        user_id="alice",
+        chat_id="main",
+        conversation_id="conv_alice",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="usr_alice",
+    )
+    alice_ref = env["delivery_refs"].ref("web:alice:main")
+    lead_id = env["lead_id"]
 
     async def _run_bridge_check() -> None:
         stop = asyncio.Event()
@@ -3876,6 +3908,45 @@ def test_f15_gateway_bridge_partial_start_cleans_up_retries_bind_and_message_hos
         # First attempt started edge_a, failed on edge_b, cleaned up edge_a (unsubscribed!), then retried and bound both.
         assert f"edge~{TEAM}~edge_a" in unsubscribed, "F15: already-started edge_a must be stopped on edge_b bind failure"
         assert bind_calls.count(f"edge~{TEAM}~edge_b") >= 2
+
+        # C74: restarted edge_a PullRunner must reset _stopping, stay alive, and actually pull/deliver frames!
+        await asyncio.sleep(0.02)
+        edge_a_tasks = [t for t in asyncio.all_tasks() if t.get_name() == f"nats-pull:p1:edge:{TEAM}:edge_a"]
+        assert edge_a_tasks and not edge_a_tasks[-1].done(), "C74: restarted edge_a PullRunner task exited prematurely"
+        signed_notify = sign_durable_frame(
+            identity=lead_id,
+            kind="person.notify",
+            team=TEAM,
+            body={
+                "notice_id": "ntf_c74_after_retry",
+                "text": "Delivered through restarted edge_a",
+                "recipient": {"type": "person", "delivery_ref": alice_ref},
+                "urgency": "normal",
+                "reason": {"source": "code", "code": "work_recovered"},
+            },
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "edge_a"},
+            issued_at=clock.now,
+            agent="lead",
+        )
+        edge_a_msg = _FakeJetStreamMsg(
+            subject=signed_notify.subject,
+            data=signed_notify.frame_bytes,
+            headers=signed_notify.headers,
+            stream=f"UA1_EDGE_WORK_{TEAM}",
+            seq=1,
+            timestamp=clock.now,
+        )
+        await flaky_js.queue_for(f"edge~{TEAM}~edge_a").put(edge_a_msg)
+        for _ in range(100):
+            if edge_a_msg.is_acked and env["unsolicited"]:
+                break
+            await asyncio.sleep(0.01)
+        assert edge_a_msg.is_acked is True, "C74: restarted edge_a failed to fetch and ack frame after partial-start retry"
+        assert any(
+            isinstance(item.msg_content, UserNotification) and item.msg_content.notification_id == "ntf_c74_after_retry"
+            for item in env["unsolicited"]
+        )
+
         stop.set()
         await asyncio.wait_for(task, timeout=5.0)
         # No leaked pull tasks left running after stop.

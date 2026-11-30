@@ -3532,3 +3532,232 @@ async def test_f16_gone_lead_drain_quiescence_catches_late_retry_and_protects_st
     await asyncio.wait_for(drain_task, timeout=3.0)
     assert admitted == ["task_f16_late"]
     assert late_msg.is_acked
+
+
+@pytest.mark.asyncio
+async def test_f14_c76_agent_outbox_expired_uses_live_session_omits_expired_authority_and_retries_without_session(
+    tmp_path: Path,
+) -> None:
+    """F14 / C76: after lead restart (lead -> lead-2), expired task.result signs follow-up person.notify with live session, omits expired authority, and retries if no session is open yet."""
+    from unittest.mock import AsyncMock
+    from custom_agents.protocol1_work import handle_agent_outbox_expired
+    from custom_transport.protocol1.durable_outbox import JS_ERR_STREAM_FULL
+    from nats.js.errors import APIError
+    from tests.test_protocol1_trust_kernel import example_identity
+    from tests.test_turn_action_outbox import _make_agent
+
+    clock = _FakeClock()
+    _trust, gw_id, lead1_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    lead2_id = example_identity("lead-host-1", "test-lead-key-1", 3, sessions={"lead-2": "s-lead-2"})
+    no_session_id = example_identity("lead-host-1", "test-lead-key-1", 3, sessions={})
+
+    lead2_agent = _make_agent(tmp_path / "c76_lead2")
+    lead2_agent.id = "lead-2"
+    lead2_agent.team_id = TEAM
+    lead2_agent.is_team_lead = True
+
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c76_outbox.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+    js = _BindOnlyFakeJetStream()
+
+    async def _always_full(*_a: Any, **_kw: Any) -> None:
+        raise APIError(code=500, err_code=JS_ERR_STREAM_FULL, description="stream full")
+
+    js.publish = _always_full  # type: ignore[method-assign]
+
+    active_identity = {"id": lead1_id}
+    holder: list[Protocol1DurableOutbox] = []
+
+    async def _on_expired(entry: Any) -> None:
+        await handle_agent_outbox_expired(
+            entry,
+            team_id=TEAM,
+            outbox_provider=lambda: holder[0],
+            agent_lookup=lambda _aid: lead2_agent if active_identity["id"].sessions else None,
+        )
+
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"host:{TEAM}:lead",
+        identity_provider=lambda: active_identity["id"],
+        on_expired=_on_expired,
+        clock=clock,
+    )
+    holder.append(outbox)
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead",
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: active_identity["id"],
+        on_task_request=AsyncMock(),
+        clock=clock,
+    )
+    auth_token = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ALICE,
+        root_task_id="task_c76_restart",
+        request_id="req_c76_restart",
+        issued=clock.now,
+    )
+    res = await bridge.send_task_result(
+        task=Task(
+            task_id="task_c76_restart",
+            task_type=MessageMetaType.RESPONSE,
+            problem_statement="Result from lead-1",
+            task_state=[(ProgressState.COMPLETED, "2026-11-28T00:00:00Z")],
+            task_output="done",
+        ),
+        reply_edge="web",
+        delivery_ref="dr_c76_alice_0123456789abcdef",
+        authority=auth_token,
+        conversation_id="conv_c76",
+    )
+    assert res.published is False
+
+    # Case 1: Host restarts with NO open agent session yet -> _report_expired retries with backoff instead of dropping.
+    active_identity["id"] = no_session_id
+    clock.now = clock.now + timedelta(days=10)
+    assert await outbox.drain_once() == 1
+    expired_entry = outbox_repo.get(res.entry.message_id)
+    assert expired_entry is not None
+    assert expired_entry.failure_reported_at_utc is None
+    assert expired_entry.report_attempt_count == 1
+    assert outbox_repo.count_pending(f"host:{TEAM}:lead") == 0
+
+    # Case 2: Replacement lead-2 opens its session -> retry signs person.notify as lead-2 and omits expired authority!
+    active_identity["id"] = lead2_id
+    clock.now = clock.now + timedelta(seconds=10)
+    assert await outbox.drain_once() == 1
+    expired_after = outbox_repo.get(res.entry.message_id)
+    assert expired_after is not None and expired_after.failure_reported_at_utc is not None
+
+    pending_notices = outbox_repo.list_due(f"host:{TEAM}:lead", now_utc=clock.now + timedelta(seconds=1))
+    assert len(pending_notices) == 1
+    notice_entry = pending_notices[0]
+    assert notice_entry.kind == "person.notify"
+    assert notice_entry.authority_expires_at_utc is None
+    assert notice_entry.effective_expires_at_utc > clock.now
+    notice_frame = json.loads(notice_entry.primary_frame_text)
+    assert notice_frame["issuer"]["agent"] == "lead-2"
+    assert notice_frame["issuer"]["session"] == "s-lead-2"
+    assert "authority" not in notice_frame
+
+
+@pytest.mark.asyncio
+async def test_f14_c77_agent_host_work_upkeep_prunes_departed_worker_replay_rows(
+    tmp_path: Path,
+) -> None:
+    """F14 / C77: AgentProcessHost._run_work_upkeep reclaims expired replay-ledger rows of departed ephemeral workers and pre-F8 leads without touching unexpired or other-team rows."""
+    from custom_agents.agent_host import AgentProcessHost, lead_host_profile
+    from custom_transport.protocol1.live import utc_now
+    from runtime_settings.instance_layout import InstanceLayout
+    from storage.protocol1_replay_ledger import ReplayAdmission
+
+    now = utc_now()
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c77_upkeep.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+
+    worker_expired_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:worker-ephemeral-1")
+    old_lead_expired_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:lead-old-1")
+    worker_active_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:worker-ephemeral-2")
+    other_team_ledger = Protocol1ReplayLedger(settings, receiver_scope="agent:other-team:worker-1")
+    lead_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+
+    adm_worker_exp = ReplayAdmission(
+        receiver_scope=f"agent:{TEAM}:worker-ephemeral-1",
+        installation=INSTALLATION,
+        runtime="worker-host-1",
+        membership_epoch=1,
+        message_id="019a0000-0000-7000-8000-00000000c771",
+        kind="task.answer",
+        frame_digest="A" * 43,
+        idempotency_key="task.answer:c77_w1",
+        admitted_at_utc=now - timedelta(days=8),
+        keep_until_utc=now - timedelta(hours=2),
+    )
+    adm_old_lead_exp = ReplayAdmission(
+        receiver_scope=f"agent:{TEAM}:lead-old-1",
+        installation=INSTALLATION,
+        runtime="lead-host-1",
+        membership_epoch=1,
+        message_id="019a0000-0000-7000-8000-00000000c772",
+        kind="task.request",
+        frame_digest="B" * 43,
+        idempotency_key="task.request:c77_old_lead",
+        admitted_at_utc=now - timedelta(days=8),
+        keep_until_utc=now - timedelta(hours=2),
+    )
+    adm_worker_live = ReplayAdmission(
+        receiver_scope=f"agent:{TEAM}:worker-ephemeral-2",
+        installation=INSTALLATION,
+        runtime="worker-host-1",
+        membership_epoch=1,
+        message_id="019a0000-0000-7000-8000-00000000c773",
+        kind="task.answer",
+        frame_digest="C" * 43,
+        idempotency_key="task.answer:c77_w2",
+        admitted_at_utc=now - timedelta(hours=1),
+        keep_until_utc=now + timedelta(days=6),
+    )
+    adm_other_team = ReplayAdmission(
+        receiver_scope="agent:other-team:worker-1",
+        installation=INSTALLATION,
+        runtime="worker-host-2",
+        membership_epoch=1,
+        message_id="019a0000-0000-7000-8000-00000000c774",
+        kind="task.answer",
+        frame_digest="D" * 43,
+        idempotency_key="task.answer:c77_other",
+        admitted_at_utc=now - timedelta(days=8),
+        keep_until_utc=now - timedelta(hours=2),
+    )
+    adm_lead_exp = ReplayAdmission(
+        receiver_scope=f"lead:{TEAM}",
+        installation=INSTALLATION,
+        runtime="lead-host-1",
+        membership_epoch=1,
+        message_id="019a0000-0000-7000-8000-00000000c775",
+        kind="task.request",
+        frame_digest="E" * 43,
+        idempotency_key="task.request:c77_lead",
+        admitted_at_utc=now - timedelta(days=8),
+        keep_until_utc=now - timedelta(hours=2),
+    )
+    assert worker_expired_ledger.record_standalone(adm_worker_exp) is ReplayStatus.NEW
+    assert old_lead_expired_ledger.record_standalone(adm_old_lead_exp) is ReplayStatus.NEW
+    assert worker_active_ledger.record_standalone(adm_worker_live) is ReplayStatus.NEW
+    assert other_team_ledger.record_standalone(adm_other_team) is ReplayStatus.NEW
+    assert lead_ledger.record_standalone(adm_lead_exp) is ReplayStatus.NEW
+
+    # Host has NO live agents in self.agents (all ephemeral workers have already exited).
+    host = AgentProcessHost(
+        layout=InstanceLayout(tmp_path / "inst_c77"),
+        profile=lead_host_profile(TEAM, ("TeamArchitect",), 4),
+        team=TEAM,
+    )
+    host._work_outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        _BindOnlyFakeJetStream(),
+        owner_scope=host.work_outbox_scope(),
+    )
+    host._work_outbox_storage = settings
+    host.work_upkeep_interval_seconds = 0.05
+
+    stop = asyncio.Event()
+    upkeep_task = asyncio.create_task(host._run_work_upkeep(stop))
+    for _ in range(100):
+        if worker_expired_ledger.lookup(adm_worker_exp.replay_key) is None and lead_ledger.lookup(adm_lead_exp.replay_key) is None:
+            break
+        await asyncio.sleep(0.01)
+    stop.set()
+    await asyncio.wait_for(upkeep_task, timeout=5.0)
+
+    assert worker_expired_ledger.lookup(adm_worker_exp.replay_key) is None
+    assert old_lead_expired_ledger.lookup(adm_old_lead_exp.replay_key) is None
+    assert lead_ledger.lookup(adm_lead_exp.replay_key) is None
+    assert worker_active_ledger.lookup(adm_worker_live.replay_key) == "C" * 43
+    assert other_team_ledger.lookup(adm_other_team.replay_key) == "D" * 43

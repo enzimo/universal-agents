@@ -594,6 +594,7 @@ class AgentProcessHost:
                         self.team,
                     )
                 if storage is not None:
+                    agent_prefix = f"agent:{self.team}:"
                     scopes: set[str] = set()
                     if "lead_host" in self.profile.roles:
                         scopes.add(f"lead:{self.team}")
@@ -601,8 +602,26 @@ class AgentProcessHost:
                         bridge = hosted.work_bridge
                         ledger = getattr(bridge, "_replay_ledger", None)
                         scope_name = getattr(ledger, "receiver_scope", None)
-                        if isinstance(scope_name, str) and scope_name:
+                        if (
+                            isinstance(scope_name, str)
+                            and scope_name
+                            and not scope_name.startswith(agent_prefix)
+                        ):
                             scopes.add(scope_name)
+                    try:
+                        # Reclaim expired rows for departed ephemeral workers and pre-F8 per-lead scopes (F14 / C77).
+                        prefix_ledger = Protocol1ReplayLedger(
+                            storage,
+                            receiver_scope=f"agent:{self.team}:{self.profile.runtime}",
+                        )
+                        await asyncio.to_thread(prefix_ledger.prune_scope_prefix, agent_prefix, now_utc=now)
+                    except Exception:
+                        self.logger.exception(
+                            "Could not prune expired agent-prefix protocol 1 replay-ledger entries; retrying next pass. "
+                            "event=agent_host_replay_prefix_prune_failed runtime=%s prefix=%s",
+                            self.profile.runtime,
+                            agent_prefix,
+                        )
                     for scope_name in sorted(scopes):
                         try:
                             ledger = Protocol1ReplayLedger(storage, receiver_scope=scope_name)

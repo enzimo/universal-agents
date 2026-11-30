@@ -54,6 +54,7 @@ from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_messages.wire.models import PersonNotifyBodyReasonCode
 from custom_messages.wire.queues import QueueConsumer, agent_consumers
+from custom_messages.wire.values import parse_timestamp
 from custom_transport.base import FetchPolicy
 from custom_transport.protocol1.blobs import (
     BlobCorrupted,
@@ -1861,6 +1862,44 @@ class AgentProtocol1WorkBridge:
             self._host_accepting_work = previous_host_accepting
 
 
+def _select_live_signer_agent(
+    identity: HostIdentity,
+    *,
+    source_agent_id: Optional[str],
+    owner_agent: Any,
+) -> Optional[str]:
+    """Choose an agent id that currently holds an open session on ``identity`` (F14 / C76)."""
+
+    sessions = identity.sessions
+    if not sessions:
+        return None
+    if source_agent_id and source_agent_id in sessions:
+        return source_agent_id
+    owner_id = str(getattr(owner_agent, "id", "") or "").strip() or None
+    if owner_id and owner_id in sessions:
+        return owner_id
+    return sorted(sessions)[0]
+
+
+def _unexpired_authority(
+    raw_authority: Any,
+    *,
+    now: datetime,
+) -> Optional[Mapping[str, Any]]:
+    """Keep an expired frame's authority token on the follow-up notice only while still valid (C76)."""
+
+    if not isinstance(raw_authority, Mapping):
+        return None
+    raw_expires = raw_authority.get("expires_at")
+    if not isinstance(raw_expires, str) or not raw_expires.strip():
+        return None
+    try:
+        expires_at = parse_timestamp(raw_expires)
+    except Exception:  # noqa: BLE001 - treat unparseable authority expiry as expired
+        return None
+    return raw_authority if expires_at > now else None
+
+
 async def handle_agent_outbox_expired(
     entry: DurableOutboxEntry,
     *,
@@ -1945,7 +1984,6 @@ async def handle_agent_outbox_expired(
         raw_dref = recipient.get("delivery_ref")
     delivery_ref = str(raw_dref or "").strip()
     conversation_id = str(body.get("conversation_id") or "").strip() or None
-    authority = parsed_frame.get("authority")
     outbox = outbox_provider()
     if (
         outbox is None
@@ -1954,57 +1992,58 @@ async def handle_agent_outbox_expired(
         or not reply_edge
     ):
         return
-    try:
-        identity = outbox._require_identity()
-        notice_id = f"outbox_expired:{entry.message_id}"
-        text = (
-            "The final answer for your task could not be delivered before it expired."
-            if entry.kind == "task.result"
-            else "A question for your task could not be delivered before it expired."
+    identity = outbox._require_identity()
+    signer_agent = _select_live_signer_agent(
+        identity,
+        source_agent_id=source_agent_id,
+        owner_agent=owner_agent,
+    )
+    if signer_agent is None:
+        # Host has joined but not opened any agent session yet; raise so _report_expired retries with backoff (C76).
+        raise RuntimeError(
+            f"Host {identity.runtime!r} holds no live agent session to sign expiry notice for {entry.message_id}"
         )
-        notify_body = build_person_notify_body(
-            notification=UserNotification(
-                notification_id=notice_id,
-                title="Delivery expired",
-                text=text,
-                source_task_id=task_id or None,
-                reason_code="task_failed",
-            ),
-            delivery_ref=delivery_ref,
-            for_administrators=False,
-            conversation_id=conversation_id,
-        )
-        signer_agent = source_agent_id or (str(getattr(owner_agent, "id", "")) if owner_agent is not None else None)
-        outbox.enqueue(
-            kind="person.notify",
-            team=team_id,
-            body=notify_body,
-            audience={
-                "installation": identity.installation,
-                "team": team_id,
-                "target": "edge",
-                "id": reply_edge,
-            },
-            agent=signer_agent or None,
-            authority=authority if isinstance(authority, Mapping) else None,
-            correlation={
-                "notice_id": notice_id,
-                "task_id": task_id or None,
-                "agent_id": signer_agent or None,
-                "reply_edge": reply_edge,
-                "expired_message_id": entry.message_id,
-            },
-            deduplicate_unsent=True,
-        )
-    except Exception:  # noqa: BLE001 - log and avoid breaking expiry reporting when identity is absent
-        logger.warning(
-            "Could not enqueue person.notify for expired protocol 1 outbox entry. "
-            "event=agent_protocol1_outbox_expired_notify_failed team_id=%s message_id=%s kind=%s",
-            team_id,
-            entry.message_id,
-            entry.kind,
-            exc_info=True,
-        )
+    clock = getattr(outbox, "_clock", utc_now)
+    notice_authority = _unexpired_authority(parsed_frame.get("authority"), now=clock())
+    notice_id = f"outbox_expired:{entry.message_id}"
+    text = (
+        "The final answer for your task could not be delivered before it expired."
+        if entry.kind == "task.result"
+        else "A question for your task could not be delivered before it expired."
+    )
+    notify_body = build_person_notify_body(
+        notification=UserNotification(
+            notification_id=notice_id,
+            title="Delivery expired",
+            text=text,
+            source_task_id=task_id or None,
+            reason_code="task_failed",
+        ),
+        delivery_ref=delivery_ref,
+        for_administrators=False,
+        conversation_id=conversation_id,
+    )
+    outbox.enqueue(
+        kind="person.notify",
+        team=team_id,
+        body=notify_body,
+        audience={
+            "installation": identity.installation,
+            "team": team_id,
+            "target": "edge",
+            "id": reply_edge,
+        },
+        agent=signer_agent,
+        authority=notice_authority,
+        correlation={
+            "notice_id": notice_id,
+            "task_id": task_id or None,
+            "agent_id": signer_agent,
+            "reply_edge": reply_edge,
+            "expired_message_id": entry.message_id,
+        },
+        deduplicate_unsent=True,
+    )
 
 
 def create_agent_protocol1_work_bridge(

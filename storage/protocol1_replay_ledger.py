@@ -266,6 +266,29 @@ def prune_replay_ledger(
     return int(cursor.rowcount or 0)
 
 
+def prune_replay_ledger_prefix(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    scope_prefix: str,
+    now_utc: datetime,
+) -> int:
+    """Delete expired entries whose ``receiver_scope`` begins with ``scope_prefix`` without committing (F14 / C77)."""
+
+    if not scope_prefix or not scope_prefix.strip():
+        raise ValueError("scope_prefix must be a non-empty string")
+    p = dialect.bind
+    escaped = scope_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"{escaped}%"
+    cursor = conn.execute(
+        f"""DELETE FROM protocol1_replay_ledger
+            WHERE receiver_scope LIKE {p} ESCAPE '\\'
+              AND keep_until_utc <= {p}""",
+        (pattern, _iso_utc(now_utc)),
+    )
+    return int(cursor.rowcount or 0)
+
+
 class Protocol1ReplayLedger:
     """Read-only lookup, pruning, and optional standalone admission over ``protocol1_replay_ledger``.
 
@@ -327,6 +350,20 @@ class Protocol1ReplayLedger:
             conn.commit()
         return deleted
 
+    def prune_scope_prefix(self, scope_prefix: str, *, now_utc: datetime) -> int:
+        """Prune expired replay entries across all scopes starting with ``scope_prefix`` (F14 / C77)."""
+
+        with self._connect() as conn:
+            conn.begin_write()
+            deleted = prune_replay_ledger_prefix(
+                conn,
+                self.dialect,
+                scope_prefix=scope_prefix,
+                now_utc=now_utc,
+            )
+            conn.commit()
+        return deleted
+
 
 __all__ = [
     "Protocol1ReplayLedger",
@@ -336,5 +373,6 @@ __all__ = [
     "ensure_replay_ledger_table",
     "lookup_replay",
     "prune_replay_ledger",
+    "prune_replay_ledger_prefix",
     "record_replay",
 ]

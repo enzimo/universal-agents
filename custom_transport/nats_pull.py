@@ -360,6 +360,7 @@ class PullRunner:
     async def start(self) -> None:
         """Make sure the consumer exists (unless ``bind_only``), bind to it and start asking."""
 
+        self._stopping = False
         if not self._bind_only:
             await ensure_pull_consumer(
                 self._js, stream_name=self._stream_name, config=self._config, logger=self._logger
@@ -367,6 +368,11 @@ class PullRunner:
         self._subscription = await self._js.pull_subscribe_bind(
             durable=self.durable_name, stream=self._stream_name
         )
+        if self._stopping:
+            with contextlib.suppress(Exception):
+                await self._subscription.unsubscribe()
+            self._subscription = None
+            return
         # NATS counts a new consumer as idle from its creation, so a receiver
         # that may not ask from the start (a full inbox) is quiet from now.
         self._last_request_ended_at = time.monotonic()

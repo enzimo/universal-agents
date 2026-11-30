@@ -91,6 +91,7 @@ DeliveryRefusalReason = Literal[
 
 DEFAULT_REVOCATIONS_PAUSE_SECONDS: Final = 5.0
 _MIN_WPI_HEARTBEAT_SECONDS: Final = 0.02
+_MAX_VERIFIED_IN_FLIGHT: Final = 64
 
 # Valid verification-refusal reasons accepted by dlq.notice.schema.json.
 _DLQ_REFUSAL_REASONS: Final[frozenset[str]] = frozenset(
@@ -437,6 +438,7 @@ class Protocol1DurableReceiver:
         await self._runner.unsubscribe()
         if drain_holds:
             await self._hold_tracker.drain()
+        self._verified_in_flight.clear()
 
     async def run_until_empty(
         self,
@@ -468,6 +470,7 @@ class Protocol1DurableReceiver:
                     await self._refresh_task
             self._refresh_task = None
             await self._hold_tracker.drain()
+            self._verified_in_flight.clear()
 
     async def _ack_committed_message(
         self,
@@ -500,6 +503,8 @@ class Protocol1DurableReceiver:
             )
 
     async def _handle_message(self, message: Any) -> None:
+        msg_key = id(message)
+        self._verified_in_flight.pop(msg_key, None)
         now = self._live.clock()
         stored_at = _stored_at_utc(message, fallback=now)
         raw_bytes = bytes(message.data)
@@ -545,11 +550,20 @@ class Protocol1DurableReceiver:
             stored_at=stored_at,
             arrived_on=raw_subject,
         )
-        msg_key = id(message)
+        if len(self._verified_in_flight) >= _MAX_VERIFIED_IN_FLIGHT:
+            self._verified_in_flight.pop(next(iter(self._verified_in_flight)))
         self._verified_in_flight[msg_key] = verified
         try:
             await self._dispatch_with_wpi(delivery)
-        finally:
+        except Exception:
+            # Keep verified in _verified_in_flight until PullRunner._deliver invokes _on_handler_error,
+            # which pops it and checks whether the replay ledger already committed (F26 / C75).
+            raise
+        except BaseException:
+            # Non-Exception BaseExceptions (e.g. CancelledError) bypass PullRunner._on_handler_error.
+            self._verified_in_flight.pop(msg_key, None)
+            raise
+        else:
             self._verified_in_flight.pop(msg_key, None)
 
     async def _verify_message(
@@ -788,11 +802,11 @@ class Protocol1DurableReceiver:
         """Protocol 1 handler-error containment for ``PullRunner`` (delayed nak, DLQ hold on last delivery)."""
 
         _ = exc
+        verified = self._verified_in_flight.pop(id(message), None)
         if getattr(message, "is_acked", False):
             return ALREADY_SETTLED
-        # Defense-in-depth (F26 / FA-7): if the frame's digest is already committed in the replay
-        # ledger, never dead-letter a succeeded message as handler_failed.
-        verified = self._verified_in_flight.get(id(message))
+        # Defense-in-depth (F26 / FA-7 / C75): if the frame's digest is already committed in the
+        # replay ledger, never dead-letter a succeeded message as handler_failed.
         if verified is not None:
             try:
                 if self._replay_lookup(verified.replay_key) == verified.frame_digest:
