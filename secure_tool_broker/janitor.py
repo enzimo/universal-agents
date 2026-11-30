@@ -74,7 +74,11 @@ from secure_tool_broker.credential_catalog_store import (
     resolve_catalog_db_path,
 )
 from secure_tool_broker.credential_expiry import is_expired, parse_utc_timestamp
-from secure_tool_broker.credential_links import link_matches_scope, tool_display_name
+from secure_tool_broker.credential_links import (
+    active_links_for_credential,
+    link_matches_scope,
+    tool_display_name,
+)
 from secure_tool_broker.redaction import redact_text
 from secure_tool_broker.sealbox_cli import (
     SEALBOX_TIMEOUT_ERROR_CODE,
@@ -98,6 +102,7 @@ SEALBOX_CLEANUP_TIMEOUT_SECONDS: Final[int] = 90
 
 _NOTICE_ID_PREFIX: Final = "credential_expired_"
 JANITOR_LINK_REVOCATION_FAILED: Final[str] = "janitor_link_revocation_failed"
+CREDENTIAL_DELETE_LINK_REVOCATION_FAILED: Final[str] = "credential_delete_link_revocation_failed"
 _UNSUPPORTED_SUBCOMMAND_MARKERS: Final = (
     "unrecognized subcommand",
     "unknown subcommand",
@@ -428,33 +433,134 @@ def _link_revocation_failed_result(credential_key: str) -> ToolResult:
     )
 
 
-def revoke_expired_credential_links_before_delete(
+def _delete_link_revocation_failed_result(credential_key: str) -> ToolResult:
+    return ToolResult(
+        status="error",
+        error="Failed to revoke active account links before deleting this credential; nothing was deleted.",
+        content={
+            "error_code": CREDENTIAL_DELETE_LINK_REVOCATION_FAILED,
+            "credential_key": credential_key,
+        },
+    )
+
+
+def revoke_credential_links_before_delete(
     gate: Any,
     scope: CredentialOwnerScope,
     credential_key: str,
-    credential: CatalogCredential,
+    credential: CatalogCredential | None,
     *,
+    actor_person_id: str | None = None,
     now: datetime | None = None,
 ) -> ToolResult | None:
-    """Hook for hand-deleting an already-expired credential so its links are revoked with one notice."""
+    """Revoke every active account link for ``(scope, credential_key)`` before deleting the credential.
 
-    if credential.expires_at is None:
+    Runs inside ``credential_key_lock`` and ``sealbox_record_locks`` before any
+    Sealbox or catalog deletion so a link-store failure aborts deletion cleanly
+    without leaving a dangling active ``AccountLinkV1``.
+
+    Already-expired credentials delegate to ``revoke_links_for_expired_credential``
+    (preserving the system-actor revocation and one ``CREDENTIAL_EXPIRED`` Inbox
+    notice). Non-expired credentials, credentials with an unparseable
+    ``expires_at`` (treated as non-expired), and direct deletes whose catalog
+    row is already absent revoke active links under the deleting person's actor
+    and update tool setup state (including team-fallback checks) only when this
+    revocation actually changed the link.
+    """
+
+    if gate is None or getattr(gate, "links", None) is None:
+        return None
+    if scope.scope_kind not in {"user", "team"}:
         return None
     moment = _utc_now(now)
-    try:
-        if not is_expired(credential.expires_at, now=moment):
-            return None
-    except Exception:
+    expired = False
+    if credential is not None and credential.expires_at is not None:
+        try:
+            expired = is_expired(credential.expires_at, now=moment)
+        except Exception as exc:  # noqa: BLE001 - malformed expiry must still revoke active links
+            LOGGER.warning(
+                "Unparseable expires_at while deleting credential; revoking active links as non-expired. "
+                "event=credential_delete_malformed_expiry scope_kind=%s owner_id=%s credential_key=%s error=%s",
+                scope.scope_kind,
+                scope.owner_id,
+                credential_key,
+                type(exc).__name__,
+            )
+            expired = False
+    if expired:
+        assert credential is not None and credential.expires_at is not None
+        _revoked, _noticed, failures = revoke_links_for_expired_credential(
+            gate,
+            scope,
+            credential_key,
+            expires_at=credential.expires_at,
+            now=moment,
+        )
+        if failures > 0:
+            return _link_revocation_failed_result(credential_key)
         return None
-    _revoked, _noticed, failures = revoke_links_for_expired_credential(
-        gate,
-        scope,
-        credential_key,
-        expires_at=credential.expires_at,
-        now=moment,
-    )
+
+    try:
+        matching_active = active_links_for_credential(gate.links, gate.team_id, scope, credential_key)
+    except Exception as exc:  # noqa: BLE001 - fail closed before deleting Sealbox/catalog row
+        LOGGER.warning(
+            "Failed to list active account links before credential deletion. "
+            "event=credential_delete_link_revoke_failed scope_kind=%s owner_id=%s credential_key=%s error=%s",
+            scope.scope_kind,
+            scope.owner_id,
+            credential_key,
+            type(exc).__name__,
+        )
+        return _delete_link_revocation_failed_result(credential_key)
+    if not matching_active:
+        return None
+
+    person_id = str(actor_person_id or "").strip()
+    actor = SubjectRefV1(kind=SubjectKind.USER, id=person_id) if person_id else _system_actor(gate.team_id)
+    failures = 0
+    for link in matching_active:
+        try:
+            revoked = gate.links.revoke_link(link.link_id, actor=actor, at=moment)
+        except Exception as exc:  # noqa: BLE001 - isolate each link failure and abort delete
+            failures += 1
+            LOGGER.warning(
+                "Failed to revoke active account link before credential deletion. "
+                "event=credential_delete_link_revoke_failed link_id=%s tool_id=%s owner_kind=%s "
+                "owner_id=%s credential_key=%s error=%s",
+                link.link_id,
+                link.tool_id,
+                link.owner_kind.value,
+                link.owner_id,
+                link.credential_key,
+                type(exc).__name__,
+            )
+            continue
+        changed = (
+            revoked.status is AccountLinkStatus.REVOKED
+            and revoked.revoked_by == actor
+            and revoked.revoked_at_utc == moment
+        )
+        if not changed:
+            continue
+        try:
+            fallback_team_link: AccountLinkV1 | None = None
+            if link.owner_kind is LinkOwnerKind.PERSON and link.purpose is LinkPurpose.ACCOUNT:
+                fallback_team_link, _ = gate.resolve_account_link(link.tool_id, None, now=moment)
+            _update_revoked_personal_link_setup_state(gate, link, fallback_team_link=fallback_team_link)
+        except Exception as exc:  # noqa: BLE001 - link revocation already committed; setup state is best-effort
+            LOGGER.warning(
+                "Could not update tool setup state after revoking active account link before credential deletion. "
+                "event=credential_delete_setup_state_update_failed link_id=%s tool_id=%s owner_kind=%s "
+                "owner_id=%s credential_key=%s error=%s",
+                link.link_id,
+                link.tool_id,
+                link.owner_kind.value,
+                link.owner_id,
+                link.credential_key,
+                type(exc).__name__,
+            )
     if failures > 0:
-        return _link_revocation_failed_result(credential_key)
+        return _delete_link_revocation_failed_result(credential_key)
     return None
 
 
@@ -1031,6 +1137,7 @@ async def run_broker_janitor(
 
 
 __all__ = [
+    "CREDENTIAL_DELETE_LINK_REVOCATION_FAILED",
     "ExpiredCredentialsReport",
     "INITIAL_DELAY_SECONDS",
     "JANITOR_INTERVAL_SECONDS",
@@ -1042,7 +1149,7 @@ __all__ = [
     "clean_expired_credentials",
     "cleanup_expired_sealbox_tenants",
     "retry_pending_capture_notices",
-    "revoke_expired_credential_links_before_delete",
+    "revoke_credential_links_before_delete",
     "revoke_links_for_expired_credential",
     "run_broker_janitor",
     "run_janitor_once",

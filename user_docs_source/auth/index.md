@@ -147,19 +147,26 @@ Sealbox credential store through `credential.capture_file`:
   team's, and `credential.capture_file` refuses to overwrite a credential you
   entered yourself, an external-source credential, or a team credential.
   Agent-callable `credential.collect` and `credential.register_existing_source`
-  also enforce the same rule over existing keys: no field may be added,
+  also refuse to create or overwrite any key currently bound by an active
+  account link (`credential_linked_key_form_only`) and refuse to edit, rotate,
+  or overwrite any person-approved credential's metadata, secrets, or approval
+  provenance (`credential_replacement_form_only`) — only your secure broker form
+  can replace or edit person-approved or linked credentials. Deleting a
+  credential through the broker's deletion form automatically revokes any active
+  account links pointing at that key before removing the stored secret. Over an
+  existing unlinked key that the agent itself created, no field may be added,
   removed, or changed between secret and metadata, only existing non-secret
   metadata values may change, and every existing secret field either stays
   untouched (agents may omit it from the request, or in
-  `credential.register_existing_source` repeat its exact existing environment
-  variable or password-manager reference) or, in `credential.collect` only,
-  rotates to a store-generated value on its existing stored record. Agents
-  cannot rotate a secret that was registered from an existing source, and
-  cannot change a credential an agent captured from a file except by capturing
-  a new file. Agent-callable saves refuse agent-submitted secret values and
-  never let an agent name where a secret is stored: no Sealbox record names
-  (`item_id`, `sealbox_key`), no Bitwarden item names on `credential.collect`,
-  no Sealbox records at all on `credential.register_existing_source`, and no
+  `credential.register_existing_source` repeat its exact existing
+  password-manager reference) or, in `credential.collect` only, rotates to a
+  store-generated value on its existing stored record. Agents cannot rotate a
+  secret that was registered from an existing source, and cannot change a
+  credential an agent captured from a file except by capturing a new file.
+  Agent-callable saves refuse agent-submitted secret values and never let an
+  agent name where a secret is stored: no Sealbox record names (`item_id`,
+  `sealbox_key`), no Bitwarden item names on `credential.collect`, no Sealbox
+  records at all on `credential.register_existing_source`, and no
   password-manager item or Sealbox record that another saved credential uses.
   This keeps an agent from overwriting your stored sign-ins or another
   credential's secret (only your secure forms, account-link forms,

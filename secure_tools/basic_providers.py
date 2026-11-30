@@ -254,13 +254,15 @@ class CredentialCatalogProvider(DeclaredProvider):
             "credential.collect",
             "Broker-owned create/update in the current user's catalog for store-generated secrets and non-secret "
             "metadata; does not create a user-facing form and refuses agent-submitted secret values, agent-chosen "
-            "record names (item_id/item_name/sealbox_key), records already referenced by another catalog key, and "
-            "keys stored by credential.capture_file (capture a new file instead). Updating an existing key must "
-            "keep its exact field names, secret/non-secret status, and stored record references: omit existing "
-            "secret fields to leave them untouched while updating existing non-secret metadata, or pass "
-            "value_source='store_generated_secret' to rotate a secret field the broker stored (never one registered "
-            "from an existing source; include the username field when rotating a username-and-password record); "
-            "adding, removing, or reclassifying fields or replacing a secret requires the person's secure broker form. "
+            "record names (item_id/item_name/sealbox_key), records already referenced by another catalog key, keys "
+            "bound by an active account link (credential_linked_key_form_only), person-approved credentials "
+            "(credential_replacement_form_only), and keys stored by credential.capture_file (capture a new file "
+            "instead). Updating an existing agent-created key must keep its exact field names, secret/non-secret "
+            "status, and stored record references: omit existing secret fields to leave them untouched while "
+            "updating existing non-secret metadata, or pass value_source='store_generated_secret' to rotate a "
+            "secret field the broker stored (never one registered from an existing source; include the username "
+            "field when rotating a username-and-password record); editing or replacing person-approved or linked "
+            "credentials, or adding, removing, or reclassifying fields, requires the person's secure broker form. "
             "Owner selection comes from trusted context. Defaults to write_source=sealbox, stores "
             "username/password pairs with sealbox-cli credential set, stores custom secret fields with "
             "sealbox-cli secret set, and records only catalog metadata/source refs.",
@@ -292,10 +294,12 @@ class CredentialCatalogProvider(DeclaredProvider):
             "credential.register_existing_source",
             "Register a credential key against an existing password-manager item (Bitwarden, 1Password, KeePass or "
             "Vault) without returning the secret value; refuses environment variables and team.env, every Sealbox "
-            "source (the broker writes Sealbox records itself), sealbox_key, and password-manager items another "
-            "catalog key uses. Over an existing key, only existing non-secret metadata may change (omit existing "
-            "secret fields to keep them untouched, or pass their exact existing password-manager references); "
-            "layout or source changes require the person's secure broker form.",
+            "source (the broker writes Sealbox records itself), sealbox_key, keys bound by an active account link "
+            "(credential_linked_key_form_only), person-approved credentials (credential_replacement_form_only), and "
+            "password-manager items another catalog key uses. Over an existing agent-registered key, only existing "
+            "non-secret metadata may change (omit existing secret fields to keep them untouched, or pass their exact "
+            "existing password-manager references); editing or replacing person-approved or linked credentials, or "
+            "layout or source changes, require the person's secure broker form.",
         ),
         "credential.bind_for_openshell": ActionSpec(
             "credential.bind_for_openshell",
@@ -325,10 +329,6 @@ class CredentialCatalogProvider(DeclaredProvider):
             "template.render_request",
             "Render a credential template into a SecureCredentialCollectionRequest for gateway form creation.",
         ),
-        "template.save_approved_variant": ActionSpec(
-            "template.save_approved_variant",
-            "Persist a user-approved non-secret credential template variant for reuse.",
-        ),
         "signup.prepare": ActionSpec(
             "signup.prepare",
             "Validate a signup proposal without generating secrets or creating a user-facing form.",
@@ -336,10 +336,6 @@ class CredentialCatalogProvider(DeclaredProvider):
         "signup.execute_approved": ActionSpec(
             "signup.execute_approved",
             "Run or classify a user-approved signup attempt; manual boundaries return manual_signup_required.",
-        ),
-        "signup.manual_fallback_session": ActionSpec(
-            "signup.manual_fallback_session",
-            "Create a secure broker web form session for user-completed signup credential submission.",
         ),
     }
     action_aliases = {
@@ -362,12 +358,8 @@ class CredentialCatalogProvider(DeclaredProvider):
         "template_get": "template.get",
         "template_render_request": "template.render_request",
         "render_template_request": "template.render_request",
-        "template_save_approved_variant": "template.save_approved_variant",
-        "save_approved_template_variant": "template.save_approved_variant",
         "signup_prepare": "signup.prepare",
         "signup_execute_approved": "signup.execute_approved",
-        "manual_fallback_session": "signup.manual_fallback_session",
-        "signup_manual_fallback_session": "signup.manual_fallback_session",
     }
 
 

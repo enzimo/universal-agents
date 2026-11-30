@@ -702,7 +702,7 @@ security_layer:
   credential_catalog:                           # Broker-owned catalog of credentials, one set per person and one for the team.
     enabled: true                               # Enable secure credential collection, signup fallback, and OpenShell credential leases.
     database_path: "credential_catalog.db"      # Owner-scoped SQLite credential catalog under instance_root.
-    template_overrides_path: credential_template_overrides.yaml # Approved agent-augmented credential templates. Relative paths resolve under instance_root.
+    template_overrides_path: credential_template_overrides.yaml # Operator-managed credential template override variants (non-built-in IDs only; never written by agents). Relative paths resolve under instance_root.
     default_write_source: sealbox                 # Default store for new secrets. Unsupported write targets fail closed.
     openshell_binding_ttl_seconds: 900            # Lifetime of a lease that exposes a linked account to the OpenShell sandbox.
     collection_session_ttl_seconds: 900           # Secure broker form session lifetime.

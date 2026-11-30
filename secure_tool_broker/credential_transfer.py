@@ -37,11 +37,14 @@ import base64
 import hashlib
 import logging
 import os
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, ContextManager, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from access_control import safe_open
 
 if TYPE_CHECKING:
     from team_transfer.team_ids import TeamIds
@@ -363,13 +366,20 @@ def _stored_secret_value(owner: CredentialOwnerV1, key: str, field_name: str, *,
 
 
 def _export_template_overrides(team_id: str) -> list[TemplateOverridesV1]:
-    from secure_tool_broker.credential_templates import resolve_template_overrides_path
+    from secure_tool_broker.credential_templates import (
+        is_missing_template_path_error,
+        resolve_template_overrides_root_and_parts,
+    )
 
-    path = resolve_template_overrides_path()
-    if not path.is_file():
-        return []
+    root, parts = resolve_template_overrides_root_and_parts()
+    try:
+        content = safe_open.read_bytes(root, parts).decode("utf-8")
+    except safe_open.UnsafePath as exc:
+        if is_missing_template_path_error(exc):
+            return []
+        raise RuntimeError(f"Could not safely read credential template overrides: {exc}") from exc
     owner = CredentialOwnerV1(kind=TEAM_OWNER, owner_id=team_id)
-    return [TemplateOverridesV1(owner=owner, content=path.read_text(encoding="utf-8"))]
+    return [TemplateOverridesV1(owner=owner, content=content)]
 
 
 def _internal(spec: Any) -> bool:
@@ -664,9 +674,31 @@ def _already_stored(record: Any, *, now: datetime | None = None) -> bool:
         if parts[0] not in OWNER_FILE_FOLDERS or any(part in {"", ".", ".."} for part in parts):
             raise ValueError("unexpected path")
         return folder.joinpath(*parts).exists() or folder.joinpath(*parts).is_symlink()
-    from secure_tool_broker.credential_templates import resolve_template_overrides_path
+    from secure_tool_broker.credential_templates import (
+        is_missing_template_path_error,
+        resolve_template_overrides_root_and_parts,
+    )
 
-    return resolve_template_overrides_path().exists()
+    root, parts = resolve_template_overrides_root_and_parts()
+    try:
+        st = safe_open.entry_status(root, parts)
+    except safe_open.UnsafePath as exc:
+        if is_missing_template_path_error(exc):
+            return False
+        raise
+    if st is None:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        raise safe_open.UnsafePath(
+            f"Refused symlink at credential template overrides path: {root.joinpath(*parts)}",
+            reason=safe_open.REASON_LINK,
+        )
+    if not stat.S_ISREG(st.st_mode):
+        raise safe_open.UnsafePath(
+            f"Refused non-regular file at credential template overrides path: {root.joinpath(*parts)}",
+            reason=safe_open.REASON_NOT_REGULAR_FILE,
+        )
+    return True
 
 
 def _record_name(record: Any) -> str:
@@ -1006,11 +1038,17 @@ def _import_owner_file(record: OwnerFileV1) -> None:
 
 
 def _import_template_overrides(record: TemplateOverridesV1) -> None:
-    from secure_tool_broker.credential_templates import resolve_template_overrides_path
+    from secure_tool_broker.credential_templates import (
+        _TEMPLATE_OVERRIDES_LOCK,
+        resolve_template_overrides_root_and_parts,
+        validate_template_overrides_yaml,
+    )
 
-    path = resolve_template_overrides_path()
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _publish_import_file(path.parent, (path.name,), record.content.encode("utf-8"))
+    validate_template_overrides_yaml(record.content)
+    with _TEMPLATE_OVERRIDES_LOCK:
+        root, parts = resolve_template_overrides_root_and_parts()
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _publish_import_file(root, parts, record.content.encode("utf-8"))
 
 
 def _publish_import_file(root: Path, parts: tuple[str, ...], content: bytes) -> None:

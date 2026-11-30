@@ -86,7 +86,7 @@ from secure_tool_broker.credential_collection_form import (
 )
 from secure_tool_broker.credential_expiry import CredentialExpiryError
 from secure_tool_broker.credential_transfer_api import add_transfer_routes
-from secure_tool_broker.janitor import revoke_expired_credential_links_before_delete
+from secure_tool_broker.janitor import revoke_credential_links_before_delete
 from secure_tool_broker.team_export_page import add_team_export_routes
 from secure_tool_broker.defaults import (
     AUTH_PAGE_STATUS_ROUTE,
@@ -142,7 +142,6 @@ from secure_tool_broker.credential_catalog import (
     warn_legacy_env_catalog_credentials,
 )
 from secure_tool_broker.credential_state import credential_owner_context
-from secure_tool_broker.credential_templates import save_approved_template_variant
 from secure_tool_broker.defaults import DEFAULT_BIND_HOST, DEFAULT_BIND_PORT
 from secure_tool_broker.executors import (
     BITWARDEN_RESTART_UNLOCK_ACTION,
@@ -1106,17 +1105,6 @@ class SecureToolBrokerService:
             return web.json_response(
                 await asyncio.to_thread(tool_setup_status, validated.params, context, self._access_gate)
             )
-        if (
-            validated.provider == "credential_catalog"
-            and validated.action == "signup.manual_fallback_session"
-        ):
-            request_payload = dict(validated.params.get("request") or validated.params)
-            return self._create_credential_collection_session_response(
-                request=request,
-                request_payload=request_payload,
-                tool_context=context,
-                session_status="manual_signup_required",
-            )
         result = await asyncio.to_thread(
             execute_validated_action, validated, context, access_gate=self._access_gate
         )
@@ -1645,32 +1633,6 @@ class SecureToolBrokerService:
             status="pending",
             state={"initial_status": session_status},
         )
-        if normalized_payload.get(
-            "save_template_variant_on_approval"
-        ) and normalized_payload.get("user_approved"):
-            save_result = save_approved_template_variant(
-                {
-                    "user_approved": True,
-                    "template_variant": normalized_payload.get("template_variant"),
-                    "request": normalized_payload,
-                }
-            )
-            session.state["template_variant_save_result"] = {
-                "status": save_result.status,
-                "content": dict(save_result.content or {}),
-                "error": redact_text(save_result.error or "")
-                if save_result.error
-                else None,
-            }
-            if save_result.status != "success":
-                raise web.HTTPBadRequest(
-                    text=redact_text(
-                        save_result.error or "Unable to save approved template variant."
-                    )
-                )
-            normalized_payload["approved_template_variant_id"] = (
-                save_result.content.get("template_id")
-            )
         self._credential_collection_sessions[session_id] = session
         base_url = f"{request.scheme}://{request.host}"
         form_url = f"{base_url}/credential-collection/{session_id}"
@@ -1704,9 +1666,8 @@ class SecureToolBrokerService:
     ) -> web.Response:
         payload = await self._read_json_payload(request)
         request_payload = dict(payload.get("request") or payload)
-        context_payload = (
-            payload.get("context") if isinstance(payload.get("context"), dict) else {}
-        )
+        raw_context = payload.get("context")
+        context_payload: dict[str, Any] = raw_context if isinstance(raw_context, dict) else {}
         tool_context = ToolContext(
             agent_id=str(context_payload.get("agent_id") or "") or None,
             task_id=str(context_payload.get("task_id") or "") or None,
@@ -1720,6 +1681,16 @@ class SecureToolBrokerService:
         if not tool_context.canonical_user_id or tool_context.principal_type != "user":
             raise web.HTTPForbidden(
                 text="A trusted registered user context is required."
+            )
+        person_roles = tuple(
+            str(role) for role in context_payload.get("person_roles") or () if str(role).strip()
+        )
+        owner_scope_kind = (
+            str(request_payload.get("owner_scope_kind") or "user").strip().lower()
+        )
+        if owner_scope_kind == "team" and not is_administrator(person_roles):
+            raise web.HTTPForbidden(
+                text="Only administrators can open team credential collection sessions."
             )
         return self._create_credential_collection_session_response(
             request=request,
@@ -1960,11 +1931,12 @@ class SecureToolBrokerService:
                 **(
                     {
                         "before_delete_credential": lambda delete_scope, delete_key, delete_cred: (
-                            revoke_expired_credential_links_before_delete(
+                            revoke_credential_links_before_delete(
                                 self._access_gate,
                                 delete_scope,
                                 delete_key,
                                 delete_cred,
+                                actor_person_id=session.tool_context.canonical_user_id,
                             )
                         )
                     }

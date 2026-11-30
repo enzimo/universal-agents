@@ -706,9 +706,49 @@ def test_c10_agent_collect_over_temporary_key_keeps_expiry_and_remaining_ttl(
     expected_iso = format_utc_timestamp(expiry)
     assert saved.content["expires_at"] == expected_iso
 
-    # Agent runs credential.collect with store_generated_secret on the SAME Sealbox
-    # record layout and no expires_at: must preserve the person's expires_at and
-    # pass remaining --ttl on every Sealbox write.
+    # Person-approved temporary key cannot be rotated by agent credential.collect (C3).
+    commands.clear()
+    person_refused = execute_credential_catalog_action(
+        ValidatedAction(
+            provider="credential_catalog",
+            action="credential.collect",
+            params={
+                "request": {
+                    "credential_key": "temp_service",
+                    "display_name": "Temporary Service",
+                    "purpose": "Agent attempted rotation over person-approved key",
+                    "store_target": "sealbox",
+                    "fields": [
+                        {
+                            "name": "password",
+                            "kind": "password",
+                            "visibility": "secret",
+                            "value_source": "store_generated_secret",
+                        }
+                    ],
+                }
+            },
+        ),
+        TOOL_CONTEXT,
+    )
+    assert person_refused.status == "error"
+    assert person_refused.content["error_code"] == "credential_replacement_form_only"
+    assert commands == []
+    assert load_catalog(scope=OWNER_SCOPE).credentials["temp_service"].approval.get("approved_by") == "user"
+
+    # On an agent-collect-managed temporary key, agent credential.collect with
+    # store_generated_secret on the SAME Sealbox record layout and no expires_at
+    # preserves expires_at and passes remaining --ttl on every Sealbox write.
+    agent_temp_saved = collect_credential(
+        {**single_secret_request, "credential_key": "agent_temp_service"},
+        {"password": "p1"},
+        scope=OWNER_SCOPE,
+        expires_at=expiry,
+        allow_expiry_change=True,
+        approval={"status": "agent_generated", "source": "agent_credential_collect", "recorded_by": "agent"},
+        now=now_start,
+    )
+    assert agent_temp_saved.status == "success", agent_temp_saved.error
     commands.clear()
     agent_write = execute_credential_catalog_action(
         ValidatedAction(
@@ -716,7 +756,7 @@ def test_c10_agent_collect_over_temporary_key_keeps_expiry_and_remaining_ttl(
             action="credential.collect",
             params={
                 "request": {
-                    "credential_key": "temp_service",
+                    "credential_key": "agent_temp_service",
                     "display_name": "Temporary Service",
                     "purpose": "Agent rotated generated secret",
                     "store_target": "sealbox",
@@ -736,7 +776,7 @@ def test_c10_agent_collect_over_temporary_key_keeps_expiry_and_remaining_ttl(
     assert agent_write.status == "success", agent_write.error
     assert agent_write.content["expires_at"] == expected_iso
     assert agent_write.content["metadata"]["expires_at"] == expected_iso
-    assert load_catalog(scope=OWNER_SCOPE).credentials["temp_service"].expires_at == expected_iso
+    assert load_catalog(scope=OWNER_SCOPE).credentials["agent_temp_service"].expires_at == expected_iso
     write_commands = [cmd for cmd in commands if cmd[:2] in (["credential", "set"], ["secret", "set"])]
     assert write_commands, "expected Sealbox write command"
     for cmd in write_commands:

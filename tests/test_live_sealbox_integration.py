@@ -1036,6 +1036,7 @@ async def test_live_team_tenants_are_isolated_restartable_and_revocable(
                     "canonical_user_id": user_id,
                     "team_id": team_id,
                     "principal_type": "user",
+                    "person_roles": ["admin"],
                 },
                 "request": {
                     "credential_key": "shared_team_key",

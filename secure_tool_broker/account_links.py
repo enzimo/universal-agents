@@ -56,7 +56,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from id_generation import new_id
 from secure_tool_broker.auth_pages import render_credential_input, render_session_countdown
-from secure_tool_broker.credential_catalog import collect_credential, load_catalog
+from secure_tool_broker.credential_catalog import collect_credential, credential_key_lock, load_catalog
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 from secure_tool_broker.credential_expiry import format_expiry_label, is_expired
 from secure_tool_broker.redaction import redact_text
@@ -583,26 +583,37 @@ def create_link(
     *,
     now: datetime,
 ) -> AccountLinkV1:
-    choices = {item["credential_key"] for item in credential_choices(owner_scope(request), tool, purpose=request.purpose)}
-    if credential_key not in choices:
+    if not credential_key or not CREDENTIAL_KEY_PATTERN.fullmatch(credential_key):
         raise AccountLinkRefused(
             "That credential is not one of the stored credentials offered for this tool.",
             reason_code="account_link_credential_unavailable",
         )
-    link = store.create_link(
-        AccountLinkV1(
-            link_id=new_id("account_link"),
-            team_id=request.team_id,
-            tool_id=tool.tool_id,
-            owner_kind=request.owner_kind,
-            owner_id=request.team_id if request.owner_kind is LinkOwnerKind.TEAM else request.person_id,
-            purpose=request.purpose,
-            credential_key=credential_key,
-            injections=_injections_for(tool, request.purpose),
-            created_by=SubjectRefV1(kind=SubjectKind.USER, id=request.person_id),
-            created_at_utc=now,
+    scope = owner_scope(request)
+    # Lock on (scope, credential_key) to serialize link creation against
+    # delete_credential, collect_credential, and register_existing_source.
+    # Lock order: _NEW_CREDENTIAL_LOCK (released before create_link) ->
+    # credential_key_lock -> sealbox_record_locks -> _scope_catalog_lock.
+    with credential_key_lock(scope, credential_key):
+        choices = {item["credential_key"] for item in credential_choices(scope, tool, purpose=request.purpose)}
+        if credential_key not in choices:
+            raise AccountLinkRefused(
+                "That credential is not one of the stored credentials offered for this tool.",
+                reason_code="account_link_credential_unavailable",
+            )
+        link = store.create_link(
+            AccountLinkV1(
+                link_id=new_id("account_link"),
+                team_id=request.team_id,
+                tool_id=tool.tool_id,
+                owner_kind=request.owner_kind,
+                owner_id=request.team_id if request.owner_kind is LinkOwnerKind.TEAM else request.person_id,
+                purpose=request.purpose,
+                credential_key=credential_key,
+                injections=_injections_for(tool, request.purpose),
+                created_by=SubjectRefV1(kind=SubjectKind.USER, id=request.person_id),
+                created_at_utc=now,
+            )
         )
-    )
     logger.info(
         "Account link created. event=account_link_created link_id=%s tool_id=%s owner_kind=%s purpose=%s person_id=%s",
         link.link_id,

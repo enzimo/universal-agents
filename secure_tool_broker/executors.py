@@ -1353,7 +1353,7 @@ def _execute_validated_action_for_owner(
             from secure_tool_broker.credential_capture import capture_file_credential
 
             return capture_file_credential(action.params, context=context, access_gate=access_gate)
-        return execute_credential_catalog_action(action, context)
+        return execute_credential_catalog_action(action, context, access_gate=access_gate)
     if action.provider == "secure_requests":
         return execute_secure_requests_action(action, context)
     if action.provider == "github" and action.action in {"auth.login.credential", "auth.login.bitwarden"}:

@@ -377,7 +377,13 @@ def test_g1_refuses_unregistered_source_before_lookup() -> None:
     assert load_catalog(scope=TEST_SCOPE).credentials == {}
 
 
-def _store_bitwarden_backed_entry(store: CredentialCatalogStore, credential_key: str) -> tuple[str, str, str]:
+def _store_bitwarden_backed_entry(
+    store: CredentialCatalogStore,
+    credential_key: str,
+    *,
+    approval: dict[str, Any] | None = None,
+    item_id: str = "bw-orig",
+) -> tuple[str, str, str]:
     """Store an entry with a Bitwarden-backed secret and a visible username; return its raw row."""
 
     existing = CatalogCredential(
@@ -385,13 +391,17 @@ def _store_bitwarden_backed_entry(store: CredentialCatalogStore, credential_key:
         purpose="Original purpose",
         created_at="2026-01-01T00:00:00+00:00",
         updated_at="2026-01-01T00:00:00+00:00",
-        approval={"status": "approved", "approved_by": "user", "source": "secure_form"},
+        approval=(
+            dict(approval)
+            if approval is not None
+            else {"status": "approved", "approved_by": "user", "source": "secure_form"}
+        ),
         fields={
             "token": CatalogCredentialField(
                 kind="token",
                 visibility="secret",
                 value_source="existing_source",
-                resolution_order=[CatalogSourceRef(source="bitwarden", item_id="bw-orig", field_ref="password")],
+                resolution_order=[CatalogSourceRef(source="bitwarden", item_id=item_id, field_ref="password")],
             ),
             "username": CatalogCredentialField(
                 kind="username",
@@ -410,6 +420,7 @@ def _store_bitwarden_backed_entry(store: CredentialCatalogStore, credential_key:
 _USERNAME_FIELD = {"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "orig-user"}
 
 
+@pytest.mark.parametrize("owner_provenance", ["person", "agent"])
 @pytest.mark.parametrize(
     "fields",
     [
@@ -459,12 +470,22 @@ _USERNAME_FIELD = {"name": "username", "kind": "username", "visibility": "metada
 )
 def test_g2_refuses_layout_or_secret_source_change_over_existing_key(
     monkeypatch: pytest.MonkeyPatch,
+    owner_provenance: str,
     fields: list[dict[str, Any]],
 ) -> None:
-    """Over an existing key only non-secret details may change; the stored row stays byte-identical."""
+    """Person-approved keys refuse agent changes; agent-registered keys refuse layout or secret-source changes."""
 
     store = CredentialCatalogStore(resolve_catalog_db_path())
-    row_before = _store_bitwarden_backed_entry(store, "service_api_key")
+    approval = (
+        {
+            "status": "registered_by_agent",
+            "recorded_by": "agent",
+            "source": "existing_source_registration",
+        }
+        if owner_provenance == "agent"
+        else None
+    )
+    row_before = _store_bitwarden_backed_entry(store, "service_api_key", approval=approval)
     fake_bw = _FakePasswordManagerSource(
         "bitwarden",
         {("bw-attacker", None, "password"): "attacker-secret", ("bw-orig", None, "password"): "orig-secret"},
@@ -474,7 +495,11 @@ def test_g2_refuses_layout_or_secret_source_change_over_existing_key(
 
     assert result.status == "error"
     assert result.content.get("error_code") == "credential_replacement_form_only"
-    assert fake_bw.calls == [], "the layout refusal happens before any password-manager lookup"
+    if owner_provenance == "agent":
+        assert "person-approved" not in (result.error or "").lower()
+    else:
+        assert "person-approved" in (result.error or "").lower()
+    assert fake_bw.calls == [], "the refusal happens before any password-manager lookup"
     assert _raw_catalog_row(store, TEST_SCOPE, "service_api_key") == row_before
     resolved = resolve_secret_field("service_api_key", "token", scope=TEST_SCOPE)
     assert not isinstance(resolved, ToolResult)
@@ -486,12 +511,39 @@ def test_g2_allows_metadata_only_update_over_existing_key(
     monkeypatch: pytest.MonkeyPatch,
     repeat_secret_ref: bool,
 ) -> None:
-    """Changing a non-secret value works when the secret is omitted or its exact reference repeated."""
+    """Person-approved keys refuse agent metadata updates (C3); agent-registered keys still allow metadata-only updates."""
 
     store = CredentialCatalogStore(resolve_catalog_db_path())
-    _store_bitwarden_backed_entry(store, "service_api_key")
-    fake_bw = _FakePasswordManagerSource("bitwarden", {("bw-orig", None, "password"): "orig-secret"})
+    person_row_before = _store_bitwarden_backed_entry(store, "person_service_api_key", item_id="bw-person-orig")
+    _store_bitwarden_backed_entry(
+        store,
+        "service_api_key",
+        approval={
+            "status": "registered_by_agent",
+            "source": "existing_source_registration",
+            "recorded_by": "agent",
+            "agent_type": "worker-1",
+            "for_person_id": TEST_USER_ID,
+        },
+        item_id="bw-orig",
+    )
+    fake_bw = _FakePasswordManagerSource(
+        "bitwarden",
+        {
+            ("bw-orig", None, "password"): "orig-secret",
+            ("bw-person-orig", None, "password"): "person-secret",
+        },
+    )
     _install_fake_source(monkeypatch, fake_bw)
+    person_fields: list[dict[str, Any]] = [{**_USERNAME_FIELD, "value": "renamed-user"}]
+    if repeat_secret_ref:
+        person_fields.append(
+            {
+                "name": "token",
+                "kind": "token",
+                "source_ref": {"source": "bitwarden", "item_id": "bw-person-orig", "field_ref": "password"},
+            }
+        )
     fields: list[dict[str, Any]] = [{**_USERNAME_FIELD, "value": "renamed-user"}]
     if repeat_secret_ref:
         fields.append(
@@ -501,6 +553,15 @@ def test_g2_allows_metadata_only_update_over_existing_key(
                 "source_ref": {"source": "bitwarden", "item_id": "bw-orig", "field_ref": "password"},
             }
         )
+
+    person_refused = register_existing_source(
+        {"credential_key": "person_service_api_key", "fields": person_fields},
+        context=TEST_CONTEXT,
+    )
+    assert person_refused.status == "error"
+    assert person_refused.content.get("error_code") == "credential_replacement_form_only"
+    assert fake_bw.calls == []
+    assert _raw_catalog_row(store, TEST_SCOPE, "person_service_api_key") == person_row_before
 
     result = register_existing_source({"credential_key": "service_api_key", "fields": fields}, context=TEST_CONTEXT)
 

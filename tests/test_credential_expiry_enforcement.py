@@ -1362,8 +1362,30 @@ def test_c33_register_existing_source_refuses_dropping_sealbox_records_and_allow
         lambda source_ref, **_k: "resolved-secret-value",
     )
 
-    # 1. Moving a lasting Sealbox-backed key to a password-manager item is refused BEFORE writing or deleting anything.
+    # 0. A person-approved/unowned Sealbox-backed key cannot be edited via register_existing_source (C3).
+    _save_temp_credential("person_svc", scope=USER_SCOPE, expires_at=None)
+    person_meta_refused = register_existing_source(
+        {
+            "credential_key": "person_svc",
+            "display_name": "Hijacked Name",
+            "fields": [
+                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "alice"},
+            ],
+        },
+        scope=USER_SCOPE,
+    )
+    assert person_meta_refused.status == "error"
+    assert (person_meta_refused.content or {}).get("error_code") == CREDENTIAL_REPLACEMENT_FORM_ONLY
+
+    # 1. On an agent-registered Sealbox-backed key, moving it to a password-manager item is refused BEFORE writing or deleting anything.
     _save_temp_credential("svc", scope=USER_SCOPE, expires_at=None)
+    seeded = credential_catalog.load_catalog(scope=USER_SCOPE).credentials["svc"]
+    seeded.approval = {
+        "status": "registered_by_agent",
+        "source": "existing_source_registration",
+        "recorded_by": "agent",
+    }
+    credential_catalog._save_catalog_credential("svc", seeded, scope=USER_SCOPE)
     r1_key = "team-nats-agents:default:svc:api_token"
     refused_move = register_existing_source(
         {

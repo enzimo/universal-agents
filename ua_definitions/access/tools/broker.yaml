@@ -138,10 +138,8 @@ tools:
       template.list: read
       template.get: read
       template.render_request: read
-      template.save_approved_variant: write
       signup.prepare: write
       signup.execute_approved: full
-      signup.manual_fallback_session: write
 
   # The broker's side of set_up_tools (fn:tool_setup): whether the person a
   # task works for signed in to, or linked an account for, the named tools, and

@@ -64,6 +64,10 @@ CREDENTIAL_RECORD_NAME_NOT_ALLOWED = "credential_record_name_not_allowed"
 CREDENTIAL_CAPTURED_KEY_CAPTURE_ONLY = "credential_captured_key_capture_only"
 # Rotating a username-and-password Sealbox record needs the username in the request.
 CREDENTIAL_ROTATION_USERNAME_REQUIRED = "credential_rotation_username_required"
+# Agent credential.collect / register_existing_source refused because an active AccountLinkV1 uses the key.
+CREDENTIAL_LINKED_KEY_FORM_ONLY = "credential_linked_key_form_only"
+# Broker access store unavailable when verifying active account links for an agent credential save.
+CREDENTIAL_LINKS_CHECK_UNAVAILABLE = "credential_links_check_unavailable"
 CREDENTIAL_EXPIRY_SHARED_RECORD = "credential_expiry_shared_record"
 CREDENTIAL_EXPIRY_REQUIRED = "credential_expiry_required"
 CREDENTIAL_DROPPED_CLEANUP_PENDING = "credential_dropped_cleanup_pending"
@@ -415,6 +419,8 @@ __all__ = [
     "CREDENTIAL_EXPIRY_TOO_FAR",
     "CREDENTIAL_EXPIRY_TOO_SOON",
     "CREDENTIAL_EXPIRY_UNSUPPORTED_SOURCE",
+    "CREDENTIAL_LINKED_KEY_FORM_ONLY",
+    "CREDENTIAL_LINKS_CHECK_UNAVAILABLE",
     "CREDENTIAL_RECORD_NAME_NOT_ALLOWED",
     "CREDENTIAL_REPLACEMENT_FORM_ONLY",
     "CREDENTIAL_ROTATION_USERNAME_REQUIRED",

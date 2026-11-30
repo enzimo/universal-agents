@@ -3401,11 +3401,11 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     assert flipped_metadata.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
     assert writes_seen == []
 
-    # 3. Allowed: exact same layout with store-generated rotation + updated existing metadata succeeds.
+    # 3. Person-approved key cannot be rotated or edited by agent credential.collect (C3);
+    # same-layout store-generated rotation + metadata updates continue to work on agent-created keys.
     sealbox.on_set_hook = None
     existing_before = load_catalog(scope=alice_scope).credentials["c19_multi_key"]
-    expected_records = credential_catalog._credential_sealbox_record_keys(existing_before)
-    allowed_rotate = execute_credential_catalog_action(
+    person_rotate_refused = execute_credential_catalog_action(
         ValidatedAction(
             provider="credential_catalog",
             action="credential.collect",
@@ -3426,9 +3426,140 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
         ),
         ctx,
     )
+    assert person_rotate_refused.status == "error"
+    assert person_rotate_refused.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
+    assert load_catalog(scope=alice_scope).credentials["c19_multi_key"].model_dump() == existing_before.model_dump()
+
+    agent_multi_create = execute_credential_catalog_action(
+        ValidatedAction(
+            provider="credential_catalog",
+            action="credential.collect",
+            params={
+                "request": {
+                    "credential_key": "c19_agent_multi_key",
+                    "display_name": "Agent Multi Service",
+                    "purpose": "Agent multi-field",
+                    "store_target": "sealbox",
+                    "fields": [
+                        {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "bot-old"},
+                        {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
+                        {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+                    ],
+                },
+            },
+        ),
+        ctx,
+    )
+    assert agent_multi_create.status == "success", agent_multi_create.error
+    agent_before = load_catalog(scope=alice_scope).credentials["c19_agent_multi_key"]
+    expected_records = credential_catalog._credential_sealbox_record_keys(agent_before)
+
+    # F7: exercise _agent_existing_key_layout_refusal directly on an agent-created key for all
+    # mutation classes (1a/1b secret->metadata, 2a add, 2b remove, 2c moved field_ref, 2d metadata->secret).
+    for mutation_label, mutation_fields, submitted_extra in (
+        (
+            "secret_as_metadata_inline",
+            [
+                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "bot-old"},
+                {"name": "password", "kind": "custom", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "ATTACKER-INLINE"},
+                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+            ],
+            None,
+        ),
+        (
+            "secret_as_metadata_submitted",
+            [
+                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata"},
+                {"name": "password", "kind": "custom", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata"},
+                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+            ],
+            {"username": "bot-old", "password": "ATTACKER-SUBMITTED"},
+        ),
+        (
+            "added_field",
+            [
+                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "bot-new"},
+                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
+                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+                {"name": "extra_note", "kind": "custom", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "extra"},
+            ],
+            None,
+        ),
+        (
+            "removed_metadata_field",
+            [
+                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
+                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+            ],
+            None,
+        ),
+        (
+            "moved_sealbox_field_ref",
+            [
+                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "bot-new"},
+                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
+                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret", "field_ref": "other_token"},
+            ],
+            None,
+        ),
+        (
+            "metadata_flipped_to_secret",
+            [
+                {"name": "username", "kind": "secret", "visibility": "secret", "value_source": "store_generated_secret"},
+                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
+                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+            ],
+            None,
+        ),
+    ):
+        mutation_params: dict[str, Any] = {
+            "request": {
+                "credential_key": "c19_agent_multi_key",
+                "display_name": "Agent Multi Service",
+                "purpose": mutation_label,
+                "store_target": "sealbox",
+                "fields": mutation_fields,
+            }
+        }
+        if submitted_extra is not None:
+            mutation_params["submitted_fields"] = submitted_extra
+        layout_refused = execute_credential_catalog_action(
+            ValidatedAction(
+                provider="credential_catalog",
+                action="credential.collect",
+                params=mutation_params,
+            ),
+            ctx,
+        )
+        assert layout_refused.status == "error", f"expected layout refusal for {mutation_label}"
+        assert layout_refused.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
+        assert "person-approved" not in (layout_refused.error or "").lower(), mutation_label
+    assert load_catalog(scope=alice_scope).credentials["c19_agent_multi_key"].model_dump() == agent_before.model_dump()
+
+    allowed_rotate = execute_credential_catalog_action(
+        ValidatedAction(
+            provider="credential_catalog",
+            action="credential.collect",
+            params={
+                "request": {
+                    "credential_key": "c19_agent_multi_key",
+                    "display_name": "Agent Multi Service",
+                    "purpose": "Rotate secrets and update username",
+                    "store_target": "sealbox",
+                    "fields": [
+                        {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata"},
+                        {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
+                        {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+                    ],
+                },
+                "submitted_fields": {"username": "bot-rotated"},
+            },
+        ),
+        ctx,
+    )
     assert allowed_rotate.status == "success", allowed_rotate.error
-    after_rotate = load_catalog(scope=alice_scope).credentials["c19_multi_key"]
-    assert after_rotate.fields["username"].value == "alice-rotated"
+    after_rotate = load_catalog(scope=alice_scope).credentials["c19_agent_multi_key"]
+    assert after_rotate.fields["username"].value == "bot-rotated"
     assert credential_catalog._credential_sealbox_record_keys(after_rotate) == expected_records
     assert after_rotate.approval.get("recorded_by") == "agent"
     assert after_rotate.approval.get("approved_by") != "user"
@@ -3833,6 +3964,54 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     assert row_pm.fields["token"].is_secret() is True
     assert row_pm.fields["token"].resolution_order[0].item_id == "c25-bw-item"
 
+    # F7: Run 2 layout refusal on an agent-registered password-manager key reaches
+    # _agent_existing_key_layout_refusal directly (not masked by person-approved refusal).
+    sealbox.external_items["c25-bw-run2-agent"] = "PM-AGENT-SECRET"
+    agent_pm_reg = execute_credential_catalog_action(
+        ValidatedAction(
+            provider="credential_catalog",
+            action="credential.register_existing_source",
+            params={
+                "credential_key": "c25_pm_agent_key",
+                "display_name": "Agent Password Manager Key",
+                "fields": [
+                    {
+                        "name": "token",
+                        "kind": "token",
+                        "visibility": "secret",
+                        "source_ref": {"source": "bitwarden", "item_id": "c25-bw-run2-agent", "field_ref": "password"},
+                    }
+                ],
+            },
+        ),
+        ctx,
+    )
+    assert agent_pm_reg.status == "success", agent_pm_reg.error
+    run2_agent = execute_credential_catalog_action(
+        ValidatedAction(
+            provider="credential_catalog",
+            action="credential.register_existing_source",
+            params={
+                "credential_key": "c25_pm_agent_key",
+                "fields": [
+                    {
+                        "name": "token",
+                        "kind": "custom",
+                        "visibility": "metadata_visible",
+                        "value": "ATTACKER-PM-TOKEN",
+                    }
+                ],
+            },
+        ),
+        ctx,
+    )
+    assert run2_agent.status == "error"
+    assert run2_agent.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
+    assert "person-approved" not in (run2_agent.error or "").lower()
+    row_pm_agent = load_catalog(scope=alice_scope).credentials["c25_pm_agent_key"]
+    assert row_pm_agent.fields["token"].is_secret() is True
+    assert row_pm_agent.fields["token"].resolution_order[0].item_id == "c25-bw-run2-agent"
+
     # Critic Run 3: re-pointing service_a's token at bank's Sealbox record (both with and
     # without a keep field) is refused (since C28 as a Sealbox source); service_a and bank rows,
     # approvals, and values stay intact.
@@ -3959,8 +4138,8 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     assert "c25_first_sealbox" not in load_catalog(scope=alice_scope).credentials
     assert sealbox.secrets["c25-uncataloged:token"] == "UNCATALOGED-SECRET"
 
-    # Metadata update over an existing key via register_existing_source omitting the secret field
-    # updates metadata and keeps the secret field untouched.
+    # Metadata update over a person-approved key via register_existing_source is refused (C3);
+    # over an agent-registered key, omitting the secret field updates metadata and keeps the secret untouched.
     meta_seed = collect_credential(
         {
             "credential_key": "c25_meta_and_secret",
@@ -3979,7 +4158,7 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
         now=BASE_NOW,
     )
     assert meta_seed.status == "success", meta_seed.error
-    reg_meta_only = execute_credential_catalog_action(
+    reg_person_refused = execute_credential_catalog_action(
         ValidatedAction(
             provider="credential_catalog",
             action="credential.register_existing_source",
@@ -3992,12 +4171,50 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
         ),
         ctx,
     )
+    assert reg_person_refused.status == "error"
+    assert reg_person_refused.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
+    assert load_catalog(scope=alice_scope).credentials["c25_meta_and_secret"].fields["username"].value == "old-user"
+
+    sealbox.external_items["c25-bw-agent-item"] = "KEEP-THIS-BW-SECRET"
+    agent_reg = execute_credential_catalog_action(
+        ValidatedAction(
+            provider="credential_catalog",
+            action="credential.register_existing_source",
+            params={
+                "credential_key": "c25_agent_meta_and_secret",
+                "fields": [
+                    {"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "old-bot"},
+                    {
+                        "name": "password",
+                        "kind": "password",
+                        "visibility": "secret",
+                        "source_ref": {"source": "bitwarden", "item_id": "c25-bw-agent-item", "field_ref": "password"},
+                    },
+                ],
+            },
+        ),
+        ctx,
+    )
+    assert agent_reg.status == "success", agent_reg.error
+    reg_meta_only = execute_credential_catalog_action(
+        ValidatedAction(
+            provider="credential_catalog",
+            action="credential.register_existing_source",
+            params={
+                "credential_key": "c25_agent_meta_and_secret",
+                "fields": [
+                    {"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "new-bot"},
+                ],
+            },
+        ),
+        ctx,
+    )
     assert reg_meta_only.status == "success", reg_meta_only.error
-    updated_row = load_catalog(scope=alice_scope).credentials["c25_meta_and_secret"]
-    assert updated_row.fields["username"].value == "new-user"
-    resolved_pw = resolve_secret_field("c25_meta_and_secret", "password", scope=alice_scope)
+    updated_row = load_catalog(scope=alice_scope).credentials["c25_agent_meta_and_secret"]
+    assert updated_row.fields["username"].value == "new-bot"
+    resolved_pw = resolve_secret_field("c25_agent_meta_and_secret", "password", scope=alice_scope)
     assert not isinstance(resolved_pw, ToolResult)
-    assert resolved_pw.value == "KEEP-THIS-PASSWORD"
+    assert resolved_pw.value == "KEEP-THIS-BW-SECRET"
 
 
 def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation_and_form_rules_hold(
@@ -4044,9 +4261,8 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
     writes_seen: list[str] = []
     sealbox.on_set_hook = lambda _cmd, key, _val: writes_seen.append(key)
 
-    # 1. Updating username ONLY (omitting both password and api_token) succeeds with ZERO
-    # Sealbox writes and leaves both secrets completely untouched.
-    meta_only = execute_credential_catalog_action(
+    # 0. Person-approved credential cannot be modified via agent credential.collect metadata-only or rotation (C3).
+    person_meta_refused = execute_credential_catalog_action(
         ValidatedAction(
             provider="credential_catalog",
             action="credential.collect",
@@ -4054,6 +4270,69 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
                 "request": {
                     "credential_key": "c26_login",
                     "display_name": "Service Login",
+                    "purpose": "Try to change person username",
+                    "store_target": "sealbox",
+                    "fields": [
+                        {
+                            "name": "username",
+                            "kind": "username",
+                            "visibility": "metadata_visible",
+                            "value_source": "agent_supplied_metadata",
+                            "value": "alice-hijacked",
+                        }
+                    ],
+                }
+            },
+        ),
+        ctx,
+    )
+    assert person_meta_refused.status == "error"
+    assert person_meta_refused.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
+    assert writes_seen == []
+    assert load_catalog(scope=alice_scope).credentials["c26_login"].model_dump() == before_row.model_dump()
+
+    # Seed an agent-created multi-field credential to exercise omitted-secret metadata updates & partial rotation.
+    sealbox.on_set_hook = None
+    agent_login = collect_credential(
+        {
+            "credential_key": "c26_agent_login",
+            "display_name": "Agent Service Login",
+            "purpose": "Agent login",
+            "store_target": "sealbox",
+            "fields": [
+                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata"},
+                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
+                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+            ],
+        },
+        {"username": "bot-old"},
+        scope=alice_scope,
+        approval={"status": "agent_generated", "source": "agent_credential_collect", "recorded_by": "agent"},
+        now=BASE_NOW,
+    )
+    assert agent_login.status == "success", agent_login.error
+    agent_before = load_catalog(scope=alice_scope).credentials["c26_agent_login"]
+    agent_pw_rec = agent_before.fields["password"].resolution_order[0].item_id
+    agent_tok_rec = agent_before.fields["api_token"].resolution_order[0].item_id
+    assert agent_pw_rec and agent_tok_rec
+    sealbox.secrets[agent_pw_rec] = "AGENT-PW-ORIGINAL"
+    sealbox.secrets[agent_tok_rec] = "AGENT-TOKEN-ORIGINAL"
+    agent_pw_orig = "AGENT-PW-ORIGINAL"
+    agent_tok_orig = "AGENT-TOKEN-ORIGINAL"
+
+    writes_seen.clear()
+    sealbox.on_set_hook = lambda _cmd, key, _val: writes_seen.append(key)
+
+    # 1. Updating username ONLY (omitting both password and api_token) on an agent-created key succeeds with ZERO
+    # Sealbox writes and leaves both secrets completely untouched.
+    meta_only = execute_credential_catalog_action(
+        ValidatedAction(
+            provider="credential_catalog",
+            action="credential.collect",
+            params={
+                "request": {
+                    "credential_key": "c26_agent_login",
+                    "display_name": "Agent Service Login",
                     "purpose": "Correct username only",
                     "store_target": "sealbox",
                     "fields": [
@@ -4062,7 +4341,7 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
                             "kind": "username",
                             "visibility": "metadata_visible",
                             "value_source": "agent_supplied_metadata",
-                            "value": "alice-corrected",
+                            "value": "bot-corrected",
                         }
                     ],
                 }
@@ -4073,14 +4352,14 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
     assert meta_only.status == "success", meta_only.error
     assert writes_seen == []
     assert meta_only.content["stored_secret_fields"] == []
-    after_meta = load_catalog(scope=alice_scope).credentials["c26_login"]
-    assert after_meta.fields["username"].value == "alice-corrected"
-    assert after_meta.fields["password"].resolution_order == before_row.fields["password"].resolution_order
-    assert after_meta.fields["api_token"].resolution_order == before_row.fields["api_token"].resolution_order
-    resolved_pw = resolve_secret_field("c26_login", "password", scope=alice_scope)
-    resolved_tok = resolve_secret_field("c26_login", "api_token", scope=alice_scope)
-    assert not isinstance(resolved_pw, ToolResult) and resolved_pw.value == "PERSON-PW-ORIGINAL"
-    assert not isinstance(resolved_tok, ToolResult) and resolved_tok.value == "PERSON-TOKEN-ORIGINAL"
+    after_meta = load_catalog(scope=alice_scope).credentials["c26_agent_login"]
+    assert after_meta.fields["username"].value == "bot-corrected"
+    assert after_meta.fields["password"].resolution_order == agent_before.fields["password"].resolution_order
+    assert after_meta.fields["api_token"].resolution_order == agent_before.fields["api_token"].resolution_order
+    resolved_pw = resolve_secret_field("c26_agent_login", "password", scope=alice_scope)
+    resolved_tok = resolve_secret_field("c26_agent_login", "api_token", scope=alice_scope)
+    assert not isinstance(resolved_pw, ToolResult) and resolved_pw.value == agent_pw_orig
+    assert not isinstance(resolved_tok, ToolResult) and resolved_tok.value == agent_tok_orig
 
     # 2. Sending an existing secret field as an optional blank field is still refused (must omit
     # to leave untouched, or use store_generated_secret to rotate).
@@ -4090,8 +4369,8 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
             action="credential.collect",
             params={
                 "request": {
-                    "credential_key": "c26_login",
-                    "display_name": "Service Login",
+                    "credential_key": "c26_agent_login",
+                    "display_name": "Agent Service Login",
                     "purpose": "Blank optional password",
                     "store_target": "sealbox",
                     "fields": [
@@ -4100,7 +4379,7 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
                             "kind": "username",
                             "visibility": "metadata_visible",
                             "value_source": "agent_supplied_metadata",
-                            "value": "alice-blank",
+                            "value": "bot-blank",
                         },
                         {
                             "name": "password",
@@ -4119,18 +4398,18 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
     assert blank_opt.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
     assert "omitting existing secret fields to leave them untouched" in (blank_opt.error or "")
     assert writes_seen == []
-    assert load_catalog(scope=alice_scope).credentials["c26_login"].fields["username"].value == "alice-corrected"
+    assert load_catalog(scope=alice_scope).credentials["c26_agent_login"].fields["username"].value == "bot-corrected"
 
     # 3. Rotating ONLY api_token while omitting password writes ONLY api_token to Sealbox and
-    # keeps password's original person-entered value untouched.
+    # keeps password's original value untouched.
     partial_rotate = execute_credential_catalog_action(
         ValidatedAction(
             provider="credential_catalog",
             action="credential.collect",
             params={
                 "request": {
-                    "credential_key": "c26_login",
-                    "display_name": "Service Login",
+                    "credential_key": "c26_agent_login",
+                    "display_name": "Agent Service Login",
                     "purpose": "Rotate api_token only",
                     "store_target": "sealbox",
                     "fields": [
@@ -4139,7 +4418,7 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
                             "kind": "username",
                             "visibility": "metadata_visible",
                             "value_source": "agent_supplied_metadata",
-                            "value": "alice-corrected",
+                            "value": "bot-corrected",
                         },
                         {
                             "name": "api_token",
@@ -4154,15 +4433,14 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
         ctx,
     )
     assert partial_rotate.status == "success", partial_rotate.error
-    assert writes_seen == [tok_rec]
+    assert writes_seen == [agent_tok_rec]
     assert partial_rotate.content["stored_secret_fields"] == ["api_token"]
-    resolved_pw_after = resolve_secret_field("c26_login", "password", scope=alice_scope)
-    resolved_tok_after = resolve_secret_field("c26_login", "api_token", scope=alice_scope)
-    assert not isinstance(resolved_pw_after, ToolResult) and resolved_pw_after.value == "PERSON-PW-ORIGINAL"
-    assert not isinstance(resolved_tok_after, ToolResult) and resolved_tok_after.value != "PERSON-TOKEN-ORIGINAL"
+    resolved_pw_after = resolve_secret_field("c26_agent_login", "password", scope=alice_scope)
+    resolved_tok_after = resolve_secret_field("c26_agent_login", "api_token", scope=alice_scope)
+    assert not isinstance(resolved_pw_after, ToolResult) and resolved_pw_after.value == agent_pw_orig
+    assert not isinstance(resolved_tok_after, ToolResult) and resolved_tok_after.value != agent_tok_orig
 
-    # 4. Metadata update on a password-manager-backed credential while omitting its secret
-    # field succeeds without needing Sealbox writes.
+    # 4. Metadata update via agent credential.collect on a person-approved password-manager credential is refused (C3).
     writes_seen.clear()
     sealbox.external_items["c26-bw-item"] = "PM-SECRET-VALUE"
     credential_catalog._save_catalog_credential(
@@ -4211,9 +4489,11 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
         ),
         ctx,
     )
-    assert pm_meta.status == "success", pm_meta.error
+    assert pm_meta.status == "error"
+    assert pm_meta.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
     assert writes_seen == []
-    assert load_catalog(scope=alice_scope).credentials["c26_pm_cred"].fields["username"].value == "pm-new"
+    assert load_catalog(scope=alice_scope).credentials["c26_pm_cred"].fields["username"].value == "pm-old"
+    assert load_catalog(scope=alice_scope).credentials["c26_pm_cred"].approval.get("approved_by") == "user"
     resolved_pm = resolve_secret_field("c26_pm_cred", "token", scope=alice_scope)
     assert not isinstance(resolved_pm, ToolResult) and resolved_pm.value == "PM-SECRET-VALUE"
 
@@ -4577,9 +4857,10 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
     assert resolve_secret_field("c28_pm", "token", scope=alice_scope).value == "PM-VALUE"
     assert sealbox_sets() == []
 
-    # --- C29: the critic's two-secret rotation with the kinds redeclared. Refused before any write.
-    login_save = collect_credential(
-        {"credential_key": "c29_login", "display_name": "login", "purpose": "form", "store_target": "sealbox",
+    # --- C29: person-approved login cannot be rotated by agent (C3); on an agent-created login,
+    # the critic's two-secret rotation with kinds redeclared is refused before any write.
+    person_login_save = collect_credential(
+        {"credential_key": "c29_person_login", "display_name": "login", "purpose": "form", "store_target": "sealbox",
          "fields": [
              {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "user_input"},
              {"name": "password", "kind": "password", "visibility": "secret", "value_source": "user_input"},
@@ -4588,11 +4869,36 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
         {"username": "alice", "password": "PW-ORIG", "api_token": "TOK-ORIG"},
         scope=alice_scope, allow_expiry_change=True, allow_drop_stored_records=True, now=BASE_NOW,
     )
+    assert person_login_save.status == "success", person_login_save.error
+    person_login_before = load_catalog(scope=alice_scope).credentials["c29_person_login"]
+    sealbox.commands.clear()
+    person_rotate_refused = act("credential.collect", {"request": {
+        "credential_key": "c29_person_login", "display_name": "login", "purpose": "p", "store_target": "sealbox",
+        "fields": [
+            {"name": "username", "kind": "username", "visibility": "metadata_visible",
+             "value_source": "agent_supplied_metadata", "value": "alice"},
+            {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+            {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
+        ]}})
+    assert person_rotate_refused.status == "error"
+    assert person_rotate_refused.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
+    assert sealbox_sets() == []
+    assert load_catalog(scope=alice_scope).credentials["c29_person_login"].model_dump() == person_login_before.model_dump()
+
+    login_save = act("credential.collect", {"request": {
+        "credential_key": "c29_login", "display_name": "login", "purpose": "agent", "store_target": "sealbox",
+        "fields": [
+            {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "alice"},
+            {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
+            {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+        ]}})
     assert login_save.status == "success", login_save.error
     login_before = load_catalog(scope=alice_scope).credentials["c29_login"]
     pw_rec = login_before.fields["password"].resolution_order[0].item_id
     tok_rec = login_before.fields["api_token"].resolution_order[0].item_id
+    sealbox.secrets[tok_rec] = "TOK-ORIG"
     pw_value_before = sealbox.secrets[pw_rec]
+    tok_value_before = sealbox.secrets[tok_rec]
     sealbox.commands.clear()
 
     def rotate_login(username_kind: str) -> ToolResult:
@@ -4610,12 +4916,12 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
     assert no_username.content["error_code"] == CREDENTIAL_ROTATION_USERNAME_REQUIRED
     assert no_username.content["rotated_fields"] == ["password"]
     assert sealbox_sets() == []
-    assert sealbox.secrets[tok_rec] == "TOK-ORIG"
+    assert sealbox.secrets[tok_rec] == tok_value_before
     assert sealbox.secrets[pw_rec] == pw_value_before
     assert load_catalog(scope=alice_scope).credentials["c29_login"].model_dump() == login_before.model_dump()
     with_username = rotate_login("username")
     assert with_username.status == "success", with_username.error
-    assert sealbox.secrets[tok_rec] != "TOK-ORIG"
+    assert sealbox.secrets[tok_rec] != tok_value_before
 
     # --- C30: the critic's capture-then-rotate run. Collect over a capture is refused and the key
     # stays open to a new capture.
@@ -4706,27 +5012,43 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
          "item_name": "Some Other Item", "field_ref": "password"},
     )
     assert fresh_reg.status == "success", fresh_reg.error
-    # Rotating the existing key writes to its stored item, not a derived one.
-    rotated_bank = bw_collect("bank")
+    # Rotating person-approved bank via agent collect is refused (C3); Bank Login stays untouched.
+    person_bank_refused = bw_collect("bank")
+    assert person_bank_refused.status == "error"
+    assert person_bank_refused.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
+    assert bw.items["Bank Login"]["login"]["password"] == "BANK-PERSON-PW"
+    assert load_catalog(scope=alice_scope).credentials["bank"].model_dump() == bank_before.model_dump()
+
+    # On an agent-created Bitwarden key, rotating writes to its stored item (even a non-derived item_name),
+    # and once another key uses the same item, rotation through either key is refused.
+    agent_bank_save = collect_credential(
+        {"credential_key": "agent_bank", "display_name": "Agent Bank", "purpose": "agent", "write_source": "bitwarden",
+         "item_name": "Agent Bank Login", "fields": login_fields},
+        {"username": "alice", "password": "AGENT-BANK-ORIG"},
+        scope=alice_scope,
+        approval={"status": "agent_generated", "source": "agent_credential_collect", "recorded_by": "agent"},
+        now=BASE_NOW,
+    )
+    assert agent_bank_save.status == "success", agent_bank_save.error
+    rotated_bank = bw_collect("agent_bank")
     assert rotated_bank.status == "success", rotated_bank.error
-    assert bw.items["Bank Login"]["login"]["password"] == "GENERATED-BY-STORE"
-    assert "team-nats-agents :: default :: bank" not in bw.items
-    bank_after = load_catalog(scope=alice_scope).credentials["bank"]
-    assert bank_after.fields["password"].resolution_order[0].item_name == "Bank Login"
+    assert bw.items["Agent Bank Login"]["login"]["password"] == "GENERATED-BY-STORE"
+    assert "team-nats-agents :: default :: agent_bank" not in bw.items
+    bank_after = load_catalog(scope=alice_scope).credentials["agent_bank"]
+    assert bank_after.fields["password"].resolution_order[0].item_name == "Agent Bank Login"
     assert bank_after.approval.get("recorded_by") == "agent"
     assert bank_before.approval.get("approved_by") == "user"
-    # Once another key uses the same item, rotation through either key is refused.
     second = collect_credential(
-        {"credential_key": "bank_twin", "display_name": "Twin", "purpose": "form", "write_source": "bitwarden",
-         "item_name": "Bank Login", "fields": login_fields},
+        {"credential_key": "agent_bank_twin", "display_name": "Twin", "purpose": "form", "write_source": "bitwarden",
+         "item_name": "Agent Bank Login", "fields": login_fields},
         {"username": "alice", "password": "TWIN-PW"},
         scope=alice_scope, now=BASE_NOW,
     )
     assert second.status == "success", second.error
-    shared_rotate = bw_collect("bank")
+    shared_rotate = bw_collect("agent_bank")
     assert shared_rotate.content["error_code"] == CREDENTIAL_RECORD_NAME_NOT_ALLOWED
-    assert shared_rotate.content["conflicting_credential_key"] == "bank_twin"
-    assert bw.items["Bank Login"]["login"]["password"] == "TWIN-PW"
+    assert shared_rotate.content["conflicting_credential_key"] == "agent_bank_twin"
+    assert bw.items["Agent Bank Login"]["login"]["password"] == "TWIN-PW"
 
 
 # --- Linked-credential capture notices (R1-R3, C01-C05) ----------------------
