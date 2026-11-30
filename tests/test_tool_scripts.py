@@ -145,6 +145,79 @@ except PermissionError:
     assert sandboxed(code, monkeypatch)["result"] == "denied"
 
 
+def test_tool_script_sandbox_settings_exclude_extra_paths(monkeypatch) -> None:
+    from custom_agents.tool_script_runtime import _sandbox_settings
+    from custom_tools.code_sandbox import (
+        ENV_CODE_SANDBOX_EXTRA_READ_PATHS,
+        ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS,
+        ENV_CODE_SANDBOX_MODE,
+    )
+
+    monkeypatch.setenv(ENV_CODE_SANDBOX_MODE, "required")
+    monkeypatch.setenv("TEAM_INSTANCE_ROOT", "/srv/team")
+    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIALS_DIR", "/srv/creds")
+    monkeypatch.setenv(ENV_CODE_SANDBOX_EXTRA_READ_PATHS, '["/srv/extra-read"]')
+    monkeypatch.setenv(ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS, '["/srv/extra-write"]')
+
+    settings = _sandbox_settings()
+    assert settings == {
+        ENV_CODE_SANDBOX_MODE: "required",
+        "TEAM_INSTANCE_ROOT": "/srv/team",
+        "SECURE_TOOL_BROKER_CREDENTIALS_DIR": "/srv/creds",
+    }
+    assert ENV_CODE_SANDBOX_EXTRA_READ_PATHS not in settings
+    assert ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS not in settings
+
+
+@needs_sandbox
+def test_a_script_cannot_read_or_write_configured_extra_sandbox_paths(tmp_path: Path, monkeypatch) -> None:
+    from custom_tools.code_sandbox import (
+        ENV_CODE_SANDBOX_EXTRA_READ_PATHS,
+        ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS,
+    )
+
+    extra_read = tmp_path / "extra_read"
+    extra_read.mkdir()
+    read_file = extra_read / "secret.txt"
+    read_file.write_text("operator-extra-read", encoding="utf-8")
+
+    extra_write = tmp_path / "extra_write"
+    extra_write.mkdir()
+    existing_write_file = extra_write / "existing.txt"
+    existing_write_file.write_text("operator-extra-write", encoding="utf-8")
+    target_write_file = extra_write / "written.txt"
+
+    monkeypatch.setenv(ENV_CODE_SANDBOX_EXTRA_READ_PATHS, json.dumps([str(extra_read)]))
+    monkeypatch.setenv(ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS, json.dumps([str(extra_write)]))
+
+    code = f"""
+outcomes = {{}}
+for label, path, mode in (
+    ("read_extra_read", {str(read_file)!r}, "r"),
+    ("read_extra_write", {str(existing_write_file)!r}, "r"),
+    ("write_extra_write", {str(target_write_file)!r}, "w"),
+):
+    try:
+        with open(path, mode) as handle:
+            if mode == "w":
+                handle.write("pwned")
+            else:
+                handle.read()
+        outcomes[label] = "allowed"
+    except PermissionError:
+        outcomes[label] = "denied"
+return outcomes
+"""
+    payload = sandboxed(code, monkeypatch)
+    assert payload["status"] == "success", payload
+    assert payload["result"] == {
+        "read_extra_read": "denied",
+        "read_extra_write": "denied",
+        "write_extra_write": "denied",
+    }
+    assert not target_write_file.exists()
+
+
 @needs_sandbox
 def test_a_script_opens_no_network_connection(monkeypatch) -> None:
     listener = socket.socket()
