@@ -1239,13 +1239,21 @@ def test_decider_exception_fails_closed_without_copying(layout, monkeypatch):
     assert commands_run == []
 
 
-def test_access_check_runs_before_existence_symlink_and_spelling_probes(layout):
+def test_access_check_runs_before_existence_symlink_and_spelling_probes(layout, monkeypatch):
     """Access denials run before spelling, symlink, or missing-folder errors (no existence oracle)."""
 
     blocked_dir = layout.team_dir / "SecretDir"
     blocked_dir.mkdir(parents=True, exist_ok=True)
     link_dir = layout.team_dir / "link_dir"
     os.symlink(layout.control_dir, link_dir)
+
+    disk_probes: list[tuple[Path, tuple[str, ...]]] = []
+
+    def fail_on_entry_status(root: Path, parts: tuple[str, ...]):
+        disk_probes.append((root, parts))
+        raise AssertionError(f"entry_status probed disk before access check: {root} / {parts}")
+
+    monkeypatch.setattr("secure_tool_broker.task_files.safe_open.entry_status", fail_on_entry_status)
 
     seen_calls: list[tuple[str, bool, AccessLevel, bool]] = []
 
@@ -1288,19 +1296,248 @@ def test_access_check_runs_before_existence_symlink_and_spelling_probes(layout):
             stage.output_path(str(blocked_dir / "no_such_sub" / "out.txt"))
         assert_test_refusal(exc_missing)
 
-        # Existing blocked directory passed to output_path: checked with is_file=False.
+        # Existing blocked directory and nonexistent sibling get identical access checks with zero disk probes.
         seen_calls.clear()
         with pytest.raises(TaskFileRejected) as exc_dir:
             stage.output_path(str(blocked_dir))
         assert_test_refusal(exc_dir)
-        assert seen_calls == [("team/SecretDir", False, AccessLevel.WRITE, False)]
+        assert seen_calls == [
+            ("team/SecretDir", True, AccessLevel.WRITE, False),
+            ("team/SecretDir", False, AccessLevel.WRITE, False),
+        ]
+
+        seen_calls.clear()
+        with pytest.raises(TaskFileRejected) as exc_no_such:
+            stage.output_path(str(layout.team_dir / "NoSuchDir"))
+        assert_test_refusal(exc_no_such)
+        assert seen_calls == [
+            ("team/NoSuchDir", True, AccessLevel.WRITE, False),
+            ("team/NoSuchDir", False, AccessLevel.WRITE, False),
+        ]
 
         # Missing/symlinked input file: access_denied before spelling or safe_open.
         with pytest.raises(TaskFileRejected) as exc_in:
             stage.input_file(str(link_dir / "SOUL.md"))
         assert_test_refusal(exc_in)
+        assert disk_probes == []
     finally:
         stage.cleanup()
+
+
+@needs_cedar
+@pytest.mark.asyncio
+async def test_output_path_authorizes_before_probing_existing_directory(layout, tmp_path, monkeypatch):
+    """Unauthorized --out never reveals whether a path inside an unreadable folder is a directory.
+
+    Also verifies authorized callers still stage both existing directories and files,
+    subfolder-only grants still allow output directories, and file/folder blocks still apply.
+    """
+
+    finance = layout.team_dir / "finance"
+    secret_sub = finance / "secret_sub"
+    allowed_sub = finance / "allowed_sub"
+    blocked_sub = finance / "blocked_sub"
+    for folder in (finance, secret_sub, allowed_sub, blocked_sub):
+        folder.mkdir(parents=True, exist_ok=True)
+    existing_file = finance / "existing.txt"
+    existing_file.write_text("old", encoding="utf-8")
+    blocked_file = finance / "blocked.txt"
+    blocked_file.write_text("keep", encoding="utf-8")
+    missing_entry = finance / "does_not_exist"
+
+    with _cedar_broker(
+        layout, tmp_path, monkeypatch, grant_lead_gog_for=("alice", "bob")
+    ) as (_store, access, _gate, service, owner, now_utc):
+        access.grant_by_person(
+            owner,
+            _grant(
+                SubjectRefV1(kind=SubjectKind.USER, id="bob"),
+                TargetRefV1(kind=TargetKind.TOOL, id="cli:google"),
+                AccessLevel.WRITE,
+                now_utc,
+            ),
+        )
+        access.grant_by_person(
+            owner,
+            _grant(
+                SubjectRefV1(kind=SubjectKind.ROLE, id=role_id(TEST_TEAM, "ops")),
+                TargetRefV1(kind=TargetKind.FOLDER, id="team/finance"),
+                AccessLevel.WRITE,
+                now_utc,
+            ),
+        )
+        access.grant_by_person(
+            owner,
+            _grant(
+                SubjectRefV1(kind=SubjectKind.ROLE, id=role_id(TEST_TEAM, "sub_only")),
+                TargetRefV1(kind=TargetKind.FOLDER, id="team/finance/allowed_sub"),
+                AccessLevel.WRITE,
+                now_utc,
+            ),
+        )
+        access.grant_by_person(
+            owner,
+            _grant(
+                SubjectRefV1(kind=SubjectKind.USER, id="bob"),
+                TargetRefV1(kind=TargetKind.FOLDER, id="team/finance/blocked_sub"),
+                AccessLevel.WRITE,
+                now_utc,
+                kind=GrantKind.BLOCK,
+                reason="blocked_sub is blocked for bob",
+            ),
+        )
+        access.grant_by_person(
+            owner,
+            _grant(
+                SubjectRefV1(kind=SubjectKind.USER, id="bob"),
+                TargetRefV1(kind=TargetKind.FILE, id="team/finance/blocked.txt"),
+                AccessLevel.WRITE,
+                now_utc,
+                kind=GrantKind.BLOCK,
+                reason="blocked.txt is blocked for bob",
+            ),
+        )
+
+        commands_run: list[list[str]] = []
+
+        def fake_run(command, **kwargs):
+            commands_run.append(list(command))
+            out_target = Path(_value_after(command, "--out"))
+            if out_target.is_dir():
+                (out_target / "exported.pdf").write_text("dir-export", encoding="utf-8")
+            else:
+                out_target.write_text("file-export", encoding="utf-8")
+            return Completed()
+
+        monkeypatch.setattr("secure_tool_broker.executors.subprocess.run", fake_run)
+
+        from access_control import safe_open as real_safe_open
+
+        real_entry_status = real_safe_open.entry_status
+        probed_parts: list[tuple[str, ...]] = []
+
+        def spy_entry_status(root: Path, parts: tuple[str, ...]):
+            probed_parts.append(parts)
+            return real_entry_status(root, parts)
+
+        monkeypatch.setattr("secure_tool_broker.task_files.safe_open.entry_status", spy_entry_status)
+
+        async with TestClient(TestServer(service.build_app())) as client:
+            # Unauthorized viewer: existing subdir, existing file, and missing name produce identical refusals
+            # without probing disk for directory existence.
+            viewer_ctx = agent_context(person_id="bob", roles=("viewer",))
+            res_dir = await _post_gog(client, ["docs", "export", "d1", "--out", str(secret_sub)], context=viewer_ctx)
+            res_file = await _post_gog(
+                client, ["docs", "export", "d1", "--out", str(existing_file)], context=viewer_ctx
+            )
+            res_missing = await _post_gog(
+                client, ["docs", "export", "d1", "--out", str(missing_entry)], context=viewer_ctx
+            )
+            for res in (res_dir, res_file, res_missing):
+                assert res["status"] == "error", res
+                assert res["content"]["error_code"] == REASON_ACCESS_DENIED, res
+            assert res_dir["error"] == res_missing["error"] == res_file["error"]
+            assert res_dir["content"]["next_step"] == res_missing["content"]["next_step"]
+            assert "secret_sub" not in res_dir["error"]
+            assert probed_parts == []
+            assert commands_run == []
+
+            # Subfolder-only grant: allowed for the existing subdirectory, refused for a sibling file path.
+            sub_ctx = agent_context(person_id="bob", roles=("sub_only",))
+            res_sub_ok = await _post_gog(
+                client, ["docs", "export", "d1", "--out", str(allowed_sub)], context=sub_ctx
+            )
+            assert res_sub_ok["status"] == "success", res_sub_ok
+            assert (allowed_sub / "exported.pdf").read_text(encoding="utf-8") == "dir-export"
+
+            res_sub_denied = await _post_gog(
+                client, ["docs", "export", "d1", "--out", str(missing_entry)], context=sub_ctx
+            )
+            assert res_sub_denied["status"] == "error", res_sub_denied
+            assert res_sub_denied["content"]["error_code"] == REASON_ACCESS_DENIED, res_sub_denied
+
+            # Authorized ops role: existing directory, existing file, and folder/file blocks all work as expected.
+            ops_ctx = agent_context(person_id="bob", roles=("ops",))
+            res_ops_dir = await _post_gog(
+                client, ["docs", "export", "d1", "--out", str(secret_sub)], context=ops_ctx
+            )
+            assert res_ops_dir["status"] == "success", res_ops_dir
+            assert (secret_sub / "exported.pdf").read_text(encoding="utf-8") == "dir-export"
+
+            res_ops_file = await _post_gog(
+                client, ["docs", "export", "d1", "--out", str(existing_file)], context=ops_ctx
+            )
+            assert res_ops_file["status"] == "success", res_ops_file
+            assert existing_file.read_text(encoding="utf-8") == "file-export"
+
+            before = len(commands_run)
+            res_blocked_dir = await _post_gog(
+                client, ["docs", "export", "d1", "--out", str(blocked_sub)], context=ops_ctx
+            )
+            assert res_blocked_dir["status"] == "error", res_blocked_dir
+            assert res_blocked_dir["content"]["error_code"] == REASON_ACCESS_DENIED, res_blocked_dir
+            assert "blocked" in res_blocked_dir["error"].lower(), res_blocked_dir
+
+            res_blocked_file = await _post_gog(
+                client, ["docs", "export", "d1", "--out", str(blocked_file)], context=ops_ctx
+            )
+            assert res_blocked_file["status"] == "error", res_blocked_file
+            assert res_blocked_file["content"]["error_code"] == REASON_ACCESS_DENIED, res_blocked_file
+            assert "blocked" in res_blocked_file["error"].lower(), res_blocked_file
+            assert len(commands_run) == before
+            assert blocked_file.read_text(encoding="utf-8") == "keep"
+
+
+@needs_cedar
+@pytest.mark.asyncio
+async def test_output_path_worker_hand_on_overwrites_existing_file_and_writes_directory(layout, tmp_path, monkeypatch):
+    """TeamLead hand-on on team/finance works for --out targeting an existing file or existing directory."""
+
+    finance = layout.team_dir / "finance"
+    sub = finance / "sub"
+    sub.mkdir(parents=True, exist_ok=True)
+    existing_file = finance / "report.txt"
+    existing_file.write_text("before", encoding="utf-8")
+
+    with _cedar_broker(
+        layout, tmp_path, monkeypatch, omit_standard_grant_ids=frozenset({"std-worker-folder-team"})
+    ) as (_store, access, _gate, service, owner, now_utc):
+        access.grant_by_person(
+            owner,
+            _grant(
+                _worker_subject("TeamArchitect"),
+                TargetRefV1(kind=TargetKind.FOLDER, id="team/finance"),
+                AccessLevel.WRITE,
+                now_utc,
+                delegation_depth=1,
+                delegation_mode=DelegationMode.AUTOMATIC,
+                for_person_id="alice",
+                reason="lead hands on team/finance",
+            ),
+        )
+
+        def fake_run(command, **kwargs):
+            out_target = Path(_value_after(command, "--out"))
+            if out_target.is_dir():
+                (out_target / "from-dir.txt").write_text("dir-ok", encoding="utf-8")
+            else:
+                out_target.write_text("file-ok", encoding="utf-8")
+            return Completed()
+
+        monkeypatch.setattr("secure_tool_broker.executors.subprocess.run", fake_run)
+
+        async with TestClient(TestServer(service.build_app())) as client:
+            ctx_file = agent_context(person_id="alice", roles=("owner",))
+            res_file = await _post_gog(
+                client, ["docs", "export", "d1", "--out", str(existing_file)], context=ctx_file
+            )
+            assert res_file["status"] == "success", res_file
+            assert existing_file.read_text(encoding="utf-8") == "file-ok"
+
+            ctx_dir = agent_context(person_id="alice", roles=("owner",))
+            res_dir = await _post_gog(client, ["docs", "export", "d1", "--out", str(sub)], context=ctx_dir)
+            assert res_dir["status"] == "success", res_dir
+            assert (sub / "from-dir.txt").read_text(encoding="utf-8") == "dir-ok"
 
 
 @pytest.mark.parametrize(
