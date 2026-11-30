@@ -82,6 +82,7 @@ from custom_messages.enums import MessageMetaType, RequesterType, TaskSteeringSt
 from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from runtime_settings.instance_layout import InstanceLayout
+from tests.protocol1_work_support import attach_agent_protocol1_work
 from tests.task_work_support import use_agent
 from tests.test_conversation_attachments_regression import _answer, _lead
 from tests.test_escalation_answer_files import (  # noqa: F401  (autouse fixtures)
@@ -171,8 +172,8 @@ class _SetupPageTeam(_Team):
     kept with its route. Setup results the gateway sends are kept for the test.
     """
 
-    def __init__(self, lead: Any, worker: Any) -> None:
-        super().__init__(lead, worker)
+    def __init__(self, lead: Any, worker: Any, *, lead_p1: Any = None) -> None:
+        super().__init__(lead, worker, lead_p1=lead_p1)
         self.pages: list[MessageEnvelope] = []
         self.page_response: Any = None
         self.setup_results: list[ToolSetupResultV1] = []
@@ -277,7 +278,8 @@ async def scenario(
     tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture  # noqa: F811
 ) -> _Scenario:
     lead, worker = _lead(tmp_path, layout), _worker(tmp_path, layout)
-    team = _SetupPageTeam(lead, worker)
+    lead_p1 = attach_agent_protocol1_work(lead, tmp_path=tmp_path)
+    team = _SetupPageTeam(lead, worker, lead_p1=lead_p1)
     gateway = _web_chat_gateway(tmp_path, layout, team, monkeypatch)
     gateway._credential_workflow.tool_setups.guide = _Guide()
     # The lead's question and the escalation's pages go to the person's chat through the team's gateway route.

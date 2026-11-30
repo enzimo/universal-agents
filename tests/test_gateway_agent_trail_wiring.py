@@ -69,9 +69,9 @@ async def test_a_published_request_records_the_team_lead_with_the_published_task
     route = {"channel_name": "cli", "user_id": "user", "chat_id": "cli"}
     session = gateway.application.start_new_session(**route)
     await gateway.application.send_user_message("Compare the databases", session_key=session.session_key, **route)
-    [published] = transport.durable
+    [published] = transport.protocol1_requests
     gateway.request_agents.start()
     gateway.request_agents.close()  # drains what the submission handed over
-    recorded = _agent_types(tmp_path / "gateway.db")[published.msg_content.task_id]
+    recorded = _agent_types(tmp_path / "gateway.db")[published.body["task_id"]]
     assert recorded is not None
     assert f'"agent_type":"{gateway.config.manager.named_agent_type}","lead":true' in recorded
