@@ -755,14 +755,15 @@ async def test_handle_agent_outbox_expired_marshals_setup_run_onto_agent_runtime
         worker_thread.join(timeout=5.0)
         agent_loop.close()
 
-    # Stopped/closed agent loop skips cleanly with a warning rather than running on the wrong loop.
+    # Stopped/closed agent loop raises retryable RuntimeError (never marks expired entry reported or runs on wrong loop).
     observed_loops.clear()
-    await handle_agent_outbox_expired(
-        setup_entry,
-        team_id=TEAM,
-        outbox_provider=lambda: outbox,
-        agent_lookup=lambda _aid: fake_agent,
-    )
+    with pytest.raises(RuntimeError, match="not running"):
+        await handle_agent_outbox_expired(
+            setup_entry,
+            team_id=TEAM,
+            outbox_provider=lambda: outbox,
+            agent_lookup=lambda _aid: fake_agent,
+        )
     assert observed_loops == {}
     assert "event=agent_protocol1_outbox_expired_setup_loop_stopped" in caplog.text
 
@@ -1348,3 +1349,438 @@ def test_is_legacy_delegate_credential_refusal_tightened() -> None:
     # Unexpected message rejected.
     with_msg = valid_content.model_copy(update={"message": "Forged gateway message"})
     assert is_legacy_delegate_credential_refusal(with_msg, valid_meta, valid_header) is False
+
+
+@pytest.mark.asyncio
+async def test_f6_expired_credential_form_request_admits_unavailable_and_unblocks_waiting_task(
+    tmp_path: Path,
+) -> None:
+    """F6 / FA-1: expired credential.form.request admits credential_unavailable on owner_agent._runtime_loop
+    so the waiting task fails (continue_task=False) or resumes (continue_task=True), and raises retryably
+    when the agent loop is not running."""
+
+    from unittest.mock import AsyncMock, patch
+    from custom_agents.runtime_snapshot_codec import capture_runtime_snapshot
+    from custom_agents.task_message_runtime import (
+        SECURE_CREDENTIAL_RESULT_EVENT,
+        SECURE_CREDENTIAL_RESULT_HANDLED_EVENT,
+        _handle_secure_credential_collection_result,
+    )
+    from custom_agents.task_wait_reasons import SavedWork, saved_wait_reason
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.runtime_snapshot_v3 import BATCH_WAITING_EXTERNAL_RESULT
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+    from tests.test_turn_action_outbox import _make_agent, _make_task_manager
+
+    clock = _FakeClock()
+    env = _build_agent_bridge(tmp_path, clock)
+    outbox = env["outbox"]
+
+    for idx, continue_task in enumerate((False, True), start=1):
+        task_id = f"task_f6_exp_{idx}"
+        form_id = f"form_f6_exp_{idx}"
+        tm_dir = tmp_path / f"agent_f6_{idx}"
+        tm_dir.mkdir(parents=True, exist_ok=True)
+        tm = _make_task_manager(tm_dir, owner_id="lead")
+        agent = _make_agent(tm_dir, task_manager=tm)
+        agent.team_id = TEAM
+        agent.is_team_lead = True
+        agent._runtime_loop = asyncio.get_running_loop()
+
+        header = MessageHeader(from_agent_id="gateway", to_routing_path="lead", response_routing_key="edge:web")
+        meta = MessageMeta(
+            from_agent_name="person",
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(delivery_ref=DELIVERY_REF),
+        )
+        agent.task_manager.add_task(
+            Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Store API key"),
+            header,
+            meta,
+            owner_person_id="usr_alice",
+        )
+        batch = agent.task_manager.create_turn_action_batch(
+            task_id,
+            [
+                {
+                    "action_type": "secure_credential_collection_request",
+                    "action": {"action_type": "secure_credential_collection_request"},
+                    "task_id": None,
+                    "incoming_header": header.model_dump(mode="json"),
+                    "incoming_meta": meta.model_dump(mode="json"),
+                    "recoverability": "automatic_retry",
+                }
+            ],
+        )
+        assert batch is not None
+        agent.task_manager.mark_turn_action_batch_status(batch.batch_id, BATCH_WAITING_EXTERNAL_RESULT)
+        agent.task_manager.update_main_task_state(task_id, ProgressState.WAITING, clock.now.isoformat())
+
+        authority = root_task_token(
+            env["gw_id"],
+            team=TEAM,
+            person_ref=PERSON_REF_ALICE,
+            root_task_id=task_id,
+            request_id=f"req_f6_{idx}",
+            issued=clock.now,
+        )
+        entry = outbox.enqueue(
+            kind="credential.form.request",
+            team=TEAM,
+            body=build_credential_form_request_body(
+                request=SecureCredentialCollectionRequest(
+                    credential_request_id=form_id,
+                    parent_task_id=task_id,
+                    service_name="Acme",
+                    credential_key="acme.key",
+                    purpose="Store key.",
+                    continue_task=continue_task,
+                ),
+                root_task_id=task_id,
+                delivery_ref=DELIVERY_REF,
+            ),
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+            agent="lead",
+            authority=authority,
+            correlation={"form_id": form_id, "task_id": task_id, "agent_id": "lead", "reply_edge": "web"},
+        )
+
+        # While _runtime_loop is None, handle_agent_outbox_expired raises retryable RuntimeError and does not admit.
+        agent._runtime_loop = None
+        with pytest.raises(RuntimeError, match="not running"):
+            await handle_agent_outbox_expired(
+                entry,
+                team_id=TEAM,
+                outbox_provider=lambda: outbox,
+                agent_lookup=lambda _aid: agent,
+            )
+        assert len(agent.deferred_inbox) == 0
+
+        # Once _runtime_loop is running, handle_agent_outbox_expired admits synthetic credential_unavailable cleanly.
+        agent._runtime_loop = asyncio.get_running_loop()
+        agent._should_exit.set()  # prevent background drain task so we drive dispatch deterministically below
+        await handle_agent_outbox_expired(
+            entry,
+            team_id=TEAM,
+            outbox_provider=lambda: outbox,
+            agent_lookup=lambda _aid: agent,
+        )
+        assert len(agent.deferred_inbox) == 1
+
+        resumed_directives: list[str] = []
+
+        async def _fake_resume(_agent: Any, task_info: Any, directive: str) -> None:
+            resumed_directives.append(directive)
+            agent.task_manager.update_main_task_state(
+                task_info.task.task_id, ProgressState.IN_PROGRESS, clock.now.isoformat()
+            )
+
+        async def _dispatch(e: Any) -> None:
+            await _handle_secure_credential_collection_result(agent, e.msg_content, e.msg_header, e.msg_meta)
+
+        with (
+            patch("custom_agents.task_message_runtime._publish_task_response", new=AsyncMock(side_effect=lambda _a, *, response_task, **_kw: response_task)),
+            patch("custom_agents.task_message_runtime.resume_task_with_directive", side_effect=_fake_resume),
+        ):
+            assert await agent.deferred_inbox.drain(dispatch=_dispatch, available=lambda: True) is True
+
+        info = agent.task_manager.get_task_info(task_id)
+        if continue_task:
+            assert info is not None
+            assert info.state == ProgressState.IN_PROGRESS
+            assert len(resumed_directives) == 1
+            events = {(h.details or {}).get("event") for h in info.task.execution_history}
+            assert SECURE_CREDENTIAL_RESULT_EVENT in events
+            assert SECURE_CREDENTIAL_RESULT_HANDLED_EVENT in events
+            snap = capture_runtime_snapshot(agent.task_manager, plans_enabled=False, objectives_enabled=False)
+            work = SavedWork.from_snapshot(snap, owner_agent_id="lead", now=clock.now)
+            assert saved_wait_reason(work, work.tasks[task_id]) is None
+        else:
+            # Terminal failure archives or marks the task FAILED (never stranded in WAITING / outside_result).
+            assert info is None or info.state == ProgressState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_cancel_and_blocking_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F7 (FA-2, CON-2, GEN-4): lazy handler resolution, retryable error on None/stopped loop or handler
+    exception, safe remote CancelledError handling in drain_once, and BlockingIOLane for task_manager."""
+
+    import threading
+    import custom_agents.protocol1_work as agent_p1_work
+    import custom_agents.tool_setup_run_runtime as setup_rt
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, RequesterType
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+
+    clock = _FakeClock()
+    env = _build_agent_bridge(tmp_path, clock)
+    outbox_repo = env["outbox_repo"]
+    authority = root_task_token(
+        env["gw_id"],
+        team=TEAM,
+        person_ref=PERSON_REF_ALICE,
+        root_task_id="task_f7_1",
+        request_id="req_f7_1",
+        issued=clock.now,
+        lifetime_seconds=300,
+    )
+
+    def _enqueue_setup(outbox: Protocol1DurableOutbox, setup_id: str) -> Any:
+        return outbox.enqueue(
+            kind="tool.setup.request",
+            team=TEAM,
+            body=build_tool_setup_request_body(
+                request=ToolSetupRequestV1(
+                    setup_request_id=setup_id,
+                    parent_task_id="task_f7_1",
+                    tool_id="http:gitea",
+                    kind="sign_in",
+                    owner="person",
+                    reason="Sign in to Gitea.",
+                ),
+                root_task_id="task_f7_1",
+                delivery_ref=DELIVERY_REF,
+            ),
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+            agent="lead",
+            authority=authority,
+            correlation={"setup_request_id": setup_id, "task_id": "task_f7_1", "agent_id": "lead", "reply_edge": "web"},
+        )
+
+    # 1. Lazy handler resolution when _EXPIRED_TOOL_SETUP_HANDLER is None (GEN-4).
+    orig_handler = agent_p1_work._EXPIRED_TOOL_SETUP_HANDLER
+    agent_p1_work.register_expired_tool_setup_handler(None)
+    resolved = agent_p1_work._resolve_expired_tool_setup_handler()
+    assert resolved is setup_rt._advance_expired_tool_setup_run
+    agent_p1_work.register_expired_tool_setup_handler(orig_handler)
+
+    # 2. _runtime_loop is None never runs on host.loop and causes _report_expired to schedule retry (FA-2 / CON-2).
+    ran_on_host: list[bool] = []
+
+    async def _spy_handler(*_args: Any) -> None:
+        ran_on_host.append(True)
+
+    monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _spy_handler)
+    none_loop_agent = SimpleNamespace(id="lead", _runtime_loop=None, task_manager=None)
+    outbox_none = Protocol1DurableOutbox(
+        outbox_repo,
+        js=env["js"],
+        owner_scope=f"host:{TEAM}:f7_none",
+        identity_provider=lambda: env["lead_id"],
+        on_expired=lambda e: handle_agent_outbox_expired(
+            e, team_id=TEAM, outbox_provider=lambda: outbox_none, agent_lookup=lambda _aid: none_loop_agent
+        ),
+        clock=clock,
+    )
+    entry_none = _enqueue_setup(outbox_none, "setup_f7_none")
+    clock.advance(4000)
+    res_none = await outbox_none.publish_entry(entry_none.message_id)
+    assert res_none.expired is True
+    assert ran_on_host == []
+    assert res_none.entry.failure_reported_at_utc is None
+    assert res_none.entry.report_attempt_count == 1
+
+    # 3. Handler exception propagates so _report_expired schedules retry instead of silently marking reported (FA-2).
+    async def _failing_handler(*_args: Any) -> None:
+        raise RuntimeError("transient db error")
+
+    monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _failing_handler)
+    live_agent = SimpleNamespace(id="lead", _runtime_loop=asyncio.get_running_loop(), task_manager=None)
+    outbox_fail = Protocol1DurableOutbox(
+        outbox_repo,
+        js=env["js"],
+        owner_scope=f"host:{TEAM}:f7_fail",
+        identity_provider=lambda: env["lead_id"],
+        on_expired=lambda e: handle_agent_outbox_expired(
+            e, team_id=TEAM, outbox_provider=lambda: outbox_fail, agent_lookup=lambda _aid: live_agent
+        ),
+        clock=clock,
+    )
+    entry_fail = _enqueue_setup(outbox_fail, "setup_f7_fail")
+    clock.advance(4000)
+    res_fail = await outbox_fail.publish_entry(entry_fail.message_id)
+    assert res_fail.expired is True
+    assert res_fail.entry.failure_reported_at_utc is None
+    assert res_fail.entry.report_attempt_count == 1
+
+    # 4. Remote agent_loop cancellation does NOT escape drain_once as CancelledError (CON-2).
+    agent_loop = asyncio.new_event_loop()
+    loop_ready = threading.Event()
+    entered = threading.Event()
+
+    def _run_loop() -> None:
+        asyncio.set_event_loop(agent_loop)
+        loop_ready.set()
+        agent_loop.run_forever()
+
+    thread = threading.Thread(target=_run_loop, daemon=True)
+    thread.start()
+    assert loop_ready.wait(timeout=5.0)
+
+    async def _slow_handler(*_args: Any) -> None:
+        entered.set()
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _slow_handler)
+    remote_agent = SimpleNamespace(id="lead", _runtime_loop=agent_loop, task_manager=None)
+    outbox_cancel = Protocol1DurableOutbox(
+        outbox_repo,
+        js=env["js"],
+        owner_scope=f"host:{TEAM}:f7_cancel",
+        identity_provider=lambda: env["lead_id"],
+        on_expired=lambda e: handle_agent_outbox_expired(
+            e, team_id=TEAM, outbox_provider=lambda: outbox_cancel, agent_lookup=lambda _aid: remote_agent
+        ),
+        clock=clock,
+    )
+    entry_cancel = _enqueue_setup(outbox_cancel, "setup_f7_cancel")
+    clock.advance(4000)
+
+    def _cancel_remote() -> None:
+        if entered.wait(timeout=5.0):
+            agent_loop.call_soon_threadsafe(lambda: [t.cancel() for t in asyncio.all_tasks(agent_loop)])
+
+    canceller = threading.Thread(target=_cancel_remote, daemon=True)
+    canceller.start()
+    try:
+        handled = await outbox_cancel.drain_once()
+        assert handled == 1
+    finally:
+        agent_loop.call_soon_threadsafe(agent_loop.stop)
+        thread.join(timeout=5.0)
+        agent_loop.close()
+
+    reloaded_cancel = outbox_repo.get(entry_cancel.message_id)
+    assert reloaded_cancel is not None
+    assert reloaded_cancel.failure_reported_at_utc is None
+    assert reloaded_cancel.report_attempt_count == 1
+
+    # 5. TaskManager note mutations run through BlockingIOLane (operations_runtime.run), never the event-loop thread.
+    tm_db = tmp_path / "f7_tm.db"
+    tm = TaskManager(
+        db_path=str(tm_db),
+        storage_settings=StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tm_db))),
+    )
+    tm.set_owner_identity("lead", agent_name="TeamLead", team_id=TEAM, named_agent_type="TeamArchitect")
+    tm.add_task(
+        Task(task_id="task_f7_1", task_type=MessageMetaType.REQUEST, problem_statement="hi"),
+        MessageHeader(from_agent_id="gateway", to_routing_path="lead", response_routing_key="edge:web"),
+        MessageMeta(requester_type=RequesterType.USER_REQUESTER, gateway_context=GatewayContext(delivery_ref=DELIVERY_REF)),
+        owner_person_id="usr_alice",
+    )
+    event_loop_tid = threading.get_ident()
+    note_threads: list[int] = []
+    orig_log_note = tm.log_agent_note
+
+    def _spy_log_note(*args: Any, **kwargs: Any) -> Any:
+        note_threads.append(threading.get_ident())
+        return orig_log_note(*args, **kwargs)
+
+    tm.log_agent_note = _spy_log_note  # type: ignore[method-assign]
+    monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _spy_handler)
+    tm_agent = SimpleNamespace(id="lead", _runtime_loop=asyncio.get_running_loop(), task_manager=tm)
+    await handle_agent_outbox_expired(
+        entry_fail,
+        team_id=TEAM,
+        outbox_provider=lambda: None,
+        agent_lookup=lambda _aid: tm_agent,
+    )
+    assert len(note_threads) == 1
+    assert note_threads[0] != event_loop_tid
+
+
+@pytest.mark.asyncio
+async def test_f18_send_credential_form_request_validates_body_and_identity_before_uploading_blob(
+    tmp_path: Path,
+) -> None:
+    """F18 / FA-5: validation or identity failures never upload an orphaned template_variant blob to UA1_BLOBS."""
+
+    clock = _FakeClock()
+    put_calls: list[bytes] = []
+
+    class _CountingBlobStore:
+        async def put(self, data: bytes, **_kwargs: Any) -> dict[str, Any]:
+            put_calls.append(data)
+            return {
+                "blob_id": "b-000000000000000000000001",
+                "sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "size_bytes": len(data),
+                "media_type": "application/json",
+            }
+
+    env = _build_agent_bridge(tmp_path, clock, blob_store=_CountingBlobStore())
+    bridge = env["bridge"]
+    authority = root_task_token(
+        env["gw_id"],
+        team=TEAM,
+        person_ref=PERSON_REF_ALICE,
+        root_task_id="task_f18_1",
+        request_id="req_f18_1",
+        issued=clock.now,
+    )
+    variant = CredentialTemplateVariant(
+        template_id="tpl_f18",
+        template={"fields": [{"name": "username", "kind": "username", "visibility": "metadata_visible"}]},
+    )
+
+    # 1. Invalid delivery_ref fails before uploading blob.
+    with pytest.raises(ValueError, match="delivery_ref"):
+        await bridge.send_credential_form_request(
+            request=SecureCredentialCollectionRequest(
+                credential_request_id="form_f18_1",
+                parent_task_id="task_f18_1",
+                service_name="Acme",
+                credential_key="acme.key",
+                purpose="Store key.",
+                template_variant=variant,
+            ),
+            reply_edge="web",
+            delivery_ref="",
+            authority=authority,
+        )
+    assert put_calls == []
+
+    # 2. Schema-invalid manual_signup (missing signup_url) fails before uploading blob.
+    with pytest.raises(ValueError, match="signup_url"):
+        await bridge.send_credential_form_request(
+            request=SecureCredentialCollectionRequest(
+                credential_request_id="form_f18_2",
+                parent_task_id="task_f18_1",
+                service_name="Acme",
+                credential_key="acme.key",
+                purpose="Manual signup.",
+                flow="manual_signup",
+                template_variant=variant,
+            ),
+            reply_edge="web",
+            delivery_ref=DELIVERY_REF,
+            authority=authority,
+        )
+    assert put_calls == []
+
+    # 3. Failing identity_provider raises before uploading blob.
+    orig_id = bridge._identity_provider
+    bridge._identity_provider = lambda: (_ for _ in ()).throw(RuntimeError("host not joined"))
+    try:
+        with pytest.raises(RuntimeError, match="host not joined"):
+            await bridge.send_credential_form_request(
+                request=SecureCredentialCollectionRequest(
+                    credential_request_id="form_f18_3",
+                    parent_task_id="task_f18_1",
+                    service_name="Acme",
+                    credential_key="acme.key",
+                    purpose="Store key.",
+                    template_variant=variant,
+                ),
+                reply_edge="web",
+                delivery_ref=DELIVERY_REF,
+                authority=authority,
+            )
+    finally:
+        bridge._identity_provider = orig_id
+    assert put_calls == []

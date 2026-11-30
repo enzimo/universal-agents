@@ -2137,15 +2137,73 @@ async def test_unencodable_kept_setup_result_does_not_head_of_line_block_newer_r
 
     assert sending.sent == 1
     assert sending.stopped is None
-    assert sending.failed is True
-    assert sending.result_failed is True
+    assert sending.failed is False
+    assert sending.result_failed is False
     assert [result.setup_request_id for result, _queue, _msg_id in _setup_results(transport)] == [
         "tool_setup_req_good_after_bad"
     ]
     assert _setups(gateway).get_tool_setup("tool_setup_req_good_after_bad").result_state == "sent"
-    assert _setups(gateway).get_tool_setup("tool_setup_req_bad_schema").result_state == "unsent"
-    assert "event=gateway_tool_setup_resend_failed" in caplog.text
-    assert "event=gateway_tool_setup_resend_gave_up" in caplog.text
+    assert _setups(gateway).get_tool_setup("tool_setup_req_bad_schema").result_state == "unsendable"
+    assert "event=gateway_tool_setup_result_unsendable" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_f8_fifth_and_sixth_external_step_refusal_counts_attempt_per_step_id(
+    chat_setup_gateway,
+) -> None:
+    """F8 / DI-2: refusing the 5th and 6th external_step on a tool counts attempt per step_id (<= 3) and publishes."""
+
+    from assistant_gateway.application.tool_setup import REASON_ADMIN_REQUIRED, SetupRefused
+    from assistant_gateway.domain.request_state import TOOL_SETUP_STATUS_WAITING, ToolSetupRecord
+
+    gateway, _broker, transport, _events = chat_setup_gateway
+    setups = gateway._credential_workflow.tool_setups
+    session = gateway.state_store.get_session(SESSION)
+    assert session is not None
+
+    # Record 4 earlier external_step rows for distinct step_ids on the same (parent_task_id, tool_id).
+    for idx in range(1, 5):
+        _setups(gateway).record_tool_setup(
+            ToolSetupRecord(
+                setup_request_id=f"tool_setup_ext_{idx}",
+                parent_task_id=TASK,
+                person_id=session.owner_canonical_user_id or "user_link",
+                tool_id="http:custom_service",
+                kind="external_step",
+                owner_kind="person",
+                session_key=SESSION,
+                correlation_id=CHAT_REQUEST,
+                conversation_id=session.conversation_id,
+                status=TOOL_SETUP_STATUS_WAITING,
+                created_at=f"2026-09-28T07:0{idx}:00+00:00",
+                step_id=f"step_{idx}",
+            )
+        )
+    for idx in (5, 6):
+        req = ToolSetupRequestV1(
+            setup_request_id=f"tool_setup_ext_{idx}",
+            parent_task_id=TASK,
+            tool_id="http:custom_service",
+            kind="external_step",
+            owner="team",
+            reason=f"Complete external step {idx}.",
+            step_id=f"step_{idx}",
+        )
+        await setups._refuse(
+            req,
+            SetupRefused("Administrator required.", REASON_ADMIN_REQUIRED, needs_administrator=True),
+            session=session,
+            correlation_id=CHAT_REQUEST,
+            conversation_id=session.conversation_id,
+            envelope=MessageEnvelope(msg_content=req),
+        )
+
+    published = _setup_results(transport)
+    assert len(published) == 2
+    assert [(res.setup_request_id, res.step_id, res.attempt, res.reason_code) for res, _q, _mid in published] == [
+        ("tool_setup_ext_5", "step_5", 0, REASON_ADMIN_REQUIRED),
+        ("tool_setup_ext_6", "step_6", 0, REASON_ADMIN_REQUIRED),
+    ]
 
 
 @pytest.mark.asyncio

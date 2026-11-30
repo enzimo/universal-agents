@@ -2146,6 +2146,7 @@ async def test_template_variant_blob_rejects_secrets_nan_and_deep_nesting(tmp_pa
         {"fields": [{"name": "unclassified", "kind": "custom", "value": "sk-leaked-3"}]},
         {"fields": {"token": {"kind": "token", "visibility": "secret", "value": "sk-leaked-4"}}},
         {"nested": {"fields": [{"name": "pwd", "kind": "password", "visibility": "secret", "value": "hunter2"}]}},
+        {"extra": [[{"fields": [{"name": "k", "kind": "api_key", "visibility": "secret", "value": "sk-nested-list"}]}]]},
     ]
     for idx, bad_tpl in enumerate(secret_templates):
         with pytest.raises(ValueError, match="must not include a value"):

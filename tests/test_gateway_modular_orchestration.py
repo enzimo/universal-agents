@@ -468,3 +468,156 @@ async def test_credential_form_start_failure_is_not_blocked_by_route_not_confirm
         assert decoded.status == "credential_unavailable"
     finally:
         await gateway.close()
+
+
+@pytest.mark.asyncio
+async def test_f8_poll_session_retires_permanently_unencodable_and_missing_session_credential_results(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F8 / FA-3 / DI-3: poll_session retires unsendable wire-error or missing-session collection rows instead of looping."""
+
+    from assistant_gateway.domain.request_state import CredentialCollectionRecord
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
+
+    config = _config(tmp_path)
+    broker = _BlockingSecureBroker()
+    broker.get_collection_status = AsyncMock(
+        return_value={
+            "session_id": "broker_sess_bad_1",
+            "status": "credential_stored",
+            "result": {
+                "status": "ok",
+                "content": {
+                    "status": "credential_stored",
+                    "metadata": {
+                        # Invalid >20 fields triggers ValueError in build_credential_form_result_body.
+                        "fields": [
+                            {"name": f"f{i}", "kind": "username", "visibility": "metadata_visible", "value": "x"}
+                            for i in range(25)
+                        ],
+                    },
+                    "message": "Stored.",
+                },
+            },
+        }
+    )
+    gateway = UserGateway(
+        config,
+        state_store=GatewayStateStore(str(tmp_path / "unsendable_cred.db")),
+        secure_broker=broker,
+    )
+    attach_gateway_protocol1_work(gateway)
+    gateway._credential_workflow._settings = replace(
+        gateway._credential_workflow._settings,
+        poll_interval_seconds=0.01,
+    )
+    await gateway._manager_client.confirm_lead("manager_1", source="agent_records")
+    gateway.state_store.create_session(
+        session_key="session_1",
+        conversation_id="conversation_1",
+        manager_agent_id="manager_1",
+        owner_canonical_user_id="user_1",
+    )
+
+    try:
+        # Case 1: Permanent wire-encoding ValueError retires the collection record in one pass (no infinite retry).
+        req1 = SecureCredentialCollectionRequest(
+            credential_request_id="form_unsendable_1",
+            parent_task_id="task_1",
+            service_name="Example",
+            credential_key="example_key",
+            purpose="Store token.",
+        )
+        gateway.state_store.credential_collection_repository.record_credential_collection(
+            CredentialCollectionRecord(
+                credential_request_id=req1.credential_request_id,
+                broker_session_id="broker_sess_bad_1",
+                person_id="user_1",
+                session_key="session_1",
+                correlation_id="corr_1",
+                conversation_id="conversation_1",
+                parent_task_id=req1.parent_task_id,
+                service_name=req1.service_name,
+                credential_key=req1.credential_key,
+                display_name=req1.display_name,
+                flow=req1.flow,
+                source=req1.source,
+                source_item_id=req1.source_item_id,
+                source_item_name=req1.source_item_name,
+                continue_task=req1.continue_task,
+                expires_at_utc="2026-12-01T00:00:00+00:00",
+            )
+        )
+        with caplog.at_level("ERROR"):
+            await asyncio.wait_for(
+                gateway._credential_workflow.poll_session(
+                    status_url="",
+                    session_id="broker_sess_bad_1",
+                    request_content=req1,
+                    correlation_id="corr_1",
+                    conversation_id="conversation_1",
+                    session_key="session_1",
+                    expires_at_utc="2026-12-01T00:00:00+00:00",
+                ),
+                timeout=2.0,
+            )
+        assert gateway.state_store.credential_collection_repository.list_credential_collections() == []
+        assert "event=gateway_credential_collection_result_unsendable" in caplog.text
+
+        # Case 2: Missing gateway session (e.g., person departed) also retires the collection record cleanly.
+        caplog.clear()
+        broker.get_collection_status = AsyncMock(
+            return_value={
+                "session_id": "broker_sess_missing_sess",
+                "status": "credential_stored",
+                "result": {
+                    "status": "ok",
+                    "content": {"status": "credential_stored", "metadata": {}, "message": "Stored."},
+                },
+            }
+        )
+        req2 = SecureCredentialCollectionRequest(
+            credential_request_id="form_missing_sess_2",
+            parent_task_id="task_2",
+            service_name="Example",
+            credential_key="example_key_2",
+            purpose="Store token.",
+        )
+        gateway.state_store.credential_collection_repository.record_credential_collection(
+            CredentialCollectionRecord(
+                credential_request_id=req2.credential_request_id,
+                broker_session_id="broker_sess_missing_sess",
+                person_id="user_1",
+                session_key="session_deleted",
+                correlation_id="corr_2",
+                conversation_id="conversation_2",
+                parent_task_id=req2.parent_task_id,
+                service_name=req2.service_name,
+                credential_key=req2.credential_key,
+                display_name=req2.display_name,
+                flow=req2.flow,
+                source=req2.source,
+                source_item_id=req2.source_item_id,
+                source_item_name=req2.source_item_name,
+                continue_task=req2.continue_task,
+                expires_at_utc="2026-12-01T00:00:00+00:00",
+            )
+        )
+        with caplog.at_level("ERROR"):
+            await asyncio.wait_for(
+                gateway._credential_workflow.poll_session(
+                    status_url="",
+                    session_id="broker_sess_missing_sess",
+                    request_content=req2,
+                    correlation_id="corr_2",
+                    conversation_id="conversation_2",
+                    session_key="session_deleted",
+                    expires_at_utc="2026-12-01T00:00:00+00:00",
+                ),
+                timeout=2.0,
+            )
+        assert gateway.state_store.credential_collection_repository.list_credential_collections() == []
+        assert "event=gateway_credential_collection_result_unsendable" in caplog.text
+    finally:
+        await gateway.close()

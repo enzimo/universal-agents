@@ -61,6 +61,7 @@ from assistant_gateway.application.secure_results import (
     GatewayCredentialWorkflowSettings,
     SecureResultPublisher,
     SendOutcome,
+    is_permanent_wire_error,
 )
 from assistant_gateway.application.tool_setup import (
     REQUEST_KIND_TOOL_SETUP_RESULT,
@@ -116,6 +117,10 @@ _FORM_ENDINGS = {
 _FORM_CHANGE_UNCONFIRMED = "The gateway cannot confirm whether anything was stored or changed."
 _FORM_FAILED = f"could not finish. {_FORM_CHANGE_UNCONFIRMED}"
 _FORM_UNCONFIRMED = f"could not be checked. {_FORM_CHANGE_UNCONFIRMED}"
+
+
+class _SessionMissingError(RuntimeError):
+    """Raised when a credential form's gateway session has been removed (e.g., person departure)."""
 
 
 def _mapping(value: object) -> dict[str, Any]:
@@ -621,6 +626,18 @@ class GatewayCredentialWorkflow:
                 or isinstance(published, Exception)
             ):
                 if isinstance(published, Exception):
+                    if is_permanent_wire_error(published) or isinstance(published, _SessionMissingError):
+                        self._logger.error(
+                            "Credential form result can never be sent; retiring the saved collection record. "
+                            "event=gateway_credential_collection_result_unsendable "
+                            "credential_request_id=%s correlation_id=%s error_type=%s error=%s",
+                            request_content.credential_request_id,
+                            correlation_id,
+                            type(published).__name__,
+                            published,
+                        )
+                        self._collections.remove_credential_collection(request_content.credential_request_id)
+                        return
                     self._logger.warning(
                         "Credential form result delivery failed; the saved outcome will be retried. "
                         "event=gateway_credential_collection_result_retry credential_request_id=%s correlation_id=%s error=%s",
@@ -763,7 +780,7 @@ class GatewayCredentialWorkflow:
     def _require_session(self, session_key: str) -> SessionRecord:
         session = self._session_repository.get_session(session_key)
         if session is None:
-            raise RuntimeError(f"Gateway session {session_key!r} is unavailable.")
+            raise _SessionMissingError(f"Gateway session {session_key!r} is unavailable.")
         return session
 
     def _broker_context(

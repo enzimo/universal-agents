@@ -11,16 +11,20 @@ using the real generated role JWTs from
    refusal when the stored ``UA1_BLOBS`` template object is tampered with.
 2. End-to-end ``tool.setup.request`` / ``tool.setup.result`` (including ``step_id``)
    plus lead-change resend of both ``credential.form.result`` and ``tool.setup.result``
-   to a replacement lead inside NATS's 600-second duplicate window and kept-result
-   delivery on ``confirm_lead`` / ``set_lead``.
+   to a same-partition replacement lead inside NATS's 600-second duplicate window and
+   kept-result delivery on ``confirm_lead`` / ``set_lead``.
 3. Strict trust boundaries: ``worker_host`` is refused both by NATS operator-mode
-   permissions and by ``GatewayProtocol1WorkBridge`` (``DeliveryRefused``) when forging
+   permissions (spoofing another runtime's subject) and by protocol 1 frame verification
+   (``wrong_sender`` set aside in ``UA1_DLQ_<team>``) when forging
    ``credential.form.request`` or ``tool.setup.request``; non-gateway senders are
-   refused by ``AgentProtocol1WorkBridge`` when forging ``credential.form.result`` or
+   refused with ``wrong_sender`` when forging ``credential.form.result`` or
    ``tool.setup.result``.
 4. F9 departed-person dead-letter deletion over live ``UA1_DLQ_<team>`` removes
-   set-aside ``credential.form.request`` and ``tool.setup.request`` copies matching
-   ``body.delivery_ref`` while preserving another person's copy.
+   set-aside ``credential.form.request``, ``tool.setup.request``, ``credential.form.result``,
+   and ``tool.setup.result`` copies matching ONLY ``body.delivery_ref`` (with no departing
+   ``authority.person``) while preserving another person's copies, and deletes the
+   departing person's ``template_variant`` blob in live ``OBJ_UA1_BLOBS`` while keeping
+   another person's blob intact.
 """
 
 from __future__ import annotations
@@ -52,6 +56,11 @@ from assistant_gateway.application.manager_client import (
     GatewayManagerClientSettings,
 )
 from assistant_gateway.application.request_service import GatewayRequestService
+from assistant_gateway.application.secure_results import (
+    GatewayCredentialWorkflowSettings,
+    SecureResultPublisher,
+)
+from assistant_gateway.application.tool_setup import GatewayToolSetups
 from assistant_gateway.domain.protocol1_ports import (
     GatewayCredentialFormResultDispatch,
     GatewayToolSetupResultDispatch,
@@ -59,6 +68,8 @@ from assistant_gateway.domain.protocol1_ports import (
 from assistant_gateway.domain.request_state import (
     REQUEST_KIND_INTERACTIVE,
     RUN_STATE_RUNNING,
+    TOOL_SETUP_STATUS_WAITING,
+    ToolSetupRecord,
 )
 from assistant_gateway.protocol1_work import (
     GatewayProtocol1WorkBridge,
@@ -92,7 +103,7 @@ from custom_messages.wire.queues import edge_consumer, object_store_stream_confi
 from custom_messages.wire.trust import AuthorityKey, TrustStore, sign_state
 from custom_transport.protocol1 import host_keys
 from custom_transport.protocol1.authority_tokens import command_token, root_task_token
-from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
+from custom_transport.protocol1.blobs import BlobDeleted, BlobNotFound, BlobOwner, sha256_unpadded
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.dead_letters import DeadLetterSetter, dlq_stream_name
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
@@ -102,6 +113,7 @@ from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.knowledge_blobs import ClientBlobStore
 from custom_transport.protocol1.live import LiveHost, utc_now
 from custom_transport.protocol1.trust_state import PersistentTrustStore
+from custom_transport.protocol1.work_blobs import decode_template_variant_blob, encode_template_variant_blob
 from installation_authority.service import (
     CERTIFICATE_LIFETIME,
     REVOCATIONS_LIFETIME,
@@ -145,7 +157,9 @@ BOB_REF = "p-bobliveforms0000000001"
 ALICE_SESSION = "web:chat-alice-forms-1"
 BOB_SESSION = "web:chat-bob-forms-1"
 LEAD_AGENT_ID = "lead"
-LEAD2_AGENT_ID = "lead_2"
+# Chosen specifically so agent_partition(TEAM, LEAD2_AGENT_ID, COUNT) == agent_partition(TEAM, LEAD_AGENT_ID, COUNT) == 55,
+# forcing both leads onto the same JetStream partition stream to exercise NATS's per-stream 600s duplicate window (F15).
+LEAD2_AGENT_ID = "lead_23"
 WORKER_AGENT_ID = "researcher-2"
 LEAD_SESSION_ID = "s-lead-forms-1"
 LEAD2_SESSION_ID = "s-lead-forms-2"
@@ -987,9 +1001,14 @@ async def test_live_operator_tool_setup_round_trip_and_lead_change_resend_to_rep
     isolated_broker: Any,  # noqa: F811
     tmp_path: Path,
 ) -> None:
-    """A6: tool.setup.request/result (with step_id) plus lead-change resend of both
-    credential.form.result and tool.setup.result to a replacement lead inside NATS's
-    600-second duplicate window on real operator-mode NATS 2.15.3."""
+    """A6: tool.setup.request/result (with step_id), same-partition lead-change resend of both
+    credential.form.result and tool.setup.result inside NATS's 600-second duplicate window,
+    and confirm_lead/set_lead kept-result delivery on real operator-mode NATS 2.15.3 (F15)."""
+
+    assert part(LEAD_AGENT_ID) == part(LEAD2_AGENT_ID), (
+        f"Expected {LEAD_AGENT_ID!r} and {LEAD2_AGENT_ID!r} to share a JetStream partition stream "
+        f"to exercise NATS's per-stream 600s Nats-Msg-Id duplicate window"
+    )
 
     now = utc_now()
     trust_env = _issue_live_forms_trust(tmp_path, now)
@@ -1025,14 +1044,14 @@ async def test_live_operator_tool_setup_round_trip_and_lead_change_resend_to_rep
         root_task_id = "task_live_setup_root_1"
         gw_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "gw_ts.db")))
         delivery_refs = DeliveryRefs(TEAM, b"live-setup-delivery-ref-key-0001")
-        _gw_repo, requests, projection, alice_ref = _seed_gateway_alice_request(
+        gw_repo, requests, projection, alice_ref = _seed_gateway_alice_request(
             gw_settings=gw_settings,
             delivery_refs=delivery_refs,
             manager_id=LEAD_AGENT_ID,
             root_task_id=root_task_id,
         )
         received_envelopes: list[MessageEnvelope] = []
-        gw_bridge, _manager_client = _make_gateway_bridge(
+        gw_bridge, manager_client = _make_gateway_bridge(
             tmp_path=tmp_path,
             name="setup",
             gw_live=gw_live,
@@ -1044,6 +1063,38 @@ async def test_live_operator_tool_setup_round_trip_and_lead_change_resend_to_rep
             manager_id=LEAD_AGENT_ID,
             received_envelopes=received_envelopes,
             person_id_resolver=person_by_ref.get,
+        )
+        # Real GatewayToolSetups + SecureResultPublisher wired to live gw_bridge to test
+        # kept-result holding before confirm_lead and delivery on confirm_lead / set_lead.
+        secure_publisher = SecureResultPublisher(
+            settings=GatewayCredentialWorkflowSettings(
+                team_id=TEAM,
+                gateway_instance_name="live-gw",
+                user_display_name="Alice",
+                assistant_display_name="Assistant",
+                response_route="live_gw_response",
+                request_timezone="UTC",
+            ),
+            manager_client=manager_client,
+            request_service=requests,
+            protocol1_work=gw_bridge,
+            logger=logging.getLogger("test.live.forms.setup.publisher"),
+        )
+        tool_setups = GatewayToolSetups(
+            assistant_display_name="Assistant",
+            poll_interval_seconds=lambda: 0.05,
+            broker=SimpleNamespace(),  # type: ignore[arg-type]
+            account_links=SimpleNamespace(),  # type: ignore[arg-type]
+            sign_ins=SimpleNamespace(),  # type: ignore[arg-type]
+            team_roles=lambda _person_id: (),
+            publisher=secure_publisher,
+            sessions=gw_repo,
+            setups=gw_repo,
+            request_service=requests,
+            clock=SimpleNamespace(now_utc=utc_now),  # type: ignore[arg-type]
+            team_id=TEAM,
+            lead_from_records=lambda: manager_client.lead_from_records,
+            logger=logging.getLogger("test.live.forms.setup.kept"),
         )
 
         lead1_forms: list[DecodedProtocol1CredentialFormResult] = []
@@ -1153,8 +1204,9 @@ async def test_live_operator_tool_setup_round_trip_and_lead_change_resend_to_rep
             assert send_l1_form.published is True
             await _wait_until(lambda: len(lead1_forms) == 1)
 
-            # Resend to replacement lead_2: different /audience/id produces distinct idempotency_key
-            # and Nats-Msg-Id so real JetStream does NOT drop either resend inside the 600s window!
+            # Resend to same-partition replacement lead (LEAD2_AGENT_ID): both leads share
+            # UA1_PART_team_example~55, so different /audience/id produces distinct idempotency_key
+            # and Nats-Msg-Id and real JetStream delivers BOTH resends inside the 600s window!
             send_l2_setup = await gw_bridge.send_tool_setup_result(
                 GatewayToolSetupResultDispatch(manager_id=LEAD2_AGENT_ID, result=setup_result)
             )
@@ -1175,7 +1227,96 @@ async def test_live_operator_tool_setup_round_trip_and_lead_change_resend_to_rep
             assert l2_setup_res.step_id == "create_token"
             assert l2_form_res.credential_request_id == "form_lead_swap_1"
             assert l2_form_res.status == "credential_stored"
+
+            # 3. #164 kept-result parity via confirm_lead and set_lead:
+            #    (a) Before lead_from_records is confirmed, a kept setup result waits (not published).
+            assert manager_client.lead_from_records is False
+            gw_repo.record_tool_setup(
+                ToolSetupRecord(
+                    setup_request_id="setup_kept_confirm_1",
+                    parent_task_id=root_task_id,
+                    person_id=ALICE_ID,
+                    tool_id="http:gitea",
+                    kind="external_step",
+                    owner_kind="person",
+                    session_key=ALICE_SESSION,
+                    correlation_id="corr_alice_forms_1",
+                    conversation_id="conv_alice_forms_1",
+                    status=TOOL_SETUP_STATUS_WAITING,
+                    created_at=utc_now().isoformat(),
+                    step_id="confirm_step",
+                )
+            )
+            kept_confirm_result = ToolSetupResultV1(
+                setup_request_id="setup_kept_confirm_1",
+                status="completed",
+                parent_task_id=root_task_id,
+                tool_id="http:gitea",
+                kind="external_step",
+                owner="person",
+                source="task_request",
+                attempt=1,
+                step_id="confirm_step",
+            )
+            assert gw_repo.finish_tool_setup(
+                "setup_kept_confirm_1",
+                status="completed",
+                result_json=kept_confirm_result.model_dump_json(),
+            )
+            blocked_pass = await tool_setups.resend_kept_results()
+            assert blocked_pass.sent == 0
+            assert gw_repo.get_tool_setup("setup_kept_confirm_1").result_state == "unsent"
+
+            #    (b) confirm_lead unlocks delivery to LEAD_AGENT_ID over live JetStream.
+            await manager_client.confirm_lead(LEAD_AGENT_ID, source="agent_records")
+            assert manager_client.lead_from_records is True
+            confirm_pass = await tool_setups.resend_kept_results()
+            assert confirm_pass.sent == 1
+            await _wait_until(lambda: len(lead1_setups) == 2)
+            assert lead1_setups[1].envelope.msg_content.setup_request_id == "setup_kept_confirm_1"
+            assert gw_repo.get_tool_setup("setup_kept_confirm_1").result_state == "sent"
+
+            #    (c) A kept result queued while switching leads is delivered to LEAD2_AGENT_ID on set_lead.
+            gw_repo.record_tool_setup(
+                ToolSetupRecord(
+                    setup_request_id="setup_kept_set_lead_2",
+                    parent_task_id=root_task_id,
+                    person_id=ALICE_ID,
+                    tool_id="http:gitea",
+                    kind="external_step",
+                    owner_kind="person",
+                    session_key=ALICE_SESSION,
+                    correlation_id="corr_alice_forms_1",
+                    conversation_id="conv_alice_forms_1",
+                    status=TOOL_SETUP_STATUS_WAITING,
+                    created_at=utc_now().isoformat(),
+                    step_id="set_lead_step",
+                )
+            )
+            kept_set_lead_result = ToolSetupResultV1(
+                setup_request_id="setup_kept_set_lead_2",
+                status="completed",
+                parent_task_id=root_task_id,
+                tool_id="http:gitea",
+                kind="external_step",
+                owner="person",
+                source="task_request",
+                attempt=1,
+                step_id="set_lead_step",
+            )
+            assert gw_repo.finish_tool_setup(
+                "setup_kept_set_lead_2",
+                status="completed",
+                result_json=kept_set_lead_result.model_dump_json(),
+            )
+            await manager_client.set_lead(LEAD2_AGENT_ID, source="agent_records")
+            set_lead_pass = await tool_setups.resend_kept_results()
+            assert set_lead_pass.sent == 1
+            await _wait_until(lambda: len(lead2_setups) == 2)
+            assert lead2_setups[1].envelope.msg_content.setup_request_id == "setup_kept_set_lead_2"
+            assert gw_repo.get_tool_setup("setup_kept_set_lead_2").result_state == "sent"
         finally:
+            await tool_setups.close()
             stop.set()
             await asyncio.gather(gw_task, lead1_task, lead2_task, return_exceptions=True)
 
@@ -1187,9 +1328,11 @@ async def test_live_operator_worker_host_forgery_and_non_gateway_result_forgery_
     isolated_broker: Any,  # noqa: F811
     tmp_path: Path,
 ) -> None:
-    """A6: worker_host cannot publish to work.edge.web or forge credential.form.request /
-    tool.setup.request (refused at both NATS operator permissions and GatewayProtocol1WorkBridge),
-    and non-gateway senders cannot forge credential.form.result / tool.setup.result to lead_host."""
+    """A6: worker_host cannot spoof lead/gateway subjects under NATS operator permissions,
+    forged worker_host credential.form.request / tool.setup.request frames are refused with
+    wrong_sender during protocol 1 verification and set aside in UA1_DLQ_<team>, and
+    non-gateway credential.form.result / tool.setup.result frames are refused with wrong_sender
+    on lead_host (bridge-level DeliveryRefused('not_holder') defense-in-depth is unit-tested)."""
 
     now = utc_now()
     trust_env = _issue_live_forms_trust(tmp_path, now)
@@ -1260,10 +1403,10 @@ async def test_live_operator_worker_host_forgery_and_non_gateway_result_forgery_
         await worker.publish_refused(f"ua.v1.{TEAM}.gateway-1.work.agent.{LEAD_AGENT_ID}", b"{}")
 
         # 2. worker_host CAN publish under its own runtime name to work.edge.web, so
-        #    GatewayProtocol1WorkBridge MUST enforce lead_host / agent_role == "lead" and
-        #    refuse signed credential.form.request and tool.setup.request from worker-host-1
-        #    with DeliveryRefused("not_holder") even with a valid worker cert, worker session,
-        #    and valid root_task authority token.
+        #    protocol 1 receiver verification (verify_frame) MUST enforce senders=[lead_host]
+        #    and refuse signed credential.form.request and tool.setup.request from worker-host-1
+        #    with wrong_sender (set aside in UA1_DLQ_<team>) even with a valid worker cert,
+        #    worker session, and valid root_task authority token.
         forged_form_body = build_credential_form_request_body(
             request=SecureCredentialCollectionRequest(
                 credential_request_id="forged_form_1",
@@ -1349,9 +1492,9 @@ async def test_live_operator_worker_host_forgery_and_non_gateway_result_forgery_
         assert gw_reasons == ["wrong_sender", "wrong_sender"]
         assert received_envelopes == []
 
-        # 3. Lead-side defense-in-depth: worker_host publishes credential.form.result and
+        # 3. Lead-side sender-role check: worker_host publishes credential.form.result and
         #    tool.setup.result under its own runtime name directly to work.agent.lead, and
-        #    AgentProtocol1WorkBridge refuses BOTH permanently (set aside in UA1_DLQ_<team>).
+        #    verify_frame refuses BOTH with wrong_sender (set aside in UA1_DLQ_<team>).
         forged_form_result = sign_durable_frame(
             identity=trust_env["worker_id"],
             kind="credential.form.result",
@@ -1422,23 +1565,15 @@ async def test_live_operator_f9_person_departure_deletes_credential_form_and_too
     isolated_broker: Any,  # noqa: F811
     tmp_path: Path,
 ) -> None:
-    """A6 + F9: team.delete_person_data deletes set-aside credential.form.request and
-    tool.setup.request raw copies in live UA1_DLQ_<team> matching body.delivery_ref while
-    leaving another person's copy untouched."""
+    """A6 + F9 + F12 + F16: team.delete_person_data deletes set-aside credential.form.request,
+    tool.setup.request, credential.form.result, and tool.setup.result raw copies in live
+    UA1_DLQ_<team> strictly via body.delivery_ref (no ALICE_REF anywhere in the copies),
+    deletes Alice's template_variant blob in live OBJ_UA1_BLOBS, and leaves Bob's copies
+    and template_variant blob untouched."""
 
     now = utc_now()
     trust_env = _issue_live_forms_trust(tmp_path, now)
     access, people = _access_and_people(tmp_path, "live_f9_forms.db", now)
-    access.record_person(
-        TeamPersonV1(
-            team_id=TEAM,
-            person_id=ALICE_ID,
-            person_ref=ALICE_REF,
-            standing=PersonStanding.REMOVED,
-            roles=(),
-            changed_at_utc=now,
-        )
-    )
     delivery_refs = DeliveryRefs(TEAM, b"live-f9-forms-delivery-ref-key01")
     alice_ref = delivery_refs.ref(ALICE_SESSION)
     bob_ref = delivery_refs.ref(BOB_SESSION)
@@ -1446,6 +1581,7 @@ async def test_live_operator_f9_person_departure_deletes_credential_form_and_too
     async with AsyncExitStack() as stack:
         admin = await connect(stack, isolated_broker, "admin")
         gateway = await connect(stack, isolated_broker, "gateway")
+        lead = await connect(stack, isolated_broker, "lead")
         services = await connect(stack, isolated_broker, "services")
 
         admin_js = admin.nc.jetstream()
@@ -1454,6 +1590,7 @@ async def test_live_operator_f9_person_departure_deletes_credential_form_and_too
         await _add_blobs_bucket(admin_js)
 
         gw_live = LiveHost(gateway.nc, trust_env["gw_id"], trust_env["make_store"]("gw-f9"), clock=utc_now)
+        lead_live = LiveHost(lead.nc, trust_env["lead1_id"], trust_env["make_store"]("lead-f9"), clock=utc_now)
         ts_live = LiveHost(services.nc, trust_env["ts_id"], trust_env["make_store"]("ts-f9"), clock=utc_now)
 
         ts_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "ts_f9.db")))
@@ -1487,13 +1624,60 @@ async def test_live_operator_f9_person_departure_deletes_credential_form_and_too
             departure=departure,
             people=people,
         )
+        team_services = TeamServices(
+            SimpleNamespace(open=_unused_session, renew=_unused_session, close=_unused_session),  # type: ignore[arg-type]
+            families=(
+                BlobOperations(blob_service, people, logging.getLogger("test.live.forms.f9.blobs")).family(),
+                person_data_ops.family(),
+            ),
+        )
+        svc_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, "team-services-1")
+        svc_sub = await ts_live.serve("svc.team", svc_receiver, team_services.handle)
+        stack.push_async_callback(svc_sub.unsubscribe)
 
-        alice_auth = root_task_token(
+        # Upload Alice's and Bob's template_variant blobs into live OBJ_UA1_BLOBS while both are active.
+        lead_blob_store = _make_client_blob_store(lead_live, lead.nc)
+        gw_blob_store = _make_client_blob_store(gw_live, gateway.nc)
+        alice_template = {
+            "template_id": "tpl_alice_f9",
+            "fields": [{"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "alice"}],
+        }
+        bob_template = {
+            "template_id": "tpl_bob_f9",
+            "fields": [{"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "bob"}],
+        }
+        alice_blob_ref = await encode_template_variant_blob(
+            lead_blob_store,
+            alice_template,
+            owner=BlobOwner(request_id="req_f9_alice_blob_1", person_ref=ALICE_REF),
+        )
+        bob_blob_ref = await encode_template_variant_blob(
+            lead_blob_store,
+            bob_template,
+            owner=BlobOwner(request_id="req_f9_bob_blob_1", person_ref=BOB_REF),
+        )
+
+        # Now depart Alice (REMOVED) before calling team.delete_person_data.
+        access.record_person(
+            TeamPersonV1(
+                team_id=TEAM,
+                person_id=ALICE_ID,
+                person_ref=ALICE_REF,
+                standing=PersonStanding.REMOVED,
+                roles=(),
+                changed_at_utc=now,
+            )
+        )
+
+        # Use an unrelated person_ref in authority on the set-aside request copies so NONE of
+        # Alice's 4 DLQ raw copies contain ALICE_REF — proving deletion happens strictly via
+        # body.delivery_ref matching (F16 / EVA-2), including F12 result frames (authority=None).
+        unrelated_auth = root_task_token(
             trust_env["gw_id"],
             team=TEAM,
             root_task_id="task_f9_alice_1",
             request_id="req_f9_alice_1",
-            person_ref=ALICE_REF,
+            person_ref="p-unrelatedf900000000001",
             issued=now,
         )
         bob_auth = root_task_token(
@@ -1525,7 +1709,7 @@ async def test_live_operator_f9_person_departure_deletes_credential_form_and_too
             audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
             issued_at=now,
             agent=LEAD_AGENT_ID,
-            authority=alice_auth,
+            authority=unrelated_auth,
         ).frame_bytes
 
         alice_setup_bytes = sign_durable_frame(
@@ -1549,8 +1733,56 @@ async def test_live_operator_f9_person_departure_deletes_credential_form_and_too
             audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
             issued_at=now,
             agent=LEAD_AGENT_ID,
-            authority=alice_auth,
+            authority=unrelated_auth,
         ).frame_bytes
+
+        alice_form_result_bytes = sign_durable_frame(
+            identity=trust_env["gw_id"],
+            kind="credential.form.result",
+            team=TEAM,
+            body=build_credential_form_result_body(
+                SecureCredentialCollectionResult(
+                    credential_request_id="f9_alice_form_res_1",
+                    status="credential_stored",
+                    credential_key="gh_alice",
+                    service_name="GitHub",
+                    parent_task_id="task_f9_alice_1",
+                ),
+                delivery_ref=alice_ref,
+            ),
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": LEAD_AGENT_ID},
+            issued_at=now,
+        ).frame_bytes
+
+        alice_setup_result_bytes = sign_durable_frame(
+            identity=trust_env["gw_id"],
+            kind="tool.setup.result",
+            team=TEAM,
+            body=build_tool_setup_result_body(
+                ToolSetupResultV1(
+                    setup_request_id="f9_alice_setup_res_1",
+                    status="completed",
+                    parent_task_id="task_f9_alice_1",
+                    tool_id="cli:github",
+                    kind="sign_in",
+                    owner="person",
+                    source="task_request",
+                    attempt=1,
+                    account_label="alice@example.com",
+                ),
+                delivery_ref=alice_ref,
+            ),
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": LEAD_AGENT_ID},
+            issued_at=now,
+        ).frame_bytes
+
+        for alice_payload in (
+            alice_form_bytes,
+            alice_setup_bytes,
+            alice_form_result_bytes,
+            alice_setup_result_bytes,
+        ):
+            assert ALICE_REF.encode("utf-8") not in alice_payload
 
         bob_form_bytes = sign_durable_frame(
             identity=trust_env["lead1_id"],
@@ -1575,8 +1807,36 @@ async def test_live_operator_f9_person_departure_deletes_credential_form_and_too
             authority=bob_auth,
         ).frame_bytes
 
+        bob_form_result_bytes = sign_durable_frame(
+            identity=trust_env["gw_id"],
+            kind="credential.form.result",
+            team=TEAM,
+            body=build_credential_form_result_body(
+                SecureCredentialCollectionResult(
+                    credential_request_id="f9_bob_form_res_1",
+                    status="credential_stored",
+                    credential_key="gh_bob",
+                    service_name="GitHub",
+                    parent_task_id="task_f9_bob_1",
+                ),
+                delivery_ref=bob_ref,
+            ),
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": LEAD_AGENT_ID},
+            issued_at=now,
+        ).frame_bytes
+
         setter = DeadLetterSetter(ts_live)
-        for idx, payload in enumerate((alice_form_bytes, alice_setup_bytes, bob_form_bytes), start=1):
+        for idx, payload in enumerate(
+            (
+                alice_form_bytes,
+                alice_setup_bytes,
+                alice_form_result_bytes,
+                alice_setup_result_bytes,
+                bob_form_bytes,
+                bob_form_result_bytes,
+            ),
+            start=1,
+        ):
             await setter.set_aside(
                 raw_bytes=payload,
                 reason="delivery_limit",
@@ -1587,14 +1847,6 @@ async def test_live_operator_f9_person_departure_deletes_credential_form_and_too
                 stored_at=now,
                 team=TEAM,
             )
-
-        team_services = TeamServices(
-            SimpleNamespace(open=_unused_session, renew=_unused_session, close=_unused_session),  # type: ignore[arg-type]
-            families=(person_data_ops.family(),),
-        )
-        svc_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, "team-services-1")
-        svc_sub = await ts_live.serve("svc.team", svc_receiver, team_services.handle)
-        stack.push_async_callback(svc_sub.unsubscribe)
 
         admin_auth = command_token(
             trust_env["gw_id"],
@@ -1616,8 +1868,9 @@ async def test_live_operator_f9_person_departure_deletes_credential_form_and_too
             timeout=10.0,
         )
         assert reply.body.outcome == "ok"
-        assert reply.body.dlq_copies_deleted == 2
-        assert reply.body.dlq_copies_kept == 1
+        assert reply.body.dlq_copies_deleted == 4
+        assert reply.body.dlq_copies_kept == 2
+        assert reply.body.blobs_deleted == 1
 
         raw_prefix = f"ua.v1.{TEAM}.team-services-1.dlq.raw."
         after_info = await admin_js.stream_info(dlq_stream)
@@ -1629,5 +1882,11 @@ async def test_live_operator_f9_person_departure_deletes_credential_form_and_too
                 continue
             if msg.subject.startswith(raw_prefix):
                 remaining_raw_bodies.append(bytes(msg.data))
-        assert remaining_raw_bodies == [bob_form_bytes]
-        assert gateway.errors.empty() and services.errors.empty()
+        assert remaining_raw_bodies == [bob_form_bytes, bob_form_result_bytes]
+
+        # Alice's template_variant blob is gone from live OBJ_UA1_BLOBS while Bob's still decodes cleanly.
+        with pytest.raises((BlobNotFound, BlobDeleted)):
+            await decode_template_variant_blob(gw_blob_store, alice_blob_ref)
+        assert await decode_template_variant_blob(gw_blob_store, bob_blob_ref) == bob_template
+
+        assert gateway.errors.empty() and lead.errors.empty() and services.errors.empty()

@@ -65,6 +65,14 @@ SECURE_RESULT_RETRY_MIN_SECONDS = 1.0
 SECURE_RESULT_RETRY_MAX_SECONDS = 30.0
 
 
+def is_permanent_wire_error(error: BaseException) -> bool:
+    """True when a protocol 1 result payload can never be encoded or signed (never transient)."""
+
+    return isinstance(error, (ValueError, TypeError)) or any(
+        cls.__name__ == "DurableOutboxError" for cls in type(error).__mro__
+    )
+
+
 class SendOutcome(StrEnum):
     """What one send of a result did (``event=gateway_secure_result_not_sent reason=...``)."""
 
@@ -189,10 +197,8 @@ class SecureResultPublisher:
                         session_key=session.session_key,
                     )
                 )
-        except (ValueError, TypeError):
-            raise
         except Exception as error:  # noqa: BLE001 - transient publish failure; the caller keeps the result and sends it again
-            if any(cls.__name__ == "DurableOutboxError" for cls in type(error).__mro__):
+            if is_permanent_wire_error(error):
                 raise
             self._log_not_sent(
                 SendOutcome.PUBLISH_FAILED, result, session, correlation_id, request_kind,
@@ -256,4 +262,5 @@ __all__ = [
     "SECURE_RESULT_RETRY_MIN_SECONDS",
     "SecureResultPublisher",
     "SendOutcome",
+    "is_permanent_wire_error",
 ]

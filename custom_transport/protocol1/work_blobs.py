@@ -518,27 +518,32 @@ def _reject_template_variant_secret_field(field: Mapping[str, Any], *, fallback_
 def _reject_template_variant_secret_values(template: Mapping[str, Any]) -> None:
     """Reject secret or non-explicitly-visible field values inside ``template_variant.template``."""
 
-    stack: list[Mapping[str, Any]] = [template]
+    stack: list[Any] = [template]
     while stack:
         current = stack.pop()
-        fields = current.get("fields")
-        if isinstance(fields, list):
-            for entry in fields:
-                if isinstance(entry, Mapping):
-                    _reject_template_variant_secret_field(entry)
-        elif isinstance(fields, Mapping):
-            for name, entry in fields.items():
-                if isinstance(entry, Mapping):
-                    _reject_template_variant_secret_field(entry, fallback_name=name)
-        for key, value in current.items():
-            if key == "fields":
-                continue
-            if isinstance(value, Mapping):
-                stack.append(value)
-            elif isinstance(value, list):
-                for item in value:
-                    if isinstance(item, Mapping):
-                        stack.append(item)
+        if isinstance(current, Mapping):
+            fields = current.get("fields")
+            if isinstance(fields, (list, tuple)):
+                for entry in fields:
+                    if isinstance(entry, Mapping):
+                        _reject_template_variant_secret_field(entry)
+                    elif isinstance(entry, (list, tuple)):
+                        stack.append(entry)
+            elif isinstance(fields, Mapping):
+                for name, entry in fields.items():
+                    if isinstance(entry, Mapping):
+                        _reject_template_variant_secret_field(entry, fallback_name=name)
+                    elif isinstance(entry, (list, tuple)):
+                        stack.append(entry)
+            for key, value in current.items():
+                if key == "fields":
+                    continue
+                if isinstance(value, (Mapping, list, tuple)):
+                    stack.append(value)
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append(item)
 
 
 async def encode_template_variant_blob(

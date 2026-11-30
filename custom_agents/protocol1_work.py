@@ -31,7 +31,7 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence, TypeVar, get_args
+from typing import Any, Awaitable, Callable, Coroutine, Mapping, Optional, Sequence, TypeVar, get_args
 
 from custom_messages.contracts.credentials_v1 import (
     CREDENTIAL_DELETION_FLOWS,
@@ -74,6 +74,7 @@ from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_messages.wire.models import (
     CredentialFieldKind,
+    CredentialFormRequestBodyAdapter,
     CredentialVisibleKind,
     PersonNotifyBodyReasonCode,
 )
@@ -1064,22 +1065,16 @@ def _build_credential_form_flow_object(request: SecureCredentialCollectionReques
     return flow_obj
 
 
-def build_credential_form_request_body(
+def _build_credential_form_request_base_body(
     *,
-    request: SecureCredentialCollectionRequest | SignupAutomationRequest,
+    collection: SecureCredentialCollectionRequest,
     root_task_id: str,
     delivery_ref: Optional[str] = None,
     task_id: Optional[str] = None,
-    template_variant_blob: Optional[Mapping[str, Any]] = None,
     require_delivery_ref: bool = True,
 ) -> dict[str, Any]:
-    """Build a schema-valid protocol 1 ``credential.form.request`` body (no chat fields or secrets)."""
+    """Build and validate all non-blob fields of a ``credential.form.request`` body."""
 
-    collection = (
-        signup_request_to_credential_collection_request(request)
-        if isinstance(request, SignupAutomationRequest)
-        else request
-    )
     form_id = str(collection.credential_request_id or "").strip()
     resolved_task_id = str(task_id or collection.parent_task_id or "").strip()
     resolved_root_task_id = str(root_task_id or "").strip()
@@ -1108,6 +1103,17 @@ def build_credential_form_request_body(
         if ref.base_template_id and ref.base_template_id.strip():
             ref_obj["base_template_id"] = ref.base_template_id.strip()
         body["template_reference"] = ref_obj
+    if collection.save_template_variant_on_approval:
+        body["save_template_variant_on_approval"] = True
+    return body
+
+
+def _attach_template_variant_to_body(
+    body: dict[str, Any],
+    *,
+    collection: SecureCredentialCollectionRequest,
+    template_variant_blob: Optional[Mapping[str, Any]],
+) -> dict[str, Any]:
     if collection.template_variant is not None:
         if template_variant_blob is None:
             raise ValueError(
@@ -1122,9 +1128,37 @@ def build_credential_form_request_body(
         if tv.augmentation_summary and tv.augmentation_summary.strip():
             tv_obj["augmentation_summary"] = tv.augmentation_summary.strip()[:_NOTE_TEXT_MAX]
         body["template_variant"] = tv_obj
-    if collection.save_template_variant_on_approval:
-        body["save_template_variant_on_approval"] = True
     return body
+
+
+def build_credential_form_request_body(
+    *,
+    request: SecureCredentialCollectionRequest | SignupAutomationRequest,
+    root_task_id: str,
+    delivery_ref: Optional[str] = None,
+    task_id: Optional[str] = None,
+    template_variant_blob: Optional[Mapping[str, Any]] = None,
+    require_delivery_ref: bool = True,
+) -> dict[str, Any]:
+    """Build a schema-valid protocol 1 ``credential.form.request`` body (no chat fields or secrets)."""
+
+    collection = (
+        signup_request_to_credential_collection_request(request)
+        if isinstance(request, SignupAutomationRequest)
+        else request
+    )
+    body = _build_credential_form_request_base_body(
+        collection=collection,
+        root_task_id=root_task_id,
+        delivery_ref=delivery_ref,
+        task_id=task_id,
+        require_delivery_ref=require_delivery_ref,
+    )
+    return _attach_template_variant_to_body(
+        body,
+        collection=collection,
+        template_variant_blob=template_variant_blob,
+    )
 
 
 def build_tool_setup_request_body(
@@ -2193,11 +2227,22 @@ class AgentProtocol1WorkBridge:
             explicit_root_task_id=root_task_id,
             kind="credential.form.request",
         )
+        # Resolve host identity and validate all non-blob fields before uploading any
+        # template_variant object to UA1_BLOBS so validation/identity errors never orphan blobs (F18 / FA-5).
+        identity = self._identity_provider()
         collection = (
             signup_request_to_credential_collection_request(request)
             if isinstance(request, SignupAutomationRequest)
             else request
         )
+        body = _build_credential_form_request_base_body(
+            collection=collection,
+            root_task_id=resolved_root,
+            delivery_ref=delivery_ref,
+            task_id=task_id,
+            require_delivery_ref=True,
+        )
+        CredentialFormRequestBodyAdapter.validate_python(body)
         template_variant_blob: Optional[dict[str, Any]] = None
         if collection.template_variant is not None:
             if self._blob_store is None:
@@ -2215,15 +2260,11 @@ class AgentProtocol1WorkBridge:
                 collection.template_variant.template,
                 owner=owner,
             )
-        body = build_credential_form_request_body(
-            request=collection,
-            root_task_id=resolved_root,
-            delivery_ref=delivery_ref,
-            task_id=task_id,
-            template_variant_blob=template_variant_blob,
-            require_delivery_ref=True,
-        )
-        identity = self._identity_provider()
+            _attach_template_variant_to_body(
+                body,
+                collection=collection,
+                template_variant_blob=template_variant_blob,
+            )
         audience = {
             "installation": identity.installation,
             "team": self.team_id,
@@ -2755,13 +2796,95 @@ def _unexpired_authority(
 
 ExpiredToolSetupHandler = Callable[[Any, ToolSetupResultV1, str], Awaitable[None]]
 _EXPIRED_TOOL_SETUP_HANDLER: Optional[ExpiredToolSetupHandler] = None
+_MISSING_RUNTIME_LOOP = object()
 
 
-def register_expired_tool_setup_handler(handler: ExpiredToolSetupHandler) -> None:
+def register_expired_tool_setup_handler(handler: Optional[ExpiredToolSetupHandler]) -> None:
     """Register the higher-layer setup-run handler invoked when an outbound ``tool.setup.request`` expires."""
 
     global _EXPIRED_TOOL_SETUP_HANDLER
     _EXPIRED_TOOL_SETUP_HANDLER = handler
+
+
+def _resolve_expired_tool_setup_handler() -> ExpiredToolSetupHandler:
+    """Return the setup-run expiry handler, lazily importing ``tool_setup_run_runtime`` if not yet registered (F7 / GEN-4)."""
+
+    global _EXPIRED_TOOL_SETUP_HANDLER
+    if _EXPIRED_TOOL_SETUP_HANDLER is None:
+        from custom_agents.tool_setup_run_runtime import _advance_expired_tool_setup_run
+
+        _EXPIRED_TOOL_SETUP_HANDLER = _advance_expired_tool_setup_run
+    return _EXPIRED_TOOL_SETUP_HANDLER
+
+
+async def _run_task_manager_op(
+    task_manager: Any,
+    fn: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Execute one ``TaskManager`` operation through ``operations_runtime`` (``BlockingIOLane``) when available (F7 / CON-2)."""
+
+    ops_runtime = getattr(task_manager, "operations_runtime", None)
+    run_op = getattr(ops_runtime, "run", None)
+    if callable(run_op):
+        return await run_op(fn, *args, **kwargs)
+    return fn(*args, **kwargs)
+
+
+async def _run_on_owner_agent_loop(
+    owner_agent: Any,
+    coro_factory: Callable[[], Coroutine[Any, Any, Any]],
+    *,
+    kind: str,
+    task_id: str,
+    request_id: str,
+    logger: logging.Logger,
+) -> Any:
+    """Run ``coro_factory`` on ``owner_agent._runtime_loop``; raise retryable ``RuntimeError`` when unavailable (F6, F7)."""
+
+    if owner_agent is None:
+        raise RuntimeError(
+            f"No live agent is available to handle expired {kind} "
+            f"(task_id={task_id}, request_id={request_id})."
+        )
+    raw_loop: Any = getattr(owner_agent, "_runtime_loop", _MISSING_RUNTIME_LOOP)
+    current_loop = asyncio.get_running_loop()
+    if raw_loop is _MISSING_RUNTIME_LOOP or raw_loop is current_loop:
+        return await coro_factory()
+    if raw_loop is None or raw_loop.is_closed() or not raw_loop.is_running():
+        logger.warning(
+            "Deferring expired %s recovery because the agent's event loop is not running. "
+            "event=agent_protocol1_outbox_expired_setup_loop_stopped kind=%s task_id=%s request_id=%s",
+            kind,
+            kind,
+            task_id,
+            request_id,
+        )
+        raise RuntimeError(
+            f"Agent event loop is not running for expired {kind} "
+            f"(task_id={task_id}, request_id={request_id})."
+        )
+    future: Any = asyncio.run_coroutine_threadsafe(coro_factory(), raw_loop)
+    try:
+        return await asyncio.wrap_future(future)
+    except asyncio.CancelledError:
+        current_task = asyncio.current_task()
+        if current_task is not None and current_task.cancelling():
+            future.cancel()
+            raise
+        logger.warning(
+            "Agent event loop cancelled expired %s recovery; will retry on backoff. "
+            "event=agent_protocol1_outbox_expired_loop_cancelled kind=%s task_id=%s request_id=%s",
+            kind,
+            kind,
+            task_id,
+            request_id,
+        )
+        raise RuntimeError(
+            f"Agent event loop cancelled expired {kind} recovery "
+            f"(task_id={task_id}, request_id={request_id})."
+        ) from None
 
 
 async def _fail_expired_tool_setup_run_piece(
@@ -2772,9 +2895,9 @@ async def _fail_expired_tool_setup_run_piece(
     setup_request_id: str,
     logger: logging.Logger,
 ) -> None:
-    """Fail any waiting ``ToolSetupRunV1`` piece whose outbound ``tool.setup.request`` expired unsent (C06)."""
+    """Fail any waiting ``ToolSetupRunV1`` piece whose outbound ``tool.setup.request`` expired unsent (C06, F7)."""
 
-    if owner_agent is None or not task_id or not setup_request_id:
+    if not task_id or not setup_request_id:
         return
     setup = body.get("setup")
     if not isinstance(setup, Mapping):
@@ -2784,49 +2907,147 @@ async def _fail_expired_tool_setup_run_piece(
     owner = str(setup.get("owner") or "").strip()
     if not tool_id or not kind or not owner:
         return
-    handler = _EXPIRED_TOOL_SETUP_HANDLER
-    if handler is None:
-        return
+    handler = _resolve_expired_tool_setup_handler()
+    expired_result = ToolSetupResultV1(
+        setup_request_id=setup_request_id,
+        status=TOOL_SETUP_UNAVAILABLE,
+        parent_task_id=task_id,
+        tool_id=tool_id,
+        kind=kind,
+        owner=owner,
+        source=TOOL_SETUP_SOURCE_TASK,
+        attempt=1,
+        needs_administrator=False,
+        reason_code="delivery_expired",
+        message="The tool setup request expired before reaching the gateway.",
+        step_id=_optional_str(setup, "step_id"),
+    )
+
+    async def _advance_setup_run() -> None:
+        await handler(owner_agent, expired_result, task_id)
+
     try:
-        expired_result = ToolSetupResultV1(
-            setup_request_id=setup_request_id,
-            status=TOOL_SETUP_UNAVAILABLE,
-            parent_task_id=task_id,
-            tool_id=tool_id,
-            kind=kind,
-            owner=owner,
-            source=TOOL_SETUP_SOURCE_TASK,
-            attempt=1,
-            needs_administrator=False,
-            reason_code="delivery_expired",
-            message="The tool setup request expired before reaching the gateway.",
-            step_id=_optional_str(setup, "step_id"),
+        await _run_on_owner_agent_loop(
+            owner_agent,
+            _advance_setup_run,
+            kind="tool.setup.request",
+            task_id=task_id,
+            request_id=setup_request_id,
+            logger=logger,
         )
-
-        async def _advance_setup_run() -> None:
-            await handler(owner_agent, expired_result, task_id)
-
-        agent_loop = getattr(owner_agent, "_runtime_loop", None)
-        current_loop = asyncio.get_running_loop()
-        if agent_loop is None or agent_loop is current_loop:
-            await _advance_setup_run()
-        elif agent_loop.is_closed() or not agent_loop.is_running():
-            logger.warning(
-                "Skipped advancing ToolSetupRunV1 after expired tool.setup.request because the agent's event loop is not running. "
-                "event=agent_protocol1_outbox_expired_setup_loop_stopped task_id=%s setup_request_id=%s",
-                task_id,
-                setup_request_id,
-            )
-        else:
-            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_advance_setup_run(), agent_loop))
-    except Exception:  # noqa: BLE001 - best-effort setup run recovery on outbox expiry
+    except Exception:
         logger.warning(
-            "Could not advance ToolSetupRunV1 after expired tool.setup.request outbox entry. "
+            "Could not advance ToolSetupRunV1 after expired tool.setup.request outbox entry; will retry. "
             "event=agent_protocol1_outbox_expired_setup_update_failed task_id=%s setup_request_id=%s",
             task_id,
             setup_request_id,
             exc_info=True,
         )
+        raise
+
+
+def _internal_flow_for_wire_credential_form(flow: Any) -> str:
+    raw = str(flow.get("type") or "").strip().lower() if isinstance(flow, Mapping) else ""
+    if raw == "delete":
+        return "credential_deletion"
+    if raw == "manual_signup":
+        return "manual_signup"
+    return "credential_collection"
+
+
+async def _fail_expired_credential_form_request(
+    owner_agent: Any,
+    *,
+    entry: DurableOutboxEntry,
+    body: Mapping[str, Any],
+    task_id: str,
+    form_id: str,
+    source_agent_id: Optional[str],
+    logger: logging.Logger,
+) -> None:
+    """Admit or apply a synthetic ``credential_unavailable`` outcome when ``credential.form.request`` expires unsent (F6 / FA-1)."""
+
+    if not task_id or not form_id:
+        return
+    flow = body.get("flow")
+    service_name = str(flow.get("service_name") or "").strip() if isinstance(flow, Mapping) else ""
+    credential_key = str(flow.get("credential_key") or "").strip() if isinstance(flow, Mapping) else ""
+    display_name = _optional_str(flow, "display_name") if isinstance(flow, Mapping) else None
+    internal_flow = _internal_flow_for_wire_credential_form(flow)
+    continue_task = bool(body.get("continue_task", False))
+    expired_message = "The credential form request expired before reaching the gateway."
+    expired_result = SecureCredentialCollectionResult(
+        credential_request_id=form_id,
+        status="credential_unavailable",
+        credential_key=credential_key or "unknown",
+        service_name=service_name or "credential service",
+        display_name=display_name,
+        parent_task_id=task_id,
+        message=expired_message,
+        error=expired_message,
+        metadata={"flow": internal_flow, "reason_code": "delivery_expired"},
+        continue_task=continue_task,
+    )
+    target_agent_id = str(getattr(owner_agent, "id", "") or source_agent_id or "").strip()
+    synthetic_id = f"outbox_expired:{entry.message_id}"
+    synthetic_envelope = MessageEnvelope(
+        msg_header=MessageHeader(
+            message_id=synthetic_id,
+            from_agent_id="gateway",
+            to_routing_path=target_agent_id,
+            idempotency_key=synthetic_id,
+        ),
+        msg_meta=MessageMeta(
+            from_agent_name="gateway",
+            requester_type=RequesterType.USER_REQUESTER,
+            is_response_requested=False,
+        ),
+        msg_content=expired_result,
+    )
+
+    async def _deliver_expired_credential_result() -> None:
+        deferred_inbox = getattr(owner_agent, "deferred_inbox", None)
+        admit = getattr(deferred_inbox, "admit", None)
+        if callable(admit):
+            await admit(synthetic_envelope)
+            if hasattr(owner_agent, "_pending_work_requested") and hasattr(owner_agent, "_should_exit"):
+                from custom_agents.pending_work_runtime import schedule_pending_work
+
+                schedule_pending_work(owner_agent)
+            return
+        handle_result = getattr(owner_agent, "_handle_secure_credential_collection_result", None)
+        if callable(handle_result):
+            await handle_result(
+                credential_result=expired_result,
+                incoming_msg_header=synthetic_envelope.msg_header,
+                incoming_msg_meta=synthetic_envelope.msg_meta,
+            )
+            return
+        logger.warning(
+            "Skipped applying synthetic credential_unavailable outcome because the owner agent exposes neither deferred_inbox nor _handle_secure_credential_collection_result. "
+            "event=agent_protocol1_outbox_expired_credential_handler_missing task_id=%s form_id=%s",
+            task_id,
+            form_id,
+        )
+
+    try:
+        await _run_on_owner_agent_loop(
+            owner_agent,
+            _deliver_expired_credential_result,
+            kind="credential.form.request",
+            task_id=task_id,
+            request_id=form_id,
+            logger=logger,
+        )
+    except Exception:
+        logger.warning(
+            "Could not apply expired credential.form.request failure outcome on agent loop; will retry. "
+            "event=agent_protocol1_outbox_expired_credential_update_failed task_id=%s form_id=%s",
+            task_id,
+            form_id,
+            exc_info=True,
+        )
+        raise
 
 
 _EXPIRED_AGENT_OUTBOX_KINDS = frozenset(
@@ -2883,16 +3104,39 @@ async def handle_agent_outbox_expired(
             reply_edge = parts[6]
 
     owner_agent = agent_lookup(source_agent_id)
+    if entry.kind == "tool.setup.request":
+        await _fail_expired_tool_setup_run_piece(
+            owner_agent,
+            body=body,
+            task_id=task_id,
+            setup_request_id=setup_request_id,
+            logger=logger,
+        )
+    elif entry.kind == "credential.form.request":
+        await _fail_expired_credential_form_request(
+            owner_agent,
+            entry=entry,
+            body=body,
+            task_id=task_id,
+            form_id=form_id,
+            source_agent_id=source_agent_id,
+            logger=logger,
+        )
+
     task_manager = getattr(owner_agent, "task_manager", None) if owner_agent is not None else None
     if task_manager is not None and task_id:
-        try:
+        async def _update_local_task_state() -> None:
             note = (
                 f"Protocol 1 {entry.kind} (message_id={entry.message_id}) expired before reaching the gateway."
             )
             if entry.kind == "task.question" and question_id:
-                pending_q = task_manager.get_latest_pending_task_query(task_id)
+                pending_q = await _run_task_manager_op(
+                    task_manager, task_manager.get_latest_pending_task_query, task_id
+                )
                 if pending_q is not None and pending_q.task_query_id == question_id:
-                    task_manager.add_task_query(
+                    await _run_task_manager_op(
+                        task_manager,
+                        task_manager.add_task_query,
                         task_id,
                         TaskQuery(
                             task_query_id=question_id,
@@ -2901,7 +3145,7 @@ async def handle_agent_outbox_expired(
                             message="This question could not be delivered before it expired.",
                         ),
                     )
-            if task_manager.get_task_info(task_id) is not None:
+            if await _run_task_manager_op(task_manager, task_manager.get_task_info, task_id) is not None:
                 details: dict[str, Any] = {
                     "event": "agent_protocol1_outbox_expired",
                     "kind": entry.kind,
@@ -2911,7 +3155,24 @@ async def handle_agent_outbox_expired(
                     details["form_id"] = form_id
                 if setup_request_id:
                     details["setup_request_id"] = setup_request_id
-                task_manager.log_agent_note(task_id, note, details=details)
+                await _run_task_manager_op(
+                    task_manager, task_manager.log_agent_note, task_id, note, details=details
+                )
+
+        try:
+            raw_loop: Any = getattr(owner_agent, "_runtime_loop", _MISSING_RUNTIME_LOOP)
+            current_loop = asyncio.get_running_loop()
+            if raw_loop is _MISSING_RUNTIME_LOOP or raw_loop is None or raw_loop is current_loop:
+                await _update_local_task_state()
+            elif not raw_loop.is_closed() and raw_loop.is_running():
+                await _run_on_owner_agent_loop(
+                    owner_agent,
+                    _update_local_task_state,
+                    kind=entry.kind,
+                    task_id=task_id,
+                    request_id=entry.message_id,
+                    logger=logger,
+                )
         except Exception:  # noqa: BLE001 - best-effort local task state update
             logger.debug(
                 "Could not update local task state for expired protocol 1 outbox entry. "
@@ -2920,15 +3181,6 @@ async def handle_agent_outbox_expired(
                 entry.message_id,
                 exc_info=True,
             )
-
-    if entry.kind == "tool.setup.request":
-        await _fail_expired_tool_setup_run_piece(
-            owner_agent,
-            body=body,
-            task_id=task_id,
-            setup_request_id=setup_request_id,
-            logger=logger,
-        )
 
     recipient = body.get("recipient")
     raw_dref = body.get("delivery_ref")
@@ -3656,6 +3908,7 @@ def build_agent_protocol1_work_bridge(
                 candidate = getattr(item, "agent", None)
                 if getattr(candidate, "is_team_lead", False):
                     return candidate
+            return None
         return agent
 
     async def _on_expired(entry: DurableOutboxEntry) -> None:

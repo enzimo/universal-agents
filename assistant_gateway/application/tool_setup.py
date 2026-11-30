@@ -89,7 +89,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Protocol
@@ -131,6 +131,7 @@ from assistant_gateway.application.secure_results import (
     SECURE_RESULT_RETRY_MIN_SECONDS,
     SecureResultPublisher,
     SendOutcome,
+    is_permanent_wire_error,
 )
 from assistant_gateway.application.transient_presentation import (
     TOOL_SETUP_ACTION_KIND,
@@ -1154,13 +1155,10 @@ class GatewayToolSetups:
         the form's bearer, and the record keeps this result.
         """
 
-        if attempt is None:
-            attempt = sum(
-                1
-                for item in self._setups.list_tool_setups(parent_task_id=record.parent_task_id, tool_id=record.tool_id)
-                if item.kind == record.kind
-            )
         resolved_step_id = (record.step_id or step_id or "").strip() or None
+        if attempt is None:
+            earlier = self._setups.list_tool_setups(parent_task_id=record.parent_task_id, tool_id=record.tool_id)
+            attempt = self._attempt_count_for(earlier, kind=record.kind, step_id=resolved_step_id)
         return ToolSetupResultV1(
             setup_request_id=record.setup_request_id,
             status=ending.status,
@@ -1228,6 +1226,33 @@ class GatewayToolSetups:
             source,
         )
 
+    @staticmethod
+    def _attempt_count_for(
+        earlier: Sequence[ToolSetupRecord],
+        *,
+        kind: str,
+        step_id: str | None = None,
+    ) -> int:
+        """Count prior attempts for a setup kind (per ``step_id`` for ``external_step``), clamped to ``0..3`` (F8)."""
+
+        if kind == TOOL_SETUP_EXTERNAL_STEP:
+            normalized_step = (step_id or "").strip()
+            if normalized_step:
+                count = sum(
+                    1
+                    for record in earlier
+                    if record.kind == kind and (record.step_id or "").strip() == normalized_step
+                )
+            else:
+                count = sum(
+                    1
+                    for record in earlier
+                    if record.kind == kind and not (record.step_id or "").strip()
+                )
+        else:
+            count = sum(1 for record in earlier if record.kind == kind)
+        return min(count, TOOL_SETUP_OFFER_LIMIT)
+
     async def _refuse(
         self,
         request: ToolSetupRequestV1,
@@ -1258,7 +1283,7 @@ class GatewayToolSetups:
             tool_id=request.tool_id,
             kind=request.kind,
             owner=request.owner,
-            attempt=sum(1 for record in earlier if record.kind == request.kind),
+            attempt=self._attempt_count_for(earlier, kind=request.kind, step_id=request.step_id),
             needs_administrator=refused.needs_administrator,
             reason_code=refused.reason_code,
             message=refused.message,
@@ -1445,7 +1470,13 @@ class GatewayToolSetups:
         if session is None:
             self._mark_unsendable(record, UNSENDABLE_SESSION_MISSING)
             return None
-        outcome = await self._publish(result, session, record.correlation_id, record.conversation_id)
+        try:
+            outcome = await self._publish(result, session, record.correlation_id, record.conversation_id)
+        except Exception as error:
+            if is_permanent_wire_error(error):
+                self._mark_unsendable(record, UNSENDABLE_UNREADABLE)
+                return None
+            raise
         if outcome is SendOutcome.SENT and not self._setups.mark_tool_setup_result(
             record.setup_request_id, state=TOOL_SETUP_RESULT_SENT
         ):
