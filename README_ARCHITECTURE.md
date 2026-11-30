@@ -4972,7 +4972,27 @@ the person's current roles decide what the press may do.
 
 Every web chat route, chat command and Settings view names its signed-in route
 with `GatewayRouteContextV1` (`assistant_gateway/application/route_context.py`);
-`SignedInPerson` turns that route into the person it acts for. People's
+`SignedInPerson` turns that route into the person it acts for.
+
+Hosted chat adapters running in the external adapter host (`execution: adapter_host`)
+are strictly bound to the exact channel names registered under their operator-owned
+allowlist and can never claim or impersonate reserved local or gateway-internal
+channels (`cli`, `local`, `website`, `web_chat`, matched case-insensitively and
+whitespace-stripped; `assistant_gateway/adapter_host/channels.py`). Those
+reserved channels are refused fail-closed when building policy or host specs
+(`adapter_host/composition.py`, `adapter_host/runtime.py`,
+`adapter_host/remote_host.py`), at registration (`AdapterHostApplicationService.register`,
+HTTP 403 `reserved_channel_not_allowed`), before capability checks, duplicate
+lookup, or inbox admission on every inbound message and command
+(`AdapterHostApplicationService.accept_request`, HTTP 403 `channel_not_allowed`),
+on crash-recovery replay (`_process_record`) and outbound queueing
+(`enqueue_event`), and again inside `GatewayAdapterRequestHandler.handle_inbound`
+and `handle_command` (`adapter_host/gateway_application.py`). For `interactive.raw`
+commands, `GatewayAdapterRequestHandler` also rejects any `current_session_key`
+that targets a reserved local channel prefix or does not match the active session
+of the adapter's exact `(channel_name, external_user_id, chat_id, thread_id)` route,
+preventing a hosted adapter from impersonating the local `cli` console owner or
+acting on another channel's session. People's
 controls for MCP connections and hosted servers
 (`assistant_gateway/mcp_controls.py`) and for installed-procedure proposals
 (`assistant_gateway/installed_procedures.py`, listed, added or rejected in

@@ -6,6 +6,9 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+from assistant_gateway.adapter_host.channels import (
+    validate_hosted_adapter_channel_name,
+)
 from assistant_gateway.adapter_host.gateway_application import (
     GatewayAdapterRequestHandler,
     gateway_delivery_to_wire,
@@ -67,6 +70,7 @@ def build_adapter_host_policy(
             or configured.execution != INTERACTIVE_APP_EXECUTION_ADAPTER_HOST
         ):
             continue
+        channel_name = validate_hosted_adapter_channel_name(descriptor.channel_name)
         validated = descriptor.validate_configuration(configured.settings)
         adapter_instance_id = config.interactive_apps.resolved_adapter_instance_id(
             descriptor.plugin_id, config.instance_name
@@ -77,7 +81,7 @@ def build_adapter_host_policy(
             allowed_host_ids=frozenset(settings.allowed_host_ids),
             configuration_digest=canonical_configuration_digest(validated),
             plugin_api_version=descriptor.plugin_api_version,
-            channel_names=frozenset({descriptor.channel_name}),
+            channel_names=frozenset({channel_name}),
             capabilities=frozenset(
                 AdapterCapabilityV1(capability.value)
                 for capability in descriptor.capabilities
@@ -88,7 +92,7 @@ def build_adapter_host_policy(
             ExternalAdapterRoute(
                 plugin_id=descriptor.plugin_id,
                 adapter_instance_id=adapter_instance_id,
-                channel_name=descriptor.channel_name,
+                channel_name=channel_name,
             )
         )
     if settings.enabled and not plugins:
