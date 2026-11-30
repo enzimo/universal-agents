@@ -9,7 +9,7 @@ PROTOCOL = '1.0-pre'
 # The digest of the contract these files were generated from, which a host compares with a
 # peer's while the label is a pre-release (README, "Versions"). Generated files are not
 # contract sources, so naming it here does not change it.
-CONTRACT_SHA256 = '42944c3e917a4d6c06ff7e2a3e8fd0fd9fccf95cbf827ca4f11a376e997cc253'
+CONTRACT_SHA256 = 'c07e62a385d2f98bddb1d82cdaa49c613456108c88480040c34239573daf5038'
 SIGNING_DOMAIN = 'universal-agents/message-frame/v1'
 STATE_SIGNING_DOMAIN = 'universal-agents/state-record/v1'
 AUTHORITY_TOKEN_DOMAIN = 'universal-agents/authority-token/v1'
@@ -391,7 +391,7 @@ KINDS: dict[str, KindSpec] = {
         ledger='form_wait_closed',
         wakes_model='next_turn',
         rendering='summary',
-        body_shape={'properties': {'form_id': None, 'task_id': None, 'status': None, 'continue_task': None, 'credential_key': None, 'service_name': None, 'display_name': None, 'broker_session_id': None, 'flow': None, 'message': None, 'error': None, 'credential': {'properties': {'fields': {'items': {'one_of': 'visibility', 'variants': {'metadata_visible': {'properties': {'name': None, 'kind': None, 'visibility': None, 'value_source': None, 'value': None}}, 'secret': {'properties': {'name': None, 'kind': None, 'visibility': None, 'value_source': None}}}}}, 'purpose': None, 'expires_at': None}}}},
+        body_shape={'properties': {'form_id': None, 'task_id': None, 'delivery_ref': None, 'status': None, 'continue_task': None, 'credential_key': None, 'service_name': None, 'display_name': None, 'broker_session_id': None, 'flow': None, 'message': None, 'error': None, 'credential': {'properties': {'fields': {'items': {'one_of': 'visibility', 'variants': {'metadata_visible': {'properties': {'name': None, 'kind': None, 'visibility': None, 'value_source': None, 'value': None}}, 'secret': {'properties': {'name': None, 'kind': None, 'visibility': None, 'value_source': None}}}}}, 'purpose': None, 'expires_at': None}}}},
         reply_shape=None,
         verification='standard',
     ),
@@ -3784,7 +3784,7 @@ KINDS: dict[str, KindSpec] = {
         ledger='setup_wait_closed',
         wakes_model='always',
         rendering='summary',
-        body_shape={'properties': {'setup_request_id': None, 'task_id': None, 'status': None, 'tool_id': None, 'setup': {'one_of': 'type', 'variants': {'sign_in': {'properties': {'type': None, 'owner': None}}, 'account_link': {'properties': {'type': None, 'owner': None}}, 'team_sign_in_app': {'properties': {'type': None, 'owner': None}}, 'external_step': {'properties': {'type': None, 'owner': None, 'step_id': None}}}}, 'source': None, 'attempt': None, 'account_label': None, 'needs_administrator': None, 'reason_code': None, 'message': None, 'link_id': None, 'broker_session_id': None}},
+        body_shape={'properties': {'setup_request_id': None, 'task_id': None, 'delivery_ref': None, 'status': None, 'tool_id': None, 'setup': {'one_of': 'type', 'variants': {'sign_in': {'properties': {'type': None, 'owner': None}}, 'account_link': {'properties': {'type': None, 'owner': None}}, 'team_sign_in_app': {'properties': {'type': None, 'owner': None}}, 'external_step': {'properties': {'type': None, 'owner': None, 'step_id': None}}}}, 'source': None, 'attempt': None, 'account_label': None, 'needs_administrator': None, 'reason_code': None, 'message': None, 'link_id': None, 'broker_session_id': None}},
         reply_shape=None,
         verification='standard',
     ),

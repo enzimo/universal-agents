@@ -1409,6 +1409,7 @@ class AgentProtocol1WorkBridge:
         replay_ledger: Protocol1ReplayLedger,
         identity_provider: Callable[[], HostIdentity],
         on_task_request: TaskRequestAdmissionHandler,
+        agent_role: Optional[str] = None,
         on_task_answer: Optional[TaskAnswerAdmissionHandler] = None,
         validate_task_answer: Optional[TaskAnswerAuthorizer] = None,
         on_credential_form_result: Optional[CredentialFormResultAdmissionHandler] = None,
@@ -1433,6 +1434,7 @@ class AgentProtocol1WorkBridge:
     ) -> None:
         self.team_id = team_id
         self.agent_id = agent_id
+        self._agent_role = agent_role
         self._outbox = outbox
         self._replay_ledger = replay_ledger
         self._identity_provider = identity_provider
@@ -1759,8 +1761,16 @@ class AgentProtocol1WorkBridge:
                 verified.frame.issuer.agent or "-",
             )
             raise DeliveryRefused("not_holder", task_id=task_id or None)
-        if self._on_credential_form_result is None:
-            raise DeliveryRefused("task_unknown", task_id=task_id or None)
+        if self._agent_role == "worker" or self._on_credential_form_result is None:
+            self._logger.warning(
+                "Agent refused credential.form.result because this agent is not a team lead holder (F9). "
+                "event=agent_credential_form_result_not_lead agent_id=%s agent_role=%s task_id=%s message_id=%s",
+                self.agent_id,
+                self._agent_role or "-",
+                task_id or "-",
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=task_id or None)
         try:
             decoded = decode_credential_form_result_envelope(
                 verified,
@@ -1805,8 +1815,16 @@ class AgentProtocol1WorkBridge:
                 verified.frame.issuer.agent or "-",
             )
             raise DeliveryRefused("not_holder", task_id=task_id or None)
-        if self._on_tool_setup_result is None:
-            raise DeliveryRefused("task_unknown", task_id=task_id or None)
+        if self._agent_role == "worker" or self._on_tool_setup_result is None:
+            self._logger.warning(
+                "Agent refused tool.setup.result because this agent is not a team lead holder (F9). "
+                "event=agent_tool_setup_result_not_lead agent_id=%s agent_role=%s task_id=%s message_id=%s",
+                self.agent_id,
+                self._agent_role or "-",
+                task_id or "-",
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=task_id or None)
         try:
             decoded = decode_tool_setup_result_envelope(
                 verified,
@@ -2315,7 +2333,14 @@ class AgentProtocol1WorkBridge:
         control_qc, inbox_qc = _split_agent_consumers(
             agent_consumers(transport, self.team_id, target_agent_id, partition_count)
         )
-        receiver = Receiver(installation, self.team_id, "agent", target_agent_id, runtime_id)
+        receiver = Receiver(
+            installation,
+            self.team_id,
+            "agent",
+            target_agent_id,
+            runtime_id,
+            agent_role=self._agent_role,
+        )
         taken_over_from = target_agent_id if taken_over else None
         pair_replay_ledger = self._replay_ledger_for_target(
             target_agent_id=target_agent_id,
@@ -2982,6 +3007,7 @@ def create_agent_protocol1_work_bridge(
     owner_scope: str,
     identity_provider: Callable[[], HostIdentity],
     on_task_request: TaskRequestAdmissionHandler,
+    agent_role: Optional[str] = None,
     on_task_answer: Optional[TaskAnswerAdmissionHandler] = None,
     validate_task_answer: Optional[TaskAnswerAuthorizer] = None,
     on_credential_form_result: Optional[CredentialFormResultAdmissionHandler] = None,
@@ -3041,6 +3067,7 @@ def create_agent_protocol1_work_bridge(
         replay_ledger=replay_ledger,
         identity_provider=identity_provider,
         on_task_request=on_task_request,
+        agent_role=agent_role,
         on_task_answer=on_task_answer,
         validate_task_answer=validate_task_answer,
         on_credential_form_result=on_credential_form_result,
@@ -3649,6 +3676,7 @@ def build_agent_protocol1_work_bridge(
         if shared_host_outbox is not None:
             outbox_holder.append(shared_host_outbox)
 
+    is_lead = bool(getattr(agent, "is_team_lead", False))
     bridge = create_agent_protocol1_work_bridge(
         team_id=team_id,
         agent_id=agent_id,
@@ -3658,10 +3686,11 @@ def build_agent_protocol1_work_bridge(
         owner_scope=outbox_scope,
         identity_provider=_identity_provider,
         on_task_request=_admit_request,
+        agent_role="lead" if is_lead else "worker",
         on_task_answer=_admit_answer,
         validate_task_answer=_validate_task_answer,
-        on_credential_form_result=_admit_credential_form_result,
-        on_tool_setup_result=_admit_tool_setup_result,
+        on_credential_form_result=_admit_credential_form_result if is_lead else None,
+        on_tool_setup_result=_admit_tool_setup_result if is_lead else None,
         inbox_ready=inbox_ready,
         person_resolver=_person_resolver,
         gone_agent_ids=gone_agent_ids,

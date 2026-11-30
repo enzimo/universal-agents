@@ -24,6 +24,7 @@
   "body": {
     "form_id": "form_1",
     "task_id": "task_root_1",
+    "delivery_ref": "dr_Wm9vbVJvb21XZWJDaGF0",
     "status": "credential_stored",
     "continue_task": true,
     "credential_key": "example_analytics.api_key",
@@ -52,6 +53,6 @@
       "purpose": "Read last quarter's usage figures."
     }
   },
-  "body_digest": "OSOrMmnfarzUV09IHuJ2k4F02ngJ-WPh5tmTL2wWOa0",
-  "signature": "z_3Z7-5KVIKYo1sCBuRsRrilgdGquU2dEHqq3KwFAhVm7veteZM6AWt9lFeonCWItXTd5EiinHMVFnq2brUCDw"
+  "body_digest": "W8NDL3R3GNKrXVN_nY0g-c3lf_WIllyHvPbl0Um5-Xw",
+  "signature": "y7ln2_VEDC5-GHiedQPN9G3rgMxzo-ZXmg_0JwfE9yIy1tnif3TJpE-o2eYCBuEkVCa0JVRHlLVE8l8MZCnaBg"
 }

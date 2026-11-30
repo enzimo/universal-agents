@@ -903,57 +903,61 @@ def _remove_stage2_obsolete_deferred_messages(
     with connect() as conn:
         if not _table_exists(conn, dialect, "agent_deferred_messages"):
             return []
-        rows = conn.execute(
-            f"SELECT owner_agent_id, messages_json FROM agent_deferred_messages "
-            f"WHERE (team_id = {p} OR team_id IS NULL)",
-            (team_id,),
-        ).fetchall()
-        updated_any = False
-        for row in rows:
-            owner_agent_id, raw_messages = _row_values(row)
-            if not raw_messages or (
-                '"signup_request_id"' not in raw_messages
-                and '"SignupAutomationResult"' not in raw_messages
-            ):
-                continue
-            parsed = json.loads(raw_messages)
-            if not isinstance(parsed, list):
-                continue
-            kept: list[Any] = []
-            row_changed = False
-            for idx, item in enumerate(parsed):
-                if _deferred_item_obsolete_class(item) == "SignupAutomationResult":
-                    msg_id = str((item.get("msg_header") or {}).get("message_id") or f"idx:{idx}")
-                    counts.deferred_messages_removed += 1
-                    issues.append(
-                        GatewayWorkUpgradeIssue(
-                            category="deferred_message_removed",
-                            table="agent_deferred_messages",
-                            record_id=f"{owner_agent_id}:{msg_id}",
-                            reason="obsolete_wrapper_SignupAutomationResult",
-                            detail="Removed retired SignupAutomationResult deferred wrapper entry.",
-                        )
-                    )
-                    LOGGER.warning(
-                        "Removed retired SignupAutomationResult deferred message during stage-2 upgrade. "
-                        "event=gateway_work_upgrade_deferred_removed owner_agent_id=%s message_id=%s class=%s",
-                        owner_agent_id,
-                        msg_id,
-                        "SignupAutomationResult",
-                    )
-                    row_changed = True
+        if dialect == SQLITE:
+            conn.execute("BEGIN IMMEDIATE")
+        lock_clause = " ORDER BY owner_agent_id FOR UPDATE" if dialect == POSTGRES else ""
+        try:
+            rows = conn.execute(
+                f"SELECT owner_agent_id, messages_json FROM agent_deferred_messages "
+                f"WHERE (team_id = {p} OR team_id IS NULL){lock_clause}",
+                (team_id,),
+            ).fetchall()
+            for row in rows:
+                owner_agent_id, raw_messages = _row_values(row)
+                if not raw_messages or (
+                    '"signup_request_id"' not in raw_messages
+                    and '"SignupAutomationResult"' not in raw_messages
+                ):
                     continue
-                kept.append(item)
-            if row_changed:
-                conn.execute(
-                    f"UPDATE agent_deferred_messages SET messages_json = {p} WHERE owner_agent_id = {p}",
-                    (canonical_json(kept), owner_agent_id),
-                )
-                updated_any = True
-        if issues:
-            persist_issues(issues)
-        if updated_any:
+                parsed = json.loads(raw_messages)
+                if not isinstance(parsed, list):
+                    continue
+                kept: list[Any] = []
+                row_changed = False
+                for idx, item in enumerate(parsed):
+                    if _deferred_item_obsolete_class(item) == "SignupAutomationResult":
+                        msg_id = str((item.get("msg_header") or {}).get("message_id") or f"idx:{idx}")
+                        counts.deferred_messages_removed += 1
+                        issues.append(
+                            GatewayWorkUpgradeIssue(
+                                category="deferred_message_removed",
+                                table="agent_deferred_messages",
+                                record_id=f"{owner_agent_id}:{msg_id}",
+                                reason="obsolete_wrapper_SignupAutomationResult",
+                                detail="Removed retired SignupAutomationResult deferred wrapper entry.",
+                            )
+                        )
+                        LOGGER.warning(
+                            "Removed retired SignupAutomationResult deferred message during stage-2 upgrade. "
+                            "event=gateway_work_upgrade_deferred_removed owner_agent_id=%s message_id=%s class=%s",
+                            owner_agent_id,
+                            msg_id,
+                            "SignupAutomationResult",
+                        )
+                        row_changed = True
+                        continue
+                    kept.append(item)
+                if row_changed:
+                    conn.execute(
+                        f"UPDATE agent_deferred_messages SET messages_json = {p} WHERE owner_agent_id = {p}",
+                        (canonical_json(kept), owner_agent_id),
+                    )
+            if issues:
+                persist_issues(issues)
             conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
     return issues
 
 

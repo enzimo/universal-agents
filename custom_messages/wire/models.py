@@ -560,10 +560,10 @@ class AccessTarget(WireModel):
     id: Annotated[str, StringConstraints(min_length=1, max_length=400)]
 
 
-CredentialFieldKind = Literal['username', 'email', 'login', 'account_id', 'service_label', 'custom', 'password', 'token', 'api_key', 'secret', 'totp', 'credential_file']
+CredentialFieldKind = Literal['username', 'email', 'login', 'account_id', 'service_label', 'public_key', 'custom', 'password', 'token', 'api_key', 'secret', 'totp', 'credential_file']
 
 
-CredentialVisibleKind = Literal['username', 'email', 'login', 'account_id', 'service_label', 'custom']
+CredentialVisibleKind = Literal['username', 'email', 'login', 'account_id', 'service_label', 'public_key', 'custom']
 
 
 BrokerSessionId = Annotated[str, StringConstraints(pattern='^[A-Za-z0-9_-]{16,128}$')]
@@ -1588,6 +1588,7 @@ class CredentialFormResultBody(WireModel):
 
     form_id: RecordId
     task_id: RecordId
+    delivery_ref: Union[DeliveryRef, MISSING] = Field(default=MISSING)
     status: Literal['signup_completed', 'manual_signup_required', 'manual_signup_collected', 'signup_failed', 'credential_stored', 'credential_deleted', 'credential_unavailable', 'credential_declined']
     continue_task: bool
     credential_key: CredentialKey
@@ -8953,6 +8954,7 @@ class ToolSetupResultBody(WireModel):
 
     setup_request_id: RecordId
     task_id: RecordId
+    delivery_ref: Union[DeliveryRef, MISSING] = Field(default=MISSING)
     status: Literal['completed', 'declined', 'expired', 'unavailable']
     tool_id: ToolId
     setup: Annotated[Union[ToolSetupResultBodySetupSignIn, ToolSetupResultBodySetupAccountLink, ToolSetupResultBodySetupTeamSignInApp, ToolSetupResultBodySetupExternalStep], Field(discriminator='type')]

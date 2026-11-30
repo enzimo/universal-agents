@@ -458,20 +458,30 @@ def is_legacy_delegate_credential_refusal(
     subject is refused; only a refusal emitted by ``refuse_credential_request_from_delegate``
     (``requester_type=AGENT_REQUESTER``, non-empty non-gateway ``from_agent_id``,
     ``status="credential_unavailable"``, ``error=DELEGATE_CREDENTIAL_REQUEST_REFUSAL``,
-    ``continue_task=True``) remains allowed on non-lead worker queues until step 7a.
+    ``continue_task=True``, ``broker_session_id is None``, empty ``metadata``, and
+    no unexpected ``message``) remains allowed on non-lead worker queues until step 7a.
     """
 
     status: Any
     error: Any
     continue_task: Any
+    broker_session_id: Any
+    metadata: Any
+    message: Any
     if isinstance(msg_content, SecureCredentialCollectionResult):
         status = msg_content.status
         error = msg_content.error
         continue_task = msg_content.continue_task
+        broker_session_id = msg_content.broker_session_id
+        metadata = msg_content.metadata
+        message = msg_content.message
     elif isinstance(msg_content, Mapping):
         status = msg_content.get("status")
         error = msg_content.get("error")
         continue_task = msg_content.get("continue_task")
+        broker_session_id = msg_content.get("broker_session_id")
+        metadata = msg_content.get("metadata")
+        message = msg_content.get("message")
     else:
         return False
 
@@ -485,12 +495,17 @@ def is_legacy_delegate_credential_refusal(
         if isinstance(msg_header, Mapping)
         else getattr(msg_header, "from_agent_id", None)
     )
+    metadata_empty = metadata is None or (isinstance(metadata, Mapping) and len(metadata) == 0)
+    message_ok = message in (None, "", DELEGATE_CREDENTIAL_REQUEST_REFUSAL)
     return (
         requester_type == RequesterType.AGENT_REQUESTER
         and isinstance(from_agent_id, str)
         and bool(from_agent_id.strip())
-        and from_agent_id != "gateway"
+        and from_agent_id.strip().lower() != "gateway"
         and status == "credential_unavailable"
         and error == DELEGATE_CREDENTIAL_REQUEST_REFUSAL
         and continue_task is True
+        and broker_session_id is None
+        and metadata_empty
+        and message_ok
     )

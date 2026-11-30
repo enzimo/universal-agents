@@ -40,7 +40,10 @@ from enum import StrEnum
 from typing import Any
 
 from assistant_gateway.application.manager_client import GatewayManagerClient
-from assistant_gateway.application.request_service import GatewayRequestService
+from assistant_gateway.application.request_service import (
+    GatewayRequestService,
+    request_task_ended,
+)
 from assistant_gateway.domain.protocol1_ports import (
     GatewayCredentialFormResultDispatch,
     GatewayProtocol1WorkPort,
@@ -154,15 +157,19 @@ class SecureResultPublisher:
         # permanent encoding/schema errors propagate (never converted to PUBLISH_FAILED and
         # never head-of-line blocking newer kept setup results).
         self._validate_result_payload(result)
-        self._request_service.record(
-            correlation_id=correlation_id,
-            session_key=session.session_key,
-            request_kind=request_kind,
-            request_text=request_text,
-            conversation_id=conversation_id,
-            followup_to_task_id=parent_task_id,
-            status=REQUEST_STATUS_WAITING_FOR_CREDENTIAL_RESULT,
-        )
+        # Never revive an already-ended RequestRecord back to waiting_for_credential_result
+        # when publishing a refusal or late result (F4 / SEC-2).
+        existing_request = self._request_service.get(correlation_id)
+        if existing_request is None or not request_task_ended(existing_request):
+            self._request_service.record(
+                correlation_id=correlation_id,
+                session_key=session.session_key,
+                request_kind=request_kind,
+                request_text=request_text,
+                conversation_id=conversation_id,
+                followup_to_task_id=parent_task_id,
+                status=REQUEST_STATUS_WAITING_FOR_CREDENTIAL_RESULT,
+            )
         try:
             if isinstance(result, SecureCredentialCollectionResult):
                 dispatch_result = await self._protocol1_work.send_credential_form_result(
@@ -170,6 +177,7 @@ class SecureResultPublisher:
                         result=result,
                         manager_id=manager_id,
                         correlation_id=correlation_id,
+                        session_key=session.session_key,
                     )
                 )
             else:
@@ -178,6 +186,7 @@ class SecureResultPublisher:
                         result=result,
                         manager_id=manager_id,
                         correlation_id=correlation_id,
+                        session_key=session.session_key,
                     )
                 )
         except (ValueError, TypeError):

@@ -1025,3 +1025,326 @@ async def test_tool_setup_result_terminal_task_uses_stored_delivery_ref_and_miss
         )
     assert "event=tool_setup_result_orphaned_unroutable" in caplog.text
     agent.team_comms.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_non_lead_worker_bridge_refuses_credential_form_and_tool_setup_results(
+    tmp_path: Path,
+) -> None:
+    """F9 / GEN-2: non-lead worker bridges do not attach result handlers and refuse gateway results with not_holder."""
+
+    from unittest.mock import AsyncMock
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+    from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+
+    clock = _FakeClock()
+    trust, gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    js = _BindOnlyFakeJetStream()
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "worker.db")))
+    worker_id = example_identity("worker-host-1", "test-worker-key-1", 3, {"researcher-2": "s-researcher-2-1"})
+    worker_agent = SimpleNamespace(
+        id="researcher-2",
+        name="Researcher",
+        team_id=TEAM,
+        is_team_lead=False,
+        deferred_inbox=SimpleNamespace(admit_with_replay=AsyncMock()),
+        task_manager=SimpleNamespace(
+            storage_settings=storage,
+            get_task_info=lambda _tid: None,
+        ),
+        _logger=logging.getLogger("test.worker_p1_bridge"),
+    )
+    fake_host = SimpleNamespace(
+        identity=worker_id,
+        live=_gw_live,
+        js=js,
+        loop=None,
+        agents={},
+    )
+    bridge = build_agent_protocol1_work_bridge(
+        worker_agent,
+        fake_host,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: None,
+    )
+    assert bridge._agent_role == "worker"
+    assert bridge._on_credential_form_result is None
+    assert bridge._on_tool_setup_result is None
+
+    form_body = build_credential_form_result_body(
+        SecureCredentialCollectionResult(
+            credential_request_id="form_to_worker",
+            status="credential_stored",
+            credential_key="example.api",
+            service_name="Example",
+            parent_task_id="task_w_1",
+            continue_task=True,
+        )
+    )
+    setup_body = build_tool_setup_result_body(
+        ToolSetupResultV1(
+            setup_request_id="setup_to_worker",
+            status="completed",
+            parent_task_id="task_w_1",
+            tool_id="cli:github",
+            kind="sign_in",
+            owner="person",
+        )
+    )
+    for kind, body in (("credential.form.result", form_body), ("tool.setup.result", setup_body)):
+        signed = sign_durable_frame(
+            identity=gw_id,
+            kind=kind,
+            team=TEAM,
+            body=body,
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "researcher-2"},
+            issued_at=clock.now,
+        )
+        verified = verify_frame(
+            signed.frame_bytes,
+            arrived_on=signed.subject,
+            headers=signed.headers,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "researcher-2", worker_id.runtime, agent_role="worker"),
+            trust=trust,
+            now=clock.now,
+            replay=lambda _k: None,
+        )
+        delivery = DurableDelivery(
+            verified=verified,
+            admission=ReplayAdmission.from_verified(f"agent:{TEAM}:researcher-2", verified, now=clock.now),
+            message=None,
+            stored_at=clock.now,
+            arrived_on=signed.subject,
+        )
+        with pytest.raises(DeliveryRefused) as exc_info:
+            await bridge.handle_inbox_delivery(delivery)
+        assert exc_info.value.reason == "not_holder"
+    worker_agent.deferred_inbox.admit_with_replay.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_credential_form_result_retry_after_transient_error_and_cross_lead_archived_dedupe(
+    tmp_path: Path,
+) -> None:
+    """F5 / CON-1: transient failures retry without stranding waiting tasks, and replacement leads see archived history."""
+
+    from unittest.mock import AsyncMock, patch
+    from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.task_message_runtime import (
+        SECURE_CREDENTIAL_RESULT_EVENT,
+        _credential_result_already_recorded,
+        _handle_secure_credential_collection_result,
+    )
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+    from storage.config import resolve_storage_settings
+    from storage.runtime_state_repository import create_runtime_state_repository
+
+    def _make_agent(db_path: Path, agent_id: str, *, team_id: str = TEAM):
+        settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+        tm = TaskManager(db_path=str(db_path), storage_settings=settings)
+        tm.set_owner_identity(
+            agent_id=agent_id,
+            agent_name="TeamLead",
+            team_id=team_id,
+            named_agent_type="TeamArchitect",
+        )
+        repo = create_runtime_state_repository(settings)
+        logger = logging.getLogger(f"test.con1.{agent_id}")
+        inbox = DeferredMessageInbox(
+            owner=DeferredInboxOwner(
+                agent_id=agent_id,
+                agent_name="TeamLead",
+                team_id=team_id,
+                named_agent_type="TeamArchitect",
+            ),
+            repository=repo,
+            is_execution_cancelled=AsyncMock(return_value=False),
+            logger=logger,
+        )
+
+        async def _complete(task_id: str, ts: str) -> None:
+            tm.complete_task(task_id, ts)
+
+        return SimpleNamespace(
+            id=agent_id,
+            name="TeamLead",
+            team_id=team_id,
+            named_agent_type="TeamArchitect",
+            task_manager=tm,
+            deferred_inbox=inbox,
+            _conversation_store=None,
+            _conversation_compactor=None,
+            _conversation_artifact_offloader=None,
+            _conversation_summary_generator=None,
+            _logger=logger,
+            _agent_id_by_name={},
+            named_agent_type_queue_map={},
+            _notify_context_after_turn=AsyncMock(),
+            _complete_task_and_schedule_aar_review=AsyncMock(side_effect=_complete),
+            _extract_team_id_from_routing_value=lambda _r: None,
+        )
+
+    def _add_waiting(tm: TaskManager, task_id: str) -> None:
+        tm.add_task(
+            Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Store API key"),
+            MessageHeader(from_agent_id="gateway-1", to_routing_path="lead-1", response_routing_key="edge:web"),
+            MessageMeta(
+                from_agent_name="gateway-1",
+                msg_correlation_id="corr-1",
+                conversation_id="conv-1",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(delivery_ref=DELIVERY_REF, delivery_mode="interactive"),
+            ),
+            owner_person_id="person-1",
+        )
+        tm.update_main_task_state(task_id, ProgressState.WAITING, "2026-11-30T20:00:00Z")
+
+    def _result_env(task_id: str, form_id: str, *, continue_task: bool) -> MessageEnvelope:
+        return MessageEnvelope(
+            msg_content=SecureCredentialCollectionResult(
+                credential_request_id=form_id,
+                parent_task_id=task_id,
+                status="credential_stored",
+                credential_key="example_key",
+                service_name="ExampleService",
+                continue_task=continue_task,
+                metadata={"flow": "credential_collection"},
+                message="Stored.",
+            ),
+            msg_header=MessageHeader(
+                message_id=f"msg-{form_id}",
+                from_agent_id="gateway-1",
+                to_routing_path="lead-1",
+            ),
+            msg_meta=MessageMeta(
+                from_agent_name="gateway-1",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(delivery_mode="interactive"),
+            ),
+        )
+
+    # Case A: continue_task=False fails transiently in _send_terminal_task_response, then retries and completes.
+    db_a = tmp_path / "case_a.db"
+    agent_a = _make_agent(db_a, "lead-1")
+    _add_waiting(agent_a.task_manager, "task-term")
+    env_a = _result_env("task-term", "form-term", continue_task=False)
+    await agent_a.deferred_inbox.admit(env_a)
+    send_calls = 0
+
+    async def _flaky_send(*args, **kwargs):
+        nonlocal send_calls
+        send_calls += 1
+        if send_calls == 1:
+            raise RuntimeError("transient outbox error")
+        return Task(task_id="task-term", task_type=MessageMetaType.RESPONSE, answer="done")
+
+    async def _dispatch_a(e: MessageEnvelope) -> None:
+        await _handle_secure_credential_collection_result(agent_a, e.msg_content, e.msg_header, e.msg_meta)
+
+    with patch("custom_agents.task_message_runtime._send_terminal_task_response", side_effect=_flaky_send):
+        assert await agent_a.deferred_inbox.drain(dispatch=_dispatch_a, available=lambda: True) is False
+        assert len(agent_a.deferred_inbox) == 1
+        assert await agent_a.deferred_inbox.drain(dispatch=_dispatch_a, available=lambda: True) is True
+        assert send_calls == 2
+        assert agent_a._complete_task_and_schedule_aar_review.await_count == 1
+        assert agent_a.task_manager.get_task_info("task-term") is None  # completed and archived
+
+        # Duplicate replay on replacement lead-2 is detected via cross-lead archived lookup!
+        agent_a_lead2 = _make_agent(db_a, "lead-2")
+        assert (
+            await _credential_result_already_recorded(
+                agent_a_lead2,
+                parent_task_id="task-term",
+                credential_request_id="form-term",
+                parent_task_info=None,
+            )
+            is True
+        )
+        # Different team must NOT match archived task.
+        agent_other_team = _make_agent(db_a, "lead-other", team_id="other_team")
+        assert (
+            await _credential_result_already_recorded(
+                agent_other_team,
+                parent_task_id="task-term",
+                credential_request_id="form-term",
+                parent_task_info=None,
+            )
+            is False
+        )
+
+    # Case B: continue_task=True fails transiently in resume_task_with_directive, retries cleanly, then deduplicates.
+    agent_b = _make_agent(tmp_path / "case_b.db", "lead-1")
+    _add_waiting(agent_b.task_manager, "task-cont")
+    env_b = _result_env("task-cont", "form-cont", continue_task=True)
+    await agent_b.deferred_inbox.admit(env_b)
+    resume_calls = 0
+
+    async def _flaky_resume(*args, **kwargs):
+        nonlocal resume_calls
+        resume_calls += 1
+        if resume_calls == 1:
+            raise RuntimeError("transient resume error")
+
+    async def _dispatch_b(e: MessageEnvelope) -> None:
+        await _handle_secure_credential_collection_result(agent_b, e.msg_content, e.msg_header, e.msg_meta)
+
+    with patch("custom_agents.task_message_runtime.resume_task_with_directive", side_effect=_flaky_resume):
+        assert await agent_b.deferred_inbox.drain(dispatch=_dispatch_b, available=lambda: True) is False
+        assert len(agent_b.deferred_inbox) == 1
+        assert await agent_b.deferred_inbox.drain(dispatch=_dispatch_b, available=lambda: True) is True
+        assert resume_calls == 2
+        # Duplicate after successful resume is ignored without calling resume a 3rd time.
+        await _dispatch_b(env_b)
+        assert resume_calls == 2
+        info_b = agent_b.task_manager.get_task_info("task-cont")
+        assert info_b is not None
+        event_entries = [
+            e for e in info_b.task.execution_history if (e.details or {}).get("event") == SECURE_CREDENTIAL_RESULT_EVENT
+        ]
+        assert len(event_entries) == 1
+
+
+def test_is_legacy_delegate_credential_refusal_tightened() -> None:
+    """F19 / SEC-7: delegate refusal predicate requires None broker_session_id, empty metadata, and non-gateway sender."""
+
+    from custom_messages.contracts.credentials_v1 import (
+        DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
+        is_legacy_delegate_credential_refusal,
+    )
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.enums import RequesterType
+
+    valid_content = SecureCredentialCollectionResult(
+        credential_request_id="cred_ref_1",
+        status="credential_unavailable",
+        credential_key="svc.key",
+        service_name="Svc",
+        parent_task_id="sub_1",
+        message=DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
+        error=DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
+        continue_task=True,
+    )
+    valid_meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER)
+    valid_header = MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1")
+    assert is_legacy_delegate_credential_refusal(valid_content, valid_meta, valid_header) is True
+
+    # Normalized gateway sender variants rejected.
+    for gw_sender in ("gateway", "Gateway", "  GATEWAY  ", ""):
+        hdr = MessageHeader(from_agent_id=gw_sender, to_routing_path="worker_1")
+        assert is_legacy_delegate_credential_refusal(valid_content, valid_meta, hdr) is False
+
+    # Non-None broker_session_id rejected.
+    with_bsid = valid_content.model_copy(update={"broker_session_id": "broker_sess_123456"})
+    assert is_legacy_delegate_credential_refusal(with_bsid, valid_meta, valid_header) is False
+
+    # Non-empty metadata rejected.
+    with_meta = valid_content.model_copy(update={"metadata": {"flow": "credential_collection"}})
+    assert is_legacy_delegate_credential_refusal(with_meta, valid_meta, valid_header) is False
+
+    # Unexpected message rejected.
+    with_msg = valid_content.model_copy(update={"message": "Forged gateway message"})
+    assert is_legacy_delegate_credential_refusal(with_msg, valid_meta, valid_header) is False

@@ -610,3 +610,123 @@ async def test_nats_adapter_refuses_step6b_moved_classes_on_legacy_gateway_and_a
     )
     await adapter.publish(envelope=delegate_refusal, routing_key="worker_1")
     assert adapter.publish_subject.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_gateway_operational_subscription_and_client_refuse_moved_kinds(
+    tmp_path,
+    caplog,
+) -> None:
+    """F13 / SEC-6: gateway operational subscription and GatewayManagerClient.handle_operational refuse moved 6a/6b kinds."""
+
+    from assistant_gateway.application.manager_client import (
+        GatewayManagerClient,
+        GatewayManagerClientSettings,
+    )
+    from custom_messages.contracts.task_v1 import TaskSteering
+    from custom_messages.enums import TaskSteeringType
+
+    adapter = _CaptureNatsAdapter()
+    runtime = NatsGatewayManagerRuntime.from_gateway_config(
+        _config(tmp_path),
+        adapter=adapter,  # type: ignore[arg-type]
+    )
+    operational_seen: list[MessageEnvelope] = []
+    await runtime.connect(
+        on_response=_discard_async,
+        on_operational=lambda item: _append_async(operational_seen, item),
+    )
+    op_handler = adapter.subject_subscriptions[0]["handler"]
+
+    moved_envelopes = [
+        MessageEnvelope(
+            msg_content=ToolSetupRequestV1(
+                setup_request_id="setup_op_forged",
+                parent_task_id="task_1",
+                tool_id="cli:github",
+                kind="sign_in",
+                owner="person",
+                reason="Forged via operational.",
+            ),
+            msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="all"),
+            msg_meta=MessageMeta(msg_correlation_id="corr_active"),
+        ),
+        MessageEnvelope(
+            msg_content=SecureCredentialCollectionRequest(
+                credential_request_id="cred_op_forged",
+                service_name="GitHub",
+                credential_key="github.key",
+                purpose="Forged via operational.",
+                parent_task_id="task_1",
+            ),
+            msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="all"),
+            msg_meta=MessageMeta(msg_correlation_id="corr_active"),
+        ),
+        MessageEnvelope(
+            msg_content=Task(task_id="task_1", task_type=MessageMetaType.RESPONSE, answer="Forged"),
+            msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="all"),
+            msg_meta=MessageMeta(msg_correlation_id="corr_active"),
+        ),
+    ]
+    acked = 0
+
+    async def _ack() -> None:
+        nonlocal acked
+        acked += 1
+
+    with caplog.at_level("WARNING"):
+        for env in moved_envelopes:
+            await op_handler(
+                InboundDelivery(
+                    envelope=env,
+                    logical_route="all_agents",
+                    transport_subject="ua.team_test.operational",
+                    _ack=_ack,
+                )
+            )
+    assert operational_seen == []
+    assert acked == len(moved_envelopes)
+    assert "subscription=operational" in caplog.text
+
+    # Genuine operational TaskSteering still flows through the operational subscription.
+    steering = MessageEnvelope(
+        msg_content=TaskSteering(
+            steering_type=TaskSteeringType.STATUS,
+            target_task_id="task_1",
+            status_reason="Applied",
+        ),
+        msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="all"),
+        msg_meta=MessageMeta(msg_correlation_id="corr_active"),
+    )
+    await op_handler(
+        InboundDelivery(
+            envelope=steering,
+            logical_route="all_agents",
+            transport_subject="ua.team_test.operational",
+            _ack=_ack,
+        )
+    )
+    assert operational_seen == [steering]
+
+    # Defense in depth: GatewayManagerClient.handle_operational also refuses moved kinds directly.
+    import logging
+
+    client = GatewayManagerClient(
+        settings=GatewayManagerClientSettings(
+            instance_name="gw_test",
+            user_display_name="User",
+            team_id="team_test",
+            manager_named_agent_type="TeamArchitect",
+            response_route="gateway",
+        ),
+        runtime=runtime,
+        id_generator=lambda: "id_op_1",
+        logger=logging.getLogger("test.gateway.op_refusal"),
+    )
+    async with client.response_channel("corr_active", task_id="task_1") as q:
+        for env in moved_envelopes:
+            await client.handle_operational(env)
+        assert q.empty()
+        await client.handle_operational(steering)
+        assert (await q.get()) == steering
+    await runtime.close()

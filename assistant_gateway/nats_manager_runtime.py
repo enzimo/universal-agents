@@ -255,7 +255,11 @@ class NatsGatewayManagerRuntime:
             await self._adapter.subscribe_route(
                 name=f"{self.settings.instance_name}:gateway_response",
                 routing_key=response_route,
-                handler=self._delivery_handler(on_response, reject_moved_kinds=True),
+                handler=self._delivery_handler(
+                    on_response,
+                    reject_moved_kinds=True,
+                    subscription_label="gateway_response",
+                ),
                 durable_name=self._mapper.durable_name(
                     f"gateway_{response_route}"
                 ),
@@ -264,7 +268,11 @@ class NatsGatewayManagerRuntime:
             await self._adapter.subscribe_subject(
                 name=f"{self.settings.instance_name}:operational",
                 subject=self._mapper.operational_subject(),
-                handler=self._delivery_handler(on_operational),
+                handler=self._delivery_handler(
+                    on_operational,
+                    reject_moved_kinds=True,
+                    subscription_label="operational",
+                ),
                 logical_route=RoutingType.ALL_AGENTS_ROUTE.value,
                 delivery=SubscriptionDelivery.CORE,
             )
@@ -331,16 +339,19 @@ class NatsGatewayManagerRuntime:
         handler: GatewayManagerEnvelopeHandler,
         *,
         reject_moved_kinds: bool = False,
+        subscription_label: str = "gateway_response",
     ) -> DeliveryHandler:
         async def _handle(delivery: InboundDelivery) -> None:
             if reject_moved_kinds and isinstance(
                 delivery.envelope.msg_content, _PROTOCOL1_MOVED_GATEWAY_KINDS
             ):
                 logger.warning(
-                    "Refused an obsolete wrapper message on legacy gateway_response; "
+                    "Refused an obsolete wrapper message on legacy %s; "
                     "this message kind moved to protocol 1. "
-                    "event=gateway_legacy_response_moved_kind_refused message_class=%s "
+                    "event=gateway_legacy_response_moved_kind_refused subscription=%s message_class=%s "
                     "message_id=%s correlation_id=%s",
+                    subscription_label,
+                    subscription_label,
                     type(delivery.envelope.msg_content).__name__,
                     getattr(delivery.envelope.msg_header, "message_id", None),
                     getattr(delivery.envelope.msg_meta, "msg_correlation_id", None),

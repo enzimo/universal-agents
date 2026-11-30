@@ -106,6 +106,8 @@ class GatewayCredentialFormResultDispatch:
     result: Any
     manager_id: str
     correlation_id: Optional[str] = None
+    session_key: Optional[str] = None
+    delivery_ref: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -115,6 +117,8 @@ class GatewayToolSetupResultDispatch:
     result: Any
     manager_id: str
     correlation_id: Optional[str] = None
+    session_key: Optional[str] = None
+    delivery_ref: Optional[str] = None
 
 
 @runtime_checkable

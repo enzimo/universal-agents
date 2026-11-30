@@ -72,6 +72,7 @@ from assistant_gateway.domain.protocol1_ports import (
     GatewayToolSetupResultDispatch,
     TargetWorkerEndedError,
 )
+from assistant_gateway.domain.request_state import RequestRecord
 from assistant_gateway.application.request_service import GatewayRequestService, request_task_ended
 from assistant_gateway.message_host import GatewayHostUnavailable
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
@@ -214,6 +215,7 @@ PROTOCOL1_CREDENTIAL_VALUE_SOURCES: frozenset[str] = frozenset(
     }
 )
 _BROKER_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+_DELIVERY_REF_RE = re.compile(r"^dr_[A-Za-z0-9_-]{16,124}$")
 _STEP_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 _REASON_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _NOTE_TEXT_MAX = 2000
@@ -920,28 +922,22 @@ def _encode_result_credential_field(name: str, spec: Mapping[str, Any]) -> dict[
     if not clean_name or len(clean_name) > 120:
         raise ValueError(f"Invalid credential.form.result field name {name!r}")
     raw_visibility = str(spec.get("visibility") or "").strip()
-    raw_kind = str(spec.get("kind") or "custom").strip()
+    raw_kind = str(spec.get("kind") or "").strip()
+    explicitly_visible = raw_visibility == "metadata_visible" and not bool(spec.get("secret"))
     if raw_kind in PROTOCOL1_CREDENTIAL_FIELD_KINDS:
-        is_secret = (
-            raw_visibility == "secret"
-            or bool(spec.get("secret"))
-            or raw_kind not in PROTOCOL1_CREDENTIAL_VISIBLE_KINDS
-        )
+        is_secret = not explicitly_visible or raw_kind not in PROTOCOL1_CREDENTIAL_VISIBLE_KINDS
         kind = raw_kind
     else:
-        is_secret = (
-            raw_visibility == "secret"
-            or bool(spec.get("secret"))
-            or raw_visibility != "metadata_visible"
-        )
+        is_secret = not explicitly_visible
         kind = "secret" if is_secret else "custom"
-        _LOGGER.warning(
-            "Normalized unrecognized credential.form.result field kind for wire encoding. "
-            "event=gateway_protocol1_credential_result_kind_normalized field_name=%s raw_kind=%s normalized_kind=%s",
-            clean_name,
-            raw_kind,
-            kind,
-        )
+        if raw_kind:
+            _LOGGER.warning(
+                "Normalized unrecognized credential.form.result field kind for wire encoding. "
+                "event=gateway_protocol1_credential_result_kind_normalized field_name=%s raw_kind=%s normalized_kind=%s",
+                clean_name,
+                raw_kind,
+                kind,
+            )
     raw_source = str(spec.get("value_source") or "").strip()
     if raw_source in PROTOCOL1_CREDENTIAL_VALUE_SOURCES:
         value_source = raw_source
@@ -1008,7 +1004,11 @@ def _encode_result_credential_object(result: SecureCredentialCollectionResult) -
     return credential
 
 
-def build_credential_form_result_body(result: SecureCredentialCollectionResult) -> dict[str, Any]:
+def build_credential_form_result_body(
+    result: SecureCredentialCollectionResult,
+    *,
+    delivery_ref: Optional[str] = None,
+) -> dict[str, Any]:
     """Build a schema-valid protocol 1 ``credential.form.result`` body from ``SecureCredentialCollectionResult``."""
 
     form_id = str(result.credential_request_id or "").strip()
@@ -1029,6 +1029,11 @@ def build_credential_form_result_body(result: SecureCredentialCollectionResult) 
         "service_name": service_name[:200],
         "flow": _wire_flow_for_credential_result(result),
     }
+    clean_delivery_ref = str(delivery_ref or "").strip()
+    if clean_delivery_ref:
+        if not _DELIVERY_REF_RE.match(clean_delivery_ref):
+            raise ValueError(f"Invalid credential.form.result delivery_ref {clean_delivery_ref!r}")
+        body["delivery_ref"] = clean_delivery_ref
     if result.display_name and result.display_name.strip():
         body["display_name"] = result.display_name.strip()[:200]
     bsid = str(result.broker_session_id or "").strip()
@@ -1069,7 +1074,11 @@ def _encode_tool_setup_variant(*, kind: str, owner: str, step_id: Optional[str])
     raise ValueError(f"Unsupported tool setup kind {kind!r}")
 
 
-def build_tool_setup_result_body(result: ToolSetupResultV1) -> dict[str, Any]:
+def build_tool_setup_result_body(
+    result: ToolSetupResultV1,
+    *,
+    delivery_ref: Optional[str] = None,
+) -> dict[str, Any]:
     """Build a schema-valid protocol 1 ``tool.setup.result`` body from ``ToolSetupResultV1`` (no bearer ids)."""
 
     setup_request_id = str(result.setup_request_id or "").strip()
@@ -1091,6 +1100,11 @@ def build_tool_setup_result_body(result: ToolSetupResultV1) -> dict[str, Any]:
         "attempt": attempt,
         "needs_administrator": bool(result.needs_administrator),
     }
+    clean_delivery_ref = str(delivery_ref or "").strip()
+    if clean_delivery_ref:
+        if not _DELIVERY_REF_RE.match(clean_delivery_ref):
+            raise ValueError(f"Invalid tool.setup.result delivery_ref {clean_delivery_ref!r}")
+        body["delivery_ref"] = clean_delivery_ref
     if result.account_label and result.account_label.strip():
         body["account_label"] = result.account_label.strip()[:200]
     if result.reason_code and result.reason_code.strip():
@@ -1908,6 +1922,23 @@ class GatewayProtocol1WorkBridge:
             model, _shape = body_model("tool.setup.result")
             model.validate_python(body)
 
+    def _delivery_ref_for_result(
+        self,
+        *,
+        delivery_ref: Optional[str],
+        session_key: Optional[str],
+    ) -> Optional[str]:
+        clean_ref = str(delivery_ref or "").strip()
+        if clean_ref:
+            return clean_ref
+        clean_session = str(session_key or "").strip()
+        if not clean_session:
+            return None
+        refs = getattr(self._projection, "_delivery_refs", None)
+        if refs is None:
+            return None
+        return str(refs.ref(clean_session))
+
     async def send_credential_form_result(
         self,
         dispatch: GatewayCredentialFormResultDispatch,
@@ -1919,7 +1950,11 @@ class GatewayProtocol1WorkBridge:
                 f"send_credential_form_result expects SecureCredentialCollectionResult, "
                 f"got {type(dispatch.result).__name__}"
             )
-        body = build_credential_form_result_body(dispatch.result)
+        delivery_ref = self._delivery_ref_for_result(
+            delivery_ref=dispatch.delivery_ref,
+            session_key=dispatch.session_key,
+        )
+        body = build_credential_form_result_body(dispatch.result, delivery_ref=delivery_ref)
         return await self._publish_kept_result_direct(
             kind="credential.form.result",
             body=body,
@@ -1938,7 +1973,11 @@ class GatewayProtocol1WorkBridge:
             raise TypeError(
                 f"send_tool_setup_result expects ToolSetupResultV1, got {type(dispatch.result).__name__}"
             )
-        body = build_tool_setup_result_body(dispatch.result)
+        delivery_ref = self._delivery_ref_for_result(
+            delivery_ref=dispatch.delivery_ref,
+            session_key=dispatch.session_key,
+        )
+        body = build_tool_setup_result_body(dispatch.result, delivery_ref=delivery_ref)
         return await self._publish_kept_result_direct(
             kind="tool.setup.result",
             body=body,
@@ -2073,12 +2112,17 @@ class GatewayProtocol1WorkBridge:
         require_request_session_match: bool = True,
         person_id: Optional[str] = None,
         root_task_id: Optional[str] = None,
+        request_record_override: Optional[RequestRecord] = None,
+        use_request_record_override: bool = False,
         scheduled_targets_only: bool = False,
         refusal_reason: DeliveryRefusalReason = "task_unknown",
     ) -> ResolvedProtocol1Delivery:
-        request_record = self._requests.get_by_task_id(task_id) if task_id else None
-        if request_record is None and root_task_id and root_task_id != task_id:
-            request_record = self._requests.get_by_task_id(root_task_id)
+        if use_request_record_override:
+            request_record = request_record_override
+        else:
+            request_record = self._requests.get_by_task_id(task_id) if task_id else None
+            if request_record is None and root_task_id and root_task_id != task_id:
+                request_record = self._requests.get_by_task_id(root_task_id)
         try:
             return self._projection.resolve_protocol1_delivery(
                 delivery_ref=delivery_ref,
@@ -2487,8 +2531,8 @@ class GatewayProtocol1WorkBridge:
         kind: str,
         task_id: str,
         root_task_id: str,
-    ) -> str:
-        """Require a live ``lead_host`` lead sender and a person-bound ``root_task`` authority token (A3)."""
+    ) -> tuple[str, Optional[RequestRecord]]:
+        """Require a live ``lead_host`` lead sender and a person-bound ``root_task`` authority token (A3, F3)."""
 
         is_lead, _, _ = _sender_role_flags(verified)
         if not is_lead:
@@ -2530,23 +2574,45 @@ class GatewayProtocol1WorkBridge:
                 verified.frame.message_id,
             )
             raise DeliveryRefused("not_holder", task_id=task_id or None)
+        root_record = self._requests.get_by_task_id(root_task_id) if root_task_id else None
+        if root_record is not None and root_record.owner_canonical_user_id and root_record.owner_canonical_user_id != person_id:
+            self._logger.warning(
+                "Gateway refused protocol 1 %s whose root_task_id named another person's request. "
+                "event=gateway_edge_lead_request_owner_mismatch kind=%s task_id=%s root_task_id=%s "
+                "person_id=%s request_owner=%s message_id=%s",
+                kind,
+                kind,
+                task_id or "-",
+                root_task_id,
+                person_id,
+                root_record.owner_canonical_user_id,
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=task_id or None)
         if task_id and task_id != root_task_id:
             task_req = self._requests.get_by_task_id(task_id)
-            if task_req is not None and task_req.owner_canonical_user_id and task_req.owner_canonical_user_id != person_id:
-                self._logger.warning(
-                    "Gateway refused protocol 1 %s whose task_id named another person's request. "
-                    "event=gateway_edge_lead_request_owner_mismatch kind=%s task_id=%s root_task_id=%s "
-                    "person_id=%s request_owner=%s message_id=%s",
-                    kind,
-                    kind,
-                    task_id,
-                    root_task_id,
-                    person_id,
-                    task_req.owner_canonical_user_id,
-                    verified.frame.message_id,
+            if task_req is not None:
+                same_as_root = root_record is not None and task_req.correlation_id == root_record.correlation_id
+                is_delegated_setup_wait = (
+                    task_req.correlation_id == f"{_DELEGATED_SETUP_CORR_PREFIX}{task_id}"
+                    and (not task_req.owner_canonical_user_id or task_req.owner_canonical_user_id == person_id)
+                    and (root_record is None or task_req.session_key == root_record.session_key)
                 )
-                raise DeliveryRefused("task_unknown", task_id=task_id)
-        return person_id
+                if not same_as_root and not is_delegated_setup_wait:
+                    self._logger.warning(
+                        "Gateway refused protocol 1 %s whose task_id targeted a separate gateway request (F3). "
+                        "event=gateway_edge_lead_request_sibling_root_refused kind=%s task_id=%s root_task_id=%s "
+                        "person_id=%s target_correlation_id=%s message_id=%s",
+                        kind,
+                        kind,
+                        task_id,
+                        root_task_id,
+                        person_id,
+                        task_req.correlation_id,
+                        verified.frame.message_id,
+                    )
+                    raise DeliveryRefused("not_holder", task_id=task_id)
+        return person_id, root_record
 
     async def _resolve_template_variant_blob(
         self,
@@ -2592,12 +2658,25 @@ class GatewayProtocol1WorkBridge:
         if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
-        person_id = self._verify_lead_person_request(
+        person_id, root_record = self._verify_lead_person_request(
             verified,
             kind="credential.form.request",
             task_id=task_id,
             root_task_id=root_task_id,
         )
+        if root_record is not None and request_task_ended(root_record):
+            self._logger.warning(
+                "Gateway refused protocol 1 credential.form.request because its root task already ended (F4). "
+                "event=gateway_edge_lead_request_root_closed kind=credential.form.request task_id=%s "
+                "root_task_id=%s correlation_id=%s status=%s run_state=%s message_id=%s",
+                task_id or "-",
+                root_task_id or "-",
+                root_record.correlation_id,
+                root_record.status,
+                root_record.run_state or "-",
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("task_closed", task_id=task_id or None)
         resolved = self._resolve_delivery_or_refuse(
             kind="credential.form.request",
             delivery_ref=delivery_ref,
@@ -2607,6 +2686,8 @@ class GatewayProtocol1WorkBridge:
             require_request_session_match=True,
             person_id=person_id,
             root_task_id=root_task_id or None,
+            request_record_override=root_record,
+            use_request_record_override=True,
         )
         template_dict = await self._resolve_template_variant_blob(
             body,
@@ -2636,24 +2717,34 @@ class GatewayProtocol1WorkBridge:
         *,
         task_id: str,
         root_task_id: str,
+        root_record: Optional[RequestRecord],
         resolved: ResolvedProtocol1Delivery,
     ) -> Optional[str]:
-        """Choose correlation id for ``tool.setup.request`` while keeping root-request lineage (C05, C13).
+        """Choose correlation id for ``tool.setup.request`` while keeping root-request lineage (C05, C13, F2).
 
-        When ``root_task_id`` has a gateway ``RequestRecord``, keep its correlation id so an
-        active chat wait for ``(correlation_id, task_id)`` (such as an escalation's answer turn)
-        receives the page directly, while unsolicited late or post-end requests hit
-        ``ToolSetupHandoffs`` lineage and ``request_task_ended`` checks. Only when no chat
-        ``RequestRecord`` exists for ``root_task_id`` fall back to ``p1_setup:<task_id>`` so
-        ``ToolSetupHandoffs._admit_delegated_request`` can admit a standalone delegated wait.
+        For a delegated/escalated subtask (``task_id != root_task_id``):
+        - If ``task_id`` already has a matching gateway record (same as ``root_record`` or an
+          existing ``p1_setup:<task_id>`` delegated wait for a sibling page), reuse its correlation id.
+        - Else if ``root_record`` is active and has an open reply wait for ``(root_record.correlation_id, task_id)``
+          (such as an active clarification answer turn), route to ``root_record.correlation_id``.
+        - Otherwise use ``p1_setup:<task_id>`` so ``ToolSetupHandoffs._admit_delegated_request``
+          admits the escalated subtask cleanly without colliding with the root request's wait.
+        Ended root tasks are refused before this helper runs (F4).
         """
 
+        if task_id and task_id != root_task_id:
+            task_record = self._requests.get_by_task_id(task_id)
+            if task_record is not None:
+                return task_record.correlation_id
+            if root_record is not None:
+                has_wait = getattr(self._manager_client, "has_reply_wait", None)
+                if callable(has_wait) and has_wait(root_record.correlation_id, task_id=task_id):
+                    return root_record.correlation_id
+            return f"{_DELEGATED_SETUP_CORR_PREFIX}{task_id}"
+        if root_record is not None:
+            return root_record.correlation_id
         if resolved.correlation_id:
             return resolved.correlation_id
-        if root_task_id:
-            root_record = self._requests.get_by_task_id(root_task_id)
-            if root_record is not None:
-                return root_record.correlation_id
         return f"{_DELEGATED_SETUP_CORR_PREFIX}{task_id}" if task_id else None
 
     async def _handle_tool_setup_request(self, delivery: DurableDelivery) -> ReplayStatus:
@@ -2667,12 +2758,25 @@ class GatewayProtocol1WorkBridge:
         if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
-        person_id = self._verify_lead_person_request(
+        person_id, root_record = self._verify_lead_person_request(
             verified,
             kind="tool.setup.request",
             task_id=task_id,
             root_task_id=root_task_id,
         )
+        if root_record is not None and request_task_ended(root_record):
+            self._logger.warning(
+                "Gateway refused protocol 1 tool.setup.request because its root task already ended (F4). "
+                "event=gateway_edge_lead_request_root_closed kind=tool.setup.request task_id=%s "
+                "root_task_id=%s correlation_id=%s status=%s run_state=%s message_id=%s",
+                task_id or "-",
+                root_task_id or "-",
+                root_record.correlation_id,
+                root_record.status,
+                root_record.run_state or "-",
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("task_closed", task_id=task_id or None)
         resolved = self._resolve_delivery_or_refuse(
             kind="tool.setup.request",
             delivery_ref=delivery_ref,
@@ -2682,10 +2786,13 @@ class GatewayProtocol1WorkBridge:
             require_request_session_match=True,
             person_id=person_id,
             root_task_id=root_task_id or None,
+            request_record_override=root_record,
+            use_request_record_override=True,
         )
         correlation_id = self._correlation_for_tool_setup_request(
             task_id=task_id,
             root_task_id=root_task_id,
+            root_record=root_record,
             resolved=resolved,
         )
         try:

@@ -24,6 +24,7 @@
   "body": {
     "setup_request_id": "setup_1",
     "task_id": "task_root_1",
+    "delivery_ref": "dr_Wm9vbVJvb21XZWJDaGF0",
     "status": "completed",
     "tool_id": "mcp:example.calendar",
     "setup": {
@@ -40,6 +41,6 @@
     "link_id": "link_1",
     "broker_session_id": "Tq3nW8yHs2LkP5vR0cXe7A"
   },
-  "body_digest": "k8WFX1mVgR0ICJlxfvXnP8bgs1ZcTBeakpE-LhgAI7c",
-  "signature": "A54b90Ea11U9oayJpc_na9Vcsijc4a31qqV1lrpxkZFT_HYXYlA_CGjn0ijFbU5_U8xtBZXm2LJySirw99r3Cw"
+  "body_digest": "pZWWueBHPMFUd5XOgEF9DRCyJnkV2yg3arf3WI9ADEc",
+  "signature": "lp6JPZ8EwuEl3C_azFstkJ2rfhFUgcbNma04V-3alCrYpm0NNMG2x7JqTUIeLi462syoOmdKHKevUs-1-mPJAg"
 }

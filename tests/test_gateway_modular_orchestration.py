@@ -59,15 +59,6 @@ class _BlockingSecureBroker:
             "expires_at": "2099-08-29T04:06:47+00:00",
         }
 
-    async def execute_approved_signup(
-        self,
-        *,
-        request: dict[str, Any],
-        context: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        del request, context
-        return None
-
     async def get_collection_status(
         self,
         *,

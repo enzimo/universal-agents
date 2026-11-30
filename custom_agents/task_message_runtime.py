@@ -6,6 +6,7 @@ from custom_agents.strands_parts import task_strands_messages
 from custom_messages.records.task_results import TaskResultUpdate
 
 import asyncio
+import inspect
 import json
 from datetime import datetime, timezone
 from functools import partial
@@ -106,6 +107,10 @@ from custom_messages.enums import (
 # its waiting task; it ends the task's outside-result wait
 # (``custom_agents.task_wait_reasons``).
 SECURE_CREDENTIAL_RESULT_EVENT = "secure_credential_result"
+# Recorded only after the task's terminal response or resume directive has
+# succeeded so transient failures retry cleanly while post-completion duplicates
+# are ignored (F5 / CON-1).
+SECURE_CREDENTIAL_RESULT_HANDLED_EVENT = "secure_credential_result_handled"
 
 _CREDENTIAL_DELETION_FLOWS = {
     "credential_deletion",
@@ -607,6 +612,32 @@ def _can_publish_orphaned_task_response(
     return True
 
 
+def _history_has_credential_event(
+    entries: Any,
+    *,
+    event_names: tuple[str, ...],
+    credential_request_id: str,
+) -> bool:
+    return any(
+        (entry.details or {}).get("event") in event_names
+        and (entry.details or {}).get("credential_request_id") == credential_request_id
+        for entry in (entries or ())
+    )
+
+
+def _fetch_archived_task_history(get_entries: Any, parent_task_id: str) -> Any:
+    try:
+        sig = inspect.signature(get_entries)
+        supports_all = "include_all_agents" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        supports_all = False
+    if supports_all:
+        return get_entries(parent_task_id, limit=None, include_all_agents=True)
+    return get_entries(parent_task_id, limit=None)
+
+
 async def _credential_result_already_recorded(
     agent: Any,
     *,
@@ -614,30 +645,112 @@ async def _credential_result_already_recorded(
     credential_request_id: str,
     parent_task_info: Any,
 ) -> bool:
-    """True when ``SECURE_CREDENTIAL_RESULT_EVENT`` for ``credential_request_id`` is already in task history.
+    """True when ``credential_request_id`` has already been completely handled for ``parent_task_id``.
 
-    Checks both the active task's history and archived task history so a duplicate
-    delivery (for example from a gone-lead drain plus gateway resend) never
-    double-resumes an active task or emits a spurious orphaned response after a
-    ``continue_task=False`` form already completed and archived the parent task (C06).
+    For an active task, checks only ``SECURE_CREDENTIAL_RESULT_HANDLED_EVENT`` (written after
+    sending the terminal response or resuming the task) so a crash or transient error mid-handler
+    retries cleanly instead of stranding the waiting task (F5 / CON-1). For an archived task
+    (``parent_task_info is None``), looks up across all team leads (``include_all_agents=True``)
+    and treats either ``SECURE_CREDENTIAL_RESULT_HANDLED_EVENT`` or ``SECURE_CREDENTIAL_RESULT_EVENT``
+    as handled since the task already completed and archived (C06, F5).
     """
 
     if parent_task_info is not None:
         entries = list(getattr(parent_task_info.task, "execution_history", None) or ())
-    else:
-        get_entries = getattr(agent.task_manager, "get_task_history_entries", None)
-        if not callable(get_entries):
-            return False
-        entries = list(
-            await agent.task_manager.operations_runtime.run(
-                partial(get_entries, parent_task_id, limit=None)
-            )
-            or ()
+        return _history_has_credential_event(
+            entries,
+            event_names=(SECURE_CREDENTIAL_RESULT_HANDLED_EVENT,),
+            credential_request_id=credential_request_id,
         )
-    return any(
-        (entry.details or {}).get("event") == SECURE_CREDENTIAL_RESULT_EVENT
-        and (entry.details or {}).get("credential_request_id") == credential_request_id
-        for entry in entries
+    get_entries = getattr(agent.task_manager, "get_task_history_entries", None)
+    if not callable(get_entries):
+        return False
+    entries = list(
+        await agent.task_manager.operations_runtime.run(
+            partial(_fetch_archived_task_history, get_entries, parent_task_id)
+        )
+        or ()
+    )
+    return _history_has_credential_event(
+        entries,
+        event_names=(SECURE_CREDENTIAL_RESULT_HANDLED_EVENT, SECURE_CREDENTIAL_RESULT_EVENT),
+        credential_request_id=credential_request_id,
+    )
+
+
+async def _record_credential_result_event(
+    agent: Any,
+    *,
+    parent_task_id: str,
+    credential_result: SecureCredentialCollectionResult,
+    timestamp: str,
+    existing_entries: Any,
+) -> bool:
+    """Append ``SECURE_CREDENTIAL_RESULT_EVENT`` once for model/wait-reason visibility; return whether written."""
+
+    if _history_has_credential_event(
+        existing_entries,
+        event_names=(SECURE_CREDENTIAL_RESULT_EVENT,),
+        credential_request_id=credential_result.credential_request_id,
+    ):
+        return False
+    await agent.task_manager.operations_runtime.run(
+        agent.task_manager.append_history_entry,
+        parent_task_id,
+        f"Secure credential result for {credential_result.credential_key}: {credential_result.status}.",
+        source=TaskHistorySource.SYSTEM,
+        entry_type=TaskHistoryType.QUERY_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        timestamp=timestamp,
+        related_task_id=credential_result.credential_request_id,
+        details={
+            "event": SECURE_CREDENTIAL_RESULT_EVENT,
+            "credential_request_id": credential_result.credential_request_id,
+            "credential_key": credential_result.credential_key,
+            "status": credential_result.status,
+            "metadata": credential_result.metadata,
+            "broker_session_id": credential_result.broker_session_id,
+            "error": credential_result.error,
+        },
+    )
+    return True
+
+
+async def _record_credential_result_handled(
+    agent: Any,
+    *,
+    parent_task_id: str,
+    credential_result: SecureCredentialCollectionResult,
+    timestamp: str,
+) -> None:
+    """Append ``SECURE_CREDENTIAL_RESULT_HANDLED_EVENT`` once the task is still active after handling."""
+
+    still_active = await agent.task_manager.operations_runtime.run(
+        agent.task_manager.get_task_info, parent_task_id
+    )
+    if still_active is None:
+        return
+    if _history_has_credential_event(
+        getattr(still_active.task, "execution_history", None),
+        event_names=(SECURE_CREDENTIAL_RESULT_HANDLED_EVENT,),
+        credential_request_id=credential_result.credential_request_id,
+    ):
+        return
+    await agent.task_manager.operations_runtime.run(
+        agent.task_manager.append_history_entry,
+        parent_task_id,
+        f"Handled secure credential result for {credential_result.credential_key}: {credential_result.status}.",
+        source=TaskHistorySource.SYSTEM,
+        entry_type=TaskHistoryType.QUERY_EVENT,
+        importance=TaskHistoryImportance.LOW,
+        timestamp=timestamp,
+        related_task_id=credential_result.credential_request_id,
+        details={
+            "event": SECURE_CREDENTIAL_RESULT_HANDLED_EVENT,
+            "credential_request_id": credential_result.credential_request_id,
+            "credential_key": credential_result.credential_key,
+            "status": credential_result.status,
+        },
     )
 
 
@@ -749,25 +862,6 @@ async def _handle_secure_credential_collection_result(
             parent_task_info.state,
         )
         now_ts = datetime.now(timezone.utc).isoformat()
-        await self.task_manager.operations_runtime.run(
-            self.task_manager.append_history_entry,
-            parent_task_id,
-            f"Secure credential result for {credential_result.credential_key}: {credential_result.status}.",
-            source=TaskHistorySource.SYSTEM,
-            entry_type=TaskHistoryType.QUERY_EVENT,
-            importance=TaskHistoryImportance.HIGH,
-            timestamp=now_ts,
-            related_task_id=credential_result.credential_request_id,
-            details={
-                "event": SECURE_CREDENTIAL_RESULT_EVENT,
-                "credential_request_id": credential_result.credential_request_id,
-                "credential_key": credential_result.credential_key,
-                "status": credential_result.status,
-                "metadata": credential_result.metadata,
-                "broker_session_id": credential_result.broker_session_id,
-                "error": credential_result.error,
-            },
-        )
         if _can_publish_orphaned_task_response(self, parent_task_info.header, parent_task_info.meta):
             answer, errors = _orphaned_credential_collection_response(credential_result)
             await _publish_task_response(
@@ -789,39 +883,23 @@ async def _handle_secure_credential_collection_result(
                 parent_task_id,
                 credential_result.credential_request_id,
             )
+        await _record_credential_result_event(
+            self,
+            parent_task_id=parent_task_id,
+            credential_result=credential_result,
+            timestamp=now_ts,
+            existing_entries=getattr(parent_task_info.task, "execution_history", None),
+        )
+        await _record_credential_result_handled(
+            self,
+            parent_task_id=parent_task_id,
+            credential_result=credential_result,
+            timestamp=now_ts,
+        )
         return
 
     now_ts = datetime.now(timezone.utc).isoformat()
-    await self.task_manager.operations_runtime.run(
-        self.task_manager.append_history_entry,
-        parent_task_id,
-        f"Secure credential result for {credential_result.credential_key}: {credential_result.status}.",
-        source=TaskHistorySource.SYSTEM,
-        entry_type=TaskHistoryType.QUERY_EVENT,
-        importance=TaskHistoryImportance.HIGH,
-        timestamp=now_ts,
-        related_task_id=credential_result.credential_request_id,
-        details={
-            "event": SECURE_CREDENTIAL_RESULT_EVENT,
-            "credential_request_id": credential_result.credential_request_id,
-            "credential_key": credential_result.credential_key,
-            "status": credential_result.status,
-            "metadata": credential_result.metadata,
-            "broker_session_id": credential_result.broker_session_id,
-            "error": credential_result.error,
-        },
-    )
-    if self._conversation_store and getattr(
-        parent_task_info.meta, "conversation_id", None
-    ):
-        await self.task_manager.operations_runtime.run(
-            self._conversation_store.append_clarification,
-            task_id=parent_task_id,
-            message=(
-                f"secure credential result for {credential_result.credential_key}: "
-                f"{credential_result.status}. {credential_result.message}"
-            ).strip(),
-        )
+    existing_history = list(getattr(parent_task_info.task, "execution_history", None) or ())
 
     terminal_result_kind: Optional[str] = None
     terminal_succeeded = False
@@ -858,6 +936,24 @@ async def _handle_secure_credential_collection_result(
             answer=terminal_answer,
             errors=errors,
         )
+        recorded_event = await _record_credential_result_event(
+            self,
+            parent_task_id=parent_task_id,
+            credential_result=credential_result,
+            timestamp=now_ts,
+            existing_entries=existing_history,
+        )
+        if recorded_event and self._conversation_store and getattr(
+            parent_task_info.meta, "conversation_id", None
+        ):
+            await self.task_manager.operations_runtime.run(
+                self._conversation_store.append_clarification,
+                task_id=parent_task_id,
+                message=(
+                    f"secure credential result for {credential_result.credential_key}: "
+                    f"{credential_result.status}. {credential_result.message}"
+                ).strip(),
+            )
         parent_task_info = await self.task_manager.operations_runtime.run(
             self.task_manager.update_task_result,
             parent_task_info.task.task_id,
@@ -918,6 +1014,12 @@ async def _handle_secure_credential_collection_result(
                 task_info=parent_task_info,
                 task_status=ProgressState.FAILED.value,
             )
+        await _record_credential_result_handled(
+            self,
+            parent_task_id=parent_task_id,
+            credential_result=credential_result,
+            timestamp=now_ts,
+        )
         self._logger.info(
             "[%s] Handled %s result %s status=%s as terminal task response for parent_task_id=%s.",
             self.id,
@@ -928,10 +1030,34 @@ async def _handle_secure_credential_collection_result(
         )
         return
 
+    recorded_event = await _record_credential_result_event(
+        self,
+        parent_task_id=parent_task_id,
+        credential_result=credential_result,
+        timestamp=now_ts,
+        existing_entries=existing_history,
+    )
+    if recorded_event and self._conversation_store and getattr(
+        parent_task_info.meta, "conversation_id", None
+    ):
+        await self.task_manager.operations_runtime.run(
+            self._conversation_store.append_clarification,
+            task_id=parent_task_id,
+            message=(
+                f"secure credential result for {credential_result.credential_key}: "
+                f"{credential_result.status}. {credential_result.message}"
+            ).strip(),
+        )
     await resume_task_with_directive(
         self,
         parent_task_info,
         _credential_result_resume_directive(credential_result),
+    )
+    await _record_credential_result_handled(
+        self,
+        parent_task_id=parent_task_id,
+        credential_result=credential_result,
+        timestamp=now_ts,
     )
 
 

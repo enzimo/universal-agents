@@ -354,14 +354,6 @@ class GatewaySecureBroker(Protocol):
         administrator).
         """
 
-    async def execute_approved_signup(
-        self,
-        *,
-        request: dict[str, Any],
-        context: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        """Attempt or classify an approved signup workflow."""
-
     async def get_collection_status(
         self,
         *,

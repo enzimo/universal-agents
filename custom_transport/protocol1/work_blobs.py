@@ -51,7 +51,11 @@ DEFAULT_MEDIA_TYPE = "application/octet-stream"
 MAX_ROOT_REQUEST_BLOB_BYTES = 4 * 1024 * 1024
 MAX_ANSWER_TEXT_BLOB_BYTES = 4 * 1024 * 1024
 MAX_TEMPLATE_VARIANT_BLOB_BYTES = 256 * 1024
+MAX_TEMPLATE_VARIANT_JSON_DEPTH = 32
 MAX_OUTGOING_BLOB_BYTES = 256 * 1024 * 1024
+_TEMPLATE_VARIANT_SECRET_KINDS = frozenset(
+    {"password", "token", "api_key", "secret", "totp", "credential_file"}
+)
 # Conservative serialized JSON UTF-8 byte budget for inline text + replied_message + attachments
 # so signed frames stay comfortably within MAX_FRAME_BYTES (262,144) even for 4-byte UTF-8 or
 # JSON-escaped characters (F27 / DI-7).
@@ -441,6 +445,102 @@ async def decode_long_text_blob(
         raise BlobCorrupted("Text blob is not valid UTF-8.") from exc
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed in template_variant.")
+
+
+def _check_json_text_depth(raw_text: str, *, max_depth: int = MAX_TEMPLATE_VARIANT_JSON_DEPTH) -> None:
+    """Enforce bounded JSON nesting depth iteratively before ``json.loads`` allocates containers."""
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw_text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(
+                    f"template_variant JSON nesting depth exceeds maximum allowed {max_depth}."
+                )
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _check_json_object_depth(value: Any, *, max_depth: int = MAX_TEMPLATE_VARIANT_JSON_DEPTH) -> None:
+    """Enforce bounded container nesting depth iteratively before ``json.dumps``."""
+
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(
+                f"template_variant JSON nesting depth exceeds maximum allowed {max_depth}."
+            )
+        if isinstance(current, Mapping):
+            next_depth = depth + 1
+            for item in current.values():
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, next_depth))
+        elif isinstance(current, (list, tuple)):
+            next_depth = depth + 1
+            for item in current:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, next_depth))
+
+
+def _reject_template_variant_secret_field(field: Mapping[str, Any], *, fallback_name: Any = None) -> None:
+    raw_value = field.get("value")
+    if raw_value is None or not str(raw_value).strip():
+        return
+    visibility = str(field.get("visibility") or "").strip().lower()
+    kind = str(field.get("kind") or "").strip().lower()
+    explicitly_visible = (
+        visibility == "metadata_visible"
+        and kind not in _TEMPLATE_VARIANT_SECRET_KINDS
+        and not bool(field.get("secret", False))
+    )
+    if not explicitly_visible:
+        label = field.get("name") or field.get("field_ref") or fallback_name or "<unnamed>"
+        raise ValueError(f"Template variant secret or unclassified field {label!r} must not include a value.")
+
+
+def _reject_template_variant_secret_values(template: Mapping[str, Any]) -> None:
+    """Reject secret or non-explicitly-visible field values inside ``template_variant.template``."""
+
+    stack: list[Mapping[str, Any]] = [template]
+    while stack:
+        current = stack.pop()
+        fields = current.get("fields")
+        if isinstance(fields, list):
+            for entry in fields:
+                if isinstance(entry, Mapping):
+                    _reject_template_variant_secret_field(entry)
+        elif isinstance(fields, Mapping):
+            for name, entry in fields.items():
+                if isinstance(entry, Mapping):
+                    _reject_template_variant_secret_field(entry, fallback_name=name)
+        for key, value in current.items():
+            if key == "fields":
+                continue
+            if isinstance(value, Mapping):
+                stack.append(value)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, Mapping):
+                        stack.append(item)
+
+
 async def encode_template_variant_blob(
     blobs: Optional[BlobStore],
     template: Mapping[str, Any],
@@ -452,6 +552,8 @@ async def encode_template_variant_blob(
 
     if not isinstance(template, Mapping):
         raise ValueError("Template variant payload must be a JSON object.")
+    _check_json_object_depth(template)
+    _reject_template_variant_secret_values(template)
     if blobs is None:
         raise RuntimeError(
             "Credential template variants require UA1_BLOBS, which is not configured on this host."
@@ -500,11 +602,18 @@ async def decode_template_variant_blob(
         expected_media_type=APPLICATION_JSON_MEDIA_TYPE,
     )
     try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise BlobCorrupted("template_variant blob is not valid UTF-8 JSON.") from exc
+        raw_text = raw.decode("utf-8")
+        _check_json_text_depth(raw_text)
+        parsed = json.loads(raw_text, parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise BlobCorrupted(f"template_variant blob failed strict JSON validation: {exc}") from exc
     if not isinstance(parsed, dict):
         raise BlobCorrupted("template_variant blob JSON must be an object.")
+    try:
+        _check_json_object_depth(parsed)
+        _reject_template_variant_secret_values(parsed)
+    except ValueError as exc:
+        raise BlobCorrupted(str(exc)) from exc
     return parsed
 
 
@@ -656,6 +765,7 @@ __all__ = [
     "MAX_ROOT_REQUEST_BLOB_BYTES",
     "MAX_TASK_ATTACHMENT_BYTES",
     "MAX_TEMPLATE_VARIANT_BLOB_BYTES",
+    "MAX_TEMPLATE_VARIANT_JSON_DEPTH",
     "OFFLOADED_PREVIEW_MAX_UTF8_BYTES",
     "TEXT_PLAIN_MEDIA_TYPE",
     "attachment_to_blob_task_attachment",

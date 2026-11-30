@@ -2545,11 +2545,19 @@ class TaskManager(
         limit: Optional[int] = 20,
         include_system: bool = True,
         include_agent: bool = True,
+        include_all_agents: bool = False,
     ) -> List[TaskHistoryEntry]:
         task = self.get_task(task_id)
         if task is None:
-            archived = self.get_task_from_db(task_id)
+            archived = self.get_task_from_db(task_id, include_all_agents=include_all_agents)
             if not archived:
+                return []
+            if (
+                include_all_agents
+                and self.identity.team_id is not None
+                and archived.get("team_id") is not None
+                and archived.get("team_id") != self.identity.team_id
+            ):
                 return []
             task = archived["main_task"]
 

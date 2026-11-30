@@ -327,33 +327,6 @@ class HttpGatewaySecureBroker:
             timeout_seconds=15,
         )
 
-    async def execute_approved_signup(
-        self,
-        *,
-        request: dict[str, Any],
-        context: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        if not self.available:
-            return None
-        base_url, token = self._require_connection()
-        payload = await self._request_json(
-            "POST",
-            f"{base_url}/v1/tools/credential_catalog",
-            token=token,
-            payload={
-                "provider": "credential_catalog",
-                "action": "signup.execute_approved",
-                "params": request,
-                "reason": (
-                    "Attempt approved signup or classify manual fallback boundary."
-                ),
-                "context": context,
-            },
-            timeout_seconds=30,
-            raise_for_status=False,
-        )
-        return payload if isinstance(payload, dict) else None
-
     async def get_collection_status(
         self,
         *,

@@ -2307,3 +2307,196 @@ def test_f4_gateway_work_upgrade_and_protocol1_repositories_postgres(
     finally:
         with psycopg.connect(base_dsn, autocommit=True) as admin:
             admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_stage2_deferred_pruning_acquires_write_lock_sqlite_and_postgres_sql(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F14 / CON-3: stage-2 deferred-message pruning uses BEGIN IMMEDIATE on SQLite and FOR UPDATE on PostgreSQL."""
+
+    import sqlite3
+    import threading
+    from instance_upgrades import gateway_work
+    from instance_upgrades.gateway_work import (
+        GatewayWorkUpgradeCounts,
+        _remove_stage2_obsolete_deferred_messages,
+    )
+    from storage.config import resolve_storage_settings
+
+    db_path = tmp_path / "mgr_lock.db"
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE agent_deferred_messages (
+                owner_agent_id TEXT PRIMARY KEY,
+                owner_agent_name TEXT,
+                team_id TEXT,
+                owner_named_agent_type TEXT,
+                messages_json TEXT NOT NULL,
+                updated_at TEXT
+            )
+            """
+        )
+        retired = {
+            "msg_header": {"message_id": "old-signup-1", "from_agent_id": "gateway"},
+            "msg_meta": {"requester_type": "user_req"},
+            "msg_content": {
+                "message_class": "SignupAutomationResult",
+                "signup_request_id": "sig_1",
+                "status": "signup_completed",
+                "credential_key": "svc.key",
+                "service_name": "Svc",
+                "parent_task_id": "t_1",
+            },
+        }
+        conn.execute(
+            "INSERT INTO agent_deferred_messages VALUES (?, ?, ?, ?, ?, ?)",
+            ("lead-1", "Lead", TEAM, "TeamArchitect", json.dumps([retired]), NOW.isoformat()),
+        )
+        conn.commit()
+
+    # Verify SQLite issues BEGIN IMMEDIATE before reading agent_deferred_messages,
+    # blocking a concurrent writer until the prune commits so no lost update occurs.
+    executed_sql: list[str] = []
+    real_open = gateway_work._open_connection_if_exists
+
+    class _TracingConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def execute(self, sql: str, *args, **kwargs):
+            executed_sql.append(sql.strip())
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def commit(self):
+            return self._inner.commit()
+
+        def rollback(self):
+            return self._inner.rollback()
+
+    def _wrapped_open(storage):
+        opener = real_open(storage)
+        if opener is None:
+            return None
+        return lambda: _TracingConn(opener())
+
+    monkeypatch.setattr(gateway_work, "_open_connection_if_exists", _wrapped_open)
+    counts = GatewayWorkUpgradeCounts()
+    issues = _remove_stage2_obsolete_deferred_messages(
+        settings,
+        team_id=TEAM,
+        counts=counts,
+        persist_issues=lambda _i: None,
+    )
+    assert counts.deferred_messages_removed == 1
+    assert len(issues) == 1
+    assert "BEGIN IMMEDIATE" in executed_sql
+    begin_idx = executed_sql.index("BEGIN IMMEDIATE")
+    select_idx = next(i for i, sql in enumerate(executed_sql) if "FROM agent_deferred_messages" in sql)
+    assert begin_idx < select_idx
+
+    # Also verify a concurrent SQLite writer holding BEGIN IMMEDIATE serializes with pruning (no lost update).
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE agent_deferred_messages SET messages_json = ? WHERE owner_agent_id = ?",
+            (json.dumps([retired]), "lead-1"),
+        )
+        conn.commit()
+    monkeypatch.setattr(gateway_work, "_open_connection_if_exists", real_open)
+    writer_locked = threading.Event()
+    release_writer = threading.Event()
+
+    def _concurrent_writer() -> None:
+        wconn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        try:
+            wconn.execute("BEGIN IMMEDIATE")
+            writer_locked.set()
+            release_writer.wait(timeout=2.0)
+            row = wconn.execute(
+                "SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = ?",
+                ("lead-1",),
+            ).fetchone()
+            items = json.loads(row[0])
+            items.append({"msg_header": {"message_id": "new-p1-result-2"}, "msg_content": {"message_class": "Task"}})
+            wconn.execute(
+                "UPDATE agent_deferred_messages SET messages_json = ? WHERE owner_agent_id = ?",
+                (json.dumps(items), "lead-1"),
+            )
+            wconn.execute("COMMIT")
+        finally:
+            wconn.close()
+
+    t = threading.Thread(target=_concurrent_writer)
+    t.start()
+    assert writer_locked.wait(timeout=2.0)
+    threading.Timer(0.1, release_writer.set).start()
+    counts2 = GatewayWorkUpgradeCounts()
+    _remove_stage2_obsolete_deferred_messages(
+        settings,
+        team_id=TEAM,
+        counts=counts2,
+        persist_issues=lambda _i: None,
+    )
+    t.join(timeout=5.0)
+    with sqlite3.connect(str(db_path)) as conn:
+        remaining = json.loads(
+            conn.execute(
+                "SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = ?",
+                ("lead-1",),
+            ).fetchone()[0]
+        )
+    assert [item["msg_header"]["message_id"] for item in remaining] == ["new-p1-result-2"]
+
+    # Verify PostgreSQL path appends FOR UPDATE to the SELECT statement.
+    pg_sql: list[str] = []
+
+    class _FakePgCursor:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakePgConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql: str, params=()):
+            del params
+            pg_sql.append(sql.strip())
+            if "information_schema" in sql or "to_regclass" in sql:
+                return _FakePgCursor([(True,)])
+            return _FakePgCursor([])
+
+        def commit(self):
+            return None
+
+        def rollback(self):
+            return None
+
+    pg_settings = resolve_storage_settings(
+        {"backend": "postgres", "postgres": {"dsn": "postgresql://u:p@localhost:5432/db"}}
+    )
+    monkeypatch.setattr(gateway_work, "_open_connection_if_exists", lambda _s: (lambda: _FakePgConn()))
+    _remove_stage2_obsolete_deferred_messages(
+        pg_settings,
+        team_id=TEAM,
+        counts=GatewayWorkUpgradeCounts(),
+        persist_issues=lambda _i: None,
+    )
+    assert any("FROM agent_deferred_messages" in sql and "FOR UPDATE" in sql for sql in pg_sql)
