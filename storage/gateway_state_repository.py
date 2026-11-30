@@ -252,7 +252,7 @@ _TRANSCRIPT_MESSAGE_COLUMNS = """
 _TOOL_SETUP_COLUMN_NAMES = (
     "setup_request_id", "parent_task_id", "person_id", "tool_id", "kind", "owner_kind",
     "session_key", "correlation_id", "conversation_id", "status", "created_at", "finished_at",
-    "result_json", "result_state",
+    "result_json", "result_state", "step_id",
 )
 _TOOL_SETUP_COLUMNS = ", ".join(_TOOL_SETUP_COLUMN_NAMES)
 
@@ -1336,15 +1336,18 @@ class _RelationalGatewayStateRepository:
                     created_at TEXT NOT NULL,
                     finished_at TEXT,
                     result_json TEXT,
-                    result_state TEXT
+                    result_state TEXT,
+                    step_id TEXT
                 )
                 """
             )
             # A finished page keeps its result until it is sent
             # (ToolSetupRecord); tables from before this have neither column.
+            # External-step records also keep step_id so protocol 1 results carry it.
             # Added before the indexes below, one of which reads result_state.
             ensure_column(conn, "gateway_tool_setups", "result_json", "TEXT", logger=self._logger)
             ensure_column(conn, "gateway_tool_setups", "result_state", "TEXT", logger=self._logger)
+            ensure_column(conn, "gateway_tool_setups", "step_id", "TEXT", logger=self._logger)
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_gateway_tool_setups_status

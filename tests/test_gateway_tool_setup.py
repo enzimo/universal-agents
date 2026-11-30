@@ -846,7 +846,7 @@ async def test_an_external_step_shows_the_catalogs_words_and_ends_when_marked_do
         "When it is done, choose Mark done on the workflow page: /workflows/access_flow_gitea"
     )
     record = _setups(gateway).get_tool_setup("tool_setup_req_step")
-    assert (record.kind, record.status) == ("external_step", "waiting")
+    assert (record.kind, record.status, record.step_id) == ("external_step", "waiting", "create_token")
     setups = gateway._credential_workflow.tool_setups
     assert await setups.recover_unwatched() == 0, "a restart does not end it: the person still marks it done"
     assert await setups.external_step_done("tool_setup_req_step", person_id="someone-else", step_title=STEP) is False
@@ -854,7 +854,12 @@ async def test_an_external_step_shows_the_catalogs_words_and_ends_when_marked_do
     assert await setups.external_step_done("tool_setup_req_step", person_id=owner, step_title=STEP) is True
 
     [result] = await _results(transport)
-    assert (result.status, result.kind, result.source) == ("completed", "external_step", "person_action")
+    assert (result.status, result.kind, result.source, result.step_id) == (
+        "completed",
+        "external_step",
+        "person_action",
+        "create_token",
+    )
     assert await setups.external_step_done("tool_setup_req_step", person_id=owner, step_title=STEP) is False, "once"
 
 
@@ -868,7 +873,7 @@ async def test_an_external_step_the_catalog_lacks_is_refused(setup_gateway) -> N
 
     assert response.message_type == TOOL_SETUP_UNAVAILABLE_MESSAGE_TYPE
     [result] = await _results(transport)
-    assert (result.status, result.reason_code) == ("unavailable", "tool_setup_step_unknown")
+    assert (result.status, result.reason_code, result.step_id) == ("unavailable", "tool_setup_step_unknown", "made_up")
 
 
 # What chat history keeps for each page (incident 2026-11-14) ----------------------------

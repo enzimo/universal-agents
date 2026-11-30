@@ -1500,7 +1500,10 @@ absent optional field is `null`. For example `task.stop` lists `[/body/task_id,
   receivers can refuse one frame. The team services send several custody confirmations
   for one custody token (a renewed window, a new access list), so a confirmation's key
   names its sequence too. A move's key names the task and the same sequence, since two
-  claimants that lost can be told under one custody token.
+  claimants that lost can be told under one custody token. A gateway's
+  `credential.form.result` and `tool.setup.result` keys also name the receiving lead
+  (`/audience/id`), so resending a kept result to a replacement lead that shares a
+  partition stream with the first lead is not dropped inside NATS's duplicate window.
 
 The Python helper is `custom_messages.wire.frame.idempotency_key(kind, *values)`. A
 receiver recomputes the key after checking the body and refuses a different one as

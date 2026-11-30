@@ -10,6 +10,7 @@ Covers plan 13C.6 ("Blob references", question 8) and acceptance criterion A5:
   ``task.result.body.outcome.answer`` (``form: "file"``).
 - Files carried by results (``task.result.body.outcome.artifacts``) and notices
   (``person.notify.body.attachments``).
+- Non-secret credential template candidates (``credential.form.request.body.template_variant.template``).
 
 Every downloaded blob is checked against ``max_bytes``, exact declared ``size``, and
 exact SHA-256 digest before returning bytes; any mismatch raises ``BlobCorrupted``.
@@ -49,6 +50,7 @@ DEFAULT_MEDIA_TYPE = "application/octet-stream"
 
 MAX_ROOT_REQUEST_BLOB_BYTES = 4 * 1024 * 1024
 MAX_ANSWER_TEXT_BLOB_BYTES = 4 * 1024 * 1024
+MAX_TEMPLATE_VARIANT_BLOB_BYTES = 256 * 1024
 MAX_OUTGOING_BLOB_BYTES = 256 * 1024 * 1024
 # Conservative serialized JSON UTF-8 byte budget for inline text + replied_message + attachments
 # so signed frames stay comfortably within MAX_FRAME_BYTES (262,144) even for 4-byte UTF-8 or
@@ -439,6 +441,73 @@ async def decode_long_text_blob(
         raise BlobCorrupted("Text blob is not valid UTF-8.") from exc
 
 
+async def encode_template_variant_blob(
+    blobs: Optional[BlobStore],
+    template: Mapping[str, Any],
+    *,
+    owner: BlobOwner,
+    name: str = "template_variant.json",
+) -> dict[str, Any]:
+    """Store a non-secret credential template candidate JSON object in ``UA1_BLOBS``."""
+
+    if not isinstance(template, Mapping):
+        raise ValueError("Template variant payload must be a JSON object.")
+    if blobs is None:
+        raise RuntimeError(
+            "Credential template variants require UA1_BLOBS, which is not configured on this host."
+        )
+    encoded_bytes = json.dumps(
+        dict(template),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    if len(encoded_bytes) > MAX_TEMPLATE_VARIANT_BLOB_BYTES:
+        raise BlobTooLarge(
+            f"Template variant JSON ({len(encoded_bytes):,} bytes) exceeds maximum allowed "
+            f"{MAX_TEMPLATE_VARIANT_BLOB_BYTES:,} bytes."
+        )
+    ref = await blobs.put(
+        encoded_bytes,
+        media_type=APPLICATION_JSON_MEDIA_TYPE,
+        owner=owner,
+        name=normalize_blob_name(name, fallback="template_variant.json"),
+    )
+    payload: dict[str, Any] = {
+        "sha256": validate_sha256(str(ref["sha256"])),
+        "size": int(ref["size"]),
+        "media_type": APPLICATION_JSON_MEDIA_TYPE,
+    }
+    raw_name = ref.get("name")
+    if isinstance(raw_name, str) and raw_name.strip():
+        payload["name"] = normalize_blob_name(raw_name, fallback="template_variant.json")
+    return payload
+
+
+async def decode_template_variant_blob(
+    blobs: BlobStore,
+    ref: Mapping[str, Any],
+    *,
+    max_bytes: int = MAX_TEMPLATE_VARIANT_BLOB_BYTES,
+) -> dict[str, Any]:
+    """Fetch, digest-verify, and decode a ``template_variant.template`` JSON object from ``UA1_BLOBS``."""
+
+    raw = await fetch_verified_blob(
+        blobs,
+        ref,
+        max_bytes=max_bytes,
+        expected_media_type=APPLICATION_JSON_MEDIA_TYPE,
+    )
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BlobCorrupted("template_variant blob is not valid UTF-8 JSON.") from exc
+    if not isinstance(parsed, dict):
+        raise BlobCorrupted("template_variant blob JSON must be an object.")
+    return parsed
+
+
 def attachment_to_blob_task_attachment(attachment: UserTaskAttachment) -> UserTaskAttachment:
     """Build the canonical blob-backed ``UserTaskAttachment`` matching protocol 1 wire decode.
 
@@ -586,6 +655,7 @@ __all__ = [
     "MAX_OUTGOING_BLOB_BYTES",
     "MAX_ROOT_REQUEST_BLOB_BYTES",
     "MAX_TASK_ATTACHMENT_BYTES",
+    "MAX_TEMPLATE_VARIANT_BLOB_BYTES",
     "OFFLOADED_PREVIEW_MAX_UTF8_BYTES",
     "TEXT_PLAIN_MEDIA_TYPE",
     "attachment_to_blob_task_attachment",
@@ -595,10 +665,12 @@ __all__ = [
     "decode_protocol1_attachment",
     "decode_protocol1_attachments",
     "decode_root_request_blob",
+    "decode_template_variant_blob",
     "encode_long_text_blob",
     "encode_protocol1_attachment",
     "encode_protocol1_notify_attachment",
     "encode_root_request_text",
+    "encode_template_variant_blob",
     "fetch_verified_blob",
     "needs_answer_text_blob",
     "needs_root_request_blob",

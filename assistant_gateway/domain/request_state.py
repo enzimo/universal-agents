@@ -174,6 +174,7 @@ class ToolSetupRecord:
     finished_at: str | None = None
     result_json: str | None = None
     result_state: str | None = None
+    step_id: str | None = None
 
     @property
     def result_unsent(self) -> bool:

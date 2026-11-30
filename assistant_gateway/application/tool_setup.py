@@ -546,6 +546,7 @@ class GatewayToolSetups:
                 conversation_id=conversation_id,
                 status=SETUP_STATUS_WAITING,
                 created_at=self._clock.now_utc().isoformat(),
+                step_id=request_content.step_id,
             )
         )
         # For the request's own task, the chat request now waits on its pages;
@@ -1151,6 +1152,7 @@ class GatewayToolSetups:
             reason_code=ending.reason_code,
             message=ending.message,
             link_id=ending.link_id if ending.status == TOOL_SETUP_COMPLETED else None,
+            step_id=record.step_id,
         )
 
     async def _post_closing(self, record: ToolSetupRecord, ending: PageEnding, source: str) -> None:
@@ -1237,6 +1239,7 @@ class GatewayToolSetups:
             needs_administrator=refused.needs_administrator,
             reason_code=refused.reason_code,
             message=refused.message,
+            step_id=request.step_id,
         )
         # A refusal has no page record, so a refusal that is not sent is not
         # kept: the task asked a moment ago, so a team lead was there to ask.

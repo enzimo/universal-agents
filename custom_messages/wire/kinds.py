@@ -9,7 +9,7 @@ PROTOCOL = '1.0-pre'
 # The digest of the contract these files were generated from, which a host compares with a
 # peer's while the label is a pre-release (README, "Versions"). Generated files are not
 # contract sources, so naming it here does not change it.
-CONTRACT_SHA256 = '44df6229d90a2d7f7d10ff41244f0ad9bd12c4c33fe777fd4a3f42d50ce3ddaa'
+CONTRACT_SHA256 = '42944c3e917a4d6c06ff7e2a3e8fd0fd9fccf95cbf827ca4f11a376e997cc253'
 SIGNING_DOMAIN = 'universal-agents/message-frame/v1'
 STATE_SIGNING_DOMAIN = 'universal-agents/state-record/v1'
 AUTHORITY_TOKEN_DOMAIN = 'universal-agents/authority-token/v1'
@@ -371,7 +371,7 @@ KINDS: dict[str, KindSpec] = {
         delivery_class='durable',
         addresses={'agent': 'work.agent.{agent}'},
         copies=(),
-        idempotency=('/body/form_id',),
+        idempotency=('/body/form_id', '/audience/id'),
         body_model=models.CredentialFormResultBodyAdapter,
         reply_model=None,
         reply_errors=(),
@@ -3764,7 +3764,7 @@ KINDS: dict[str, KindSpec] = {
         delivery_class='durable',
         addresses={'agent': 'work.agent.{agent}'},
         copies=(),
-        idempotency=('/body/setup_request_id',),
+        idempotency=('/body/setup_request_id', '/audience/id'),
         body_model=models.ToolSetupResultBodyAdapter,
         reply_model=None,
         reply_errors=(),

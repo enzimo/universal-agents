@@ -2,7 +2,7 @@
   "protocol": "1.0-pre",
   "kind": "credential.form.result",
   "message_id": "01928f3a-7b2c-711e-8000-00000000011e",
-  "idempotency_key": "credential.form.result:Mz4Ldx3wlgFm_ySqDkrOk_ZaJb7_7iJE91y0siAoIbY",
+  "idempotency_key": "credential.form.result:VEpdnQN0_I1CpN58EKAqMi39Jt4VqXGXbPU6xdpPIEU",
   "issuer": {
     "installation": "install_example",
     "team": "team_example",
@@ -53,5 +53,5 @@
     }
   },
   "body_digest": "OSOrMmnfarzUV09IHuJ2k4F02ngJ-WPh5tmTL2wWOa0",
-  "signature": "C_TikwkbIwkIM53rm5N-98sd6FCBX1yXwZcJhOPsRQ8QqsllmLxETW5MaJZdE_tPxvn2xcaHIvNxF-uXmmbLBQ"
+  "signature": "z_3Z7-5KVIKYo1sCBuRsRrilgdGquU2dEHqq3KwFAhVm7veteZM6AWt9lFeonCWItXTd5EiinHMVFnq2brUCDw"
 }

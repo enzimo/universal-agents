@@ -2020,3 +2020,104 @@ async def test_f27_multibyte_utf8_request_and_answer_offload_within_max_frame_by
     ans_wire = json.loads(ans_pub.payload.decode("utf-8"))
     assert "text_file" in ans_wire["body"]
     assert "text" not in ans_wire["body"]
+
+
+@pytest.mark.asyncio
+async def test_template_variant_blob_round_trip_owner_headers_departure_and_refusals(
+    tmp_path: Path,
+) -> None:
+    """template_variant JSON uploads to UA1_BLOBS with canonical JSON, SHA-256 verification, and departure deletion."""
+    from custom_transport.protocol1.blobs import BlobCorrupted, BlobOwner, BlobTooLarge
+    from custom_transport.protocol1.work_blobs import (
+        APPLICATION_JSON_MEDIA_TYPE,
+        MAX_TEMPLATE_VARIANT_BLOB_BYTES,
+        decode_template_variant_blob,
+        encode_template_variant_blob,
+    )
+
+    h = _make_harness(tmp_path)
+    template_payload = {
+        "service_name": "Example Analytics",
+        "fields": [{"name": "api_key", "kind": "api_key", "visibility": "secret"}],
+        "version": 2,
+    }
+    owner = BlobOwner(request_id="req_tpl_1", person_ref=ALICE_REF)
+    blob_ref = await encode_template_variant_blob(
+        h["blob_store"],
+        template_payload,
+        owner=owner,
+    )
+
+    assert set(blob_ref) == {"sha256", "size", "media_type", "name"}
+    assert blob_ref["media_type"] == APPLICATION_JSON_MEDIA_TYPE
+    assert blob_ref["name"] == "template_variant.json"
+
+    canonical_bytes = json.dumps(
+        template_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
+    assert blob_ref["sha256"] == sha256_unpadded(canonical_bytes)
+    assert blob_ref["size"] == len(canonical_bytes)
+
+    # Owner headers and index rows are recorded for retention and person departure.
+    meta = await stat_blob(h["blob_js"], TEAM, blob_ref["sha256"])
+    assert meta is not None and not meta.deleted
+    assert meta.headers[HEADER_REQUEST] == ["req_tpl_1"]
+    assert meta.headers[HEADER_PERSON] == [ALICE_REF]
+    owners = h["blob_repo"].list_owners(TEAM, blob_ref["sha256"])
+    assert len(owners) == 1
+    assert (owners[0].owner_kind, owners[0].owner_id, owners[0].person_ref) == ("request", "req_tpl_1", ALICE_REF)
+
+    # Verified decode restores exact dict.
+    decoded = await decode_template_variant_blob(h["blob_store"], blob_ref)
+    assert decoded == template_payload
+
+    # Tampered bytes are refused with BlobCorrupted.
+    tampered_store = _TamperedBlobStore(h["blob_store"])
+    with pytest.raises(BlobCorrupted):
+        await decode_template_variant_blob(tampered_store, blob_ref)  # type: ignore[arg-type]
+
+    # Wrong media_type is refused with BlobCorrupted.
+    with pytest.raises(BlobCorrupted):
+        await decode_template_variant_blob(h["blob_store"], {**blob_ref, "media_type": "text/plain"})
+
+    # Non-JSON and non-object JSON blobs are refused with BlobCorrupted.
+    bad_json_ref = await h["blob_store"].put(
+        b"{not json", media_type=APPLICATION_JSON_MEDIA_TYPE, owner=owner, name="bad.json"
+    )
+    with pytest.raises(BlobCorrupted):
+        await decode_template_variant_blob(h["blob_store"], bad_json_ref)
+
+    list_json_ref = await h["blob_store"].put(
+        b"[1,2,3]", media_type=APPLICATION_JSON_MEDIA_TYPE, owner=owner, name="list.json"
+    )
+    with pytest.raises(BlobCorrupted):
+        await decode_template_variant_blob(h["blob_store"], list_json_ref)
+
+    # Oversized payload is refused with BlobTooLarge.
+    oversized = {"padding": "x" * (MAX_TEMPLATE_VARIANT_BLOB_BYTES + 1)}
+    with pytest.raises(BlobTooLarge):
+        await encode_template_variant_blob(h["blob_store"], oversized, owner=owner)
+
+    # Missing blob store or non-mapping input fails closed.
+    with pytest.raises(RuntimeError):
+        await encode_template_variant_blob(None, template_payload, owner=owner)
+    with pytest.raises(ValueError):
+        await encode_template_variant_blob(h["blob_store"], ["not", "a", "dict"], owner=owner)  # type: ignore[arg-type]
+
+    # Person departure deletes the template_variant blob immediately.
+    h["access_repo"].record_person(
+        TeamPersonV1(
+            person_ref=ALICE_REF,
+            team_id=TEAM,
+            person_id=ALICE_ID,
+            roles=(),
+            standing=PersonStanding.DISABLED,
+            changed_at_utc=h["clock"](),
+        )
+    )
+    dep_result = await h["blob_service"].delete_person(ALICE_REF)
+    assert dep_result.outcome == "ok"
+    assert dep_result.blobs_deleted == 3  # template_variant + bad_json + list_json
+    meta_after = await stat_blob(h["blob_js"], TEAM, blob_ref["sha256"])
+    assert meta_after is not None and meta_after.deleted
+    assert h["blob_repo"].list_owners(TEAM, blob_ref["sha256"]) == ()

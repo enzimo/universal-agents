@@ -1230,6 +1230,29 @@ def test_reassignment_preserves_the_task_but_changes_the_dispatch_key() -> None:
     assert replacement["idempotency_key"] != original["idempotency_key"]
 
 
+@pytest.mark.parametrize(
+    ("kind", "example_name", "id_pointer"),
+    [
+        ("credential.form.result", "full", "/body/form_id"),
+        ("tool.setup.result", "full", "/body/setup_request_id"),
+    ],
+)
+def test_gateway_result_idempotency_keys_vary_by_receiving_lead(
+    kind: str, example_name: str, id_pointer: str
+) -> None:
+    """Resending a form or setup result to a replacement lead produces a distinct Nats-Msg-Id."""
+
+    assert kinds.KINDS[kind].idempotency == (id_pointer, "/audience/id")
+    frame = fixtures.example_frame(kind, example_name)
+    same_lead = copy.deepcopy(frame)
+    other_lead = copy.deepcopy(frame)
+    other_lead["audience"]["id"] = "lead_replacement"
+    key_1 = expected_idempotency_key(same_lead, kinds.KINDS[kind], False, None)
+    key_2 = expected_idempotency_key(other_lead, kinds.KINDS[kind], False, None)
+    assert key_1 == frame["idempotency_key"]
+    assert key_2 != key_1
+
+
 def test_a_copy_and_its_original_carry_different_keys_and_the_copy_has_no_receiver_rules() -> None:
     """The broker drops repeats of one Nats-Msg-Id across the whole stream (README, "Durable copies")."""
 
