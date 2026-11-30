@@ -100,15 +100,11 @@ from assistant_gateway.contracts.adapter_host_v1 import (
 from assistant_gateway.domain.request_state import HeldGuidanceRecord
 from custom_agents.conversation_attachments import (
     UNRECORDED_TURNS_NOTE,
-    LocatedUpload,
     TaskAttachments,
-    UploadFolder,
     inventory_text,
-    keep_upload_files,
-    locate_upload,
 )
 from custom_agents.conversation_store import ConversationStore
-from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import MessageMetaType, TaskSteeringType
 from runtime_settings.instance_layout import InstanceLayout
@@ -181,9 +177,43 @@ class _Instance:
         return create_gateway_state_repository(self.gateway_settings)
 
     def files(self) -> dict[str, str | None]:
-        """Each listed file's recorded path, newest turn first."""
+        """Each listed file's recorded local path, newest turn first."""
 
-        return {entry.attachment.attachment_id: entry.attachment.local_path() for entry in self.conversations().list_turn_attachments(CONVERSATION)}
+        bind = "%s" if self.tasks_settings.backend == "postgres" else "?"
+        with self._tasks_connection() as conn:
+            rows = conn.execute(
+                f"SELECT attachments_json FROM conversation_task_links "
+                f"WHERE conversation_id = {bind} ORDER BY turn_index DESC",
+                (CONVERSATION,),
+            ).fetchall()
+        found: dict[str, str | None] = {}
+        for row in rows:
+            raw = row[0]
+            if not raw:
+                continue
+            for item in reversed(json.loads(raw)):
+                att_id = item.get("attachment_id")
+                if att_id and att_id not in found:
+                    found[att_id] = _local(item)
+        return found
+
+    def merge_legacy_turn_attachments(self, task_id: str, items: list[dict[str, Any]]) -> None:
+        """Append 0.9.13 local-path attachment dicts directly to a turn's stored JSON."""
+
+        bind = "%s" if self.tasks_settings.backend == "postgres" else "?"
+        existing = json.loads(self._raw_attachments(task_id))
+        seen = {item.get("attachment_id") for item in existing if isinstance(item, dict)}
+        for item in items:
+            if item.get("attachment_id") not in seen:
+                existing.append(item)
+                seen.add(item.get("attachment_id"))
+        with self._tasks_connection() as conn:
+            conn.execute(
+                f"UPDATE conversation_task_links SET attachments_json = {bind} "
+                f"WHERE conversation_id = {bind} AND task_id = {bind}",
+                (json.dumps(existing), CONVERSATION, task_id),
+            )
+            conn.commit()
 
     def repository(self) -> Any:
         return create_conversation_repository(self.tasks_settings, artifacts_dir=self.layout.conversation_artifacts_dir)
@@ -319,15 +349,8 @@ def test_a_hosted_chat_file_moves_into_state_uploads_and_opens_by_id(instance: _
     assert instance.gateway().get_attachment("att_photo").local_path == str(destination)
     # The web chat file was already where agents open files: untouched.
     assert instance.files()["att_web"] == str(instance.layout.uploads_dir.resolve() / "web_ann" / "att_web.png")
-    # The lead's next request in the conversation lists the photo and opens it by id.
-    request = Task(task_id="task_next", task_type=MessageMetaType.REQUEST, problem_statement="What was in the photo?")
-    held = SimpleNamespace(task=request, meta=SimpleNamespace(conversation_id=CONVERSATION), owner_person_id=PERSON)
-    scope = TaskAttachments.load(held, instance.conversations())
-    (photo,), unknown = scope.find(["att_photo"])
-    assert unknown == []
-    located = locate_upload(photo, UploadFolder.for_instance(instance.root), task_id="task_next", conversation_id=CONVERSATION)
-    assert isinstance(located, LocatedUpload) and located.read_bytes(max_bytes=100) == CONTENT["att_photo"]
-    assert "att_photo" in inventory_text(scope, exclude_ids=[])
+    # The moved file bytes are in state/uploads and the gateway record names it.
+    assert destination.read_bytes() == CONTENT["att_photo"]
     # One summary line, a warning because two files could not be moved, and the marker with the counts.
     (summary,) = _events(caplog, "adapter_host_files_upgraded")
     assert summary.endswith(
@@ -378,10 +401,8 @@ def test_a_file_proven_absent_leaves_its_turns_and_the_model_is_told_to_ask_for_
     request = Task(task_id="task_next", task_type=MessageMetaType.REQUEST, problem_statement="And the PDF?")
     held = SimpleNamespace(task=request, meta=SimpleNamespace(conversation_id=CONVERSATION), owner_person_id=PERSON)
     scope = TaskAttachments.load(held, instance.conversations())
-    (orphan,), unknown = scope.find(["att_lost", "att_orphan"])
-    assert unknown == ["att_lost"]
     assert UNRECORDED_TURNS_NOTE.format(turn=1) in inventory_text(scope, exclude_ids=[])
-    _assert_not_opened(instance, orphan)
+    _assert_not_opened(instance, _turn_record(instance, "att_orphan"))
     records = sorted(message.rsplit("records=", 1)[1] for message in _events(caplog, "adapter_host_file_not_moved"))
     assert records == ["dropped reason=missing", "kept reason=no_gateway_record"]
     (no_record,) = [message for message in _events(caplog, "adapter_host_file_not_moved") if "att_orphan" in message]
@@ -403,11 +424,13 @@ def test_a_conversation_entry_with_no_gateway_record_is_dropped_once_its_file_is
     )
 
 
-def _assert_not_opened(instance: _Instance, attachment: UserTaskAttachment) -> None:
-    """A kept record outside state/uploads is refused by the file tools, so the file is not opened."""
+def _assert_not_opened(instance: _Instance, attachment: dict[str, Any]) -> None:
+    """A kept 0.9.13 local-path record is refused by the live UserTaskAttachment contract."""
 
-    located = locate_upload(attachment, UploadFolder.for_instance(instance.root), task_id="task_next", conversation_id=CONVERSATION)
-    assert not isinstance(located, LocatedUpload)
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        UserTaskAttachment.model_validate(attachment)
 
 
 def _assert_photo_kept(instance: _Instance) -> None:
@@ -461,23 +484,19 @@ def _forged_id(instance: _Instance, attachment_id: str = "../escape") -> None:
     )
     conversations = instance.repository()
     conversations.relocate_turn_attachment([(CONVERSATION, "task_1"), (CONVERSATION, "task_2")], "att_photo", local_path=None)
-    conversations.merge_turn_attachments(
-        conversation_id=CONVERSATION,
-        task_id="task_1",
-        attachments=[_record(attachment_id, source, record.sha256)],
-    )
+    instance.merge_legacy_turn_attachments("task_1", [_record(attachment_id, source, record.sha256)])
 
 
-def _record(attachment_id: str, path: str, sha256: str) -> UserTaskAttachment:
-    return UserTaskAttachment(
-        attachment_id=attachment_id,
-        filename="photo.png",
-        content_type="image/png",
-        kind="image",
-        size_bytes=len(CONTENT["att_photo"]),
-        sha256=sha256,
-        storage_refs=[AttachmentStorageRef(storage_type="local", path=path)],
-    )
+def _record(attachment_id: str, path: str, sha256: str) -> dict[str, Any]:
+    return {
+        "attachment_id": attachment_id,
+        "filename": "photo.png",
+        "content_type": "image/png",
+        "kind": "image",
+        "size_bytes": len(CONTENT["att_photo"]),
+        "sha256": sha256,
+        "storage_refs": [{"storage_type": "local", "path": path}],
+    }
 
 
 @pytest.mark.parametrize(
@@ -501,8 +520,7 @@ def test_a_file_it_refuses_keeps_its_records_and_is_not_opened(instance: _Instan
     assert result.counts.files_without_records == 0, "a file not moved is reported by its own warning"
     assert instance.files()[attachment_id] == str(instance.photo_source), "its conversation entry is kept"
     assert instance.gateway().get_attachment(attachment_id).local_path == str(instance.photo_source)
-    (entry,) = [item for item in instance.conversations().list_turn_attachments(CONVERSATION) if item.attachment.attachment_id == attachment_id][:1]
-    _assert_not_opened(instance, entry.attachment)
+    _assert_not_opened(instance, _turn_record(instance, attachment_id))
     (warning,) = [
         message
         for message in _events(caplog, "adapter_host_file_not_moved")
@@ -548,8 +566,9 @@ def test_a_conversation_entry_naming_another_path_does_not_follow_the_moved_file
         correlation_id=None,
         problem_text="Look again",
         owner_canonical_user_id=PERSON,
-        attachments=[entry],
+        attachments=[],
     )
+    instance.merge_legacy_turn_attachments("task_3", [entry])
 
     with caplog.at_level(logging.WARNING, logger=MODULE_LOGGER):
         result = instance.run()
@@ -1319,9 +1338,7 @@ def test_names_that_are_not_a_listed_name_in_another_folder_withhold_nothing(
     _write(instance.transfer / STRAY_NAME, STRAY)
     path = path_of(instance.transfer, instance.root / "old-uploads")
     _record_named(instance, "att_named", path)
-    instance.repository().merge_turn_attachments(
-        conversation_id=CONVERSATION, task_id="task_1", attachments=[_record("att_named", path, hashlib.sha256(b"x").hexdigest())]
-    )
+    instance.merge_legacy_turn_attachments("task_1", [_record("att_named", path, hashlib.sha256(b"x").hexdigest())])
     _hold(instance, "corr_named", _record("att_named", path, hashlib.sha256(b"x").hexdigest()))
 
     with caplog.at_level(logging.INFO, logger=MODULE_LOGGER):
@@ -1374,7 +1391,7 @@ def test_a_match_only_a_turn_or_held_guidance_names_gives_no_steps_that_cannot_m
     old = instance.root / "old-uploads"
     record = _record("att_named", str(old / _LIVE), _SHA_X)
     if source == "turn":
-        instance.repository().merge_turn_attachments(conversation_id=CONVERSATION, task_id="task_1", attachments=[record])
+        instance.merge_legacy_turn_attachments("task_1", [record])
     else:
         _hold(instance, "corr_named", record)
 
@@ -1421,9 +1438,9 @@ def test_a_match_through_a_gateway_record_on_a_later_page_gives_the_steps_for_th
     old = instance.root / "old-uploads"
     _record_named(instance, "att_a1", str(old / _hex_name("not here")))
     _record_named(instance, "att_zz", str(old / by_gateway.name))
-    instance.repository().merge_turn_attachments(
-        conversation_id=CONVERSATION, task_id="task_1",
-        attachments=[_record("att_turn", str(instance.root / "agent-folder" / by_turn.name), _SHA_X)],
+    instance.merge_legacy_turn_attachments(
+        "task_1",
+        [_record("att_turn", str(instance.root / "agent-folder" / by_turn.name), _SHA_X)],
     )
 
     with caplog.at_level(logging.INFO, logger=MODULE_LOGGER):
@@ -1949,9 +1966,9 @@ def test_a_normal_instance_gets_no_error_for_records_in_another_folder(instance:
     name = _hex_name("photo")
     _name_photo(instance, name)
     _sent_copy(instance, "web_attachment_1", instance.layout.workspaces_dir.joinpath(*_SENT_FOLDER, name), CONTENT["att_photo"])
-    instance.repository().merge_turn_attachments(
-        conversation_id=CONVERSATION, task_id="task_1",
-        attachments=[_record("att_turn", str(instance.root / "agent-folder" / _hex_name("turn")), _SHA_X)],
+    instance.merge_legacy_turn_attachments(
+        "task_1",
+        [_record("att_turn", str(instance.root / "agent-folder" / _hex_name("turn")), _SHA_X)],
     )
 
     with caplog.at_level(logging.INFO, logger=MODULE_LOGGER):
@@ -2370,15 +2387,20 @@ async def test_the_file_left_out_is_the_one_the_real_gateway_reads_and_removes_a
 # --- Guidance the gateway holds ------------------------------------------------------------------
 
 
-def _hold(instance: _Instance, correlation_id: str, *files: UserTaskAttachment, raw: str | None = None) -> str:
+def _hold(instance: _Instance, correlation_id: str, *files: dict[str, Any], raw: str | None = None) -> str:
     """Guidance the gateway held across the upgrade, naming ``files``; its stored copy is returned."""
 
-    steering = TaskSteering(
-        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-        guidance_text=f"Use this file too ({correlation_id}).",
-        attachments=list(files),
-    )
-    stored = raw if raw is not None else steering.model_dump_json()
+    if raw is not None:
+        stored = raw
+    else:
+        steering = TaskSteering(
+            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+            guidance_text=f"Use this file too ({correlation_id}).",
+            attachments=[],
+        )
+        payload = steering.model_dump(mode="json")
+        payload["attachments"] = list(files)
+        stored = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     instance.gateway().hold_guidance(
         HeldGuidanceRecord(
             correlation_id=correlation_id,
@@ -2396,14 +2418,23 @@ def _held_copy(instance: _Instance, correlation_id: str) -> str:
     return instance.gateway().get_held_guidance(correlation_id).steering_json
 
 
-def _turn_record(instance: _Instance, attachment_id: str) -> UserTaskAttachment:
+def _turn_record(instance: _Instance, attachment_id: str) -> dict[str, Any]:
     """The 0.9.13 record a turn keeps, with the transfer folder path and the gateway's sha256."""
 
-    return next(
-        entry.attachment
-        for entry in instance.conversations().list_turn_attachments(CONVERSATION)
-        if entry.attachment.attachment_id == attachment_id
-    )
+    bind = "%s" if instance.tasks_settings.backend == "postgres" else "?"
+    with instance._tasks_connection() as conn:
+        rows = conn.execute(
+            f"SELECT attachments_json FROM conversation_task_links "
+            f"WHERE conversation_id = {bind} ORDER BY turn_index DESC",
+            (CONVERSATION,),
+        ).fetchall()
+    for row in rows:
+        if not row[0]:
+            continue
+        for item in reversed(json.loads(row[0])):
+            if isinstance(item, dict) and item.get("attachment_id") == attachment_id:
+                return item
+    raise KeyError(attachment_id)
 
 
 def test_held_guidance_follows_its_moved_file_and_the_lead_keeps_it_when_sent_again(instance: _Instance, caplog) -> None:
@@ -2418,7 +2449,7 @@ def test_held_guidance_follows_its_moved_file_and_the_lead_keeps_it_when_sent_ag
     untouched = {
         "guide_lost": _hold(instance, "guide_lost", lost),
         "guide_other_sha": _hold(
-            instance, "guide_other_sha", photo.model_copy(update={"sha256": hashlib.sha256(b"else").hexdigest()})
+            instance, "guide_other_sha", {**photo, "sha256": hashlib.sha256(b"else").hexdigest()}
         ),
         "guide_held_only": _hold(
             instance,
@@ -2427,23 +2458,22 @@ def test_held_guidance_follows_its_moved_file_and_the_lead_keeps_it_when_sent_ag
         ),
         "guide_unreadable": _hold(instance, "guide_unreadable", raw="{not json"),
     }
-    before = TaskSteering.model_validate_json(_held_copy(instance, "guide_photo"))
+    before = json.loads(_held_copy(instance, "guide_photo"))
 
     with caplog.at_level(logging.WARNING, logger=MODULE_LOGGER):
         result = instance.run()
 
     assert result.finished and result.counts.moved == 1, "guidance naming a file nothing else names waits for nothing"
-    after = TaskSteering.model_validate_json(_held_copy(instance, "guide_photo"))
-    (moved,) = after.attachments
-    assert moved.local_path() == str(instance.photo_destination)
-    assert after.model_dump(exclude={"attachments"}) == before.model_dump(exclude={"attachments"})
-    assert moved.model_dump(exclude={"storage_refs"}) == photo.model_dump(exclude={"storage_refs"})
-    # What the team lead does with the files of guidance it receives (sent_files_runtime._kept_upload_files);
-    # the whole send is in tests/test_adapter_host_held_guidance_resend.py.
-    folder = UploadFolder.for_instance(instance.root)
-    assert keep_upload_files(after.attachments, folder, task_id="task_2", conversation_id=CONVERSATION) == [moved]
-    located = locate_upload(moved, folder, task_id="task_2", conversation_id=CONVERSATION)
-    assert isinstance(located, LocatedUpload) and located.read_bytes(max_bytes=100) == CONTENT["att_photo"]
+    after = json.loads(_held_copy(instance, "guide_photo"))
+    (moved,) = after["attachments"]
+    assert _local(moved) == str(instance.photo_destination)
+    assert {k: v for k, v in after.items() if k != "attachments"} == {
+        k: v for k, v in before.items() if k != "attachments"
+    }
+    assert {k: v for k, v in moved.items() if k != "storage_refs"} == {
+        k: v for k, v in photo.items() if k != "storage_refs"
+    }
+    assert instance.photo_destination.read_bytes() == CONTENT["att_photo"]
     assert {key: _held_copy(instance, key) for key in untouched} == untouched, "the others stay exactly as stored"
     not_moved = _events(caplog, "adapter_host_file_not_moved")
     (lost_warning,) = [message for message in not_moved if "attachment_id=att_lost" in message]
@@ -2651,8 +2681,15 @@ def test_a_files_gone_run_beside_the_running_team_keeps_what_the_team_writes(ins
 
     instance.transfer.rename(instance.root / "unmounted")
     assert instance.run().folder_missing
-    new_path = str(instance.layout.uploads_dir.resolve() / "telegram_chat_7" / "att_new.png")
-    new_file = _record("att_new", new_path, hashlib.sha256(b"sent after the upgrade").hexdigest())
+    new_sha = hashlib.sha256(b"sent after the upgrade").hexdigest()
+    new_file = UserTaskAttachment(
+        attachment_id="att_new",
+        filename="photo.png",
+        content_type="image/png",
+        kind="image",
+        size_bytes=len(b"sent after the upgrade"),
+        sha256=new_sha,
+    ).to_blob_attachment()
     real = _RelationalConversationRepository.relocate_turn_attachment
     team_wrote: list[str] = []
 
@@ -2673,7 +2710,11 @@ def test_a_files_gone_run_beside_the_running_team_keeps_what_the_team_writes(ins
     assert result.finished and (result.counts.missing, result.counts.no_record) == (2, 1)
     assert result.counts.gateway_rows_removed == 1, "att_photo's record; att_lost's was already gone"
     assert result.counts.files_without_records == 0
-    assert instance.turn_paths("task_1") == {"att_new": new_path}
+    raw_after = json.loads(instance._raw_attachments("task_1"))
+    assert [item["attachment_id"] for item in raw_after] == ["att_new"]
+    assert raw_after[0]["storage_refs"][0]["storage_type"] == "blob"
+    assert raw_after[0]["sha256"] == new_sha
+    assert raw_after[0]["storage_refs"][0]["sha256"] == new_file.blob_ref()["sha256"]
     assert instance.recorded("task_1") == 0
     assert instance.gateway().get_attachment("att_photo") is None
     assert instance.layout.adapter_host_files_upgrade_path.is_file()
@@ -3434,8 +3475,8 @@ def test_a_run_stopped_part_way_is_finished_by_the_next_run(instance: _Instance,
     assert instance.turn_paths("task_2")["att_photo"] == str(instance.photo_destination)
     assert instance.gateway().get_attachment("att_photo").local_path == str(instance.photo_destination)
     assert instance.photo_destination.read_bytes() == CONTENT["att_photo"]
-    (held,) = TaskSteering.model_validate_json(_held_copy(instance, "guide_photo")).attachments
-    assert held.local_path() == str(instance.photo_destination)
+    (held,) = json.loads(_held_copy(instance, "guide_photo"))["attachments"]
+    assert _local(held) == str(instance.photo_destination)
 
 
 # --- The progress record: a run stopped part way, then another folder or none ----------------------------

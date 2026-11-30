@@ -32,6 +32,7 @@ from assistant_gateway.domain.identity import (
     GatewayUserTeamMembershipRecord,
     GatewayUserWebInviteRecord,
     GatewayUserWebTokenRecord,
+    PendingDepartureRefsRecord,
     TeamRoleHolderRequired,
 )
 from assistant_gateway.domain.request_state import (
@@ -184,6 +185,18 @@ def _holder_required(
 
 def _json_dumps(value: Optional[dict[str, Any]]) -> str:
     return json.dumps(value or {}, sort_keys=True)
+
+
+def _parse_pending_delivery_refs(value: Any) -> tuple[str, ...]:
+    if not value:
+        return ()
+    try:
+        parsed = json.loads(str(value))
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    return tuple(sorted({str(item) for item in parsed if isinstance(item, str) and item}))
 
 
 def _transcript_attachment_json(
@@ -468,9 +481,12 @@ class GatewayStateRepository(
         owner_canonical_user_id: Optional[str] = None,
         active_task_id: Optional[str] = None,
         run_state: Optional[str] = None,
+        original_message_id: Optional[str] = None,
     ) -> None: ...
 
     def get_request(self, correlation_id: str) -> Optional[RequestRecord]: ...
+
+    def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]: ...
 
     def update_request_status(self, correlation_id: str, status: str) -> None: ...
 
@@ -556,6 +572,8 @@ class GatewayStateRepository(
         query_text: str,
         query_payload_json: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
+        asking_agent_id: Optional[str] = None,
+        asking_agent_role: Optional[str] = None,
     ) -> PendingQueryAdded: ...
 
     def get_pending_query(self, task_query_id: str) -> Optional[PendingQueryRecord]: ...
@@ -592,6 +610,10 @@ class GatewayStateRepository(
     def get_scheduled_target_by_conversation_id(
         self, conversation_id: str
     ) -> Optional[ScheduledTargetRecord]: ...
+
+    def list_scheduled_targets(
+        self, *, limit: int = 10_000
+    ) -> list[ScheduledTargetRecord]: ...
 
     def remove_scheduled_target(self, scheduled_job_id: str) -> bool: ...
 
@@ -780,6 +802,29 @@ class GatewayStateRepository(
         *,
         now_utc: str,
     ) -> GatewayUserSignInRevocation: ...
+
+    def list_person_session_keys(self, canonical_user_id: str) -> tuple[str, ...]: ...
+
+    def record_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        delivery_refs: Sequence[str],
+        *,
+        actor_person_id: str,
+    ) -> tuple[str, ...]: ...
+
+    def get_pending_departure_refs(self, team_id: str, person_id: str) -> tuple[str, ...]: ...
+
+    def list_pending_departure_refs(self, team_id: str) -> list[PendingDepartureRefsRecord]: ...
+
+    def clear_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        *,
+        deleted_refs: Optional[Sequence[str]] = None,
+    ) -> tuple[str, ...]: ...
 
     def forget_person_records(self, canonical_user_id: str) -> GatewayPersonRecordsDeleted: ...
 
@@ -1216,7 +1261,8 @@ class _RelationalGatewayStateRepository:
                     status TEXT NOT NULL,
                     run_state TEXT,
                     agent_types_json TEXT,
-                    first_agent_at TEXT
+                    first_agent_at TEXT,
+                    original_message_id TEXT
                 )
                 """
             )
@@ -1230,6 +1276,7 @@ class _RelationalGatewayStateRepository:
             ensure_column(conn, "gateway_requests", "agent_types_json", "TEXT", logger=self._logger)
             # When its first agent was recorded: orders the trail, never rewritten (continuations rewrite created_at).
             ensure_column(conn, "gateway_requests", "first_agent_at", "TEXT", logger=self._logger)
+            ensure_column(conn, "gateway_requests", "original_message_id", "TEXT", logger=self._logger)
             # Agents name a request by its task (storage.gateway_agent_trails.record_request_agent). Created after
             # the column's ensure_column, so a store from before active_task_id opens too.
             conn.execute(
@@ -1391,10 +1438,14 @@ class _RelationalGatewayStateRepository:
                     queued_at TEXT NOT NULL,
                     shown_at TEXT,
                     status TEXT NOT NULL,
-                    closed_at TEXT
+                    closed_at TEXT,
+                    asking_agent_id TEXT,
+                    asking_agent_role TEXT
                 )
                 """
             )
+            ensure_column(conn, "gateway_questions", "asking_agent_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "gateway_questions", "asking_agent_role", "TEXT", logger=self._logger)
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_gateway_questions_session
@@ -1527,6 +1578,18 @@ class _RelationalGatewayStateRepository:
             ensure_column(
                 conn, "gateway_scheduled_targets", "owner_canonical_user_id", "TEXT",
                 logger=self._logger,
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gateway_pending_departure_refs (
+                    team_id TEXT NOT NULL,
+                    person_id TEXT NOT NULL,
+                    actor_person_id TEXT NOT NULL,
+                    delivery_refs_json TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (team_id, person_id)
+                )
+                """
             )
             conn.execute(
                 """
@@ -2857,6 +2920,7 @@ class _RelationalGatewayStateRepository:
         owner_canonical_user_id: Optional[str] = None,
         active_task_id: Optional[str] = None,
         run_state: Optional[str] = None,
+        original_message_id: Optional[str] = None,
     ) -> None:
         created_at = utc_now_iso()
         owner = owner_canonical_user_id
@@ -2872,9 +2936,9 @@ class _RelationalGatewayStateRepository:
                     (
                         correlation_id, session_key, request_kind, request_text, conversation_id,
                         followup_to_task_id, owner_canonical_user_id, created_at, status,
-                        active_task_id, run_state
+                        active_task_id, run_state, original_message_id
                     )
-                    VALUES ({", ".join([bind] * 11)})
+                    VALUES ({", ".join([bind] * 12)})
                     ON CONFLICT(correlation_id) DO UPDATE SET
                         session_key = excluded.session_key,
                         request_kind = excluded.request_kind,
@@ -2885,7 +2949,8 @@ class _RelationalGatewayStateRepository:
                         created_at = excluded.created_at,
                         status = excluded.status,
                         active_task_id = COALESCE(excluded.active_task_id, gateway_requests.active_task_id),
-                        run_state = COALESCE(excluded.run_state, gateway_requests.run_state)
+                        run_state = COALESCE(excluded.run_state, gateway_requests.run_state),
+                        original_message_id = COALESCE(excluded.original_message_id, gateway_requests.original_message_id)
                     """,
                     (
                         correlation_id,
@@ -2899,6 +2964,7 @@ class _RelationalGatewayStateRepository:
                         status,
                         active_task_id,
                         run_state,
+                        original_message_id,
                     ),
                 )
                 conn.commit()
@@ -2916,11 +2982,31 @@ class _RelationalGatewayStateRepository:
                 f"""
                 SELECT correlation_id, session_key, request_kind, request_text, conversation_id,
                        followup_to_task_id, created_at, status, owner_canonical_user_id,
-                       active_task_id, run_state
+                       active_task_id, run_state, original_message_id
                 FROM gateway_requests
                 WHERE correlation_id = {self._dialect.bind}
                 """,
                 (correlation_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return RequestRecord(**dict(row))
+
+    def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]:
+        if not active_task_id:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT correlation_id, session_key, request_kind, request_text, conversation_id,
+                       followup_to_task_id, created_at, status, owner_canonical_user_id,
+                       active_task_id, run_state, original_message_id
+                FROM gateway_requests
+                WHERE active_task_id = {self._dialect.bind}
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (active_task_id,),
             ).fetchone()
         if not row:
             return None
@@ -2938,7 +3024,7 @@ class _RelationalGatewayStateRepository:
                 f"""
                 SELECT correlation_id, session_key, request_kind, request_text, conversation_id,
                        followup_to_task_id, created_at, status, owner_canonical_user_id,
-                       active_task_id, run_state
+                       active_task_id, run_state, original_message_id
                 FROM gateway_requests
                 WHERE session_key = {bind}
                   AND COALESCE(conversation_id, '') = {bind}
@@ -3192,7 +3278,7 @@ class _RelationalGatewayStateRepository:
                 f"""
                 SELECT correlation_id, session_key, request_kind, request_text, conversation_id,
                        followup_to_task_id, created_at, status, owner_canonical_user_id,
-                       active_task_id, run_state
+                       active_task_id, run_state, original_message_id
                 FROM gateway_requests
                 WHERE session_key = {self._dialect.bind}
                 ORDER BY created_at DESC
@@ -3594,7 +3680,7 @@ class _RelationalGatewayStateRepository:
     _QUESTION_COLUMNS = (
         "task_query_id, session_key, correlation_id, parent_task_id, conversation_id, "
         "owner_canonical_user_id, query_text, query_payload_json, created_at, queued_at, "
-        "shown_at, status, closed_at"
+        "shown_at, status, closed_at, asking_agent_id, asking_agent_role"
     )
 
     def _question_rows(
@@ -3618,6 +3704,8 @@ class _RelationalGatewayStateRepository:
         query_text: str,
         query_payload_json: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
+        asking_agent_id: Optional[str] = None,
+        asking_agent_role: Optional[str] = None,
     ) -> PendingQueryAdded:
         """Keep one arriving question behind the session's earlier open ones.
 
@@ -3655,11 +3743,13 @@ class _RelationalGatewayStateRepository:
                 status=PendingQueryStatus.OPEN.value,
                 query_payload_json=query_payload_json,
                 owner_canonical_user_id=owner,
+                asking_agent_id=asking_agent_id,
+                asking_agent_role=asking_agent_role,
             )
             cursor = conn.execute(
                 f"""
                 INSERT INTO gateway_questions ({self._QUESTION_COLUMNS})
-                VALUES ({", ".join([bind] * 13)})
+                VALUES ({", ".join([bind] * 15)})
                 ON CONFLICT(task_query_id) DO NOTHING
                 """,
                 (
@@ -3676,6 +3766,8 @@ class _RelationalGatewayStateRepository:
                     record.shown_at,
                     record.status,
                     record.closed_at,
+                    record.asking_agent_id,
+                    record.asking_agent_role,
                 ),
             )
             if cursor.rowcount <= 0:
@@ -3891,6 +3983,21 @@ class _RelationalGatewayStateRepository:
         if not row:
             return None
         return ScheduledTargetRecord(**dict(row))
+
+    def list_scheduled_targets(
+        self, *, limit: int = 10_000
+    ) -> list[ScheduledTargetRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id
+                FROM gateway_scheduled_targets
+                ORDER BY updated_at DESC
+                LIMIT {self._dialect.bind}
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [ScheduledTargetRecord(**dict(row)) for row in rows]
 
     def remove_scheduled_target(self, scheduled_job_id: str) -> bool:
         with self._connect() as conn:
@@ -5220,21 +5327,173 @@ class _RelationalGatewayStateRepository:
         "gateway_user_appearance_preferences",
     )
 
+    _PERSON_SESSION_KEY_TABLES = (
+        "gateway_sessions",
+        "gateway_requests",
+        "gateway_questions",
+        "gateway_transcript_messages",
+        "gateway_attachments",
+        "gateway_scheduled_targets",
+    )
+
+    def _person_session_keys_in(self, conn: Any, canonical_user_id: str) -> tuple[str, ...]:
+        bind = self._dialect.bind
+        return tuple(
+            sorted(
+                {
+                    str(row[0])
+                    for table in self._PERSON_SESSION_KEY_TABLES
+                    for row in conn.execute(
+                        f"SELECT session_key FROM {table} WHERE owner_canonical_user_id = {bind}",
+                        (canonical_user_id,),
+                    ).fetchall()
+                    if row[0]
+                }
+            )
+        )
+
+    def list_person_session_keys(self, canonical_user_id: str) -> tuple[str, ...]:
+        """Return all distinct gateway session keys owned by ``canonical_user_id`` (sessions + scheduled targets, F9)."""
+
+        with self._connect() as conn:
+            return self._person_session_keys_in(conn, canonical_user_id)
+
+    def _lock_pending_departure_refs(self, conn: Any, team_id: str, person_id: str) -> None:
+        """Acquire an exclusive write lock for ``(team_id, person_id)`` pending departure refs (F18 / CON-4)."""
+
+        conn.begin_write()
+        if self._dialect is POSTGRES:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"gateway_pending_departure_refs:{team_id}:{person_id}",),
+            )
+
+    def record_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        delivery_refs: Sequence[str],
+        *,
+        actor_person_id: str,
+    ) -> tuple[str, ...]:
+        """Merge and persist unconfirmed departure ``delivery_refs`` owned by the gateway (F9, C08, F18)."""
+
+        cleaned = {str(ref) for ref in delivery_refs if isinstance(ref, str) and ref}
+        bind = self._dialect.bind
+        now = utc_now_iso()
+        with self._connect() as conn:
+            self._lock_pending_departure_refs(conn, team_id, person_id)
+            row = conn.execute(
+                f"SELECT delivery_refs_json FROM gateway_pending_departure_refs "
+                f"WHERE team_id = {bind} AND person_id = {bind}",
+                (team_id, person_id),
+            ).fetchone()
+            existing = _parse_pending_delivery_refs(row[0] if row is not None else None)
+            merged = tuple(sorted(set(existing) | cleaned))
+            if not merged:
+                conn.commit()
+                return ()
+            conn.execute(
+                f"""
+                INSERT INTO gateway_pending_departure_refs (
+                    team_id, person_id, actor_person_id, delivery_refs_json, updated_at_utc
+                ) VALUES ({bind}, {bind}, {bind}, {bind}, {bind})
+                ON CONFLICT(team_id, person_id) DO UPDATE SET
+                    actor_person_id = excluded.actor_person_id,
+                    delivery_refs_json = excluded.delivery_refs_json,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (team_id, person_id, actor_person_id, json.dumps(list(merged)), now),
+            )
+            conn.commit()
+        return merged
+
+    def get_pending_departure_refs(self, team_id: str, person_id: str) -> tuple[str, ...]:
+        """Return unconfirmed departure ``delivery_refs`` stored by the gateway for ``(team_id, person_id)``."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT delivery_refs_json FROM gateway_pending_departure_refs "
+                f"WHERE team_id = {bind} AND person_id = {bind}",
+                (team_id, person_id),
+            ).fetchone()
+        return _parse_pending_delivery_refs(row[0] if row is not None else None)
+
+    def list_pending_departure_refs(self, team_id: str) -> list[PendingDepartureRefsRecord]:
+        """Return all unconfirmed departure delivery-ref rows for ``team_id`` (for startup/upkeep retry, C08)."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT team_id, person_id, actor_person_id, delivery_refs_json, updated_at_utc "
+                f"FROM gateway_pending_departure_refs WHERE team_id = {bind} ORDER BY updated_at_utc ASC",
+                (team_id,),
+            ).fetchall()
+        records: list[PendingDepartureRefsRecord] = []
+        for row in rows:
+            refs = _parse_pending_delivery_refs(row["delivery_refs_json"])
+            if not refs:
+                continue
+            records.append(
+                PendingDepartureRefsRecord(
+                    team_id=str(row["team_id"]),
+                    person_id=str(row["person_id"]),
+                    actor_person_id=str(row["actor_person_id"]),
+                    delivery_refs=refs,
+                    updated_at_utc=str(row["updated_at_utc"]),
+                )
+            )
+        return records
+
+    def clear_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        *,
+        deleted_refs: Optional[Sequence[str]] = None,
+    ) -> tuple[str, ...]:
+        """Remove confirmed departure ``delivery_refs`` (or the whole row when ``deleted_refs is None``, F9/C08/F18)."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            self._lock_pending_departure_refs(conn, team_id, person_id)
+            if deleted_refs is None:
+                conn.execute(
+                    f"DELETE FROM gateway_pending_departure_refs WHERE team_id = {bind} AND person_id = {bind}",
+                    (team_id, person_id),
+                )
+                conn.commit()
+                return ()
+            row = conn.execute(
+                f"SELECT delivery_refs_json FROM gateway_pending_departure_refs "
+                f"WHERE team_id = {bind} AND person_id = {bind}",
+                (team_id, person_id),
+            ).fetchone()
+            existing = _parse_pending_delivery_refs(row[0] if row is not None else None)
+            confirmed = {str(ref) for ref in deleted_refs if isinstance(ref, str) and ref}
+            remaining = tuple(sorted(set(existing) - confirmed))
+            if not remaining:
+                conn.execute(
+                    f"DELETE FROM gateway_pending_departure_refs WHERE team_id = {bind} AND person_id = {bind}",
+                    (team_id, person_id),
+                )
+            else:
+                conn.execute(
+                    f"UPDATE gateway_pending_departure_refs "
+                    f"SET delivery_refs_json = {bind}, updated_at_utc = {bind} "
+                    f"WHERE team_id = {bind} AND person_id = {bind}",
+                    (json.dumps(list(remaining)), utc_now_iso(), team_id, person_id),
+                )
+            conn.commit()
+        return remaining
+
     def forget_person_records(self, canonical_user_id: str) -> GatewayPersonRecordsDeleted:
         """Delete a removed person's chat sessions, transcripts, sign-ins and preferences in one transaction."""
 
         bind = self._dialect.bind
         with self._connect() as conn:
-            session_keys = sorted(
-                {
-                    str(row[0])
-                    for table in ("gateway_sessions", "gateway_transcript_messages", "gateway_attachments")
-                    for row in conn.execute(
-                        f"SELECT session_key FROM {table} WHERE owner_canonical_user_id = {bind}",
-                        (canonical_user_id,),
-                    ).fetchall()
-                }
-            )
+            session_keys = self._person_session_keys_in(conn, canonical_user_id)
             paths = tuple(
                 str(row[0])
                 for row in conn.execute(
@@ -5271,6 +5530,7 @@ class _RelationalGatewayStateRepository:
             transcript_messages=max(transcript, 0),
             sign_ins=sign_ins,
             attachment_paths=paths,
+            session_keys=session_keys,
         )
 
     # -- a person's history clean-up (assistant_gateway.history_cleanup) ----------------

@@ -88,9 +88,9 @@ from typing import Any, Iterable
 from pydantic import ValidationError
 
 from access_control.authority_verifier import IdentityRejected, VerifiedTaskToken
-from custom_agents.instance_delivery_context import configured_owner_route
+from custom_agents.instance_delivery_context import configured_owner_route, has_delivery_ref
 from custom_agents.agent_liveness import LivenessPurpose, owner_liveness, parse_utc, retain_decisions
-from custom_agents.conversation_attachments import TaskAttachments, UploadFolder, points_into_upload_folder
+from custom_agents.conversation_attachments import TaskAttachments, has_valid_blob_ref
 from custom_agents.durable_owner_scope import manager_durable_scope_id
 from custom_agents.liveness_observation import heartbeat_checks_deferred
 from custom_agents.task_steering_runtime import GUIDANCE_ACCEPTED_EVENT, GUIDANCE_STEERING_KEY
@@ -153,17 +153,23 @@ def request_chat_route(
     so it is used only for a verified ``person_id``: work verified for nobody
     (an unsigned request, or a chat app's request on a team with gateway users
     off) reaches only its own chat, the one it came from, or no chat.
+    A ``GatewayContext`` without a non-empty ``delivery_ref`` (for instance a
+    pre-upgrade 0.9 message whose legacy chat fields were dropped on decode)
+    cannot be routed on protocol 1, so it falls through to the configured
+    owner route (when that carries a ``delivery_ref``) or returns ``None``.
     """
     context = getattr(meta, "gateway_context", None)
     route = getattr(header, "response_routing_key", None)
-    if context is not None and route and route not in agent_ids:
+    if context is not None and has_delivery_ref(context) and route and route not in agent_ids:
         return ChatRoute(route, context)
     configured = (
         configured_owner_route(getattr(agent, "instance_config_path", None), person_id)
         if person_id
         else None
     )
-    return ChatRoute(*configured) if configured else None
+    if configured and has_delivery_ref(configured[1]):
+        return ChatRoute(*configured)
+    return None
 
 
 def stuck_task_settings(agent: Any) -> StuckTaskSettings:
@@ -588,12 +594,11 @@ class StuckTasks:
         ``state/uploads`` (``UploadFolder``, the folder the file tools open)
         is one to send again.
         """
-        uploads = UploadFolder.for_agent(self.agent)
         files_by_request: dict[str, dict[str, str]] = {}  # request task id -> attachment id -> file name
         for task in held.values():
             try:
                 sent = [*TaskAttachments.load(task.record, None).own, *_guidance_files(task.record.task)]
-                old = [attachment for attachment in sent if not points_into_upload_folder(attachment, uploads)]
+                old = [attachment for attachment in sent if not has_valid_blob_ref(attachment)]
             except Exception as exc:
                 # The error's text may name a stored path, so only its type is logged.
                 logger.warning(

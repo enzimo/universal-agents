@@ -78,6 +78,7 @@ class GatewayRequestService:
         owner_canonical_user_id: str | None = None,
         active_task_id: str | None = None,
         run_state: str | None = None,
+        original_message_id: str | None = None,
     ) -> None:
         """Record a request row; ``run_state="running"`` may raise ``ThreadRequestRunning``."""
 
@@ -103,10 +104,14 @@ class GatewayRequestService:
             owner_canonical_user_id=owner_canonical_user_id,
             active_task_id=active_task_id,
             run_state=run_state,
+            original_message_id=original_message_id,
         )
 
     def get(self, correlation_id: str) -> RequestRecord | None:
         return self._repository.get_request(correlation_id)
+
+    def get_by_task_id(self, active_task_id: str) -> RequestRecord | None:
+        return self._repository.get_request_by_task_id(active_task_id)
 
     def update_status(self, correlation_id: str, status: str) -> None:
         self._repository.update_request_status(correlation_id, status)

@@ -75,13 +75,20 @@ from custom_messages.enums import (
     TaskQueryReason,
 )
 from custom_messages.transport_codec import decode_envelope, encode_envelope
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.user_attachment_tools import inspect_user_attachment
+from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
 from runtime_settings.instance_layout import InstanceLayout
 from tests.broker_access_support import (
     bind_gateway_test_signer,
     forget_task_context_keys,
     signed_task_token,
     use_broker_authority_verifier,
+)
+from tests.protocol1_work_support import (
+    CapturedProtocol1Frame,
+    attach_agent_protocol1_work,
+    attach_gateway_protocol1_work,
 )
 from tests.task_work_support import use_agent
 from tests.test_conversation_attachments_regression import ANN, CONVERSATION, TEAM, _admit, _answer, _lead
@@ -175,7 +182,7 @@ def _turn_files_of(agent: Any, task_id: str) -> list[str]:
 
 
 class _TeamLead:
-    """The gateway's manager transport, delivering each envelope as NATS would to a real team lead.
+    """The gateway's manager transport, delivering each protocol 1 frame to a real team lead.
 
     A new request gets one question back (asked the way the lead records its
     own questions); an answer and any later request are handled and finished.
@@ -188,12 +195,76 @@ class _TeamLead:
         self.gateway: UserGateway | None = None
         self.durable: list[MessageEnvelope] = []
         self.ask_next_request = True
+        self.p1: Any = None
 
-    async def publish_durable(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
-        del routing_key
-        envelope = decode_envelope(encode_envelope(envelope))
+    async def on_protocol1_publish(self, captured: CapturedProtocol1Frame) -> None:
+        if captured.kind not in ("task.request", "task.answer"):
+            return
+        body = captured.body
+        token = (
+            AuthorityTokenRecord.model_validate(captured.authority)
+            if captured.authority is not None
+            else None
+        )
+        assert self.gateway is not None
+        if captured.kind == "task.request":
+            work = body.get("work") or {}
+            task_id = str(body["task_id"])
+            req_record = self.gateway.state_store.get_request_by_task_id(task_id)
+            corr_id = req_record.correlation_id if req_record is not None else None
+            content: Any = Task(
+                task_id=task_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=str(body.get("instructions") or ""),
+                attachments=decode_protocol1_attachments(body.get("attachments")),
+            )
+            envelope = MessageEnvelope(
+                msg_content=content,
+                msg_header=MessageHeader(from_agent_id="gateway", to_routing_path=LEAD_ID, agent_signature=""),
+                msg_meta=MessageMeta(
+                    msg_correlation_id=corr_id,
+                    conversation_id=work.get("conversation_id"),
+                    followup_to_task_id=work.get("follows_task_id"),
+                    requester_type=RequesterType.USER_REQUESTER,
+                    is_response_requested=True,
+                    gateway_context=GatewayContext(
+                        delivery_ref=work.get("delivery_ref"),
+                        delivery_mode=work.get("delivery_mode") or "interactive",
+                        task_context=token,
+                    ),
+                ),
+            )
+        else:
+            question_id = str(body["question_id"])
+            task_id = str(body["task_id"])
+            pending = self.gateway.state_store.get_pending_query(question_id)
+            corr_id = pending.correlation_id if pending is not None else None
+            conv_id = pending.conversation_id if pending is not None else None
+            content = TaskQuery(
+                task_query_id=question_id,
+                parent_task_id=task_id,
+                query_type=MessageMetaType.RESPONSE,
+                message=str(body.get("text") or body.get("decision") or ""),
+                attachments=decode_protocol1_attachments(body.get("attachments")),
+                selected_choice_ids=list(body.get("selected_choice_ids") or ()),
+            )
+            envelope = MessageEnvelope(
+                msg_content=content,
+                msg_header=MessageHeader(from_agent_id="gateway", to_routing_path=LEAD_ID, agent_signature=""),
+                msg_meta=MessageMeta(
+                    msg_correlation_id=corr_id,
+                    conversation_id=conv_id,
+                    requester_type=RequesterType.USER_REQUESTER,
+                    is_response_requested=True,
+                    gateway_context=GatewayContext(
+                        delivery_mode="interactive",
+                        task_context=token,
+                    ),
+                ),
+            )
+        if self.p1 is not None:
+            self.agent._protocol1_blob_store = self.p1.blob_store
         self.durable.append(envelope)
-        content = envelope.msg_content
         if isinstance(content, Task):
             await task_message_runtime._handle_task_request(
                 self.agent, content, envelope.msg_header, envelope.msg_meta
@@ -264,6 +335,7 @@ def _web_chat_gateway(tmp_path: Path, layout: InstanceLayout, lead: _TeamLead, m
     )
     bind_gateway_test_signer(gateway)
     lead.gateway = gateway
+    lead.p1 = attach_gateway_protocol1_work(gateway, on_publish=lead.on_protocol1_publish)
     return gateway
 
 
@@ -356,7 +428,15 @@ async def test_the_chat_bridge_sends_the_files_of_an_answer_with_it(tmp_path: Pa
     await chat.person_says_with(photo, text="This pan.")
 
     [answer] = chat.lead.answers()
-    assert (answer.task_query_id, answer.message, answer.attachments) == (first.task_query_id, "This pan.", [photo])
+    assert (answer.task_query_id, answer.message) == (first.task_query_id, "This pan.")
+    [att] = answer.attachments
+    assert (att.attachment_id, att.filename, att.sha256, att.size_bytes) == (
+        photo.attachment_id,
+        photo.filename,
+        photo.sha256,
+        photo.size_bytes,
+    )
+    assert att.blob_ref() is not None
     envelope = chat.lead.durable[-1]
     signed = context_verifier().verify_root_task(
         envelope.msg_meta.gateway_context.task_context, team_id=chat.config.manager.team_id, require_issuer="gateway"
@@ -376,17 +456,24 @@ async def test_files_alone_answer_a_question_in_the_chat_bridge(tmp_path: Path) 
     await chat.person_says_with(photo, text="")
 
     [answer] = chat.lead.answers()
-    assert (answer.task_query_id, answer.message, answer.attachments) == (
+    assert (answer.task_query_id, answer.message) == (
         first.task_query_id,
         "User sent attachment(s).",
-        [photo],
     )
+    [att] = answer.attachments
+    assert (att.attachment_id, att.filename, att.sha256, att.size_bytes) == (
+        photo.attachment_id,
+        photo.filename,
+        photo.sha256,
+        photo.size_bytes,
+    )
+    assert att.blob_ref() is not None
 
 
 def _chat_upload(chat: _Chat, name: str) -> UserTaskAttachment:
     """A file the chat's adapter stored for the person's message."""
 
-    return store_inbound_attachment_bytes_with_policy(
+    stored = store_inbound_attachment_bytes_with_policy(
         data=b"\x89PNG\r\n\x1a\n" + name.encode(),
         filename=name,
         content_type="image/png",
@@ -394,7 +481,22 @@ def _chat_upload(chat: _Chat, name: str) -> UserTaskAttachment:
         session_key=chat.session.session_key,
         conversation_id=chat.session.conversation_id,
         origin="telegram",
-    ).attachment
+    )
+    att = stored.attachment
+    chat.store.upsert_attachment(
+        attachment_id=att.attachment_id,
+        session_key=chat.session.session_key,
+        conversation_id=chat.session.conversation_id,
+        correlation_id=None,
+        filename=att.filename,
+        content_type=att.content_type,
+        kind=att.kind,
+        size_bytes=att.size_bytes,
+        sha256=att.sha256,
+        local_path=str(stored.local_path),
+        owner_canonical_user_id=chat.config.user.canonical_user_id,
+    )
+    return att
 
 
 async def _person_says_with(self: _Chat, attachment: UserTaskAttachment, *, text: str):
@@ -521,7 +623,11 @@ def _answer_meta(signed_for: TaskQuery, *, task_id: str = TASK) -> MessageMeta:
     return MessageMeta(
         conversation_id=CONVERSATION,
         requester_type=RequesterType.USER_REQUESTER,
-        gateway_context=GatewayContext(canonical_user_id=ANN, task_context=signed),
+        gateway_context=GatewayContext(
+            canonical_user_id=ANN,
+            delivery_ref="dr_" + "A" * 43,
+            task_context=signed,
+        ),
     )
 
 
@@ -605,7 +711,7 @@ async def test_records_outside_the_upload_folders_are_not_kept_with_an_answer(
 
     assert asking_lead.task_manager.get_task_queries(TASK)[-1].attachments == [notes]
     assert _own(asking_lead.task_manager, asking_lead._conversation_store) == [notes.attachment_id]
-    assert _messages(caplog, "attachment_outside_upload_folders")
+    assert _messages(caplog, "attachment_missing_blob_ref")
 
 
 @pytest.mark.asyncio
@@ -712,7 +818,11 @@ async def test_a_pause_answer_asked_again_keeps_its_files_with_its_text(
     tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agent = _lead(tmp_path, layout)
+    p1_agent = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     await _admit(agent, task_id=TASK, text="Plan dinner.", attachments=[])
+    parent_info = agent.task_manager.get_task_info(TASK)
+    assert parent_info is not None and parent_info.meta.gateway_context is not None
+    parent_info.meta.gateway_context.delivery_ref = "dr_" + "P" * 43
     pause = _asked(
         query_reason=TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE,
         allowed_decisions=[TaskQueryDecision.RESUME, TaskQueryDecision.CANCEL],
@@ -725,13 +835,9 @@ async def test_a_pause_answer_asked_again_keeps_its_files_with_its_text(
 
     await _deliver(agent, answer, _answer_meta(answer))
 
-    # Not a decision: the question is asked again and no turn runs.
-    [sent] = agent.team_comms.send_message.await_args_list
-    asked_again = sent.kwargs["message"].msg_content
-    assert (asked_again.query_type, asked_again.query_reason) == (
-        MessageMetaType.REQUEST,
-        TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE,
-    )
+    # Not a decision: the question is asked again over protocol 1 and no turn runs.
+    [asked_again] = p1_agent.js.task_questions()
+    assert asked_again.body["purpose"]["type"] == "runtime_pause"
     assert turns.prompts == []
     # The answer's text is kept on the task, and so are its files.
     stored = [query for query in agent.task_manager.get_task_queries(TASK) if query.query_type == MessageMetaType.RESPONSE]

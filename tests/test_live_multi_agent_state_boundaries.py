@@ -48,7 +48,6 @@ from custom_agents.structured_llm_messages import (
 )
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.schedule_worker_v1 import AgentCreationResultV1, AgentLaunchResultV1
-from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -646,7 +645,7 @@ async def test_live_manager_nats_request_uses_context_engine_accounting() -> Non
                     ),
                     msg_meta=MessageMeta(
                         from_agent_name="live-test-user",
-                        requester_type=RequesterType.USER_REQUESTER,
+                        requester_type=RequesterType.AGENT_REQUESTER,
                         is_response_requested=True,
                         msg_correlation_id=correlation_id,
                         request_timezone="America/Chicago",
@@ -785,7 +784,7 @@ async def test_live_manager_wires_runtime_guardrails_and_context_debug_dump_plug
                     ),
                     msg_meta=MessageMeta(
                         from_agent_name="live-test-user",
-                        requester_type=RequesterType.USER_REQUESTER,
+                        requester_type=RequesterType.AGENT_REQUESTER,
                         is_response_requested=True,
                         msg_correlation_id=correlation_id,
                         request_timezone="America/Chicago",
@@ -868,9 +867,20 @@ def _archive_row(
 
 
 async def test_live_manager_task_query_choices_survive_nats_transport() -> None:
-    team_id = new_id("team_q_choices")
+    from custom_messages.wire.queues import edge_consumer, edge_stream_name
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        publish_live_protocol1_task_request,
+        start_live_agent_protocol1_work,
+    )
+
+    team_id = new_id("qch")
     manager_id = new_id("manager")
     root_task_id = new_id("root_q_choices")
+    delivery_ref = "dr_" + "Q" * 43
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -916,59 +926,61 @@ async def test_live_manager_task_query_choices_survive_nats_transport() -> None:
 
             agent_tasks: list[tuple[UniversalAgent, asyncio.Task]] = []
             connection = await _connect_nats(team_id)
+            created_streams: list[str] = []
+            lead_p1 = None
+            edge_sub = None
             try:
-                channel = await connection.channel()
-                user_queue = await channel.declare_queue(
-                    new_id("usr_q_choices"),
-                    durable=False,
-                    auto_delete=True,
-                )
                 agent_tasks.append((manager, await _start_agent(manager)))
-
-                root_task = Task(
-                    task_id=root_task_id,
-                    task_type=MessageMetaType.REQUEST,
-                    problem_statement="Ask a structured capability approval question.",
+                js = manager._ensure_nats_transport_adapter()._js
+                created_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=[manager_id])
+                lead_p1 = await start_live_agent_protocol1_work(
+                    manager, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
                 )
-                await _publish_envelope(
-                    channel,
-                    manager.id,
-                    MessageEnvelope(
-                        msg_content=root_task,
-                        msg_header=MessageHeader(
-                            from_agent_id="live-test-user",
-                            to_routing_path=manager.id,
-                            response_routing_key=user_queue.name,
-                        ),
-                        msg_meta=MessageMeta(
-                            from_agent_name="live-test-user",
-                            requester_type=RequesterType.USER_REQUESTER,
-                            is_response_requested=True,
-                            msg_correlation_id=f"corr_{root_task_id}",
-                            conversation_id=f"conversation_{root_task_id}",
-                            request_timezone="America/Chicago",
-                        ),
+                tr = contract_transport()
+                cons = edge_consumer(tr, team_id, "web")
+                edge_sub = await js.pull_subscribe(
+                    cons.config["filter_subject"],
+                    durable=cons.config["durable_name"],
+                    stream=edge_stream_name(tr, team_id),
+                    config=ConsumerConfig(
+                        durable_name=cons.config["durable_name"],
+                        filter_subject=cons.config["filter_subject"],
+                        ack_policy=AckPolicy.EXPLICIT,
+                        deliver_policy=DeliverPolicy.ALL,
                     ),
                 )
+                await publish_live_protocol1_task_request(
+                    js=js,
+                    team_id=team_id,
+                    manager_id=manager.id,
+                    task_id=root_task_id,
+                    instructions="Ask a structured capability approval question.",
+                    delivery_ref=delivery_ref,
+                    conversation_id=f"conversation_{root_task_id}",
+                )
 
-                query_envelope = await _wait_for_response(user_queue, timeout=20)
-
-                assert isinstance(query_envelope.msg_content, TaskQuery)
-                assert query_envelope.msg_content.query_type == MessageMetaType.REQUEST
-                assert query_envelope.msg_content.parent_task_id == root_task_id
-                assert query_envelope.msg_content.choice_mode == "multiple"
-                assert query_envelope.msg_content.allow_free_text is False
-                assert [
-                    choice.option_id for choice in query_envelope.msg_content.choices
-                ] == [
+                [q_msg] = await edge_sub.fetch(batch=1, timeout=20.0)
+                await q_msg.ack()
+                q_frame = json.loads(q_msg.data.decode("utf-8"))
+                assert q_frame["kind"] == "task.question"
+                q_body = q_frame["body"]
+                assert q_body["task_id"] == root_task_id
+                purpose = q_body["purpose"]
+                assert purpose["type"] == "input"
+                assert purpose["choice_mode"] == "multiple"
+                assert purpose["allow_free_text"] is False
+                assert [choice["choice_id"] for choice in purpose["choices"]] == [
                     "image_true",
                     "audio_false",
                 ]
-                assert query_envelope.msg_content.choices[0].recommended is True
-                assert (
-                    query_envelope.msg_meta.msg_correlation_id == f"corr_{root_task_id}"
-                )
+                assert purpose["choices"][0]["recommended"] is True
             finally:
+                if edge_sub is not None:
+                    await edge_sub.unsubscribe()
+                if lead_p1 is not None:
+                    await lead_p1.stop()
+                if created_streams:
+                    await delete_live_protocol1_streams(manager._ensure_nats_transport_adapter()._js, created_streams)
                 await _stop_agents(agent_tasks)
                 await connection.close()
 
@@ -1163,7 +1175,7 @@ async def test_live_worker_manager_escalation_round_trips_through_team_architect
                             selected_choice_ids=["approve_image_true"],
                         ),
                         msg_header=MessageHeader(from_agent_id="live-test-user", to_routing_path=manager.id, response_routing_key=user_queue.name),
-                        msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER, msg_correlation_id=question.msg_meta.msg_correlation_id, conversation_id=question.msg_meta.conversation_id),
+                        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, msg_correlation_id=question.msg_meta.msg_correlation_id, conversation_id=question.msg_meta.conversation_id),
                     ),
                 )
                 final_envelope = await _wait_for_response(user_queue, timeout=30)
@@ -1610,7 +1622,7 @@ def _register_manager_delegation(
     )
     parent_meta = MessageMeta(
         from_agent_name="live-test-user",
-        requester_type=RequesterType.USER_REQUESTER,
+        requester_type=RequesterType.AGENT_REQUESTER,
         is_response_requested=True,
         msg_correlation_id=f"corr_{parent_task_id}",
         conversation_id=f"conversation_{parent_task_id}",
@@ -1684,7 +1696,7 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
             return await publish(self, message, *args, **kwargs)
 
         monkeypatch.setattr(TeamComms, "send_message", publish_without_claim)
-    team_id = new_id("team_live_state")
+    team_id = new_id("st")
     parent_task_id = new_id("parent")
     research_task_id = new_id("research")
     code_task_id = new_id("code")
@@ -1917,8 +1929,14 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
 
 async def test_live_late_aar_schedules_hydrated_manager_review_task(
     signed_person: Callable[[str], GatewayContext],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    team_id = new_id("team_aar_rev")
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+    from storage.access_repository import AccessRepository
+    from tests.broker_access_support import broker_person_ref
+    from tests.scheduled_run_support import bind_test_scheduler
+
+    team_id = new_id("aar")
     parent_task_id = new_id("parent_late_aar")
     manager_id = new_id("manager")
     report_id = new_id("aar_late")
@@ -1952,6 +1970,22 @@ async def test_live_late_aar_schedules_hydrated_manager_review_task(
                 task_type=MessageMetaType.REQUEST,
                 problem_statement="Completed parent task that should receive late AAR review.",
             )
+            AccessRepository(manager.task_manager.storage_settings).record_person(
+                TeamPersonV1(
+                    team_id=team_id,
+                    person_id=LIVE_AAR_PERSON,
+                    person_ref=broker_person_ref(LIVE_AAR_PERSON),
+                    standing=PersonStanding.ACTIVE,
+                    roles=("member",),
+                    changed_at_utc=datetime.now(timezone.utc),
+                )
+            )
+            bind_test_scheduler(
+                monkeypatch,
+                store=manager._ensure_schedule_store(),
+                team_id=team_id,
+                storage_settings=manager.task_manager.storage_settings,
+            )
             person_context = signed_person(team_id)
             assert manager.task_manager.add_task(
                 parent,
@@ -1961,7 +1995,7 @@ async def test_live_late_aar_schedules_hydrated_manager_review_task(
                 ),
                 MessageMeta(
                     from_agent_name="live-test-user",
-                    requester_type=RequesterType.USER_REQUESTER,
+                    requester_type=RequesterType.AGENT_REQUESTER,
                     gateway_context=person_context,
                 ),
                 owner_person_id=LIVE_AAR_PERSON,
@@ -2160,7 +2194,7 @@ async def test_live_named_queue_task_survives_specialist_restart_gap_and_complet
                     msg_meta=MessageMeta(
                         from_agent_name="live-test-user",
                         to_named_agent_type="CodeWritingAgent",
-                        requester_type=RequesterType.USER_REQUESTER,
+                        requester_type=RequesterType.AGENT_REQUESTER,
                         is_response_requested=True,
                         msg_correlation_id=f"corr_{direct_task_id}",
                         conversation_id=f"conversation_{direct_task_id}",
@@ -2287,7 +2321,7 @@ async def test_live_manager_isolated_recovery_uses_fresh_context_and_plan_link()
                     ),
                     MessageMeta(
                         from_agent_name="live-test-user",
-                        requester_type=RequesterType.USER_REQUESTER,
+                        requester_type=RequesterType.AGENT_REQUESTER,
                         is_response_requested=True,
                         msg_correlation_id=f"corr_{original_task_id}",
                         conversation_id=f"conversation_{original_task_id}",
@@ -2438,10 +2472,22 @@ async def test_live_manager_isolated_recovery_uses_fresh_context_and_plan_link()
 
 
 async def test_live_manager_plan_step_task_query_routes_to_root_requester() -> None:
-    team_id = new_id("team_plan_query")
+    from custom_messages.wire.queues import edge_consumer, edge_stream_name
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        publish_live_protocol1_task_answer,
+        publish_live_protocol1_task_request,
+        start_live_agent_protocol1_work,
+    )
+
+    team_id = new_id("plq")
     root_task_id = new_id("root_plan_query")
     manager_id = new_id("manager")
     conversation_id = f"conversation_{root_task_id}"
+    delivery_ref = "dr_" + "M" * 43
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -2510,84 +2556,70 @@ async def test_live_manager_plan_step_task_query_routes_to_root_requester() -> N
 
             agent_tasks: list[tuple[UniversalAgent, asyncio.Task]] = []
             connection = await _connect_nats(team_id)
+            created_streams: list[str] = []
+            lead_p1 = None
+            edge_sub = None
             try:
-                channel = await connection.channel()
-                user_queue = await channel.declare_queue(
-                    new_id("usr_plan_query"),
-                    durable=False,
-                    auto_delete=True,
-                )
                 agent_tasks.append((manager, await _start_agent(manager)))
-
-                await _publish_envelope(
-                    channel,
-                    manager.id,
-                    MessageEnvelope(
-                        msg_content=Task(
-                            task_id=root_task_id,
-                            task_type=MessageMetaType.REQUEST,
-                            problem_statement=(
-                                "Use runtime plan-step execution and ask for credential "
-                                "confirmation before completing the step."
-                            ),
-                        ),
-                        msg_header=MessageHeader(
-                            from_agent_id="live-test-user",
-                            to_routing_path=manager.id,
-                            response_routing_key=user_queue.name,
-                        ),
-                        msg_meta=MessageMeta(
-                            from_agent_name="live-test-user",
-                            requester_type=RequesterType.USER_REQUESTER,
-                            is_response_requested=True,
-                            msg_correlation_id=f"corr_{root_task_id}",
-                            conversation_id=conversation_id,
-                            request_timezone="America/Chicago",
-                        ),
+                js = manager._ensure_nats_transport_adapter()._js
+                created_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=[manager_id])
+                lead_p1 = await start_live_agent_protocol1_work(
+                    manager, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
+                )
+                tr = contract_transport()
+                cons = edge_consumer(tr, team_id, "web")
+                edge_sub = await js.pull_subscribe(
+                    cons.config["filter_subject"],
+                    durable=cons.config["durable_name"],
+                    stream=edge_stream_name(tr, team_id),
+                    config=ConsumerConfig(
+                        durable_name=cons.config["durable_name"],
+                        filter_subject=cons.config["filter_subject"],
+                        ack_policy=AckPolicy.EXPLICIT,
+                        deliver_policy=DeliverPolicy.ALL,
                     ),
                 )
 
-                query_envelope = await _wait_for_response(user_queue, timeout=20)
-                query = query_envelope.msg_content
-                assert isinstance(query, TaskQuery)
-                assert query.query_type == MessageMetaType.REQUEST
-                assert query.message == query_text
-                assert query.parent_task_id is not None
-                assert query.parent_task_id.startswith("plan_step_task_")
-                assert query_envelope.msg_header.to_routing_path == user_queue.name
-                assert query_envelope.msg_meta.conversation_id != conversation_id
-
-                await _publish_envelope(
-                    channel,
-                    manager.id,
-                    MessageEnvelope(
-                        msg_content=TaskQuery(
-                            task_query_id=query.task_query_id,
-                            query_type=MessageMetaType.RESPONSE,
-                            parent_task_id=query.parent_task_id,
-                            message="done",
-                        ),
-                        msg_header=MessageHeader(
-                            from_agent_id=user_queue.name,
-                            to_routing_path=manager.id,
-                            response_routing_key=user_queue.name,
-                        ),
-                        msg_meta=MessageMeta(
-                            from_agent_name="live-test-user",
-                            requester_type=RequesterType.USER_REQUESTER,
-                            is_response_requested=False,
-                            msg_correlation_id=query_envelope.msg_meta.msg_correlation_id,
-                            conversation_id=query_envelope.msg_meta.conversation_id,
-                            request_timezone="America/Chicago",
-                        ),
+                await publish_live_protocol1_task_request(
+                    js=js,
+                    team_id=team_id,
+                    manager_id=manager.id,
+                    task_id=root_task_id,
+                    instructions=(
+                        "Use runtime plan-step execution and ask for credential "
+                        "confirmation before completing the step."
                     ),
+                    delivery_ref=delivery_ref,
+                    conversation_id=conversation_id,
                 )
 
-                final_envelope = await _wait_for_response(user_queue, timeout=24)
-                assert isinstance(final_envelope.msg_content, Task)
-                assert final_envelope.msg_content.task_id == root_task_id
-                assert final_envelope.msg_content.task_type == MessageMetaType.RESPONSE
-                assert final_envelope.msg_content.answer == final_answer
+                [q_msg] = await edge_sub.fetch(batch=1, timeout=20.0)
+                await q_msg.ack()
+                q_frame = json.loads(q_msg.data.decode("utf-8"))
+                assert q_frame["kind"] == "task.question"
+                q_body = q_frame["body"]
+                assert q_body["text"] == query_text
+                assert q_body["task_id"].startswith("plan_step_task_")
+                assert q_body["delivery_ref"] == delivery_ref
+                assert q_body.get("conversation_id") != conversation_id
+
+                await publish_live_protocol1_task_answer(
+                    js=js,
+                    team_id=team_id,
+                    manager_id=manager.id,
+                    task_id=q_body["task_id"],
+                    root_task_id=root_task_id,
+                    question_id=q_body["question_id"],
+                    text="done",
+                )
+
+                [final_msg] = await edge_sub.fetch(batch=1, timeout=24.0)
+                await final_msg.ack()
+                final_frame = json.loads(final_msg.data.decode("utf-8"))
+                assert final_frame["kind"] == "task.result"
+                assert final_frame["body"]["task_id"] == root_task_id
+                assert final_frame["body"]["outcome"]["state"] == "completed"
+                assert final_frame["body"]["outcome"]["answer"]["text"] == final_answer
 
                 await _wait_for(
                     lambda: (
@@ -2608,6 +2640,12 @@ async def test_live_manager_plan_step_task_query_routes_to_root_requester() -> N
                 assert plan.plan_steps[0].result_summary == step_answer
                 assert len(manager_llm.invocations) == 4
             finally:
+                if edge_sub is not None:
+                    await edge_sub.unsubscribe()
+                if lead_p1 is not None:
+                    await lead_p1.stop()
+                if created_streams:
+                    await delete_live_protocol1_streams(manager._ensure_nats_transport_adapter()._js, created_streams)
                 await _stop_agents(agent_tasks)
                 await connection.close()
 
@@ -2713,7 +2751,7 @@ async def test_live_manager_plan_outer_loop_executes_internal_steps_and_resumes_
                     ),
                     msg_meta=MessageMeta(
                         from_agent_name="live-test-user",
-                        requester_type=RequesterType.USER_REQUESTER,
+                        requester_type=RequesterType.AGENT_REQUESTER,
                         is_response_requested=True,
                         msg_correlation_id=f"corr_{root_task_id}",
                         conversation_id=conversation_id,
@@ -2936,7 +2974,7 @@ async def test_live_manager_final_review_loop_suppresses_unresolved_plan_answer_
                     ),
                     msg_meta=MessageMeta(
                         from_agent_name="live-test-user",
-                        requester_type=RequesterType.USER_REQUESTER,
+                        requester_type=RequesterType.AGENT_REQUESTER,
                         is_response_requested=True,
                         msg_correlation_id=f"corr_{root_task_id}",
                         conversation_id=conversation_id,
@@ -3123,7 +3161,7 @@ async def test_live_manager_plan_step_delegates_to_specialist_and_continues_plan
                     ),
                     msg_meta=MessageMeta(
                         from_agent_name="live-test-user",
-                        requester_type=RequesterType.USER_REQUESTER,
+                        requester_type=RequesterType.AGENT_REQUESTER,
                         is_response_requested=True,
                         msg_correlation_id=f"corr_{root_task_id}",
                         conversation_id=conversation_id,
@@ -3328,7 +3366,7 @@ async def test_live_turn_action_delegation_aborts_before_publish_when_target_una
                         ),
                         msg_meta=MessageMeta(
                             from_agent_name="live-test-user",
-                            requester_type=RequesterType.USER_REQUESTER,
+                            requester_type=RequesterType.AGENT_REQUESTER,
                             is_response_requested=True,
                             msg_correlation_id=f"corr_{root_task_id}",
                             conversation_id=f"conversation_{root_task_id}",
@@ -3363,12 +3401,22 @@ async def test_live_delegated_task_waits_in_its_queue_until_a_worker_starts() ->
     that starts later (as the pool controller would start one) takes it,
     reports its claim, and the lead records which worker holds it."""
     from custom_agents.delegated_work_runtime import delegated_tasks
+    from custom_messages.wire.queues import edge_consumer, edge_stream_name
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        publish_live_protocol1_task_request,
+        start_live_agent_protocol1_work,
+    )
 
-    team_id = new_id("team_pool_wait")
+    team_id = new_id("pw")
     root_task_id = new_id("root_pool_wait")
     manager_id = new_id("manager")
     worker_id = new_id("research")
     specialist_queue_name = f"{team_id}_ResearchComparisonAgent"
+    delivery_ref = "dr_" + "P" * 43
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -3415,50 +3463,45 @@ async def test_live_delegated_task_waits_in_its_queue_until_a_worker_starts() ->
 
             agent_tasks: list[tuple[UniversalAgent, asyncio.Task]] = []
             connection = await _connect_nats(team_id)
+            created_streams: list[str] = []
+            lead_p1 = None
+            edge_sub = None
             try:
-                channel = await connection.channel()
-                user_queue = await channel.declare_queue(
-                    new_id("usr_pool_wait"),
-                    durable=False,
-                    auto_delete=True,
-                )
                 agent_tasks.append((manager, await _start_agent(manager)))
-
-                await _publish_envelope(
-                    channel,
-                    manager.id,
-                    MessageEnvelope(
-                        msg_content=Task(
-                            task_id=root_task_id,
-                            task_type=MessageMetaType.REQUEST,
-                            problem_statement="Compare several cars and recommend the best fit.",
-                        ),
-                        msg_header=MessageHeader(
-                            from_agent_id="live-test-user",
-                            to_routing_path=manager.id,
-                            response_routing_key=user_queue.name,
-                        ),
-                        msg_meta=MessageMeta(
-                            from_agent_name="live-test-user",
-                            requester_type=RequesterType.USER_REQUESTER,
-                            is_response_requested=True,
-                            msg_correlation_id=f"corr_{root_task_id}",
-                            conversation_id=f"conversation_{root_task_id}",
-                            request_timezone="America/Chicago",
-                            gateway_context=GatewayContext(
-                                gateway_instance_name="live-test",
-                                session_key="session-live-comparison",
-                                channel_name="cli",
-                                canonical_user_id="usr_live_test_user",
-                                chat_id="cli:live-test",
-                                delivery_mode="interactive",
-                            ),
-                        ),
+                js = manager._ensure_nats_transport_adapter()._js
+                created_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=[manager_id])
+                lead_p1 = await start_live_agent_protocol1_work(
+                    manager, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
+                )
+                tr = contract_transport()
+                cons = edge_consumer(tr, team_id, "web")
+                edge_sub = await js.pull_subscribe(
+                    cons.config["filter_subject"],
+                    durable=cons.config["durable_name"],
+                    stream=edge_stream_name(tr, team_id),
+                    config=ConsumerConfig(
+                        durable_name=cons.config["durable_name"],
+                        filter_subject=cons.config["filter_subject"],
+                        ack_policy=AckPolicy.EXPLICIT,
+                        deliver_policy=DeliverPolicy.ALL,
                     ),
                 )
 
-                notice = await _wait_for_response(user_queue, timeout=8)
-                assert isinstance(notice.msg_content, UserNotification)
+                await publish_live_protocol1_task_request(
+                    js=js,
+                    team_id=team_id,
+                    manager_id=manager.id,
+                    task_id=root_task_id,
+                    instructions="Compare several cars and recommend the best fit.",
+                    delivery_ref=delivery_ref,
+                    conversation_id=f"conversation_{root_task_id}",
+                )
+
+                [notice_msg] = await edge_sub.fetch(batch=1, timeout=8.0)
+                await notice_msg.ack()
+                notice_frame = json.loads(notice_msg.data.decode("utf-8"))
+                assert notice_frame["kind"] == "person.notify"
+                assert notice_frame["body"]["recipient"] == {"type": "person", "delivery_ref": delivery_ref}
 
                 def records():
                     return delegated_tasks(manager).list_for_root(team_id, root_task_id)
@@ -3492,12 +3535,21 @@ async def test_live_delegated_task_waits_in_its_queue_until_a_worker_starts() ->
                 await _wait_for(
                     lambda: records()[0].holder_agent_id == worker_id, timeout=10
                 )
-                response = await _wait_for_response(user_queue, timeout=15)
-                assert isinstance(response.msg_content, Task)
-                assert response.msg_content.answer == "LIVE_POOL_FINAL: comparison completed."
+                [result_msg] = await edge_sub.fetch(batch=1, timeout=15.0)
+                await result_msg.ack()
+                result_frame = json.loads(result_msg.data.decode("utf-8"))
+                assert result_frame["kind"] == "task.result"
+                assert result_frame["body"]["outcome"]["state"] == "completed"
+                assert result_frame["body"]["outcome"]["answer"]["text"] == "LIVE_POOL_FINAL: comparison completed."
                 await _wait_for(lambda: records()[0].status == "finished", timeout=5)
                 creation_mock.assert_not_called()
             finally:
+                if edge_sub is not None:
+                    await edge_sub.unsubscribe()
+                if lead_p1 is not None:
+                    await lead_p1.stop()
+                if created_streams:
+                    await delete_live_protocol1_streams(manager._ensure_nats_transport_adapter()._js, created_streams)
                 await _stop_agents(agent_tasks)
                 await connection.close()
 
@@ -3586,7 +3638,7 @@ async def test_live_failed_predispatch_availability_reenters_manager_with_runtim
                         ),
                         msg_meta=MessageMeta(
                             from_agent_name="live-test-user",
-                            requester_type=RequesterType.USER_REQUESTER,
+                            requester_type=RequesterType.AGENT_REQUESTER,
                             is_response_requested=True,
                             msg_correlation_id=f"corr_{root_task_id}",
                             conversation_id=f"conversation_{root_task_id}",
@@ -3676,7 +3728,7 @@ async def test_live_runtime_mailbox_defers_response_while_batch_lease_active() -
                 ),
                 MessageMeta(
                     from_agent_name="live-test-user",
-                    requester_type=RequesterType.USER_REQUESTER,
+                    requester_type=RequesterType.AGENT_REQUESTER,
                     is_response_requested=True,
                     msg_correlation_id=f"corr_{parent_task_id}",
                     conversation_id=f"conversation_{parent_task_id}",
@@ -3844,7 +3896,7 @@ async def test_live_watchdog_failure_replays_after_worker_response_when_batch_ac
                 ),
                 MessageMeta(
                     from_agent_name="live-test-user",
-                    requester_type=RequesterType.USER_REQUESTER,
+                    requester_type=RequesterType.AGENT_REQUESTER,
                     is_response_requested=True,
                     msg_correlation_id=f"corr_{parent_task_id}",
                     conversation_id=f"conversation_{parent_task_id}",
@@ -4095,7 +4147,7 @@ async def test_live_turn_action_publish_retry_reuses_registered_subtask() -> Non
                         ),
                         msg_meta=MessageMeta(
                             from_agent_name="live-test-user",
-                            requester_type=RequesterType.USER_REQUESTER,
+                            requester_type=RequesterType.AGENT_REQUESTER,
                             is_response_requested=True,
                             msg_correlation_id=f"corr_{root_task_id}",
                             conversation_id=f"conversation_{root_task_id}",
@@ -4233,7 +4285,7 @@ async def test_live_turn_action_inline_recovery_reenters_model_with_action_ledge
                         ),
                         msg_meta=MessageMeta(
                             from_agent_name="live-test-user",
-                            requester_type=RequesterType.USER_REQUESTER,
+                            requester_type=RequesterType.AGENT_REQUESTER,
                             is_response_requested=True,
                             msg_correlation_id=f"corr_{root_task_id}",
                             conversation_id=f"conversation_{root_task_id}",

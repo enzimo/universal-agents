@@ -1156,6 +1156,69 @@ def prepare_authority_tokens_for_launch(
     return _run_authority_token_upgrade
 
 
+def prepare_gateway_work_for_launch(
+    config: GatewayInstanceConfig,
+    config_path: Path,
+    inherited_env: dict[str, str],
+    *,
+    python_executable: str | None = None,
+) -> Callable[[], None] | None:
+    """Return the one-shot step 6a gateway-work upgrade hook to run after ``installation-authority`` is ready.
+
+    - Marker already present for this team (and no pending report): returns ``None`` so a second
+      start changes nothing and touches neither databases nor NATS.
+    - Otherwise: returns a hook that invokes ``assistant_cli.py upgrade gateway-work --config <path>``
+      after ``installation-authority`` (and ``authority-tokens``) is ready and before
+      ``team-services``, ``manager``, ``startup_agents``, and ``gateway`` start.
+    """
+
+    from instance_upgrades.gateway_work import (
+        gateway_work_upgrade_done,
+        has_existing_instance_state,
+        has_pending_gateway_work_report,
+        upgrade_gateway_work,
+    )
+
+    pending_report = has_pending_gateway_work_report(config)
+    if gateway_work_upgrade_done(config) and not pending_report:
+        return None
+
+    if not pending_report and not has_existing_instance_state(config, env=inherited_env):
+        upgrade_gateway_work(config, env=inherited_env, check_nats=False)
+        return None
+
+    command = [
+        python_executable or sys.executable,
+        "-u",
+        str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
+        "upgrade",
+        "gateway-work",
+        "--config",
+        str(config_path),
+    ]
+
+    def _run_gateway_work_upgrade() -> None:
+        if gateway_work_upgrade_done(config) and not has_pending_gateway_work_report(config):
+            return
+        LOGGER.info(
+            "Running one-time step 6a gateway-work upgrade after installation authority is ready. "
+            "event=gateway_work_upgrade_start"
+        )
+        result = subprocess.run(
+            command,
+            cwd=REPO_ROOT,
+            env=dict(inherited_env),
+            check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Step 6a gateway-work first-start upgrade exited with status {result.returncode}; "
+                "see the error above."
+            )
+
+    return _run_gateway_work_upgrade
+
+
 def build_service_process_environments(
     *,
     runtime_env: Mapping[str, str],
@@ -3057,7 +3120,11 @@ def message_hosts_to_approve(
 
     return agent_process_hosts(config, startup_agent_commands) | {
         TEAM_SERVICES_RUNTIME: expected_host(config.layout, team_services_profile(config.manager.team_id)),
-        GATEWAY_RUNTIME: expected_host(config.layout, gateway_profile(config.manager.team_id)),
+        GATEWAY_RUNTIME: expected_host(
+            config.layout,
+            gateway_profile(config.manager.team_id),
+            edges={config.manager.team_id: (GATEWAY_RUNTIME,)},
+        ),
     }
 
 
@@ -3150,6 +3217,11 @@ def main() -> int:
             config_path,
             inherited_env,
             allow_unverifiable=bool(args.allow_unverifiable_authority_tokens),
+        )
+        gateway_work_after_authority = prepare_gateway_work_for_launch(
+            config,
+            config_path,
+            inherited_env,
         )
     except (ValueError, RuntimeError) as exc:
         LOGGER.error("Headless launch refused. %s", exc)
@@ -3319,6 +3391,17 @@ def main() -> int:
         before_external_shutdown=cleanup_managed_openshell,
     ):
         return 2
+    def _after_authority_ready() -> None:
+        if authority_tokens_after_authority is not None:
+            authority_tokens_after_authority()
+        if gateway_work_after_authority is not None:
+            gateway_work_after_authority()
+
+    after_authority_hook = (
+        _after_authority_ready
+        if (authority_tokens_after_authority is not None or gateway_work_after_authority is not None)
+        else None
+    )
     # The message hosts' keys, the installation authority and the team services, each ready
     # before any later host starts (docker.message_hosts); a restart of everything repeats this.
     message_services = MessageServices(
@@ -3330,7 +3413,7 @@ def main() -> int:
         build_team_services_command(config_path, repo_root=REPO_ROOT),
         environment_for(PROCESS_TEAM_SERVICES, inherited_env, renamed=renamed_secrets),
         cwd=REPO_ROOT,
-        after_authority_ready=authority_tokens_after_authority,
+        after_authority_ready=after_authority_hook,
     )
     stopped_or_refused = start_message_services_before_services(
         message_services,
@@ -3339,6 +3422,22 @@ def main() -> int:
     )
     if stopped_or_refused is not None:
         return stopped_or_refused
+    if config.layout.trust_delivery_ref_key_path.exists():
+        from custom_transport.protocol1.delivery_refs import (
+            default_target_session_key,
+            write_owner_default_delivery_ref,
+        )
+
+        proactive_default_key = default_target_session_key(
+            proactive_base_session_key=config.heartbeat.session_key,
+            interactive_default_session_key=config.user.default_session_key,
+        )
+        write_owner_default_delivery_ref(
+            config.layout,
+            team_id=config.manager.team_id,
+            owner_canonical_user_id=config.user.canonical_user_id,
+            default_session_key=proactive_default_key,
+        )
 
     return run_supervised(
         manager_command=manager_command,

@@ -201,6 +201,161 @@ def merge_unique(
     return merged, added
 
 
+def merge_stored_turn_attachments(
+    raw: Any,
+    incoming: Iterable[UserTaskAttachment],
+    *,
+    logger: logging.Logger,
+    conversation_id: str,
+    task_id: str,
+) -> tuple[str, int]:
+    """Append incoming records whose ids are not already present in ``raw``, keeping existing list entries intact.
+
+    When ``raw`` is a JSON list, existing entries (including entries from an
+    earlier schema that an upgrade step may concurrently relocate or drop) are
+    preserved untouched; only genuinely new ``attachment_id`` records are
+    appended. When ``raw`` is empty or invalid JSON, a fresh list is written.
+    """
+
+    existing_items = _stored_list(raw)
+    if existing_items is None:
+        # Log the unreadable stored value if non-empty, then build a fresh list.
+        decode_turn_attachments(raw, logger=logger, conversation_id=conversation_id, task_id=task_id)
+        merged, added = merge_unique((), incoming, logger=logger, conversation_id=conversation_id, task_id=task_id)
+        return encode_turn_attachments(merged), added
+
+    raw_items = list(existing_items)
+    seen_ids: set[str] = set()
+    valid_by_id: dict[str, UserTaskAttachment] = {}
+    for item in raw_items:
+        if isinstance(item, dict) and isinstance(item.get("attachment_id"), str):
+            seen_ids.add(item["attachment_id"])
+            try:
+                parsed = UserTaskAttachment.model_validate(item)
+            except ValidationError:
+                continue
+            valid_by_id.setdefault(parsed.attachment_id, parsed)
+
+    added = 0
+    for attachment in incoming:
+        if attachment.attachment_id not in seen_ids:
+            raw_items.append(attachment.model_dump(mode="json"))
+            seen_ids.add(attachment.attachment_id)
+            valid_by_id[attachment.attachment_id] = attachment
+            added += 1
+        else:
+            known = valid_by_id.get(attachment.attachment_id)
+            if known is not None and known != attachment:
+                logger.warning(
+                    "event=conversation_turn_attachment_conflict conversation_id=%s task_id=%s attachment_id=%s "
+                    "kept=first_record",
+                    conversation_id,
+                    task_id,
+                    attachment.attachment_id,
+                )
+    return json.dumps(raw_items), added
+
+
+
+@dataclass(frozen=True)
+class LegacyLocalAttachment:
+    """One 0.9.13 attachment entry carrying a local path, used only by the one-time upgrade step."""
+
+    attachment_id: str
+    sha256: str
+    local_path: str | None
+
+
+def _parse_legacy_local_attachment(item: Any) -> LegacyLocalAttachment | None:
+    if not isinstance(item, dict):
+        return None
+    attachment_id = item.get("attachment_id")
+    sha256 = item.get("sha256")
+    refs = item.get(_STORAGE_REFS_FIELD)
+    if not isinstance(attachment_id, str) or not attachment_id or not isinstance(sha256, str) or not isinstance(refs, list):
+        return None
+    local_path: str | None = None
+    for ref in refs:
+        if isinstance(ref, dict) and ref.get("storage_type") == "local":
+            raw_path = ref.get("path")
+            if isinstance(raw_path, str) and raw_path:
+                local_path = raw_path
+                break
+    return LegacyLocalAttachment(attachment_id=attachment_id, sha256=sha256, local_path=local_path)
+
+
+def decode_legacy_local_attachments(
+    raw: Any,
+    *,
+    logger: logging.Logger,
+    conversation_id: str,
+    task_id: str,
+) -> list[LegacyLocalAttachment]:
+    """Decode 0.9.13 turn attachment entries (including ``storage_type="local"``) for upgrade steps only."""
+
+    if raw in (None, ""):
+        return []
+    try:
+        items = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        logger.warning(
+            "event=conversation_turn_attachments_unreadable conversation_id=%s task_id=%s reason=invalid_json",
+            conversation_id,
+            task_id,
+        )
+        return []
+    if not isinstance(items, list):
+        logger.warning(
+            "event=conversation_turn_attachments_unreadable conversation_id=%s task_id=%s reason=not_a_list",
+            conversation_id,
+            task_id,
+        )
+        return []
+    records: list[LegacyLocalAttachment] = []
+    for position, item in enumerate(items):
+        parsed = _parse_legacy_local_attachment(item)
+        if parsed is not None:
+            records.append(parsed)
+        else:
+            attachment_id = item.get("attachment_id") if isinstance(item, dict) else None
+            logger.warning(
+                "event=conversation_turn_attachment_unreadable conversation_id=%s task_id=%s position=%d "
+                "attachment_id=%s",
+                conversation_id,
+                task_id,
+                position,
+                attachment_id,
+            )
+    return records
+
+
+def decode_legacy_steering_attachments(raw: Any) -> list[LegacyLocalAttachment] | None:
+    """Decode attachments from a 0.9.13 held-guidance ``steering_json`` copy for upgrade steps only.
+
+    Returns ``None`` when the stored JSON is unreadable so the caller can log it and leave it alone.
+    """
+
+    if not isinstance(raw, (str, bytes)):
+        return None
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    raw_items = payload.get(_STEERING_ATTACHMENTS_FIELD)
+    if raw_items is None:
+        return []
+    if not isinstance(raw_items, list):
+        return None
+    records: list[LegacyLocalAttachment] = []
+    for item in raw_items:
+        parsed = _parse_legacy_local_attachment(item)
+        if parsed is None:
+            return None
+        records.append(parsed)
+    return records
+
 
 def relocate_turn_attachment(raw: Any, attachment_id: str, local_path: str | None) -> str | None:
     """One turn's column with ``attachment_id``'s entries moved to ``local_path``, or removed when it is None.

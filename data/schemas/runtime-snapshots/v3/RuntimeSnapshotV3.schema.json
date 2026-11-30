@@ -1,9 +1,9 @@
 {
   "$defs": {
     "AttachmentStorageRef": {
-      "description": "Structured reference to attachment bytes stored outside NATS messages.",
+      "description": "Structured reference to attachment bytes stored in protocol 1 ``UA1_BLOBS``.",
       "properties": {
-        "bucket": {
+        "media_type": {
           "anyOf": [
             {
               "type": "string"
@@ -13,10 +13,10 @@
             }
           ],
           "default": null,
-          "description": "NATS Object Store bucket when storage_type is nats_object.",
-          "title": "Bucket"
+          "description": "MIME media type recorded on the protocol 1 blob_ref.",
+          "title": "Media Type"
         },
-        "object_name": {
+        "name": {
           "anyOf": [
             {
               "type": "string"
@@ -26,10 +26,10 @@
             }
           ],
           "default": null,
-          "description": "NATS Object Store object name when storage_type is nats_object.",
-          "title": "Object Name"
+          "description": "Optional filename recorded on the protocol 1 blob_ref.",
+          "title": "Name"
         },
-        "path": {
+        "sha256": {
           "anyOf": [
             {
               "type": "string"
@@ -39,22 +39,30 @@
             }
           ],
           "default": null,
-          "description": "Local filesystem path when storage_type is local.",
-          "title": "Path"
+          "description": "Unpadded base64url SHA-256 digest in UA1_BLOBS.",
+          "title": "Sha256"
+        },
+        "size": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Exact byte size in UA1_BLOBS.",
+          "title": "Size"
         },
         "storage_type": {
-          "description": "Storage backend for this attachment reference.",
-          "enum": [
-            "local",
-            "nats_object"
-          ],
+          "const": "blob",
+          "default": "blob",
+          "description": "Storage backend for this attachment reference (protocol 1 UA1_BLOBS).",
           "title": "Storage Type",
           "type": "string"
         }
       },
-      "required": [
-        "storage_type"
-      ],
       "title": "AttachmentStorageRef",
       "type": "object"
     },
@@ -549,7 +557,7 @@
       "type": "string"
     },
     "GatewayContext": {
-      "description": "Optional gateway-specific metadata that should survive task scheduling and replies.\n\nThis keeps channel/session/delivery information grouped under one stable\nsub-object instead of spreading many transport-specific fields across\nMessageMeta.",
+      "description": "Optional gateway-specific metadata that should survive task scheduling and replies.\n\nChat coordinates (session key, channel, external user id, chat id, thread id) never\ntravel on ``GatewayContext`` or any agent-side record (plan 13C.6, principle 9); the\ngateway carries only the opaque ``delivery_ref`` and ``delivery_mode`` and resolves\n``delivery_ref`` back to a chat from its own session records.",
       "properties": {
         "canonical_user_id": {
           "anyOf": [
@@ -563,32 +571,6 @@
           "default": null,
           "description": "Stable gateway-owned user identifier used for usermem ownership.",
           "title": "Canonical User Id"
-        },
-        "channel_name": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Logical channel name such as telegram or local.",
-          "title": "Channel Name"
-        },
-        "chat_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Channel conversation identifier.",
-          "title": "Chat Id"
         },
         "delivery_mode": {
           "anyOf": [
@@ -613,7 +595,7 @@
             }
           ],
           "default": null,
-          "description": "Opaque keyed delivery reference (dr_<hmac>) for the gateway session. Safe to travel on protocol 1 frames such as schedules.install and resolved back to the session only by the gateway.",
+          "description": "Opaque keyed delivery reference (dr_<hmac>) for the gateway session. Safe to travel on protocol 1 frames and resolved back to the session only by the gateway.",
           "title": "Delivery Ref"
         },
         "gateway_instance_name": {
@@ -706,19 +688,6 @@
           "description": "Stable scheduled job identifier when the task originated from scheduled work.",
           "title": "Scheduled Job Id"
         },
-        "session_key": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Gateway session key used to group user interactions.",
-          "title": "Session Key"
-        },
         "task_context": {
           "anyOf": [
             {
@@ -730,32 +699,6 @@
           ],
           "default": null,
           "description": "Protocol 1 authority token proving who this work acts for, signed by the gateway or scheduler host certificate (access_control.authority_verifier). Copied unchanged onto delegated tasks; enforcement points trust only this, not canonical_user_id."
-        },
-        "thread_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional channel thread or topic identifier scoped within chat_id.",
-          "title": "Thread Id"
-        },
-        "user_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Gateway/user identifier from the channel layer.",
-          "title": "User Id"
         }
       },
       "title": "GatewayContext",
@@ -990,6 +933,20 @@
           "default": null,
           "description": "(optional) Direct request to send responses to this message to a specific routing path. Defaults to None if no specific response routing is required.",
           "title": "Response Routing Key"
+        },
+        "stored_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional transport-verified storage timestamp preserved across deferred queuing (decision 52).",
+          "title": "Stored At"
         },
         "timestamp": {
           "description": "Timestamp of when the message envelope was created.",
@@ -2050,6 +2007,14 @@
           "title": "Answer",
           "type": "string"
         },
+        "attachments": {
+          "description": "Staged file artifacts delivered alongside this answer.",
+          "items": {
+            "$ref": "#/$defs/UserNotificationAttachment"
+          },
+          "title": "Attachments",
+          "type": "array"
+        },
         "message_class": {
           "const": "TaskAnswer",
           "default": "TaskAnswer",
@@ -3044,6 +3009,99 @@
         "payload_json"
       ],
       "title": "TurnActionOutboxRecord",
+      "type": "object"
+    },
+    "UserNotificationAttachment": {
+      "description": "Local file attachment reference for gateway-delivered user notifications.",
+      "properties": {
+        "caption": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional per-attachment caption.",
+          "title": "Caption"
+        },
+        "content_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional MIME content type, for example image/png.",
+          "title": "Content Type"
+        },
+        "filename": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional user-visible filename. Defaults to the basename of path.",
+          "title": "Filename"
+        },
+        "kind": {
+          "default": "auto",
+          "description": "Attachment kind derived from content_type (inline raster images are image, non-XML audio/video are audio/video, everything else is document). Leave as auto or match the resolved content_type; mismatches are rejected.",
+          "enum": [
+            "auto",
+            "image",
+            "document",
+            "audio",
+            "video"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "path": {
+          "description": "Absolute local file path readable by the gateway process.",
+          "title": "Path",
+          "type": "string"
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "SHA-256 of the gateway's staged copy, set by the gateway when it copies the file. Every reader refuses a copy whose bytes no longer match; a value sent by an agent is ignored.",
+          "title": "Sha256"
+        },
+        "size_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Resolved file size in bytes.",
+          "title": "Size Bytes"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "title": "UserNotificationAttachment",
       "type": "object"
     },
     "UserTaskAttachment": {

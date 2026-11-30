@@ -10,6 +10,7 @@ from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 from default_values import STORAGE_DEFAULTS
 from storage.backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
+from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_state_repository import (
     DeferredMessageSnapshotRow,
     RuntimeTaskCancellationRow,
@@ -68,6 +69,37 @@ class RuntimeStateStore:
             owner_named_agent_type=owner_named_agent_type,
             runtime_state_json=runtime_state_json,
             expect_existing=expect_existing,
+            schedule_admission=schedule_admission,
+            custody_takeover=custody_takeover,
+            deferred_message_id=deferred_message_id,
+            consume_deferred_message=consume_deferred_message,
+        )
+
+    def admit_protocol1_task_runtime(
+        self,
+        *,
+        owner_agent_id: str,
+        owner_agent_name: Optional[str],
+        team_id: Optional[str],
+        owner_named_agent_type: Optional[str],
+        runtime_state_json: str,
+        expect_existing: bool,
+        replay_admission: ReplayAdmission,
+        schedule_admission: ScheduleOccurrenceV1 | None = None,
+        custody_takeover: TaskCustodyTakeover | None = None,
+        deferred_message_id: Optional[str] = None,
+        consume_deferred_message: bool = False,
+    ) -> ReplayStatus:
+        """Atomically record a protocol 1 replay entry and save the runtime snapshot (C03, C41)."""
+
+        return self._repository.admit_protocol1_task_runtime(
+            owner_agent_id=owner_agent_id,
+            owner_agent_name=owner_agent_name,
+            team_id=team_id,
+            owner_named_agent_type=owner_named_agent_type,
+            runtime_state_json=runtime_state_json,
+            expect_existing=expect_existing,
+            replay_admission=replay_admission,
             schedule_admission=schedule_admission,
             custody_takeover=custody_takeover,
             deferred_message_id=deferred_message_id,
@@ -140,6 +172,33 @@ class RuntimeStateStore:
             envelope_json=envelope_json,
             first=first,
             expect_existing=expect_existing,
+        )
+
+    def admit_protocol1_deferred_message(
+        self,
+        *,
+        owner_agent_id: str,
+        owner_agent_name: Optional[str],
+        team_id: Optional[str],
+        owner_named_agent_type: Optional[str],
+        message_id: str,
+        envelope_json: str,
+        first: bool,
+        expect_existing: bool,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        """Atomically record a protocol 1 replay entry and persist a deferred message (C03, C41)."""
+
+        return self._repository.admit_protocol1_deferred_message(
+            owner_agent_id=owner_agent_id,
+            owner_agent_name=owner_agent_name,
+            team_id=team_id,
+            owner_named_agent_type=owner_named_agent_type,
+            message_id=message_id,
+            envelope_json=envelope_json,
+            first=first,
+            expect_existing=expect_existing,
+            replay_admission=replay_admission,
         )
 
     def remove_deferred_messages(

@@ -193,7 +193,6 @@ class _Start:
             catalog=self.catalog,
             conversation_id=getattr(meta, "conversation_id", None),
             correlation_id=getattr(meta, "msg_correlation_id", None),
-            session_key=getattr(getattr(meta, "gateway_context", None), "session_key", None),
         )
         # Access steps run now, so the requests asked for next are shown on them.
         for step_id in dict.fromkeys(p.workflow_step_id for p in run.pieces if p.kind == PIECE_ACCESS):

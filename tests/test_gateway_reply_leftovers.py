@@ -240,22 +240,24 @@ async def test_two_setup_pages_through_a_web_chat_send_keep_their_order(chat, mo
     opened = create.return_value
     pages: dict[str, MessageEnvelope] = {}
 
-    def page_for(published: MessageEnvelope, setup_request_id: str, tool_id: str) -> MessageEnvelope:
-        meta = published.msg_meta
+    from tests.protocol1_work_support import CapturedProtocol1Frame, attach_gateway_protocol1_work
+
+    def page_for_request(task_id: str, corr_id: str | None, conv_id: str | None, setup_request_id: str, tool_id: str) -> MessageEnvelope:
         return MessageEnvelope(
             msg_content=ToolSetupRequestV1(
                 setup_request_id=setup_request_id,
-                parent_task_id=published.msg_content.task_id,
+                parent_task_id=task_id,
                 tool_id=tool_id,
                 kind="account_link",
                 owner="person",
                 reason=f"Set up {tool_id} so I can compare the two accounts.",
             ),
             msg_meta=MessageMeta(
-                msg_correlation_id=meta.msg_correlation_id,
-                conversation_id=meta.conversation_id,
+                msg_correlation_id=corr_id,
+                conversation_id=conv_id,
                 gateway_context=GatewayContext(
-                    session_key="session_send", canonical_user_id=owner, channel_name="website", chat_id="web-chat"
+                    delivery_ref=p1.delivery_refs.ref("session_send"),
+                    canonical_user_id=owner,
                 ),
             ),
             msg_header=MessageHeader(
@@ -272,17 +274,21 @@ async def test_two_setup_pages_through_a_web_chat_send_keep_their_order(chat, mo
 
     create.side_effect = broker_call
 
-    async def publish(envelope: MessageEnvelope, routing_key: str) -> None:
-        # The team lead answers the published request with two pages at once.
-        if not isinstance(envelope.msg_content, Task) or pages:
+    async def on_p1_publish(captured: CapturedProtocol1Frame) -> None:
+        if captured.kind != "task.request" or pages:
             return
-        pages["first"] = page_for(envelope, "send_first", "cli:huggingface")
-        pages["second"] = page_for(envelope, "send_second", "http:registrar_two")
+        task_id = str(captured.body["task_id"])
+        work = captured.body.get("work") or {}
+        req_record = gateway.state_store.get_request_by_task_id(task_id)
+        corr_id = req_record.correlation_id if req_record is not None else None
+        conv_id = work.get("conversation_id")
+        pages["first"] = page_for_request(task_id, corr_id, conv_id, "send_first", "cli:huggingface")
+        pages["second"] = page_for_request(task_id, corr_id, conv_id, "send_second", "http:registrar_two")
         await client.handle_response(pages["first"])
         if arrival == "before_the_wait":
             await client.handle_response(pages["second"])
 
-    monkeypatch.setattr(client, "publish_durable", publish)
+    p1 = attach_gateway_protocol1_work(gateway, on_publish=on_p1_publish)
 
     response = await gateway.application.send_user_message(
         "compare the two registrar accounts",

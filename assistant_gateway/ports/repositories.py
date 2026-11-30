@@ -265,6 +265,7 @@ class RequestRepository(Protocol):
         owner_canonical_user_id: str | None = None,
         active_task_id: str | None = None,
         run_state: str | None = None,
+        original_message_id: str | None = None,
     ) -> None:
         """Insert or update a request row.
 
@@ -275,6 +276,8 @@ class RequestRepository(Protocol):
         """
 
     def get_request(self, correlation_id: str) -> RequestRecord | None: ...
+
+    def get_request_by_task_id(self, active_task_id: str) -> RequestRecord | None: ...
 
     def get_running_request(
         self,
@@ -333,6 +336,8 @@ class RequestRepository(Protocol):
         query_text: str,
         query_payload_json: str | None = None,
         owner_canonical_user_id: str | None = None,
+        asking_agent_id: str | None = None,
+        asking_agent_role: str | None = None,
     ) -> PendingQueryAdded: ...
 
     def get_pending_query(self, task_query_id: str) -> PendingQueryRecord | None: ...
@@ -475,6 +480,12 @@ class DeliveryRepository(Protocol):
         self,
         conversation_id: str,
     ) -> ScheduledTargetRecord | None: ...
+
+    def list_scheduled_targets(
+        self,
+        *,
+        limit: int = 10_000,
+    ) -> list[ScheduledTargetRecord]: ...
 
     def remove_scheduled_target(self, scheduled_job_id: str) -> bool: ...
 

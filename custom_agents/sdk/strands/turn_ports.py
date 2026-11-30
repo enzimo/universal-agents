@@ -69,6 +69,7 @@ class TurnRuntimeSettings:
     # Waits one task may start before it is stopped (task_wait_limit.MAX_WAITS_PER_TASK);
     # None (test doubles) checks nothing.
     max_waits_per_task: Optional[int] = None
+    blob_store: Optional[Any] = None
 
 
 class ClearActiveExecutionContextOperation(Protocol):

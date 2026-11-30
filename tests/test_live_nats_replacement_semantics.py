@@ -391,36 +391,89 @@ async def test_live_duplicate_nats_message_id_suppresses_duplicate_work() -> Non
         await adapter.close()
 
 
-async def test_live_gateway_response_route_replays_after_late_subscribe() -> None:
-    team_id = _team("nats_gw_replay")
-    response_route = f"{team_id}_gateway_user_{new_id_suffix()}_response"
+async def test_live_gateway_response_route_replays_after_late_subscribe(tmp_path) -> None:
+    """Protocol 1 edge work stream replays a published task.result after the gateway edge consumer binds late."""
+    import json
+
+    from nats.js.api import AckPolicy, ConsumerConfig, StorageType, StreamConfig
+
+    from custom_agents.protocol1_work import create_agent_protocol1_work_bridge
+    from custom_messages.wire.queues import edge_consumer, queue_stream_config, team_queue_streams
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+    from tests.protocol1_work_support import test_agent_identity
+    from tests.queue_limits_support import TEST_QUEUE_LIMITS
+
+    team_id = _team("gwrp")
     adapter = _adapter(team_id)
+    tr = contract_transport()
+    streams = {s.name: s for s in team_queue_streams(tr, team_id, 1)}
+    edge_spec = streams[f"UA1_EDGE_WORK_{team_id}"]
+    team_spec = streams[f"UA1_TEAM_WORK_{team_id}"]
     try:
         await adapter.connect(reconcile_topology=True)
-        response = MessageEnvelope(
-            msg_content=Task(
-                task_type=MessageMetaType.RESPONSE, answer="offline gateway replay ok"
-            ),
-            msg_meta=MessageMeta(
-                from_agent_name="manager", msg_correlation_id=new_id("corr")
-            ),
-            msg_header=MessageHeader(
-                from_agent_id="manager",
-                to_routing_path=response_route,
-                agent_signature="",
+        await adapter._js.add_stream(
+            config=StreamConfig(
+                name=edge_spec.name,
+                subjects=list(queue_stream_config(tr, edge_spec, TEST_QUEUE_LIMITS)["subjects"]),
+                storage=StorageType.MEMORY,
+            )
+        )
+        await adapter._js.add_stream(
+            config=StreamConfig(
+                name=team_spec.name,
+                subjects=list(queue_stream_config(tr, team_spec, TEST_QUEUE_LIMITS)["subjects"]),
+                storage=StorageType.MEMORY,
+            )
+        )
+        settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "lead.db")))
+        identity = test_agent_identity(team_id, "manager", is_lead=True)
+
+        async def _noop(*_args):
+            return ReplayStatus.NEW
+
+        bridge = create_agent_protocol1_work_bridge(
+            team_id=team_id,
+            agent_id="manager",
+            outbox_repository=Protocol1DurableOutboxRepository(settings),
+            replay_ledger=Protocol1ReplayLedger(settings, receiver_scope=f"lead:{team_id}"),
+            js=adapter._js,
+            owner_scope=f"host:{team_id}:{identity.runtime}",
+            identity_provider=lambda: identity,
+            on_task_request=_noop,
+            on_task_answer=_noop,
+        )
+        res = await bridge.send_task_result(
+            task=Task(task_id="t_replay_1", task_type=MessageMetaType.RESPONSE, answer="offline gateway replay ok"),
+            reply_edge="web",
+            delivery_ref="dr_" + "R" * 43,
+            conversation_id="conv_replay_1",
+        )
+        assert res.published is True
+        # Late subscribe after the frame is already durable in UA1_EDGE_WORK_<team>.
+        cons_spec = edge_consumer(contract_transport(), team_id, "web")
+        await adapter._js.add_consumer(
+            edge_spec.name,
+            config=ConsumerConfig(
+                durable_name=cons_spec.name,
+                filter_subject=cons_spec.config["filter_subject"],
+                ack_policy=AckPolicy.EXPLICIT,
             ),
         )
-        await _publish(adapter, response_route, response)
-        queue = await _subscribe_queue(
-            adapter,
-            name="late-gateway",
-            routing_key=response_route,
-            durable_name=adapter.mapper.durable_name(f"gateway_{response_route}"),
-        )
-        delivered = await asyncio.wait_for(queue.get(), timeout=5)
-        await delivered.ack()
-        assert delivered.envelope.msg_content.answer == "offline gateway replay ok"
+        sub = await adapter._js.pull_subscribe_bind(cons_spec.name, stream=edge_spec.name)
+        (msg,) = await sub.fetch(1, timeout=5.0)
+        await msg.ack_sync()
+        frame = json.loads(msg.data.decode("utf-8"))
+        assert frame["kind"] == "task.result"
+        assert frame["body"]["outcome"]["answer"]["text"] == "offline gateway replay ok"
     finally:
+        for sname in (edge_spec.name, team_spec.name):
+            try:
+                await adapter._js.delete_stream(sname)
+            except Exception:
+                pass
         await adapter.close()
 
 

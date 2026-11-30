@@ -21,7 +21,7 @@ from uuid import uuid4
 
 import pytest
 
-from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from storage.config import resolve_storage_settings
 from storage.conversation_repository import (
     TURN_ATTACHMENT_SCAN_BATCH_ROWS,
@@ -98,9 +98,8 @@ def _file(attachment_id: str, *, filename: str | None = None, caption: str | Non
         size_bytes=12,
         sha256="0" * 64,
         created_at="2026-11-12T00:00:00+00:00",
-        storage_refs=[AttachmentStorageRef(storage_type="local", path=f"/instance/state/uploads/c/{attachment_id}")],
         caption=caption,
-    )
+    ).to_blob_attachment()
 
 
 def _thread(repo: ConversationRepository, conversation_id: str = CONVERSATION) -> None:

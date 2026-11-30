@@ -122,7 +122,11 @@ def requester_bound_primary_route(
         and isinstance(content, (TaskQuery, SecureCredentialCollectionRequest, SignupAutomationRequest))
     ):
         return person_chat_route(
-            incoming_header, instance_config_path=instance_config_path, team_id=team_id, requester_type=requester_type
+            incoming_header,
+            instance_config_path=instance_config_path,
+            team_id=team_id,
+            requester_type=requester_type,
+            preserve_reply_edge=isinstance(content, TaskQuery),
         )
     return incoming_header.response_routing_key or incoming_header.from_agent_id or None
 
@@ -133,6 +137,7 @@ def person_chat_route(
     instance_config_path: str | None,
     team_id: str | None,
     requester_type: RequesterType | None,
+    preserve_reply_edge: bool = False,
 ) -> str | None:
     """The gateway route that reaches the chat of the person a task works for.
 
@@ -141,8 +146,19 @@ def person_chat_route(
     missing sign-in or account to TeamArchitect; only the gateway can show the
     person anything, so with an instance configuration the message goes
     straight to its configured route.
+
+    Protocol 1 messages (``TaskQuery``, ``UserNotification``) pass
+    ``preserve_reply_edge=True`` so an incoming ``edge:<edge_id>`` reply edge
+    survives even when ``instance_config_path`` is set (decision 102,
+    multi-edge / multi-gateway installations). Step 6b legacy forms keep
+    ``preserve_reply_edge=False`` so they route to the legacy gateway response
+    queue rather than being misrouted as an agent work subject.
     """
 
+    raw_reply = str(incoming_header.response_routing_key or "").strip()
+    is_edge_reply = raw_reply.startswith("edge:") and len(raw_reply) > len("edge:")
+    if preserve_reply_edge and is_edge_reply:
+        return raw_reply
     if instance_config_path:
         from assistant_gateway.config import GatewayInstanceConfig
 
@@ -157,6 +173,14 @@ def person_chat_route(
         raise OutgoingRoutingError(
             "A message to the person's chat from a delegated task needs an instance configuration "
             "with a gateway response route."
+        )
+    if not preserve_reply_edge and is_edge_reply:
+        if team_id:
+            from default_values import AGENT_DEFAULTS
+
+            return f"{team_id}_{AGENT_DEFAULTS.user_queue_postfix.value}"
+        raise OutgoingRoutingError(
+            "A legacy gateway form on a protocol 1 task needs a team id or configured gateway response route."
         )
     return incoming_header.response_routing_key or incoming_header.from_agent_id or None
 

@@ -121,13 +121,11 @@ def shared_stream_names(config: NatsTransportConfig) -> frozenset[str]:
 
     from custom_messages.wire.buckets import TEAM_PLACEHOLDER
     from custom_transport.protocol1.contract_files import transport
-    from default_values import INTERACTIVE_APP_DEFAULTS
 
     contract = transport()
     names = {name for name in contract["streams"] if TEAM_PLACEHOLDER not in name}
     names |= {f"KV_{name}" for name in contract["key_value"] if TEAM_PLACEHOLDER not in name}
     names |= {f"OBJ_{name}" for name in contract["object_store"] if TEAM_PLACEHOLDER not in name}
-    names.add(f"OBJ_{INTERACTIVE_APP_DEFAULTS.internal_website_attachment_nats_object_bucket.value}")
     if config.subject_prefix:
         from custom_transport.nats_topology import NatsStreamTopology
         from custom_transport.subjects import NatsSubjectMapper

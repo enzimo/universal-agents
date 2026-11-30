@@ -6,9 +6,11 @@ import pytest
 
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
+from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
+from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task
+from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType
 from custom_transport.base import InboundDelivery
 
@@ -21,7 +23,6 @@ class _CaptureNatsAdapter:
         self.route_subscription = None
         self.subject_subscriptions: list[dict] = []
         self.publish_calls: list[dict] = []
-        self.put_calls: list[dict] = []
         self.usage_calls = 0
         self.unexpected_close_handler = None
 
@@ -50,10 +51,6 @@ class _CaptureNatsAdapter:
     async def publish(self, **kwargs) -> None:
         self.publish_calls.append(dict(kwargs))
 
-    async def put_object(self, **kwargs):
-        self.put_calls.append(dict(kwargs))
-        return SimpleNamespace(name=kwargs["object_name"])
-
 
 def _config(tmp_path) -> GatewayInstanceConfig:
     return GatewayInstanceConfig.create(
@@ -66,10 +63,13 @@ def _config(tmp_path) -> GatewayInstanceConfig:
 
 
 def _envelope() -> MessageEnvelope:
+    """Envelope for a non-moved control kind still carried on NatsGatewayManagerRuntime."""
     return MessageEnvelope(
-        msg_content=Task(
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="hello",
+        msg_content=ManagerRuntimeWorkCommand(
+            command_id="cmd_1",
+            command_type=MessageMetaType.REQUEST,
+            action="cancel",
+            scope="user",
         ),
         msg_header=MessageHeader(
             from_agent_id="gateway",
@@ -249,8 +249,66 @@ async def test_a_durable_message_nats_already_held_is_logged(tmp_path, caplog) -
         await runtime.publish_durable(envelope, routing_key="manager_1")
 
     [line] = [record.getMessage() for record in caplog.records if "event=gateway_durable_publish_duplicate" in record.getMessage()]
-    assert "routing_key=manager_1 idempotency_key=idem_1 message_class=Task" in line
+    assert "routing_key=manager_1 idempotency_key=idem_1 message_class=ManagerRuntimeWorkCommand" in line
     assert [call["options"].idempotency_key for call in adapter.publish_calls] == ["idem_1", "idem_1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        Task(task_type=MessageMetaType.REQUEST, problem_statement="hello"),
+        TaskQuery(task_id="task_1", query_type=MessageMetaType.REQUEST, question="which one?"),
+        UserNotification(text="done"),
+    ],
+)
+async def test_nats_manager_runtime_refuses_moved_protocol1_kinds(
+    tmp_path,
+    payload,
+    caplog,
+) -> None:
+    """Moved step 6a kinds are refused unconditionally on both legacy publish and inbound delivery."""
+    adapter = _CaptureNatsAdapter()
+    runtime = NatsGatewayManagerRuntime.from_gateway_config(
+        _config(tmp_path),
+        adapter=adapter,  # type: ignore[arg-type]
+    )
+    envelope = MessageEnvelope(
+        msg_content=payload,
+        msg_header=MessageHeader(
+            from_agent_id="gateway",
+            to_routing_path="manager_1",
+            idempotency_key="idem_moved",
+        ),
+        msg_meta=MessageMeta(msg_correlation_id="corr_moved"),
+    )
+    with pytest.raises(RuntimeError, match="moved to protocol 1"):
+        await runtime.publish_durable(envelope, routing_key="manager_1")
+    assert adapter.publish_calls == []
+
+    responses: list[MessageEnvelope] = []
+    await runtime.connect(
+        on_response=lambda item: _append_async(responses, item),
+        on_operational=_discard_async,
+    )
+    acked: list[str] = []
+
+    async def ack() -> None:
+        acked.append("ack")
+
+    with caplog.at_level("WARNING"):
+        await adapter.route_subscription["handler"](
+            InboundDelivery(
+                envelope=envelope,
+                logical_route="gateway",
+                transport_subject="team_test.gateway.response",
+                _ack=ack,
+            )
+        )
+    assert responses == []
+    assert acked == ["ack"]
+    assert "event=gateway_legacy_response_moved_kind_refused" in caplog.text
+    await runtime.close()
 
 
 @pytest.mark.asyncio

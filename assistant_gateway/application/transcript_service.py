@@ -90,8 +90,6 @@ class TranscriptTaskAttachmentInput(Protocol):
     @property
     def caption(self) -> str | None: ...
 
-    def local_path(self) -> str | None: ...
-
 
 class TranscriptNotificationAttachmentInput(Protocol):
     """Response attachment fields needed by presentation projection.
@@ -167,6 +165,7 @@ class TranscriptRequestRecord:
     run_state: str | None = None
     # Guidance for the running request, held until that request confirms it.
     held_guidance: HeldGuidanceRecord | None = None
+    original_message_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -335,7 +334,8 @@ class GatewayTranscriptService:
                 unit_of_work.commit()
                 return TranscriptAcceptance(message=message, created=False)
             for attachment in attachments:
-                local_path = attachment.local_path()
+                existing = unit_of_work.delivery.get_attachment(attachment.attachment_id)
+                local_path = existing.local_path if existing is not None and existing.local_path else None
                 if local_path is None:
                     raise ValueError(
                         "Web Chat attachments require a validated local storage reference."
@@ -365,6 +365,7 @@ class GatewayTranscriptService:
                     owner_canonical_user_id=owner,
                     active_task_id=request_record.active_task_id,
                     run_state=request_record.run_state,
+                    original_message_id=request_record.original_message_id,
                 )
                 if request_record.held_guidance is not None:
                     unit_of_work.request.hold_guidance(request_record.held_guidance)

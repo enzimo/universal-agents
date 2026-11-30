@@ -21,6 +21,10 @@ from assistant_gateway.application.local_responses import (
 )
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayIdGenerator
+from assistant_gateway.domain.protocol1_ports import (
+    GatewayProtocol1WorkPort,
+    GatewayTaskRequestDispatch,
+)
 from assistant_gateway.application.request_context import (
     GatewayAdmissionDecision,
     GatewayAuthorityTokenUnavailable,
@@ -66,10 +70,9 @@ from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, GatewayContext
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RequesterType
+from custom_messages.enums import MessageMetaType
 
 
 @dataclass(frozen=True)
@@ -138,6 +141,7 @@ class GatewayInteractiveSubmissionService:
         transcript: GatewayTranscriptService,
         personal_setup: GatewayPersonalSetupGate,
         request_sent: Callable[[str], None] = lambda task_id: None,
+        protocol1_work: GatewayProtocol1WorkPort | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -156,6 +160,7 @@ class GatewayInteractiveSubmissionService:
         self._personal_setup = personal_setup
         # Told the request's task once the team lead has it (Web Chat's agent trail, request_agents_service).
         self._request_sent = request_sent
+        self._protocol1_work = protocol1_work
         self._logger = logger or logging.getLogger(__name__)
 
     async def submit(
@@ -347,6 +352,7 @@ class GatewayInteractiveSubmissionService:
                 followup_to_task_id=thread.followup_to_task_id,
                 active_task_id=task.task_id,
                 run_state=RUN_STATE_RUNNING,
+                original_message_id=thread.route.original_message_id,
             ),
         )
         if accepted is not None and accepted.correlation_id != correlation_id:
@@ -365,6 +371,7 @@ class GatewayInteractiveSubmissionService:
                 followup_to_task_id=thread.followup_to_task_id,
                 active_task_id=task.task_id,
                 run_state=RUN_STATE_RUNNING,
+                original_message_id=thread.route.original_message_id,
             )
         # The request takes the thread's Run concurrently setting now that it
         # is recorded as open: the session read above came before awaits
@@ -543,6 +550,11 @@ class GatewayInteractiveSubmissionService:
                     response_task_id=task.task_id,
                 )
             await self._request_context.ensure_signer_ready()
+            source_attachments = tuple(request.attachments)
+            if task.attachments:
+                task = task.model_copy(
+                    update={"attachments": [a.to_blob_attachment() for a in task.attachments]}
+                )
             try:
                 gateway_context = self._request_context.build_gateway_context(
                     session_key=session.session_key,
@@ -577,25 +589,6 @@ class GatewayInteractiveSubmissionService:
                     query_handler=request.query_handler,
                     response_task_id=task.task_id,
                 )
-            envelope = MessageEnvelope(
-                msg_content=task,
-                msg_meta=MessageMeta(
-                    from_agent_name=thread.requester_display_name,
-                    msg_correlation_id=correlation_id,
-                    conversation_id=thread.conversation_id,
-                    followup_to_task_id=thread.followup_to_task_id,
-                    request_timezone=thread.request_timezone,
-                    requester_type=RequesterType.USER_REQUESTER,
-                    is_response_requested=True,
-                    gateway_context=gateway_context,
-                ),
-                msg_header=MessageHeader(
-                    from_agent_id=self._settings.response_route,
-                    to_routing_path=manager_id,
-                    response_routing_key=self._settings.response_route,
-                    agent_signature="",
-                ),
-            )
             self._logger.info(
                 "Gateway publishing interactive user request. "
                 "event=gateway_user_request_publish correlation_id=%s task_id=%s "
@@ -610,7 +603,16 @@ class GatewayInteractiveSubmissionService:
                 len(request.attachments),
             )
             if not await self._publish_request(
-                envelope, routing_key=manager_id, correlation_id=correlation_id
+                task,
+                gateway_context=gateway_context,
+                conversation_id=thread.conversation_id,
+                followup_to_task_id=thread.followup_to_task_id,
+                request_timezone=thread.request_timezone,
+                routing_key=manager_id,
+                correlation_id=correlation_id,
+                request_id=request_context_id(task),
+                parallel_thread=parallel_thread,
+                source_attachments=source_attachments,
             ):
                 # Never sent: answer like the no-route branch above, so every
                 # channel replies and the chat history records the reply (Web
@@ -642,15 +644,51 @@ class GatewayInteractiveSubmissionService:
 
     async def _publish_request(
         self,
-        envelope: MessageEnvelope,
+        task: Task,
         *,
+        gateway_context: GatewayContext,
+        conversation_id: str | None,
+        followup_to_task_id: str | None,
+        request_timezone: str | None,
         routing_key: str,
         correlation_id: str,
+        request_id: str,
+        parallel_thread: bool,
+        source_attachments: tuple[UserTaskAttachment, ...] = (),
     ) -> bool:
         """Publish the request; False when it was never sent because the message server is reconnecting."""
 
         try:
-            await self._manager.publish_durable(envelope, routing_key=routing_key)
+            if self._protocol1_work is None:
+                raise RuntimeError(
+                    "Gateway protocol 1 work bridge is required to send interactive task.request."
+                )
+            delivery_ref = getattr(gateway_context, "delivery_ref", None)
+            token = getattr(gateway_context, "task_context", None)
+            person_ref = getattr(token, "person", None)
+            if not delivery_ref or not person_ref:
+                raise RuntimeError(
+                    "Interactive protocol 1 task.request requires a delivery reference and signed person token."
+                )
+            await self._protocol1_work.send_task_request(
+                GatewayTaskRequestDispatch(
+                    task_id=task.task_id,
+                    manager_id=routing_key,
+                    instructions=str(task.problem_statement or ""),
+                    delivery_ref=delivery_ref,
+                    person_ref=person_ref,
+                    request_id=request_id,
+                    correlation_id=correlation_id,
+                    delivery_mode=DELIVERY_MODE_INTERACTIVE,
+                    origin="person_request",
+                    conversation_id=conversation_id,
+                    follows_task_id=followup_to_task_id,
+                    time_zone=request_timezone,
+                    parallel_thread=parallel_thread,
+                    replied_message=task.replied_message,
+                    source_attachments=source_attachments,
+                )
+            )
         except GatewayMessageServerReconnecting:
             # Raised before the transport accepted the message, so it will not
             # be delivered late; release the thread so the person's next

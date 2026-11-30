@@ -11,38 +11,59 @@ from custom_messages.contracts.routing_v1 import GatewayContext
 
 
 def default_notification_gateway_context(config: GatewayInstanceConfig) -> GatewayContext:
-    """Build the configured owner's proactive route for tools and runtime notices."""
-    target = config.delivery.default_target
-    channel_name = str(target.channel_name or "cli").strip().lower() or "cli"
-    chat_id = str(target.chat_id or "").strip()
-    if channel_name == "cli" and not chat_id:
-        chat_id = f"cli:{config.instance_name}"
+    """Build the configured owner's proactive route for tools and runtime notices.
+
+    Carries only the opaque default ``delivery_ref`` published by the launcher or
+    gateway in ``runtime/default-delivery-ref.json`` (never reading ``default_session_key``
+    or any chat fields); the gateway resolves the person's target strictly from its own
+    records (plan 13C.6).
+    """
+    from custom_transport.protocol1.delivery_refs import read_owner_default_delivery_ref
+
+    layout = getattr(config, "layout", None)
+    team_id = str(getattr(getattr(config, "manager", None), "team_id", "") or "").strip()
+    owner_id = str(getattr(getattr(config, "user", None), "canonical_user_id", "") or "").strip()
+    delivery_ref = (
+        read_owner_default_delivery_ref(
+            layout,
+            team_id=team_id,
+            owner_canonical_user_id=owner_id,
+        )
+        if layout is not None and team_id and owner_id
+        else None
+    )
     return GatewayContext(
         gateway_instance_name=config.instance_name,
-        session_key=config.user.default_session_key,
-        channel_name=channel_name,
-        user_id=config.user.canonical_user_id,
+        delivery_ref=delivery_ref,
         canonical_user_id=config.user.canonical_user_id,
-        chat_id=chat_id,
-        thread_id=str(target.thread_id or "").strip() or None,
         delivery_mode="agent_notification",
         schedule_owner_agent_id=config.manager.manager_agent_id,
         heartbeat_source_id=config.heartbeat.source_id,
     )
 
 
+def has_delivery_ref(context: GatewayContext | None) -> bool:
+    """Whether ``context`` carries a non-empty opaque ``delivery_ref`` for protocol 1."""
+
+    return bool(str(getattr(context, "delivery_ref", None) or "").strip())
+
+
 def owner_route_from_config(
     config: GatewayInstanceConfig, owner: str
 ) -> tuple[str, GatewayContext] | None:
-    """The gateway route and chat of ``config``'s configured user, for ``owner`` only."""
+    """The gateway route and context of ``config``'s configured user, for ``owner`` only.
+
+    Returns ``None`` when ``runtime/default-delivery-ref.json`` has not been written (so
+    the default context carries no ``delivery_ref`` and cannot be routed on protocol 1).
+    """
 
     if config.user.canonical_user_id != owner:
         return None
     context = default_notification_gateway_context(config)
+    if not has_delivery_ref(context):
+        return None
     route = str(config.manager.response_queue_name or "").strip()
-    if not route or (
-        context.channel_name not in {"cli", "local"} and not context.chat_id
-    ):
+    if not route:
         return None
     return route, context
 
@@ -50,11 +71,11 @@ def owner_route_from_config(
 def configured_owner_route(
     path: str | Path | None, owner: str
 ) -> tuple[str, GatewayContext] | None:
-    """The gateway route and chat of the instance's configured user, for ``owner`` only.
+    """The gateway route and context of the instance's configured user, for ``owner`` only.
 
     Runtime notices about a person's work use it when the work carries no chat
     route of its own. It never routes another person's work to the instance's
-    default user, and returns None when no chat is configured.
+    default user, and returns None when no gateway route is configured.
     """
     if not path:
         return None
@@ -68,7 +89,6 @@ def render_delivery_settings_context(
     source_path: Optional[Path] = None,
 ) -> str:
     quiet_hours = delivery.quiet_hours
-    default_target = delivery.default_target
     notification_routing = getattr(delivery, "notification_routing", None)
     notification_routing_mode = getattr(notification_routing, "mode", "source_thread_or_default")
     lines = ["Instance Delivery Context:"]
@@ -80,7 +100,6 @@ def render_delivery_settings_context(
             f"- Quiet hours: {quiet_hours.start_hour_local}:00-{quiet_hours.end_hour_local}:00 local time",
             f"- Urgent delivery allowed during quiet hours: {str(quiet_hours.allow_urgent_delivery).lower()}",
             f"- Digest release hour: {delivery.digest_delivery_hour_local}:00 local time",
-            f"- Default delivery channel: {default_target.channel_name}",
             f"- Notification routing mode: {notification_routing_mode}",
             "- User communication profile: notify_user target='auto' follows notification routing mode. source_thread_or_default returns notifications to the active interactive chat/thread when available; default_target uses the default delivery target.",
             "- Preferred user communication tool: notify_user(message, urgency='normal'|'urgent', reason='short_audit_reason', target='auto'|'default'|'current_thread').",

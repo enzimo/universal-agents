@@ -455,6 +455,28 @@ class GatewayManagerClient:
         header = getattr(envelope, "msg_header", None)
         content = getattr(envelope, "msg_content", None)
         correlation_id = getattr(meta, "msg_correlation_id", None)
+        # Non-moved step 6b forms emitted during a protocol 1 task arrive without a
+        # gateway-local correlation_id; match them to their waiting parent_task_id.
+        if (
+            isinstance(
+                content,
+                (SecureCredentialCollectionRequest, ToolSetupRequestV1, SignupAutomationRequest),
+            )
+            and content.parent_task_id
+            and not (correlation_id and self._response_targets(correlation_id, envelope))
+        ):
+            matching_corrs = [
+                wait_corr
+                for (wait_corr, wait_task_id) in self._response_queues
+                if wait_task_id == content.parent_task_id
+            ]
+            if len(matching_corrs) == 1:
+                correlation_id = matching_corrs[0]
+                if meta is not None:
+                    envelope = envelope.model_copy(
+                        update={"msg_meta": meta.model_copy(update={"msg_correlation_id": correlation_id})}
+                    )
+                    meta = envelope.msg_meta
         if correlation_id and correlation_id in self._control_queues:
             await self._control_queues[correlation_id].put(envelope)
             return
@@ -596,33 +618,6 @@ class GatewayManagerClient:
         await self._outbound_transport.publish_operational(
             envelope,
             routing_key=routing_key,
-        )
-
-    async def put_object(
-        self,
-        *,
-        bucket: str,
-        object_name: str,
-        path: str,
-        ttl_seconds: float | None = None,
-        max_bytes: int | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> object:
-        """Store one attachment object through the runtime capability."""
-
-        if self._runtime is None:
-            raise RuntimeError(
-                "Gateway manager runtime does not provide object storage."
-            )
-        if not self._lifecycle_connected and not self._runtime.connected:
-            await self.connect()
-        return await self._runtime.put_object(
-            bucket=bucket,
-            object_name=object_name,
-            path=path,
-            ttl_seconds=ttl_seconds,
-            max_bytes=max_bytes,
-            headers=headers,
         )
 
     async def set_lead(self, lead_id: str, *, source: str) -> None:

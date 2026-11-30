@@ -32,7 +32,6 @@ from custom_agents.conversation_compaction import (
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.context_engine.thread_renderer import BudgetedThreadContextRenderer
 from custom_messages.contracts.control_v1 import AgentStatus
-from custom_messages.contracts.delivery_v1 import DeliveryReceipt
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
@@ -3944,34 +3943,13 @@ async def scenario_51(session: ReliabilitySession) -> tuple[str, dict]:
         raise AssertionError("Recurring schedule did not fork into a dedicated conversation_id.")
 
     delivered_at = datetime.now(timezone.utc).isoformat()
-    await session.send_envelope(
-        MessageEnvelope(
-            msg_content=DeliveryReceipt(
-                task_id=first_env.msg_content.task_id,
-                conversation_id=schedule_conversation_id,
-                correlation_id=correlation_id,
-                scheduled_job_id=schedule_id,
-                session_key="live_schedule_context",
-                delivery_state="delivered",
-                delivery_via="live_test",
-                delivered_at=delivered_at,
-            ),
-            msg_meta=MessageMeta(
-                from_agent_name="live_gateway",
-                msg_correlation_id=correlation_id,
-                conversation_id=schedule_conversation_id,
-                requester_type=RequesterType.AGENT_REQUESTER,
-                is_response_requested=False,
-            ),
-            msg_header=MessageHeader(
-                from_agent_id=session.user_queue_name,
-                to_routing_path=session.manager_id,
-                response_routing_key=session.user_queue_name,
-                agent_signature="",
-            ),
-        ),
-        routing_key=session.manager_id,
-        label="recurring-schedule-context-receipt-1",
+    ConversationStore(db_path=str(session.db_path)).update_turn_delivery(
+        task_id=first_env.msg_content.task_id,
+        conversation_id=schedule_conversation_id,
+        correlation_id=correlation_id,
+        delivery_state="delivered",
+        delivery_via="immediate",
+        delivered_at=delivered_at,
     )
 
     second = await session.receive_matching(
@@ -3995,34 +3973,13 @@ async def scenario_51(session: ReliabilitySession) -> tuple[str, dict]:
             f"Expected {second_phrase!r}, got: {second_answer}"
         )
 
-    await session.send_envelope(
-        MessageEnvelope(
-            msg_content=DeliveryReceipt(
-                task_id=second_env.msg_content.task_id,
-                conversation_id=schedule_conversation_id,
-                correlation_id=correlation_id,
-                scheduled_job_id=schedule_id,
-                session_key="live_schedule_context",
-                delivery_state="delivered",
-                delivery_via="live_test",
-                delivered_at=datetime.now(timezone.utc).isoformat(),
-            ),
-            msg_meta=MessageMeta(
-                from_agent_name="live_gateway",
-                msg_correlation_id=correlation_id,
-                conversation_id=schedule_conversation_id,
-                requester_type=RequesterType.AGENT_REQUESTER,
-                is_response_requested=False,
-            ),
-            msg_header=MessageHeader(
-                from_agent_id=session.user_queue_name,
-                to_routing_path=session.manager_id,
-                response_routing_key=session.user_queue_name,
-                agent_signature="",
-            ),
-        ),
-        routing_key=session.manager_id,
-        label="recurring-schedule-context-receipt-2",
+    ConversationStore(db_path=str(session.db_path)).update_turn_delivery(
+        task_id=second_env.msg_content.task_id,
+        conversation_id=schedule_conversation_id,
+        correlation_id=correlation_id,
+        delivery_state="delivered",
+        delivery_via="immediate",
+        delivered_at=datetime.now(timezone.utc).isoformat(),
     )
 
     await wait_for_condition(

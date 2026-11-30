@@ -729,12 +729,12 @@ class ScheduleOperations:
             if not schedule_owned_by(schedule, person_id=person.person_id, action=PRIVATE_READ):
                 continue
             if wanted is not None:
-                stored_ref = self._store.delivery_ref_of(schedule.schedule_id)
-                if stored_ref == wanted:
-                    rows.append(schedule)
-                    continue
-                session_key = getattr(getattr(schedule.payload_meta, "gateway_context", None), "session_key", None)
-                if not session_key or self._delivery_refs.ref(str(session_key)) != wanted:  # type: ignore[union-attr]
+                stored_ref = self._store.delivery_ref_of(schedule.schedule_id) or getattr(
+                    getattr(schedule.payload_meta, "gateway_context", None),
+                    "delivery_ref",
+                    None,
+                )
+                if stored_ref != wanted:
                     continue
             rows.append(schedule)
         return rows

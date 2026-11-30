@@ -66,34 +66,31 @@ async def github_run(tmp_path: Path, monkeypatch):
 async def test_the_person_is_told_about_the_workflow_once_with_its_full_address(tmp_path: Path, monkeypatch) -> None:
     lead = await github_run(tmp_path, monkeypatch)
 
-    messages = sent(lead)
-    notices = [item for item in messages if isinstance(item, UserNotification)]
-    [notice] = notices
+    [notice_frame] = lead._p1_harness.js.person_notifies()
     workflow_url = f"{PUBLIC}/workflows/{the_run(lead).workflow_id}"
-    assert workflow_url in notice.text
-    assert notice.text.startswith("I need 2 things before I can list the private repos you can access in GitHub:")
-    assert "Access to GitHub" in notice.text and "Sign in to GitHub" in notice.text
-    assert isinstance(messages[0], UserNotification), "the link comes before any page"
-    assert isinstance(messages[1], ToolSetupRequestV1)
+    assert workflow_url in notice_frame.body["text"]
+    assert notice_frame.body["text"].startswith(
+        "I need 2 things before I can list the private repos you can access in GitHub:"
+    )
+    assert "Access to GitHub" in notice_frame.body["text"] and "Sign in to GitHub" in notice_frame.body["text"]
+    assert isinstance(sent(lead)[0], ToolSetupRequestV1)
     # A later wake-up (another result) never repeats it.
     [request] = store(lead).list_requests(TEAM)
     await decide(lead, request.request_id, AccessReviewChoice.APPROVE)
-    assert len([item for item in sent(lead) if isinstance(item, UserNotification)]) == 1
+    assert len(lead._p1_harness.js.person_notifies()) == 1
 
 
 @pytest.mark.asyncio
 async def test_the_notice_reads_the_same_in_web_chat_telegram_and_discord(tmp_path: Path, monkeypatch) -> None:
     lead = await github_run(tmp_path, monkeypatch)
-    [envelope] = [
-        call.kwargs["message"]
-        for call in lead.team_comms.send_message.await_args_list
-        if isinstance(call.kwargs["message"].msg_content, UserNotification)
-    ]
-    notice = envelope.msg_content
+    [notice_frame] = lead._p1_harness.js.person_notifies()
+    notice = UserNotification(text=notice_frame.body["text"])
     presentation = GatewayDeliveryPresentation()
-    text = presentation.render_envelope(envelope)
+    text = notice_frame.body["text"]
     # Web Chat: the person's own chat session receives it, rendered as text with the link.
-    assert envelope.msg_meta.gateway_context.session_key == "s-1"
+    assert notice_frame.body["conversation_id"] == "conv-1"
+    assert notice_frame.body["recipient"]["type"] == "person"
+    assert notice_frame.body["recipient"]["delivery_ref"].startswith("dr_")
     event = GatewayDeliveryEvent(
         text=text, session_key="s", channel_name="telegram", user_id="u", chat_id="c", thread_id=None,
         conversation_id="conv-1", scheduled_job_id=None, correlation_id="corr", original_message_id=None,
@@ -114,7 +111,7 @@ async def test_one_piece_gets_no_workflow_notice(tmp_path: Path, monkeypatch) ->
     _call, raised = start(lead, [GITHUB])
     await pause_turn(lead, raised.interrupt)
 
-    assert not [item for item in sent(lead) if isinstance(item, UserNotification)]
+    assert lead._p1_harness.js.person_notifies() == []
     assert len(sent_pages(lead)) == 1
 
 

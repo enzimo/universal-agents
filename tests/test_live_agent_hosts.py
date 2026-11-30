@@ -175,13 +175,13 @@ async def test_a_real_agent_opens_its_session_through_its_process_host(tmp_path:
                 await _until(lambda: lead.id in host.agents and host.agents[lead.id].session is not None, timeout=30)
                 assert host.agents[lead.id].subscription is not None
                 # Drain the production UniversalAgent, including its actual durable subscriptions.
-                from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE, TEAM_LEAD_CONSUMER_ROLE
+                from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE
                 host.host.learned_other_contract("2" * 64, "live_test")
                 await _until(lambda: host._draining is not None and host._draining.done(), timeout=30)
                 assert host.host.state == "drained"
-                assert lead._contract_drain.left_queues >= 2
+                assert lead._contract_drain.left_queues >= 1
                 roles = {handle.consumer_role for handle in lead._ensure_nats_transport_adapter()._subscriptions}
-                assert not roles & {NAMED_WORKER_CONSUMER_ROLE, TEAM_LEAD_CONSUMER_ROLE}
+                assert NAMED_WORKER_CONSUMER_ROLE not in roles
                 assert "agent_direct" in roles
                 assert lead.id not in host.agents
 

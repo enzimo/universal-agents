@@ -657,9 +657,9 @@
       "type": "object"
     },
     "AttachmentStorageRef": {
-      "description": "Structured reference to attachment bytes stored outside NATS messages.",
+      "description": "Structured reference to attachment bytes stored in protocol 1 ``UA1_BLOBS``.",
       "properties": {
-        "bucket": {
+        "media_type": {
           "anyOf": [
             {
               "type": "string"
@@ -669,10 +669,10 @@
             }
           ],
           "default": null,
-          "description": "NATS Object Store bucket when storage_type is nats_object.",
-          "title": "Bucket"
+          "description": "MIME media type recorded on the protocol 1 blob_ref.",
+          "title": "Media Type"
         },
-        "object_name": {
+        "name": {
           "anyOf": [
             {
               "type": "string"
@@ -682,10 +682,10 @@
             }
           ],
           "default": null,
-          "description": "NATS Object Store object name when storage_type is nats_object.",
-          "title": "Object Name"
+          "description": "Optional filename recorded on the protocol 1 blob_ref.",
+          "title": "Name"
         },
-        "path": {
+        "sha256": {
           "anyOf": [
             {
               "type": "string"
@@ -695,22 +695,30 @@
             }
           ],
           "default": null,
-          "description": "Local filesystem path when storage_type is local.",
-          "title": "Path"
+          "description": "Unpadded base64url SHA-256 digest in UA1_BLOBS.",
+          "title": "Sha256"
+        },
+        "size": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Exact byte size in UA1_BLOBS.",
+          "title": "Size"
         },
         "storage_type": {
-          "description": "Storage backend for this attachment reference.",
-          "enum": [
-            "local",
-            "nats_object"
-          ],
+          "const": "blob",
+          "default": "blob",
+          "description": "Storage backend for this attachment reference (protocol 1 UA1_BLOBS).",
           "title": "Storage Type",
           "type": "string"
         }
       },
-      "required": [
-        "storage_type"
-      ],
       "title": "AttachmentStorageRef",
       "type": "object"
     },
@@ -917,262 +925,6 @@
         "signature"
       ],
       "title": "AuthorityTokenRecord",
-      "type": "object"
-    },
-    "AutomationDeliveryPreferenceSnapshot": {
-      "description": "Stable delivery-policy snapshot attached to an automation event.",
-      "properties": {
-        "digest_delivery_hour_local": {
-          "default": 8,
-          "description": "Configured local digest release hour.",
-          "title": "Digest Delivery Hour Local",
-          "type": "integer"
-        },
-        "message_class": {
-          "const": "AutomationDeliveryPreferenceSnapshot",
-          "default": "AutomationDeliveryPreferenceSnapshot",
-          "description": "Automation Delivery Preference Snapshot",
-          "title": "Message Class",
-          "type": "string"
-        },
-        "preferred_channel": {
-          "default": "",
-          "description": "Configured preferred delivery channel.",
-          "title": "Preferred Channel",
-          "type": "string"
-        },
-        "preferred_channel_thread_id": {
-          "default": "",
-          "description": "Configured preferred thread/topic target.",
-          "title": "Preferred Channel Thread Id",
-          "type": "string"
-        },
-        "preferred_output_chat_id": {
-          "default": "",
-          "description": "Configured preferred output chat target.",
-          "title": "Preferred Output Chat Id",
-          "type": "string"
-        },
-        "summarize_deferred": {
-          "default": true,
-          "description": "Whether deferred deliveries should be summarized.",
-          "title": "Summarize Deferred",
-          "type": "boolean"
-        },
-        "urgent_keywords": {
-          "description": "Keywords that may bypass quiet hours.",
-          "items": {
-            "type": "string"
-          },
-          "title": "Urgent Keywords",
-          "type": "array"
-        }
-      },
-      "title": "AutomationDeliveryPreferenceSnapshot",
-      "type": "object"
-    },
-    "AutomationEnvelopeSnapshot": {
-      "description": "Durable structured snapshot of the envelope that triggered an automation hook.\n\nThe snapshot intentionally stores the original content as raw structured JSON\nso automation follow-ups stay replayable without recursively nesting the full\nMessageEnvelope union.",
-      "properties": {
-        "message_class": {
-          "const": "AutomationEnvelopeSnapshot",
-          "default": "AutomationEnvelopeSnapshot",
-          "description": "Automation Envelope Snapshot",
-          "title": "Message Class",
-          "type": "string"
-        },
-        "msg_content": {
-          "additionalProperties": true,
-          "description": "Original structured message content serialized as JSON.",
-          "title": "Msg Content",
-          "type": "object"
-        },
-        "msg_header": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/MessageHeader"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Original envelope header when available."
-        },
-        "msg_meta": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/MessageMeta"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Original envelope metadata when available."
-        }
-      },
-      "title": "AutomationEnvelopeSnapshot",
-      "type": "object"
-    },
-    "AutomationMessage": {
-      "description": "Gateway-originated automation follow-up carrying the full source snapshot.\n\nThis is normalized into a synthetic top-level Task by the manager runtime so\nit can reuse ordinary task history, conversation, delivery, and receipt flow.",
-      "properties": {
-        "allowed_decisions": {
-          "description": "Explicit list of decisions the automation handler may take.",
-          "items": {
-            "type": "string"
-          },
-          "title": "Allowed Decisions",
-          "type": "array"
-        },
-        "automation_id": {
-          "description": "Stable automation identifier for this event lineage.",
-          "title": "Automation Id",
-          "type": "string"
-        },
-        "decision_instructions": {
-          "description": "Explicit instruction block describing the allowed decision surface.",
-          "title": "Decision Instructions",
-          "type": "string"
-        },
-        "delivery_preference_snapshot": {
-          "$ref": "#/$defs/AutomationDeliveryPreferenceSnapshot",
-          "description": "Structured delivery-preference snapshot captured when the automation fired."
-        },
-        "hook_name": {
-          "description": "Name of the automation hook that triggered this message.",
-          "title": "Hook Name",
-          "type": "string"
-        },
-        "message_class": {
-          "const": "AutomationMessage",
-          "default": "AutomationMessage",
-          "description": "Automation Message",
-          "title": "Message Class",
-          "type": "string"
-        },
-        "original_envelope_snapshot": {
-          "$ref": "#/$defs/AutomationEnvelopeSnapshot",
-          "description": "Snapshot of the original structured envelope that led to this automation event."
-        },
-        "quiet_hours_window": {
-          "$ref": "#/$defs/AutomationQuietHoursWindow",
-          "description": "Quiet-hours policy snapshot captured when the automation fired."
-        },
-        "rendered_original_user_text": {
-          "description": "Rendered original user-facing text associated with the triggering envelope.",
-          "title": "Rendered Original User Text",
-          "type": "string"
-        },
-        "requester_local_time": {
-          "description": "Requester-local timestamp when the automation snapshot was created.",
-          "title": "Requester Local Time",
-          "type": "string"
-        },
-        "suggested_later_time": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional suggested requester-local or UTC time for later follow-up.",
-          "title": "Suggested Later Time"
-        }
-      },
-      "required": [
-        "automation_id",
-        "hook_name",
-        "original_envelope_snapshot",
-        "rendered_original_user_text",
-        "delivery_preference_snapshot",
-        "requester_local_time",
-        "quiet_hours_window",
-        "decision_instructions"
-      ],
-      "title": "AutomationMessage",
-      "type": "object"
-    },
-    "AutomationQuietHoursWindow": {
-      "description": "Quiet-hours policy snapshot attached to an automation event.",
-      "properties": {
-        "allow_urgent_delivery": {
-          "default": true,
-          "description": "Whether urgent content may bypass quiet hours.",
-          "title": "Allow Urgent Delivery",
-          "type": "boolean"
-        },
-        "currently_within_quiet_hours": {
-          "anyOf": [
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Whether the snapshot was taken during quiet hours.",
-          "title": "Currently Within Quiet Hours"
-        },
-        "enabled": {
-          "default": false,
-          "description": "Whether quiet hours are enabled.",
-          "title": "Enabled",
-          "type": "boolean"
-        },
-        "end_hour_local": {
-          "anyOf": [
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Quiet-hours end hour in requester-local time.",
-          "title": "End Hour Local"
-        },
-        "message_class": {
-          "const": "AutomationQuietHoursWindow",
-          "default": "AutomationQuietHoursWindow",
-          "description": "Automation Quiet Hours Window",
-          "title": "Message Class",
-          "type": "string"
-        },
-        "start_hour_local": {
-          "anyOf": [
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Quiet-hours start hour in requester-local time.",
-          "title": "Start Hour Local"
-        },
-        "timezone_name": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Requester-local timezone for this quiet-hours policy.",
-          "title": "Timezone Name"
-        }
-      },
-      "title": "AutomationQuietHoursWindow",
       "type": "object"
     },
     "ControlInstruction": {
@@ -1511,114 +1263,6 @@
       "title": "DelegatedTaskClaimedV1",
       "type": "object"
     },
-    "DeliveryReceipt": {
-      "description": "Structured acknowledgement that the gateway actually delivered a message to the user.\n\nThis is separate from task completion: the manager may generate a response at one\ntime, but only the gateway knows whether it was shown immediately, deferred, or\nlater delivered in a digest.",
-      "properties": {
-        "conversation_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Conversation thread containing the delivered turn.",
-          "title": "Conversation Id"
-        },
-        "correlation_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Request-local correlation id associated with the delivered turn.",
-          "title": "Correlation Id"
-        },
-        "delivered_at": {
-          "description": "ISO 8601 UTC timestamp when user-visible delivery occurred.",
-          "title": "Delivered At",
-          "type": "string"
-        },
-        "delivery_state": {
-          "default": "delivered",
-          "description": "Delivery state observed by the gateway, for example delivered or deferred.",
-          "title": "Delivery State",
-          "type": "string"
-        },
-        "delivery_via": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "How the gateway delivered the content, for example immediate or digest.",
-          "title": "Delivery Via"
-        },
-        "message_class": {
-          "const": "DeliveryReceipt",
-          "default": "DeliveryReceipt",
-          "description": "Delivery Receipt",
-          "title": "Message Class",
-          "type": "string"
-        },
-        "receipt_id": {
-          "description": "Unique identifier for this delivery receipt.",
-          "title": "Receipt Id",
-          "type": "string"
-        },
-        "scheduled_job_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Scheduled job identifier when the delivered turn originated from scheduled work.",
-          "title": "Scheduled Job Id"
-        },
-        "session_key": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Gateway session key to which the content was delivered.",
-          "title": "Session Key"
-        },
-        "task_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Top-level task id whose user-visible response was delivered.",
-          "title": "Task Id"
-        }
-      },
-      "title": "DeliveryReceipt",
-      "type": "object"
-    },
     "DispatchedActionNoteV1": {
       "additionalProperties": false,
       "description": "One action an interrupted run had already sent before it was stopped.",
@@ -1905,7 +1549,7 @@
       "type": "string"
     },
     "GatewayContext": {
-      "description": "Optional gateway-specific metadata that should survive task scheduling and replies.\n\nThis keeps channel/session/delivery information grouped under one stable\nsub-object instead of spreading many transport-specific fields across\nMessageMeta.",
+      "description": "Optional gateway-specific metadata that should survive task scheduling and replies.\n\nChat coordinates (session key, channel, external user id, chat id, thread id) never\ntravel on ``GatewayContext`` or any agent-side record (plan 13C.6, principle 9); the\ngateway carries only the opaque ``delivery_ref`` and ``delivery_mode`` and resolves\n``delivery_ref`` back to a chat from its own session records.",
       "properties": {
         "canonical_user_id": {
           "anyOf": [
@@ -1919,32 +1563,6 @@
           "default": null,
           "description": "Stable gateway-owned user identifier used for usermem ownership.",
           "title": "Canonical User Id"
-        },
-        "channel_name": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Logical channel name such as telegram or local.",
-          "title": "Channel Name"
-        },
-        "chat_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Channel conversation identifier.",
-          "title": "Chat Id"
         },
         "delivery_mode": {
           "anyOf": [
@@ -1969,7 +1587,7 @@
             }
           ],
           "default": null,
-          "description": "Opaque keyed delivery reference (dr_<hmac>) for the gateway session. Safe to travel on protocol 1 frames such as schedules.install and resolved back to the session only by the gateway.",
+          "description": "Opaque keyed delivery reference (dr_<hmac>) for the gateway session. Safe to travel on protocol 1 frames and resolved back to the session only by the gateway.",
           "title": "Delivery Ref"
         },
         "gateway_instance_name": {
@@ -2062,19 +1680,6 @@
           "description": "Stable scheduled job identifier when the task originated from scheduled work.",
           "title": "Scheduled Job Id"
         },
-        "session_key": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Gateway session key used to group user interactions.",
-          "title": "Session Key"
-        },
         "task_context": {
           "anyOf": [
             {
@@ -2086,32 +1691,6 @@
           ],
           "default": null,
           "description": "Protocol 1 authority token proving who this work acts for, signed by the gateway or scheduler host certificate (access_control.authority_verifier). Copied unchanged onto delegated tasks; enforcement points trust only this, not canonical_user_id."
-        },
-        "thread_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional channel thread or topic identifier scoped within chat_id.",
-          "title": "Thread Id"
-        },
-        "user_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Gateway/user identifier from the channel layer.",
-          "title": "User Id"
         }
       },
       "title": "GatewayContext",
@@ -2624,6 +2203,20 @@
           "default": null,
           "description": "(optional) Direct request to send responses to this message to a specific routing path. Defaults to None if no specific response routing is required.",
           "title": "Response Routing Key"
+        },
+        "stored_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional transport-verified storage timestamp preserved across deferred queuing (decision 52).",
+          "title": "Stored At"
         },
         "timestamp": {
           "description": "Timestamp of when the message envelope was created.",
@@ -5358,6 +4951,14 @@
           "title": "Answer",
           "type": "string"
         },
+        "attachments": {
+          "description": "Staged file artifacts delivered alongside this answer.",
+          "items": {
+            "$ref": "#/$defs/UserNotificationAttachment"
+          },
+          "title": "Attachments",
+          "type": "array"
+        },
         "message_class": {
           "const": "TaskAnswer",
           "default": "TaskAnswer",
@@ -7354,10 +6955,8 @@
           "AfterActionReport": "#/$defs/AfterActionReport",
           "AgentCreationRequest": "#/$defs/AgentCreationRequest",
           "AgentStatus": "#/$defs/AgentStatus",
-          "AutomationMessage": "#/$defs/AutomationMessage",
           "ControlInstruction": "#/$defs/ControlInstruction",
           "DelegatedTaskClaimedV1": "#/$defs/DelegatedTaskClaimedV1",
-          "DeliveryReceipt": "#/$defs/DeliveryReceipt",
           "Instruction": "#/$defs/Instruction",
           "ManagerKnowledgeCommand": "#/$defs/RetiredGatewayCommand",
           "ManagerMemoryCommand": "#/$defs/RetiredGatewayCommand",
@@ -7398,16 +6997,10 @@
           "$ref": "#/$defs/AfterActionReport"
         },
         {
-          "$ref": "#/$defs/AutomationMessage"
-        },
-        {
           "$ref": "#/$defs/ControlInstruction"
         },
         {
           "$ref": "#/$defs/DelegatedTaskClaimedV1"
-        },
-        {
-          "$ref": "#/$defs/DeliveryReceipt"
         },
         {
           "$ref": "#/$defs/Instruction"

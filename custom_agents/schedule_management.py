@@ -179,11 +179,7 @@ def schedule_control_state_payload(schedule: Any) -> dict[str, Any]:
         "gateway_instance_name": getattr(
             gateway_context, "gateway_instance_name", None
         ),
-        "gateway_session_key": getattr(gateway_context, "session_key", None),
-        "gateway_channel_name": getattr(gateway_context, "channel_name", None),
-        "gateway_user_id": getattr(gateway_context, "user_id", None),
-        "gateway_chat_id": getattr(gateway_context, "chat_id", None),
-        "gateway_thread_id": getattr(gateway_context, "thread_id", None),
+        "delivery_ref": getattr(gateway_context, "delivery_ref", None),
         "delivery_mode": getattr(gateway_context, "delivery_mode", None),
         "schedule_owner_agent_id": getattr(
             gateway_context, "schedule_owner_agent_id", None

@@ -5182,11 +5182,16 @@
           "unique": "/body/selected_choice_ids"
         },
         {
+          "by": "attachment_id",
+          "unique": "/body/attachments"
+        },
+        {
           "any_of": [
             "/body/text",
             "/body/text_file",
             "/body/selected_choice_ids",
-            "/body/decision"
+            "/body/decision",
+            "/body/attachments"
           ]
         }
       ],
@@ -6104,6 +6109,11 @@
         "type": "command"
       },
       "body": "bodies/team.delete_person_data.schema.json",
+      "body_rules": [
+        {
+          "unique": "/body/delivery_refs"
+        }
+      ],
       "class": "request_reply",
       "description": "Delete a departed person's team-held data: remove their blob ownership records, delete every blob left with no remaining owner, and delete every raw dead-letter copy naming them.",
       "expiry_seconds": 30,

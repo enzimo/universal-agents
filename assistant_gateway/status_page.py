@@ -234,6 +234,7 @@ class StatusPage:
         person_storage_totals: Callable[[], StatusFindingV1 | None] = lambda: None,
         team_findings: Callable[[], Sequence[StatusFindingV1]] = lambda: (),
         agent_findings: Callable[[], Awaitable[Sequence[StatusFindingV1]]] = _no_agent_findings,
+        admin_notify_no_target_events: Callable[[], Sequence[Any]] = lambda: (),
     ) -> None:
         self._config = config
         # People and their model settings; the gateway's own manager storage unless a test gives one.
@@ -258,6 +259,8 @@ class StatusPage:
         # (team_view.GatewayTeamView.team_findings and agent_findings); none without a team view.
         self._team_findings = team_findings
         self._agent_findings = agent_findings
+        # Administrator protocol 1 notices acknowledged on a gateway edge with no active admin session (C36, C39).
+        self._admin_notify_no_target_events = admin_notify_no_target_events
 
     async def report(self) -> StatusReportV1:
         # File and database reads run in worker threads: the gateway's loop
@@ -269,6 +272,7 @@ class StatusPage:
         findings.extend(await self._model_key_findings(overrides, unavailable))
         findings.extend(self._team_findings())
         findings.extend(self._receiver_findings())
+        findings.extend(self._admin_notify_findings())
         findings.extend(await asyncio.to_thread(self._person_findings, unavailable))
         findings.extend(self._configuration_findings())
         findings.extend(await self._storage_findings(unavailable))
@@ -478,6 +482,42 @@ class StatusPage:
         from custom_transport.dead_letters import stopped_receiver_finding
 
         return [stopped_receiver_finding(receiver, source="Gateway") for receiver in self._stopped_receivers()]
+
+    def _admin_notify_findings(self) -> list[StatusFindingV1]:
+        """One Status finding per gateway edge where administrator notices found no admin session (C36, C39)."""
+
+        events = tuple(self._admin_notify_no_target_events())
+        if not events:
+            return []
+        by_edge: dict[str, tuple[Any, int]] = {}
+        for event in events:
+            edge_id = str(getattr(event, "edge_id", "") or "unknown")
+            prev = by_edge.get(edge_id)
+            by_edge[edge_id] = (event, 1 if prev is None else prev[1] + 1)
+        findings: list[StatusFindingV1] = []
+        for edge_id, (latest, count) in sorted(by_edge.items()):
+            observed_at = getattr(latest, "observed_at_utc", None) or self._now()
+            notice_id = str(getattr(latest, "notice_id", "") or "-")
+            reason = str(getattr(latest, "reason", "") or "-")
+            findings.append(
+                StatusFindingV1(
+                    finding_id=f"admin_notify_no_target:{edge_id}",
+                    severity=StatusSeverity.PROBLEM,
+                    title=f"Administrator notices arrived on gateway edge '{edge_id}' with no administrator session",
+                    summary=(
+                        f"{count} administrator notice(s) reached gateway edge '{edge_id}' while no active "
+                        "administrator chat session existed on this gateway, so chat delivery was skipped."
+                    ),
+                    action=(
+                        "Sign in as an administrator in Web Chat or a chat app served by this gateway so "
+                        "administrator notices have a session to reach."
+                    ),
+                    source=GATEWAY_SOURCE,
+                    since=observed_at,
+                    details=f"edge={edge_id} count={count} latest_notice_id={notice_id} reason={reason}",
+                )
+            )
+        return findings
 
     async def _storage_findings(self, unavailable: list[str]) -> list[StatusFindingV1]:
         if self.storage is None:

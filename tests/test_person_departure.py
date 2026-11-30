@@ -370,6 +370,10 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     manager = _ManagerInProcess(agent, access)
     departures = PersonDepartureRepository(storage)
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
+
+    ensure_delivery_ref_key(layout)
+    delivery_refs = DeliveryRefs.load(layout, TEAM)
     records = GatewayPersonDeparture(
         state_store=gateway,
         access=lambda: access,
@@ -378,6 +382,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         layout=layout,
         team_id=TEAM,
         clock=clock,
+        delivery_refs=delivery_refs,
     )
     broker = _Broker()
     person_schedules = _PersonSchedules()
@@ -808,7 +813,8 @@ def test_team_schedules_move_to_another_administrator(world: World) -> None:
 
     moved = world.schedules.get_scheduled_message("sched_team_maintenance")
     assert moved is not None and moved.payload_meta.gateway_context.canonical_user_id == OTTO
-    assert moved.payload_meta.gateway_context.session_key is None  # not the departed person's chat
+    assert moved.payload_meta.gateway_context.delivery_ref is None  # not the departed person's chat
+    assert not hasattr(moved.payload_meta.gateway_context, "session_key")
     assert world.schedules.get_scheduled_message("sched_olive_usermem") is None  # her own memory review
     assert "The team schedules they owned now run for otto: name of sched_team_maintenance." in reply
     notices = [notice for notice, _read in world.access.notices_for(TEAM, person_id=ADAM, roles=("admin",))]
@@ -1057,6 +1063,780 @@ def test_removal_deletes_the_persons_records_inside_one_task_operation(
 
     assert inside == [True]
     assert world.tasks.get_objective(ids["objective"]) is None
+
+
+def test_c01_f9_removed_computes_and_persists_delivery_refs_before_forget_and_retries_cleanly(world: World) -> None:
+    """C01 / F9: _removed() computes delivery_refs before forget() deletes sessions, persists them in
+    the gateway store until team_services confirms, and deletes dr_-only copies on retry."""
+
+    from assistant_gateway.application.person_lifecycle import PersonTeamDataDeletionResult
+    from custom_transport.protocol1.dead_letters import raw_copy_names_person
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
+
+    drefs = DeliveryRefs(TEAM, b"test-delivery-ref-secret-key-32b")
+    chat_session_key = "telegram:chat-mia-1"
+    sched_session_key = "telegram:chat-mia-sched-2"
+    other_session_key = "telegram:chat-olive-1"
+
+    # Seed both a regular session and a scheduled target owned by Mia (with distinct session keys).
+    world.gateway.upsert_session(
+        session_key=chat_session_key,
+        channel_name="telegram",
+        user_id="tg_mia",
+        chat_id="chat-mia-1",
+        conversation_id="conv_mia_1",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=MIA,
+    )
+    world.gateway.upsert_scheduled_target(
+        scheduled_job_id="sched_mia_target_1",
+        session_key=sched_session_key,
+        conversation_id="conv_sched_mia_1",
+        owner_canonical_user_id=MIA,
+    )
+    world.gateway.upsert_session(
+        session_key=other_session_key,
+        channel_name="telegram",
+        user_id="tg_olive",
+        chat_id="chat-olive-1",
+        conversation_id="conv_olive_1",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=OLIVE,
+    )
+
+    expected_mia_refs = tuple(sorted({drefs.ref(chat_session_key), drefs.ref(sched_session_key)}))
+    olive_ref = drefs.ref(other_session_key)
+
+    # Simulated UA1_DLQ raw copies naming Mia/Olive ONLY by delivery_ref (no authority token or person_ref).
+    dlq_copies = {
+        "mia_result": json.dumps(
+            {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t1", "delivery_ref": drefs.ref(chat_session_key)}}
+        ).encode(),
+        "mia_question": json.dumps(
+            {"protocol": "1.0-pre", "kind": "task.question", "body": {"question_id": "q1", "delivery_ref": drefs.ref(sched_session_key)}}
+        ).encode(),
+        "mia_notify": json.dumps(
+            {"protocol": "1.0-pre", "kind": "person.notify", "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": drefs.ref(chat_session_key)}}}
+        ).encode(),
+        "olive_result": json.dumps(
+            {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t2", "delivery_ref": olive_ref}}
+        ).encode(),
+    }
+
+    calls: list[tuple[str, tuple[str, ...]]] = []
+    fail_first = {"should_fail": True}
+
+    class _FakeTeamData:
+        async def delete_person_data(
+            self, person_id: str, *, actor_person_id: str, delivery_refs: tuple[str, ...] = ()
+        ) -> PersonTeamDataDeletionResult:
+            calls.append((person_id, tuple(delivery_refs)))
+            if fail_first["should_fail"]:
+                fail_first["should_fail"] = False
+                return PersonTeamDataDeletionResult(problem="team_services temporarily unavailable")
+            deleted = 0
+            kept = 0
+            for name in list(dlq_copies):
+                if raw_copy_names_person(dlq_copies[name], delivery_refs=delivery_refs):
+                    del dlq_copies[name]
+                    deleted += 1
+                else:
+                    kept += 1
+            return PersonTeamDataDeletionResult(dlq_copies_deleted=deleted, dlq_copies_kept=kept)
+
+    # Wire DeliveryRefs and FakeTeamData onto the real GatewayPersonDeparture + GatewayPersonLifecycle.
+    world.lifecycle._records._delivery_refs = drefs  # type: ignore[attr-defined]
+    world.lifecycle._team_data = _FakeTeamData()
+
+    # 1. Run full _removed() path where forget() runs BEFORE _delete_team_data().
+    reply1 = world.remove(ADAM, MIA)
+    assert "team_services temporarily unavailable" in reply1
+    # Mia's sessions and scheduled targets are now GONE from gateway state...
+    assert world.gateway.list_person_session_keys(MIA) == ()
+    # ...yet the first delete_person_data call received BOTH computed delivery_refs...
+    assert calls == [(MIA, expected_mia_refs)]
+    # ...and because the first send failed, the refs remain persisted in the gateway's own store!
+    assert world.gateway.get_pending_departure_refs(TEAM, MIA) == expected_mia_refs
+    assert set(dlq_copies) == {"mia_result", "mia_question", "mia_notify", "olive_result"}
+
+    # 2. Retry /user remove mia after sessions are already gone: persisted refs are sent and delete Mia's copies!
+    reply2 = world.remove(ADAM, MIA)
+    assert "team_services temporarily unavailable" not in reply2
+    assert calls == [(MIA, expected_mia_refs), (MIA, expected_mia_refs)]
+    assert set(dlq_copies) == {"olive_result"}, "all three dr_-only copies for Mia deleted; Olive's kept"
+    # Once team_services confirmed, pending departure refs are cleared from the gateway store.
+    assert world.gateway.get_pending_departure_refs(TEAM, MIA) == ()
+
+    # 3. Disabling Olive (without deleting sessions) also passes her computed delivery_ref.
+    world.disable(OTTO, OLIVE)
+    assert calls[-1] == (OLIVE, (olive_ref,))
+
+
+def test_c08_disable_persists_delivery_refs_and_gateway_upkeep_retries(world: World) -> None:
+    """C08: Disabling a person while team services fail persists delivery_refs independent of a hold row,
+    and gateway upkeep retries and deletes dr_-only copies; re-enabling clears pending refs."""
+
+    from assistant_gateway.application.person_lifecycle import PersonTeamDataDeletionResult
+    from custom_transport.protocol1.dead_letters import raw_copy_names_person
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
+
+    drefs = DeliveryRefs(TEAM, b"test-delivery-ref-secret-key-32b")
+    olive_session = "telegram:chat-olive-disable"
+    mia_session = "telegram:chat-mia-reenable"
+
+    world.gateway.upsert_session(
+        session_key=olive_session,
+        channel_name="telegram",
+        user_id="tg_olive",
+        chat_id="chat-olive-disable",
+        conversation_id="conv_olive_d",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=OLIVE,
+    )
+    world.gateway.upsert_session(
+        session_key=mia_session,
+        channel_name="telegram",
+        user_id="tg_mia",
+        chat_id="chat-mia-reenable",
+        conversation_id="conv_mia_r",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=MIA,
+    )
+    olive_ref = drefs.ref(olive_session)
+    mia_ref = drefs.ref(mia_session)
+
+    dlq_copies = {
+        "olive_notify": json.dumps(
+            {
+                "protocol": "1.0-pre",
+                "kind": "person.notify",
+                "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": olive_ref}},
+            }
+        ).encode(),
+        "mia_result": json.dumps(
+            {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t_m", "delivery_ref": mia_ref}}
+        ).encode(),
+    }
+
+    available = {"ok": False}
+    calls: list[tuple[str, str, tuple[str, ...]]] = []
+
+    class _FakeTeamData:
+        async def delete_person_data(
+            self, person_id: str, *, actor_person_id: str, delivery_refs: tuple[str, ...] = ()
+        ) -> PersonTeamDataDeletionResult:
+            calls.append((person_id, actor_person_id, tuple(delivery_refs)))
+            if not available["ok"]:
+                return PersonTeamDataDeletionResult(problem="team_services temporarily unavailable")
+            deleted = 0
+            for name in list(dlq_copies):
+                if raw_copy_names_person(dlq_copies[name], delivery_refs=delivery_refs):
+                    del dlq_copies[name]
+                    deleted += 1
+            return PersonTeamDataDeletionResult(dlq_copies_deleted=deleted)
+
+    world.lifecycle._records._delivery_refs = drefs  # type: ignore[attr-defined]
+    world.lifecycle._team_data = _FakeTeamData()
+
+    # Disable Olive while team services are down: no hold row exists, yet gateway persists her ref.
+    reply_olive = world.disable(OTTO, OLIVE)
+    assert "team_services temporarily unavailable" in reply_olive
+    assert world.departures.hold_of(TEAM, OLIVE) is None
+    assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == (olive_ref,)
+    assert "olive_notify" in dlq_copies
+
+    # Disable Mia while team services are down, then re-enable Mia before upkeep runs.
+    world.disable(ADAM, MIA)
+    assert world.gateway.get_pending_departure_refs(TEAM, MIA) == (mia_ref,)
+    world.enable(ADAM, MIA)
+    assert world.gateway.get_pending_departure_refs(TEAM, MIA) == ()
+
+    # Team services recover: gateway startup/upkeep retry deletes Olive's dr_-only copy and clears her row;
+    # Mia was re-enabled so Mia's copy stays untouched.
+    available["ok"] = True
+    cleared = asyncio.run(world.lifecycle.retry_pending_departure_refs())
+    assert cleared == 1
+    assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == ()
+    assert set(dlq_copies) == {"mia_result"}
+    assert calls[-1] == (OLIVE, OTTO, (olive_ref,))
+
+
+def test_c08_remove_when_hold_raises_still_persists_delivery_refs(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """C08: If _hold raises during removal, delivery_refs are still persisted before forget() deletes sessions."""
+
+    from assistant_gateway.application.person_lifecycle import PersonTeamDataDeletionResult
+    from custom_transport.protocol1.dead_letters import raw_copy_names_person
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
+
+    drefs = DeliveryRefs(TEAM, b"test-delivery-ref-secret-key-32b")
+    mia_session = "telegram:chat-mia-hold-fail"
+    world.gateway.upsert_session(
+        session_key=mia_session,
+        channel_name="telegram",
+        user_id="tg_mia",
+        chat_id="chat-mia-hold-fail",
+        conversation_id="conv_mia_hf",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=MIA,
+    )
+    mia_ref = drefs.ref(mia_session)
+    dlq_copies = {
+        "mia_question": json.dumps(
+            {"protocol": "1.0-pre", "kind": "task.question", "body": {"question_id": "q1", "delivery_ref": mia_ref}}
+        ).encode(),
+    }
+
+    available = {"ok": False}
+
+    class _FakeTeamData:
+        async def delete_person_data(
+            self, person_id: str, *, actor_person_id: str, delivery_refs: tuple[str, ...] = ()
+        ) -> PersonTeamDataDeletionResult:
+            if not available["ok"]:
+                return PersonTeamDataDeletionResult(problem="team_services down")
+            deleted = 0
+            for name in list(dlq_copies):
+                if raw_copy_names_person(dlq_copies[name], delivery_refs=delivery_refs):
+                    del dlq_copies[name]
+                    deleted += 1
+            return PersonTeamDataDeletionResult(dlq_copies_deleted=deleted)
+
+    world.lifecycle._records._delivery_refs = drefs  # type: ignore[attr-defined]
+    world.lifecycle._team_data = _FakeTeamData()
+
+    def _failing_hold(person_id: str, *, until: datetime) -> Any:
+        raise RuntimeError("simulated hold write failure")
+
+    monkeypatch.setattr(world.lifecycle._records, "hold", _failing_hold)
+
+    reply1 = world.remove(ADAM, MIA)
+    assert "could not be put on hold" in reply1
+    assert "team_services down" in reply1
+    assert world.departures.hold_of(TEAM, MIA) is None
+    assert world.gateway.list_person_session_keys(MIA) == ()
+    assert world.gateway.get_pending_departure_refs(TEAM, MIA) == (mia_ref,)
+
+    # When team services recover, retrying deletes the dr_-only copy even though sessions and hold row are absent.
+    available["ok"] = True
+    cleared = asyncio.run(world.lifecycle.retry_pending_departure_refs())
+    assert cleared == 1
+    assert dlq_copies == {}
+    assert world.gateway.get_pending_departure_refs(TEAM, MIA) == ()
+
+
+def test_c09_delivery_refs_batched_past_schema_limit_and_missing_key_logged(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C09: GatewayTeamData batches >1,000 refs without dropping any, constant matches schema, and missing key logs error."""
+
+    from assistant_gateway.person_departure import GatewayTeamData, _load_delivery_refs
+    from custom_transport.protocol1.delivery_refs import MAX_DELIVERY_REFS_PER_REQUEST
+
+    schema_path = Path(__file__).resolve().parents[1] / "contracts/messages/v1/schemas/bodies/team.delete_person_data.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    assert MAX_DELIVERY_REFS_PER_REQUEST == schema["properties"]["delivery_refs"]["maxItems"]
+
+    # 2,050 unique delivery_refs -> 3 batches (1000, 1000, 50), none dropped.
+    refs = [f"dr_{i:043d}" for i in range(2050)]
+    sent_batches: list[list[str]] = []
+
+    class _FakeTeamCommands:
+        def __init__(self, fail_on_call: int | None = None) -> None:
+            self._fail_on_call = fail_on_call
+            self._count = 0
+
+        async def request(self, kind: str, body: dict[str, Any], *, person_id: str) -> dict[str, Any]:
+            assert kind == "team.delete_person_data"
+            self._count += 1
+            batch = list(body.get("delivery_refs", []))
+            sent_batches.append(batch)
+            if self._fail_on_call == self._count:
+                return {"outcome": "runtime_error", "message": "batch failed"}
+            return {"outcome": "ok", "dlq_copies_deleted": len(batch), "dlq_copies_kept": 2}
+
+    class _FakeRefs:
+        def person_ref(self, person_id: str) -> str | None:
+            return "pr_" + "1" * 22
+
+    team_data = GatewayTeamData(team_commands=_FakeTeamCommands(), references=_FakeRefs())  # type: ignore[arg-type]
+    result = asyncio.run(team_data.delete_person_data(MIA, actor_person_id=ADAM, delivery_refs=refs))
+    assert result.problem is None
+    assert [len(b) for b in sent_batches] == [1000, 1000, 50]
+    assert [r for b in sent_batches for r in b] == refs
+    assert result.dlq_copies_deleted == 2050
+
+    # Partial failure on batch 2 returns a problem so pending refs stay for retry.
+    sent_batches.clear()
+    failing_data = GatewayTeamData(team_commands=_FakeTeamCommands(fail_on_call=2), references=_FakeRefs())  # type: ignore[arg-type]
+    failed = asyncio.run(failing_data.delete_person_data(MIA, actor_person_id=ADAM, delivery_refs=refs))
+    assert failed.problem is not None
+    assert "batch failed" in failed.problem
+    assert len(sent_batches) == 2
+
+    # Missing delivery-ref key file logs an ERROR anomaly instead of silently returning None.
+    class _FakeConfig:
+        class layout:
+            trust_delivery_ref_key_path = tmp_path / "missing-delivery-ref-key.json"
+
+        class gateway:
+            team_id = TEAM
+
+    test_logger = logging.getLogger("test.c09.missing_key")
+    with caplog.at_level(logging.ERROR, logger="test.c09.missing_key"):
+        loaded = _load_delivery_refs(_FakeConfig(), test_logger)  # type: ignore[arg-type]
+    assert loaded is None
+    assert "event=person_departure_delivery_ref_key_missing" in caplog.text
+
+
+def test_c10_demoted_actor_falls_back_to_active_admin_and_refusal_backs_off(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C10: Retry requires an active administrator, falls back when original actor is demoted, skips when
+    no active administrator exists, and backs off on not_allowed refusals instead of retrying at full rate."""
+
+    from assistant_gateway.application.person_lifecycle import PersonTeamDataDeletionResult
+    from custom_transport.protocol1.dead_letters import raw_copy_names_person
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
+
+    drefs = DeliveryRefs(TEAM, b"test-delivery-ref-secret-key-32b")
+    olive_session = "telegram:chat-olive-c10"
+    mia_session = "telegram:chat-mia-c10"
+    world.gateway.upsert_session(
+        session_key=olive_session,
+        channel_name="telegram",
+        user_id="tg_olive",
+        chat_id="chat-olive-c10",
+        conversation_id="conv_olive_c10",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=OLIVE,
+    )
+    world.gateway.upsert_session(
+        session_key=mia_session,
+        channel_name="telegram",
+        user_id="tg_mia",
+        chat_id="chat-mia-c10",
+        conversation_id="conv_mia_c10",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=MIA,
+    )
+    olive_ref = drefs.ref(olive_session)
+    mia_ref = drefs.ref(mia_session)
+    dlq_copies = {
+        "olive_notify": json.dumps(
+            {"protocol": "1.0-pre", "kind": "person.notify", "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": olive_ref}}}
+        ).encode(),
+    }
+
+    mode = {"state": "down"}
+    calls: list[tuple[str, str, tuple[str, ...]]] = []
+
+    class _FakeTeamData:
+        async def delete_person_data(
+            self, person_id: str, *, actor_person_id: str, delivery_refs: tuple[str, ...] = ()
+        ) -> PersonTeamDataDeletionResult:
+            calls.append((person_id, actor_person_id, tuple(delivery_refs)))
+            if mode["state"] == "down":
+                return PersonTeamDataDeletionResult(problem="team_services unavailable")
+            if mode["state"] == "refused":
+                return PersonTeamDataDeletionResult(
+                    problem="Only an administrator may delete a departed person's team data.",
+                    refused=True,
+                )
+            deleted = 0
+            for name in list(dlq_copies):
+                if raw_copy_names_person(dlq_copies[name], delivery_refs=delivery_refs):
+                    del dlq_copies[name]
+                    deleted += 1
+            return PersonTeamDataDeletionResult(dlq_copies_deleted=deleted)
+
+    world.lifecycle._records._delivery_refs = drefs  # type: ignore[attr-defined]
+    world.lifecycle._team_data = _FakeTeamData()
+
+    # 1. Admin ADAM disables MIA while team_services is down -> persisted with actor=ADAM.
+    world.disable(ADAM, MIA)
+    assert world.gateway.get_pending_departure_refs(TEAM, MIA) == (mia_ref,)
+
+    # 2. ADAM is demoted to member (stays ACTIVE). Retry must NOT sign as ADAM; it falls back to active owner OLIVE.
+    world.gateway.change_team_membership_role(canonical_user_id=ADAM, team_id=TEAM, role="member")
+    mode["state"] = "ok"
+    cleared = asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=100.0))
+    assert cleared == 1
+    assert calls[-1] == (MIA, OLIVE, (mia_ref,))
+    assert world.gateway.get_pending_departure_refs(TEAM, MIA) == ()
+
+    # 3. Owner OTTO disables OLIVE while down -> persisted. Then simulate no active administrator available.
+    mode["state"] = "down"
+    world.disable(OTTO, OLIVE)
+    assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == (olive_ref,)
+    calls.clear()
+    monkeypatch.setattr(world.identity, "team_administrator", lambda preferred=None: None)
+    with caplog.at_level(logging.ERROR):
+        cleared_none = asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=200.0, refused_backoff_seconds=300.0))
+    assert cleared_none == 0
+    assert calls == [], "must not send when no active administrator qualifies"
+    assert "event=person_delivery_refs_retry_no_administrator" in caplog.text
+
+    # 4. When team_services refuses with not_allowed (refused=True), log distinct ERROR and back off.
+    monkeypatch.undo()
+    world.lifecycle._departure_retry_backoff.clear()
+    mode["state"] = "refused"
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=300.0, refused_backoff_seconds=300.0)) == 0
+        # Immediate retry within backoff window is skipped (not hammered every 60s).
+        assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=360.0, refused_backoff_seconds=300.0)) == 0
+    assert len(calls) == 1
+    assert "event=person_delivery_refs_retry_refused" in caplog.text
+    # Once backoff expires, retry runs again and clears when accepted.
+    mode["state"] = "ok"
+    assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=601.0, refused_backoff_seconds=300.0)) == 1
+    assert len(calls) == 2
+    assert dlq_copies == {}
+    assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == ()
+
+
+def test_c10_retry_loop_survives_unexpected_exception_and_continues(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C10: A transient DB error in team_standing or the retry iteration does not kill run_pending_departure_refs_loop."""
+
+    from assistant_gateway.application.person_lifecycle import PersonTeamDataDeletionResult
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
+
+    drefs = DeliveryRefs(TEAM, b"test-delivery-ref-secret-key-32b")
+    olive_session = "telegram:chat-olive-loop"
+    world.gateway.upsert_session(
+        session_key=olive_session,
+        channel_name="telegram",
+        user_id="tg_olive",
+        chat_id="chat-olive-loop",
+        conversation_id="conv_olive_loop",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=OLIVE,
+    )
+    olive_ref = drefs.ref(olive_session)
+    available = {"ok": False}
+
+    class _FakeTeamData:
+        async def delete_person_data(
+            self, person_id: str, *, actor_person_id: str, delivery_refs: tuple[str, ...] = ()
+        ) -> PersonTeamDataDeletionResult:
+            if not available["ok"]:
+                return PersonTeamDataDeletionResult(problem="down")
+            return PersonTeamDataDeletionResult(dlq_copies_deleted=1)
+
+    world.lifecycle._records._delivery_refs = drefs  # type: ignore[attr-defined]
+    world.lifecycle._team_data = _FakeTeamData()
+    world.disable(OTTO, OLIVE)
+    assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == (olive_ref,)
+
+    # Simulate: tick 1 raises out of retry_pending_departure_refs (e.g. unexpected outer error),
+    # tick 2 raises inside team_standing (per-row DB error), tick 3 succeeds and clears the row.
+    real_retry = world.lifecycle.retry_pending_departure_refs
+    real_standing = world.identity.team_standing
+    tick = {"n": 0}
+    stop_event = asyncio.Event()
+
+    async def flaky_retry(*args: Any, **kwargs: Any) -> int:
+        tick["n"] += 1
+        if tick["n"] == 1:
+            raise RuntimeError("simulated outer loop db glitch")
+        if tick["n"] == 3:
+            available["ok"] = True
+        cleared = await real_retry(*args, **kwargs)
+        if cleared:
+            stop_event.set()
+        return cleared
+
+    standing_calls = {"n": 0}
+
+    def flaky_standing(person_id: str) -> Any:
+        standing_calls["n"] += 1
+        if standing_calls["n"] == 1:
+            raise RuntimeError("simulated team_standing db glitch")
+        return real_standing(person_id)
+
+    monkeypatch.setattr(world.lifecycle, "retry_pending_departure_refs", flaky_retry)
+    monkeypatch.setattr(world.identity, "team_standing", flaky_standing)
+
+    async def run_loop() -> None:
+        await asyncio.wait_for(
+            world.lifecycle.run_pending_departure_refs_loop(
+                stop_event,
+                retry_interval_seconds=0.01,
+                idle_interval_seconds=0.02,
+            ),
+            timeout=5.0,
+        )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(run_loop())
+
+    assert tick["n"] >= 3
+    assert "event=person_delivery_refs_loop_error" in caplog.text
+    assert "event=person_delivery_refs_retry_failed" in caplog.text
+    assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == ()
+
+
+def test_c13_gateway_team_data_maps_permanent_refusals_and_transient_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C13: GatewayTeamData maps real not_allowed replies and permanent TeamCommandRefused codes to
+    refused=True (ERROR log), while handler_failed and TeamServicesUnavailable stay transient (WARNING)."""
+
+    from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesUnavailable
+    from assistant_gateway.person_departure import GatewayTeamData
+
+    class _FakeRefs:
+        def person_ref(self, person_id: str) -> str:
+            return f"person_ref_{person_id}"
+
+    class _FakeTeamCommands:
+        def __init__(self, behavior: Any) -> None:
+            self._behavior = behavior
+
+        async def request(self, kind: str, payload: dict[str, Any], *, person_id: str) -> dict[str, Any]:
+            assert kind == "team.delete_person_data"
+            if isinstance(self._behavior, BaseException):
+                raise self._behavior
+            return dict(self._behavior)
+
+    cases: list[tuple[str, Any, bool, int, str]] = [
+        (
+            "reply_not_allowed",
+            {"outcome": "not_allowed", "message": "administrator required"},
+            True,
+            logging.ERROR,
+            "event=person_team_data_delete_refused",
+        ),
+        (
+            "exc_not_allowed",
+            TeamCommandRefused("team.delete_person_data", "not_allowed"),
+            True,
+            logging.ERROR,
+            "event=person_team_data_delete_refused",
+        ),
+        (
+            "exc_invalid_body",
+            TeamCommandRefused("team.delete_person_data", "invalid_body"),
+            True,
+            logging.ERROR,
+            "event=person_team_data_delete_refused",
+        ),
+        (
+            "exc_handler_failed",
+            TeamCommandRefused("team.delete_person_data", "handler_failed"),
+            False,
+            logging.WARNING,
+            "event=person_team_data_delete_unavailable",
+        ),
+        (
+            "exc_unavailable",
+            TeamServicesUnavailable("no responders"),
+            False,
+            logging.WARNING,
+            "event=person_team_data_delete_unavailable",
+        ),
+    ]
+
+    for label, behavior, expected_refused, expected_level, expected_event in cases:
+        caplog.clear()
+        test_logger = logging.getLogger(f"test.c13.{label}")
+        team_data = GatewayTeamData(
+            team_commands=_FakeTeamCommands(behavior),  # type: ignore[arg-type]
+            references=_FakeRefs(),  # type: ignore[arg-type]
+            logger_=test_logger,
+        )
+        with caplog.at_level(logging.WARNING, logger=test_logger.name):
+            result = asyncio.run(
+                team_data.delete_person_data(
+                    MIA,
+                    actor_person_id=ADAM,
+                    delivery_refs=("dr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",),
+                )
+            )
+        assert result.problem is not None, label
+        assert result.refused is expected_refused, label
+        assert expected_event in caplog.text, (label, caplog.text)
+        matching = [rec for rec in caplog.records if expected_event in rec.getMessage()]
+        assert matching and matching[0].levelno == expected_level, (label, matching)
+
+
+def test_f18_pending_departure_refs_concurrent_record_and_exact_ref_clear(tmp_path: Path) -> None:
+    """F18 / CON-4: concurrent record_pending_departure_refs loses zero refs, and confirming old refs keeps concurrently recorded new refs."""
+    import threading
+    from assistant_gateway.store import GatewayStateStore
+
+    store = GatewayStateStore(str(tmp_path / "f18_refs.db"))
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def _writer(ref_prefix: str) -> None:
+        barrier.wait(timeout=10)
+        try:
+            for i in range(15):
+                store.record_pending_departure_refs(
+                    TEAM,
+                    MIA,
+                    (f"{ref_prefix}_{i}",),
+                    actor_person_id=ADAM,
+                )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_writer, args=("dr_t1",))
+    t2 = threading.Thread(target=_writer, args=("dr_t2",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=30)
+    t2.join(timeout=30)
+    assert errors == []
+    stored = set(store.get_pending_departure_refs(TEAM, MIA))
+    expected = {f"dr_t1_{i}" for i in range(15)} | {f"dr_t2_{i}" for i in range(15)}
+    assert stored == expected
+
+    # Confirming only the t1 batch must preserve all concurrently added t2 refs.
+    remaining = store.clear_pending_departure_refs(
+        TEAM,
+        MIA,
+        deleted_refs=tuple(f"dr_t1_{i}" for i in range(15)),
+    )
+    assert set(remaining) == {f"dr_t2_{i}" for i in range(15)}
+    assert set(store.get_pending_departure_refs(TEAM, MIA)) == {f"dr_t2_{i}" for i in range(15)}
+
+    # Confirming the remaining t2 batch deletes the row cleanly.
+    assert store.clear_pending_departure_refs(
+        TEAM,
+        MIA,
+        deleted_refs=tuple(f"dr_t2_{i}" for i in range(15)),
+    ) == ()
+    assert store.get_pending_departure_refs(TEAM, MIA) == ()
+
+
+def test_f19_departure_collects_request_question_session_keys_and_refuses_forget_without_key(
+    world: World, tmp_path: Path
+) -> None:
+    """F19 / DI-6: list_person_session_keys includes gateway_requests & gateway_questions, and forget() refuses to delete sessions when delivery-ref.key.json is unavailable."""
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
+    from runtime_settings.instance_layout import InstanceLayout
+
+    _give_work(world, MIA)
+    # Record a request and a question under distinct historical session keys whose gateway_sessions rows no longer exist.
+    world.gateway.record_request(
+        correlation_id="corr_f19_req",
+        session_key="web:mia:hist_req",
+        request_kind="interactive",
+        request_text="historical request",
+        conversation_id="conv_f19_req",
+        followup_to_task_id=None,
+        owner_canonical_user_id=MIA,
+    )
+    world.gateway.add_pending_query(
+        session_key="web:mia:hist_q",
+        correlation_id="corr_f19_q",
+        task_query_id="q_f19_1",
+        parent_task_id="task_f19_1",
+        conversation_id="conv_f19_q",
+        query_text="historical question",
+        owner_canonical_user_id=MIA,
+    )
+    keys = set(world.gateway.list_person_session_keys(MIA))
+    assert "web:mia:hist_req" in keys
+    assert "web:mia:hist_q" in keys
+
+    # Construct GatewayPersonDeparture pointing at a layout with NO delivery-ref.key.json.
+    missing_key_layout = InstanceLayout(tmp_path / "missing_key_inst")
+    records_no_key = GatewayPersonDeparture(
+        state_store=world.gateway,
+        access=lambda: world.access,
+        requests=lambda: None,  # type: ignore[arg-type,return-value]
+        departures=lambda: world.departures,
+        layout=missing_key_layout,
+        team_id=TEAM,
+        clock=world.clock,
+        delivery_refs=None,
+    )
+    with pytest.raises(RuntimeError, match="delivery-ref.key.json is unavailable"):
+        records_no_key.forget(MIA, actor_id=ADAM)
+    # Sessions must still be intact!
+    assert "web:mia:hist_req" in set(world.gateway.list_person_session_keys(MIA))
+    assert "web:mia:hist_q" in set(world.gateway.list_person_session_keys(MIA))
+
+    # Once delivery-ref.key.json is restored on disk, forget() lazily loads it, persists all delivery_refs, and deletes sessions.
+    ensure_delivery_ref_key(missing_key_layout)
+    restored_key = DeliveryRefs.load(missing_key_layout, TEAM)
+    expected_refs = {restored_key.ref(sk) for sk in keys}
+    forgotten = records_no_key.forget(MIA, actor_id=ADAM)
+    assert expected_refs.issubset(set(forgotten.delivery_refs))
+    assert expected_refs.issubset(set(world.gateway.get_pending_departure_refs(TEAM, MIA)))
+    assert world.gateway.list_person_session_keys(MIA) == ()
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+def test_f18_pending_departure_refs_concurrent_record_and_exact_clear_postgres() -> None:
+    """F18 / CON-4 on real PostgreSQL: concurrent record_pending_departure_refs loses zero refs and exact-ref clear keeps concurrent additions."""
+    import os
+    import threading
+    from uuid import uuid4
+    from psycopg.conninfo import make_conninfo
+    from storage.config import resolve_storage_settings
+    from storage.gateway_state_repository import create_gateway_state_repository
+    from storage.postgres_connection import connect_postgres
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN required")
+    schema = f"f18_refs_{uuid4().hex[:12]}"
+    with connect_postgres(dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+    try:
+        settings = resolve_storage_settings(
+            {"backend": "postgres", "postgres": {"dsn": make_conninfo(dsn, options=f"-csearch_path={schema}")}}
+        )
+        repo = create_gateway_state_repository(settings)
+        barrier = threading.Barrier(2)
+        errors: list[Exception] = []
+
+        def _writer(prefix: str) -> None:
+            barrier.wait(timeout=15)
+            try:
+                for i in range(10):
+                    repo.record_pending_departure_refs(TEAM, MIA, (f"{prefix}_{i}",), actor_person_id=ADAM)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_writer, args=("dr_pg_a",))
+        t2 = threading.Thread(target=_writer, args=("dr_pg_b",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=30)
+        t2.join(timeout=30)
+        assert errors == []
+        expected_a = {f"dr_pg_a_{i}" for i in range(10)}
+        expected_b = {f"dr_pg_b_{i}" for i in range(10)}
+        assert set(repo.get_pending_departure_refs(TEAM, MIA)) == expected_a | expected_b
+        remaining = repo.clear_pending_departure_refs(TEAM, MIA, deleted_refs=tuple(expected_a))
+        assert set(remaining) == expected_b
+        assert set(repo.get_pending_departure_refs(TEAM, MIA)) == expected_b
+        assert repo.clear_pending_departure_refs(TEAM, MIA, deleted_refs=tuple(expected_b)) == ()
+        assert repo.get_pending_departure_refs(TEAM, MIA) == ()
+    finally:
+        with connect_postgres(dsn) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
 
 
 def test_restore_during_nats_reconnect_reports_unconfirmed_and_sweep_restores_held_records(

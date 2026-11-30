@@ -98,10 +98,14 @@ async def test_web_chat_saves_an_answers_files_shows_them_and_sends_them_with_th
         assert [answer.task_query_id for answer in answers] == [first.task_query_id, second.task_query_id]
         [report] = answers[0].attachments
         assert (answers[0].message, report.filename, report.kind) == ("This is the report", "report.pdf", "document")
-        # Stored for this chat in the instance's uploads folder, as any sent file.
-        assert chat.config.layout.uploads_dir in Path(report.local_path()).parents
-        assert Path(report.local_path()).read_bytes() == b"%PDF-1"
-        assert chat.store.get_attachment(report.attachment_id) is not None
+        # Stored for this chat in the instance's uploads folder on the gateway, while the
+        # agent-facing attachment carries only its UA1_BLOBS reference (no local_path).
+        assert not hasattr(report, "local_path")
+        assert report.blob_ref() is not None
+        record = chat.store.get_attachment(report.attachment_id)
+        assert record is not None
+        assert chat.config.layout.uploads_dir in Path(record.local_path).parents
+        assert Path(record.local_path).read_bytes() == b"%PDF-1"
         [week] = answers[1].attachments
         assert (answers[1].message, week.filename, week.kind) == (ATTACHMENT_ONLY_TASK_TEXT, "week.png", "image")
         # A browser retry of the answer sends and saves nothing new.

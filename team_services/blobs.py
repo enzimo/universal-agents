@@ -60,11 +60,15 @@ from custom_transport.protocol1.blobs import (
 )
 from default_values import AGENT_DEFAULTS
 from storage.blob_index_repository import (
+    AllowedRequestHolderRole,
     BlobIndexRepository,
     BlobOwnerConflict,
     BlobSizeMismatch,
     PendingBlobDelete,
+    RequestTaskEndResult,
 )
+from storage.config import StorageSettings
+from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from team_services.service import OperationFamily
 
 LEAD_HOST_ROLE = "lead_host"
@@ -164,6 +168,11 @@ class BlobService:
 
     def close(self) -> None:
         self._repository.close()
+
+    def shares_storage(self, other: StorageSettings) -> bool:
+        """Whether this service's blob index repository shares the database in ``other``."""
+
+        return self._repository.shares_storage(other)
 
     async def prepare(self) -> None:
         """Finish pending deletes and departed-person cleanup before ``svc.team`` subscribes (C01, F16)."""
@@ -412,6 +421,116 @@ class BlobService:
             remaining = store_full
         return deleted, failed
 
+    async def mark_request_ended(
+        self,
+        request_id: str,
+        *,
+        ended_at: Optional[datetime] = None,
+    ) -> int:
+        """Start the retention countdown for every blob owned by ``request_id`` from ``ended_at`` (A5)."""
+
+        clean_request = str(request_id or "").strip()
+        if not clean_request:
+            return 0
+        end_utc = _utc(self._clock() if ended_at is None else ended_at)
+        expires_at = end_utc + timedelta(days=self._retention_days)
+        async with self._lock:
+            updated = await asyncio.to_thread(
+                self._repository.set_request_expiry,
+                self._team_id,
+                clean_request,
+                expires_at,
+            )
+        if updated:
+            self._logger.info(
+                "Updated blob retention expiry after request ended. "
+                "event=blob_request_ended team=%s request_id=%s owners_updated=%d expires_at=%s",
+                self._team_id,
+                clean_request,
+                updated,
+                format_timestamp(expires_at),
+            )
+        return updated
+
+    async def record_request_task(
+        self,
+        *,
+        root_task_id: str,
+        request_id: str,
+        allowed_holder_role: AllowedRequestHolderRole = "lead",
+        recorded_at: Optional[datetime] = None,
+        replay_admission: Optional[ReplayAdmission] = None,
+    ) -> ReplayStatus:
+        """Record ``root_task_id -> (request_id, allowed_holder_role)`` atomically with optional replay (C37)."""
+
+        when = _utc(self._clock() if recorded_at is None else recorded_at)
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._repository.record_request_task,
+                self._team_id,
+                root_task_id=root_task_id,
+                request_id=request_id,
+                allowed_holder_role=allowed_holder_role,
+                recorded_at_utc=when,
+                replay_admission=replay_admission,
+            )
+
+    async def mark_request_ended_for_task(
+        self,
+        task_id: str,
+        *,
+        ended_at: Optional[datetime] = None,
+        sender_is_lead: bool = False,
+        sender_is_team_services: bool = False,
+        replay_admission: Optional[ReplayAdmission] = None,
+    ) -> RequestTaskEndResult:
+        """Atomically verify sender authority, update request blob expiry, delete mapping, and record replay (C37, C38).
+
+        Never guesses ``task_id`` as ``request_id`` when no mapping exists: logs
+        ``event=blob_request_end_unmapped`` and leaves all blob owners unchanged.
+        """
+
+        clean_task = str(task_id or "").strip()
+        end_utc = _utc(self._clock() if ended_at is None else ended_at)
+        expires_at = end_utc + timedelta(days=self._retention_days)
+        async with self._lock:
+            result = await asyncio.to_thread(
+                self._repository.end_request_for_task,
+                self._team_id,
+                root_task_id=clean_task,
+                expires_at_utc=expires_at,
+                sender_is_lead=sender_is_lead,
+                sender_is_team_services=sender_is_team_services,
+                replay_admission=replay_admission,
+            )
+        if result.outcome == "updated" and result.owners_updated:
+            self._logger.info(
+                "Updated blob retention expiry after root task ended. "
+                "event=blob_request_ended team=%s task_id=%s request_id=%s owners_updated=%d expires_at=%s",
+                self._team_id,
+                clean_task,
+                result.request_id,
+                result.owners_updated,
+                format_timestamp(expires_at),
+            )
+        elif result.outcome == "unmapped":
+            self._logger.info(
+                "Ignored terminal task.result copy for blob retention because no root-task mapping exists. "
+                "event=blob_request_end_unmapped team=%s task_id=%s",
+                self._team_id,
+                clean_task or "-",
+            )
+        elif result.outcome == "unauthorized":
+            self._logger.warning(
+                "Refused to move blob retention expiry from an unauthorized task.result sender; "
+                "keeping mapping and current expiry unchanged. "
+                "event=blob_request_end_unauthorized_sender team=%s task_id=%s request_id=%s",
+                self._team_id,
+                clean_task,
+                result.request_id or "-",
+            )
+        return result
+
     async def _cleanup_departed_indexed_people(self) -> int:
         """Safety net: delete blobs for any departed person still holding indexed owner rows."""
 
@@ -436,14 +555,20 @@ class BlobService:
         return completed
 
     async def expire_blobs(self) -> tuple[int, int]:
-        """Remove owners past ``expires_at_utc`` and delete blobs left with no owners (C07, F4)."""
+        """Remove owners past ``expires_at_utc``, prune stale root-task mappings, and delete unowned blobs (C07, C37, F4)."""
 
         now = _utc(self._clock())
+        mapping_cutoff = now - timedelta(days=self._retention_days)
         async with self._lock:
             owners_removed, unowned = await asyncio.to_thread(
                 self._repository.remove_expired_owners,
                 self._team_id,
                 now,
+            )
+            await asyncio.to_thread(
+                self._repository.prune_expired_request_tasks,
+                self._team_id,
+                mapping_cutoff,
             )
 
         deleted, _failed = await self._run_pending_delete_batch(

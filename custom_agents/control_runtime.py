@@ -223,7 +223,10 @@ async def send_task_cancel_response(
         agent_id=agent.id,
         repair_recorder=getattr(agent, "_record_runtime_repair_anomaly", None),
     )
-    await agent.team_comms.send_message(
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    await send_agent_outbound(
+        agent,
         message=MessageEnvelope(
             msg_content=cancelled_task,
             msg_meta=cancel_meta,

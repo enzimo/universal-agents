@@ -425,7 +425,8 @@ kinds:
     body: bodies/task.answer.schema.json
     body_rules:
       - {unique: /body/selected_choice_ids}
-      - {any_of: [/body/text, /body/text_file, /body/selected_choice_ids, /body/decision]}
+      - {unique: /body/attachments, by: attachment_id}
+      - {any_of: [/body/text, /body/text_file, /body/selected_choice_ids, /body/decision, /body/attachments]}
     senders: [gateway, lead_host, team_services, worker_host, edge_adapter]
     senders_by_address:
       work.edge.{edge}: [lead_host]
@@ -2588,6 +2589,8 @@ kinds:
     class: request_reply
     address: svc.team
     body: bodies/team.delete_person_data.schema.json
+    body_rules:
+      - {unique: /body/delivery_refs}
     reply:
       body: bodies/team.delete_person_data.reply.schema.json
       errors: [retry_later, not_allowed, runtime_error]

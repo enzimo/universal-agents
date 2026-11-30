@@ -29,6 +29,18 @@
       "last_quarter"
     ],
     "decision": "resume",
+    "attachments": [
+      {
+        "attachment_id": "att_answer_1",
+        "blob": {
+          "sha256": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU",
+          "size": 128,
+          "media_type": "text/plain"
+        },
+        "kind": "document",
+        "caption": "Supporting notes"
+      }
+    ],
     "replied_message": {
       "author": "assistant",
       "text": "Here is the draft you asked for.",
@@ -41,6 +53,6 @@
       "original_message_id": "01928f3a-7b2c-7fee-8000-00000000ffee"
     }
   },
-  "body_digest": "_03iKziVBFDuv1AulGml4R-LlWgjw3qr2ERL2f1A3Qc",
-  "signature": "Zc9NhTX95zMVFGWFn7r1Dh0ynnS32LDX-0WL4jtptDVqixeHy3Y0B5w3BYUcl48FezNnoO8KkXmHdbsm82SlBw"
+  "body_digest": "H65p9c_FSlvreLRhIytiT3gA4nitrBT6gsPsHvTiBwg",
+  "signature": "Gti8LiYJyMWjHWy5Xd60Gbmy9PC91TIAIqSahvTJynqwdEZNCYcErS925uGNXXzy_jTKdv6C7mtrC1ggJ7TUDA"
 }

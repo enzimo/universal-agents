@@ -47,17 +47,17 @@ async def test_signed_schedule_paging_and_controls(broker: str, tmp_path: Path) 
                                               standing=PersonStanding.ACTIVE, roles=("member",),
                                               changed_at_utc=datetime.now(timezone.utc)))
         store = ScheduleStore(str(tmp_path / "manager.db"))
+        refs = DeliveryRefs.load(layout, TEAM)
         for number in range(8):
             store.add(ScheduledMessage(
                 schedule_id=f"sched_{number}", schedule_name="🙂" * 17_000,
                 management_class=ScheduleManagementClass.USER, claim_team_id=TEAM, interval_ms=60_000,
                 payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Check the feed."),
-                payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id="ada", session_key="private-chat")),
+                payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id="ada", delivery_ref=refs.ref("private-chat"))),
                 schedule_memory=ScheduleTaskMemory(),
             ))
         # A stored pause accepted by the old gateway remains listable and diagnosable on the wire.
         store._repository.write_locked("sched_1", lambda row: RowWrite(columns={"paused_until": "tomorrow"}))
-        refs = DeliveryRefs.load(layout, TEAM)
         host = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
         schedules = ScheduleOperations(store, PeopleDirectory(access, TEAM), refs, lambda person: False,
                                         host.clock, logging.getLogger("test"))

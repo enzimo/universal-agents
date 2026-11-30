@@ -1,4 +1,4 @@
-"""Application-owned autonomous and automation task submission."""
+"""Application-owned autonomous task submission."""
 
 from __future__ import annotations
 
@@ -8,6 +8,10 @@ import logging
 
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayClock, GatewayIdGenerator
+from assistant_gateway.domain.protocol1_ports import (
+    GatewayProtocol1WorkPort,
+    GatewayTaskRequestDispatch,
+)
 from assistant_gateway.application.request_context import (
     GatewayAuthorityTokenUnavailable,
     GatewayRequestContextService,
@@ -18,16 +22,9 @@ from assistant_gateway.application.session_service import (
     GatewaySessionRoute,
     GatewaySessionService,
 )
-from assistant_gateway.automation import (
-    AutomationDeliveryPolicy,
-    AutomationSessionRoute,
-    build_automation_submission,
-)
 from assistant_gateway.domain.sessions import SessionRecord
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RequesterType
+from custom_messages.enums import MessageMetaType
 
 
 @dataclass(frozen=True)
@@ -52,23 +49,6 @@ class GatewayAutonomousTaskRequest:
     route: GatewayRequestRoute = GatewayRequestRoute()
 
 
-@dataclass(frozen=True)
-class GatewayAutomationRequest:
-    """One inline automation decision request with its original envelope."""
-
-    automation_id: str
-    hook_name: str
-    original_envelope: MessageEnvelope
-    rendered_original_user_text: str
-    allowed_decisions: tuple[str, ...]
-    decision_instructions: str
-    suggested_later_time: str | None = None
-    session_key: str | None = None
-    conversation_id: str | None = None
-    followup_to_task_id: str | None = None
-    route: GatewayRequestRoute = GatewayRequestRoute()
-
-
 class GatewayAutomatedSubmissionApplication:
     """Own persistence and publication for non-interactive gateway work."""
 
@@ -76,7 +56,6 @@ class GatewayAutomatedSubmissionApplication:
         self,
         *,
         settings: GatewayAutomatedSubmissionSettings,
-        delivery_policy: AutomationDeliveryPolicy,
         sessions: GatewaySessionService,
         request_context: GatewayRequestContextService,
         requests: GatewayRequestService,
@@ -84,9 +63,9 @@ class GatewayAutomatedSubmissionApplication:
         clock: GatewayClock,
         id_generator: GatewayIdGenerator,
         refresh_delivery_preferences: Callable[[], None],
+        protocol1_work: GatewayProtocol1WorkPort | None = None,
     ) -> None:
         self._settings = settings
-        self._delivery_policy = delivery_policy
         self._sessions = sessions
         self._request_context = request_context
         self._requests = requests
@@ -94,6 +73,7 @@ class GatewayAutomatedSubmissionApplication:
         self._clock = clock
         self._id_generator = id_generator
         self._refresh_delivery_preferences = refresh_delivery_preferences
+        self._protocol1_work = protocol1_work
         self._logger = logging.getLogger(__name__)
 
     async def submit_autonomous_task(
@@ -135,24 +115,6 @@ class GatewayAutomatedSubmissionApplication:
                 task.task_id,
             )
             raise
-        envelope = MessageEnvelope(
-            msg_content=task,
-            msg_meta=MessageMeta(
-                from_agent_name=f"{self._settings.instance_name}_gateway",
-                msg_correlation_id=correlation_id,
-                conversation_id=session.conversation_id,
-                request_timezone=self._settings.default_timezone,
-                requester_type=RequesterType.TIMER_REQUESTER,
-                is_response_requested=True,
-                gateway_context=gateway_context,
-            ),
-            msg_header=MessageHeader(
-                from_agent_id=self._settings.response_route,
-                to_routing_path=manager_id,
-                response_routing_key=self._settings.response_route,
-                agent_signature="",
-            ),
-        )
         self._requests.record(
             correlation_id=correlation_id,
             session_key=session.session_key,
@@ -160,91 +122,35 @@ class GatewayAutomatedSubmissionApplication:
             request_text=request.instruction,
             conversation_id=session.conversation_id,
             followup_to_task_id=None,
+            active_task_id=task.task_id,
         )
-        await self._manager.publish_durable(envelope, routing_key=manager_id)
-        return correlation_id
-
-    async def submit_automation(self, request: GatewayAutomationRequest) -> str:
-        manager_id = self._require_manager_id()
-        snapshot_context = (
-            request.original_envelope.msg_meta.gateway_context
-            if request.original_envelope.msg_meta is not None
-            else None
-        )
-        route = GatewayRequestRoute(
-            channel_name=request.route.channel_name
-            or (snapshot_context.channel_name if snapshot_context else None),
-            user_id=request.route.user_id
-            or (snapshot_context.user_id if snapshot_context else None),
-            chat_id=request.route.chat_id
-            or (snapshot_context.chat_id if snapshot_context else None),
-            thread_id=request.route.thread_id
-            or (snapshot_context.thread_id if snapshot_context else None),
-            original_message_id=request.route.original_message_id
-            or (snapshot_context.original_message_id if snapshot_context else None),
-            canonical_user_id=(
-                request.route.canonical_user_id
-                or (snapshot_context.canonical_user_id if snapshot_context else None)
-            ),
-        )
-        session_key = request.session_key or (
-            snapshot_context.session_key if snapshot_context else None
-        )
-        session = self._resolve_session(session_key, route)
-        await self._request_context.ensure_signer_ready()
-        try:
-            gateway_context = self._request_context.build_gateway_context(
-                session_key=session.session_key,
-                delivery_mode="automation",
-                route=self._resolved_route(route, session),
-                manager_agent_id=manager_id,
-                root_task_id=request.automation_id,
+        if self._protocol1_work is None:
+            raise RuntimeError(
+                "Gateway protocol 1 work bridge is required to send autonomous task.request."
             )
-        except GatewayAuthorityTokenUnavailable:
-            self._logger.warning(
-                "Automation submission could not be signed yet; nothing was recorded or published. "
-                "event=gateway_automation_signer_unavailable session_key=%s automation_id=%s hook_name=%s",
-                session.session_key,
-                request.automation_id,
-                request.hook_name,
+        delivery_ref = getattr(gateway_context, "delivery_ref", None)
+        token = getattr(gateway_context, "task_context", None)
+        person_ref = getattr(token, "person", None)
+        request_id = getattr(getattr(token, "bound_to", None), "request_id", None) or task.task_id
+        if not delivery_ref or not person_ref:
+            raise RuntimeError(
+                "Autonomous protocol 1 task.request requires a delivery reference and signed person token."
             )
-            raise
-        submission = build_automation_submission(
-            instance_name=self._settings.instance_name,
-            response_queue_name=self._settings.response_route,
-            manager_agent_id=manager_id,
-            default_timezone=self._settings.default_timezone,
-            delivery_settings=self._delivery_policy,
-            now_utc=self._clock.now_utc(),
-            correlation_id=self._id_generator.new_correlation_id(),
-            session=AutomationSessionRoute(
-                session_key=session.session_key,
+        await self._protocol1_work.send_task_request(
+            GatewayTaskRequestDispatch(
+                task_id=task.task_id,
+                manager_id=manager_id,
+                instructions=str(task.problem_statement or ""),
+                delivery_ref=delivery_ref,
+                person_ref=person_ref,
+                request_id=request_id,
+                correlation_id=correlation_id,
+                delivery_mode=delivery_mode,
                 conversation_id=session.conversation_id,
-            ),
-            gateway_context=gateway_context,
-            automation_id=request.automation_id,
-            hook_name=request.hook_name,
-            original_envelope=request.original_envelope,
-            rendered_original_user_text=request.rendered_original_user_text,
-            allowed_decisions=list(request.allowed_decisions),
-            decision_instructions=request.decision_instructions,
-            suggested_later_time=request.suggested_later_time,
-            conversation_id=request.conversation_id,
-            followup_to_task_id=request.followup_to_task_id,
+                time_zone=self._settings.default_timezone,
+            )
         )
-        self._requests.record(
-            correlation_id=submission.correlation_id,
-            session_key=submission.session_key,
-            request_kind="automation",
-            request_text=submission.request_text,
-            conversation_id=submission.conversation_id,
-            followup_to_task_id=submission.followup_to_task_id,
-        )
-        await self._manager.publish_durable(
-            submission.envelope,
-            routing_key=submission.routing_key,
-        )
-        return submission.correlation_id
+        return correlation_id
 
     def _resolve_session(
         self,

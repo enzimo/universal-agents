@@ -227,11 +227,11 @@ async def test_live_scheduled_one_time_job_waits_one_minute_and_resumes_in_same_
                             from_agent_name="scheduler",
                             to_named_agent_type="TeamArchitect",
                             conversation_id="conv_live_timed_wait",
-                            requester_type=RequesterType.USER_REQUESTER,
+                            requester_type=RequesterType.TIMER_REQUESTER,
                             is_response_requested=False,
                             gateway_context=GatewayContext(
                                 canonical_user_id="owner",
-                                session_key="session_live_timed_wait",
+                                delivery_ref="dr_" + "L" * 43,
                             ),
                         ),
                     ),

@@ -37,6 +37,9 @@ from custom_messages.contracts.routing_v1 import (
 )
 from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery, TaskStatus
 from custom_messages.enums import MessageMetaType, RequesterType
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
+from tests.protocol1_work_support import CapturedProtocol1Frame, attach_gateway_protocol1_work
 from tests.test_gateway_website_app import InternalWebsiteInteractiveApp
 
 TELEGRAM_ID = "100200300"
@@ -60,6 +63,81 @@ class _RecordingLead:
         self.durable.append(envelope)
         if self.on_answer is not None:
             await self.on_answer(envelope)
+
+    async def on_protocol1_publish(self, captured: CapturedProtocol1Frame) -> None:
+        if captured.kind == "task.answer":
+            body = captured.body
+            question_id = str(body["question_id"])
+            task_id = str(body["task_id"])
+            pending = (
+                self.gateway.state_store.get_pending_query(question_id)
+                if self.gateway is not None
+                else None
+            )
+            corr_id = pending.correlation_id if pending is not None else None
+            conv_id = pending.conversation_id if pending is not None else None
+            answer = TaskQuery(
+                task_query_id=question_id,
+                parent_task_id=task_id,
+                query_type=MessageMetaType.RESPONSE,
+                message=str(body.get("text") or body.get("decision") or ""),
+                attachments=decode_protocol1_attachments(body.get("attachments")),
+                selected_choice_ids=list(body.get("selected_choice_ids") or ()),
+            )
+            token = (
+                AuthorityTokenRecord.model_validate(captured.authority)
+                if captured.authority is not None
+                else None
+            )
+            envelope = MessageEnvelope(
+                msg_content=answer,
+                msg_header=MessageHeader(from_agent_id="gateway"),
+                msg_meta=MessageMeta(
+                    msg_correlation_id=corr_id,
+                    conversation_id=conv_id,
+                    requester_type=RequesterType.USER_REQUESTER,
+                    gateway_context=GatewayContext(
+                        delivery_mode="interactive",
+                        task_context=token,
+                    ),
+                ),
+            )
+            self.durable.append(envelope)
+            if self.on_answer is not None:
+                await self.on_answer(envelope)
+        elif captured.kind == "task.request":
+            body = captured.body
+            work = body.get("work") or {}
+            task = Task(
+                task_id=str(body["task_id"]),
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=str(body.get("instructions") or ""),
+                attachments=decode_protocol1_attachments(body.get("attachments")),
+            )
+            corr_id = (
+                next(
+                    (
+                        wait_corr
+                        for (wait_corr, wait_task_id) in self.gateway._manager_client._response_queues
+                        if wait_task_id == task.task_id
+                    ),
+                    None,
+                )
+                if self.gateway is not None
+                else None
+            )
+            envelope = MessageEnvelope(
+                msg_content=task,
+                msg_header=MessageHeader(from_agent_id="gateway"),
+                msg_meta=MessageMeta(
+                    msg_correlation_id=corr_id,
+                    conversation_id=work.get("conversation_id"),
+                    requester_type=RequesterType.USER_REQUESTER,
+                ),
+            )
+            self.durable.append(envelope)
+            if self.on_answer is not None:
+                await self.on_answer(envelope)
 
     async def publish_operational(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
         request = envelope.msg_content
@@ -143,6 +221,10 @@ class _Chat:
         )
         gateway._manager_client.set_runtime(self.lead, use_for_outbound=False)
         self.lead.gateway = gateway
+        self.p1 = attach_gateway_protocol1_work(
+            gateway,
+            on_publish=self.lead.on_protocol1_publish,
+        )
         return gateway
 
     def restart(self) -> None:
@@ -158,7 +240,7 @@ class _Chat:
             conversation_id=self.session.conversation_id,
             requester_type=RequesterType.USER_REQUESTER,
             gateway_context=GatewayContext(
-                session_key=self.session.session_key,
+                delivery_ref=self.p1.delivery_refs.ref(self.session.session_key),
                 canonical_user_id=self.config.user.canonical_user_id,
                 delivery_mode="interactive",
             ),
@@ -445,10 +527,10 @@ async def test_an_answer_the_gateway_could_not_send_leaves_the_question_open(
     chat = _Chat(tmp_path)
     first, second = await _two_requests_ask(chat)
 
-    async def fail(_envelope: MessageEnvelope) -> None:
+    async def fail(*_args, **_kwargs) -> None:
         raise RuntimeError("Publication failed")
 
-    chat.lead.on_answer = fail
+    chat.gateway.protocol1_work_bridge.send_task_answer = fail  # type: ignore[method-assign]
     with pytest.raises(RuntimeError):
         await chat.person_says("The shared reports folder")
 
@@ -462,13 +544,13 @@ async def test_cancelling_before_answer_publication_keeps_the_question_open(tmp_
     chat = _Chat(tmp_path)
     first, second = await _two_requests_ask(chat)
     entered = asyncio.Event()
-    publish = chat.lead.publish_durable
+    send_answer = chat.gateway.protocol1_work_bridge.send_task_answer
 
-    async def wait_before_send(envelope, *, routing_key):
+    async def wait_before_send(*_args, **_kwargs):
         entered.set()
         await asyncio.Event().wait()
 
-    chat.lead.publish_durable = wait_before_send
+    chat.gateway.protocol1_work_bridge.send_task_answer = wait_before_send  # type: ignore[method-assign]
     answer = asyncio.create_task(chat.gateway.application.reply_to_pending_query(
         session_key=chat.session.session_key,
         task_query_id=first.task_query_id,
@@ -480,7 +562,7 @@ async def test_cancelling_before_answer_publication_keeps_the_question_open(tmp_
         answer.cancel()
         with pytest.raises(asyncio.CancelledError):
             await answer
-        chat.lead.publish_durable = publish
+        chat.gateway.protocol1_work_bridge.send_task_answer = send_answer  # type: ignore[method-assign]
 
     assert chat.lead.answer_ids() == []
     assert chat.open_question_ids() == [first.task_query_id, second.task_query_id]

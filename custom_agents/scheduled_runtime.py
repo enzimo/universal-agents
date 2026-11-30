@@ -340,11 +340,13 @@ async def _notify_user_of_coalesced_scheduled_fire(
             agent_signature=getattr(notification_header, "agent_signature", None),
         ),
     )
-    team_comms = getattr(agent, "team_comms", None)
-    send_message = getattr(team_comms, "send_message", None)
-    if not callable(send_message):
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    if getattr(agent, "_protocol1_work_bridge", None) is None and not callable(
+        getattr(getattr(agent, "team_comms", None), "send_message", None)
+    ):
         return
-    await send_message(message=envelope, routing_key=routing_key)
+    await send_agent_outbound(agent, message=envelope, routing_key=routing_key)
     append_history = getattr(
         getattr(agent, "task_manager", None), "append_history_entry", None
     )
@@ -1785,7 +1787,9 @@ async def enqueue_isolated_recovery_checkpoint(
         ),
         msg_meta=outgoing_meta,
     )
-    await agent.team_comms.send_message(message=envelope, routing_key=routing_key)
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    await send_agent_outbound(agent, message=envelope, routing_key=routing_key)
     return True
 
 

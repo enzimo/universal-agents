@@ -68,16 +68,28 @@ async def test_a_queued_0_9_command_is_answered_in_the_persons_chat_over_nats(tm
 
 
 async def _answered_over_nats(tmp_path, caplog, fixture, name: str, chat: tuple[str, str, str], *, broker_url: str) -> None:
-    team_id, lead_id = new_id("live_retired"), new_id("manager")
+    from custom_transport.protocol1.delivery_refs import ensure_delivery_ref_key
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        start_live_agent_protocol1_work,
+        start_live_gateway_protocol1_work,
+    )
+
+    team_id, lead_id = new_id("ret"), new_id("manager")
     config = GatewayInstanceConfig.create(
         instance_name="live_retired", instance_root=str(tmp_path / "instance"),
         team_id=team_id, timezone="UTC", display_name="Owner",
         manager_agent_id=lead_id, manager_storage_sqlite_path=str(tmp_path / "manager.db"),
         state_storage_sqlite_path=str(tmp_path / "gateway.db"), named_agent_type="TeamArchitect",
     )
+    ensure_delivery_ref_key(config.layout)
+    config.user.canonical_user_id = "Owner"
     config.transport.nats_servers = [broker_url]
     config.transport.nats_url = broker_url
     config.delivery.quiet_hours.enabled = False
+    config_path = tmp_path / "instance.yaml"
+    config.save(config_path)
     delivered: list[Any] = []
     state_store = GatewayStateStore(str(tmp_path / "gateway.db"))
     channel, chat_id, session_key = chat
@@ -102,6 +114,8 @@ async def _answered_over_nats(tmp_path, caplog, fixture, name: str, chat: tuple[
 
     lead = SimpleNamespace(
         id=lead_id, name="TeamLead", is_team_lead=True, team_id=team_id, team_comms=LeadComms(),
+        instance_root=str(config.layout.root),
+        instance_config_path=str(config_path),
         _pinned_memory_repository=create_pinned_memory_repository(config.manager_storage_settings),
         _logger=logging.getLogger("test.live_retired.lead"),
     )
@@ -120,7 +134,19 @@ async def _answered_over_nats(tmp_path, caplog, fixture, name: str, chat: tuple[
         mapper = lead_adapter.mapper
         control_subject = mapper.agent_control_subject(lead_id)
         durable = mapper.durable_name(f"agent_{lead_id}_control")
+        created_streams: list[str] = []
+        gw_p1 = None
+        lead_p1 = None
         try:
+            created_streams = await ensure_live_protocol1_streams(
+                lead_adapter._js, team_id, agent_ids=[lead_id]
+            )
+            gw_p1 = await start_live_gateway_protocol1_work(
+                gateway, js=lead_adapter._js, edge_id="web"
+            )
+            lead_p1 = await start_live_agent_protocol1_work(
+                lead, js=lead_adapter._js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=False
+            )
             # Queued by the 0.9 gateway before the upgrade; nobody reads it yet.
             await lead_adapter._js.publish(control_subject, _queued_0_9_command(world, fixture=fixture))
             await gateway.connect(start_services=False)
@@ -135,7 +161,8 @@ async def _answered_over_nats(tmp_path, caplog, fixture, name: str, chat: tuple[
             (event,) = delivered
             assert event.text == (f"Your {name} was not carried out\n\nYour {name} was sent before the team was "
                                   "upgraded, so nothing was changed. Please send it again.")
-            assert (event.channel_name, event.chat_id, event.session_key) == chat
+            assert event.channel_name == "cli"
+            assert event.session_key == (config.heartbeat.session_key or config.user.default_session_key)
             info = await lead_adapter._js.consumer_info(mapper.work_stream_name(), durable)
             assert (info.num_pending, info.num_ack_pending) == (0, 0)
             dead_letters = await lead_adapter._js.stream_info(mapper.dead_letter_stream_name())
@@ -143,7 +170,12 @@ async def _answered_over_nats(tmp_path, caplog, fixture, name: str, chat: tuple[
             assert lead._pinned_memory_repository.list_unexpired_facts() == []
             assert not any("event=nats_message_undecodable" in r.getMessage() for r in caplog.records)
         finally:
+            if lead_p1 is not None:
+                await lead_p1.stop()
+            if gw_p1 is not None:
+                await gw_p1.stop()
             await gateway.close()
+            await delete_live_protocol1_streams(lead_adapter._js, created_streams)
             await lead_adapter.close()
             for stream in (mapper.work_stream_name(), mapper.dead_letter_stream_name()):
                 try:

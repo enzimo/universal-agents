@@ -8,8 +8,8 @@ Implements step 4's team-services responsibilities (``contracts/messages/v1/READ
   summarizes permanently invalid notices, commits the administrators' ``AccessNoticeV1`` and
   per-``(team_id, issuer_runtime, copy_id)`` + per-original receipts atomically in
   ``AccessRepository``, sends one chat notice through the injectable ``ChatNoticeSender`` port
-  (defaulting to a legacy ``UserNotification`` envelope until step 6 moves it to
-  ``person.notify``), and holds a batch with ``+WPI`` whenever storing the Inbox notice and
+  (protocol 1 ``person.notify`` with ``recipient: {"type": "administrators"}`` via
+  ``Protocol1AdminNoticeSender``), and holds a batch with ``+WPI`` whenever storing the Inbox notice and
   receipts fails so outages never burn ``dlq~<team>`` deliveries and recovery cannot duplicate
   chat alerts. If the process crashes after committing the Inbox notice and receipts but before
   the chat send completes, that batch's chat copy is lost (the Inbox notice is durable; a
@@ -40,7 +40,7 @@ import logging
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
+from typing import Any, Callable, Collection, Mapping, Optional, Protocol, Sequence, get_args
 
 from nats.errors import TimeoutError as NatsTimeoutError
 from nats.js.errors import NotFoundError
@@ -48,18 +48,18 @@ from pydantic import TypeAdapter, ValidationError
 
 from access_control.people import PERSON_ROLE_ADMIN, is_administrator
 from access_control.people_directory import PeopleDirectory, PersonNow
-from custom_agents.stuck_work import ChatRoute
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1, PersonStanding
-from custom_messages.contracts.delivery_v1 import UserNotification
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.enums import RequesterType
 from custom_messages.wire.encoding import b64url
 from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, INSTALLATION_SCOPE
-from custom_messages.wire.models import RuntimeId
+from custom_messages.wire.models import PersonNotifyBodyReasonCode, RuntimeId
+from custom_messages.wire.queues import (
+    edge_from_work_subject,
+    edge_stream_name,
+    edge_subjects_filter,
+)
 from custom_messages.wire.refusals import FrameRefused
-from custom_messages.transport_codec import encode_envelope
+from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.dead_letters import (
     DEFAULT_NEAR_EXPIRY_MARGIN_SECONDS,
     PEER_REVOCATIONS_NAK_DELAY_SECONDS,
@@ -87,19 +87,20 @@ from custom_transport.protocol1.dead_letters import (
     format_near_expiry_notice,
     get_stream_message,
     hold_with_in_progress,
+    list_consumers,
     message_stored_timestamp_ns,
     parse_dlq_notice_subject,
     parse_dlq_raw_subject,
-    publish_jetstream_message,
     raw_copy_names_person,
     stream_info,
+    stream_subject_counts,
     sweep_exhausted_streams,
 )
-from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
+from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
 from custom_transport.protocol1.joining import AUTHORITY_RUNTIME
-from custom_transport.protocol1.live import LiveHost, answer_headers
-from custom_transport.subjects import NatsSubjectMapper
+from custom_transport.protocol1.live import LiveHost, answer_headers, utc_now
 from storage.access_repository import AccessRepository
+from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from team_services.blobs import LEAD_HOST_ROLE, BlobService
 from team_services.people import GATEWAY_ROLE, command_person
 from team_services.service import OperationFamily
@@ -135,6 +136,11 @@ TEAM_PERSON_DATA_SIDE_BY_SIDE_KINDS = frozenset(TEAM_PERSON_DATA_KINDS)
 
 _DEPARTED_STANDINGS = frozenset({PersonStanding.DISABLED, PersonStanding.REMOVED})
 _SHORT_TEXT_MAX = 500
+_LONG_TEXT_MAX = 32768
+_RECORD_ID_MAX = 128
+_NOTIFY_REASON_CODES: frozenset[str] = frozenset(
+    str(code) for code in get_args(PersonNotifyBodyReasonCode.model_fields["code"].annotation)
+)
 _INBOX_TITLE_MAX = 400
 _INBOX_SUMMARY_MAX = 4000
 _RUNTIME_ID_ADAPTER: TypeAdapter[str] = TypeAdapter(RuntimeId)
@@ -202,6 +208,7 @@ class _VerifiedNoticeItem:
     raw_sha256: str = ""
     old_envelope: Optional[OldEnvelopeSummary] = None
     person_labels: tuple[str, ...] = ()
+    is_admin_notify: bool = False
 
 
 @dataclass(frozen=True)
@@ -282,6 +289,8 @@ class _DepartureRun:
 
     person_ref: str
     person_id: str
+    delivery_refs: frozenset[str] = frozenset()
+    needs_rescan: bool = False
     owners_removed: int = 0
     blobs_deleted: int = 0
     blobs_kept: int = 0
@@ -321,6 +330,22 @@ def _ns_to_datetime(ts_ns: int) -> datetime:
 def _notice_id_for_receipts(team_id: str, receipt_keys: Sequence[tuple[str, str]]) -> str:
     canonical = json.dumps([team_id, sorted(set(receipt_keys))], separators=(",", ":"))
     return f"p1_dlq:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"[:120]
+
+
+def _raw_copy_is_admin_notify(raw_bytes: bytes) -> bool:
+    """Return whether a raw set-aside frame is an administrators ``person.notify`` (C36 loop guard)."""
+
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+        return False
+    if not isinstance(parsed, Mapping) or parsed.get("kind") != "person.notify":
+        return False
+    body = parsed.get("body")
+    if not isinstance(body, Mapping):
+        return False
+    recipient = body.get("recipient")
+    return isinstance(recipient, Mapping) and recipient.get("type") == "administrators"
 
 
 def _verified_item_kind(item: _VerifiedNoticeItem) -> str:
@@ -459,101 +484,174 @@ def format_dlq_admin_notice(
     )
 
 
-class LegacyNatsChatNoticeSender:
-    """Send administrator dead-letter chat notices as legacy ``UserNotification`` envelopes (C05).
+def _edge_notice_id(notice_id: str, edge_id: str, *, multi_edge: bool) -> str:
+    clean = str(notice_id or "").strip()
+    if not multi_edge:
+        return clean[:_RECORD_ID_MAX]
+    suffix = f":{edge_id}"
+    return f"{clean[: _RECORD_ID_MAX - len(suffix)]}{suffix}"
 
-    Replaced by ``person.notify`` once step 6 moves gateway notifications onto protocol 1.
+
+class Protocol1AdminNoticeSender:
+    """Send administrator dead-letter alerts as protocol 1 ``person.notify`` frames to gateway edges.
+
+    Replaces the pre-step-6a ``LegacyNatsChatNoticeSender`` with durable protocol 1 outbox
+    delivery carrying ``recipient: {"type": "administrators"}`` and zero chat fields.
     """
 
     def __init__(
         self,
         *,
-        nc_fn: Callable[[], Any],
-        mapper: NatsSubjectMapper,
-        people: PeopleDirectory,
-        owner_person_id: str,
-        route_fn: Callable[[], Optional[ChatRoute]],
-        sender_id: str = TEAM_SERVICES_RUNTIME,
+        team_id: str,
+        live_fn: Callable[[], Optional[LiveHost]],
+        outbox_repository: Protocol1DurableOutboxRepository,
+        edges_fn: Callable[[], Sequence[str]],
+        outbox: Optional[Protocol1DurableOutbox] = None,
+        owner_scope: Optional[str] = None,
+        clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
-        self._nc_fn = nc_fn
-        self._mapper = mapper
-        self._people = people
-        self._owner_person_id = owner_person_id
-        self._route_fn = route_fn
-        self._sender_id = sender_id
+        self._team_id = team_id
+        self._live_fn = live_fn
+        self._outbox_repository = outbox_repository
+        self._edges_fn = edges_fn
+        self._outbox = outbox
+        self._owner_scope = owner_scope or f"team_services:{team_id}"
+        self._clock = clock
         self._logger = logger
 
-    def _active_admin_route(self) -> Optional[ChatRoute]:
-        person = self._people.person(self._owner_person_id)
-        if not person.active or not is_administrator(person.roles):
-            return None
-        return self._route_fn()
+    def _get_outbox(self) -> Protocol1DurableOutbox:
+        """Return the shared team-services ``Protocol1DurableOutbox`` (F17 / CON-3)."""
 
-    def build_envelope(
-        self,
-        route: ChatRoute,
+        if self._outbox is not None:
+            return self._outbox
+
+        def _js_provider() -> Any:
+            live = self._live_fn()
+            return None if live is None else jetstream_for_host(live)
+
+        def _identity_provider() -> Any:
+            live = self._live_fn()
+            if live is None:
+                raise RuntimeError(f"Team services LiveHost for {self._team_id!r} is unavailable.")
+            return live.identity
+
+        def _on_expired(entry: Any) -> None:
+            self._logger.error(
+                "Team services dead-letter administrator notice expired unsent in durable outbox. "
+                "event=team_services_protocol1_outbox_expired team=%s kind=%s message_id=%s notice_id=%s",
+                self._team_id,
+                entry.kind,
+                entry.message_id,
+                entry.correlation.get("notice_id", "-"),
+            )
+
+        self._outbox = Protocol1DurableOutbox(
+            self._outbox_repository,
+            _js_provider,
+            owner_scope=self._owner_scope,
+            identity_provider=_identity_provider,
+            on_expired=_on_expired,
+            clock=self._clock,
+            logger=self._logger,
+        )
+        return self._outbox
+
+    @staticmethod
+    def build_body(
         *,
         title: str,
         text: str,
         notice_id: str,
         reason: str,
-    ) -> MessageEnvelope:
-        context = route.gateway_context.model_copy(
-            update={
-                "scheduled_job_id": None,
-                "schedule_owner_agent_id": None,
-                "heartbeat_source_id": None,
-                "delivery_mode": "autonomous",
-            }
+    ) -> dict[str, Any]:
+        combined = f"{title}\n\n{text}".strip()
+        if len(combined) > _LONG_TEXT_MAX:
+            combined = combined[: _LONG_TEXT_MAX - 3] + "..."
+        clean_reason = str(reason or "").strip()
+        reason_obj: dict[str, Any] = (
+            {"source": "code", "code": clean_reason}
+            if clean_reason in _NOTIFY_REASON_CODES
+            else {"source": "agent", "note": _short_message(clean_reason or DEAD_LETTER_NOTICE_REASON)}
         )
-        return MessageEnvelope(
-            msg_content=UserNotification(
-                text=f"{title}\n\n{text}",
-                urgency="normal",
-                reason=reason,
-                source_task_id=None,
-                source_agent_id=self._sender_id,
-                source_agent_name="Team Services",
-            ),
-            msg_meta=MessageMeta(
-                from_agent_name="Team Services",
-                msg_correlation_id=notice_id,
-                requester_type=RequesterType.AGENT_REQUESTER,
-                is_response_requested=False,
-                gateway_context=context,
-            ),
-            msg_header=MessageHeader(
-                from_agent_id=self._sender_id,
-                to_routing_path=route.routing_key,
-                response_routing_key=self._sender_id,
-                idempotency_key=notice_id,
-            ),
-        )
+        return {
+            "notice_id": notice_id,
+            "recipient": {"type": "administrators"},
+            "text": combined,
+            "urgency": "normal",
+            "reason": reason_obj,
+        }
 
     async def send_notice(self, *, title: str, text: str, notice_id: str, reason: str) -> bool:
         try:
-            route = await asyncio.to_thread(self._active_admin_route)
-            if route is None:
+            live = self._live_fn()
+            if live is None:
+                self._logger.error(
+                    "Could not send the dead-letter administrator notice because LiveHost is unavailable. "
+                    "event=protocol1_dlq_chat_failed team=%s notice_id=%s",
+                    self._team_id,
+                    notice_id,
+                )
                 return False
-            nc = self._nc_fn()
-            if nc is None:
+            edges = tuple(dict.fromkeys(str(edge).strip() for edge in self._edges_fn() if str(edge).strip()))
+            if not edges:
+                self._logger.error(
+                    "Could not send the dead-letter administrator notice because no gateway edge is configured. "
+                    "event=protocol1_dlq_chat_failed team=%s notice_id=%s",
+                    self._team_id,
+                    notice_id,
+                )
                 return False
-            envelope = self.build_envelope(route, title=title, text=text, notice_id=notice_id, reason=reason)
-            subject = self._mapper.route_subject(route.routing_key, envelope=envelope)
-            payload = encode_envelope(envelope)
-            headers = {
-                "Nats-Msg-Id": notice_id,
-                "UA-Message-Class": "UserNotification",
-                "UA-Correlation-Id": notice_id,
-                "UA-From-Agent": self._sender_id,
-            }
-            await publish_jetstream_message(nc, subject, payload, headers=headers)
-            return True
+            outbox = self._get_outbox()
+            multi_edge = len(edges) > 1
+            any_accepted = False
+            for edge_id in edges:
+                per_edge_id = _edge_notice_id(notice_id, edge_id, multi_edge=multi_edge)
+                body = self.build_body(title=title, text=text, notice_id=per_edge_id, reason=reason)
+                audience = {
+                    "installation": live.identity.installation,
+                    "team": self._team_id,
+                    "target": "edge",
+                    "id": edge_id,
+                }
+                result = await outbox.enqueue_and_publish(
+                    kind="person.notify",
+                    team=self._team_id,
+                    body=body,
+                    audience=audience,
+                    correlation={"notice_id": per_edge_id, "edge_id": edge_id},
+                    deduplicate_unsent=True,
+                )
+                if result.published:
+                    any_accepted = True
+                elif not result.expired:
+                    # Durable enqueue succeeded (pending / retry_scheduled); treat as accepted so
+                    # DeadLetterService remembers the send and does not insert duplicate rows on
+                    # +WPI retries while the shared outbox drainer retries the saved frame (F17).
+                    any_accepted = True
+                    self._logger.error(
+                        "Could not publish the dead-letter administrator notice immediately; kept in durable outbox. "
+                        "event=protocol1_dlq_chat_failed team=%s notice_id=%s edge_id=%s status=%s",
+                        self._team_id,
+                        per_edge_id,
+                        edge_id,
+                        result.status,
+                    )
+                else:
+                    self._logger.error(
+                        "Dead-letter administrator notice expired before publication. "
+                        "event=protocol1_dlq_chat_failed team=%s notice_id=%s edge_id=%s status=%s",
+                        self._team_id,
+                        per_edge_id,
+                        edge_id,
+                        result.status,
+                    )
+            return any_accepted
         except Exception:
             self._logger.error(
-                "Could not send the dead-letter chat notice to administrators. "
-                "event=protocol1_dlq_chat_failed notice_id=%s",
+                "Could not send the dead-letter administrator notice to gateway edges. "
+                "event=protocol1_dlq_chat_failed team=%s notice_id=%s",
+                self._team_id,
                 notice_id,
                 exc_info=True,
             )
@@ -629,8 +727,8 @@ class DeadLetterService:
         self._orphan_confirmed_seq: int = 0
         self._raw_scan_resume_seq: Optional[int] = None
         self._raw_scan_saw_young: bool = False
-        self._last_departed_targets: Optional[tuple[frozenset[str], frozenset[str]]] = None
-        self._departed_rewalk_targets: Optional[tuple[frozenset[str], frozenset[str]]] = None
+        self._last_departed_targets: Optional[tuple[frozenset[str], frozenset[str], frozenset[str]]] = None
+        self._departed_rewalk_targets: Optional[tuple[frozenset[str], frozenset[str], frozenset[str]]] = None
         # C22: bounded in-memory set of notice ids already sent to chat while awaiting Inbox store recovery.
         self._chat_sent_notice_ids: dict[str, None] = {}
 
@@ -657,7 +755,9 @@ class DeadLetterService:
             runtime=live.identity.runtime,
         )
 
-    def _people_directory_snapshot(self) -> tuple[frozenset[str], frozenset[str], dict[str, PersonNow]]:
+    def _people_directory_snapshot(
+        self,
+    ) -> tuple[frozenset[str], frozenset[str], frozenset[str], dict[str, PersonNow]]:
         by_id = self._people.people()
         refs = frozenset(
             person.person_ref
@@ -669,18 +769,27 @@ class DeadLetterService:
             for person in by_id.values()
             if person.standing in _DEPARTED_STANDINGS and person.person_id
         )
-        return refs, ids, by_id
+        delivery_refs = (
+            self._access.list_departed_delivery_refs(self._team_id, person_ids=ids)
+            if ids
+            else frozenset()
+        )
+        return refs, ids, delivery_refs, by_id
 
-    def _departed_person_targets(self) -> tuple[frozenset[str], frozenset[str]]:
-        refs, ids, _ = self._people_directory_snapshot()
-        return refs, ids
+    def _departed_person_targets(self) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+        refs, ids, delivery_refs, _ = self._people_directory_snapshot()
+        return refs, ids, delivery_refs
 
     def sweep_stream_names(self, live: LiveHost) -> tuple[str, ...]:
         """Team work streams swept by ``team_services`` (never ``UA1_TEAM_WORK_<team>``)."""
 
         partition_count = int(getattr(live.trust.store, "partition_count", DEFAULT_PARTITION_COUNT))
         parts = tuple(f"UA1_PART_{self._team_id}~{idx}" for idx in range(partition_count))
-        return (*parts, f"UA1_POOL_WORK_{self._team_id}", f"UA1_EDGE_WORK_{self._team_id}")
+        return (
+            *parts,
+            f"UA1_POOL_WORK_{self._team_id}",
+            edge_stream_name(contract_transport(), self._team_id),
+        )
 
     # -- lifecycle hooks -----------------------------------------------------------------------
 
@@ -731,6 +840,17 @@ class DeadLetterService:
             cutoff = _utc(self._clock()) - timedelta(seconds=self._receipt_retention_seconds)
             pruned = await asyncio.to_thread(
                 self._access.prune_dlq_reported_notices, self._team_id, before_utc=cutoff
+            )
+            active_ids = [
+                pid
+                for pid, person in (await asyncio.to_thread(self._people.people)).items()
+                if person.standing not in _DEPARTED_STANDINGS
+            ]
+            await asyncio.to_thread(
+                self._access.prune_departed_delivery_refs,
+                self._team_id,
+                before_utc=cutoff,
+                active_person_ids=active_ids,
             )
         except Exception as exc:
             self._logger.exception(
@@ -863,7 +983,9 @@ class DeadLetterService:
         live = self._require_live()
         now = _utc(self._clock())
         receiver = self._dlq_receiver(live)
-        departed_refs, departed_ids, people_by_id = await asyncio.to_thread(self._people_directory_snapshot)
+        departed_refs, departed_ids, departed_delivery_refs, people_by_id = await asyncio.to_thread(
+            self._people_directory_snapshot
+        )
 
         verified_items: list[_VerifiedNoticeItem] = []
         invalid_items: list[_InvalidNoticeItem] = []
@@ -879,6 +1001,7 @@ class DeadLetterService:
                 now=now,
                 departed_refs=departed_refs,
                 departed_ids=departed_ids,
+                departed_delivery_refs=departed_delivery_refs,
                 people_by_id=people_by_id,
             )
             if outcome == "pause":
@@ -916,6 +1039,7 @@ class DeadLetterService:
         now: datetime,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
+        departed_delivery_refs: frozenset[str],
         people_by_id: Mapping[str, PersonNow],
     ) -> _VerifiedNoticeItem | _InvalidNoticeItem | str:
         raw_bytes = bytes(msg.data)
@@ -958,6 +1082,7 @@ class DeadLetterService:
             verified,
             departed_refs=departed_refs,
             departed_ids=departed_ids,
+            departed_delivery_refs=departed_delivery_refs,
             people_by_id=people_by_id,
         )
 
@@ -1045,6 +1170,7 @@ class DeadLetterService:
         *,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
+        departed_delivery_refs: frozenset[str] = frozenset(),
         people_by_id: Mapping[str, PersonNow],
     ) -> _VerifiedNoticeItem:
         body = verified.raw["body"]
@@ -1060,9 +1186,10 @@ class DeadLetterService:
         raw_sha256 = str(raw_info["sha256"])
         raw_status = "not_stored"
         old_envelope: Optional[OldEnvelopeSummary] = None
+        is_admin_notify = False
 
         if raw_stored:
-            raw_status, old_envelope = await self._verify_raw_copy(
+            raw_status, old_envelope, is_admin_notify = await self._verify_raw_copy(
                 live.nc,
                 issuer_runtime=issuer_runtime,
                 copy_id=copy_id,
@@ -1071,6 +1198,7 @@ class DeadLetterService:
                 expected_sha256=raw_sha256,
                 departed_refs=departed_refs,
                 departed_ids=departed_ids,
+                departed_delivery_refs=departed_delivery_refs,
             )
 
         person_labels: tuple[str, ...] = ()
@@ -1102,6 +1230,7 @@ class DeadLetterService:
             raw_sha256=raw_sha256,
             old_envelope=old_envelope,
             person_labels=person_labels,
+            is_admin_notify=is_admin_notify,
         )
 
     async def _verify_raw_copy(
@@ -1115,18 +1244,22 @@ class DeadLetterService:
         expected_sha256: str,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
-    ) -> tuple[str, Optional[OldEnvelopeSummary]]:
+        departed_delivery_refs: frozenset[str] = frozenset(),
+    ) -> tuple[str, Optional[OldEnvelopeSummary], bool]:
         raw_subj = dlq_raw_subject(self._team_id, issuer_runtime, copy_id)
         stored = await get_stream_message(
             nc, self._dlq_stream, last_by_subj=raw_subj, timeout=self._api_timeout_seconds
         )
         if stored is None:
-            return "missing", None
+            return "missing", None, False
 
-        # C04: Check departed standing immediately when fetching any raw copy; delete straight away
+        # C04/F9: Check departed standing immediately when fetching any raw copy; delete straight away
         # and never surface departed upgrade_old_format prompt text in administrator notices.
-        if (departed_refs or departed_ids) and raw_copy_names_person(
-            stored.data, person_refs=departed_refs, person_ids=departed_ids
+        if (departed_refs or departed_ids or departed_delivery_refs) and raw_copy_names_person(
+            stored.data,
+            person_refs=departed_refs,
+            person_ids=departed_ids,
+            delivery_refs=departed_delivery_refs,
         ):
             await delete_stream_message(nc, self._dlq_stream, stored.seq, timeout=self._api_timeout_seconds)
             self._logger.info(
@@ -1137,15 +1270,15 @@ class DeadLetterService:
                 issuer_runtime,
                 copy_id,
             )
-            return "departed_deleted", None
+            return "departed_deleted", None, False
 
         actual_sha = b64url(hashlib.sha256(stored.data).digest())
         if len(stored.data) != expected_size or actual_sha != expected_sha256:
-            return "mismatch", None
+            return "mismatch", None, False
 
         if reason == "upgrade_old_format":
-            return "ok", extract_old_envelope_summary(stored.data)
-        return "ok", None
+            return "ok", extract_old_envelope_summary(stored.data), False
+        return "ok", None, _raw_copy_is_admin_notify(stored.data)
 
     async def _dedupe_and_filter_batch(
         self,
@@ -1275,7 +1408,7 @@ class DeadLetterService:
         if not has_old_people:
             return list(verified_items)
 
-        _, departed_ids, people_by_id = await asyncio.to_thread(self._people_directory_snapshot)
+        _, departed_ids, _, people_by_id = await asyncio.to_thread(self._people_directory_snapshot)
         return [
             await self._refresh_verified_item_for_delivery(
                 item, departed_ids=departed_ids, people_by_id=people_by_id
@@ -1349,6 +1482,50 @@ class DeadLetterService:
     def _forget_chat_sent(self, notice_id: str) -> None:
         self._chat_sent_notice_ids.pop(notice_id, None)
 
+    async def _maybe_send_batch_chat_notice(
+        self,
+        *,
+        notice_id: str,
+        formatted: FormattedAdminNotice,
+        current_verified: Sequence[_VerifiedNoticeItem],
+        invalid_items: Sequence[_InvalidNoticeItem],
+        inbox_ok: bool,
+        inbox_created: bool,
+    ) -> None:
+        """Send a chat copy unless every set-aside item is already an administrator ``person.notify`` (C36)."""
+
+        admin_notify_only = (
+            not invalid_items
+            and bool(current_verified)
+            and all(item.is_admin_notify for item in current_verified)
+        )
+        if admin_notify_only:
+            if inbox_ok and inbox_created:
+                self._logger.warning(
+                    "Suppressed chat alert for a set-aside batch containing only administrator "
+                    "person.notify frames (kept in the administrators' Inbox only). "
+                    "event=protocol1_dlq_admin_notify_chat_suppressed team=%s notice_id=%s count=%d",
+                    self._team_id,
+                    notice_id,
+                    len(current_verified),
+                )
+            return
+        chat_sender = self._chat_sender
+        if (
+            chat_sender is None
+            or notice_id in self._chat_sent_notice_ids
+            or (inbox_ok and not inbox_created)
+        ):
+            return
+        chat_ok = await chat_sender.send_notice(
+            title=formatted.title,
+            text=formatted.text,
+            notice_id=notice_id,
+            reason=DEAD_LETTER_NOTICE_REASON,
+        )
+        if chat_ok:
+            self._remember_chat_sent(notice_id)
+
     async def _deliver_holding_on_outage(
         self,
         *,
@@ -1378,20 +1555,14 @@ class DeadLetterService:
                 original_keys=original_keys,
                 alias_receipts=alias_receipts,
             )
-            chat_sender = self._chat_sender
-            if (
-                chat_sender is not None
-                and notice_id not in self._chat_sent_notice_ids
-                and (not inbox_ok or inbox_created)
-            ):
-                chat_ok = await chat_sender.send_notice(
-                    title=formatted.title,
-                    text=formatted.text,
-                    notice_id=notice_id,
-                    reason=DEAD_LETTER_NOTICE_REASON,
-                )
-                if chat_ok:
-                    self._remember_chat_sent(notice_id)
+            await self._maybe_send_batch_chat_notice(
+                notice_id=notice_id,
+                formatted=formatted,
+                current_verified=current_verified,
+                invalid_items=invalid_items,
+                inbox_ok=inbox_ok,
+                inbox_created=inbox_created,
+            )
             if not inbox_ok:
                 # C22: Keep holding until Inbox + receipts commit so recovery scan cannot duplicate chat alerts.
                 raise _ReportingUnavailableError(
@@ -1534,6 +1705,7 @@ class DeadLetterService:
         now: datetime,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
+        departed_delivery_refs: frozenset[str],
         people_by_id: Mapping[str, PersonNow],
         verified_items: list[_VerifiedNoticeItem],
         invalid_items: list[_InvalidNoticeItem],
@@ -1549,6 +1721,7 @@ class DeadLetterService:
                 now=now,
                 departed_refs=departed_refs,
                 departed_ids=departed_ids,
+                departed_delivery_refs=departed_delivery_refs,
                 people_by_id=people_by_id,
             )
             if outcome == "temporary":
@@ -1572,7 +1745,9 @@ class DeadLetterService:
 
         now = _utc(self._clock())
         receiver = self._dlq_receiver(live)
-        departed_refs, departed_ids, people_by_id = await asyncio.to_thread(self._people_directory_snapshot)
+        departed_refs, departed_ids, departed_delivery_refs, people_by_id = await asyncio.to_thread(
+            self._people_directory_snapshot
+        )
         verified_items: list[_VerifiedNoticeItem] = []
         invalid_items: list[_InvalidNoticeItem] = []
         next_seq = start_seq
@@ -1595,6 +1770,7 @@ class DeadLetterService:
                     now=now,
                     departed_refs=departed_refs,
                     departed_ids=departed_ids,
+                    departed_delivery_refs=departed_delivery_refs,
                     people_by_id=people_by_id,
                     verified_items=verified_items,
                     invalid_items=invalid_items,
@@ -1693,6 +1869,7 @@ class DeadLetterService:
         now: datetime,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
+        departed_delivery_refs: frozenset[str] = frozenset(),
         people_by_id: Mapping[str, PersonNow],
     ) -> _VerifiedNoticeItem | _InvalidNoticeItem | str:
         try:
@@ -1721,6 +1898,7 @@ class DeadLetterService:
             verified,
             departed_refs=departed_refs,
             departed_ids=departed_ids,
+            departed_delivery_refs=departed_delivery_refs,
             people_by_id=people_by_id,
         )
 
@@ -1839,6 +2017,89 @@ class DeadLetterService:
             )
         return near
 
+    async def _check_orphaned_edge_messages(self, nc: Any, *, now: datetime) -> int:
+        """Warn and notify administrators when ``UA1_EDGE_WORK_<team>`` holds messages for an edge with no consumer (C18)."""
+
+        edge_stream = edge_stream_name(contract_transport(), self._team_id)
+        try:
+            result = await stream_subject_counts(
+                nc,
+                edge_stream,
+                subjects_filter=edge_subjects_filter(self._team_id),
+                timeout=self._api_timeout_seconds,
+            )
+            if result is None:
+                return 0
+            first_seq, subject_counts = result
+            if not subject_counts:
+                return 0
+            consumers = await list_consumers(nc, edge_stream, timeout=self._api_timeout_seconds)
+        except Exception as exc:
+            self._logger.warning(
+                "Could not inspect UA1_EDGE_WORK subjects for consumerless edge messages. "
+                "event=protocol1_dlq_orphaned_edge_check_failed team=%s stream=%s error_type=%s error=%s",
+                self._team_id,
+                edge_stream,
+                type(exc).__name__,
+                exc,
+            )
+            return 0
+
+        prefix = f"edge~{self._team_id}~"
+        active_edges = {
+            c.name[len(prefix):]
+            for c in consumers
+            if c.name.startswith(prefix) and len(c.name) > len(prefix)
+        }
+        by_edge: dict[str, int] = {}
+        for subj, count in subject_counts.items():
+            edge = edge_from_work_subject(self._team_id, subj)
+            if edge is None or edge in active_edges:
+                continue
+            by_edge[edge] = by_edge.get(edge, 0) + count
+
+        notified = 0
+        for edge, total in sorted(by_edge.items()):
+            self._logger.warning(
+                "Messages are stored in %s for edge %s with no consumer; they will not be delivered. "
+                "event=protocol1_dlq_orphaned_edge_messages team=%s stream=%s edge=%s messages=%d first_seq=%d",
+                edge_stream,
+                edge,
+                self._team_id,
+                edge_stream,
+                edge,
+                total,
+                first_seq,
+            )
+            notice_id = f"orphaned_edge:{self._team_id}:{edge}:{first_seq}"
+            notice = AccessNoticeV1(
+                notice_id=notice_id,
+                team_id=self._team_id,
+                kind=AccessNoticeKind.QUEUED_MESSAGE_EXPIRING,
+                recipient_roles=(PERSON_ROLE_ADMIN,),
+                title=f"Unread messages are waiting for removed edge {edge}",
+                summary=(
+                    f"Stream {edge_stream} holds {total} message(s) addressed to edge '{edge}', "
+                    f"which has no consumer. These messages will not be delivered until an edge "
+                    f"with that id is declared or they expire from the stream."
+                ),
+                created_at_utc=now,
+            )
+            try:
+                created = await asyncio.to_thread(self._access.create_notice_if_absent, notice)
+            except Exception:
+                self._logger.exception(
+                    "Could not store orphaned-edge Inbox notice. "
+                    "event=protocol1_dlq_orphaned_edge_inbox_failed team=%s stream=%s edge=%s",
+                    self._team_id,
+                    edge_stream,
+                    edge,
+                )
+            else:
+                if created:
+                    notified += 1
+        return notified
+
     async def sweep_work_streams(self, *, stop: Optional[asyncio.Event] = None) -> SweepSummary:
         """Sweep partition, pool, and edge streams of this team (idle backstop) and check near-expiry on all team work streams."""
 
@@ -1863,6 +2124,7 @@ class DeadLetterService:
             team_work_near = await self._check_team_work_near_expiry(live.nc, now=now)
             if team_work_near is not None:
                 all_near_expiry.append(team_work_near)
+            await self._check_orphaned_edge_messages(live.nc, now=now)
         for item in all_near_expiry:
             if stop is not None and stop.is_set():
                 break
@@ -1917,10 +2179,10 @@ class DeadLetterService:
         self,
         *,
         first_seq: int,
-        departed_targets: tuple[frozenset[str], frozenset[str]],
+        departed_targets: tuple[frozenset[str], frozenset[str], frozenset[str]],
     ) -> int:
-        departed_refs, departed_ids = departed_targets
-        has_departed = bool(departed_refs or departed_ids)
+        departed_refs, departed_ids, departed_delivery_refs = departed_targets
+        has_departed = bool(departed_refs or departed_ids or departed_delivery_refs)
         if has_departed and self._last_departed_targets != departed_targets:
             if self._departed_rewalk_targets == departed_targets and self._raw_scan_resume_seq is not None:
                 return max(first_seq, self._raw_scan_resume_seq)
@@ -1953,6 +2215,7 @@ class DeadLetterService:
         last_seq: int,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
+        departed_delivery_refs: frozenset[str],
         orphan_cutoff_ns: int,
         deadline: float,
         stop: Optional[asyncio.Event],
@@ -1981,6 +2244,7 @@ class DeadLetterService:
                 stored,
                 departed_refs=departed_refs,
                 departed_ids=departed_ids,
+                departed_delivery_refs=departed_delivery_refs,
                 orphan_cutoff_ns=orphan_cutoff_ns,
                 skip_orphan_check=stored.seq <= self._orphan_confirmed_seq,
             )
@@ -2009,7 +2273,7 @@ class DeadLetterService:
 
         self._reset_raw_scan_if_stream_changed(info.created, info.last_seq)
         departed_targets = await asyncio.to_thread(self._departed_person_targets)
-        departed_refs, departed_ids = departed_targets
+        departed_refs, departed_ids, departed_delivery_refs = departed_targets
         orphan_cutoff = _utc(self._clock()) - timedelta(seconds=self._orphan_grace_seconds)
         orphan_cutoff_ns = int(orphan_cutoff.timestamp() * 1_000_000_000)
 
@@ -2020,6 +2284,7 @@ class DeadLetterService:
             last_seq=info.last_seq,
             departed_refs=departed_refs,
             departed_ids=departed_ids,
+            departed_delivery_refs=departed_delivery_refs,
             orphan_cutoff_ns=orphan_cutoff_ns,
             deadline=started + self._scan_budget_seconds,
             stop=stop,
@@ -2057,11 +2322,15 @@ class DeadLetterService:
         *,
         departed_refs: frozenset[str],
         departed_ids: frozenset[str],
+        departed_delivery_refs: frozenset[str] = frozenset(),
         orphan_cutoff_ns: int,
         skip_orphan_check: bool = False,
     ) -> str:
-        if (departed_refs or departed_ids) and raw_copy_names_person(
-            stored.data, person_refs=departed_refs, person_ids=departed_ids
+        if (departed_refs or departed_ids or departed_delivery_refs) and raw_copy_names_person(
+            stored.data,
+            person_refs=departed_refs,
+            person_ids=departed_ids,
+            delivery_refs=departed_delivery_refs,
         ):
             if await delete_stream_message(nc, self._dlq_stream, stored.seq, timeout=self._api_timeout_seconds):
                 self._logger.info(
@@ -2118,6 +2387,8 @@ class TeamPersonDepartureService:
         live_fn: Callable[[], Optional[LiveHost]],
         people: PeopleDirectory,
         blobs: Optional[BlobService] = None,
+        access_repository: Optional[AccessRepository] = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         delete_budget_seconds: float = DEFAULT_DELETE_BUDGET_SECONDS,
         api_timeout_seconds: float = 5.0,
         logger: logging.Logger = _LOGGER,
@@ -2127,6 +2398,8 @@ class TeamPersonDepartureService:
         self._live_fn = live_fn
         self._people = people
         self._blobs = blobs
+        self._access = access_repository
+        self._clock = clock
         self._delete_budget_seconds = max(0.0, float(delete_budget_seconds))
         self._api_timeout_seconds = max(0.2, float(api_timeout_seconds))
         self._logger = logger
@@ -2159,8 +2432,10 @@ class TeamPersonDepartureService:
                 run.initial_done.set()
         self._active_runs.clear()
 
-    async def delete_person_data(self, person_ref: str) -> PersonDataDeleteReply:
-        """Delete a departed person's blobs and ``UA1_DLQ_<team>`` raw copies (coalesced per person, C19)."""
+    async def delete_person_data(
+        self, person_ref: str, *, delivery_refs: Collection[str] = ()
+    ) -> PersonDataDeleteReply:
+        """Delete a departed person's blobs and ``UA1_DLQ_<team>`` raw copies (coalesced per person, C19, F9)."""
 
         person = await asyncio.to_thread(self._people.person_by_ref, person_ref)
         if person is None:
@@ -2181,13 +2456,38 @@ class TeamPersonDepartureService:
                 message=f"Cannot delete team data for a person whose standing is {person.describe()}.",
             )
 
+        incoming_refs = frozenset(str(ref) for ref in delivery_refs if isinstance(ref, str) and ref)
+        all_delivery_refs = incoming_refs
+        if self._access is not None:
+            if incoming_refs:
+                await asyncio.to_thread(
+                    self._access.record_departed_delivery_refs,
+                    self._team_id,
+                    person.person_id,
+                    sorted(incoming_refs),
+                    recorded_at_utc=_utc(self._clock()),
+                )
+            persisted_refs = await asyncio.to_thread(
+                self._access.list_departed_delivery_refs,
+                self._team_id,
+                person_id=person.person_id,
+            )
+            all_delivery_refs = incoming_refs | persisted_refs
+
         # C11 & C19: Check and register before any await so concurrent gateway + manager calls
         # coalesce onto one blob deletion and one DLQ scan with identical cumulative counts.
         existing = self._active_runs.get(person_ref)
         if existing is not None:
+            if all_delivery_refs - existing.delivery_refs:
+                existing.delivery_refs = existing.delivery_refs | all_delivery_refs
+                existing.needs_rescan = True
             return await self._join_active_run(existing)
 
-        run = _DepartureRun(person_ref=person_ref, person_id=person.person_id)
+        run = _DepartureRun(
+            person_ref=person_ref,
+            person_id=person.person_id,
+            delivery_refs=all_delivery_refs,
+        )
         self._active_runs[person_ref] = run
         return await self._execute_initial_run(run)
 
@@ -2260,7 +2560,13 @@ class TeamPersonDepartureService:
 
             # F4/FA-2: Always run the dead-letter raw-copy scan even when blob deletion reported an error,
             # preserving pending blob retries and returning combined counts.
+            started = time.monotonic()
             finished = await self._scan_dlq_segment(run, budget_seconds=self._delete_budget_seconds)
+            while finished and run.needs_rescan and not self._stopping:
+                run.needs_rescan = False
+                run.next_seq = 1
+                remaining = max(0.0, self._delete_budget_seconds - (time.monotonic() - started))
+                finished = await self._scan_dlq_segment(run, budget_seconds=remaining)
             if finished:
                 if run.blob_failed:
                     reply = PersonDataDeleteReply(
@@ -2377,7 +2683,12 @@ class TeamPersonDepartureService:
     async def _handle_dlq_copy_for_departure(
         self, nc: Any, stored: StoredStreamMessage, run: _DepartureRun
     ) -> None:
-        if raw_copy_names_person(stored.data, person_ref=run.person_ref, person_id=run.person_id):
+        if raw_copy_names_person(
+            stored.data,
+            person_ref=run.person_ref,
+            person_id=run.person_id,
+            delivery_refs=run.delivery_refs,
+        ):
             if await delete_stream_message(nc, self._dlq_stream, stored.seq, timeout=self._api_timeout_seconds):
                 run.dlq_copies_deleted += 1
         else:
@@ -2420,6 +2731,10 @@ class TeamPersonDepartureService:
     async def _run_continuation(self, run: _DepartureRun) -> None:
         try:
             completed = await self._scan_dlq_segment(run, budget_seconds=None)
+            while completed and run.needs_rescan and not self._stopping:
+                run.needs_rescan = False
+                run.next_seq = 1
+                completed = await self._scan_dlq_segment(run, budget_seconds=None)
             if completed:
                 self._logger.info(
                     "Finished background departed-person dead-letter scan. "
@@ -2512,7 +2827,8 @@ class TeamPersonDataOperations:
             return {"outcome": "not_allowed", "message": "Sender certificate is missing."}
 
         roles = set(certificate.roles)
-        if GATEWAY_ROLE in roles:
+        is_gateway = GATEWAY_ROLE in roles
+        if is_gateway:
             check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
             if check.person is None:
                 return {"outcome": "not_allowed", "message": _short_message(check.reason)}
@@ -2534,8 +2850,25 @@ class TeamPersonDataOperations:
             }
 
         body = verified.raw["body"]
+        raw_delivery_refs = body.get("delivery_refs")
+        if raw_delivery_refs is not None and not is_gateway:
+            self._logger.warning(
+                "Refused team.delete_person_data carrying delivery_refs from a non-gateway sender. "
+                "event=team_delete_person_data_delivery_refs_gateway_only team=%s runtime=%s",
+                self._departure.team_id,
+                certificate.runtime,
+            )
+            return {
+                "outcome": "not_allowed",
+                "message": "Only an administrator through the gateway may supply delivery references.",
+            }
+        delivery_refs = (
+            tuple(str(ref) for ref in raw_delivery_refs if isinstance(ref, str) and ref)
+            if isinstance(raw_delivery_refs, list)
+            else ()
+        )
         try:
-            result = await self._departure.delete_person_data(str(body["person"]))
+            result = await self._departure.delete_person_data(str(body["person"]), delivery_refs=delivery_refs)
         except Exception as exc:
             self._logger.exception(
                 "Departed-person team data deletion failed unexpectedly. "
@@ -2567,8 +2900,8 @@ __all__ = [
     "DeadLetterMaintenanceReport",
     "DeadLetterService",
     "FormattedAdminNotice",
-    "LegacyNatsChatNoticeSender",
     "PersonDataDeleteReply",
+    "Protocol1AdminNoticeSender",
     "RawCopyScanReport",
     "TeamPersonDataOperations",
     "TeamPersonDepartureService",

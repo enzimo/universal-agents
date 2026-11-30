@@ -36,7 +36,7 @@ from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.contracts.routing_v1 import MessageHeader
 from custom_messages.enums import MessageMetaType, TaskSteeringStatus, TaskSteeringType
 from id_generation import new_id
-from live_nats_client import LiveNatsClient, resolve_live_transport_settings
+from live_nats_client import resolve_live_transport_settings
 from tests.test_live_multi_agent_state_boundaries import _agent, _start_agent, _stop_agents
 
 
@@ -124,6 +124,7 @@ class _Gateway:
     gateway: UserGateway
     held_statuses: list[MessageEnvelope]
     deliver_inbound: Callable[[MessageEnvelope], object]
+    p1_handle: object = None
 
 
 @dataclass
@@ -132,6 +133,7 @@ class _Team:
     config: GatewayInstanceConfig
     lead: object
     lead_model: _ScriptedLead
+    js: object = None
     published_tasks: list[MessageEnvelope] = field(default_factory=list)
     published_steering: list[MessageEnvelope] = field(default_factory=list)
     steering_statuses: list[MessageEnvelope] = field(default_factory=list)
@@ -146,6 +148,11 @@ class _Team:
         return self.current.gateway
 
     async def start_gateway(self) -> UserGateway:
+        from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+        from custom_transport.protocol1.delivery_refs import ensure_delivery_ref_key
+        from tests.live_protocol1_work_support import start_live_gateway_protocol1_work
+
+        ensure_delivery_ref_key(self.config.layout)
         gateway = UserGateway(
             self.config,
             state_store=GatewayStateStore(str(self.tmp_path / "gateway.db")),
@@ -159,6 +166,29 @@ class _Team:
         async def record_durable(envelope: MessageEnvelope, **kwargs: object) -> None:
             self.published_tasks.append(envelope)
             await publish_durable(envelope, **kwargs)
+
+        def record_p1_request(dispatch: object) -> None:
+            self.published_tasks.append(
+                MessageEnvelope(
+                    msg_content=Task(
+                        task_id=dispatch.task_id,
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement=dispatch.instructions,
+                    ),
+                    msg_header=MessageHeader(
+                        from_agent_id="gateway",
+                        to_routing_path=self.config.manager.manager_agent_id,
+                    ),
+                    msg_meta=MessageMeta(
+                        msg_correlation_id=dispatch.correlation_id,
+                        conversation_id=dispatch.conversation_id,
+                        gateway_context=GatewayContext(
+                            delivery_ref=dispatch.delivery_ref,
+                            canonical_user_id=self.config.user.canonical_user_id,
+                        ),
+                    ),
+                )
+            )
 
         async def record_operational(envelope: MessageEnvelope) -> None:
             if isinstance(envelope.msg_content, TaskSteering):
@@ -184,11 +214,19 @@ class _Team:
         client.publish_operational = record_operational
         client.handle_response = hold_statuses
         await gateway.connect(start_services=False)
-        self.current = _Gateway(gateway, held, handle_response)
+        p1_handle = await start_live_gateway_protocol1_work(
+            gateway,
+            js=self.js,
+            edge_id="web",
+            on_task_request_enqueued=record_p1_request,
+        )
+        self.current = _Gateway(gateway, held, handle_response, p1_handle=p1_handle)
         return gateway
 
     async def stop_gateway(self) -> None:
         if self.current is not None:
+            if self.current.p1_handle is not None:
+                await self.current.p1_handle.stop()
             await self.current.gateway.close()
             self.current = None
 
@@ -235,7 +273,13 @@ async def _team(
     request_timeout_seconds: float | None = None,
     configure: Callable[[GatewayInstanceConfig], None] | None = None,
 ) -> AsyncIterator[_Team]:
-    team_id = new_id("team_busy")
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        start_live_agent_protocol1_work,
+    )
+
+    team_id = new_id("busy")
     manager_id = new_id("manager")
     lead_model = _ScriptedLead(*turns)
     workspace = tmp_path / "workspace"
@@ -266,8 +310,16 @@ async def _team(
             workspace_dir=workspace,
             is_lead=True,
         )
-        team = _Team(tmp_path=tmp_path, config=config, lead=lead, lead_model=lead_model)
         agents = [(lead, await _start_agent(lead))]
+        config_path = tmp_path / "instance.yaml"
+        config.save(config_path)
+        lead.instance_config_path = str(config_path)
+        js = lead._ensure_nats_transport_adapter()._js
+        created_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=[manager_id])
+        lead_p1 = await start_live_agent_protocol1_work(
+            lead, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
+        )
+        team = _Team(tmp_path=tmp_path, config=config, lead=lead, lead_model=lead_model, js=js)
         await team.start_gateway()
         try:
             yield team
@@ -276,6 +328,8 @@ async def _team(
                 if turn.release is not None:
                     turn.release.set()
             await team.stop_gateway()
+            await lead_p1.stop()
+            await delete_live_protocol1_streams(js, created_streams)
             await _stop_agents(agents)
 
 
@@ -475,16 +529,13 @@ async def test_a_timer_result_with_the_same_correlation_keeps_the_original_reque
             root = team.published_tasks[0]
             correlation = root.msg_meta.msg_correlation_id
             before = team.gateway.state_store.get_request(correlation)
-            async with LiveNatsClient(team.config.gateway.team_id, transport=team.config.transport) as timer:
-                await timer.publish(
-                    team.config.manager.response_queue_name,
-                    MessageEnvelope(
-                        msg_content=Task(task_id=new_id("timer_task"), task_type=MessageMetaType.RESPONSE, answer="Timer finished"),
-                        msg_header=MessageHeader(from_agent_id=team.config.manager.manager_agent_id),
-                        msg_meta=root.msg_meta,
-                    ),
-                )
-                await _wait_until(lambda: "Timer finished" in delivered)
+            await team.lead._protocol1_work_bridge.send_task_result(
+                task=Task(task_id=new_id("timer_task"), task_type=MessageMetaType.RESPONSE, answer="Timer finished"),
+                reply_edge="web",
+                delivery_ref=root.msg_meta.gateway_context.delivery_ref,
+                conversation_id=root.msg_meta.conversation_id,
+            )
+            await _wait_until(lambda: "Timer finished" in delivered)
             assert not original.done()
             assert team.gateway.state_store.get_request(correlation) == before
             hold.set()

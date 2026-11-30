@@ -43,9 +43,22 @@ from nats.js.errors import APIError, NotFoundError
 from nats.nuid import NUID
 from pydantic import TypeAdapter, ValidationError
 
-from custom_messages.wire.encoding import b64url, b64url_decode
+from custom_messages.wire.encoding import b64url
 from custom_messages.wire.ids import AGENT_ID, TEAM_ID
-from custom_messages.wire.models import PersonRef, RecordId, Sha256Digest
+from custom_messages.wire.models import PersonRef, RecordId
+from custom_transport.protocol1.blob_errors import (
+    BlobConcurrentWrite,
+    BlobCorrupted,
+    BlobDeleted,
+    BlobError,
+    BlobNotFound,
+    BlobStoreFull,
+    BlobSubjectListShifted,
+    BlobTooLarge,
+    BlobWriteTimedOut,
+    sha256_unpadded,
+    validate_sha256,
+)
 from custom_transport.protocol1.contract_files import transport as contract_transport
 
 _LOGGER = logging.getLogger(__name__)
@@ -72,7 +85,6 @@ PAGE_ATTEMPTS: Final = 3
 MIN_CHUNK_BYTES: Final = 4096
 
 _NUID_PATTERN: Final = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_SHA256_ADAPTER: Final = TypeAdapter(Sha256Digest)
 _RECORD_ID_ADAPTER: Final = TypeAdapter(RecordId)
 _PERSON_REF_ADAPTER: Final = TypeAdapter(PersonRef)
 
@@ -100,42 +112,6 @@ def default_clock_skew_seconds() -> int:
     return int(contract_transport()["clock_skew_seconds"])
 
 
-class BlobError(Exception):
-    """Base error for protocol 1 ``UA1_BLOBS`` operations."""
-
-
-class BlobNotFound(BlobError):
-    """The requested blob object does not exist in ``OBJ_UA1_BLOBS``."""
-
-
-class BlobDeleted(BlobNotFound):
-    """The requested blob object has a ``deleted: true`` metadata marker."""
-
-
-class BlobCorrupted(BlobError):
-    """Stored blob metadata or chunk bytes failed integrity verification."""
-
-
-class BlobTooLarge(BlobError):
-    """The blob exceeds the caller's maximum byte limit."""
-
-
-class BlobWriteTimedOut(BlobError):
-    """Writing chunks reached half the orphan-chunk grace window; metadata was not published."""
-
-
-class BlobStoreFull(BlobError):
-    """``OBJ_UA1_BLOBS`` refused a publish because its byte limit was reached (JetStream 10077)."""
-
-
-class BlobConcurrentWrite(BlobError):
-    """A metadata compare-and-set publish failed because another write moved the subject sequence."""
-
-
-class BlobSubjectListShifted(BlobError):
-    """Paginated ``STREAM.INFO`` subject listing shifted across pages on every attempt."""
-
-
 def validate_team_id(team: str) -> str:
     """Validate a protocol 1 team id for blob naming."""
 
@@ -144,33 +120,12 @@ def validate_team_id(team: str) -> str:
     return team
 
 
-def validate_sha256(sha256: str) -> str:
-    """Validate an unpadded canonical base64url SHA-256 digest."""
-
-    if not isinstance(sha256, str):
-        raise ValueError(f"invalid blob sha256: {sha256!r}")
-    try:
-        _SHA256_ADAPTER.validate_python(sha256)
-        raw = b64url_decode(sha256)
-    except (ValidationError, ValueError) as exc:
-        raise ValueError(f"invalid blob sha256: {sha256!r}") from exc
-    if len(raw) != 32:
-        raise ValueError(f"invalid blob sha256 length: {len(raw)}")
-    return sha256
-
-
 def validate_nuid(nuid: str) -> str:
     """Validate that a blob chunk ``nuid`` is a single safe NATS subject token."""
 
     if not isinstance(nuid, str) or not _NUID_PATTERN.fullmatch(nuid):
         raise ValueError(f"invalid blob nuid: {nuid!r}")
     return nuid
-
-
-def sha256_unpadded(data: bytes) -> str:
-    """Unpadded base64url SHA-256 digest of ``data``."""
-
-    return b64url(hashlib.sha256(data).digest())
 
 
 def sha256_padded_digest(unpadded_sha256: str) -> str:

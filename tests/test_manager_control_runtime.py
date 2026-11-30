@@ -226,10 +226,7 @@ def test_legacy_ownerless_schedule_stays_unassigned_through_startup_and_firing(
     schedule.payload_meta.followup_to_task_id = "old_personal_task"
     context = schedule.payload_meta.gateway_context
     context.canonical_user_id = embedded_owner
-    context.user_id = scheduled_runs.ANN
-    context.session_key = "old_personal_session"
-    context.channel_name = "telegram"
-    context.chat_id = "old_personal_chat"
+    context.delivery_ref = "dr_old_personal_session"
     context.scheduled_job_id = schedule.schedule_id
     world.store.add(schedule)
     raw_json = schedule.model_dump_json()
@@ -302,7 +299,7 @@ async def test_task_progress_projection_is_owner_session_and_conversation_scoped
         meta=MessageMeta(
             conversation_id="conv_owner",
             gateway_context=GatewayContext(
-                canonical_user_id="Owner", session_key="session_owner"
+                canonical_user_id="Owner", delivery_ref="dr_session_owner"
             ),
         ),
     )
@@ -330,7 +327,7 @@ async def test_task_progress_projection_is_owner_session_and_conversation_scoped
     meta = MessageMeta(
         conversation_id="conv_owner",
         gateway_context=GatewayContext(
-            canonical_user_id="Owner", session_key="session_owner"
+            canonical_user_id="Owner", delivery_ref="dr_session_owner"
         ),
     )
 
@@ -342,7 +339,7 @@ async def test_task_progress_projection_is_owner_session_and_conversation_scoped
             update={
                 "gateway_context": GatewayContext(
                     canonical_user_id="Owner",
-                    session_key="session_other",
+                    delivery_ref="dr_session_other",
                 )
             }
         ),

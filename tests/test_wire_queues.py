@@ -21,11 +21,14 @@ from custom_messages.wire.queues import (
     QueueLimits,
     agent_consumers,
     consumer_agent,
+    consumer_edge,
     delivery_advisory_consumers,
     delivery_advisory_max_bytes,
     delivery_advisory_stream_config,
     delivery_advisory_stream_name,
     delivery_advisory_subjects,
+    edge_consumer,
+    edge_stream_name,
     object_store_stream_config,
     object_store_streams,
     queue_stream_config,
@@ -243,6 +246,34 @@ def test_an_agent_consumers_name_gives_its_agent_and_any_other_name_none(name: s
 def test_every_agent_consumer_name_reads_back_to_its_agent() -> None:
     for consumer in agent_consumers(TRANSPORT, "team_a", "writer-9", 96):
         assert consumer_agent(TRANSPORT, consumer.name) == "writer-9"
+
+
+def test_edge_consumer_fills_team_and_edge_and_refuses_bad_ids() -> None:
+    consumer = edge_consumer(TRANSPORT, "team_a", "gateway-web")
+    assert consumer.stream == "UA1_EDGE_WORK_team_a"
+    assert consumer.name == "edge~team_a~gateway-web"
+    assert consumer.config == {
+        "name": "edge~team_a~gateway-web",
+        "durable_name": "edge~team_a~gateway-web",
+        "filter_subject": "ua.v1.team_a.*.work.edge.gateway-web",
+        "ack_wait": 60,
+        "max_deliver": 20,
+        "ack_policy": "explicit",
+    }
+    assert edge_stream_name(TRANSPORT, "team_a") == "UA1_EDGE_WORK_team_a"
+    assert consumer_edge(TRANSPORT, "team_a", consumer.name) == "gateway-web"
+    assert consumer_edge(TRANSPORT, "team_b", consumer.name) is None
+    assert consumer_edge(TRANSPORT, "team_a", "edge~team_a~") is None
+    assert consumer_edge(TRANSPORT, "team_a", "edge~team_a~bad.edge") is None
+    assert consumer_edge(TRANSPORT, "team_a", "team~team_a") is None
+    ConsumerConfig(**consumer.config).as_dict()
+    assert consumer_agent(TRANSPORT, consumer.name) is None
+    assert _matches(consumer.config["filter_subject"], "ua.v1.team_a.lead-host.work.edge.gateway-web")
+    assert not _matches(consumer.config["filter_subject"], "ua.v1.team_a.lead-host.work.edge.gateway-chat")
+    assert not _matches(consumer.config["filter_subject"], "ua.v1.team_b.lead-host.work.edge.gateway-web")
+    for bad_edge in ("", "edge.x", "edge*", "edge~1", "a" * 65):
+        with pytest.raises(ValueError, match="is not a protocol 1 edge id"):
+            edge_consumer(TRANSPORT, "team_a", bad_edge)
 
 
 def test_object_store_streams_and_config_carry_contract_bounds_and_refuse_unknown_fields() -> None:

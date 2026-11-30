@@ -10,9 +10,10 @@ from assistant_gateway.application.delivery_service import GatewayDeliveryServic
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayClock, GatewayEventOutput
+from assistant_gateway.domain.protocol1_ports import GatewayProtocol1WorkPort
 from assistant_gateway.delivery import summarize_delivery_batch
 from assistant_gateway.delivery_receipts import (
-    build_delivery_receipt_envelope,
+    build_protocol1_delivery_receipt_dispatch,
     is_receiptable_delivery,
 )
 from assistant_gateway.domain.delivery import DeliveryRecord
@@ -43,6 +44,7 @@ class GatewayDeferredDeliveryApplication:
         manager: GatewayManagerClient,
         event_output: GatewayEventOutput,
         clock: GatewayClock,
+        protocol1_work: GatewayProtocol1WorkPort | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -51,6 +53,7 @@ class GatewayDeferredDeliveryApplication:
         self._manager = manager
         self._event_output = event_output
         self._clock = clock
+        self._protocol1_work = protocol1_work
         self._logger = logger or logging.getLogger(__name__)
 
     async def release_due(self) -> list[str]:
@@ -99,42 +102,45 @@ class GatewayDeferredDeliveryApplication:
         delivery_via: str,
         delivered_at: str,
     ) -> None:
-        """Queue the receipt for the lead, including while discovery is pending.
+        """Queue a protocol 1 ``delivery.receipt`` to ``work.team`` (parity row 12).
 
-        The receipt transitions the manager's turn record from ``pending_gateway``
-        to ``delivered`` so model conversation context can see the delivered turn.
         If the message server is currently disconnected or refuses the publish
         while reconnecting, this best-effort receipt is logged and dropped instead
         of stalling other sessions' deliveries or re-emitting a message the person
         already received.
         """
 
+        del delivered_at
         if not is_receiptable_delivery(envelope):
             return
-        # The team route survives lead replacement and needs no live presence.
-        # JetStream retains the receipt until a lead can consume it.
-        manager_id = self._manager.settings.team_id
-        receipt_envelope = build_delivery_receipt_envelope(
+        dispatch = build_protocol1_delivery_receipt_dispatch(
             envelope=envelope,
-            instance_name=self._settings.instance_name,
-            response_queue_name=self._settings.response_route,
-            manager_agent_id=manager_id,
             delivery_state=delivery_state,
             delivery_via=delivery_via,
-            delivered_at=delivered_at,
         )
-        if receipt_envelope is None:
+        if dispatch is None:
             return
-        if not getattr(self._manager, "outbound_connected", getattr(self._manager, "connected", True)):
+        if self._protocol1_work is None:
+            raise RuntimeError(
+                f"Gateway protocol 1 work bridge is required to send delivery.receipt "
+                f"(receipt_id={dispatch.receipt_id}, task_id={dispatch.task_id})."
+            )
+        if self._is_outbound_disconnected():
             self._log_dropped_receipt(envelope, delivery_state=delivery_state, delivery_via=delivery_via)
             return
         try:
-            await self._manager.publish_durable(
-                receipt_envelope,
-                routing_key=manager_id,
-            )
+            await self._protocol1_work.send_delivery_receipt(dispatch)
         except GatewayMessageServerReconnecting:
             self._log_dropped_receipt(envelope, delivery_state=delivery_state, delivery_via=delivery_via)
+
+    def _is_outbound_disconnected(self) -> bool:
+        if hasattr(self._protocol1_work, "connected"):
+            return not bool(getattr(self._protocol1_work, "connected"))
+        manager = self._manager
+        if hasattr(manager, "_runtime") or hasattr(manager, "_outbound_transport"):
+            if getattr(manager, "_runtime", None) is None and getattr(manager, "_outbound_transport", None) is None:
+                return False
+        return not bool(getattr(manager, "outbound_connected", getattr(manager, "connected", True)))
 
     def _log_dropped_receipt(
         self,

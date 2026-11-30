@@ -49,7 +49,7 @@ def _conversation_review(owner: str = PERSON, schedule_id: str = SCHEDULE_ID) ->
         schedule_name=person_system_schedule_name(STALE_CONVERSATION_SCHEDULE_NAME_PREFIX, "default", owner),
         payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Review stale conversations."),
         payload_header=MessageHeader(from_agent_id="gateway", to_routing_path="team_test_MemReviewAgent"),
-        payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=owner, channel_name="telegram", chat_id="chat_schedule")),
+        payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=owner, delivery_ref="dr_chat_schedule")),
         interval_ms=86_400_000,
     )
 
@@ -134,8 +134,9 @@ async def test_a_review_after_a_turn_works_for_the_persons_review_schedule_so_it
     assert (context.issuer, context.person_id, context.person_roles, context.schedule_id) == (
         SCHEDULER_ISSUER_ROLE, PERSON, ("member",), SCHEDULE_ID,
     )
-    # The chat route comes from the schedule, with the identity.
-    assert envelope.msg_meta.gateway_context.chat_id == "chat_schedule"
+    # The chat route comes from the schedule's opaque delivery reference, with the identity.
+    assert envelope.msg_meta.gateway_context.delivery_ref == "dr_chat_schedule"
+    assert not hasattr(envelope.msg_meta.gateway_context, "chat_id")
     assert envelope.msg_meta.conversation_id == "conversation_trip"
     assert "event=memory_review_signed_for_schedule" in caplog.text
 

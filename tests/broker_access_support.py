@@ -96,6 +96,7 @@ def _protocol1_test_authority() -> dict[str, Any]:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     from custom_messages.wire.encoding import b64url, format_timestamp
+    from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
     from custom_messages.wire.trust import AuthorityKey, TrustStore, sign_state
     from custom_transport.protocol1.host_keys import HostKeys
     from custom_transport.protocol1.identity import HostIdentity
@@ -105,7 +106,7 @@ def _protocol1_test_authority() -> dict[str, Any]:
     store = TrustStore(
         TEST_INSTALLATION,
         [AuthorityKey(TEST_INSTALLATION, "inst-auth-1", auth_key.public_key())],
-        partition_count=16,
+        partition_count=DEFAULT_PARTITION_COUNT,
     )
 
     def _sign_authority_record(record_type: str, key: str, body: dict[str, Any], *, sequence: int) -> bytes:
@@ -125,7 +126,14 @@ def _protocol1_test_authority() -> dict[str, Any]:
         signed = sign_state(doc, auth_key)
         return json.dumps(signed, separators=(",", ":")).encode("utf-8")
 
-    def _make_host(runtime: str, roles: list[str], *, teams: list[str] | None = None) -> HostIdentity:
+    def _make_host(
+        runtime: str,
+        roles: list[str],
+        *,
+        teams: list[str] | None = None,
+        agent_types: list[str] | None = None,
+        session_limit: int = 0,
+    ) -> HostIdentity:
         app_key = Ed25519PrivateKey.generate()
         app_pub = b64url(app_key.public_key().public_bytes_raw())
         key_id = f"k-{runtime}-1"
@@ -136,8 +144,8 @@ def _protocol1_test_authority() -> dict[str, Any]:
             "membership_epoch": 1,
             "roles": roles,
             "teams": teams or [TEST_TEAM, "team-other", "team_other", "team", "team_control", "test_team", "team_test", "another_team", "default_team", "team-alpha", "team-beta"],
-            "agent_types": [],
-            "session_limit": 0,
+            "agent_types": list(agent_types) if agent_types is not None else [],
+            "session_limit": session_limit,
             "revocation_epoch": 1,
             "application_key": {"key_id": key_id, "public_key": app_pub},
             "nats_public_key": "U" + ("A" * 55),

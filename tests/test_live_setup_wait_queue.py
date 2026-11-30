@@ -99,9 +99,9 @@ def _chat(task_id: str, text: str, reply_queue: str, manager_id: str) -> Message
             from_agent_name="person",
             msg_correlation_id=f"corr_{task_id}",
             conversation_id="conv_1",
-            requester_type=RequesterType.USER_REQUESTER,
+            requester_type=RequesterType.AGENT_REQUESTER,
             is_response_requested=True,
-            gateway_context=GatewayContext(canonical_user_id="owner", session_key="session_1"),
+            gateway_context=GatewayContext(canonical_user_id="owner", delivery_ref="dr_" + "S" * 43),
         ),
     )
 
@@ -174,7 +174,7 @@ async def test_queue_keeps_moving_after_a_task_resumes_from_a_setup_wait(resumed
                         msg_header=MessageHeader(from_agent_id="gateway", to_routing_path=manager_id,
                                                  response_routing_key=replies.name),
                         msg_meta=MessageMeta(msg_correlation_id=f"corr_{task_a}", conversation_id="conv_1",
-                                             requester_type=RequesterType.USER_REQUESTER, is_response_requested=True),
+                                             requester_type=RequesterType.AGENT_REQUESTER, is_response_requested=True),
                     ),
                 )
                 await _wait_for(lambda: "resume A" in script.prompts)

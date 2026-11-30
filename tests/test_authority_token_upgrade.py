@@ -1951,7 +1951,7 @@ def test_launch_headless_main_wires_converter_hook_and_isolates_legacy_keys(
 
     captured_services: dict[str, Any] = {}
     captured_supervised: dict[str, Any] = {}
-    captured_hook_run: dict[str, Any] = {}
+    captured_hook_runs: list[dict[str, Any]] = []
 
     class _FakeMessageServices:
         def __init__(
@@ -1985,8 +1985,7 @@ def test_launch_headless_main_wires_converter_hook_and_isolates_legacy_keys(
     def _fake_subprocess_run(
         command: list[str], *, cwd: Path, env: dict[str, str], check: bool
     ) -> subprocess.CompletedProcess[bytes]:
-        captured_hook_run["command"] = list(command)
-        captured_hook_run["env"] = dict(env)
+        captured_hook_runs.append({"command": list(command), "env": dict(env)})
         return subprocess.CompletedProcess(command, 0)
 
     for removed in REMOVED_SIGNING_KEY_ENV_VARS:
@@ -2023,13 +2022,19 @@ def test_launch_headless_main_wires_converter_hook_and_isolates_legacy_keys(
             assert removed not in svc_env, f"{svc_name} received {removed}"
             assert f"{removed}_FILE" not in svc_env, f"{svc_name} received {removed}_FILE"
 
-    # Invoking the hook passes all three legacy keys exclusively to the converter subprocess.
+    # Invoking the hook passes all three legacy keys exclusively to the authority-tokens converter,
+    # then runs the step 6a gateway-work upgrade without any legacy signing keys.
     monkeypatch.setattr(launch_headless_module.subprocess, "run", _fake_subprocess_run)
     hook()
-    assert captured_hook_run["command"][-4:] == ["upgrade", "authority-tokens", "--config", str(config.config_path)]
-    assert captured_hook_run["env"]["ACCESS_GATEWAY_SIGNING_KEY"] == gw_signer.env_private_value
-    assert captured_hook_run["env"]["ACCESS_SCHEDULER_SIGNING_KEY"] == sched_signer.env_private_value
-    assert "ACCESS_CONTEXT_VERIFY_KEYS" in captured_hook_run["env"]
+    assert len(captured_hook_runs) == 2
+    assert captured_hook_runs[0]["command"][-4:] == ["upgrade", "authority-tokens", "--config", str(config.config_path)]
+    assert captured_hook_runs[0]["env"]["ACCESS_GATEWAY_SIGNING_KEY"] == gw_signer.env_private_value
+    assert captured_hook_runs[0]["env"]["ACCESS_SCHEDULER_SIGNING_KEY"] == sched_signer.env_private_value
+    assert "ACCESS_CONTEXT_VERIFY_KEYS" in captured_hook_runs[0]["env"]
+    assert captured_hook_runs[1]["command"][-4:] == ["upgrade", "gateway-work", "--config", str(config.config_path)]
+    for removed in REMOVED_SIGNING_KEY_ENV_VARS:
+        assert removed not in captured_hook_runs[1]["env"]
+        assert f"{removed}_FILE" not in captured_hook_runs[1]["env"]
 
 
 def test_08f_roleless_09_scheduler_context_converts_with_unvouched_no_roles_marker_f2() -> None:

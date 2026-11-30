@@ -43,10 +43,15 @@ about people, not access checks.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Protocol, runtime_checkable
+
+from assistant_gateway.domain.identity import PendingDepartureRefsRecord
 
 from assistant_gateway.application.identity_service import (
     GatewayIdentityService,
@@ -122,6 +127,7 @@ class ForgottenRecords:
     requests_deleted: int = 0
     notices_deleted: int = 0
     credential_keys: tuple[str, ...] = ()
+    delivery_refs: tuple[str, ...] = ()
     problems: tuple[str, ...] = ()
 
 
@@ -156,6 +162,7 @@ class PersonTeamDataDeletionResult:
     dlq_copies_kept: int = 0
     continuing_in_background: bool = False
     problem: str | None = None
+    refused: bool = False
 
 
 @runtime_checkable
@@ -163,7 +170,7 @@ class GatewayPersonTeamData(Protocol):
     """Tell the team services to delete a departed person's blobs and dead-letter raw copies."""
 
     async def delete_person_data(
-        self, person_id: str, *, actor_person_id: str
+        self, person_id: str, *, actor_person_id: str, delivery_refs: Sequence[str] = ()
     ) -> PersonTeamDataDeletionResult:
         """Send ``team.delete_person_data`` for ``person_id``, authorized for ``actor_person_id``."""
 
@@ -223,6 +230,9 @@ class GatewayPersonLifecycle:
         self._person_schedules = person_schedules
         self._clock = clock
         self._logger = logger or logging.getLogger(__name__)
+        # Per-person backoff (retry_after_monotonic, current_backoff_seconds) when team_services refuses
+        # a departure retry or no active administrator exists (C10).
+        self._departure_retry_backoff: dict[str, tuple[float, float]] = {}
 
     # -- the commands ------------------------------------------------------------------
 
@@ -349,7 +359,8 @@ class GatewayPersonLifecycle:
         person_id = str(change.person_id)
         reply = _Reply([change.text])
         withdrawn = self._withdraw(person_id, reply)
-        await self._delete_team_data(actor, person_id, reply)
+        delivery_refs = self._record_departure_refs(person_id, actor_id=actor.user.canonical_user_id)
+        await self._delete_team_data(actor, person_id, reply, delivery_refs=delivery_refs)
         outcome = await self._tell_manager(actor, person_id, PersonStanding.DISABLED, reply)
         reply.lines += _work_lines(outcome, removed=False, withdrawn=withdrawn)
         reply.lines.append(
@@ -364,8 +375,10 @@ class GatewayPersonLifecycle:
         until = self._clock.now_utc() + timedelta(days=self._retention_days)
         held = self._hold(person_id, until, reply)
         withdrawn = self._withdraw(person_id, reply)
+        pre_refs = self._record_departure_refs(person_id, actor_id=actor.user.canonical_user_id)
         forgotten = self._forget(actor, person_id, reply)
-        await self._delete_team_data(actor, person_id, reply)
+        delivery_refs = tuple(sorted(set(pre_refs) | set(forgotten.delivery_refs) | set(self._delivery_refs_for(person_id))))
+        await self._delete_team_data(actor, person_id, reply, delivery_refs=delivery_refs)
         credentials = await self._delete_credentials(person_id, forgotten, reply)
         outcome = await self._tell_manager(actor, person_id, PersonStanding.REMOVED, reply)
         reply.lines += _work_lines(outcome, removed=True, withdrawn=withdrawn)
@@ -383,6 +396,8 @@ class GatewayPersonLifecycle:
         self, actor: ResolvedGatewayUser, change: PersonChange, *, restored_folder: bool = False
     ) -> str:
         person_id = str(change.person_id)
+        # Clear any unconfirmed departure delivery_refs so upkeep never deletes copies for a person who returned.
+        self._confirm_delivery_refs_deleted(person_id)
         reply = _Reply([change.text])
         if restored_folder:
             reply.lines.append("Restored their folder.")
@@ -448,15 +463,264 @@ class GatewayPersonLifecycle:
         reply.problems.extend(forgotten.problems)
         return forgotten
 
+    def _record_departure_refs(self, person_id: str, *, actor_id: str) -> tuple[str, ...]:
+        recorder = getattr(self._records, "record_pending_delivery_refs", None)
+        if recorder is None:
+            return self._delivery_refs_for(person_id)
+        try:
+            return tuple(recorder(person_id, actor_id=actor_id))
+        except Exception:  # noqa: BLE001 - logged; still attempt immediate send with live refs
+            self._logger.exception(
+                "Could not persist a departing person's delivery references before sending. "
+                "event=person_delivery_refs_record_failed person_id=%s",
+                person_id,
+            )
+            return self._delivery_refs_for(person_id)
+
+    def _delivery_refs_for(self, person_id: str) -> tuple[str, ...]:
+        getter = getattr(self._records, "delivery_refs_for", None)
+        if getter is None:
+            return ()
+        try:
+            return tuple(getter(person_id))
+        except Exception:  # noqa: BLE001 - logged; team_services still deletes by person_ref/person_id
+            self._logger.exception(
+                "Could not read a departing person's delivery references. "
+                "event=person_delivery_refs_read_failed person_id=%s",
+                person_id,
+            )
+            return ()
+
+    def _list_pending_delivery_refs(self) -> list[PendingDepartureRefsRecord]:
+        lister = getattr(self._records, "list_pending_delivery_refs", None)
+        if lister is None:
+            return []
+        try:
+            return list(lister())
+        except Exception:  # noqa: BLE001 - logged; next upkeep tick retries
+            self._logger.exception(
+                "Could not list pending departed-person delivery references for retry. "
+                "event=person_delivery_refs_list_failed team=%s",
+                self._settings.team_id,
+            )
+            return []
+
+    def _confirm_delivery_refs_deleted(
+        self,
+        person_id: str,
+        *,
+        deleted_refs: Sequence[str] | None = None,
+    ) -> None:
+        self._departure_retry_backoff.pop(person_id, None)
+        confirmer = getattr(self._records, "confirm_delivery_refs_deleted", None)
+        if confirmer is None:
+            return
+        try:
+            if deleted_refs is None:
+                confirmer(person_id)
+            else:
+                try:
+                    confirmer(person_id, deleted_refs=deleted_refs)
+                except TypeError:
+                    confirmer(person_id)
+        except Exception:  # noqa: BLE001 - logged; harmless on next retry
+            self._logger.exception(
+                "Could not clear persisted departing-person delivery references after confirmation. "
+                "event=person_delivery_refs_clear_failed person_id=%s",
+                person_id,
+            )
+
+    def _record_departure_retry_backoff(
+        self,
+        person_id: str,
+        *,
+        now_m: float,
+        base_seconds: float,
+        max_seconds: float,
+    ) -> float:
+        previous = self._departure_retry_backoff.get(person_id)
+        delay = base_seconds if previous is None else min(previous[1] * 2.0, max_seconds)
+        self._departure_retry_backoff[person_id] = (now_m + delay, delay)
+        return delay
+
+    async def _retry_one_pending_departure_row(
+        self,
+        row: PendingDepartureRefsRecord,
+        *,
+        now_m: float,
+        refused_backoff_seconds: float,
+        max_refused_backoff_seconds: float,
+    ) -> bool:
+        assert self._team_data is not None
+        if self._identity.team_standing(row.person_id) is PersonStanding.ACTIVE:
+            self._confirm_delivery_refs_deleted(row.person_id)
+            self._departure_retry_backoff.pop(row.person_id, None)
+            return True
+        backoff = self._departure_retry_backoff.get(row.person_id)
+        if backoff is not None and backoff[0] > now_m:
+            return False
+        actor_id = self._identity.team_administrator(row.actor_person_id)
+        if actor_id is None:
+            delay = self._record_departure_retry_backoff(
+                row.person_id,
+                now_m=now_m,
+                base_seconds=refused_backoff_seconds,
+                max_seconds=max_refused_backoff_seconds,
+            )
+            self._logger.error(
+                "No active administrator is available to retry deleting a departed person's delivery references; "
+                "skipping send and backing off. event=person_delivery_refs_retry_no_administrator "
+                "person_id=%s preferred_actor=%s team=%s backoff_seconds=%.0f",
+                row.person_id,
+                row.actor_person_id,
+                self._settings.team_id,
+                delay,
+            )
+            return False
+        refs = tuple(sorted(set(row.delivery_refs) | set(self._delivery_refs_for(row.person_id))))
+        result = await self._team_data.delete_person_data(
+            row.person_id,
+            actor_person_id=actor_id,
+            delivery_refs=refs,
+        )
+        if result.problem is None:
+            self._confirm_delivery_refs_deleted(row.person_id, deleted_refs=refs)
+            self._departure_retry_backoff.pop(row.person_id, None)
+            self._logger.info(
+                "Confirmed pending departed-person delivery references with team services on retry. "
+                "event=person_delivery_refs_retry_confirmed person_id=%s actor_person_id=%s refs=%d",
+                row.person_id,
+                actor_id,
+                len(refs),
+            )
+            return True
+        if result.refused:
+            delay = self._record_departure_retry_backoff(
+                row.person_id,
+                now_m=now_m,
+                base_seconds=refused_backoff_seconds,
+                max_seconds=max_refused_backoff_seconds,
+            )
+            self._logger.error(
+                "Team services refused retrying departed-person delivery references; backing off. "
+                "event=person_delivery_refs_retry_refused person_id=%s actor_person_id=%s "
+                "backoff_seconds=%.0f message=%s",
+                row.person_id,
+                actor_id,
+                delay,
+                result.problem,
+            )
+        return False
+
+    async def retry_pending_departure_refs(
+        self,
+        *,
+        now_monotonic: float | None = None,
+        refused_backoff_seconds: float = 300.0,
+        max_refused_backoff_seconds: float = 3600.0,
+    ) -> int:
+        """Resend any unconfirmed departed-person ``delivery_refs`` to team services (gateway startup/upkeep, C08/C10).
+
+        Returns the number of pending person rows confirmed and cleared (or dropped because the person became active).
+        """
+
+        if self._team_data is None:
+            return 0
+        pending_rows = self._list_pending_delivery_refs()
+        if not pending_rows:
+            self._departure_retry_backoff.clear()
+            return 0
+        now_m = time.monotonic() if now_monotonic is None else now_monotonic
+        cleared = 0
+        for row in pending_rows:
+            try:
+                if await self._retry_one_pending_departure_row(
+                    row,
+                    now_m=now_m,
+                    refused_backoff_seconds=refused_backoff_seconds,
+                    max_refused_backoff_seconds=max_refused_backoff_seconds,
+                ):
+                    cleared += 1
+            except Exception:  # noqa: BLE001 - logged; remaining rows and next upkeep tick continue (C10)
+                self._logger.exception(
+                    "Could not process pending departed-person delivery references retry row. "
+                    "event=person_delivery_refs_retry_failed person_id=%s",
+                    row.person_id,
+                )
+        return cleared
+
+    def _next_departure_retry_delay(
+        self,
+        pending_rows: Sequence[PendingDepartureRefsRecord],
+        *,
+        now_m: float,
+        retry_interval_seconds: float,
+        idle_interval_seconds: float,
+    ) -> float:
+        if not pending_rows:
+            return idle_interval_seconds
+        next_due: float | None = None
+        for row in pending_rows:
+            backoff = self._departure_retry_backoff.get(row.person_id)
+            if backoff is None or backoff[0] <= now_m:
+                return retry_interval_seconds
+            wait = backoff[0] - now_m
+            next_due = wait if next_due is None else min(next_due, wait)
+        if next_due is None:
+            return idle_interval_seconds
+        return min(idle_interval_seconds, max(retry_interval_seconds, next_due))
+
+    async def run_pending_departure_refs_loop(
+        self,
+        stop_event: asyncio.Event,
+        *,
+        retry_interval_seconds: float = 60.0,
+        idle_interval_seconds: float = 300.0,
+        refused_backoff_seconds: float = 300.0,
+    ) -> None:
+        """Retry pending departed-person delivery references at gateway start and during periodic upkeep (C08/C10)."""
+
+        while not stop_event.is_set():
+            delay = retry_interval_seconds
+            try:
+                await self.retry_pending_departure_refs(refused_backoff_seconds=refused_backoff_seconds)
+                pending_rows = self._list_pending_delivery_refs()
+                delay = self._next_departure_retry_delay(
+                    pending_rows,
+                    now_m=time.monotonic(),
+                    retry_interval_seconds=retry_interval_seconds,
+                    idle_interval_seconds=idle_interval_seconds,
+                )
+            except Exception:  # noqa: BLE001 - loop must survive transient errors until gateway stops (C10)
+                self._logger.exception(
+                    "Unexpected error in pending departed-person delivery references retry loop; continuing. "
+                    "event=person_delivery_refs_loop_error team=%s",
+                    self._settings.team_id,
+                )
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                continue
+
     async def _delete_team_data(
-        self, actor: ResolvedGatewayUser, person_id: str, reply: _Reply
+        self,
+        actor: ResolvedGatewayUser,
+        person_id: str,
+        reply: _Reply,
+        *,
+        delivery_refs: Sequence[str] = (),
     ) -> PersonTeamDataDeletionResult | None:
         if self._team_data is None:
             return None
         try:
-            result = await self._team_data.delete_person_data(
-                person_id, actor_person_id=actor.user.canonical_user_id
-            )
+            if delivery_refs:
+                result = await self._team_data.delete_person_data(
+                    person_id, actor_person_id=actor.user.canonical_user_id, delivery_refs=delivery_refs
+                )
+            else:
+                result = await self._team_data.delete_person_data(
+                    person_id, actor_person_id=actor.user.canonical_user_id
+                )
         except Exception:  # noqa: BLE001 - reported in the reply; team_services upkeep retries
             self._logger.exception(
                 "Could not ask the team services to delete a departed person's team data. "
@@ -470,6 +734,8 @@ class GatewayPersonLifecycle:
             return None
         if result.problem:
             reply.problems.append(result.problem)
+        else:
+            self._confirm_delivery_refs_deleted(person_id, deleted_refs=delivery_refs)
         return result
 
     async def _delete_credentials(

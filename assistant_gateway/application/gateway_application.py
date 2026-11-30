@@ -311,6 +311,7 @@ class GatewayApplication(Protocol):
         correlation_id: str | None = None,
         expires_at: str | None = None,
         owner_canonical_user_id: str | None = None,
+        local_path: str | None = None,
     ) -> None:
         """Register validated attachment metadata with gateway-owned state."""
 

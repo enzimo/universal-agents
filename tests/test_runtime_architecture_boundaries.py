@@ -874,6 +874,7 @@ NATS_CLIENT_MODULES = {
     "custom_transport/protocol1/live.py": "protocol 1 requests, replies and served addresses",
     "custom_transport/protocol1/blobs.py": "protocol 1 UA1_BLOBS object store reads, writes, deletes and orphan sweeps via JetStream APIs without rollups or consumers",
     "custom_transport/protocol1/dead_letters.py": "protocol 1 UA1_DLQ set-aside writes, pull-consumer binding for dlq~<team>, CRIT-1 sweeps, and direct JetStream reads/deletes",
+    "custom_transport/protocol1/durable_outbox.py": "protocol 1 durable work publishing from the persistent outbox (copy-before-primary, unchanged retries, send_barrier before publish; no subscriptions or bucket reads)",
     "custom_transport/protocol1/state_records.py": "protocol 1 signed records in key-value buckets",
     "custom_transport/protocol1/bucket_reads.py": "key-value listings and watches that cannot end early",
     "custom_transport/protocol1/joining.py": "a host's join request, signed before it has a certificate",

@@ -230,7 +230,14 @@ class _LiveCluster:
             _lead_profile(TEAM),
             _worker_profile(TEAM),
         )
-        expected = {p.runtime: message_hosts.expected_host(self.layout, p) for p in profiles}
+        expected = {
+            p.runtime: message_hosts.expected_host(
+                self.layout,
+                p,
+                edges={team: (p.runtime,) for team in p.teams} if "gateway" in p.roles else None,
+            )
+            for p in profiles
+        }
         message_hosts.prepare_message_host_trust(self.layout, expected, partitions=DEFAULT_PARTITION_COUNT)
         self.auth_keys = load_authority_keys(self.layout)
         self.auth_host_keys = load_host_keys(self.layout, AUTHORITY_RUNTIME)

@@ -344,7 +344,9 @@ async def test_signal_app_attachment_only_message_routes_stored_attachment(
     assert len(inbound.attachments) == 1
     assert inbound.attachments[0].origin == "signal"
     assert inbound.attachments[0].kind == "image"
-    assert inbound.attachments[0].local_path()
+    assert inbound.attachments[0].blob_ref() is not None
+    stored_att = store.get_attachment(inbound.attachments[0].attachment_id)
+    assert stored_att is not None and stored_att.local_path
     assert app._client.sent == []
 
 
@@ -447,7 +449,8 @@ async def test_signal_app_ignores_path_keys_next_to_valid_attachment_id(
     assert fake_client.serve_calls == [("att-probe", app.attachments.max_file_bytes)]
     attachments = bridge.inbound_messages[0].attachments
     assert len(attachments) == 1
-    assert Path(attachments[0].local_path()).read_bytes() == b"from-signal-cli"
+    stored_att = store.get_attachment(attachments[0].attachment_id)
+    assert stored_att is not None and Path(stored_att.local_path).read_bytes() == b"from-signal-cli"
     uploads_dir = tmp_path / "instance" / "state" / "uploads"
     for uploaded in uploads_dir.rglob("*"):
         if uploaded.is_file():
@@ -519,7 +522,10 @@ async def test_signal_app_saves_each_attachment_before_fetching_the_next(
     # is fetched.
     assert events == ["fetch:att-1", "stage:one.txt", "fetch:att-2", "stage:two.txt"]
     attachments = bridge.inbound_messages[0].attachments
-    assert [Path(a.local_path()).read_bytes() for a in attachments] == [
+    assert [
+        Path(store.delivery_repository.get_attachment(a.attachment_id).local_path).read_bytes()
+        for a in attachments
+    ] == [
         b"first-payload",
         b"second-payload",
     ]
@@ -637,8 +643,8 @@ async def test_signal_app_accepts_id_and_base64_attachments(tmp_path) -> None:
     assert fake_client.serve_calls == [("att-id", 64)]
     attachments = bridge.inbound_messages[0].attachments
     assert len(attachments) == 2
-    assert Path(attachments[0].local_path()).read_bytes() == b"id-payload"
-    assert Path(attachments[1].local_path()).read_bytes() == b"inline-payload"
+    assert Path(store.get_attachment(attachments[0].attachment_id).local_path).read_bytes() == b"id-payload"
+    assert Path(store.get_attachment(attachments[1].attachment_id).local_path).read_bytes() == b"inline-payload"
 
 
 @pytest.mark.asyncio

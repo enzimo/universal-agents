@@ -20,6 +20,7 @@ from default_values import (
     MAX_QUEUE_PARTITIONS,
     MIB,
     MIN_QUEUE_BYTES,
+    QUEUE_MESSAGE_STORAGE_OVERHEAD_BYTES,
     QUEUE_SENDERS_AT_CAP,
     TRANSPORT_DEFAULTS,
 )
@@ -124,11 +125,16 @@ def test_every_refused_value_names_the_setting_in_each_user_of_the_rule(wrong: o
 
 def test_the_default_partition_limit_holds_the_measured_senders_at_the_default_cap_and_room_for_more() -> None:
     queues = QueueSettings()
+    per_message = MAX_QUEUE_MESSAGE_BYTES + QUEUE_MESSAGE_STORAGE_OVERHEAD_BYTES
 
-    assert least_partition_bytes(queues.max_messages_per_subject) == (QUEUE_SENDERS_AT_CAP + 1) * 8 * 263_168 == 10_526_720
+    assert QUEUE_MESSAGE_STORAGE_OVERHEAD_BYTES == 128
+    assert least_partition_bytes(queues.max_messages_per_subject) == (QUEUE_SENDERS_AT_CAP + 1) * 8 * per_message == 10_531_840
     assert queues.max_bytes.partition >= least_partition_bytes(queues.max_messages_per_subject)
     assert most_per_subject_cap(queues.max_bytes.partition) == 12
-    assert QueueSettings.model_validate({"max_bytes": {"partition": 10_526_720}}).max_bytes.partition == 10_526_720
+    assert QueueSettings.model_validate({"max_bytes": {"partition": 10_531_840}}).max_bytes.partition == 10_531_840
+    # EA-1: The old payload-only floor (without the 128-byte per-message storage overhead) is now refused.
+    with pytest.raises(ValidationError, match="10,531,840"):
+        QueueSettings.model_validate({"max_bytes": {"partition": 10_526_720}})
 
 
 def test_a_partition_limit_lowered_alone_below_what_the_cap_needs_is_refused_naming_both_settings() -> None:
@@ -138,7 +144,7 @@ def test_a_partition_limit_lowered_alone_below_what_the_cap_needs_is_refused_nam
         QueueSettings.model_validate({"max_bytes": {"partition": 2 * MIB}})
     message = str(refused.value)
     assert f"{PARTITION_LIMIT} (2,097,152 bytes) is too small for {CAP} (8)" in message
-    assert f"Raise {PARTITION_LIMIT} to 10,526,720 or more, or lower {CAP} to 1 or less." in message
+    assert f"Raise {PARTITION_LIMIT} to 10,531,840 or more, or lower {CAP} to 1 or less." in message
     assert QueueSettings.model_validate({"max_bytes": {"partition": 2 * MIB}, "max_messages_per_subject": 1})
 
 
@@ -150,7 +156,7 @@ def test_a_cap_raised_alone_past_what_the_partition_limit_holds_is_refused() -> 
 def test_a_partition_limit_too_small_for_any_cap_only_says_to_raise_it() -> None:
     with pytest.raises(ValidationError) as refused:
         QueueSettings.model_validate({"max_bytes": {"partition": MIN_QUEUE_BYTES}, "max_messages_per_subject": 1})
-    assert f"Raise {PARTITION_LIMIT} to 1,315,840 or more." in str(refused.value)
+    assert f"Raise {PARTITION_LIMIT} to 1,316,480 or more." in str(refused.value)
     assert "or lower" not in str(refused.value)
 
 
@@ -204,7 +210,9 @@ def test_both_settings_comments_state_the_relation_the_check_enforces() -> None:
     least_at_default = f"{least_partition_bytes(QueueSettings().max_messages_per_subject):,}"
     for path in (PARTITION_LIMIT, CAP):
         for text in (_INSTANCE_CONFIG_COMMENTS[path], example[path]):
-            assert f"{QUEUE_SENDERS_AT_CAP + 1} x" in text and f"{MAX_QUEUE_MESSAGE_BYTES:,} bytes" in text
+            assert f"{QUEUE_SENDERS_AT_CAP + 1} x" in text
+            assert f"{MAX_QUEUE_MESSAGE_BYTES:,} bytes" in text
+            assert f"{QUEUE_MESSAGE_STORAGE_OVERHEAD_BYTES} bytes" in text
     for text in (_INSTANCE_CONFIG_COMMENTS[PARTITION_LIMIT], example[PARTITION_LIMIT]):
         assert f"({least_at_default} at a cap of 8)" in text
 

@@ -437,3 +437,32 @@ def test_a_lowered_cap_that_would_drop_queued_messages_refuses_the_start_and_dro
         assert (info.state.messages, info.config.max_msgs_per_subject) == (6, 8)
 
     run(tmp_path, scenario, partitions=count)
+
+
+def test_ea1_exact_partition_floor_holds_five_full_senders_of_max_size_messages(tmp_path):
+    """EA-1: at ``least_partition_bytes(cap)`` (including 128-byte per-message storage overhead),
+    five senders each publishing ``cap`` full-size messages fit on nats-server 2.15.3 without 10077."""
+
+    from runtime_settings.transport import least_partition_bytes
+
+    cap = 8
+    floor = least_partition_bytes(cap)
+    limits = queue_limits(partition=floor, cap=cap)
+    agent = "researcher-1"
+    senders = ("gateway-1", "lead-host-1", "team-services-1", "scheduler-1", "worker-host-1")
+
+    async def scenario(nc: Any) -> None:
+        js = nc.jetstream()
+        await topology(nc, limits, partitions=1).ensure([TEAM])
+        payload = b"x" * FULL_MESSAGE
+        stored_count = 0
+        for sender in senders:
+            for _ in range(cap):
+                await js.publish(f"ua.v1.{TEAM}.{sender}.work.agent.{agent}", payload)
+                stored_count += 1
+        assert stored_count == len(senders) * cap == 40
+        info = await js.stream_info(f"UA1_PART_{TEAM}~0")
+        assert info.state.messages == 40
+        assert info.state.bytes <= floor
+
+    run(tmp_path, scenario, partitions=1)

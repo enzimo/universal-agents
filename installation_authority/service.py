@@ -129,7 +129,12 @@ from custom_transport.protocol1.nkeys import public_key_bytes
 from custom_transport.protocol1.state_records import StateRecords, require_record_key
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from default_values import TRANSPORT_DEFAULTS
-from installation_authority.expected_hosts import ExpectedHost, read_expected_hosts
+from installation_authority.expected_hosts import (
+    ExpectedHost,
+    edge_conflict_for_host,
+    read_expected_hosts,
+    validate_expected_host_edges,
+)
 from installation_authority.ledger import ISSUED_FILENAME, IssueLedger
 from installation_authority.placements import PlacedConsumers, ReleasedPartitionWatcher
 from installation_authority.queues import QueueTopology
@@ -185,6 +190,10 @@ class PartitionCountMismatch(AuthorityStartRefused):
 
 class PartitionMappingRefused(AuthorityStartRefused):
     """The NATS server does not map agents' addresses at the installation's partition count."""
+
+
+class EdgeConfigurationError(AuthorityStartRefused):
+    """Expected-hosts gateway edge configuration is missing, invalid, or overlaps another host."""
 
 
 class AuthorityDisconnected(RuntimeError):
@@ -356,20 +365,22 @@ class InstallationAuthority:
         """
 
         bundle = self._bundle_with_own_count()
+        expected_hosts = read_expected_hosts(self.layout.trust_expected_hosts_path)
+        teams = sorted(set(teams))
+        edges_by_team = self._validated_edges_by_team(expected_hosts, teams=teams)
         try:
             await check_partition_mapping(nc, sender=AUTHORITY_RUNTIME, count=self.partitions)
         except PartitionMappingError as error:
             raise PartitionMappingRefused(str(error)) from error
         self._nc = nc
         self._js = nc.jetstream()
-        teams = sorted(set(teams))
         self._teams = tuple(teams)
         self._started = True
-        await self.ensure_topology(teams)
+        await self.ensure_topology(teams, edges_by_team=edges_by_team)
         self._ledger = IssueLedger.open(self.layout.host_trust_dir(AUTHORITY_RUNTIME), self.installation,
                                         logger=self.logger)
         now = self.clock()
-        self._sync_expected_bootstrap_keys(read_expected_hosts(self.layout.trust_expected_hosts_path), now)
+        self._sync_expected_bootstrap_keys(expected_hosts, now)
         trust = self._trust = PersistentTrustStore.open(bundle, self.layout.host_trust_dir(AUTHORITY_RUNTIME), now)
         trust.store.contract_sha256 = self.contract_sha256
         revocations = await self._sign_revocations(now)
@@ -413,8 +424,42 @@ class InstallationAuthority:
                 "before it starts the authority; restart the instance so both use the saved setting.")
         return bundle
 
-    async def ensure_topology(self, teams: Iterable[str]) -> None:
-        """Create what the contract's topology owner owns: every team's streams, the buckets and the team consumers.
+    def _validated_edges_by_team(
+        self,
+        expected_hosts: Mapping[str, ExpectedHost],
+        *,
+        teams: Iterable[str],
+    ) -> dict[str, tuple[str, ...]]:
+        """Validate all gateway edges in ``expected-hosts.json`` before changing anything on NATS (C06)."""
+
+        try:
+            return validate_expected_host_edges(expected_hosts, teams=teams)
+        except ValueError as error:
+            self.logger.error(
+                "Installation authority start refused due to invalid gateway edge configuration. "
+                "event=installation_authority_invalid_gateway_edges installation=%s error=%s",
+                self.installation,
+                error,
+            )
+            raise EdgeConfigurationError(f"{error} Nothing was changed.") from error
+
+    async def _ensure_gateway_edges(self, expected: Optional[ExpectedHost], teams: Iterable[str]) -> None:
+        """Ensure declared edge consumers exist for ``expected`` when it joins or renews (decision 102, C06)."""
+
+        if self._topology is None or expected is None or not expected.edges:
+            return
+        for team in sorted(set(teams)):
+            edges = expected.edges.get(team)
+            if edges:
+                await self._topology.ensure_edge_consumers(team, edges)
+
+    async def ensure_topology(
+        self,
+        teams: Iterable[str],
+        *,
+        edges_by_team: Optional[Mapping[str, Iterable[str]]] = None,
+    ) -> None:
+        """Create what the contract's topology owner owns: every team's streams, the buckets, team consumers and declared edge consumers.
 
         One plan for all of them (``queues.QueueTopology``): its checks refuse a start before
         anything changes, and a stream whose settings already match is not sent to NATS.
@@ -422,18 +467,28 @@ class InstallationAuthority:
 
         self._topology = QueueTopology(self._nc, self._js, transport=transport(), limits=self.queues,
                                        partitions=self.partitions, logger=self.logger)
-        await self._topology.ensure(teams)
+        await self._topology.ensure(teams, edges_by_team=edges_by_team)
 
-    async def follow_placements(self, stop: asyncio.Event) -> None:
+    async def follow_placements(
+        self,
+        stop: asyncio.Event,
+        *,
+        unplaced_grace_seconds: Optional[float] = None,
+    ) -> None:
         """Keep each placed agent's inbox and control consumers in step with its team's placements,
         and watch ``host_lost`` released partition ownership records to revoke cut-off hosts' NATS keys (C01)."""
 
         assert self._topology is not None and self._trust is not None and self.live is not None, "start() first"
         trust, live = self._trust, self.live
         records = StateRecords(self._js, lambda: live.identity, trust)
+        placement_kwargs: dict[str, Any] = {}
+        if unplaced_grace_seconds is not None:
+            placement_kwargs["unplaced_grace_seconds"] = unplaced_grace_seconds
         self.placements = PlacedConsumers(
             records, self._topology, teams=self._teams, logger=self.logger,
-            verify=lambda raw: trust.store.verify(raw, record=PLACEMENT, now=self.clock()))
+            verify=lambda raw: trust.store.verify(raw, record=PLACEMENT, now=self.clock()),
+            **placement_kwargs,
+        )
         release_watcher = ReleasedPartitionWatcher(
             records,
             verify=lambda raw: trust.store.verify(raw, record=PARTITION_OWNER, now=self.clock()),
@@ -1803,13 +1858,28 @@ class InstallationAuthority:
                 )
             stored = await self._latest_certificate(runtime, now)
             allowed = self._allowed_agent_types(expected) | _held_agent_types(stored, key, now)
-            denial = _denial(expected, body, allowed, known_teams=self._known_teams())
+            denial = _denial(
+                expected,
+                body,
+                allowed,
+                known_teams=self._known_teams(),
+                all_expected=all_expected,
+            )
             if denial is not None:
+                edge_problem = (
+                    edge_conflict_for_host(expected, all_expected, served_teams=body["teams"])
+                    if expected is not None and denial == "not_approved"
+                    else None
+                )
                 self.logger.warning("A join was refused. event=host_join_denied runtime=%s reason=%s key_id=%s "
-                                    "connection_class=%s deployment=%s", runtime, denial, key["key_id"],
-                                    body["connection_class"], body["deployment"])
-                return {"outcome": "denied", "reason": denial,
-                        "message": "This installation takes only the hosts its launcher starts, as the launcher lists them."}
+                                    "connection_class=%s deployment=%s detail=%s", runtime, denial, key["key_id"],
+                                    body["connection_class"], body["deployment"], edge_problem or "")
+                return {
+                    "outcome": "denied",
+                    "reason": denial,
+                    "message": (edge_problem[:500] if edge_problem else None)
+                    or "This installation takes only the hosts its launcher starts, as the launcher lists them.",
+                }
 
             stored_unexpired = stored is not None and parse_timestamp(str(stored["body"]["expires_at"])) > now
             stored_nats_key: Optional[str] = None
@@ -1878,6 +1948,8 @@ class InstallationAuthority:
                         "(max_credential_bytes); assign fewer pools, teams, or routes."
                     ),
                 }
+
+            await self._ensure_gateway_edges(expected, tuple(body["teams"]))
 
             bootstrap_revoke_until: Optional[int] = None
             if bootstrap_key:
@@ -2187,6 +2259,7 @@ class InstallationAuthority:
                     body,
                     certificate,
                     expected,
+                    all_expected=all_expected,
                     retry_key=retry_key,
                     body_sha256=body_sha256,
                     give_up=give_up,
@@ -2205,6 +2278,7 @@ class InstallationAuthority:
         certificate: HostCertificate,
         expected: Optional[ExpectedHost],
         *,
+        all_expected: Optional[Mapping[str, ExpectedHost]] = None,
         retry_key: str,
         body_sha256: str,
         give_up: bool,
@@ -2248,6 +2322,7 @@ class InstallationAuthority:
                     else frozenset()
                 ),
                 known_teams=known_teams,
+                all_expected=all_expected,
             )
         if refusal is not None:
             self.logger.warning("A renewal was refused: the launcher's list or the one-team rule does not cover it. "
@@ -2343,6 +2418,9 @@ class InstallationAuthority:
                     "(max_credential_bytes); renew with fewer partitions, pools, teams, or routes."
                 ),
             }
+
+        if not give_up:
+            await self._ensure_gateway_edges(expected, tuple(sorted(certificate.teams)))
 
         request = CertificateRequest(runtime=certificate.runtime, teams=tuple(sorted(certificate.teams)),
                                      roles=tuple(sorted(certificate.roles)), agent_types=agent_types,
@@ -2582,6 +2660,7 @@ def _denial(
     agent_types: frozenset[str],
     *,
     known_teams: Optional[frozenset[str]] = None,
+    all_expected: Optional[Mapping[str, ExpectedHost]] = None,
 ) -> Optional[str]:
     """Why a join is refused, as the reply's reason, or ``None`` when the launcher listed exactly this host.
 
@@ -2613,6 +2692,8 @@ def _denial(
     # here the launcher's list does, and the deployment it starts the host in.
     if (body["connection_class"], body["deployment"]) != (expected.connection_class, expected.deployment):
         return "not_approved"
+    if edge_conflict_for_host(expected, all_expected or {expected.runtime: expected}, served_teams=asked_teams) is not None:
+        return "not_approved"
     return None
 
 
@@ -2623,6 +2704,7 @@ def _renewal_refusal(
     agent_types: frozenset[str],
     *,
     known_teams: Optional[frozenset[str]] = None,
+    all_expected: Optional[Mapping[str, ExpectedHost]] = None,
 ) -> Optional[str]:
     """Why the launcher's list no longer covers a renewal, as the reply's message; ``None`` when it does.
 
@@ -2647,6 +2729,13 @@ def _renewal_refusal(
             and certificate.agent_types <= agent_types and certificate.session_limit <= expected.session_limit
             and certificate.connection_class == expected.connection_class):
         return "The launcher now lists fewer grants than this certificate holds; the host must join again."
+    edge_problem = edge_conflict_for_host(
+        expected,
+        all_expected or {expected.runtime: expected},
+        served_teams=certificate.teams,
+    )
+    if edge_problem is not None:
+        return edge_problem[:500]
     return None
 
 

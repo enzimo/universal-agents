@@ -30,6 +30,7 @@ from custom_tools.task_uploads import (
     tool_result,
 )
 from custom_tools.workspace_scope import current_workspace_scope
+from custom_transport.protocol1.blob_errors import BlobError
 from runtime_settings.instance_layout import PERSON_UPLOADS_DIRNAME
 
 
@@ -70,7 +71,7 @@ def _path_summary(path: Path, size_bytes: Optional[int] = None) -> Dict[str, Any
         "kind": _kind_for_content_type(content_type),
         "size_bytes": size_bytes,
         "sha256": None,
-        "storage_refs": [{"storage_type": "local", "path": str(path)}],
+        "path": str(path),
     }
 
 
@@ -217,14 +218,14 @@ def inspect_user_attachment(
     if copy_to_workspace and source.upload is not None:
         try:
             copied = _copy_into_task_folder(source.upload)
-        except (OSError, file_access.PathPolicyError) as exc:
+        except (OSError, file_access.PathPolicyError, BlobError) as exc:
             return _read_failed(source, exc)
         payload["workspace_path"] = str(copied)
         # Inspect the copy: the same bytes, still readable if the upload is deleted meanwhile.
         source = replace(source, copy=copied)
     try:
         payload["inspection"] = _inspection(source, content_type, max_chars=requested_chars, max_lines=requested_lines)
-    except (OSError, file_access.PathPolicyError) as exc:
+    except (OSError, file_access.PathPolicyError, BlobError) as exc:
         return _read_failed(source, exc)
     return tool_result("success", payload)
 
@@ -278,7 +279,7 @@ def _source(attachment_id: str, path: str) -> _Source | Dict[str, Any]:
     return _Source(location.path, entry.st_size)
 
 
-def _read_failed(source: _Source, exc: OSError) -> Dict[str, Any]:
+def _read_failed(source: _Source, exc: Exception) -> Dict[str, Any]:
     """The result when the file could not be read or copied; an upload's error never shows where it is stored.
 
     Once the upload was copied, an error comes from reading the copy in the

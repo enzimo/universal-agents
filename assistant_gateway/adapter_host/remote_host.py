@@ -85,6 +85,7 @@ class RemoteChannelBridge:
         plugin_id: str,
         adapter_instance_id: str,
         inbound_files_dir: Path,
+        staged_local_paths: dict[str, Path] | None = None,
     ) -> None:
         self._runtime_supplier = runtime_supplier
         self._plugin_id = plugin_id
@@ -92,6 +93,23 @@ class RemoteChannelBridge:
         # Where the plugin's own attachment store saves each file a person
         # sends (``runtime.attachments``), before this bridge uploads it.
         self._inbound_files_dir = Path(os.path.realpath(inbound_files_dir))
+        self._staged_local_paths: dict[str, Path] = (
+            staged_local_paths if staged_local_paths is not None else {}
+        )
+
+    def _resolve_local_path(self, attachment: UserTaskAttachment) -> Path | None:
+        staged = self._staged_local_paths.get(attachment.attachment_id)
+        if staged is not None:
+            return staged
+        if not self._inbound_files_dir.is_dir():
+            return None
+        for session_dir in self._inbound_files_dir.iterdir():
+            if not session_dir.is_dir():
+                continue
+            for candidate in session_dir.iterdir():
+                if candidate.stem == attachment.attachment_id and candidate.is_file():
+                    return candidate
+        return None
 
     async def handle_inbound(
         self, inbound: ChannelInboundMessage
@@ -114,10 +132,11 @@ class RemoteChannelBridge:
         never a file the channel itself keeps elsewhere, such as signal-cli's.
         """
 
-        local_path = attachment.local_path()
-        if not local_path:
+        path = self._staged_local_paths.pop(attachment.attachment_id, None) or self._resolve_local_path(
+            attachment
+        )
+        if path is None:
             return
-        path = Path(local_path)
         if (
             Path(os.path.realpath(path.parent)).parent != self._inbound_files_dir
             or path.stem != attachment.attachment_id
@@ -138,12 +157,12 @@ class RemoteChannelBridge:
         runtime = self._runtime_supplier()
         attachments = []
         for attachment in inbound.attachments:
-            local_path = attachment.local_path()
-            if not local_path:
+            path = self._resolve_local_path(attachment)
+            if path is None:
                 raise ValueError(
                     "Hosted adapter attachments require a host-local validated file."
                 )
-            payload = Path(local_path).read_bytes()
+            payload = path.read_bytes()
             attachments.append(
                 await runtime.upload_attachment(
                     plugin_id=self._plugin_id,
@@ -282,8 +301,9 @@ class RemoteGatewayApplication:
         conversation_id: str | None,
         correlation_id: str | None = None,
         expires_at: str | None = None,
+        local_path: str | None = None,
     ) -> None:
-        del attachment, session_key, conversation_id, correlation_id, expires_at
+        del attachment, session_key, conversation_id, correlation_id, expires_at, local_path
         # RemoteChannelBridge uploads and registers opaque references at admission.
         return None
 
@@ -458,11 +478,13 @@ def build_python_adapter_host_runtime(
             channel_name=descriptor.channel_name,
             default_session_key=config.user.default_session_key,
         )
+        staged_local_paths: dict[str, Path] = {}
         bridge = RemoteChannelBridge(
             runtime_supplier,
             plugin_id=descriptor.plugin_id,
             adapter_instance_id=adapter_instance_id,
             inbound_files_dir=local_attachment_dir,
+            staged_local_paths=staged_local_paths,
         )
         runtime_context = InteractiveAppRuntimeContext(
             request_timeout_seconds=config.manager.request_timeout_seconds,
@@ -477,6 +499,7 @@ def build_python_adapter_host_runtime(
                 ),
                 application,
                 register_with_application=False,
+                staged_local_paths=staged_local_paths,
             ),
             outgoing_attachments=outgoing_attachments,
         )

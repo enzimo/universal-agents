@@ -53,13 +53,15 @@ def lead_agent(
     manager.set_owner_identity("agent-TeamArchitect", "TeamArchitect", TEAM, "TeamArchitect")
     meta = MessageMeta(conversation_id="conv-1", msg_correlation_id="corr-1")
     meta.gateway_context = GatewayContext(
-        task_context=signed_context(person), session_key="s-1", canonical_user_id=person.person_id
+        task_context=signed_context(person), delivery_ref="dr_" + "S" * 43, canonical_user_id=person.person_id
     )
     manager.add_task(
         Task(task_id=task_id, task_type=MessageMetaType.REQUEST), MessageHeader(from_agent_id=GATEWAY_ROUTE), meta,
         owner_person_id=None,
     )
-    return SimpleNamespace(
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
+    agent = SimpleNamespace(
         id="agent-TeamArchitect",
         name="TeamArchitect",
         named_agent_type="TeamArchitect",
@@ -87,6 +89,8 @@ def lead_agent(
         _logger=SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
     )
+    agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
+    return agent
 
 
 def broker_states(monkeypatch: pytest.MonkeyPatch, states: dict[str, dict[str, Any]]) -> None:

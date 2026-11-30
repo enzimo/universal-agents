@@ -71,7 +71,7 @@ async def test_signed_pause_holds_direct_work_until_signed_resume(
                                  problem_statement="Reply when resumed."),
                 msg_header=MessageHeader(from_agent_id="test_user", to_routing_path=worker.id,
                                          response_routing_key=responses.name),
-                msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER, is_response_requested=True,
+                msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, is_response_requested=True,
                                      msg_correlation_id="paused_request"),
             ))
             # Wait across a real broker fetch interval and prove both ends: no model

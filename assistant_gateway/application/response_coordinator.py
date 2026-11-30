@@ -199,12 +199,15 @@ class GatewayResponseCoordinator:
             ):
                 rendered_query = render_task_query_text(content)
                 if query_handler is None:
+                    header = getattr(envelope, "msg_header", None)
                     arrival = self._questions.ask(
                         session_key=session_key,
                         correlation_id=correlation_id,
                         conversation_id=conversation_id,
                         query=content,
                         rendered_text=rendered_query,
+                        asking_agent_id=getattr(header, "from_agent_id", None),
+                        asking_agent_role=getattr(header, "asking_agent_role", None),
                     )
                     if arrival.display == QuestionDisplay.NOTHING:
                         continue  # a repeat of an ended question; keep waiting
@@ -224,6 +227,7 @@ class GatewayResponseCoordinator:
                 response_text = query_handler(content)
                 if inspect.isawaitable(response_text):
                     response_text = await response_text
+                header = getattr(envelope, "msg_header", None)
                 try:
                     await self._reply_to_task_query(
                         content,
@@ -231,6 +235,8 @@ class GatewayResponseCoordinator:
                         response_text=str(response_text),
                         session_key=session_key,
                         conversation_id=conversation_id,
+                        asking_agent_id=getattr(header, "from_agent_id", None),
+                        asking_agent_role=getattr(header, "asking_agent_role", None),
                     )
                 except GatewayAuthorityTokenUnavailable:
                     self._logger.warning(
@@ -386,13 +392,11 @@ class GatewayResponseCoordinator:
         meta = envelope.msg_meta
         correlation_id = str(getattr(meta, "msg_correlation_id", None) or "").strip()
         conversation_id = getattr(meta, "conversation_id", None)
-        gateway_context = getattr(meta, "gateway_context", None)
         request_record = (
             self._request_service.get(correlation_id) if correlation_id else None
         )
         session_key = str(
-            (getattr(gateway_context, "session_key", None) if gateway_context else None)
-            or (request_record.session_key if request_record is not None else None)
+            (request_record.session_key if request_record is not None else None)
             or ""
         ).strip()
         if not session_key and conversation_id:

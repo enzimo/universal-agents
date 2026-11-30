@@ -386,9 +386,9 @@ def _request_envelope(task_id: str, target_id: str, reply_queue: str) -> Message
             from_agent_name="person",
             msg_correlation_id=f"corr_{task_id}",
             conversation_id="conv_power_loss",
-            requester_type=RequesterType.USER_REQUESTER,
+            requester_type=RequesterType.AGENT_REQUESTER,
             is_response_requested=True,
-            gateway_context=GatewayContext(canonical_user_id="owner", session_key="session_power_loss"),
+            gateway_context=GatewayContext(canonical_user_id="owner", delivery_ref="dr_" + "W" * 43),
         ),
     )
 
@@ -425,7 +425,7 @@ async def _run_power_loss_scenario(
     first_agent_id = new_id("worker_first")
     second_agent_id = new_id("worker_second") if different_instance_id else first_agent_id
     task_id = new_id("task_pl")
-    reply_route = f"{team_id}_gateway_pl_reply_{new_id('r')}"
+    reply_route = f"{team_id}_agent_pl_reply_{new_id('r')}"
     db_path = tmp_path / "runtime.db"
     workspace = tmp_path / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)

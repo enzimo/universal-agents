@@ -1483,3 +1483,55 @@ def test_f8_sec4_build_dlq_notice_reads_only_known_at_from_frame_refused() -> No
         release="0.10.0",
     )
     assert "pointer" not in body2
+
+
+def test_f9_raw_copy_names_person_matches_delivery_ref_and_probe_p1() -> None:
+    """F9 / SEC-1 / probe P1: task.result, task.question, person.notify and truncated copies match by delivery_ref."""
+
+    alice_dr = "dr_" + "A" * 43
+    bob_dr = "dr_" + "B" * 43
+
+    # Exact SEC-1 probe_privacy.py P1 scenario: task.result with delivery_ref only, no authority token.
+    p1_task_result = json.dumps(
+        {
+            "protocol": "ua/1",
+            "kind": "task.result",
+            "message_id": "m1",
+            "issuer": {"installation": "i", "team": "t1", "runtime": "lead-1"},
+            "audience": {"installation": "i", "team": "t1", "target": "edge", "id": "gw"},
+            "body": {
+                "task_id": "task-1",
+                "delivery_ref": alice_dr,
+                "sequence": 1,
+                "outcome": "done",
+                "summary": "Personal summary text.",
+            },
+        }
+    ).encode()
+    assert raw_copy_names_person(p1_task_result, person_ref="pref_alice", person_id="alice") is False
+    assert raw_copy_names_person(
+        p1_task_result, person_ref="pref_alice", person_id="alice", delivery_refs=(alice_dr,)
+    ) is True
+    assert raw_copy_names_person(
+        p1_task_result, person_ref="pref_bob", person_id="bob", delivery_refs=(bob_dr,)
+    ) is False
+
+    # task.question (body.delivery_ref), person.notify (body.recipient.delivery_ref),
+    # task.request (body.work.delivery_ref), access.review (body.state.decider.delivery_ref),
+    # and legacy gateway_context.delivery_ref.
+    cases = [
+        {"protocol": "1.0-pre", "kind": "task.question", "body": {"delivery_ref": alice_dr, "text": "Which account?"}},
+        {"protocol": "1.0-pre", "kind": "person.notify", "body": {"recipient": {"type": "person", "delivery_ref": alice_dr}, "text": "Done"}},
+        {"protocol": "1.0-pre", "kind": "task.request", "body": {"work": {"delivery_ref": alice_dr}}},
+        {"protocol": "1.0-pre", "kind": "access.review", "body": {"state": {"decider": {"delivery_ref": alice_dr}}}},
+        {"msg_meta": {"gateway_context": {"delivery_ref": alice_dr}}, "msg_content": {"message_class": "Task"}},
+    ]
+    for payload in cases:
+        raw = json.dumps(payload).encode("utf-8")
+        assert raw_copy_names_person(raw, delivery_refs=(alice_dr,)) is True
+        assert raw_copy_names_person(raw, delivery_refs=(bob_dr,)) is False
+
+    # Unparsable/truncated copy containing opaque dr_ token matches by substring.
+    truncated = f'{{"kind":"task.result","body":{{"delivery_ref":"{alice_dr}","summary":"cut'.encode("utf-8")
+    assert raw_copy_names_person(truncated, delivery_refs=(alice_dr,)) is True
+    assert raw_copy_names_person(truncated, delivery_refs=(bob_dr,)) is False

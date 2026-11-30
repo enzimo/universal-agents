@@ -142,7 +142,7 @@ async def test_any_command_whose_send_is_refused_while_reconnecting_gets_the_not
 
 
 class _RefusingLead:
-    """The team route's durable publish, refused the way the adapter refuses it during a long outage."""
+    """The team route's protocol 1 receipt send, refused while the message server is reconnecting."""
 
     settings = SimpleNamespace(team_id="team_test")
     manager_id = None
@@ -150,8 +150,8 @@ class _RefusingLead:
     def __init__(self) -> None:
         self.attempts = 0
 
-    async def publish_durable(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
-        del envelope, routing_key
+    async def send_delivery_receipt(self, dispatch: object) -> None:
+        del dispatch
         self.attempts += 1
         raise GatewayMessageServerReconnecting()
 
@@ -200,6 +200,7 @@ async def test_deferred_messages_released_while_reconnecting_are_delivered_once_
         manager=lead,  # type: ignore[arg-type]
         event_output=output,
         clock=_Clock(),
+        protocol1_work=lead,  # type: ignore[arg-type]
     )
 
     with caplog.at_level(logging.WARNING):
@@ -241,18 +242,20 @@ async def test_deferred_delivery_marks_all_items_before_receipts_and_skips_wait_
         manager_id = None
         connected = True
 
-        async def publish_durable(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
-            del envelope, routing_key
+        async def send_delivery_receipt(self, dispatch: object) -> None:
+            del dispatch
             due_at_first_receipt.append(len(repository.get_due_deliveries()))
             raise asyncio.CancelledError
 
+    cancelling_lead = _CancellingReceiptLead()
     application = GatewayDeferredDeliveryApplication(
         settings=GatewayDeferredDeliverySettings(instance_name="test", response_route="route"),
         delivery=GatewayDeliveryService(repository=repository, unit_of_work_factory=repository),
         sessions=repository,
-        manager=_CancellingReceiptLead(),  # type: ignore[arg-type]
+        manager=cancelling_lead,  # type: ignore[arg-type]
         event_output=_Output(),
         clock=_Clock(),
+        protocol1_work=cancelling_lead,  # type: ignore[arg-type]
     )
 
     with pytest.raises(asyncio.CancelledError):
@@ -262,7 +265,7 @@ async def test_deferred_delivery_marks_all_items_before_receipts_and_skips_wait_
     assert due_at_first_receipt == [0]
     assert repository.get_due_deliveries() == []
 
-    # When the manager client is disconnected, receipts are dropped immediately without calling publish_durable.
+    # When the manager client is disconnected, receipts are dropped immediately without sending.
     for text in ("four", "five"):
         repository.add_deferred_delivery(
             session_key="session_alpha",
@@ -280,6 +283,7 @@ async def test_deferred_delivery_marks_all_items_before_receipts_and_skips_wait_
         manager=disconnected_lead,  # type: ignore[arg-type]
         event_output=_Output(),
         clock=_Clock(),
+        protocol1_work=disconnected_lead,  # type: ignore[arg-type]
     )
     caplog.clear()
     with caplog.at_level(logging.WARNING):

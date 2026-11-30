@@ -14,14 +14,19 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Iterable, Mapping, Optional
+
+from pydantic import TypeAdapter, ValidationError
 
 from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire.models import TokenId
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.nkeys import public_key_bytes
 from custom_transport.protocol1.private_files import write_private_file
 
 _VERSION = 1
+GATEWAY_ROLE = "gateway"
+_EDGE_ID: TypeAdapter[str] = TypeAdapter(TokenId)
 
 
 @dataclass(frozen=True)
@@ -114,3 +119,98 @@ def write_expected_hosts(path: Path, hosts: Mapping[str, ExpectedHost]) -> None:
         serialized[host.runtime] = entry
     document = {"version": _VERSION, "hosts": serialized}
     write_private_file(path, (json.dumps(document, indent=2, sort_keys=True) + "\n").encode())
+
+
+def _invalid_edge_id(edges: Mapping[str, tuple[str, ...]]) -> Optional[tuple[str, str]]:
+    for team, edge_ids in sorted(edges.items()):
+        for edge in edge_ids:
+            try:
+                _EDGE_ID.validate_python(edge)
+            except ValidationError:
+                return team, edge
+    return None
+
+
+def _missing_gateway_edge_teams(host: ExpectedHost, teams: Iterable[str]) -> list[str]:
+    return [team for team in sorted(set(teams)) if not host.edges.get(team)]
+
+
+def _overlapping_edge_conflict(
+    expected: ExpectedHost,
+    all_hosts: Mapping[str, ExpectedHost],
+) -> Optional[str]:
+    for other_runtime, other in sorted(all_hosts.items()):
+        if other_runtime == expected.runtime or not other.edges:
+            continue
+        for team, edge_ids in sorted(expected.edges.items()):
+            overlap = sorted(set(edge_ids) & set(other.edges.get(team, ())))
+            if overlap:
+                return (
+                    f"Gateway host {expected.runtime!r} and host {other_runtime!r} both claim edge(s) "
+                    f"{', '.join(overlap)} for team {team!r}; each (team, edge) belongs to one host."
+                )
+    return None
+
+
+def edge_conflict_for_host(
+    expected: ExpectedHost,
+    all_hosts: Mapping[str, ExpectedHost],
+    *,
+    served_teams: Optional[Iterable[str]] = None,
+) -> Optional[str]:
+    """Why ``expected``'s declared gateway edges cannot be granted against ``all_hosts``, or ``None`` when valid.
+
+    Enforces (decision 102, C06):
+    1. Every team in ``expected.edges`` must be among ``expected.teams``.
+    2. Every declared edge id must be a valid protocol 1 ``TokenId``.
+    3. Every ``gateway``-role host must explicitly list at least one edge id for every served team
+       (no silent default, so topology consumer creation and JWT permission expansion never diverge).
+    4. No two hosts in ``expected-hosts.json`` may claim the same ``(team, edge)``.
+    """
+
+    if expected.edges and not set(expected.edges) <= expected.teams:
+        outside = sorted(set(expected.edges) - expected.teams)
+        return (
+            f"Gateway host {expected.runtime!r} lists edges for team(s) it is not allowed to serve "
+            f"({', '.join(outside)})."
+        )
+    bad = _invalid_edge_id(expected.edges)
+    if bad is not None:
+        return f"Gateway host {expected.runtime!r} lists an invalid edge id {bad[1]!r} for team {bad[0]!r}."
+    if GATEWAY_ROLE in expected.roles:
+        teams_to_check = expected.teams if served_teams is None else set(served_teams)
+        missing = _missing_gateway_edge_teams(expected, teams_to_check)
+        if missing:
+            return (
+                f"Gateway host {expected.runtime!r} has no configured edges in expected-hosts.json for team(s) "
+                f"{', '.join(missing)}. List explicit per-team edges for every gateway host in expected-hosts.json "
+                "(the bundled launcher writes them on each start)."
+            )
+    return _overlapping_edge_conflict(expected, all_hosts)
+
+
+def validate_expected_host_edges(
+    hosts: Mapping[str, ExpectedHost],
+    *,
+    teams: Optional[Iterable[str]] = None,
+) -> dict[str, tuple[str, ...]]:
+    """Validate every host's gateway edges in ``expected-hosts.json`` and return ``{team: (edge, ...)}``.
+
+    Raises ``ValueError`` with a plain-language message if any gateway host has missing edges for a
+    served team, lists edges for an unserved team, uses an invalid edge id, or overlaps another host's
+    ``(team, edge)``. When ``teams`` is given, the returned mapping includes only those teams.
+    """
+
+    allowed_teams = None if teams is None else set(teams)
+    edges_by_team: dict[str, set[str]] = {}
+    for runtime in sorted(hosts):
+        host = hosts[runtime]
+        problem = edge_conflict_for_host(host, hosts)
+        if problem is not None:
+            raise ValueError(problem)
+        for team, edge_ids in host.edges.items():
+            if allowed_teams is not None and team not in allowed_teams:
+                continue
+            if edge_ids:
+                edges_by_team.setdefault(team, set()).update(edge_ids)
+    return {team: tuple(sorted(edge_ids)) for team, edge_ids in sorted(edges_by_team.items())}

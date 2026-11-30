@@ -4075,12 +4075,14 @@ async def test_internal_website_web_chat_multipart_upload_sends_task_attachments
     assert len(sent["attachments"]) == 1
     assert sent_attachment.filename == "notes.txt"
     assert sent_attachment.kind == "document"
-    assert sent_attachment.local_path()
-    # Chat uploads are kept in the instance's state/uploads folder, outside
+    assert not hasattr(sent_attachment, "local_path")
+    assert sent_attachment.blob_ref() is not None
+    # Chat uploads are kept in the instance's state/uploads folder on the gateway, outside
     # every folder agents can open directly.
-    assert config.layout.uploads_dir in Path(sent_attachment.local_path()).parents
-    assert Path(sent_attachment.local_path()).read_bytes() == b"hello attachment"
-    assert store.get_attachment(sent_attachment.attachment_id) is not None
+    stored_record = store.get_attachment(sent_attachment.attachment_id)
+    assert stored_record is not None
+    assert config.layout.uploads_dir in Path(stored_record.local_path).parents
+    assert Path(stored_record.local_path).read_bytes() == b"hello attachment"
     assert attachment_response.status == 200
     assert attachment_bytes == b"hello attachment"
     assert unauthenticated_response.status == 401

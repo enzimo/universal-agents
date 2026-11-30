@@ -87,6 +87,10 @@ class MessageHeader(BaseModel):
         default=None,
         description="Optional logical idempotency key for at-least-once delivery handling.",
     )
+    stored_at: Optional[datetime] = Field(
+        default=None,
+        description="Optional transport-verified storage timestamp preserved across deferred queuing (decision 52).",
+    )
 
     model_config = ConfigDict(extra="allow")
 
@@ -232,13 +236,8 @@ PERSON_GATEWAY_FIELDS = (
     "task_context",
     "schedule_run",
     "canonical_user_id",
-    "user_id",
     "gateway_instance_name",
-    "session_key",
     "delivery_ref",
-    "channel_name",
-    "chat_id",
-    "thread_id",
 )
 
 
@@ -246,9 +245,10 @@ class GatewayContext(BaseModel):
     """
     Optional gateway-specific metadata that should survive task scheduling and replies.
 
-    This keeps channel/session/delivery information grouped under one stable
-    sub-object instead of spreading many transport-specific fields across
-    MessageMeta.
+    Chat coordinates (session key, channel, external user id, chat id, thread id) never
+    travel on ``GatewayContext`` or any agent-side record (plan 13C.6, principle 9); the
+    gateway carries only the opaque ``delivery_ref`` and ``delivery_mode`` and resolves
+    ``delivery_ref`` back to a chat from its own session records.
     """
 
     message_class: Literal["GatewayContext"] = Field(
@@ -257,33 +257,17 @@ class GatewayContext(BaseModel):
     gateway_instance_name: Optional[str] = Field(
         default=None, description="Logical gateway instance name."
     )
-    session_key: Optional[str] = Field(
-        default=None, description="Gateway session key used to group user interactions."
-    )
     delivery_ref: Optional[str] = Field(
         default=None,
         description=(
             "Opaque keyed delivery reference (dr_<hmac>) for the gateway session. "
-            "Safe to travel on protocol 1 frames such as schedules.install and resolved "
-            "back to the session only by the gateway."
+            "Safe to travel on protocol 1 frames and resolved back to the session "
+            "only by the gateway."
         ),
-    )
-    channel_name: Optional[str] = Field(
-        default=None, description="Logical channel name such as telegram or local."
-    )
-    user_id: Optional[str] = Field(
-        default=None, description="Gateway/user identifier from the channel layer."
     )
     canonical_user_id: Optional[str] = Field(
         default=None,
         description="Stable gateway-owned user identifier used for usermem ownership.",
-    )
-    chat_id: Optional[str] = Field(
-        default=None, description="Channel conversation identifier."
-    )
-    thread_id: Optional[str] = Field(
-        default=None,
-        description="Optional channel thread or topic identifier scoped within chat_id.",
     )
     delivery_mode: Optional[str] = Field(
         default=None,

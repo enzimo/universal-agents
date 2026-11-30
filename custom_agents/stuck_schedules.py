@@ -34,7 +34,7 @@ import logging
 from typing import Any
 
 from custom_agents.access_runtime import send_runtime_notice_once
-from custom_agents.instance_delivery_context import configured_owner_route
+from custom_agents.instance_delivery_context import configured_owner_route, has_delivery_ref
 from custom_agents.schedule_management import is_system_managed_schedule
 from custom_agents.schedule_repair_guidance import (
     SCHEDULE_OVERDUE_UNCLAIMED,
@@ -162,7 +162,7 @@ class StuckSchedules:
         header, meta = schedule.payload_header, schedule.payload_meta
         context = getattr(meta, "gateway_context", None)
         routing_key = getattr(header, "response_routing_key", None)
-        if context is not None and routing_key and routing_key != self.agent.id:
+        if context is not None and has_delivery_ref(context) and routing_key and routing_key != self.agent.id:
             return ChatRoute(routing_key, context)
         owner = owner_canonical_user_id_for_schedule(schedule)
         configured = (
@@ -170,7 +170,9 @@ class StuckSchedules:
             if owner
             else None
         )
-        return ChatRoute(*configured) if configured else None
+        if configured and has_delivery_ref(configured[1]):
+            return ChatRoute(*configured)
+        return None
 
     def findings(self, now: datetime) -> list[StuckFinding]:
         found: list[StuckFinding] = []

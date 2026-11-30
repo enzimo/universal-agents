@@ -46,11 +46,15 @@ def world(tmp_path, monkeypatch):
 
 
 def lead(world):
-    return SimpleNamespace(
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
+    manager = SimpleNamespace(
         id="manager", name="manager", team_id=TEAM, is_team_lead=True, instance_config_path=None,
         task_manager=world.tasks, _schedule_store=world.store, schedule_maintenance={},
         team_comms=SimpleNamespace(send_message=AsyncMock()), _logger=logging.getLogger("failure-test"),
     )
+    manager._p1_harness = attach_agent_protocol1_work(manager)
+    return manager
 
 
 def notices(world, person=ANN, roles=()):
@@ -61,8 +65,10 @@ def notices(world, person=ANN, roles=()):
 
 def report(world, manager=None):
     manager = manager or lead(world)
+    before = len(manager._p1_harness.js.person_notifies())
     asyncio.run(report_failing_scheduled_runs(manager))
-    return [call.kwargs["message"] for call in manager.team_comms.send_message.await_args_list]
+    manager.team_comms.send_message.assert_not_awaited()
+    return manager._p1_harness.js.person_notifies()[before:]
 
 
 def finish(world, task_id, state=ProgressState.FAILED):
@@ -111,10 +117,10 @@ def test_a_failed_one_time_reminder_is_reported_once_and_then_closes_without_a_m
     [message] = report(world)
     [notice] = notices(world)
     assert not notices(world, "usr_bob")
-    assert message.msg_content.reason == STUCK_NOTICE_REASON
-    assert message.msg_header.to_routing_path == "gateway.responses"
-    assert message.msg_meta.gateway_context.scheduled_job_id is None  # a notice, not the run's result
-    text = message.msg_content.text
+    assert message.body["reason"] == {"source": "code", "code": STUCK_NOTICE_REASON}
+    assert message.body["recipient"]["type"] == "person"
+    assert message.body["recipient"]["delivery_ref"].startswith("dr_")
+    text = message.body["text"]
     assert notice.title == f'Scheduled job "{NAME}" stopped before finishing' and notice.summary in text
     assert "It is not scheduled to run again." in text
     # No internal ids, but the run's, in the question the assistant reads the run's history by.
@@ -133,15 +139,15 @@ def test_a_failing_recurring_job_is_reported_once_per_problem_and_once_when_it_w
     run = start_final_run(world, interval=DAILY, count=None)
     finish(world, run.task.task_id)
     [failed] = report(world)
-    assert "you will not be told again" in failed.msg_content.text
+    assert "you will not be told again" in failed.body["text"]
 
     finish(world, another_run(world, run, "task_second_failure"))
     assert report(world) == [], "a further failure of the same problem says nothing"
 
     finish(world, another_run(world, run, "task_works"), ProgressState.COMPLETED)
     [recovered] = report(world)
-    assert recovered.msg_content.reason == RECOVERED_NOTICE_REASON
-    assert recovered.msg_content.text.startswith(f'Scheduled job "{NAME}" is working again')
+    assert recovered.body["reason"] == {"source": "code", "code": RECOVERED_NOTICE_REASON}
+    assert recovered.body["text"].startswith(f'Scheduled job "{NAME}" is working again')
     assert [notice.title for notice in notices(world)] == [
         f'Scheduled job "{NAME}" is working again', f'Scheduled job "{NAME}" stopped before finishing',
     ]
@@ -219,20 +225,26 @@ def test_a_refused_workflow_answer_is_never_quoted_in_notices(world, work):
     messages = report(world)
     sent_notices = notices(world, "usr_admin", roles=("admin",)) if work == "team" else notices(world)
     assert len(messages) == (1 if work == "person" else 0) and len(sent_notices) == 1
-    for text in [message.model_dump_json() for message in messages] + [sent_notices[0].model_dump_json()]:
+    for text in [str(message.raw) for message in messages] + [sent_notices[0].model_dump_json()]:
         assert "registrar" not in text and "unfinished steps" not in text
 
 def test_a_chat_message_that_fails_is_retried_with_the_same_key_and_no_second_inbox_notice(world, caplog):
     run = start_final_run(world, interval=DAILY, count=None)
     finish(world, run.task.task_id)
     first = lead(world)
-    first.team_comms.send_message.side_effect = RuntimeError("gateway unavailable")
+    first_notice_ids: list[str] = []
+
+    async def fail_send(**kwargs):
+        first_notice_ids.append(str(kwargs.get("notice_id") or ""))
+        raise RuntimeError("gateway unavailable")
+
+    first._protocol1_work_bridge.send_person_notify = AsyncMock(side_effect=fail_send)
     report(world, first)
     assert len(notices(world)) == 1
     assert "event=stuck_work_report_failed" in caplog.text
-    key = first.team_comms.send_message.call_args.kwargs["message"].msg_header.idempotency_key
+    [key] = first_notice_ids
     [retried] = report(world)
-    assert retried.msg_header.idempotency_key == key
+    assert retried.body["notice_id"] == key
     assert len(notices(world)) == 1
     assert report(world) == []
 
@@ -257,20 +269,20 @@ def test_a_hundred_failed_chat_deliveries_do_not_starve_a_later_notice(world):
     healthy = "task_failure_100"
     attempts = []
 
-    async def send(*args, **kwargs):
-        message = kwargs["message"]
-        attempts.append(message)
-        if healthy not in message.msg_content.text:
+    async def send(**kwargs):
+        notification = kwargs["notification"]
+        attempts.append(notification)
+        if healthy not in notification.text:
             raise RuntimeError("simulated persistent delivery failure")
 
-    manager.team_comms.send_message.side_effect = send
+    manager._protocol1_work_bridge.send_person_notify = AsyncMock(side_effect=send)
     report(world, manager)
     assert len(attempts) == 101
-    assert sum(healthy in message.msg_content.text for message in attempts) == 1
+    assert sum(healthy in message.text for message in attempts) == 1
     assert len(notices(world)) == 101
     report(world, manager)
     assert len(attempts) == 201
-    assert sum(healthy in message.msg_content.text for message in attempts) == 1
+    assert sum(healthy in message.text for message in attempts) == 1
     assert len(notices(world)) == 101
     assert len(problems(world)) == 100
 

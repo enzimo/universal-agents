@@ -21,6 +21,7 @@ from assistant_gateway.domain.identity import (
     GatewayUserTeamMembershipRecord,
     GatewayUserWebInviteRecord,
     GatewayUserWebTokenRecord,
+    PendingDepartureRefsRecord,
 )
 from assistant_gateway.domain.request_state import (
     PendingQueryAdded,
@@ -448,6 +449,7 @@ class GatewayStateStore:
         owner_canonical_user_id: Optional[str] = None,
         active_task_id: Optional[str] = None,
         run_state: Optional[str] = None,
+        original_message_id: Optional[str] = None,
     ) -> None:
         self._repository.record_request(
             correlation_id=correlation_id,
@@ -460,10 +462,14 @@ class GatewayStateStore:
             owner_canonical_user_id=owner_canonical_user_id,
             active_task_id=active_task_id,
             run_state=run_state,
+            original_message_id=original_message_id,
         )
 
     def get_request(self, correlation_id: str) -> Optional[RequestRecord]:
         return self._repository.get_request(correlation_id)
+
+    def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]:
+        return self._repository.get_request_by_task_id(active_task_id)
 
     def update_request_status(self, correlation_id: str, status: str) -> None:
         self._repository.update_request_status(correlation_id, status)
@@ -583,6 +589,8 @@ class GatewayStateStore:
         query_text: str,
         query_payload_json: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
+        asking_agent_id: Optional[str] = None,
+        asking_agent_role: Optional[str] = None,
     ) -> PendingQueryAdded:
         return self._repository.add_pending_query(
             session_key=session_key,
@@ -593,6 +601,8 @@ class GatewayStateStore:
             query_text=query_text,
             query_payload_json=query_payload_json,
             owner_canonical_user_id=owner_canonical_user_id,
+            asking_agent_id=asking_agent_id,
+            asking_agent_role=asking_agent_role,
         )
 
     def get_pending_query(self, task_query_id: str) -> Optional[PendingQueryRecord]:
@@ -644,6 +654,11 @@ class GatewayStateStore:
         self, conversation_id: str
     ) -> Optional[ScheduledTargetRecord]:
         return self._repository.get_scheduled_target_by_conversation_id(conversation_id)
+
+    def list_scheduled_targets(
+        self, *, limit: int = 10_000
+    ) -> list[ScheduledTargetRecord]:
+        return self._repository.list_scheduled_targets(limit=limit)
 
     def remove_scheduled_target(self, scheduled_job_id: str) -> bool:
         return self._repository.remove_scheduled_target(scheduled_job_id)
@@ -932,6 +947,36 @@ class GatewayStateStore:
         return self._repository.revoke_gateway_user_sign_ins(
             canonical_user_id, now_utc=now_utc
         )
+
+    def list_person_session_keys(self, canonical_user_id: str) -> tuple[str, ...]:
+        return self._repository.list_person_session_keys(canonical_user_id)
+
+    def record_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        delivery_refs: Sequence[str],
+        *,
+        actor_person_id: str,
+    ) -> tuple[str, ...]:
+        return self._repository.record_pending_departure_refs(
+            team_id, person_id, delivery_refs, actor_person_id=actor_person_id
+        )
+
+    def get_pending_departure_refs(self, team_id: str, person_id: str) -> tuple[str, ...]:
+        return self._repository.get_pending_departure_refs(team_id, person_id)
+
+    def list_pending_departure_refs(self, team_id: str) -> list[PendingDepartureRefsRecord]:
+        return self._repository.list_pending_departure_refs(team_id)
+
+    def clear_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        *,
+        deleted_refs: Optional[Sequence[str]] = None,
+    ) -> tuple[str, ...]:
+        return self._repository.clear_pending_departure_refs(team_id, person_id, deleted_refs=deleted_refs)
 
     def forget_person_records(self, canonical_user_id: str) -> GatewayPersonRecordsDeleted:
         return self._repository.forget_person_records(canonical_user_id)

@@ -82,7 +82,7 @@ from runtime_settings.projection import (
 logger = logging.getLogger(__name__)
 
 
-CONFIG_SCHEMA_VERSION = 13
+CONFIG_SCHEMA_VERSION = 14
 
 
 DIRECTLY_COMPATIBLE_CONFIG_VERSIONS = {CONFIG_SCHEMA_VERSION}
@@ -423,6 +423,17 @@ def _migrate_config_dict(
         migrated["schema_version"] = 13
         applied_steps.append("12 -> 13: transport.replicas is 1 to 5" + replicas_step(written))
         version = 13
+
+    if version == 13:
+        from runtime_settings.interactive_apps import drop_retired_ua_attachments_settings
+
+        removed_keys = drop_retired_ua_attachments_settings(migrated)
+        migrated["schema_version"] = 14
+        applied_steps.append(
+            "13 -> 14: remove retired ua_attachments object-store settings replaced by UA1_BLOBS"
+            + (f"; removed {', '.join(removed_keys)}" if removed_keys else "")
+        )
+        version = 14
 
     refuse_removed_access_settings(migrated)
     refuse_retired_presence_setting(migrated)

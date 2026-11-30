@@ -70,7 +70,6 @@
           },
           "required": [
             "type",
-            "choices",
             "allow_free_text"
           ],
           "additionalProperties": false

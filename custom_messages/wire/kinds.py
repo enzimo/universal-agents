@@ -9,7 +9,7 @@ PROTOCOL = '1.0-pre'
 # The digest of the contract these files were generated from, which a host compares with a
 # peer's while the label is a pre-release (README, "Versions"). Generated files are not
 # contract sources, so naming it here does not change it.
-CONTRACT_SHA256 = '4561a87d85601cc400b6b23c46070e4a768e93c57537545e5189c6dee9de7516'
+CONTRACT_SHA256 = '44df6229d90a2d7f7d10ff41244f0ad9bd12c4c33fe777fd4a3f42d50ce3ddaa'
 SIGNING_DOMAIN = 'universal-agents/message-frame/v1'
 STATE_SIGNING_DOMAIN = 'universal-agents/state-record/v1'
 AUTHORITY_TOKEN_DOMAIN = 'universal-agents/authority-token/v1'
@@ -3137,7 +3137,7 @@ KINDS: dict[str, KindSpec] = {
         authority='optional',
         authority_by_target={},
         authority_binding=(TokenBinding(type='root_task', at=None, senders=('gateway', 'lead_host', 'team_services', 'worker_host')),),
-        body_rules=({'unique': '/body/selected_choice_ids'}, {'any_of': ['/body/text', '/body/text_file', '/body/selected_choice_ids', '/body/decision']}),
+        body_rules=({'unique': '/body/selected_choice_ids'}, {'unique': '/body/attachments', 'by': 'attachment_id'}, {'any_of': ['/body/text', '/body/text_file', '/body/selected_choice_ids', '/body/decision', '/body/attachments']}),
         execution_slot=True,
         accepted_while_paused=False,
         priority='high',
@@ -3146,7 +3146,7 @@ KINDS: dict[str, KindSpec] = {
         ledger='question_answered',
         wakes_model='always',
         rendering='full',
-        body_shape={'properties': {'question_id': None, 'task_id': None, 'text': None, 'text_file': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'selected_choice_ids': {'items': None}, 'decision': None, 'replied_message': {'properties': {'author': None, 'author_name': None, 'text': None, 'shortened': None, 'quoted_text': None, 'sent_at': None}}, 'passed_on': {'properties': {'from': None, 'original_message_id': None}}}},
+        body_shape={'properties': {'question_id': None, 'task_id': None, 'text': None, 'text_file': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'attachments': {'items': {'properties': {'attachment_id': None, 'blob': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'kind': None, 'caption': None}}}, 'selected_choice_ids': {'items': None}, 'decision': None, 'replied_message': {'properties': {'author': None, 'author_name': None, 'text': None, 'shortened': None, 'quoted_text': None, 'sent_at': None}}, 'passed_on': {'properties': {'from': None, 'original_message_id': None}}}},
         reply_shape=None,
         verification='standard',
     ),
@@ -3349,7 +3349,7 @@ KINDS: dict[str, KindSpec] = {
         ledger='task_held',
         wakes_model='always',
         rendering='full',
-        body_shape={'properties': {'task_id': None, 'work': {'properties': {'origin': None, 'reply_to': {'one_of': 'target', 'variants': {'agent': {'properties': {'target': None, 'id': None}}, 'edge': {'properties': {'target': None, 'id': None}}}}, 'root_task_id': None, 'parent_task_id': None, 'conversation_id': None, 'follows_task_id': None, 'objective_id': None, 'time_zone': None, 'delivery_ref': None, 'delivery_mode': None, 'started_on_purpose': None, 'topology': None, 'intent': {'properties': {'version': None, 'text': None}}, 'root_request': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'deadline': {'properties': {'at': None, 'rule': None}}, 'expected_offline_until': None, 'decisions_ahead': {'items': {'properties': {'decision_id': None, 'kind': None}}}}}, 'instructions': None, 'replied_message': {'properties': {'author': None, 'author_name': None, 'text': None, 'shortened': None, 'quoted_text': None, 'sent_at': None}}, 'attachments': {'items': {'properties': {'attachment_id': None, 'blob': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'kind': None, 'caption': None}}}, 'reassignment': {'properties': {'handback_id': None, 'prior_holder': None, 'prior_disposition': None, 'interruption_count': None, 'interrupted_at': None, 'actions': {'items': {'properties': {'action_id': None, 'action_type': None, 'summary': None, 'state': None}}}, 'checkpoint': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'ledger': {'properties': {'plan': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'checkpoint': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'history_summary': None, 'delegations': {'items': {'properties': {'task_id': None, 'number': None, 'holder': None, 'state': None}}}, 'questions': {'items': {'properties': {'question_id': None, 'number': None, 'purpose': None}}}, 'assumptions': {'items': {'properties': {'assumption_id': None, 'text': None, 'affects': {'items': None}}}}, 'held_actions': {'items': {'properties': {'action_id': None, 'action_type': None, 'summary': None, 'state': None}}}, 'counters': {'properties': {'subtask': None, 'question': None, 'attachment': None, 'report': None}}}}}}}},
+        body_shape={'properties': {'task_id': None, 'work': {'properties': {'origin': None, 'reply_to': {'one_of': 'target', 'variants': {'agent': {'properties': {'target': None, 'id': None}}, 'edge': {'properties': {'target': None, 'id': None}}}}, 'root_task_id': None, 'parent_task_id': None, 'conversation_id': None, 'follows_task_id': None, 'objective_id': None, 'time_zone': None, 'delivery_ref': None, 'delivery_mode': None, 'started_on_purpose': None, 'parallel_thread': None, 'topology': None, 'intent': {'properties': {'version': None, 'text': None}}, 'root_request': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'deadline': {'properties': {'at': None, 'rule': None}}, 'expected_offline_until': None, 'decisions_ahead': {'items': {'properties': {'decision_id': None, 'kind': None}}}}}, 'instructions': None, 'replied_message': {'properties': {'author': None, 'author_name': None, 'text': None, 'shortened': None, 'quoted_text': None, 'sent_at': None}}, 'attachments': {'items': {'properties': {'attachment_id': None, 'blob': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'kind': None, 'caption': None}}}, 'reassignment': {'properties': {'handback_id': None, 'prior_holder': None, 'prior_disposition': None, 'interruption_count': None, 'interrupted_at': None, 'actions': {'items': {'properties': {'action_id': None, 'action_type': None, 'summary': None, 'state': None}}}, 'checkpoint': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'ledger': {'properties': {'plan': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'checkpoint': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'history_summary': None, 'delegations': {'items': {'properties': {'task_id': None, 'number': None, 'holder': None, 'state': None}}}, 'questions': {'items': {'properties': {'question_id': None, 'number': None, 'purpose': None}}}, 'assumptions': {'items': {'properties': {'assumption_id': None, 'text': None, 'affects': {'items': None}}}}, 'held_actions': {'items': {'properties': {'action_id': None, 'action_type': None, 'summary': None, 'state': None}}}, 'counters': {'properties': {'subtask': None, 'question': None, 'attachment': None, 'report': None}}}}}}}},
         reply_shape=None,
         verification='standard',
     ),
@@ -3717,7 +3717,7 @@ KINDS: dict[str, KindSpec] = {
         authority='optional',
         authority_by_target={},
         authority_binding=(TokenBinding(type='command', at='/body/request_id', senders=('gateway',)),),
-        body_rules=(),
+        body_rules=({'unique': '/body/delivery_refs'},),
         execution_slot=False,
         accepted_while_paused=True,
         priority='high',
@@ -3726,7 +3726,7 @@ KINDS: dict[str, KindSpec] = {
         ledger='none',
         wakes_model='never',
         rendering='none',
-        body_shape={'properties': {'request_id': None, 'person': None}},
+        body_shape={'properties': {'request_id': None, 'person': None, 'delivery_refs': {'items': None}}},
         reply_shape={'one_of': 'outcome', 'variants': {'ok': {'properties': {'outcome': None, 'owners_removed': None, 'blobs_deleted': None, 'blobs_kept': None, 'dlq_copies_deleted': None, 'dlq_copies_kept': None}}, 'retry_later': {'properties': {'outcome': None, 'owners_removed': None, 'blobs_deleted': None, 'blobs_kept': None, 'dlq_copies_deleted': None, 'dlq_copies_kept': None, 'message': None}}, 'not_allowed': {'properties': {'outcome': None, 'message': None}}, 'runtime_error': {'properties': {'outcome': None, 'message': None}}}},
         verification='standard',
     ),

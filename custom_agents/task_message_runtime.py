@@ -39,7 +39,6 @@ from custom_agents.conversation_attachments import (
     without_incoming_files_entries,
 )
 from custom_agents.sent_files_runtime import keep_escalation_result_files, keep_sent_files
-from custom_agents.conversation_delivery_runtime import handle_delivery_receipt
 from custom_agents.conversation_runtime import (
     ensure_task_conversation_context,
     finalize_conversation_turn,
@@ -85,7 +84,6 @@ from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionResult,
     SignupAutomationRequest,
 )
-from custom_messages.contracts.delivery_v1 import DeliveryReceipt
 from custom_messages.contracts.envelope_v1 import CommsMessage, MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering, TaskQuery
@@ -464,12 +462,16 @@ async def _publish_task_response(
         repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     publish_team_id = self._extract_team_id_from_routing_value(routing_key)
-    await self.team_comms.send_message(
-        message=MessageEnvelope(
-            msg_content=response_task,
-            msg_meta=response_meta,
-            msg_header=header,
-        ),
+    out_envelope = MessageEnvelope(
+        msg_content=response_task,
+        msg_meta=response_meta,
+        msg_header=header,
+    )
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    await send_agent_outbound(
+        self,
+        message=out_envelope,
         routing_key=routing_key,
         team_id=(
             publish_team_id
@@ -882,6 +884,41 @@ async def _handle_task_query_for_parent(
             )
         return
 
+    if task_query_msg.query_type == MessageMetaType.RESPONSE:
+        # Defense-in-depth (F3): an agent-originated answer can never answer a person's task,
+        # and an answer carrying a conflicting person id can never resolve another person's task.
+        if (
+            parent_task_info.meta.requester_type == RequesterType.USER_REQUESTER
+            and incoming_msg_meta.requester_type != RequesterType.USER_REQUESTER
+        ):
+            self._logger.warning(
+                "Discarded non-user TaskQuery RESPONSE targeting a person task. "
+                "event=task_query_answer_requester_mismatch task_id=%s task_query_id=%s "
+                "from_agent_id=%s requester_type=%s",
+                parent_task_id,
+                task_query_msg.task_query_id,
+                getattr(incoming_msg_header, "from_agent_id", None) or "-",
+                getattr(incoming_msg_meta.requester_type, "value", incoming_msg_meta.requester_type),
+            )
+            return
+        incoming_gw_ctx = getattr(incoming_msg_meta, "gateway_context", None)
+        incoming_person = getattr(incoming_gw_ctx, "canonical_user_id", None) if incoming_gw_ctx else None
+        if (
+            parent_task_info.owner_person_id
+            and incoming_person
+            and incoming_person != parent_task_info.owner_person_id
+        ):
+            self._logger.warning(
+                "Discarded TaskQuery RESPONSE whose person disagreed with parent task owner. "
+                "event=task_query_answer_owner_mismatch task_id=%s task_query_id=%s "
+                "expected_owner=%s actual_owner=%s",
+                parent_task_id,
+                task_query_msg.task_query_id,
+                parent_task_info.owner_person_id,
+                incoming_person,
+            )
+            return
+
     # Files on the message are kept with its text, and only those the gateway
     # sent with this answer: the stored query and everything after use the copy.
     accepted_query = await _accept_answer_files(
@@ -1062,12 +1099,16 @@ async def _handle_task_query_for_parent(
                         self, "_record_runtime_repair_anomaly", None
                     ),
                 )
-                await self.team_comms.send_message(
-                    message=MessageEnvelope(
-                        msg_content=clarification,
-                        msg_meta=outgoing_meta,
-                        msg_header=header,
-                    ),
+                out_envelope = MessageEnvelope(
+                    msg_content=clarification,
+                    msg_meta=outgoing_meta,
+                    msg_header=header,
+                )
+                from custom_agents.protocol1_work import send_agent_outbound
+
+                await send_agent_outbound(
+                    self,
+                    message=out_envelope,
                     routing_key=routing_key,
                 )
                 return
@@ -1385,6 +1426,12 @@ async def _drop_finished_copy(
         log_dropped_copy(self, finished.task_id, CUSTODY_FINISHED_MEANWHILE, finished.finished_by)
 
 
+async def _record_standalone_replay(replay_ledger: Any, replay_admission: Any) -> Any:
+    if replay_admission is None or replay_ledger is None:
+        return None
+    return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+
+
 async def _handle_task_request(
     self,
     task_request: Task,
@@ -1394,9 +1441,17 @@ async def _handle_task_request(
     message_handled_at: Optional[str] = None,
     source_queue_name: Optional[str] = None,
     message_stored_at: Optional[datetime] = None,
-) -> None:
+    replay_admission: Any = None,
+    replay_ledger: Any = None,
+) -> Any:
     """
     Handles a new incoming task request using the TaskManager.
+
+    When ``replay_admission`` is supplied (protocol 1 ``task.request``, C41),
+    task custody and the replay ledger entry commit atomically in one
+    transaction via ``add_task`` -> ``admit_protocol1_task_runtime``,
+    and rejections/duplicates record standalone replay before returning the
+    resulting ``ReplayStatus``.
 
     Args:
         task_request (Task): The incoming Task object representing the request.
@@ -1411,7 +1466,21 @@ async def _handle_task_request(
         self._logger.error(
             f"Invalid task request content type: {type(task_request)}. Discarding."
         )
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
+
+    if replay_admission is not None and replay_ledger is not None:
+        from storage.protocol1_replay_ledger import ReplayStatus
+
+        stored_digest = await asyncio.to_thread(
+            replay_ledger.lookup, replay_admission.replay_key
+        )
+        if stored_digest is not None:
+            return (
+                ReplayStatus.DUPLICATE
+                if stored_digest == replay_admission.frame_digest
+                else ReplayStatus.CONFLICT
+            )
+
     # Files entries are this runtime's own records (conversation_attachments).
     task_request = without_incoming_files_entries(task_request)
 
@@ -1428,14 +1497,14 @@ async def _handle_task_request(
             getattr(msg_header, "message_id", None),
             source_queue_name,
         )
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
     custody = await _custody_for_new_task(self, task_request, msg_header, msg_meta, source_queue_name)
     if custody is None:
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
 
     if await self.task_manager.operations_runtime.run(self.task_manager.is_buffer_full):
         await report_failed_admission(self, task_request, msg_header, msg_meta)
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
 
     # A maintenance run's escalation works for the maintenance schedule's owner,
     # so its findings reach a person (task_context_runtime).
@@ -1464,10 +1533,28 @@ async def _handle_task_request(
             message_stored_at=message_stored_at,
         )
         if admitted_request is None:
-            return
+            return await _record_standalone_replay(replay_ledger, replay_admission)
         task_request, normalized_meta = admitted_request
 
+    replay_status_box: list[Any] = []
+
     async def admit(takeover_from: Optional[str]) -> bool:
+        if replay_admission is not None:
+            from custom_agents.task_manager import admit_task_with_replay
+
+            added, status = await self.task_manager.operations_runtime.run(
+                partial(admit_task_with_replay, self.task_manager),
+                task_request,
+                msg_header,
+                normalized_meta,
+                owner_person_id=owner_person_id,
+                handled_at=message_handled_at,
+                handled_queue_name=source_queue_name,
+                custody_takeover_from=takeover_from,
+                replay_admission=replay_admission,
+            )
+            replay_status_box.append(status)
+            return bool(added)
         return await self.task_manager.operations_runtime.run(
             self.task_manager.add_task,
             task_request,
@@ -1482,15 +1569,21 @@ async def _handle_task_request(
     admitted = await _admit_with_custody(
         self, custody, admit, task_request.task_id, msg_header, source_queue_name
     )
+    if replay_admission is not None and replay_status_box:
+        from storage.protocol1_replay_ledger import ReplayStatus
+
+        recorded_status = replay_status_box[-1]
+        if recorded_status in (ReplayStatus.DUPLICATE, ReplayStatus.CONFLICT):
+            return recorded_status
     if admitted is None:
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
     if not admitted:
         await report_failed_admission(
             self, task_request, msg_header, normalized_meta, conversation_admitted=True,
         )
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
     if not await apply_redispatch_notice(self, task_request.task_id, normalized_meta):
-        return
+        return replay_status_box[-1] if replay_status_box else None
     # Delegated work: tell the requester this worker holds the task, so it
     # checks this worker and counts a move if the task changes workers.
     await send_task_claim(
@@ -1514,6 +1607,7 @@ async def _handle_task_request(
 
     await check_queue_pressure(self)
     schedule_pending_work(self)
+    return replay_status_box[-1] if replay_status_box else None
 
 
 async def _admit_request_turn(
@@ -1578,21 +1672,6 @@ async def _admit_request_turn(
         await self._send_task_error_response(task_request, msg_header, msg_meta, str(exc))
         return None
     return request_files.task, meta
-
-
-async def _handle_delivery_receipt(
-    self,
-    *,
-    receipt: DeliveryReceipt,
-    msg_header: MessageHeader,
-    msg_meta: MessageMeta,
-) -> None:
-    await handle_delivery_receipt(
-        self,
-        receipt=receipt,
-        msg_header=msg_header,
-        msg_meta=msg_meta,
-    )
 
 
 @staticmethod

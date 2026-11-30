@@ -122,7 +122,13 @@ async def eventually(check: Callable[[], bool], timeout: float = 5) -> None:
 
 
 async def following(records: StandInRecords, consumers: StandInConsumers, scenario: Any, **options: Any) -> PlacedConsumers:
-    placed = PlacedConsumers(records, consumers, verify=verify, teams=[TEAM], **{"recheck_seconds": 3600, **options})
+    placed = PlacedConsumers(
+        records,
+        consumers,
+        verify=verify,
+        teams=[TEAM],
+        **{"recheck_seconds": 3600, "unplaced_grace_seconds": 0.0, **options},
+    )
     stop = asyncio.Event()
     running = asyncio.create_task(placed.run(stop))
     try:
@@ -278,7 +284,9 @@ def test_a_failed_sweep_is_tried_again_at_the_next_check(caplog) -> None:
     consumers = FailingOnce("ended-1")
 
     async def run() -> None:
-        placed = PlacedConsumers(records, consumers, verify=verify, teams=[TEAM], recheck_seconds=3600)
+        placed = PlacedConsumers(
+            records, consumers, verify=verify, teams=[TEAM], recheck_seconds=3600, unplaced_grace_seconds=0.0
+        )
         stop = asyncio.Event()
         running = asyncio.create_task(placed.run(stop))
         await settle()
@@ -399,3 +407,192 @@ def test_a_retry_reads_the_placement_under_the_lock_so_a_deletion_handled_meanwh
     assert [call for call in consumers.calls if call[0] != "list"] == [
         ("ensure", "researcher-1"), ("backlog", "researcher-1"), ("delete", "researcher-1")]
     assert consumers.agents == set()
+
+
+class _RevisionedRecords:
+    """Revision-tracking stand-in for ``StateRecords`` implementing ``watch_revisions`` (CR-1)."""
+
+    def __init__(self, **placements: bytes) -> None:
+        self._rev = 0
+        self.values: dict[str, tuple[int, bytes]] = {}
+        for agent, raw in placements.items():
+            self._rev += 1
+            self.values[f"{TEAM}.{agent}"] = (self._rev, raw)
+        self.changes: asyncio.Queue[tuple[str, int, Optional[bytes]]] = asyncio.Queue()
+        self.stale_reads: dict[str, list[Optional[tuple[int, bytes]]]] = {}
+        self.reads: list[str] = []
+
+    async def watch_revisions(
+        self,
+        record: str,
+        keys: str = ">",
+        *,
+        team: Optional[str] = None,
+        caught_up: Optional[asyncio.Event] = None,
+    ) -> AsyncIterator[tuple[str, int, Optional[bytes]]]:
+        assert record == "placement"
+        for key, (rev, raw) in sorted(self.values.items()):
+            yield key, rev, raw
+        assert caught_up is not None
+        caught_up.set()
+        while True:
+            yield await self.changes.get()
+
+    async def watch(
+        self,
+        record: str,
+        keys: str = ">",
+        *,
+        team: Optional[str] = None,
+        caught_up: Optional[asyncio.Event] = None,
+    ) -> AsyncIterator[tuple[str, Optional[bytes]]]:
+        async for key, _rev, raw in self.watch_revisions(record, keys, team=team, caught_up=caught_up):
+            yield key, raw
+
+    async def raw(self, record: str, key: str) -> Optional[tuple[int, bytes]]:
+        self.reads.append(key)
+        queued = self.stale_reads.get(key)
+        if queued:
+            return queued.pop(0)
+        return self.values.get(key)
+
+    def change(self, agent: str, raw: Optional[bytes]) -> int:
+        key = f"{TEAM}.{agent}"
+        self._rev += 1
+        if raw is None:
+            self.values.pop(key, None)
+        else:
+            self.values[key] = (self._rev, raw)
+        self.changes.put_nowait((key, self._rev, raw))
+        return self._rev
+
+
+def test_cr1_stale_direct_read_after_delete_retries_and_removes_consumers(caplog) -> None:
+    """CR-1 probe: a lagging replica returning the pre-delete revision does not strand consumers."""
+
+    records = _RevisionedRecords(a1=placement("a1"))
+    consumers = StandInConsumers()
+
+    async def scenario(placed: PlacedConsumers) -> None:
+        old_rev, old_bytes = records.values[f"{TEAM}.a1"]
+        records.stale_reads[f"{TEAM}.a1"] = [(old_rev, old_bytes)]
+        delete_rev = records.change("a1", None)
+        assert delete_rev > old_rev
+        await settle()
+        # First read saw the stale pre-delete revision -> scheduled retry rather than silently keeping forever.
+        assert (TEAM, "a1") in placed._failed
+        await eventually(lambda: "a1" not in consumers.agents)
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(following(records, consumers, scenario, retry_seconds=0.01, recheck_seconds=0.05))  # type: ignore[arg-type]
+    assert consumers.agents == set()
+    assert f"event=placement_read_stale team={TEAM} agent=a1" in caplog.text
+
+
+def test_cr1_stale_none_read_after_replacement_does_not_delete_active_consumers(caplog) -> None:
+    """CR-1 step 6 case: a lagging replica returning None after re-placement must not delete live consumers."""
+
+    records = _RevisionedRecords(a1=placement("a1"))
+    consumers = StandInConsumers()
+    consumers.backlogs["a1"] = AgentBacklog(pending=1, ack_pending=0, stored=1)
+
+    async def scenario(placed: PlacedConsumers) -> None:
+        records.change("a1", None)
+        await settle()
+        assert (TEAM, "a1") in placed._kept
+        # Agent is re-placed at a newer revision, and its queue drains empty; a stale recheck gets None once.
+        new_rev = records.change("a1", placement("a1"))
+        await settle()
+        consumers.backlogs.clear()
+        placed._kept.add((TEAM, "a1"))
+        records.stale_reads[f"{TEAM}.a1"] = [None]
+        await placed.recheck()
+        assert "a1" in consumers.agents, "stale None read must not delete an actively placed agent's consumers"
+        assert ("delete", "a1") not in consumers.calls
+        assert (TEAM, "a1") in placed._failed
+        await eventually(lambda: (TEAM, "a1") not in placed._failed)
+        assert "a1" in consumers.agents and ("delete", "a1") not in consumers.calls
+        assert placed._watched[(TEAM, "a1")] == (new_rev, False)
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(following(records, consumers, scenario, retry_seconds=0.01, recheck_seconds=3600))  # type: ignore[arg-type]
+    assert f"event=placement_read_stale team={TEAM} agent=a1" in caplog.text
+
+
+def test_cr1_newer_replacement_revision_after_delete_is_not_treated_as_stale() -> None:
+    """If the key is genuinely re-placed at a revision newer than the watch's delete, _end keeps its consumers."""
+
+    records = _RevisionedRecords(a1=placement("a1"))
+    consumers = StandInConsumers()
+
+    async def scenario(placed: PlacedConsumers) -> None:
+        # Watch delivers delete at rev 2, but the bucket already holds a re-placement at rev 3.
+        records._rev = 2
+        records.values[f"{TEAM}.a1"] = (3, placement("a1"))
+        records.changes.put_nowait((f"{TEAM}.a1", 2, None))
+        await settle()
+        assert "a1" in consumers.agents
+        assert ("delete", "a1") not in consumers.calls
+        assert (TEAM, "a1") not in placed._failed
+
+    asyncio.run(following(records, consumers, scenario, retry_seconds=0.01, recheck_seconds=3600))  # type: ignore[arg-type]
+
+
+def test_f16_unplaced_consumers_wait_out_grace_window_and_reset_on_late_backlog(caplog) -> None:
+    """F16 / CON-6: unplaced empty consumers stay alive for UNPLACED_GRACE_SECONDS, reset if late work arrives, and delete only after continuous emptiness."""
+    from installation_authority.placements import UNPLACED_GRACE_SECONDS
+
+    assert UNPLACED_GRACE_SECONDS >= 60.0
+    now = {"t": 100.0}
+    records = StandInRecords(lead_old=placement("lead_old"))
+    consumers = StandInConsumers()
+
+    async def scenario(placed: PlacedConsumers) -> None:
+        records.change("lead_old", None)
+        await settle()
+        # First empty check after placement removal keeps consumers inside the grace window.
+        assert "lead_old" in consumers.agents
+        assert (TEAM, "lead_old") in placed._kept
+        assert ("delete", "lead_old") not in consumers.calls
+
+        # Halfway through grace window, still kept.
+        now["t"] += 30.0
+        await placed.recheck()
+        assert "lead_old" in consumers.agents
+
+        # Late gateway outbox retry arrives during grace window -> resets idle_since timer.
+        consumers.backlogs["lead_old"] = AgentBacklog(pending=1, ack_pending=0, stored=1)
+        await placed.recheck()
+        assert (TEAM, "lead_old") not in placed._idle_since
+
+        # Late retry drains empty -> starts a fresh grace window.
+        consumers.backlogs.clear()
+        now["t"] += 5.0
+        await placed.recheck()
+        assert "lead_old" in consumers.agents
+        assert (TEAM, "lead_old") in placed._idle_since
+
+        # 50 seconds later (< 65s) -> still kept!
+        now["t"] += 50.0
+        await placed.recheck()
+        assert "lead_old" in consumers.agents
+
+        # Past continuous 65s grace window -> consumers are deleted cleanly.
+        now["t"] += 20.0
+        await placed.recheck()
+        assert "lead_old" not in consumers.agents
+        assert (TEAM, "lead_old") not in placed._kept
+        assert (TEAM, "lead_old") not in placed._idle_since
+
+    with caplog.at_level("INFO"):
+        asyncio.run(
+            following(
+                records,
+                consumers,
+                scenario,
+                unplaced_grace_seconds=UNPLACED_GRACE_SECONDS,
+                clock=lambda: now["t"],
+            )
+        )
+    assert f"event=agent_consumers_grace_wait team={TEAM} agent=lead_old" in caplog.text
+    assert f"event=agent_consumers_removed team={TEAM} agent=lead_old" in caplog.text

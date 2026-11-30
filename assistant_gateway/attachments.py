@@ -420,6 +420,107 @@ def stage_user_notification_attachments(
     return staged, errors
 
 
+def read_outgoing_attachment_bytes(
+    attachment: UserNotificationAttachment,
+    *,
+    config: Any,
+    person_id: str | None,
+) -> tuple[bytes, str, str, str]:
+    """Safely validate and read an agent-side outgoing attachment without following links.
+
+    Returns ``(data, filename, content_type, kind)`` for upload to ``UA1_BLOBS`` on protocol 1.
+    """
+
+    validated, errors = validate_user_notification_attachments(
+        [attachment],
+        config=config,
+        person_id=person_id,
+    )
+    if errors or not validated:
+        raise ValueError("; ".join(errors) or "Attachment validation failed.")
+    checked = validated[0]
+    scope = _attachment_scope(config, person_id)
+    if scope is None:
+        raise ValueError("Cannot read attachment because the workspaces path is unavailable.")
+    extra = _extra_sources(config, person_id)
+    resolved = Path(checked.path)
+    located = _located(resolved, scope, extra)
+    if located is None:
+        raise ValueError(f"{resolved} {OUTSIDE_SOURCES}.")
+    root, parts, display_prefix = located
+    check_spelling_below(scope.workspaces_dir, root, parts, display_prefix=display_prefix)
+    data = safe_open.read_bytes(root, parts, max_bytes=MAX_OUTGOING_ATTACHMENT_BYTES)
+    filename = Path(checked.filename or resolved.name).name
+    if filename in {"", ".", ".."}:
+        filename = "attachment"
+    content_type = checked.content_type or DEFAULT_ATTACHMENT_CONTENT_TYPE
+    kind = checked.kind or "auto"
+    return data, filename, content_type, kind
+
+
+def stage_verified_blob_attachment(
+    data: bytes,
+    *,
+    filename: str | None,
+    content_type: str | None,
+    kind: str = "auto",
+    caption: str | None = None,
+    config: Any,
+    person_id: str | None,
+) -> UserNotificationAttachment:
+    """Write digest-verified ``UA1_BLOBS`` bytes into ``scratch/sent/`` for gateway channel delivery.
+
+    Uses ``safe_open.writable_file(..., exclusive=True)`` so a symlink planted in the
+    person's workspace cannot redirect the write, and records the SHA-256 hex digest so
+    ``StagedAttachmentReader`` verifies the file again before delivery.
+    """
+
+    if len(data) > MAX_OUTGOING_ATTACHMENT_BYTES:
+        raise ValueError(
+            f"Attachment exceeds the {MAX_OUTGOING_ATTACHMENT_BYTES:,}-byte outgoing attachment limit."
+        )
+    scope = _attachment_scope(config, person_id)
+    if scope is None:
+        raise ValueError("Cannot stage blob attachment because the workspaces path is unavailable.")
+    scope.workspaces_dir.mkdir(parents=True, exist_ok=True)
+    raw_name = Path(str(filename or "attachment").replace("\\", "/")).name.strip()
+    safe_name = raw_name if raw_name not in {"", ".", ".."} else "attachment"
+    if _is_sensitive_path(Path(safe_name)):
+        safe_name = "attachment"
+    if _is_sensitive_path(Path(safe_name)):
+        raise ValueError(f"Refused unsafe staged attachment filename: {safe_name!r}")
+    resolved_ct = resolve_attachment_content_type(content_type, filename=safe_name)
+    resolved_kind = attachment_kind_for_content_type(resolved_ct)
+
+    sent_parts = (*scratch_folder_parts(person_id), SCRATCH_SENT_DIRNAME)
+    folder_parts = (*sent_parts, new_id("outgoing"))
+    destination_parts = (*folder_parts, safe_name)
+    try:
+        with safe_open.writable_file(
+            scope.workspaces_dir,
+            destination_parts,
+            create_directories=True,
+            exclusive=True,
+        ) as writer:
+            writer.write(data)
+    except UnsafePath:
+        _remove_partial_copy(scope.workspaces_dir, folder_parts, safe_name)
+        raise
+
+    digest = hashlib.sha256(data).hexdigest()
+    destination = Path(os.path.realpath(scope.workspaces_dir)).joinpath(*destination_parts)
+    clean_caption = str(caption).strip() if isinstance(caption, str) and caption.strip() else None
+    return UserNotificationAttachment(
+        path=str(destination),
+        filename=safe_name,
+        content_type=resolved_ct,
+        caption=clean_caption,
+        kind=resolved_kind,
+        size_bytes=len(data),
+        sha256=digest,
+    )
+
+
 def _copy_with_digest(
     source: tuple[Path, tuple[str, ...]],
     workspaces: Path,

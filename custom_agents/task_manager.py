@@ -1693,11 +1693,13 @@ class TaskManager(
         self, *, schedule_admission: "ScheduleOccurrenceV1 | None" = None,
         deferred_admission_task_id: Optional[str] = None,
         custody_takeover: "TaskCustodyTakeover | None" = None,
-    ) -> None:
-        self.runtime_snapshot_coordinator._persist_runtime_state(
+        replay_admission: Any = None,
+    ) -> Any:
+        return self.runtime_snapshot_coordinator._persist_runtime_state(
             schedule_admission=schedule_admission,
             deferred_admission_task_id=deferred_admission_task_id,
             custody_takeover=custody_takeover,
+            replay_admission=replay_admission,
         )
 
     def set_custody_lost_listener(self, listener: Optional[Callable[[tuple[str, ...]], None]]) -> None:
@@ -2936,6 +2938,8 @@ class TaskManager(
         handled_queue_name: Optional[str] = None,
         schedule_admission: "ScheduleOccurrenceV1 | None" = None,
         custody_takeover_from: Optional[str] = None,
+        replay_admission: Any = None,
+        _replay_status_out: Optional[list[Any]] = None,
     ) -> bool:
         """
         Adds a new task to be managed.
@@ -2949,8 +2953,13 @@ class TaskManager(
         (``storage.task_custody_repository``). It raises
         ``TaskCustodyConflict`` when another agent holds the task, unless
         ``custody_takeover_from`` names that holder (``custom_agents.task_custody``
-        decided it may be replaced).
+        decided it may be replaced). When ``replay_admission`` is supplied, the
+        protocol 1 replay ledger entry is recorded in the same transaction and
+        the resulting ``ReplayStatus`` is appended to ``replay_status_out`` if
+        provided (C41).
         """
+        from storage.protocol1_replay_ledger import ReplayStatus
+
         if self.is_execution_cancelled(task.task_id):
             self._logger.warning(
                 "Rejected cancelled task admission. event=cancelled_task_admission_rejected "
@@ -2978,17 +2987,26 @@ class TaskManager(
         self.task_state.task_to_taskquery_list[task.task_id] = list(
             getattr(task, "task_queries", None) or []
         )
+        replay_status: Any = None
         try:
             # Establish durable custody before history/Plan/Objective side effects.
             # A failed initial admission must not become an in-memory duplicate.
-            self._persist_runtime_state(
+            replay_status = self._persist_runtime_state(
                 schedule_admission=schedule_admission, deferred_admission_task_id=task.task_id,
                 custody_takeover=(
                     TaskCustodyTakeover(task.task_id, custody_takeover_from)
                     if custody_takeover_from
                     else None
                 ),
+                replay_admission=replay_admission,
             )
+            if _replay_status_out is not None:
+                _replay_status_out.append(replay_status)
+            if replay_admission is not None and replay_status is not ReplayStatus.NEW:
+                del self.task_state.tasks[task.task_id]
+                self.task_state.task_queue.remove(task.task_id)
+                del self.task_state.task_to_taskquery_list[task.task_id]
+                return False
         except Exception as error:
             if _task_row_taken_over(error):
                 # Another agent took this agent's task row over: the snapshot
@@ -4168,3 +4186,34 @@ class TaskManager(
                 md += "\n"
 
         return md
+
+
+def admit_task_with_replay(
+    task_manager: TaskManager,
+    task: Task,
+    header: MessageHeader,
+    meta: MessageMeta,
+    *,
+    owner_person_id: Optional[str],
+    handled_at: Optional[str] = None,
+    handled_queue_name: Optional[str] = None,
+    schedule_admission: "ScheduleOccurrenceV1 | None" = None,
+    custody_takeover_from: Optional[str] = None,
+    replay_admission: Any = None,
+) -> tuple[bool, Any]:
+    """Run ``TaskManager.add_task`` and return ``(admitted, ReplayStatus)`` by value across the operations lane (C41)."""
+
+    box: list[Any] = []
+    admitted = task_manager.add_task(
+        task,
+        header,
+        meta,
+        owner_person_id=owner_person_id,
+        handled_at=handled_at,
+        handled_queue_name=handled_queue_name,
+        schedule_admission=schedule_admission,
+        custody_takeover_from=custody_takeover_from,
+        replay_admission=replay_admission,
+        _replay_status_out=box,
+    )
+    return admitted, (box[-1] if box else None)

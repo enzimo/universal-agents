@@ -23,6 +23,7 @@ from strands import tool
 from custom_tools import file_access
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.task_uploads import TaskUpload, open_task_upload, read_failed
+from custom_transport.protocol1.blob_errors import BlobError
 
 
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024
@@ -322,7 +323,7 @@ def _load(media: _Media, *, purpose: str, content_type: str, max_bytes: int) -> 
         return _tool_result("error", [_json_text(refusal)])
     try:
         data = media.read(max_bytes=requested_max_bytes)
-    except (OSError, file_access.PathPolicyError) as exc:
+    except (OSError, file_access.PathPolicyError, BlobError) as exc:
         return _tool_result("error", [_json_text(_read_error(media, exc))])
     metadata = _metadata(
         media,
@@ -390,7 +391,7 @@ def _refusal(media: _Media, media_kind: str, content_type: str, max_bytes: int) 
     return None
 
 
-def _read_error(media: _Media, exc: OSError) -> dict[str, Any]:
+def _read_error(media: _Media, exc: Exception) -> dict[str, Any]:
     """The error for a file that could not be read; an upload's never shows where it is stored."""
 
     if media.upload is None:

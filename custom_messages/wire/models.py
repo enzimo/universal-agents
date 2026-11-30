@@ -663,6 +663,7 @@ class WorkContext(WireModel):
     delivery_ref: Union[DeliveryRef, MISSING] = Field(default=MISSING)
     delivery_mode: Union[Literal['interactive', 'cron', 'deferred', 'heartbeat', 'memory_review', 'internal_improvement', 'knowledge_curation'], MISSING] = Field(default=MISSING)
     started_on_purpose: Union[bool, MISSING] = Field(default=MISSING)
+    parallel_thread: Union[bool, MISSING] = Field(default=MISSING)
     topology: Literal['hub_and_spoke', 'same_type_peers', 'all_peers', 'nested']
     intent: Union[WorkContextIntent, MISSING] = Field(default=MISSING)
     root_request: Union[BlobRef, MISSING] = Field(default=MISSING)
@@ -8184,6 +8185,7 @@ class TaskAnswerBody(WireModel):
     task_id: RecordId
     text: Union[LongText, MISSING] = Field(default=MISSING)
     text_file: Union[BlobRef, MISSING] = Field(default=MISSING)
+    attachments: Union[Annotated[list[Attachment], Field(max_length=20)], MISSING] = Field(default=MISSING)
     selected_choice_ids: Union[Annotated[list[Annotated[str, StringConstraints(pattern='^[a-z0-9_-]{1,64}$')]], Field(max_length=20)], MISSING] = Field(default=MISSING)
     decision: Union[Literal['resume', 'partial', 'cancel', 'retry', 'retry_in_5_minutes', 'retry_in_10_minutes'], MISSING] = Field(default=MISSING)
     replied_message: Union[RepliedMessage, MISSING] = Field(default=MISSING)
@@ -8249,7 +8251,7 @@ class TaskProgressBody(WireModel):
 class TaskQuestionBodyPurposeInput(WireModel):
     type: Literal['input']
     choice_mode: Union[Literal['single', 'multiple'], MISSING] = Field(default=MISSING)
-    choices: Annotated[list[QuestionChoice], Field(min_length=1, max_length=20)]
+    choices: Union[Annotated[list[QuestionChoice], Field(min_length=1, max_length=20)], MISSING] = Field(default=MISSING)
     allow_free_text: bool
 
 
@@ -8860,6 +8862,7 @@ class TeamDeletePersonDataBody(WireModel):
 
     request_id: RecordId
     person: PersonRef
+    delivery_refs: Union[Annotated[list[DeliveryRef], Field(max_length=1000)], MISSING] = Field(default=MISSING)
 
 
 class TeamDeletePersonDataReplyOk(WireModel):

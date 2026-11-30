@@ -64,14 +64,12 @@ LONG_AGO = "2020-01-01T00:00:00+00:00"
 TELEGRAM = {"channel_name": "telegram", "user_id": "tg-42", "chat_id": "42"}
 
 
-def _schedule(schedule_id: str, owner: str | None, *, session: str | None = "sess_ana", delivery_ref: str | None = None, **fields: Any) -> ScheduledMessage:
+def _schedule(schedule_id: str, owner: str | None, *, delivery_ref: str | None = None, **fields: Any) -> ScheduledMessage:
     context = GatewayContext(
         gateway_instance_name="alpha",
         canonical_user_id=owner,
-        session_key=session,
         delivery_ref=delivery_ref,
         delivery_mode="proactive",
-        **(TELEGRAM if session is not None else {}),
     )
     values: dict[str, Any] = {
         "schedule_id": schedule_id,
@@ -111,6 +109,9 @@ def _sessions(repository: Any) -> None:
     repository.upsert_scheduled_target(
         scheduled_job_id="sched_daily", session_key="sess_ana", conversation_id="conv_sched", owner_canonical_user_id="usr_ana"
     )
+    repository.upsert_scheduled_target(
+        scheduled_job_id="sched_gone", session_key="sess_gone", conversation_id="conv_gone", owner_canonical_user_id="usr_gone"
+    )
 
 
 def _schedules(store: ScheduleStore, heartbeat_source: str) -> None:
@@ -126,7 +127,7 @@ def _schedules(store: ScheduleStore, heartbeat_source: str) -> None:
                    cron_timezone="Europe/Lisbon", paused_until=FAR_FUTURE, next_fire_at=None), True),
         (_schedule("sched_once_past", "usr_ana", interval_ms=None, repeat_count=1), True),
         (_schedule("sched_once_future", "usr_ana", interval_ms=None, repeat_count=1, next_fire_at=FAR_FUTURE), True),
-        (_schedule("sched_gone", "usr_gone", session="sess_gone"), True),
+        (_schedule("sched_gone", "usr_gone"), True),
         (_schedule("sched_unvouched", "usr_ana"), False),
         (_schedule("sched_worker", "usr_ana", claim_named_agent_type=WORKER), True),
         (launcher, False),
@@ -286,14 +287,12 @@ def test_agent_installed_member_recurring_schedule_carries_chat_target_via_deliv
     member_sched = _schedule(
         "sched_ben_weekly",
         "usr_ben",
-        session=None,
         delivery_ref=old_ref,
         payload_meta=MessageMeta(
             conversation_id="conv_ben_weekly_dedicated",
             gateway_context=GatewayContext(
                 gateway_instance_name="alpha",
                 canonical_user_id="usr_ben",
-                session_key=None,
                 delivery_ref=old_ref,
                 delivery_mode="proactive",
             ),
@@ -400,3 +399,158 @@ def test_worker_setup_heartbeat_and_pool_sizes(moved: Any) -> None:
 
     assert _outcome(outcomes, "execution_job/exec_job_1") is RecordOutcome.REFUSED
     assert "not carried by the team transfer yet" in outcomes["execution_job/exec_job_1"].reason
+
+
+def test_c50_v6_schedule_archive_without_scheduled_target_preserves_chat_route_and_delivery_ref(
+    tmp_path: Path,
+) -> None:
+    """C50: importing a v6 schedules section whose schedule carries gateway_context.session_key
+    without a separate scheduled_target synthesizes scheduled_target before stripping chat fields,
+    populating both gateway_scheduled_targets and ScheduleStore.delivery_ref_of()."""
+
+    import yaml
+    from assistant_gateway.config import GatewayInstanceConfig
+    from team_transfer.schedule_markdown import _BLOCK
+    from team_transfer.schedules import SchedulesSection
+
+    class SchedulesAsV6(SchedulesSection):
+        schema_version = 6
+
+        def export(self, source: Any, files: Any) -> Any:
+            exported = super().export(source, files)
+            v6_records = []
+            for rec in exported.records:
+                if rec.get("kind") == "scheduled_target" and rec.get("record_id") == "sched_daily":
+                    # Simulate a pre-v7 archive that carried session_key only inside schedule YAML.
+                    continue
+                if rec.get("kind") == "schedule" and rec.get("record_id") == "sched_daily":
+                    md = rec["schedule"]["markdown"]
+                    match = _BLOCK.search(md)
+                    assert match is not None
+                    parsed = yaml.safe_load(match.group(1))
+                    parsed["payload_meta"]["conversation_id"] = "conv_v6_legacy"
+                    gw = parsed["payload_meta"]["gateway_context"]
+                    gw["session_key"] = "sess_ana"
+                    gw["channel_name"] = "telegram"
+                    gw["user_id"] = "tg-1"
+                    gw["chat_id"] = "42"
+                    gw["thread_id"] = "7"
+                    dumped = yaml.safe_dump(parsed, sort_keys=False, allow_unicode=True)
+                    new_md = md[: match.start()] + "```yaml\n" + dumped + "```" + md[match.end() :]
+                    rec = {**rec, "schedule": {**rec["schedule"], "markdown": new_md}}
+                v6_records.append(rec)
+            from dataclasses import replace as _replace_export
+
+            return _replace_export(exported, records=v6_records)
+
+    config_path, _old_store = _old_instance(tmp_path / "old")
+    v6_archive = tmp_path / "v6.uatransfer"
+    v6_sections = tuple(SchedulesAsV6() if s.name == "schedules" else s for s in SECTIONS)
+    export_team(
+        export_source(config_path),
+        v6_archive,
+        PASSPHRASE,
+        owner_person_id="usr_ana",
+        sections=v6_sections,
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+
+    with TransferReader.open(v6_archive, PASSPHRASE) as reader:
+        plan = import_team(reader, tmp_path / "new", dry_run=False, sections=SECTIONS)
+
+    outcomes = {r.key: r for r in plan.records if r.section == "schedules"}
+    assert outcomes["schedule/sched_daily"].outcome is RecordOutcome.IMPORT
+    assert outcomes["scheduled_target/sched_daily"].outcome is RecordOutcome.IMPORT
+
+    new_config = GatewayInstanceConfig.load(tmp_path / "new" / "instance_config.yaml")
+    new_repo = create_gateway_state_repository(new_config.state_storage_settings)
+    target = new_repo.get_scheduled_target("sched_daily")
+    assert target is not None
+    assert (target.session_key, target.conversation_id, target.owner_canonical_user_id) == (
+        "sess_ana",
+        "conv_v6_legacy",
+        "usr_ana",
+    )
+
+    new_store = ScheduleStore(storage_settings=new_config.manager_storage_settings, default_cron_timezone="UTC")
+    expected_ref = DeliveryRefs.load(new_config.layout, TEAM).ref("sess_ana")
+    assert new_store.delivery_ref_of("sched_daily") == expected_ref
+    imported_sched = new_store.get_scheduled_message("sched_daily")
+    assert imported_sched is not None
+    assert imported_sched.payload_meta.gateway_context.delivery_ref == expected_ref
+
+
+def test_f20_v7_schedule_archive_with_local_attachment_imports_cleanly_to_v8(
+    tmp_path: Path,
+) -> None:
+    """F20 (DI-5): v3-v7 schedule archives carrying storage_type='local' attachments strip
+    legacy non-blob storage_refs during upgrade to v8 and validate cleanly."""
+
+    import hashlib
+    import yaml
+    from assistant_gateway.config import GatewayInstanceConfig
+    from team_transfer.schedule_markdown import _BLOCK
+    from team_transfer.schedules import SchedulesSection
+
+    digest_hex = hashlib.sha256(b"legacy-schedule-attachment").hexdigest()
+    legacy_attachment = {
+        "attachment_id": "att_v7_local_1",
+        "filename": "notes.pdf",
+        "content_type": "application/pdf",
+        "kind": "document",
+        "size_bytes": 26,
+        "sha256": digest_hex,
+        "origin": "web_chat",
+        "storage_refs": [
+            {"storage_type": "local", "path": "/var/lib/ua/old/notes.pdf"},
+        ],
+    }
+
+    class SchedulesAsV7WithLocalAttachment(SchedulesSection):
+        schema_version = 7
+
+        def export(self, source: Any, files: Any) -> Any:
+            exported = super().export(source, files)
+            v7_records = []
+            for rec in exported.records:
+                if rec.get("kind") == "schedule" and rec.get("record_id") == "sched_daily":
+                    md = rec["schedule"]["markdown"]
+                    match = _BLOCK.search(md)
+                    assert match is not None
+                    parsed = yaml.safe_load(match.group(1))
+                    parsed["payload"]["attachments"] = [legacy_attachment]
+                    dumped = yaml.safe_dump(parsed, sort_keys=False, allow_unicode=True)
+                    new_md = md[: match.start()] + "```yaml\n" + dumped + "```" + md[match.end() :]
+                    rec = {**rec, "schedule": {**rec["schedule"], "markdown": new_md}}
+                v7_records.append(rec)
+            from dataclasses import replace as _replace_export
+
+            return _replace_export(exported, records=v7_records)
+
+    config_path, _old_store = _old_instance(tmp_path / "old_v7")
+    v7_archive = tmp_path / "v7_local_att.uatransfer"
+    v7_sections = tuple(
+        SchedulesAsV7WithLocalAttachment() if s.name == "schedules" else s for s in SECTIONS
+    )
+    export_team(
+        export_source(config_path),
+        v7_archive,
+        PASSPHRASE,
+        owner_person_id="usr_ana",
+        sections=v7_sections,
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+
+    with TransferReader.open(v7_archive, PASSPHRASE) as reader:
+        plan = import_team(reader, tmp_path / "new_v8", dry_run=False, sections=SECTIONS)
+
+    outcomes = {r.key: r for r in plan.records if r.section == "schedules"}
+    assert outcomes["schedule/sched_daily"].outcome is RecordOutcome.IMPORT
+
+    new_config = GatewayInstanceConfig.load(tmp_path / "new_v8" / "instance_config.yaml")
+    new_store = ScheduleStore(storage_settings=new_config.manager_storage_settings, default_cron_timezone="UTC")
+    imported_sched = new_store.get_scheduled_message("sched_daily")
+    assert imported_sched is not None
+    assert len(imported_sched.payload.attachments) == 1
+    assert imported_sched.payload.attachments[0].attachment_id == "att_v7_local_1"
+    assert imported_sched.payload.attachments[0].storage_refs == []

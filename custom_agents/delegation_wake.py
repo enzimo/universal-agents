@@ -359,8 +359,10 @@ async def send_progress_notes(agent: Any, *, now: Optional[datetime] = None) -> 
             continue
         text, counts = note
         try:
-            await agent.team_comms.send_message(
-                message=_progress_envelope(agent, root, route, context, text, moment), routing_key=route
+            from custom_agents.protocol1_work import send_agent_outbound
+
+            await send_agent_outbound(
+                agent, message=_progress_envelope(agent, root, route, context, text, moment), routing_key=route
             )
         except Exception:
             logger.warning(

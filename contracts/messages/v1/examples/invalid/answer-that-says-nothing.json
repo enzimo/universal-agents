@@ -1,5 +1,5 @@
 {
-  "description": "An answer carries text, a choice or a decision.",
+  "description": "An answer carries text, a choice, a decision or an attachment.",
   "refusal": "invalid_body",
   "at": "/body",
   "base": "task.answer/full.json",
@@ -12,6 +12,9 @@
     },
     {
       "remove": "/body/decision"
+    },
+    {
+      "remove": "/body/attachments"
     }
   ],
   "context": {},

@@ -51,10 +51,9 @@ recovered its streams, ``finalizeDynamicMaxStore``, measured on 2.15.1 to the
 byte). It refuses every new or changed stream (error 10047) while its streams
 set aside as much as that room or more, and every new message (10023) once its
 streams store more than that room. So a server that starts short keeps taking
-messages into the streams it has until they hold its room in total, while the
-attachment store (``ua_attachments``, created the first time Web Chat copies an
-attachment), a new team's streams and a start after a change to the stream
-settings fail. Each team's streams set aside about 2.1 GiB at the defaults, so
+messages into the streams it has until they hold its room in total, while a new
+team's streams and a start after a change to the stream settings fail. Each
+team's streams set aside about 2.1 GiB at the defaults, so
 a disk can reach this well before the percentages above notice. The server
 writes every message into what it stores and out of the free space at once, so
 the two together (``MessageRoom.free_and_stored``) hardly move while the
@@ -93,8 +92,8 @@ the line, ``MESSAGE_ROOM_LINE``), so a restart neither repeats a notice nor
 forgets one. Neither has a setting: the line is NATS's own rule, and a setting
 would need a change to the team transfer's settings section.
 
-Streams without a byte limit (``ua_attachments`` by default, and the protocol 0
-work stream) can store more than the room while what the streams set aside stays
+Streams without a byte limit (the protocol 0 work stream) can store more than
+the room while what the streams set aside stays
 below it. That alone raises neither finding yet (a finding for stored messages
 against the room is a follow-up), but when one of them shows for another reason,
 its text says the server refuses, or would refuse at a start, every new message
@@ -114,7 +113,7 @@ gateway cannot measure, so an external server without an account limit gets no
 room findings, and one with a limit keeps the percentage finding, whose details
 show what its streams set aside. The check reads the account's file figures
 whatever ``transport.storage`` says: the protocol 1 streams are file streams in
-the message contract, and only ``ua_attachments`` follows that setting. On the
+the message contract. On the
 bundled server one account uses JetStream (its configuration has no ``accounts``
 block), so the account's figures are the server-wide ones NATS takes its room
 from and checks against (measured on 2.15.1). A server that does not report
@@ -798,8 +797,7 @@ class StorageCapacity:
         from its monitoring endpoint), which ends only once it runs with more room, whatever the
         disk shows. Both end when the check does not apply: no bundled server, or an account with a
         file limit. They use the account's file figures whatever ``transport.storage`` says, since
-        the protocol 1 streams are file streams in the message contract (only ``ua_attachments``
-        follows that setting). On the bundled server one account uses JetStream, so its figures
+        the protocol 1 streams are file streams in the message contract. On the bundled server one account uses JetStream, so its figures
         are the server-wide ones NATS uses. Each level is kept, neither ended nor entered, while it
         cannot be measured, so it keeps its id when it comes back. What keeps it from being
         announced again then is the Status page's rule for a check in which a source could not be

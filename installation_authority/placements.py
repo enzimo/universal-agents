@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Optional, Protocol
@@ -62,6 +63,9 @@ _LOGGER = logging.getLogger(__name__)
 # How often consumers kept for work their ended placement left are checked again, and the
 # longest wait before a failed consumer change is tried again.
 RECHECK_SECONDS = 60.0
+# Minimum continuous empty-backlog grace window after an agent's placement ends before its
+# consumers are removed, covering late gateway outbox retries addressed to a replaced lead (F16).
+UNPLACED_GRACE_SECONDS = 65.0
 # How long a failed watch waits before it is opened again, and the first wait before a
 # failed consumer change is tried again (it doubles at each failure, up to RECHECK_SECONDS).
 RETRY_SECONDS = 5.0
@@ -74,6 +78,19 @@ class _Retry:
 
     due: float
     wait: float
+
+
+class _StalePlacementRead(RuntimeError):
+    """A direct KV ``raw()`` read returned a revision older than the placement watch already saw (CR-1)."""
+
+    def __init__(self, team: str, agent: str, *, watched_revision: int, read_revision: Optional[int]) -> None:
+        super().__init__(
+            f"Stale placement read for {team}.{agent}: watched revision {watched_revision}, read revision {read_revision}"
+        )
+        self.team = team
+        self.agent = agent
+        self.watched_revision = watched_revision
+        self.read_revision = read_revision
 
 
 class PlacementRecords(Protocol):
@@ -102,7 +119,9 @@ class PlacedConsumers:
 
     def __init__(self, records: PlacementRecords, consumers: AgentConsumers, *,
                  verify: Callable[[bytes], VerifiedRecord], teams: Iterable[str], logger: logging.Logger = _LOGGER,
-                 recheck_seconds: float = RECHECK_SECONDS, retry_seconds: float = RETRY_SECONDS) -> None:
+                 recheck_seconds: float = RECHECK_SECONDS, retry_seconds: float = RETRY_SECONDS,
+                 unplaced_grace_seconds: float = UNPLACED_GRACE_SECONDS,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self._records = records
         self._consumers = consumers
         # Verifies a placement record as of now through the authority's trust store.
@@ -111,11 +130,17 @@ class PlacedConsumers:
         self._logger = logger
         self._recheck_seconds = recheck_seconds
         self._retry_seconds = retry_seconds
+        self._unplaced_grace_seconds = max(0.0, float(unplaced_grace_seconds))
+        self._clock = clock
         self._lock = asyncio.Lock()
         # Per team, the agents with a placement key as the current watch has read them.
         self._present: dict[str, set[str]] = {team: set() for team in self.teams}
-        # Agents whose placement ended while their queues held work.
+        # Per (team, agent), the latest (revision, deleted) delivered by the placement watch (CR-1).
+        self._watched: dict[tuple[str, str], tuple[int, bool]] = {}
+        # Agents whose placement ended while their queues held work or are within the quiescence grace window.
         self._kept: set[tuple[str, str]] = set()
+        # Monotonic timestamp when an unplaced agent's backlog was first observed empty (F16).
+        self._idle_since: dict[tuple[str, str], float] = {}
         # Agents whose consumer change failed, and when each is tried again from its placement.
         self._failed: dict[tuple[str, str], _Retry] = {}
         # Teams whose sweep failed; tried again at the next check.
@@ -171,12 +196,46 @@ class PlacedConsumers:
             if await _stopped_within(stop, self._retry_seconds):
                 return
 
+    def _record_watched(self, team: str, agent: str, *, revision: int, deleted: bool) -> None:
+        """Record the latest revision and operation the watch delivered for ``(team, agent)`` (CR-1)."""
+
+        prev = self._watched.get((team, agent))
+        if revision > 0 and prev is not None and prev[0] > revision:
+            return
+        self._watched[(team, agent)] = (revision, deleted)
+
+    def _is_stale_read(self, team: str, agent: str, stored: Optional[tuple[int, bytes]]) -> bool:
+        """Whether a direct KV ``raw()`` read is older than the last revision delivered by the watch (CR-1)."""
+
+        watched = self._watched.get((team, agent))
+        if watched is None:
+            return False
+        watched_rev, watched_deleted = watched
+        if watched_rev <= 0:
+            return False
+        if stored is None:
+            return not watched_deleted
+        return int(stored[0]) < watched_rev
+
+    async def _watch_events(
+        self, team: str, caught_up: asyncio.Event
+    ) -> AsyncIterator[tuple[str, int, Optional[bytes]]]:
+        watch_revisions = getattr(self._records, "watch_revisions", None)
+        if watch_revisions is not None:
+            async for key, revision, raw in watch_revisions(PLACEMENT, f"{team}.*", team=team, caught_up=caught_up):
+                yield key, int(revision), raw
+            return
+        async for key, raw in self._records.watch(PLACEMENT, f"{team}.*", team=team, caught_up=caught_up):
+            yield key, 0, raw
+
     async def _watch(self, team: str, caught_up: asyncio.Event) -> None:
         present = self._present[team] = set()
-        async for key, raw in self._records.watch(PLACEMENT, f"{team}.*", team=team, caught_up=caught_up):
+        self._watched = {k: v for k, v in self._watched.items() if k[0] != team}
+        async for key, revision, raw in self._watch_events(team, caught_up):
             agent = self._agent_of(team, key)
             if agent is None:
                 continue
+            self._record_watched(team, agent, revision=revision, deleted=(raw is None))
             if raw is None:
                 present.discard(agent)
                 if caught_up.is_set():  # a deleted key among the first values ended nothing new
@@ -233,6 +292,19 @@ class PlacedConsumers:
 
         try:
             await change
+        except _StalePlacementRead as stale:
+            wait = min(max(2 * waited, self._retry_seconds), self._recheck_seconds)
+            self._failed[(team, agent)] = _Retry(asyncio.get_running_loop().time() + wait, wait)
+            self._logger.warning(
+                "Placement re-read returned an older revision than the watch already saw; retrying later without changing consumers. "
+                "event=placement_read_stale team=%s agent=%s action=%s watched_revision=%s read_revision=%s retry_in=%s",
+                team,
+                agent,
+                action,
+                stale.watched_revision,
+                stale.read_revision,
+                wait,
+            )
         except Exception:
             wait = min(max(2 * waited, self._retry_seconds), self._recheck_seconds)
             self._failed[(team, agent)] = _Retry(asyncio.get_running_loop().time() + wait, wait)
@@ -249,10 +321,16 @@ class PlacedConsumers:
 
         async with self._lock:
             stored = await self._records.raw(PLACEMENT, f"{team}.{agent}")
+            if self._is_stale_read(team, agent, stored):
+                watched_rev = self._watched[(team, agent)][0]
+                raise _StalePlacementRead(
+                    team, agent, watched_revision=watched_rev, read_revision=None if stored is None else int(stored[0])
+                )
             if stored is None:
                 await self._remove_if_idle(team, agent)
                 return
             self._kept.discard((team, agent))  # a present key keeps its consumers, verified or not
+            self._idle_since.pop((team, agent), None)
             if self._verifies(team, agent, f"{team}.{agent}", stored[1]):
                 await self._create(team, agent)
 
@@ -260,8 +338,15 @@ class PlacedConsumers:
         """Remove the agent's consumers if its placement is still gone and its queues hold nothing; keep them otherwise."""
 
         async with self._lock:
-            if await self._records.raw(PLACEMENT, f"{team}.{agent}") is not None:
+            stored = await self._records.raw(PLACEMENT, f"{team}.{agent}")
+            if self._is_stale_read(team, agent, stored):
+                watched_rev = self._watched[(team, agent)][0]
+                raise _StalePlacementRead(
+                    team, agent, watched_revision=watched_rev, read_revision=None if stored is None else int(stored[0])
+                )
+            if stored is not None:
                 self._kept.discard((team, agent))  # placed again meanwhile: the watch brings its placement
+                self._idle_since.pop((team, agent), None)
                 return
             await self._remove_if_idle(team, agent)
 
@@ -269,20 +354,20 @@ class PlacedConsumers:
         """Create the agent's consumers, or update them to the contract's settings; the lock is held."""
 
         self._kept.discard((team, agent))
+        self._idle_since.pop((team, agent), None)
         await self._consumers.ensure_agent_consumers(team, agent)
 
     async def _remove_if_idle(self, team: str, agent: str) -> None:
-        """Remove the agent's consumers if its queues hold nothing, keep them otherwise.
+        """Remove the agent's consumers if its queues stay empty past the quiescence grace window (F16).
 
-        The lock is held and the agent's placement key was just read as gone. Until senders
-        publish to the partition streams (step 6) nothing can arrive between the backlog read
-        and the removal; from then on a message arriving in between stays stored with no
-        consumer, where the next agent placed under that id would get it, which the step
-        that adds the senders weighs.
+        The lock is held and the agent's placement key was just read as gone. Keeping consumers
+        alive for ``_unplaced_grace_seconds`` of continuous emptiness gives late gateway outbox
+        retries addressed to a replaced lead time to arrive and be drained before deletion.
         """
 
         backlog = await self._consumers.agent_backlog(team, agent)
         if not backlog.empty:
+            self._idle_since.pop((team, agent), None)
             if (team, agent) not in self._kept:
                 self._kept.add((team, agent))
                 self._logger.info(
@@ -290,6 +375,24 @@ class PlacedConsumers:
                     "empty. event=agent_consumers_kept team=%s agent=%s pending=%s ack_pending=%s stored=%s",
                     team, agent, backlog.pending, backlog.ack_pending, backlog.stored)
             return
+        if self._unplaced_grace_seconds > 0.0:
+            now = self._clock()
+            first_idle = self._idle_since.get((team, agent))
+            if first_idle is None:
+                self._idle_since[(team, agent)] = now
+                self._kept.add((team, agent))
+                self._logger.info(
+                    "An agent's placement ended and its queues are empty; keeping consumers for the quiescence "
+                    "grace window before removal. event=agent_consumers_grace_wait team=%s agent=%s grace_seconds=%.1f",
+                    team,
+                    agent,
+                    self._unplaced_grace_seconds,
+                )
+                return
+            if now - first_idle < self._unplaced_grace_seconds:
+                self._kept.add((team, agent))
+                return
+        self._idle_since.pop((team, agent), None)
         self._kept.discard((team, agent))
         if await self._consumers.delete_agent_consumers(team, agent):
             self._logger.info("Removed an agent's consumers: its placement ended and its queues are empty. "

@@ -100,11 +100,18 @@ class ClientBlobStore:
         team: str,
         register: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
         request_ids: Callable[[], str],
+        run_on_js_loop: Optional[Callable[[Awaitable[Any]], Awaitable[Any]]] = None,
     ) -> None:
         self._get_js = get_js
         self._team = team
         self._register = register
         self._request_ids = request_ids
+        self._run_on_js_loop = run_on_js_loop
+
+    async def _run_js(self, coro: Awaitable[Any]) -> Any:
+        if self._run_on_js_loop is None:
+            return await coro
+        return await self._run_on_js_loop(coro)
 
     async def _register_once(
         self,
@@ -159,9 +166,12 @@ class ClientBlobStore:
         ):
             return _make_ref()
 
-        for _attempt in range(MAX_REGISTER_ATTEMPTS):
+        async def _upload_once() -> None:
             js = await self._get_js()
             await put_blob(js, self._team, payload, owner)
+
+        for _attempt in range(MAX_REGISTER_ATTEMPTS):
+            await self._run_js(_upload_once())
             if await self._register_once(
                 sha256=sha256, size=size, reg_owner=reg_owner, person_ref=owner.person_ref
             ):
@@ -172,14 +182,17 @@ class ClientBlobStore:
         )
 
     async def get(self, ref: Mapping[str, Any], *, max_bytes: Optional[int] = None) -> bytes:
-        js = await self._get_js()
-        return await get_blob(
-            js,
-            self._team,
-            str(ref["sha256"]),
-            expected_size=int(ref["size"]),
-            max_bytes=max_bytes,
-        )
+        async def _download_once() -> bytes:
+            js = await self._get_js()
+            return await get_blob(
+                js,
+                self._team,
+                str(ref["sha256"]),
+                expected_size=int(ref["size"]),
+                max_bytes=max_bytes,
+            )
+
+        return bytes(await self._run_js(_download_once()))
 
 
 def _require_store(blobs: Optional[BlobStore]) -> BlobStore:

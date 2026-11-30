@@ -138,7 +138,18 @@ class StandInJetStream:
         self.calls.append(("list consumers", stream))
         names = sorted(name for held, name in self.consumers if held == stream)
         page = names[offset or 0:(offset or 0) + queues_module.CONSUMER_LIST_PAGE]
-        return [SimpleNamespace(name=name) for name in page]
+        result = []
+        for name in page:
+            pending, ack_pending = self.backlogs.get((stream, name), (0, 0))
+            result.append(
+                SimpleNamespace(
+                    name=name,
+                    config=self.consumers[(stream, name)],
+                    num_pending=pending,
+                    num_ack_pending=ack_pending,
+                )
+            )
+        return result
 
 
 def _matches(pattern: str, subject: str) -> bool:
@@ -764,3 +775,106 @@ def test_an_agents_consumers_are_deleted_and_listed_through_every_page(monkeypat
     assert asyncio.run(topology.delete_agent_consumers(TEAM, "researcher-0")) == 2
     assert asyncio.run(topology.delete_agent_consumers(TEAM, "researcher-0")) == 0
     assert asyncio.run(topology.agents_with_consumers(TEAM)) == set(agents[1:])
+
+
+def test_topology_ensure_creates_declared_edge_consumers_and_ensure_edge_consumers_is_idempotent() -> None:
+    js = StandInJetStream()
+    topology = topology_of(js)
+    asyncio.run(topology.ensure([TEAM], edges_by_team={TEAM: ("web", "chat")}))
+    stream = f"UA1_EDGE_WORK_{TEAM}"
+    assert (stream, f"edge~{TEAM}~web") in js.consumers
+    assert (stream, f"edge~{TEAM}~chat") in js.consumers
+    assert js.consumers[(stream, f"edge~{TEAM}~web")].filter_subject == f"ua.v1.{TEAM}.*.work.edge.web"
+    assert js.consumers[(stream, f"edge~{TEAM}~chat")].filter_subject == f"ua.v1.{TEAM}.*.work.edge.chat"
+
+    # Second ensure with the same edges makes no consumer changes; adding a new edge via ensure_edge_consumers creates only it.
+    before_calls = len(js.calls)
+    asyncio.run(topology.ensure_edge_consumers(TEAM, ("web", "chat")))
+    assert len(js.calls) == before_calls
+    asyncio.run(topology.ensure_edge_consumers(TEAM, ("web", "slack")))
+    assert (stream, f"edge~{TEAM}~slack") in js.consumers
+    assert js.consumers[(stream, f"edge~{TEAM}~slack")].filter_subject == f"ua.v1.{TEAM}.*.work.edge.slack"
+
+
+def test_c12_ensure_warns_and_deletes_empty_undeclared_edge_consumers_but_retains_non_empty(caplog) -> None:
+    """C12: Renamed or removed edges log a WARNING and are deleted once empty, but kept while holding messages."""
+
+    import logging
+
+    js = StandInJetStream()
+    topology = topology_of(js)
+    stream = f"UA1_EDGE_WORK_{TEAM}"
+
+    # Initial topology declares web, chat, and legacy.
+    asyncio.run(topology.ensure([TEAM], edges_by_team={TEAM: ("web", "chat", "legacy")}))
+    assert {(s, n) for s, n in js.consumers if s == stream} == {
+        (stream, f"edge~{TEAM}~web"),
+        (stream, f"edge~{TEAM}~chat"),
+        (stream, f"edge~{TEAM}~legacy"),
+    }
+
+    # Operator renames chat -> telegram and drops legacy.
+    # chat still has 2 pending messages; legacy is empty.
+    js.backlogs[(stream, f"edge~{TEAM}~chat")] = (2, 0)
+    js.subjects[stream] = {f"ua.v1.{TEAM}.lead-host.work.edge.chat": 2}
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(topology.ensure([TEAM], edges_by_team={TEAM: ("web", "telegram")}))
+
+    assert (stream, f"edge~{TEAM}~web") in js.consumers
+    assert (stream, f"edge~{TEAM}~telegram") in js.consumers
+    assert (stream, f"edge~{TEAM}~legacy") not in js.consumers, "empty undeclared edge consumer must be deleted"
+    assert (stream, f"edge~{TEAM}~chat") in js.consumers, "undeclared edge consumer with pending messages must stay"
+    assert "event=protocol1_undeclared_edge_consumer_deleted" in caplog.text
+    assert f"consumer=edge~{TEAM}~legacy" in caplog.text
+    assert "event=protocol1_undeclared_edge_consumer_retained" in caplog.text
+    assert f"consumer=edge~{TEAM}~chat" in caplog.text
+    assert "pending=2" in caplog.text
+
+    # Once chat drains (no pending, ack_pending, or stored messages), the next ensure deletes it.
+    caplog.clear()
+    js.backlogs.pop((stream, f"edge~{TEAM}~chat"), None)
+    js.subjects[stream] = {}
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(topology.ensure([TEAM], edges_by_team={TEAM: ("web", "telegram")}))
+
+    assert (stream, f"edge~{TEAM}~chat") not in js.consumers
+    assert "event=protocol1_undeclared_edge_consumer_deleted" in caplog.text
+    assert f"consumer=edge~{TEAM}~chat" in caplog.text
+
+    # Calling ensure without edges_by_team leaves existing edge consumers untouched.
+    asyncio.run(topology.ensure([TEAM]))
+    assert (stream, f"edge~{TEAM}~web") in js.consumers
+    assert (stream, f"edge~{TEAM}~telegram") in js.consumers
+
+
+def test_c18_ensure_warns_on_stored_messages_for_deleted_undeclared_edge(caplog) -> None:
+    """C18: After an empty undeclared edge consumer is deleted, messages later stored on that edge still trigger a WARNING."""
+
+    import logging
+
+    js = StandInJetStream()
+    topology = topology_of(js)
+    stream = f"UA1_EDGE_WORK_{TEAM}"
+
+    # Initial topology declares chat; operator renames chat -> telegram while chat is empty.
+    asyncio.run(topology.ensure([TEAM], edges_by_team={TEAM: ("chat",)}))
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(topology.ensure([TEAM], edges_by_team={TEAM: ("telegram",)}))
+    assert (stream, f"edge~{TEAM}~chat") not in js.consumers
+    assert (stream, f"edge~{TEAM}~telegram") in js.consumers
+
+    # An in-flight task now publishes its task.result to the old edge 'chat' (stored with no consumer).
+    caplog.clear()
+    js.subjects[stream] = {
+        f"ua.v1.{TEAM}.lead-host.work.edge.chat": 3,
+        f"ua.v1.{TEAM}.lead-host.work.edge.telegram": 1,
+    }
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(topology.ensure([TEAM], edges_by_team={TEAM: ("telegram",)}))
+
+    assert "event=protocol1_undeclared_edge_messages_stored" in caplog.text
+    assert "edge=chat" in caplog.text
+    assert "messages=3" in caplog.text
+    assert "consumer_present=false" in caplog.text
+    assert "edge=telegram" not in caplog.text

@@ -82,9 +82,12 @@ from custom_messages.contracts.routing_v1 import GatewayContext, ManagerEscalati
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskStatus
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskHistoryType
 from custom_messages.transport_codec import decode_envelope, encode_envelope
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.user_attachment_tools import inspect_user_attachment
+from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
 from runtime_settings.instance_layout import InstanceLayout
 from tests.broker_access_support import forget_task_context_keys
+from tests.protocol1_work_support import CapturedProtocol1Frame, attach_agent_protocol1_work
 from tests.task_work_support import use_agent
 from tests.test_conversation_attachments_regression import ANN, CONVERSATION, TEAM, _admit, _answer, _lead
 from tests.test_gateway_parallel_threads import _send, _web_chat_thread
@@ -161,6 +164,9 @@ def _worker(tmp_path: Path, layout: InstanceLayout, *, agent_id: str = WORKER_ID
     sequences = itertools.count(1)
     agent.team_comms = SimpleNamespace(send_message=AsyncMock(side_effect=lambda **_kwargs: next(sequences)))
     agent._conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / f"{agent_id}_artifacts")
+    from tests.test_conversation_attachments_regression import _TestUploadDirBlobStore
+
+    agent._blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
     agent._create_context_engine()
     return agent
 
@@ -226,15 +232,88 @@ class _Team:
 
     connected = True
 
-    def __init__(self, lead: Any, worker: Any) -> None:
+    def __init__(self, lead: Any, worker: Any, *, lead_p1: Any = None) -> None:
         self.lead = lead
         self.worker = worker
+        self.lead_p1 = lead_p1
         self.gateway: Any = None
+        self.p1: Any = None
         self.request: MessageEnvelope | None = None
         self.question: MessageEnvelope | None = None
         self.answer: MessageEnvelope | None = None
         self.work_id = ""
         self.later: list[MessageEnvelope] = []
+
+    async def on_protocol1_publish(self, captured: CapturedProtocol1Frame) -> None:
+        if captured.kind not in ("task.request", "task.answer"):
+            return
+        assert self.gateway is not None
+        body = captured.body
+        token = (
+            AuthorityTokenRecord.model_validate(captured.authority)
+            if captured.authority is not None
+            else None
+        )
+        if self.p1 is not None:
+            self.lead._protocol1_blob_store = self.p1.blob_store
+            self.worker._protocol1_blob_store = self.p1.blob_store
+        if captured.kind == "task.request":
+            work = body.get("work") or {}
+            task_id = str(body["task_id"])
+            req_record = self.gateway.state_store.get_request_by_task_id(task_id)
+            corr_id = req_record.correlation_id if req_record is not None else None
+            content: Any = Task(
+                task_id=task_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=str(body.get("instructions") or ""),
+                attachments=decode_protocol1_attachments(body.get("attachments")),
+            )
+            envelope = MessageEnvelope(
+                msg_content=content,
+                msg_header=MessageHeader(from_agent_id="gateway", to_routing_path=self.lead.id, agent_signature=""),
+                msg_meta=MessageMeta(
+                    msg_correlation_id=corr_id,
+                    conversation_id=work.get("conversation_id"),
+                    followup_to_task_id=work.get("follows_task_id"),
+                    requester_type=RequesterType.USER_REQUESTER,
+                    is_response_requested=True,
+                    gateway_context=GatewayContext(
+                        delivery_ref=work.get("delivery_ref"),
+                        delivery_mode=work.get("delivery_mode") or "interactive",
+                        task_context=token,
+                    ),
+                ),
+            )
+        else:
+            question_id = str(body["question_id"])
+            task_id = str(body["task_id"])
+            pending = self.gateway.state_store.get_pending_query(question_id)
+            corr_id = pending.correlation_id if pending is not None else None
+            conv_id = pending.conversation_id if pending is not None else None
+            content = TaskQuery(
+                task_query_id=question_id,
+                parent_task_id=task_id,
+                query_type=MessageMetaType.RESPONSE,
+                message=str(body.get("text") or body.get("decision") or ""),
+                attachments=decode_protocol1_attachments(body.get("attachments")),
+                selected_choice_ids=list(body.get("selected_choice_ids") or ()),
+            )
+            envelope = MessageEnvelope(
+                msg_content=content,
+                msg_header=MessageHeader(from_agent_id="gateway", to_routing_path=self.lead.id, agent_signature=""),
+                msg_meta=MessageMeta(
+                    msg_correlation_id=corr_id,
+                    conversation_id=conv_id,
+                    requester_type=RequesterType.USER_REQUESTER,
+                    is_response_requested=True,
+                    gateway_context=GatewayContext(
+                        delivery_ref="dr_" + "A" * 43,
+                        delivery_mode="interactive",
+                        task_context=token,
+                    ),
+                ),
+            )
+        await self.publish_durable(envelope, routing_key=self.lead.id)
 
     async def publish_durable(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
         del routing_key
@@ -282,7 +361,28 @@ class _Team:
             escalation.msg_content.task_id,
             [TaskQueryAction(task_query=TaskQuery(query_type=MessageMetaType.REQUEST, message=QUESTION))],
         )
-        self.question = _last_sent(lead, TaskQuery)
+        assert self.lead_p1 is not None
+        question_frame = self.lead_p1.js.task_questions()[-1]
+        qbody = question_frame.body
+        self.question = MessageEnvelope(
+            msg_content=TaskQuery(
+                task_query_id=str(qbody["question_id"]),
+                parent_task_id=str(qbody["task_id"]),
+                query_type=MessageMetaType.REQUEST,
+                message=str(qbody["text"]),
+            ),
+            msg_header=MessageHeader(from_agent_id=lead.id, agent_signature=""),
+            msg_meta=envelope.msg_meta.model_copy(
+                update={
+                    "requester_type": RequesterType.USER_REQUESTER,
+                    "is_response_requested": False,
+                    "gateway_context": GatewayContext(
+                        delivery_ref=qbody.get("delivery_ref") or envelope.msg_meta.gateway_context.delivery_ref,
+                        delivery_mode="interactive",
+                    ),
+                }
+            ),
+        )
 
     async def publish_operational(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
         # The gateway checks that a question's task is still known.
@@ -382,7 +482,8 @@ async def test_an_answer_to_a_workers_escalation_keeps_its_file_on_the_request_a
     tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     lead, worker = _lead(tmp_path, layout), _worker(tmp_path, layout)
-    team = _Team(lead, worker)
+    lead_p1 = attach_agent_protocol1_work(lead, tmp_path=tmp_path)
+    team = _Team(lead, worker, lead_p1=lead_p1)
     gateway = _web_chat_gateway(tmp_path, layout, team, monkeypatch)
     team.gateway = gateway
     # The lead's question goes to the person's chat through the team's gateway route.
@@ -834,7 +935,7 @@ async def test_a_worker_keeps_files_only_from_its_escalations_results_and_only_f
     assert (entry.details["message_id"], entry.details["message_type"]) == ("task_escalation", ESCALATION_RESULT_MESSAGE_TYPE)
     [refused] = _messages(caplog, "result_file_refused")
     assert f"reason=not_an_escalation attachment_id={other.attachment_id} task_id=task_work subtask_id=task_helper" in refused
-    [outside] = _messages(caplog, "attachment_outside_upload_folders")
+    [outside] = _messages(caplog, "attachment_missing_blob_ref")
     assert "task_id=task_work" in outside
 
 

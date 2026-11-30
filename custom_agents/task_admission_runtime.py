@@ -165,6 +165,11 @@ async def _handle_busy_delivery(
         return False
     # Requests use task admission above. Only deferred results/resumes can
     # fill this inbox; its outer handler retains broker custody until room frees.
+    stored_at = getattr(delivery, "stored_at", None)
+    if stored_at is not None and envelope.msg_header.stored_at is None:
+        envelope = envelope.model_copy(
+            update={"msg_header": envelope.msg_header.model_copy(update={"stored_at": stored_at})}
+        )
     await agent.deferred_inbox.admit(envelope)
     await delivery.ack()
     schedule_pending_work(agent)

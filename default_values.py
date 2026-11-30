@@ -57,6 +57,10 @@ MIN_QUEUE_BYTES = MIB
 # The largest message a protocol 1 work stream stores: a full-size frame with its headers
 # (every stream's max_message_bytes in the contract; checked by the same test).
 MAX_QUEUE_MESSAGE_BYTES = 263_168
+# Extra JetStream per-message storage overhead (subject, metadata, record framing) counted
+# against a stream's max_bytes limit on nats-server 2.15 (~84 bytes measured; 128 bytes gives
+# margin so the partition floor holds five full senders' worth of full-size messages, EA-1).
+QUEUE_MESSAGE_STORAGE_OVERHEAD_BYTES = 128
 # How many senders at the per-subject cap (transport.queues.max_messages_per_subject) a
 # partition stream keeps room beside. The stored subject names the sender, so each running
 # host that may send to an agent's queues is a sender of its own: every gateway, worker host
@@ -1337,30 +1341,6 @@ class InteractiveAppDefaultValues:
             "Attachment kinds accepted by built-in Web Chat.",
             onboarding_overridable=False,
         )
-    )
-    internal_website_attachment_nats_object_bucket: DefaultValue[str] = default_value(
-        "ua_attachments",
-        "NATS Object Store bucket for on-demand remote attachment copies.",
-        onboarding_overridable=False,
-    )
-    internal_website_attachment_nats_object_ttl_seconds: DefaultValue[int] = (
-        default_value(
-            86400,
-            "NATS Object Store retention for on-demand attachment copies.",
-            onboarding_overridable=False,
-        )
-    )
-    internal_website_attachment_nats_object_max_bytes: DefaultValue[Optional[int]] = (
-        default_value(
-            None,
-            "Optional maximum NATS Object Store bytes for remote attachment copies.",
-            onboarding_overridable=False,
-        )
-    )
-    internal_website_attachment_remote_copy_enabled: DefaultValue[bool] = default_value(
-        True,
-        "Whether the gateway can mirror Web Chat attachments to NATS Object Store on request.",
-        onboarding_overridable=False,
     )
     group_policy: DefaultValue[str] = default_value(
         "mention",

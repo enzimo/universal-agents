@@ -133,18 +133,6 @@ class GatewayManagerRuntime(GatewayManagerTransport, Protocol):
         None without JetStream (Status page).
         """
 
-    async def put_object(
-        self,
-        *,
-        bucket: str,
-        object_name: str,
-        path: str,
-        ttl_seconds: float | None = None,
-        max_bytes: int | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> object:
-        """Store an attachment object in the messaging runtime."""
-
 
 @runtime_checkable
 class GatewayEventOutput(Protocol):

@@ -22,6 +22,7 @@ from custom_agents.task_runtime_state import PlanRuntimeState
 from custom_agents.task_runtime_state import TaskRuntimeState
 import logging
 from custom_agents.deferred_message_runtime import DeferredHandoff, pending_deferred_handoff
+from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost, RuntimeRecoveryConflict
 from storage.runtime_state_repository import RuntimeStateRepository
 from custom_agents.task_runtime_state import WorkflowRuntimeState
@@ -134,12 +135,15 @@ class RuntimeSnapshotCoordinator:
         self, *, schedule_admission: "ScheduleOccurrenceV1 | None" = None,
         deferred_admission_task_id: Optional[str] = None,
         custody_takeover: TaskCustodyTakeover | None = None,
-    ) -> None:
+        replay_admission: Optional[ReplayAdmission] = None,
+    ) -> Optional[ReplayStatus]:
         owner_agent_id = self.identity.owner_agent_id
         if not owner_agent_id:
             if schedule_admission is not None:
                 raise ValueError("Schedule admission requires durable runtime identity")
-            return
+            if replay_admission is not None:
+                raise ValueError("Protocol 1 replay admission requires durable runtime identity")
+            return None
 
         # Every save checks the dispatch's exact message. Only the request's
         # explicit admission can remove it before the whole handler finishes.
@@ -149,10 +153,14 @@ class RuntimeSnapshotCoordinator:
                 raise handoff.failure
             while True:
                 try:
-                    self._write_runtime_state(
-                        owner_agent_id, schedule_admission, handoff, deferred_admission_task_id, custody_takeover
+                    return self._write_runtime_state(
+                        owner_agent_id,
+                        schedule_admission,
+                        handoff,
+                        deferred_admission_task_id,
+                        custody_takeover,
+                        replay_admission=replay_admission,
                     )
-                    return
                 except TaskCustodyTakenOver as taken:
                     self._release_taken_tasks(taken)
         except Exception as error:
@@ -163,32 +171,52 @@ class RuntimeSnapshotCoordinator:
         self, owner_agent_id: str, schedule_admission: "ScheduleOccurrenceV1 | None",
         handoff: Optional[DeferredHandoff], deferred_admission_task_id: Optional[str],
         custody_takeover: TaskCustodyTakeover | None,
-    ) -> None:
+        *,
+        replay_admission: Optional[ReplayAdmission] = None,
+    ) -> Optional[ReplayStatus]:
         if not self.task_state.tasks:
             self.runtime_state_store.clear_task_runtime(owner_agent_id)
             self._holds_custody = False
             self._saved_task_ids = frozenset()
-            return
+            return None
         consume_message = (
             handoff is not None and deferred_admission_task_id is not None
             and deferred_admission_task_id == handoff.admission_task_id
         )
-        self.runtime_state_store.save_task_runtime(
-            owner_agent_id=owner_agent_id,
-            owner_agent_name=self.identity.owner_agent_name,
-            team_id=self.identity.team_id,
-            owner_named_agent_type=self.identity.owner_named_agent_type,
-            runtime_state_json=json.dumps(self._export_runtime_state()),
-            expect_existing=self._holds_custody,
-            deferred_message_id=None if handoff is None else handoff.message_id,
-            consume_deferred_message=consume_message,
-            custody_takeover=custody_takeover,
-            **({"schedule_admission": schedule_admission} if schedule_admission is not None else {}),
-        )
+        if replay_admission is not None:
+            status: ReplayStatus = self.runtime_state_store.admit_protocol1_task_runtime(
+                owner_agent_id=owner_agent_id,
+                owner_agent_name=self.identity.owner_agent_name,
+                team_id=self.identity.team_id,
+                owner_named_agent_type=self.identity.owner_named_agent_type,
+                runtime_state_json=json.dumps(self._export_runtime_state()),
+                expect_existing=self._holds_custody,
+                replay_admission=replay_admission,
+                deferred_message_id=None if handoff is None else handoff.message_id,
+                consume_deferred_message=consume_message,
+                custody_takeover=custody_takeover,
+                **({"schedule_admission": schedule_admission} if schedule_admission is not None else {}),
+            )
+            if status is not ReplayStatus.NEW:
+                return status
+        else:
+            self.runtime_state_store.save_task_runtime(
+                owner_agent_id=owner_agent_id,
+                owner_agent_name=self.identity.owner_agent_name,
+                team_id=self.identity.team_id,
+                owner_named_agent_type=self.identity.owner_named_agent_type,
+                runtime_state_json=json.dumps(self._export_runtime_state()),
+                expect_existing=self._holds_custody,
+                deferred_message_id=None if handoff is None else handoff.message_id,
+                consume_deferred_message=consume_message,
+                custody_takeover=custody_takeover,
+                **({"schedule_admission": schedule_admission} if schedule_admission is not None else {}),
+            )
         self._holds_custody = True
         self._saved_task_ids = frozenset(self.task_state.tasks)
         if handoff is not None and consume_message:
             handoff.committed = True
+        return ReplayStatus.NEW if replay_admission is not None else None
 
     def _note_failed_save(self, error: Exception, handoff: Optional[DeferredHandoff]) -> None:
         if handoff is not None:

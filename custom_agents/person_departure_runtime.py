@@ -109,7 +109,7 @@ _RUNNING_OBJECTIVE_STATES = frozenset({ObjectiveStatus.PROPOSED, ObjectiveStatus
 # The person and chat fields of a schedule's gateway context. A moved team
 # schedule keeps none of the departed person's: the gateway's next refresh
 # fills them in for the new owner (routing_v1.PERSON_GATEWAY_FIELDS).
-_DEPARTED_ROUTE_FIELDS = ("task_context", "user_id", "session_key", "channel_name", "chat_id", "thread_id")
+_DEPARTED_ROUTE_FIELDS = ("task_context", "delivery_ref")
 _STANDING_WORDS = {
     PersonStanding.DISABLED: "was disabled",
     PersonStanding.REMOVED: "was removed from the team",

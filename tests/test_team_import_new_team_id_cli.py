@@ -40,7 +40,8 @@ NOW = datetime(2026, 9, 1, tzinfo=timezone.utc)
 # not move), as when a team keeps its id.
 REFUSED_FOR_ANY_TEAM = {
     ("schedules", key) for key in (
-        "session/sess_gone", "schedule/sched_gone", "schedule/heartbeat_launcher", "schedule/sched_aar",
+        "session/sess_gone", "schedule/sched_gone", "scheduled_target/sched_gone",
+        "schedule/heartbeat_launcher", "schedule/sched_aar",
         "heartbeat_item/hb_goal", "worker_binding/sched_sys_worker", "pool_limit/GhostAgent",
         "pool_limit/PersonalAdminAgent", "execution_job/exec_job_1",
     )
@@ -211,7 +212,6 @@ def _old_team(tmp_path: Path, registry: Any, monkeypatch: pytest.MonkeyPatch) ->
 
     # The team's maintenance schedule, as its manager stored it and vouched.
     maintenance = _maintenance_schedule(OLD, interval_seconds=7 * 3600)
-    maintenance.payload_meta.gateway_context.session_key = "sess_ana"
     store.add(maintenance, owner_vouched=True)
     create_gateway_state_repository(config.state_storage_settings).upsert_scheduled_target(
         scheduled_job_id=maintenance.schedule_id, session_key="sess_ana", conversation_id="conv_maintenance",

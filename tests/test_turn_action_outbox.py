@@ -45,7 +45,6 @@ from custom_messages.contracts.credentials_v1 import (
     ToolSetupRequestV1,
     ToolSetupResultV1,
 )
-from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
     MessageHeader,
@@ -192,7 +191,7 @@ async def test_setup_pages_for_delegated_work_route_to_the_configured_gateway(tm
     info = manager.get_task_info(parent.task_id)
     info.header.from_agent_id = "background_worker"
     info.header.response_routing_key = "background_worker"
-    info.meta.gateway_context = GatewayContext(session_key="session", canonical_user_id="owner")
+    info.meta.gateway_context = GatewayContext(delivery_ref="dr_session", canonical_user_id="owner")
     agent = _make_agent(tmp_path, task_manager=manager, instance_config_path="instance.yaml" if gateway_team else None)
     config = SimpleNamespace(manager=SimpleNamespace(team_id=gateway_team, response_queue_name="configured_gateway"))
     request = ToolSetupRequestV1(
@@ -215,7 +214,8 @@ async def test_setup_pages_for_delegated_work_route_to_the_configured_gateway(tm
     message = sent["message"]
     assert message.msg_content == request
     assert message.msg_header.idempotency_key == request.setup_request_id
-    assert message.msg_meta.gateway_context.session_key == "session"
+    assert message.msg_meta.gateway_context.delivery_ref == "dr_session"
+    assert not hasattr(message.msg_meta.gateway_context, "session_key")
 
 
 def test_raw_messages_cannot_carry_tool_setup_requests() -> None:
@@ -1050,7 +1050,7 @@ def test_user_guided_timeout_resolution_terminalizes_affected_child(
         agent._handle_task_query_message(
             task_query_msg=response,
             incoming_msg_header=MessageHeader(from_agent_id="gateway"),
-            incoming_msg_meta=MessageMeta(),
+            incoming_msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
         )
     )
 
@@ -1443,11 +1443,7 @@ def test_model_facing_task_response_preserves_gateway_metadata_and_route(
     assert task_info is not None
     task_info.meta.gateway_context = GatewayContext(
         gateway_instance_name="gateway_test",
-        session_key="web_chat:default:browser_1",
-        channel_name="web_chat",
-        user_id="browser_1",
-        chat_id="default",
-        thread_id="default",
+        delivery_ref="dr_web_browser_1",
         delivery_mode="interactive",
         original_message_id="browser_msg_1",
     )
@@ -1488,12 +1484,10 @@ def test_model_facing_task_response_preserves_gateway_metadata_and_route(
     assert sent_message.msg_meta.msg_correlation_id == "corr_parent"
     assert sent_message.msg_meta.conversation_id == "conv_parent"
     assert sent_message.msg_meta.gateway_context is not None
-    assert (
-        sent_message.msg_meta.gateway_context.session_key
-        == "web_chat:default:browser_1"
-    )
-    assert sent_message.msg_meta.gateway_context.channel_name == "web_chat"
-    assert sent_message.msg_meta.gateway_context.chat_id == "default"
+    assert sent_message.msg_meta.gateway_context.delivery_ref == "dr_web_browser_1"
+    assert sent_message.msg_meta.gateway_context.delivery_mode == "interactive"
+    for forbidden_field in ("session_key", "channel_name", "chat_id", "thread_id", "user_id"):
+        assert not hasattr(sent_message.msg_meta.gateway_context, forbidden_field)
 
 
 def test_failed_credential_deletion_result_sends_terminal_response_without_retry(
@@ -2252,6 +2246,8 @@ def test_live_agent_probe_timeout_does_not_fall_back_to_durable_status(
 def test_delegation_preserves_user_scope_and_sends_one_interactive_wait_notification(
     tmp_path,
 ) -> None:
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
     manager = _make_task_manager(tmp_path)
     parent = _add_active_parent_task(manager)
     parent_info = manager.get_task_info(parent.task_id)
@@ -2259,14 +2255,13 @@ def test_delegation_preserves_user_scope_and_sends_one_interactive_wait_notifica
     parent_info.meta.request_timezone = "America/Chicago"
     parent_info.meta.gateway_context = GatewayContext(
         gateway_instance_name="instance_test_user",
-        session_key="session_compare",
-        channel_name="telegram",
+        delivery_ref="dr_" + "C" * 43,
         canonical_user_id="usr_test_user",
-        chat_id="100200300",
         delivery_mode="interactive",
         original_message_id="2110",
     )
     agent = _make_agent(tmp_path, task_manager=manager)
+    p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     decision = StructuredAgentTurnDecision(
         actions=[
             DelegateTaskAction(
@@ -2295,18 +2290,13 @@ def test_delegation_preserves_user_scope_and_sends_one_interactive_wait_notifica
     delegated = next(
         envelope for envelope in sent if isinstance(envelope.msg_content, Task)
     )
-    notification = next(
-        envelope
-        for envelope in sent
-        if isinstance(envelope.msg_content, UserNotification)
-    )
+    [notify_frame] = p1.js.person_notifies()
     assert delegated.msg_meta.gateway_context.canonical_user_id == "usr_test_user"
     assert delegated.msg_meta.gateway_context is not parent_info.meta.gateway_context
     assert delegated.msg_meta.objective_id == "objective_compare_cars"
     assert delegated.msg_meta.request_timezone == "America/Chicago"
-    assert notification.msg_meta.gateway_context.canonical_user_id == "usr_test_user"
-    assert notification.msg_header.to_routing_path == "user_reply"
-    assert notification.msg_header.idempotency_key == f"notif_del_wait_{parent.task_id}"
+    assert notify_frame.body["recipient"] == {"type": "person", "delivery_ref": "dr_" + "C" * 43}
+    assert notify_frame.body["task_id"] == parent.task_id
 
     sent_again = asyncio.run(
         agent._notify_user_delegated_work_started(
@@ -2316,7 +2306,8 @@ def test_delegation_preserves_user_scope_and_sends_one_interactive_wait_notifica
         )
     )
     assert sent_again is False
-    assert len(agent.team_comms.send_message.await_args_list) == 2
+    assert len(agent.team_comms.send_message.await_args_list) == 1
+    assert len(p1.js.person_notifies()) == 1
 
 
 def test_partial_failure_blocks_later_actions_and_builds_inline_recovery_brief(

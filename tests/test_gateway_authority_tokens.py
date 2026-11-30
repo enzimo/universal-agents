@@ -22,14 +22,11 @@ from access_control.authority_verifier import (
     set_process_verifier,
 )
 from access_control.ownership import (
-    answer_context_id,
-    request_context_id,
     sent_files_access,
     steering_context_id,
 )
 from access_control.task_identity import resolve_task_identity
 from assistant_gateway.application.automated_submission import (
-    GatewayAutomationRequest,
     GatewayAutonomousTaskRequest,
 )
 from assistant_gateway.application.interactive_submission import (
@@ -83,6 +80,7 @@ from storage.runtime_state_repository import create_runtime_state_repository
 from storage.sqlite_connection import connect_sqlite
 from tests import message_contract_support as fixtures
 from tests import test_authority_tokens_and_verifier as tv
+from tests.protocol1_work_support import GatewayProtocol1TestHarness, attach_gateway_protocol1_work
 from tests.test_gateway_phase1 import _build_test_config, _CaptureGatewayManagerTransport
 
 
@@ -106,7 +104,9 @@ def _joined_gateway_host(
     return host_wrapper
 
 
-def _build_real_gateway(tmp_path: Path) -> tuple[UserGateway, _CaptureGatewayManagerTransport, GatewayMessageHost, AuthorityTokenVerifier, str, str]:
+def _build_real_gateway(
+    tmp_path: Path,
+) -> tuple[UserGateway, _CaptureGatewayManagerTransport, GatewayMessageHost, AuthorityTokenVerifier, str, str]:
     """Compose a real ``UserGateway`` wired with a joined protocol 1 ``GatewayMessageHost``."""
 
     config = _build_test_config(tmp_path)
@@ -123,6 +123,11 @@ def _build_real_gateway(tmp_path: Path) -> tuple[UserGateway, _CaptureGatewayMan
         token_signer=gw_host,
     )
     gateway._manager_client._manager_id = "agent_lead_1"
+    gateway._p1_harness = attach_gateway_protocol1_work(  # type: ignore[attr-defined]
+        gateway,
+        identity=gw_host.host.identity,
+        clock=gw_host.host.clock,
+    )
     person_id = config.user.canonical_user_id
     access_repo = AccessRepository(config.manager_storage_settings)
     person_row = access_repo.team_person(tv.TEAM, person_id)
@@ -200,6 +205,7 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     gateway, transport, _gw_host, verifier, person_id, person_ref = _build_real_gateway(tmp_path)
+    p1: GatewayProtocol1TestHarness = gateway._p1_harness  # type: ignore[attr-defined]
     route = GatewayRequestRoute(
         channel_name="cli",
         user_id=person_id,
@@ -214,14 +220,64 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
         default_owner_canonical_user_id=person_id,
         enforce_owner_scope=False,
     )
+    import hashlib
+
+    report_bytes = b"report bytes"
+    upload_path = gateway.config.layout.uploads_dir / "att_1_report.txt"
+    upload_path.parent.mkdir(parents=True, exist_ok=True)
+    upload_path.write_bytes(report_bytes)
     attachment = UserTaskAttachment(
         attachment_id="att_1",
         kind="document",
         filename="report.txt",
-        local_path="/uploads/report.txt",
-        size_bytes=12,
-        sha256="a" * 64,
+        size_bytes=len(report_bytes),
+        sha256=hashlib.sha256(report_bytes).hexdigest(),
     )
+    gateway.state_store.upsert_attachment(
+        attachment_id=attachment.attachment_id,
+        session_key=session.session_key,
+        conversation_id=session.conversation_id,
+        correlation_id=None,
+        filename=attachment.filename,
+        content_type=attachment.content_type,
+        kind=attachment.kind,
+        local_path=str(upload_path),
+        size_bytes=attachment.size_bytes,
+        sha256=attachment.sha256,
+        owner_canonical_user_id=person_id,
+    )
+
+    def _assert_valid_raw_authority(
+        raw_token: dict[str, Any],
+        *,
+        expected_root_task_id: str,
+        expected_request_id: str | None = None,
+        request_id_prefix: str | None = None,
+    ) -> Any:
+        wire = AuthorityToken.model_validate(raw_token)
+        assert wire.person == person_ref
+        assert person_id not in json.dumps(raw_token)
+        assert "schedule_id" not in raw_token
+        assert wire.bound_to.type == "root_task"
+        assert wire.bound_to.id == expected_root_task_id
+        if expected_request_id is not None:
+            assert wire.bound_to.request_id == expected_request_id
+        if request_id_prefix is not None:
+            assert wire.bound_to.request_id.startswith(request_id_prefix)
+        token = AuthorityTokenRecord.model_validate(raw_token)
+        resolved = resolve_task_identity(
+            verifier=verifier,
+            team_id=tv.TEAM,
+            task_context=token,
+            schedule_run=None,
+            schedule_runs=None,
+            valid_at=fixtures.NOW,
+            reached_at=fixtures.NOW,
+        )
+        assert resolved.person_id == person_id
+        assert resolved.context_id == wire.bound_to.request_id
+        assert resolved.root_task_id == expected_root_task_id
+        return resolved
 
     def _assert_valid_gateway_token(
         envelope: MessageEnvelope,
@@ -235,34 +291,18 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
         assert isinstance(token, AuthorityTokenRecord)
         dumped = json.loads(envelope.model_dump_json())
         raw_token = dumped["msg_meta"]["gateway_context"]["task_context"]
-        wire = AuthorityToken.model_validate(raw_token)
-        assert wire.person == person_ref
-        assert person_id not in json.dumps(raw_token)
-        assert "schedule_id" not in raw_token
-        assert wire.bound_to.type == "root_task"
-        assert wire.bound_to.id == expected_root_task_id
-        if expected_request_id is not None:
-            assert wire.bound_to.request_id == expected_request_id
-        if request_id_prefix is not None:
-            assert wire.bound_to.request_id.startswith(request_id_prefix)
-        resolved = resolve_task_identity(
-            verifier=verifier,
-            team_id=tv.TEAM,
-            task_context=token,
-            schedule_run=None,
-            schedule_runs=None,
-            valid_at=fixtures.NOW,
-            reached_at=fixtures.NOW,
+        resolved = _assert_valid_raw_authority(
+            raw_token,
+            expected_root_task_id=expected_root_task_id,
+            expected_request_id=expected_request_id,
+            request_id_prefix=request_id_prefix,
         )
-        assert resolved.person_id == person_id
-        assert resolved.context_id == wire.bound_to.request_id
-        assert resolved.root_task_id == expected_root_task_id
         # Carried unchanged through JSON serialization (delegations and replies).
         roundtripped = GatewayContext.model_validate_json(envelope.msg_meta.gateway_context.model_dump_json())
         assert roundtripped.task_context == token
         return resolved
 
-    # 1. Interactive chat submission (with attachment -> message_context_<sha256> and sent_files_access).
+    # 1. Interactive chat submission (protocol 1 task.request with UA1_BLOBS attachment + signed authority).
     monkeypatch.setattr(
         gateway._response_coordinator,
         "await_terminal_response",
@@ -276,27 +316,31 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
             attachments=(attachment,),
         )
     )
-    chat_env = transport.durable[-1][0]
-    assert isinstance(chat_env.msg_content, Task)
-    chat_sender = _assert_valid_gateway_token(
-        chat_env,
-        expected_root_task_id=chat_env.msg_content.task_id,
-        expected_request_id=request_context_id(chat_env.msg_content),
+    assert transport.durable == []
+    chat_frame = p1.js.task_requests()[-1]
+    chat_task_id = chat_frame.body["task_id"]
+    chat_conv_id = chat_frame.body["work"]["conversation_id"]
+    assert chat_frame.authority is not None
+    chat_sender = _assert_valid_raw_authority(
+        chat_frame.authority,
+        expected_root_task_id=chat_task_id,
+        request_id_prefix="message_context_",
     )
+    assert len(chat_frame.body["attachments"]) == 1
     assert sent_files_access(
         sender=chat_sender,
-        task_id=chat_env.msg_content.task_id,
-        conversation_id=chat_env.msg_meta.conversation_id,
+        task_id=chat_task_id,
+        conversation_id=chat_conv_id,
         person_id=person_id,
-        message_context_id=request_context_id(chat_env.msg_content),
-        message_conversation_id=chat_env.msg_meta.conversation_id,
+        message_context_id=chat_sender.context_id,
+        message_conversation_id=chat_conv_id,
     ).allowed
 
     # 2. Thread guidance (steering with attachment -> message_context_<sha256> and sent_files_access).
     steering = TaskSteering(
         steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
         message="Use this updated file",
-        target_task_id=chat_env.msg_content.task_id,
+        target_task_id=chat_task_id,
         target_correlation_id="corr_parent",
         attachments=[attachment],
     )
@@ -313,31 +357,31 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
         request_kind="interactive",
         request_text="Check this file",
         conversation_id=session.conversation_id,
-        active_task_id=chat_env.msg_content.task_id,
+        active_task_id=chat_task_id,
         run_state="running",
     )
     guidance_env = gateway._thread_guidance._envelope(held, target_req, "agent_lead_1")  # type: ignore[arg-type]
     assert guidance_env is not None and isinstance(guidance_env.msg_content, TaskSteering)
     guidance_sender = _assert_valid_gateway_token(
         guidance_env,
-        expected_root_task_id=chat_env.msg_content.task_id,
+        expected_root_task_id=chat_task_id,
         expected_request_id=steering_context_id(guidance_env.msg_content),
     )
     assert sent_files_access(
         sender=guidance_sender,
-        task_id=chat_env.msg_content.task_id,
+        task_id=chat_task_id,
         conversation_id=session.conversation_id,
         person_id=person_id,
         message_context_id=steering_context_id(guidance_env.msg_content),
         message_conversation_id=guidance_env.msg_meta.conversation_id,
     ).allowed
 
-    # 3. Clarification answer (with attachment -> message_context_<sha256> and sent_files_access).
+    # 3. Clarification answer (protocol 1 task.answer with UA1_BLOBS attachment + signed authority).
     question = TaskQuery(
         task_query_id="q_1",
         query_type=MessageMetaType.REQUEST,
         message="Which file?",
-        parent_task_id=chat_env.msg_content.task_id,
+        parent_task_id=chat_task_id,
     )
     await gateway._clarification_core.reply_to_task_query(
         question,
@@ -347,55 +391,40 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
         conversation_id=session.conversation_id,
         attachments=(attachment,),
     )
-    answer_env = transport.durable[-1][0]
-    assert isinstance(answer_env.msg_content, TaskQuery)
-    answer_sender = _assert_valid_gateway_token(
-        answer_env,
-        expected_root_task_id=chat_env.msg_content.task_id,
-        expected_request_id=answer_context_id(answer_env.msg_content),
+    assert transport.durable == []
+    answer_frame = p1.js.task_answers()[-1]
+    assert answer_frame.body["question_id"] == "q_1"
+    assert answer_frame.authority is not None
+    answer_sender = _assert_valid_raw_authority(
+        answer_frame.authority,
+        expected_root_task_id=chat_task_id,
+        request_id_prefix="message_context_",
     )
+    assert len(answer_frame.body["attachments"]) == 1
     assert sent_files_access(
         sender=answer_sender,
-        task_id=chat_env.msg_content.task_id,
+        task_id=chat_task_id,
         conversation_id=session.conversation_id,
         person_id=person_id,
-        message_context_id=answer_context_id(answer_env.msg_content),
-        message_conversation_id=answer_env.msg_meta.conversation_id,
+        message_context_id=answer_sender.context_id,
+        message_conversation_id=session.conversation_id,
     ).allowed
 
-    # 4. Automated submission (autonomous task + automation hook).
+    # 4. Automated submission (protocol 1 task.request).
     await gateway.automated_submission.submit_autonomous_task(
         GatewayAutonomousTaskRequest(
             instruction="Run daily check",
             session_key=session.session_key,
-            origin_kind="proactive",
+            origin_kind="heartbeat",
             route=route,
         )
     )
-    auto_env = transport.durable[-1][0]
-    assert isinstance(auto_env.msg_content, Task)
-    _assert_valid_gateway_token(
-        auto_env,
-        expected_root_task_id=auto_env.msg_content.task_id,
-        request_id_prefix="task_context_",
-    )
-
-    await gateway.automated_submission.submit_automation(
-        GatewayAutomationRequest(
-            automation_id="auto_123",
-            hook_name="quiet_hours",
-            original_envelope=chat_env,
-            rendered_original_user_text="Check this file",
-            allowed_decisions=("deliver_now",),
-            decision_instructions="Decide",
-            session_key=session.session_key,
-            route=route,
-        )
-    )
-    automation_env = transport.durable[-1][0]
-    _assert_valid_gateway_token(
-        automation_env,
-        expected_root_task_id="auto_123",
+    assert transport.durable == []
+    auto_frame = p1.js.task_requests()[-1]
+    assert auto_frame.authority is not None
+    _assert_valid_raw_authority(
+        auto_frame.authority,
+        expected_root_task_id=auto_frame.body["task_id"],
         request_id_prefix="task_context_",
     )
 
@@ -491,7 +520,7 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
         task_query_id="q_probe",
         session_key=session.session_key,
         conversation_id=session.conversation_id,
-        parent_task_id=chat_env.msg_content.task_id,
+        parent_task_id=chat_task_id,
     )
     assert await gateway._clarification_core._parent_is_active(probe_pending)  # type: ignore[arg-type]
     probe_env = transport.operational[-1][0]
@@ -1310,7 +1339,6 @@ async def test_gateway_refuses_unsigned_person_request_and_maintenance_waits_for
         "person_standing_command",
         "schedule_create_via_bridge",
         "autonomous_task",
-        "automation",
     ],
 )
 @pytest.mark.asyncio
@@ -1320,7 +1348,6 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
     """C21: every build_gateway_context entry point refuses unsigned publication with its defined outcome."""
 
     from assistant_gateway.application.automated_submission import (
-        GatewayAutomationRequest,
         GatewayAutonomousTaskRequest,
     )
     from assistant_gateway.application.operational_control import GatewayStopControlRequest
@@ -1481,37 +1508,6 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
         finally:
             gateway.automated_submission._requests.record = orig_record
         assert recorded == []
-    elif entry_point == "automation":
-        recorded_auto: list[Any] = []
-        orig_record_auto = gateway.automated_submission._requests.record
-        gateway.automated_submission._requests.record = lambda *a, **kw: (recorded_auto.append((a, kw)), orig_record_auto(*a, **kw))[1]
-        orig = MessageEnvelope(
-            msg_content=Task(task_id="t_orig_c21", task_type=MessageMetaType.REQUEST, problem_statement="hi"),
-            msg_header=MessageHeader(from_agent_id="gateway"),
-            msg_meta=MessageMeta(
-                gateway_context=GatewayContext(
-                    canonical_user_id=person_id,
-                    session_key=session.session_key,
-                )
-            ),
-        )
-        try:
-            with pytest.raises(GatewayAuthorityTokenUnavailable):
-                await gateway.automated_submission.submit_automation(
-                    GatewayAutomationRequest(
-                        automation_id="auto_c21",
-                        hook_name="test_hook",
-                        original_envelope=orig,
-                        rendered_original_user_text="hi",
-                        allowed_decisions=("deliver",),
-                        decision_instructions="decide",
-                        session_key=session.session_key,
-                        route=route,
-                    )
-                )
-        finally:
-            gateway.automated_submission._requests.record = orig_record_auto
-        assert recorded_auto == []
     else:
         raise AssertionError(f"Unhandled entry point: {entry_point}")
 

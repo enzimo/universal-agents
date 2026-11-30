@@ -14,6 +14,12 @@ from storage.schedule_worker_repository import ScheduleWorkerRepository
 from storage.schedule_occurrences import ensure_occurrence_schema
 from storage.scheduled_run_problems import ScheduledRunProblems
 from storage.change_ledger import ensure_ledger_tables, record_task_request_state, require_same_request_identity
+from storage.protocol1_replay_ledger import (
+    ReplayAdmission,
+    ReplayStatus,
+    admit_once,
+    ensure_replay_ledger_table,
+)
 from storage import task_custody_repository as custody
 from storage.task_custody_repository import (
     TaskCustodyConflict, TaskCustodyRow, TaskCustodyTakenOver, TaskCustodyTakeover,
@@ -110,6 +116,22 @@ class RuntimeStateRepository(Protocol):
         custody_takeover: TaskCustodyTakeover | None = None,
     ) -> None: ...
 
+    def admit_protocol1_task_runtime(
+        self,
+        *,
+        owner_agent_id: str,
+        owner_agent_name: Optional[str],
+        team_id: Optional[str],
+        owner_named_agent_type: Optional[str],
+        runtime_state_json: str,
+        expect_existing: bool,
+        replay_admission: ReplayAdmission,
+        schedule_admission: ScheduleOccurrenceV1 | None = None,
+        deferred_message_id: Optional[str] = None,
+        consume_deferred_message: bool = False,
+        custody_takeover: TaskCustodyTakeover | None = None,
+    ) -> ReplayStatus: ...
+
     def clear_task_runtime(self, owner_agent_id: str) -> None: ...
 
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]: ...
@@ -136,6 +158,20 @@ class RuntimeStateRepository(Protocol):
         first: bool,
         expect_existing: bool,
     ) -> None: ...
+
+    def admit_protocol1_deferred_message(
+        self,
+        *,
+        owner_agent_id: str,
+        owner_agent_name: Optional[str],
+        team_id: Optional[str],
+        owner_named_agent_type: Optional[str],
+        message_id: str,
+        envelope_json: str,
+        first: bool,
+        expect_existing: bool,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus: ...
 
     def remove_deferred_messages(
         self, *, owner_agent_id: str, message_ids: Sequence[str], expect_existing: bool,
@@ -312,6 +348,7 @@ class _RelationalRuntimeStateRepository:
             with self._connect() as conn:
                 begin_schema_setup(conn, __name__)
                 ensure_ledger_tables(conn, self._dialect)
+                ensure_replay_ledger_table(conn, self._dialect)
                 ensure_occurrence_schema(conn)
                 ScheduledRunProblems.ensure_schema(conn)
                 custody.ensure_schema(conn)
@@ -399,6 +436,119 @@ class _RelationalRuntimeStateRepository:
             raise
 
 
+    def _write_task_runtime_on_conn(
+        self,
+        conn: Any,
+        *,
+        owner_agent_id: str,
+        owner_agent_name: Optional[str],
+        team_id: Optional[str],
+        owner_named_agent_type: Optional[str],
+        parts: Any,
+        expect_existing: bool,
+        schedule_admission: ScheduleOccurrenceV1 | None,
+        custody_takeover: TaskCustodyTakeover | None,
+        deferred_message_id: Optional[str],
+        consume_deferred_message: bool,
+    ) -> None:
+        bind = self._dialect.bind
+        previous = conn.execute(
+            f"SELECT runtime_state_json FROM active_task_runtime WHERE owner_agent_id = {bind}{self._recovery_lock_clause}",
+            (owner_agent_id,),
+        ).fetchone()
+        if previous is None and expect_existing:
+            raise RuntimeCustodyLost(owner_agent_id, CustodyStore.TASK_RUNTIME)
+        previous_task_ids = set(parse_storage_header(previous[0])["task_order"]) if previous is not None else set()
+        if team_id and previous_task_ids:
+            self._refuse_taken_over_tasks(
+                conn, parts.records, previous_task_ids, owner_agent_id=owner_agent_id, team_id=team_id,
+            )
+        if deferred_message_id is not None:
+            check_deferred_message(
+                conn, self._dialect, DeferredMessageClaim(owner_agent_id, deferred_message_id),
+                consume=consume_deferred_message, logger=self._logger,
+            )
+        conn.execute(
+            f"""INSERT INTO active_task_runtime
+                (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, runtime_state_json, updated_at)
+            VALUES ({bind}, {bind}, {bind}, {bind}, {bind}, {bind})
+            ON CONFLICT(owner_agent_id) DO UPDATE SET
+                owner_agent_name = excluded.owner_agent_name, team_id = excluded.team_id,
+                owner_named_agent_type = excluded.owner_named_agent_type,
+                runtime_state_json = excluded.runtime_state_json, updated_at = excluded.updated_at""",
+            (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, parts.header_json, datetime.now(timezone.utc).isoformat()),
+        )
+        self._write_task_records(conn, owner_agent_id, parts.records, replace_all=True, team_id=team_id)
+        if schedule_admission is not None:
+            ScheduleWorkerRepository.commit_admission(conn, self._dialect, schedule_admission)
+        if team_id:
+            self._sync_task_custody(
+                conn, parts.records, previous_task_ids, owner_agent_id=owner_agent_id,
+                team_id=team_id, owner_named_agent_type=owner_named_agent_type,
+                takeover=custody_takeover,
+            )
+
+    def _validate_and_save_task_runtime(
+        self,
+        *,
+        owner_agent_id: str,
+        owner_agent_name: Optional[str],
+        team_id: Optional[str],
+        owner_named_agent_type: Optional[str],
+        runtime_state_json: str,
+        expect_existing: bool,
+        schedule_admission: ScheduleOccurrenceV1 | None,
+        custody_takeover: TaskCustodyTakeover | None,
+        deferred_message_id: Optional[str],
+        consume_deferred_message: bool,
+        replay_admission: Optional[ReplayAdmission] = None,
+    ) -> ReplayStatus:
+        if consume_deferred_message and deferred_message_id is None:
+            raise ValueError("Consuming a deferred message requires its message id")
+        parts = split_snapshot(decode_runtime_snapshot(runtime_state_json))
+        if schedule_admission is not None and (
+            ("tasks", schedule_admission.coalesced_into_task_id or schedule_admission.task_id) not in parts.records
+            or schedule_admission.agent_id != owner_agent_id
+            or schedule_admission.team_id != team_id
+            or schedule_admission.named_agent_type != owner_named_agent_type
+        ):
+            raise ValueError("Schedule admission must match durable task custody")
+        try:
+            with self._connect() as conn:
+                self._begin_recovery(conn)
+
+                def _apply(tx_conn: Any) -> None:
+                    self._write_task_runtime_on_conn(
+                        tx_conn,
+                        owner_agent_id=owner_agent_id,
+                        owner_agent_name=owner_agent_name,
+                        team_id=team_id,
+                        owner_named_agent_type=owner_named_agent_type,
+                        parts=parts,
+                        expect_existing=expect_existing,
+                        schedule_admission=schedule_admission,
+                        custody_takeover=custody_takeover,
+                        deferred_message_id=deferred_message_id,
+                        consume_deferred_message=consume_deferred_message,
+                    )
+
+                if replay_admission is not None:
+                    status = admit_once(conn, self._dialect, replay_admission, _apply)
+                    if status is not ReplayStatus.NEW:
+                        return status
+                else:
+                    _apply(conn)
+                conn.commit()
+                return ReplayStatus.NEW
+        except RuntimeCustodyLost as lost:
+            self._log_custody_refused(lost)
+            raise
+        except (TaskCustodyConflict, TaskCustodyTakenOver):
+            raise  # expected refusals; the admitting caller or the snapshot coordinator logs them
+        except Exception:
+            self._logger.exception("Failed to persist active runtime state", extra={"owner_agent_id": owner_agent_id})
+            raise
+
     def save_task_runtime(
         self, *, owner_agent_id: str, owner_agent_name: Optional[str], team_id: Optional[str],
         owner_named_agent_type: Optional[str], runtime_state_json: str, expect_existing: bool,
@@ -428,64 +578,49 @@ class _RelationalRuntimeStateRepository:
         previous save whose row another agent now holds refuses the save with
         ``TaskCustodyTakenOver`` before anything is written.
         """
-        if consume_deferred_message and deferred_message_id is None:
-            raise ValueError("Consuming a deferred message requires its message id")
-        parts = split_snapshot(decode_runtime_snapshot(runtime_state_json))
-        if schedule_admission is not None and (
-            ("tasks", schedule_admission.coalesced_into_task_id or schedule_admission.task_id) not in parts.records
-            or schedule_admission.agent_id != owner_agent_id
-            or schedule_admission.team_id != team_id
-            or schedule_admission.named_agent_type != owner_named_agent_type
-        ):
-            raise ValueError("Schedule admission must match durable task custody")
-        bind = self._dialect.bind
-        try:
-            with self._connect() as conn:
-                self._begin_recovery(conn)
-                previous = conn.execute(
-                    f"SELECT runtime_state_json FROM active_task_runtime WHERE owner_agent_id = {bind}{self._recovery_lock_clause}",
-                    (owner_agent_id,),
-                ).fetchone()
-                if previous is None and expect_existing:
-                    raise RuntimeCustodyLost(owner_agent_id, CustodyStore.TASK_RUNTIME)
-                previous_task_ids = set(parse_storage_header(previous[0])["task_order"]) if previous is not None else set()
-                if team_id and previous_task_ids:
-                    self._refuse_taken_over_tasks(
-                        conn, parts.records, previous_task_ids, owner_agent_id=owner_agent_id, team_id=team_id,
-                    )
-                if deferred_message_id is not None:
-                    check_deferred_message(
-                        conn, self._dialect, DeferredMessageClaim(owner_agent_id, deferred_message_id),
-                        consume=consume_deferred_message, logger=self._logger,
-                    )
-                conn.execute(
-                    f"""INSERT INTO active_task_runtime
-                        (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, runtime_state_json, updated_at)
-                    VALUES ({bind}, {bind}, {bind}, {bind}, {bind}, {bind})
-                    ON CONFLICT(owner_agent_id) DO UPDATE SET
-                        owner_agent_name = excluded.owner_agent_name, team_id = excluded.team_id,
-                        owner_named_agent_type = excluded.owner_named_agent_type,
-                        runtime_state_json = excluded.runtime_state_json, updated_at = excluded.updated_at""",
-                    (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, parts.header_json, datetime.now(timezone.utc).isoformat()),
-                )
-                self._write_task_records(conn, owner_agent_id, parts.records, replace_all=True, team_id=team_id)
-                if schedule_admission is not None:
-                    ScheduleWorkerRepository.commit_admission(conn, self._dialect, schedule_admission)
-                if team_id:
-                    self._sync_task_custody(
-                        conn, parts.records, previous_task_ids, owner_agent_id=owner_agent_id,
-                        team_id=team_id, owner_named_agent_type=owner_named_agent_type,
-                        takeover=custody_takeover,
-                    )
-                conn.commit()
-        except RuntimeCustodyLost as lost:
-            self._log_custody_refused(lost)
-            raise
-        except (TaskCustodyConflict, TaskCustodyTakenOver):
-            raise  # expected refusals; the admitting caller or the snapshot coordinator logs them
-        except Exception:
-            self._logger.exception("Failed to persist active runtime state", extra={"owner_agent_id": owner_agent_id})
-            raise
+        self._validate_and_save_task_runtime(
+            owner_agent_id=owner_agent_id,
+            owner_agent_name=owner_agent_name,
+            team_id=team_id,
+            owner_named_agent_type=owner_named_agent_type,
+            runtime_state_json=runtime_state_json,
+            expect_existing=expect_existing,
+            schedule_admission=schedule_admission,
+            custody_takeover=custody_takeover,
+            deferred_message_id=deferred_message_id,
+            consume_deferred_message=consume_deferred_message,
+        )
+
+    def admit_protocol1_task_runtime(
+        self,
+        *,
+        owner_agent_id: str,
+        owner_agent_name: Optional[str],
+        team_id: Optional[str],
+        owner_named_agent_type: Optional[str],
+        runtime_state_json: str,
+        expect_existing: bool,
+        replay_admission: ReplayAdmission,
+        schedule_admission: ScheduleOccurrenceV1 | None = None,
+        custody_takeover: TaskCustodyTakeover | None = None,
+        deferred_message_id: Optional[str] = None,
+        consume_deferred_message: bool = False,
+    ) -> ReplayStatus:
+        """Atomically record a protocol 1 replay entry and save the runtime snapshot in one transaction (C03)."""
+
+        return self._validate_and_save_task_runtime(
+            owner_agent_id=owner_agent_id,
+            owner_agent_name=owner_agent_name,
+            team_id=team_id,
+            owner_named_agent_type=owner_named_agent_type,
+            runtime_state_json=runtime_state_json,
+            expect_existing=expect_existing,
+            schedule_admission=schedule_admission,
+            custody_takeover=custody_takeover,
+            deferred_message_id=deferred_message_id,
+            consume_deferred_message=consume_deferred_message,
+            replay_admission=replay_admission,
+        )
 
     def _log_custody_refused(self, lost: RuntimeCustodyLost) -> None:
         self._logger.warning(
@@ -771,6 +906,56 @@ class _RelationalRuntimeStateRepository:
             (json.dumps(messages), datetime.now(timezone.utc).isoformat(), owner_agent_id),
         )
 
+    def _write_deferred_message(
+        self,
+        *,
+        owner_agent_id: str,
+        owner_agent_name: Optional[str],
+        team_id: Optional[str],
+        owner_named_agent_type: Optional[str],
+        message_id: str,
+        envelope_json: str,
+        first: bool,
+        expect_existing: bool,
+        replay_admission: Optional[ReplayAdmission] = None,
+    ) -> ReplayStatus:
+        envelope = json.loads(envelope_json)
+        try:
+            with self._connect() as conn:
+                self._begin_recovery(conn)
+
+                def _apply(tx_conn: Any) -> None:
+                    messages = self._locked_deferred_messages(tx_conn, owner_agent_id)
+                    if messages is None and expect_existing:
+                        raise RuntimeCustodyLost(owner_agent_id, CustodyStore.DEFERRED_MESSAGES)
+                    if messages is None:
+                        tx_conn.execute(
+                            f"""INSERT INTO agent_deferred_messages
+                                (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, messages_json, updated_at)
+                            VALUES ({", ".join([self._dialect.bind] * 6)})""",
+                            (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type,
+                             json.dumps([envelope]), datetime.now(timezone.utc).isoformat()),
+                        )
+                    elif all(deferred_message_id(item) != message_id for item in messages):
+                        self._write_deferred_messages(
+                            tx_conn, owner_agent_id, [envelope, *messages] if first else [*messages, envelope]
+                        )
+
+                if replay_admission is not None:
+                    status = admit_once(conn, self._dialect, replay_admission, _apply)
+                    if status is not ReplayStatus.NEW:
+                        return status
+                else:
+                    _apply(conn)
+                conn.commit()
+                return ReplayStatus.NEW
+        except RuntimeCustodyLost as lost:
+            self._log_custody_refused(lost)
+            raise
+        except Exception:
+            self._logger.exception("Failed to persist a deferred message", extra={"owner_agent_id": owner_agent_id})
+            raise
+
     def add_deferred_message(
         self,
         *,
@@ -789,32 +974,43 @@ class _RelationalRuntimeStateRepository:
         so a message another save has just taken out (a hand-off) cannot come
         back. With ``expect_existing`` the row must still be this owner's.
         """
-        envelope = json.loads(envelope_json)
-        try:
-            with self._connect() as conn:
-                self._begin_recovery(conn)
-                messages = self._locked_deferred_messages(conn, owner_agent_id)
-                if messages is None and expect_existing:
-                    raise RuntimeCustodyLost(owner_agent_id, CustodyStore.DEFERRED_MESSAGES)
-                if messages is None:
-                    conn.execute(
-                        f"""INSERT INTO agent_deferred_messages
-                            (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, messages_json, updated_at)
-                        VALUES ({", ".join([self._dialect.bind] * 6)})""",
-                        (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type,
-                         json.dumps([envelope]), datetime.now(timezone.utc).isoformat()),
-                    )
-                elif all(deferred_message_id(item) != message_id for item in messages):
-                    self._write_deferred_messages(
-                        conn, owner_agent_id, [envelope, *messages] if first else [*messages, envelope]
-                    )
-                conn.commit()
-        except RuntimeCustodyLost as lost:
-            self._log_custody_refused(lost)
-            raise
-        except Exception:
-            self._logger.exception("Failed to persist a deferred message", extra={"owner_agent_id": owner_agent_id})
-            raise
+        self._write_deferred_message(
+            owner_agent_id=owner_agent_id,
+            owner_agent_name=owner_agent_name,
+            team_id=team_id,
+            owner_named_agent_type=owner_named_agent_type,
+            message_id=message_id,
+            envelope_json=envelope_json,
+            first=first,
+            expect_existing=expect_existing,
+        )
+
+    def admit_protocol1_deferred_message(
+        self,
+        *,
+        owner_agent_id: str,
+        owner_agent_name: Optional[str],
+        team_id: Optional[str],
+        owner_named_agent_type: Optional[str],
+        message_id: str,
+        envelope_json: str,
+        first: bool,
+        expect_existing: bool,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        """Atomically record a protocol 1 replay entry and persist a deferred message in one transaction (C03)."""
+
+        return self._write_deferred_message(
+            owner_agent_id=owner_agent_id,
+            owner_agent_name=owner_agent_name,
+            team_id=team_id,
+            owner_named_agent_type=owner_named_agent_type,
+            message_id=message_id,
+            envelope_json=envelope_json,
+            first=first,
+            expect_existing=expect_existing,
+            replay_admission=replay_admission,
+        )
 
     def remove_deferred_messages(
         self, *, owner_agent_id: str, message_ids: Sequence[str], expect_existing: bool,

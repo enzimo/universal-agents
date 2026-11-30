@@ -6023,10 +6023,10 @@ back once it has recovered its streams (measured on 2.15.1 to the byte). It
 refuses every new or changed stream (10047) while its streams set aside as
 much or more (equality included), and every new message (10023) once they
 store more than that room; until then the streams it has keep taking
-messages. Since each team's streams set aside about 2.1 GiB, the attachment
-object store (`ua_attachments`, created on first use), a new team and a start
-after a change to the stream settings can fail on a disk the percentage
-findings call healthy. The warning (`storage_message_room:<entered at>`)
+messages. Since each team's streams (plus `OBJ_UA1_BLOBS`, created at startup
+with `transport.queues.max_bytes.blobs`) set aside about 2.1 GiB per team, a
+new team or a start after a change to the stream settings can fail on a disk
+the percentage findings call healthy. The warning (`storage_message_room:<entered at>`)
 compares three quarters of the store disk's free space and the account's
 stored bytes together with the account's `reserved_storage` (`MessageRoom`):
 at or below it, the next start would leave the server short. The server moves
@@ -6047,7 +6047,7 @@ start of the whole instance changes that room: freeing space does not end the
 problem, and a team-wide restart keeps the server running. When the streams
 store more than that room it refuses every new message too; the problem then
 says so first under its own title, on the same level, so administrators are
-not told twice. Streams without a byte limit (`ua_attachments` by default) can
+not told twice. Any stream created without a byte limit can
 store more than the room while less is set aside; that alone raises neither
 finding yet, though a finding shown for another reason says so. A start then
 takes new messages only once the free space is more than a third of what is
@@ -6065,8 +6065,8 @@ address in both `NATS_URL` and `NATS_SERVERS` (otherwise it is ignored with a
 warning). This is a hand-off to child processes, not a setting: the launcher's
 start of the server is the one place that knows the server is the bundled one
 and where its store is. The check reads the account's file figures whatever
-`transport.storage` says: the protocol 1 streams are file streams in the
-message contract, and only `ua_attachments` follows that setting. An external
+`transport.storage` says: the protocol 1 streams and `OBJ_UA1_BLOBS` are file
+streams in the message contract. An external
 server's store is on a disk the gateway cannot measure, so it gets neither
 finding; one with an account limit keeps the percentage finding, whose details
 show what the streams set aside. Neither finding has a
@@ -7918,16 +7918,31 @@ They serve the team's address (`svc.team`) and answer, so far:
   A queued 0.9 `ManagerScheduleCommand` is retired like the other command families:
   the lead tells the person it was not carried out and asks them to send it again.
 
-**Delivery references** (`custom_transport.protocol1.delivery_refs`): a schedule list for
-one chat names that chat as `dr_` and a keyed hash (HMAC-SHA256) of the gateway's session
-key, so frames never carry session keys, chat ids or account ids (a Signal chat id is a
-phone number). The launcher creates the key in the trust folder
-(`InstanceLayout.trust_delivery_ref_key_path`, mode 0600) before any host starts, and the
-gateway and the team services read it, so both compute the same reference; the team
-services compare it with the reference of each schedule's stored session. An unkeyed hash
-would let anyone holding a frame test a guessed chat id. Without the key (a gateway or
-team services started without the launcher) a chat's own list is refused with a logged
-warning, and a person's list across chats still works.
+**Delivery references and protocol 1 gateway work** (`custom_transport.protocol1.delivery_refs`,
+`assistant_gateway.protocol1_work`, `custom_agents.protocol1_work`, `team_services.work_inbox`):
+a person's request (`task.request`), result (`task.result`), question (`task.question`),
+answer (`task.answer`), notice (`person.notify`), and delivery receipt (`delivery.receipt`)
+travel as signed protocol 1 durable frames through persistent SQLite/PostgreSQL outboxes
+(`custom_transport.protocol1.durable_outbox`, sign-once saved bytes, copy-first to
+`UA1_TEAM_WORK_<team>`, backoff on JetStream `10077`) and pull receivers
+(`custom_transport.protocol1.durable_receiver` on `PullRunner(bind_only=True)` with
+atomic domain + replay-ledger transactions in `storage.protocol1_replay_ledger`).
+Every chat is named on the wire and in agent-side state only by an opaque `delivery_ref`
+(`dr_` plus a keyed HMAC-SHA256 of the gateway's session key, using
+`InstanceLayout.trust_delivery_ref_key_path`, mode 0600) and `delivery_mode`; no agent-side
+record, prompt, or `notify_user` result holds chat, channel, or account ids. Each gateway
+reads only its own `edge~<team>~<edge>` consumer(s) on `UA1_EDGE_WORK_<team>` (provisioned
+by the authority from explicit, disjoint per-team `edges` in `trust/expected-hosts.json`)
+and resolves `delivery_ref` strictly from its own sessions, requests, and scheduled targets
+(logging and refusing unknown references, never guessing). Attachments and oversized text
+travel through `UA1_BLOBS` (`OBJ_UA1_BLOBS`) with SHA-256 verification and owner-tracked
+retention (`TeamWorkInbox` records `root_task_id -> request_id` on `task.request` copies
+and starts retention countdown when the lead's terminal root `task.result` copy arrives;
+departure deletion in `team.delete_person_data` also passes the departing person's
+`delivery_refs` so dead-letter raw copies naming them only by `delivery_ref` are deleted).
+First-start upgrades from 0.9 run `instance_upgrades.gateway_work` (`state/upgrades/gateway-work.json`)
+to convert stored chat fields to delivery references, backfill gateway `edges`, and set aside
+old queued messages of moved kinds in `<prefix>_WORK` as `upgrade_old_format`.
 
 Every other operation is answered `unsupported` at once; today's team operations still
 run in the team lead's process and move here one family at a time.

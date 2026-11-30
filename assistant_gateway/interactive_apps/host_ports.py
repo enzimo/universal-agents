@@ -89,10 +89,12 @@ class LocalInteractiveAppAttachmentStore:
         application: InteractiveAppApplication,
         *,
         register_with_application: bool = True,
+        staged_local_paths: dict[str, Path] | None = None,
     ) -> None:
         self._policy = policy
         self._application = application
         self._register_with_application = register_with_application
+        self._staged_local_paths = staged_local_paths
 
     @property
     def max_file_bytes(self) -> int:
@@ -137,7 +139,7 @@ class LocalInteractiveAppAttachmentStore:
         origin: AttachmentOrigin,
         caption: str | None = None,
     ) -> StoredInboundAttachment:
-        return store_inbound_attachment_bytes_with_policy(
+        stored = store_inbound_attachment_bytes_with_policy(
             data=data,
             filename=filename,
             content_type=content_type,
@@ -147,6 +149,9 @@ class LocalInteractiveAppAttachmentStore:
             origin=origin,
             caption=caption,
         )
+        if self._staged_local_paths is not None:
+            self._staged_local_paths[stored.attachment.attachment_id] = stored.local_path
+        return stored
 
     def register_staged(
         self,
@@ -161,9 +166,12 @@ class LocalInteractiveAppAttachmentStore:
                 session_key=session_key,
                 conversation_id=conversation_id,
                 expires_at=stored.expires_at,
+                local_path=str(stored.local_path),
             )
 
     def discard_staged(self, stored: StoredInboundAttachment) -> None:
+        if self._staged_local_paths is not None:
+            self._staged_local_paths.pop(stored.attachment.attachment_id, None)
         stored.local_path.unlink(missing_ok=True)
 
 

@@ -1,8 +1,9 @@
-"""Late and repeated questions through real JetStream and gateway persistence."""
+"""Late and repeated questions through real JetStream (protocol 1) and gateway persistence."""
 
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,9 +22,27 @@ from custom_messages.contracts.routing_v1 import (
 from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery, TaskStatus
 from custom_messages.enums import MessageMetaType, RequesterType, TaskQueryReason
 from custom_transport.base import SubscriptionDelivery
+from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
 from id_generation import new_id
 from live_nats_client import LiveNatsClient, resolve_live_transport_settings
+from storage.protocol1_replay_ledger import ReplayStatus
 from tests.live_nats_support import flush_adapter_fully
+from tests.live_protocol1_work_support import (
+    delete_live_protocol1_streams,
+    ensure_live_protocol1_streams,
+    start_live_agent_protocol1_work,
+    start_live_gateway_protocol1_work,
+)
+
+
+class _RecordingDeferredInbox:
+    def __init__(self, replies: asyncio.Queue[MessageEnvelope]) -> None:
+        self._replies = replies
+
+    async def admit_with_replay(self, envelope: MessageEnvelope, *, replay_admission) -> ReplayStatus:
+        del replay_admission
+        self._replies.put_nowait(envelope)
+        return ReplayStatus.NEW
 
 
 @pytest.mark.asyncio
@@ -31,7 +50,7 @@ from tests.live_nats_support import flush_adapter_fully
 @pytest.mark.live
 @pytest.mark.nats
 async def test_late_and_repeated_pause_replies_over_nats(tmp_path):
-    team_id = new_id("query_test")
+    team_id = new_id("qry")
     config = GatewayInstanceConfig.create(
         instance_name=team_id,
         instance_root=str(tmp_path / "instance"),
@@ -39,6 +58,7 @@ async def test_late_and_repeated_pause_replies_over_nats(tmp_path):
         timezone="UTC",
         manager_agent_id=new_id("manager"),
     )
+    ensure_delivery_ref_key(config.layout)
     config.transport = resolve_live_transport_settings()
     config.delivery.quiet_hours.enabled = False
     delivered = asyncio.Queue()
@@ -53,14 +73,26 @@ async def test_late_and_repeated_pause_replies_over_nats(tmp_path):
 
     gateway = make_gateway()
     session = gateway.application.start_new_session()
+    delivery_ref = DeliveryRefs.load(config.layout, team_id).ref(session.session_key)
     correlation = new_id("correlation")
     parent = new_id("task")
+    gateway._request_service.record(
+        correlation_id=correlation,
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Run report",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        owner_canonical_user_id=config.user.canonical_user_id,
+        active_task_id=parent,
+        run_state="running",
+    )
     meta = MessageMeta(
         msg_correlation_id=correlation,
         conversation_id=session.conversation_id,
         requester_type=RequesterType.USER_REQUESTER,
         gateway_context=GatewayContext(
-            session_key=session.session_key,
+            delivery_ref=delivery_ref,
             delivery_mode="interactive",
             canonical_user_id=config.user.canonical_user_id,
         ),
@@ -76,8 +108,26 @@ async def test_late_and_repeated_pause_replies_over_nats(tmp_path):
             ),
         )
 
+    replies: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
+    fake_lead = SimpleNamespace(
+        id=config.manager.manager_agent_id,
+        team_id=team_id,
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        deferred_inbox=_RecordingDeferredInbox(replies),
+        task_manager=None,
+        instance_root=str(config.layout.root),
+    )
+
     async with LiveNatsClient(team_id, transport=config.transport) as manager:
-        replies = await manager.subscribe_route(config.manager.manager_agent_id)
+        js = manager.adapter._js
+        created_streams = await ensure_live_protocol1_streams(
+            js, team_id, agent_ids=[config.manager.manager_agent_id]
+        )
+        lead_p1 = await start_live_agent_protocol1_work(
+            fake_lead, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
+        )
+        gw_p1 = None
 
         async def answer_status(delivery):
             request = delivery.envelope.msg_content
@@ -106,9 +156,9 @@ async def test_late_and_repeated_pause_replies_over_nats(tmp_path):
             logical_route="status",
             delivery=SubscriptionDelivery.CORE,
         )
-        # The gateway asks about the parent task from its own connection.
         await flush_adapter_fully(manager.adapter)
         await gateway._manager_client.connect()
+        gw_p1 = await start_live_gateway_protocol1_work(gateway, js=js, edge_id="web")
         try:
             query = TaskQuery(
                 query_type=MessageMetaType.REQUEST,
@@ -117,11 +167,19 @@ async def test_late_and_repeated_pause_replies_over_nats(tmp_path):
                 query_reason=TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE,
             )
             # Deliver without a waiting HTTP/channel request, then restart the gateway.
-            await manager.publish(config.manager.response_queue_name, envelope(query))
+            await lead_p1.bridge.send_task_question(
+                query=query,
+                reply_edge="web",
+                delivery_ref=delivery_ref,
+                task_id=parent,
+                conversation_id=session.conversation_id,
+            )
             await asyncio.wait_for(delivered.get(), timeout=10)
+            await gw_p1.stop()
             await gateway._manager_client.close()
             gateway = make_gateway()
             await gateway._manager_client.connect()
+            gw_p1 = await start_live_gateway_protocol1_work(gateway, js=js, edge_id="web")
 
             for index in range(2):
                 replied_message = RepliedMessage(author="assistant", text=f"Earlier scheduled report {index}")
@@ -141,29 +199,35 @@ async def test_late_and_repeated_pause_replies_over_nats(tmp_path):
                     )
                 )
                 try:
-                    reply = await replies.get(timeout=10)
+                    reply = await asyncio.wait_for(replies.get(), timeout=10)
                     assert isinstance(reply.msg_content, TaskQuery)
                     assert reply.msg_content.query_type == MessageMetaType.RESPONSE
                     assert reply.msg_content.task_query_id == query.task_query_id
                     assert reply.msg_content.parent_task_id == parent
                     assert reply.msg_content.message == "1"
                     assert reply.msg_content.replied_message == replied_message
-                    assert reply.msg_meta.msg_correlation_id == correlation
-                    assert reply.msg_meta.conversation_id == session.conversation_id
                     if index == 0:
                         query = query.model_copy(
                             update={"task_query_id": new_id("query")}
                         )
-                        response = query
-                    else:
-                        response = Task(
+                        await lead_p1.bridge.send_task_question(
+                            query=query,
+                            reply_edge="web",
+                            delivery_ref=delivery_ref,
                             task_id=parent,
-                            task_type=MessageMetaType.RESPONSE,
-                            answer=TaskAnswer(answer="Finished"),
+                            conversation_id=session.conversation_id,
                         )
-                    await manager.publish(
-                        config.manager.response_queue_name, envelope(response)
-                    )
+                    else:
+                        await lead_p1.bridge.send_task_result(
+                            task=Task(
+                                task_id=parent,
+                                task_type=MessageMetaType.RESPONSE,
+                                answer=TaskAnswer(answer="Finished"),
+                            ),
+                            reply_edge="web",
+                            delivery_ref=delivery_ref,
+                            conversation_id=session.conversation_id,
+                        )
                     result = await asyncio.wait_for(answer, timeout=10)
                     assert result[0].message_type == (
                         "task_query" if index == 0 else "task"
@@ -174,7 +238,11 @@ async def test_late_and_repeated_pause_replies_over_nats(tmp_path):
                         await asyncio.gather(answer, return_exceptions=True)
             assert gateway.state_store.list_open_pending_queries(session.session_key) == []
         finally:
+            if gw_p1 is not None:
+                await gw_p1.stop()
+            await lead_p1.stop()
             await gateway._manager_client.close()
+            await delete_live_protocol1_streams(js, created_streams)
 
 
 @pytest.mark.asyncio
@@ -187,7 +255,7 @@ async def test_two_questions_in_one_chat_are_answered_in_order_over_nats(tmp_pat
 
     from assistant_gateway.application.pending_questions import QUESTION_WAITS_IN_LINE_TEXT
 
-    team_id = new_id("query_test")
+    team_id = new_id("qry")
     config = GatewayInstanceConfig.create(
         instance_name=team_id,
         instance_root=str(tmp_path / "instance"),
@@ -195,6 +263,7 @@ async def test_two_questions_in_one_chat_are_answered_in_order_over_nats(tmp_pat
         timezone="UTC",
         manager_agent_id=new_id("manager"),
     )
+    ensure_delivery_ref_key(config.layout)
     config.transport = resolve_live_transport_settings()
     config.delivery.quiet_hours.enabled = False
     delivered = asyncio.Queue()
@@ -209,18 +278,7 @@ async def test_two_questions_in_one_chat_are_answered_in_order_over_nats(tmp_pat
 
     gateway = make_gateway()
     session = gateway.application.start_new_session()
-
-    def meta(correlation_id):
-        return MessageMeta(
-            msg_correlation_id=correlation_id,
-            conversation_id=session.conversation_id,
-            requester_type=RequesterType.USER_REQUESTER,
-            gateway_context=GatewayContext(
-                session_key=session.session_key,
-                delivery_mode="interactive",
-                canonical_user_id=config.user.canonical_user_id,
-            ),
-        )
+    delivery_ref = DeliveryRefs.load(config.layout, team_id).ref(session.session_key)
 
     def envelope(content, response_meta):
         return MessageEnvelope(
@@ -247,9 +305,39 @@ async def test_two_questions_in_one_chat_are_answered_in_order_over_nats(tmp_pat
         report.task_query_id: (first_correlation, report),
         trip.task_query_id: (first_correlation if shared_correlation else new_id("correlation"), trip),
     }
+    for idx, (corr_id, q) in enumerate(asks.values()):
+        gateway._request_service.record(
+            correlation_id=f"{corr_id}_{idx}" if shared_correlation and idx > 0 else corr_id,
+            session_key=session.session_key,
+            request_kind="interactive",
+            request_text=q.message,
+            conversation_id=session.conversation_id,
+            followup_to_task_id=None,
+            owner_canonical_user_id=config.user.canonical_user_id,
+            active_task_id=q.parent_task_id,
+            run_state=None,
+        )
+
+    replies: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
+    fake_lead = SimpleNamespace(
+        id=config.manager.manager_agent_id,
+        team_id=team_id,
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        deferred_inbox=_RecordingDeferredInbox(replies),
+        task_manager=None,
+        instance_root=str(config.layout.root),
+    )
 
     async with LiveNatsClient(team_id, transport=config.transport) as manager:
-        replies = await manager.subscribe_route(config.manager.manager_agent_id)
+        js = manager.adapter._js
+        created_streams = await ensure_live_protocol1_streams(
+            js, team_id, agent_ids=[config.manager.manager_agent_id]
+        )
+        lead_p1 = await start_live_agent_protocol1_work(
+            fake_lead, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
+        )
+        gw_p1 = None
 
         async def answer_status(delivery):
             request = delivery.envelope.msg_content
@@ -272,21 +360,26 @@ async def test_two_questions_in_one_chat_are_answered_in_order_over_nats(tmp_pat
             logical_route="status",
             delivery=SubscriptionDelivery.CORE,
         )
-        # The gateway asks about the parent task from its own connection.
         await flush_adapter_fully(manager.adapter)
         await gateway._manager_client.connect()
+        gw_p1 = await start_live_gateway_protocol1_work(gateway, js=js, edge_id="web")
         try:
-            for correlation_id, question in asks.values():
-                # Both requests' response waits already ended.
-                await manager.publish(
-                    config.manager.response_queue_name, envelope(question, meta(correlation_id))
+            for _correlation_id, question in asks.values():
+                await lead_p1.bridge.send_task_question(
+                    query=question,
+                    reply_edge="web",
+                    delivery_ref=delivery_ref,
+                    task_id=question.parent_task_id,
+                    conversation_id=session.conversation_id,
                 )
             shown = [(await asyncio.wait_for(delivered.get(), timeout=10)).text for _ in range(2)]
             assert shown == [report.message, QUESTION_WAITS_IN_LINE_TEXT]
 
+            await gw_p1.stop()
             await gateway._manager_client.close()
             gateway = make_gateway()
             await gateway._manager_client.connect()
+            gw_p1 = await start_live_gateway_protocol1_work(gateway, js=js, edge_id="web")
 
             waiting = []
             try:
@@ -303,12 +396,10 @@ async def test_two_questions_in_one_chat_are_answered_in_order_over_nats(tmp_pat
                         )
                     )
                     waiting.append((answer, expected, text))
-                    reply = await replies.get(timeout=10)
-                    correlation_id, _ = asks[expected.task_query_id]
+                    reply = await asyncio.wait_for(replies.get(), timeout=10)
                     assert reply.msg_content.query_type == MessageMetaType.RESPONSE
                     assert reply.msg_content.task_query_id == expected.task_query_id
                     assert reply.msg_content.message == text
-                    assert reply.msg_meta.msg_correlation_id == correlation_id
                     if expected is report:
                         # The next question is shown once the first is answered.
                         next_shown = await asyncio.wait_for(delivered.get(), timeout=10)
@@ -317,17 +408,15 @@ async def test_two_questions_in_one_chat_are_answered_in_order_over_nats(tmp_pat
                 # A shared correlation must not give either answer the
                 # sibling task's final reply.
                 for answer, expected, text in reversed(waiting):
-                    correlation_id, _ = asks[expected.task_query_id]
-                    await manager.publish(
-                        config.manager.response_queue_name,
-                        envelope(
-                            Task(
-                                task_id=expected.parent_task_id,
-                                task_type=MessageMetaType.RESPONSE,
-                                answer=TaskAnswer(answer=f"Done: {text}"),
-                            ),
-                            meta(correlation_id),
+                    await lead_p1.bridge.send_task_result(
+                        task=Task(
+                            task_id=expected.parent_task_id,
+                            task_type=MessageMetaType.RESPONSE,
+                            answer=TaskAnswer(answer=f"Done: {text}"),
                         ),
+                        reply_edge="web",
+                        delivery_ref=delivery_ref,
+                        conversation_id=session.conversation_id,
                     )
                     result = await asyncio.wait_for(answer, timeout=10)
                     assert result[0].text == f"Done: {text}"
@@ -339,4 +428,8 @@ async def test_two_questions_in_one_chat_are_answered_in_order_over_nats(tmp_pat
                 await asyncio.gather(*(answer for answer, _, _ in waiting), return_exceptions=True)
             assert gateway.state_store.list_open_pending_queries(session.session_key) == []
         finally:
+            if gw_p1 is not None:
+                await gw_p1.stop()
+            await lead_p1.stop()
             await gateway._manager_client.close()
+            await delete_live_protocol1_streams(js, created_streams)

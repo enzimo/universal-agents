@@ -56,7 +56,6 @@ class _FakeManagerRuntime:
         self.on_operational = None
         self.durable: list[tuple[MessageEnvelope, str]] = []
         self.operational: list[tuple[MessageEnvelope, str]] = []
-        self.put_calls: list[dict[str, object]] = []
         self.operational_publish_hook = None
         self.durable_publish_hook = None
 
@@ -98,10 +97,6 @@ class _FakeManagerRuntime:
 
     async def team_streams(self, team: str) -> None:
         return None
-
-    async def put_object(self, **kwargs) -> object:
-        self.put_calls.append(dict(kwargs))
-        return object()
 
 
 def _settings(*, manager_id: str | None = "manager_1") -> GatewayManagerClientSettings:
@@ -512,30 +507,16 @@ async def test_a_lead_whose_host_runs_another_contract_takes_no_chats() -> None:
 
 
 @pytest.mark.asyncio
-async def test_manager_client_connects_before_object_transfer_and_closes() -> None:
+async def test_manager_client_connects_and_closes_runtime() -> None:
     runtime = _FakeManagerRuntime()
     client = _client(runtime)
 
-    await client.put_object(
-        bucket="attachments",
-        object_name="att/file.txt",
-        path="/tmp/file.txt",
-        ttl_seconds=60,
-        max_bytes=1024,
-        headers={"content-type": "text/plain"},
-    )
+    assert not hasattr(client, "put_object")
+    await client.connect()
+    assert runtime.connected is True
     await client.close()
 
-    assert runtime.put_calls == [
-        {
-            "bucket": "attachments",
-            "object_name": "att/file.txt",
-            "path": "/tmp/file.txt",
-            "ttl_seconds": 60,
-            "max_bytes": 1024,
-            "headers": {"content-type": "text/plain"},
-        }
-    ]
+    assert runtime.connected is False
     assert runtime.closed is True
 
 
@@ -563,14 +544,6 @@ async def test_manager_client_handles_transient_reconnect_without_false_not_conn
     # Cannot swap out a started runtime during a reconnect.
     with pytest.raises(RuntimeError, match="Cannot replace a connected gateway manager runtime"):
         client.set_runtime(_FakeManagerRuntime(), use_for_outbound=True)
-
-    # put_object must not re-invoke connect() during a transient reconnect.
-    await client.put_object(
-        bucket="attachments",
-        object_name="att/reconnect.txt",
-        path="/tmp/reconnect.txt",
-    )
-    assert runtime.connect_calls == 1
 
     # Publishes reach the transport (which waits out a blip or raises GatewayMessageServerReconnecting).
     async def raise_reconnecting(*_args):
@@ -683,6 +656,9 @@ async def test_interactive_submission_releases_request_on_transport_reconnecting
         GatewayInteractiveSubmissionService,
     )
     from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+    from custom_messages.contracts.routing_v1 import GatewayContext
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
 
     finished: list[str] = []
 
@@ -694,18 +670,28 @@ async def test_interactive_submission_releases_request_on_transport_reconnecting
             async def fail_publish(*_args, **_kwargs):
                 raise exc
 
-            self._manager = SimpleNamespace(publish_durable=fail_publish)
+            self._protocol1_work = SimpleNamespace(send_task_request=fail_publish)
 
-    envelope = _system_envelope("corr_reconn")
+    task = Task(task_type=MessageMetaType.REQUEST, problem_statement="check report")
+    gateway_context = GatewayContext.model_construct(
+        delivery_ref="dr_test_ref",
+        task_context=SimpleNamespace(person="person_test"),
+    )
 
     # GatewayMessageServerReconnecting: message was never sent, so thread request is
     # released and the caller answers the person (tests/test_gateway_message_server_reconnecting.py).
     stub_reconnecting = _StubSubmission(GatewayMessageServerReconnecting())
     sent = await GatewayInteractiveSubmissionService._publish_request(
         stub_reconnecting,  # type: ignore[arg-type]
-        envelope,
+        task,
+        gateway_context=gateway_context,
+        conversation_id="conv_1",
+        followup_to_task_id=None,
+        request_timezone="UTC",
         routing_key="lead_1",
         correlation_id="corr_reconn",
+        request_id="req_reconn",
+        parallel_thread=False,
     )
     assert sent is False
     assert finished == ["corr_reconn"]
@@ -715,8 +701,14 @@ async def test_interactive_submission_releases_request_on_transport_reconnecting
     with pytest.raises(RuntimeError, match="ack lost"):
         await GatewayInteractiveSubmissionService._publish_request(
             stub_generic,  # type: ignore[arg-type]
-            envelope,
+            task,
+            gateway_context=gateway_context,
+            conversation_id="conv_1",
+            followup_to_task_id=None,
+            request_timezone="UTC",
             routing_key="lead_1",
             correlation_id="corr_generic",
+            request_id="req_generic",
+            parallel_thread=False,
         )
     assert finished == ["corr_reconn"]

@@ -867,14 +867,20 @@ class ScheduleStore:
             default_cron_timezone=self.default_cron_timezone,
         )
 
+        effective_delivery_ref = (
+            delivery_ref
+            if delivery_ref is not None
+            else getattr(getattr(msg.payload_meta, "gateway_context", None), "delivery_ref", None)
+        )
+
         def decide(row: Optional[dict[str, Any]]) -> RowWrite:
             if row is None:
                 remaining = msg.repeat_count if remaining_count_override is _UNSET_REMAINING_COUNT else remaining_count_override
                 columns = _definition_columns(msg, remaining_count=remaining)
                 if owner_vouched is not None:
                     columns["owner_vouched"] = 1 if owner_vouched else 0
-                if delivery_ref is not None:
-                    columns["delivery_ref"] = delivery_ref
+                if effective_delivery_ref is not None:
+                    columns["delivery_ref"] = effective_delivery_ref
                 return RowWrite(columns=columns, insert=True, result=SCHEDULE_INSTALLED)
             if create_only:
                 return RowWrite(result=SCHEDULE_KEPT)
@@ -900,8 +906,8 @@ class ScheduleStore:
             elif (row.get("owner_canonical_user_id") or None) != columns.get("owner_canonical_user_id"):
                 # Owner changed without an explicit vouching decision: never inherit the previous owner's vouch.
                 columns["owner_vouched"] = 0
-            if delivery_ref is not None:
-                columns["delivery_ref"] = delivery_ref
+            if effective_delivery_ref is not None:
+                columns["delivery_ref"] = effective_delivery_ref
             return RowWrite(columns=columns, result=SCHEDULE_REPLACED)
 
         try:
@@ -944,13 +950,18 @@ class ScheduleStore:
             claim_team_id=team_id,
             default_cron_timezone=self.default_cron_timezone,
         )
+        effective_delivery_ref = (
+            delivery_ref
+            if delivery_ref is not None
+            else getattr(getattr(msg.payload_meta, "gateway_context", None), "delivery_ref", None)
+        )
 
         def _insert_new() -> RowWrite:
             columns = _definition_columns(msg, remaining_count=msg.repeat_count)
             columns["owner_vouched"] = 1 if owner_vouched else 0
             columns["run_permit_refusal"] = None
-            if delivery_ref is not None:
-                columns["delivery_ref"] = delivery_ref
+            if effective_delivery_ref is not None:
+                columns["delivery_ref"] = effective_delivery_ref
             digest = schedule_record_digest(msg)
             return RowWrite(
                 columns=columns,
@@ -1054,8 +1065,8 @@ class ScheduleStore:
                     columns["run_permit_json"] = None
                     columns["owner_permit_json"] = None
                     columns["run_permit_recheck_at"] = None
-                if delivery_ref is not None:
-                    columns["delivery_ref"] = delivery_ref
+                if effective_delivery_ref is not None:
+                    columns["delivery_ref"] = effective_delivery_ref
                 if existing_owner != owner_id:
                     columns["run_permit_recheck_at"] = None
                 new_digest = schedule_record_digest(written)
@@ -1807,9 +1818,8 @@ class ScheduleStore:
                     },
                     "gateway_context": {
                         "gateway_instance_name": getattr(gateway_context, "gateway_instance_name", None),
-                        "session_key": getattr(gateway_context, "session_key", None),
-                        "channel_name": getattr(gateway_context, "channel_name", None),
-                        "thread_id": getattr(gateway_context, "thread_id", None),
+                        "delivery_ref": getattr(gateway_context, "delivery_ref", None),
+                        "delivery_mode": getattr(gateway_context, "delivery_mode", None),
                         "scheduled_job_id": getattr(gateway_context, "scheduled_job_id", None),
                         "heartbeat_source_id": getattr(gateway_context, "heartbeat_source_id", None),
                     }
@@ -2182,9 +2192,11 @@ class ScheduleStore:
         return str(value) if value else None
 
     def set_delivery_ref(self, schedule_id: str, delivery_ref: Optional[str]) -> bool:
-        """Update the schedule row's opaque ``delivery_ref`` (and ``gateway_context.delivery_ref``
-        when no ``session_key`` is stored on the schedule). Used during team transfer import to
-        bind imported schedules to the destination instance's delivery-ref key."""
+        """Update the schedule row's opaque ``delivery_ref`` and ``gateway_context.delivery_ref``.
+
+        Used during team transfer import and first-start upgrade to bind schedules to
+        the destination instance's delivery-ref key.
+        """
 
         def decide(row: Optional[dict[str, Any]]) -> RowWrite:
             if row is None:
@@ -2193,7 +2205,7 @@ class ScheduleStore:
             if row.get("schedule_json"):
                 msg = _stored_message(row)
                 gc = getattr(getattr(msg, "payload_meta", None), "gateway_context", None)
-                if gc is not None and not getattr(gc, "session_key", None):
+                if gc is not None:
                     gc.delivery_ref = delivery_ref
                     columns["schedule_json"] = msg.model_dump_json()
             return RowWrite(columns=columns, result=True)

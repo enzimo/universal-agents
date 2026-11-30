@@ -289,7 +289,9 @@ Web Chat shows and saves full Knowledge pages up to `agent.knowledge.limits.max_
 (24,000 characters by default, up to 500,000) and notes up to `agent.knowledge.limits.max_note_chars`
 (up to 50,000). Text longer than 32,768 characters—or large pages with many notes, links, and
 backlinks—travels automatically through the team's temporary blob store (`UA1_BLOBS`, bounded by
-`transport.queues.max_bytes.blobs` with `agent.blob_retention_days` retention), so long pages,
+`transport.queues.max_bytes.blobs` with `agent.blob_retention_days` retention), just like
+person-request attachments, question-answer attachments, result and notice files, and long
+request or answer text, so long pages,
 revisions, notes, and proposals open and save directly in Web Chat without truncation.
 
 ### Conversations

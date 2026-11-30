@@ -296,7 +296,11 @@ async def test_a_served_address_answers_only_the_requesters_inbox_under_per_role
         assert answered.body.outcome == "ok" and handled == ["close_own"]
         assert (await js.stream_info(TEAM_WORK)).config.name == TEAM_WORK
         assert (await certificates.get("revocations.install_example")).value == revocations
-        assert services_client.errors.empty() and worker_client.errors.empty()
+        assert services_client.errors.empty()
+        # NATS 2.15.3+ also rejects forged $JS.API publish-reply subjects at the broker.
+        while not worker_client.errors.empty():
+            err = str(worker_client.errors.get_nowait()).lower()
+            assert "permissions violation for publish with reply" in err and "$js.api.stream.delete." in err
 
 
 @pytest.mark.asyncio

@@ -174,15 +174,11 @@ def build_request_conversation_context(
 
     conversation_id = getattr(msg_meta, "conversation_id", None)
     followup_to_task_id = getattr(msg_meta, "followup_to_task_id", None)
-    gateway_context = getattr(msg_meta, "gateway_context", None)
-    session_key = getattr(gateway_context, "session_key", None) if gateway_context else None
 
-    if not conversation_id and not session_key and not followup_to_task_id:
+    if not conversation_id and not followup_to_task_id:
         return ""
 
     lines = ["Request Conversation Context:"]
-    if session_key:
-        lines.append(f"- Current session_key: {session_key}")
     if conversation_id:
         lines.append(f"- Current conversation_id: {conversation_id}")
     if followup_to_task_id:

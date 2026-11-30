@@ -53,11 +53,17 @@ async def handoff(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", "test-token")
     monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
+    from custom_transport.protocol1.delivery_refs import ensure_delivery_ref_key
+
+    ensure_delivery_ref_key(config.layout)
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
     transport = _CaptureGatewayManagerTransport()
     gateway = UserGateway(
         config, output_sink=None, state_store=store, manager_transport=transport
     )
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
+
+    attach_gateway_protocol1_work(gateway)
     owner = config.user.canonical_user_id
     store.create_session(
         session_key="session_binding",
@@ -293,7 +299,7 @@ async def test_mismatched_lineage_never_opens_broker(handoff, field):
     elif field == "conversation":
         envelope.msg_meta.conversation_id = "another_conversation"
     elif field == "context_session":
-        envelope.msg_meta.gateway_context.session_key = "another_session"
+        envelope.msg_meta.gateway_context.delivery_ref = "dr_another_session"
     else:
         gateway.session_repository.upsert_session(
             session_key="session_binding",
@@ -410,6 +416,7 @@ async def test_the_setup_workflow_notice_shows_in_web_chat_with_its_link(handoff
     """set_up_tools tells the person about its workflow in one chat message (live run, 2026-09-28)."""
 
     from custom_messages.contracts.delivery_v1 import UserNotification
+    from custom_transport.protocol1.ids import new_message_id
 
     gateway, envelope, _create, _transport = handoff
     # Quiet hours (22:00-08:00 in the owner's zone by default) hold a non-urgent
@@ -418,6 +425,7 @@ async def test_the_setup_workflow_notice_shows_in_web_chat_with_its_link(handoff
     owner = gateway.config.user.canonical_user_id
     link = "http://gateway.example/workflows/access_flow_958d726dd6b4"
     notice = envelope.model_copy(deep=True)
+    notice.msg_header.message_id = new_message_id()
     notice.msg_content = UserNotification(
         text=f"I need 2 things before I can list your private repos: Access to GitHub; Sign in to GitHub. "
         f"Follow along here: {link}",

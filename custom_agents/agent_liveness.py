@@ -411,11 +411,23 @@ def prune_departed_agent_rows(agent: Any, now: datetime | None = None) -> int:
     moment = now or datetime.now(timezone.utc)
     gone_after = owner_gone_after(agent)
     store = _state_store(agent)
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    active_drains_fn = getattr(bridge, "active_gone_agent_drains", None)
+    protected_agent_ids: frozenset[str] = (
+        frozenset(active_drains_fn()) if callable(active_drains_fn) else frozenset()
+    )
     removed = 0
     decided: list[str] = []
     for status in store.query({"team_id": agent.team_id}):
         agent_id = status.self_id
         if not agent_id or agent_id == agent.id:
+            continue
+        if agent_id in protected_agent_ids:
+            agent._logger.debug(
+                "Deferred status-row pruning for a gone agent whose protocol 1 drain is still active. "
+                "event=agent_status_row_prune_deferred_for_drain agent_id=%s",
+                agent_id,
+            )
             continue
         last_seen = parse_utc(status.last_seen_at)
         if last_seen is not None and moment - last_seen < gone_after:

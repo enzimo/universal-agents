@@ -13,6 +13,7 @@ from default_values import STORAGE_DEFAULTS
 from storage.backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.operation_outcomes import CommandOutcome, StoredOutcome
+from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.conversation_repository import (
     create_conversation_repository,
     default_synopsis,
@@ -264,6 +265,25 @@ class ConversationStore:
             delivery_state=delivery_state,
             delivery_via=delivery_via,
             delivered_at=delivered_at,
+        )
+
+    def apply_protocol1_delivery_receipt(
+        self,
+        *,
+        task_id: str,
+        conversation_id: str,
+        delivery_state: str,
+        delivery_via: str,
+        delivered_at: str,
+        replay_admission: ReplayAdmission,
+    ) -> tuple[Optional[dict[str, Any]], ReplayStatus]:
+        return self._repository.apply_protocol1_delivery_receipt(
+            task_id=task_id,
+            conversation_id=conversation_id,
+            delivery_state=delivery_state,
+            delivery_via=delivery_via,
+            delivered_at=delivered_at,
+            replay_admission=replay_admission,
         )
 
     def list_conversations(

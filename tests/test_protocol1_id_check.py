@@ -491,7 +491,7 @@ def test_the_bundle_upgrades_the_file_and_starts_once_the_ids_fit(tmp_path, monk
     assert _run_bundle(path) == 0
 
     assert started.calls == ["nats", "seed", "launcher"]
-    assert yaml.safe_load(path.read_text(encoding="utf-8"))["schema_version"] == 15
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["schema_version"] == 16
     assert list(path.parent.glob(f"{path.name}.bak*"))
     assert GatewayInstanceConfig.load_saved(path).layout.protocol1_ids_check_path.exists()
 
@@ -559,7 +559,7 @@ def test_a_file_upgraded_before_the_check_gets_the_backup_to_put_back(tmp_path) 
     lines = (check_ids_before_upgrade(config, lambda: storage) or "").splitlines()
 
     assert lines[1] == (
-        f"The configuration file {path} was already upgraded to schema_version 15 for this version, which 0.9.x "
+        f"The configuration file {path} was already upgraded to schema_version 16 for this version, which 0.9.x "
         f"cannot read. Before starting 0.9.x again, put back {path}.bak.v12 as instance_config.yaml."
     )
     assert backup == path.with_name("instance_config.yaml.bak.v12")
@@ -586,7 +586,7 @@ def test_once_the_check_passed_a_startup_type_that_does_not_fit_gets_a_short_ref
     path = _version_12_file(tmp_path, team=TEAM, types=(AT_TYPE_CAP,))
     _Started(monkeypatch)
     assert _run_bundle(path) == 0
-    assert yaml.safe_load(path.read_text(encoding="utf-8"))["schema_version"] == 15
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["schema_version"] == 16
     assert path.with_name("instance_config.yaml.bak.v12").exists()
     started_only = "Started" + "z" * 18
     _catalog(tmp_path, (AT_TYPE_CAP, OVER_TYPE_CAP))

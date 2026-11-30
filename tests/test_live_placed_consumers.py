@@ -69,7 +69,7 @@ async def follow(authority: InstallationAuthority, stop: asyncio.Event) -> async
     """Run ``follow_placements`` until ``stop``; return once it caught up."""
 
     previous = authority.placements
-    task = asyncio.create_task(authority.follow_placements(stop))
+    task = asyncio.create_task(authority.follow_placements(stop, unplaced_grace_seconds=0.0))
     await eventually(lambda: _caught_up(authority, previous))
     return task
 

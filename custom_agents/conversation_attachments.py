@@ -131,10 +131,11 @@ on its own message for the model's direct image input the same way
 
 from __future__ import annotations
 
+import asyncio
+import hmac
+import io
 import logging
-import os
-import stat
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -143,7 +144,6 @@ from typing import Any, BinaryIO, Optional
 
 from pydantic import ValidationError
 
-from access_control import safe_open
 from access_control.authority_verifier import IdentityRejected
 from access_control.ownership import (
     OwnershipDecision,
@@ -159,6 +159,15 @@ from custom_messages.contracts.access_v2 import TaskContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery, TaskSteering
 from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
+from custom_transport.protocol1.blob_errors import (
+    MAX_TASK_ATTACHMENT_BYTES,
+    BlobCorrupted,
+    BlobError,
+    BlobTooLarge,
+    canonical_sha256_b64url,
+    sha256_unpadded,
+    validate_sha256,
+)
 from runtime_settings.instance_layout import InstanceLayout
 from storage.turn_attachments import INVENTORY_LIMIT, TurnAttachment, attachment_summary
 
@@ -238,9 +247,10 @@ UPLOAD_NO_LOCAL_COPY = "no_local_copy"
 UPLOAD_NOT_ON_THIS_HOST = "not_on_this_host"
 UPLOAD_FILE_MISSING = "file_missing"
 # The plural stays: 0.9.12 shipped this reason code and its log event
-# (``event=attachment_outside_upload_folders``); since 0.10 there is one folder.
+# (``event=attachment_outside_upload_folders``); since 0.10 uploads live in UA1_BLOBS.
 UPLOAD_OUTSIDE_FOLDERS = "outside_upload_folders"
 UPLOAD_UNREADABLE = "unreadable"
+UPLOAD_CORRUPTED = "corrupted"
 # What the model is told about an upload whose file was deleted, whether before
 # it was found (``locate_upload``) or while it was being read
 # (``custom_tools.task_uploads.read_failed``).
@@ -248,11 +258,14 @@ UPLOAD_GONE_MESSAGE = (
     "This file is no longer stored: uploads are deleted after the team's upload retention period "
     "or when their person leaves the team. Ask the person to send it again."
 )
-# What the model is told about an upload this host has but cannot read
-# (``UPLOAD_UNREADABLE``): a fixed text, since the error's own names the path.
+# What the model is told about an upload that could not be fetched from UA1_BLOBS.
 UPLOAD_UNREADABLE_MESSAGE = (
-    "This file is stored on this host but could not be read; the error was logged for the team's operators. "
+    "This file could not be read from the team blob store (UA1_BLOBS); the error was logged for the team's operators. "
     "If the request needs it, ask the person to send it again."
+)
+UPLOAD_CORRUPTED_MESSAGE = (
+    "This file failed SHA-256 integrity verification in UA1_BLOBS and was refused. "
+    "Ask the person to send it again."
 )
 
 
@@ -884,55 +897,167 @@ class UploadFolder:
         return self.path in path.parents
 
 
-def points_into_upload_folder(attachment: UserTaskAttachment, upload_folder: UploadFolder) -> bool:
-    """Whether the record's local copy lies in ``upload_folder`` (False without a local copy).
+def _validated_blob_ref(attachment: UserTaskAttachment) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Return ``(blob_ref, expected_b64_sha256)`` when ``attachment`` has a self-consistent ``UA1_BLOBS`` ref.
 
-    Decided from the record and the folder alone: the path is resolved as
-    ``locate_upload`` resolves it, but the file is never opened or checked,
-    so a caller that only needs to know where a record points (the upgrade
-    notice, ``custom_agents.stuck_tasks``) logs nothing about a file it
-    cannot read.
+    Returns ``(None, None)`` when no blob ref is present, or raises ``BlobCorrupted`` when the
+    blob ref's digest or size disagrees with ``attachment.sha256`` / ``attachment.size_bytes``.
     """
 
-    resolved = _resolved_local_path(attachment)
-    return resolved is not None and upload_folder.contains(resolved)
+    blob_ref = attachment.blob_ref()
+    if blob_ref is None:
+        return None, None
+    try:
+        ref_sha = validate_sha256(str(blob_ref["sha256"]))
+        expected_sha = canonical_sha256_b64url(attachment.sha256)
+    except ValueError as exc:
+        raise BlobCorrupted(f"Attachment {attachment.attachment_id!r} has an invalid SHA-256 digest: {exc}") from exc
+    if not hmac.compare_digest(ref_sha, expected_sha):
+        raise BlobCorrupted(
+            f"Attachment {attachment.attachment_id!r} blob_ref sha256 does not match attachment.sha256."
+        )
+    ref_size = int(blob_ref["size"])
+    if ref_size < 0 or ref_size != int(attachment.size_bytes):
+        raise BlobCorrupted(
+            f"Attachment {attachment.attachment_id!r} blob_ref size {ref_size} does not match size_bytes {attachment.size_bytes}."
+        )
+    return dict(blob_ref), ref_sha
 
 
-def _resolved_local_path(attachment: UserTaskAttachment) -> Optional[Path]:
-    local_path = attachment.local_path()
-    return Path(local_path).expanduser().resolve() if local_path else None
+def has_valid_blob_ref(attachment: UserTaskAttachment) -> bool:
+    """Whether ``attachment`` carries a valid, self-consistent protocol 1 ``UA1_BLOBS`` reference."""
+
+    try:
+        ref, _sha = _validated_blob_ref(attachment)
+    except BlobCorrupted:
+        return False
+    return ref is not None
+
+
+def points_into_upload_folder(attachment: UserTaskAttachment, upload_folder: Optional[UploadFolder] = None) -> bool:
+    """Whether ``attachment`` carries a valid protocol 1 ``UA1_BLOBS`` reference (replacing disk upload paths)."""
+
+    del upload_folder
+    return has_valid_blob_ref(attachment)
+
+
+def resolve_agent_blob_store(agent: Any) -> tuple[Optional[Any], Optional[asyncio.AbstractEventLoop]]:
+    """Return ``(blob_store, running_loop)`` for an agent or ``TurnRuntimeSettings``."""
+
+    from custom_agents.agent_requests import agent_blob_store, process_host
+
+    store = (
+        getattr(agent, "blob_store", None)
+        or getattr(agent, "_blob_store", None)
+        or getattr(getattr(agent, "_protocol1_work_bridge", None), "_blob_store", None)
+    )
+    if store is None:
+        store = agent_blob_store(agent)
+    host = process_host()
+    candidates = (
+        getattr(host, "loop", None) if host is not None else None,
+        getattr(agent, "_runtime_loop", None),
+    )
+    running_loop: Optional[asyncio.AbstractEventLoop] = None
+    for candidate in candidates:
+        if isinstance(candidate, asyncio.AbstractEventLoop) and candidate.is_running() and not candidate.is_closed():
+            running_loop = candidate
+            break
+    return store, running_loop
+
+
+def _run_blob_coro_sync(
+    coro: Any,
+    *,
+    loop: Optional[asyncio.AbstractEventLoop] = None,
+    timeout: float = 30.0,
+) -> Any:
+    """Run an async ``UA1_BLOBS`` fetch from a synchronous tool worker thread or sync test."""
+
+    import concurrent.futures
+
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    try:
+        if loop is not None and loop.is_running() and not loop.is_closed() and current_loop is not loop:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+            try:
+                return future.result(timeout=timeout)
+            except (TimeoutError, concurrent.futures.TimeoutError):
+                future.cancel()
+                raise
+        if current_loop is None:
+            return asyncio.run(asyncio.wait_for(coro, timeout=timeout))
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            future = pool.submit(asyncio.run, asyncio.wait_for(coro, timeout=timeout))
+            return future.result(timeout=timeout)
+        except (TimeoutError, concurrent.futures.TimeoutError):
+            future.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    except (TimeoutError, concurrent.futures.TimeoutError) as exc:
+        raise BlobError(f"Timed out reading attachment from UA1_BLOBS after {timeout:g}s.") from exc
 
 
 @dataclass(frozen=True)
 class LocatedUpload:
-    """An upload's bytes on this host: a regular file inside an upload folder.
+    """An upload's verified reference in protocol 1 ``UA1_BLOBS``.
 
-    ``path`` is resolved and lies below ``folder``. Read it with
-    ``read_bytes`` or ``reader``, which open it from ``folder`` one component
-    at a time without following links (``access_control.safe_open``), so a
-    link swapped in after ``locate_upload`` checked the path is refused, not
-    followed.
+    ``path`` is a synthetic filename-only ``Path`` used solely for extension and
+    MIME detection (never a host filesystem path). ``read_bytes``,
+    ``read_bytes_async``, and ``reader`` download from ``UA1_BLOBS`` through
+    ``fetch_verified_blob`` and refuse any size or SHA-256 mismatch with
+    ``BlobCorrupted``.
     """
 
     path: Path
     size_bytes: int
-    folder: Path
+    blob_ref: Mapping[str, Any]
+    expected_sha256_b64: str
+    blob_store: Any
+    loop: Optional[asyncio.AbstractEventLoop] = None
 
-    def _parts(self) -> tuple[str, ...]:
-        return self.path.relative_to(self.folder).parts
+    async def read_bytes_async(self, *, max_bytes: int) -> bytes:
+        """Download and verify the blob bytes against ``max_bytes``, exact size, and SHA-256."""
+
+        if self.size_bytes > max_bytes:
+            raise BlobTooLarge(
+                f"Blob size {self.size_bytes:,} bytes exceeds the maximum allowed {max_bytes:,} bytes."
+            )
+        from custom_transport.protocol1.work_blobs import fetch_verified_blob
+
+        try:
+            data = await fetch_verified_blob(self.blob_store, self.blob_ref, max_bytes=max_bytes)
+        except (BlobError, asyncio.CancelledError):
+            raise
+        except Exception as exc:  # noqa: BLE001 - wrap transient NATS/JetStream/host/timeout errors (C63)
+            raise BlobError(
+                f"Failed to read attachment from UA1_BLOBS ({type(exc).__name__}): {exc}"
+            ) from exc
+        actual_sha = sha256_unpadded(data)
+        if not hmac.compare_digest(actual_sha, self.expected_sha256_b64):
+            raise BlobCorrupted(
+                f"Downloaded attachment SHA-256 mismatch (expected {self.expected_sha256_b64}, got {actual_sha})."
+            )
+        return data
 
     def read_bytes(self, *, max_bytes: int) -> bytes:
-        """The file's bytes; ``safe_open.UnsafePath`` when it is larger than ``max_bytes`` or unsafe to open."""
+        """Synchronously download and verify the blob bytes from ``UA1_BLOBS``."""
 
-        return safe_open.read_bytes(self.folder, self._parts(), max_bytes=max_bytes)
+        return bytes(_run_blob_coro_sync(self.read_bytes_async(max_bytes=max_bytes), loop=self.loop))
 
     @contextmanager
-    def reader(self) -> Iterator[BinaryIO]:
-        """A binary reader of the file (``safe_open.UnsafePath`` when it is unsafe to open)."""
+    def reader(self, *, max_bytes: int = MAX_TASK_ATTACHMENT_BYTES) -> Iterator[BinaryIO]:
+        """A binary reader over the digest-verified ``UA1_BLOBS`` bytes."""
 
-        with safe_open.opened_file(self.folder, self._parts()) as (descriptor, _status):
-            with os.fdopen(os.dup(descriptor), "rb") as opened:
-                yield opened
+        data = self.read_bytes(max_bytes=max_bytes)
+        with io.BytesIO(data) as opened:
+            yield opened
 
 
 @dataclass(frozen=True)
@@ -945,62 +1070,53 @@ class UnavailableUpload:
 
 def locate_upload(
     attachment: UserTaskAttachment,
-    upload_folder: UploadFolder,
+    upload_folder: Optional[UploadFolder] = None,
     *,
     task_id: str,
     conversation_id: Optional[str],
+    blob_store: Optional[Any] = None,
+    loop: Optional[asyncio.AbstractEventLoop] = None,
 ) -> LocatedUpload | UnavailableUpload:
-    """Where to read ``attachment``'s bytes on this host, or why they cannot be read.
+    """Validate ``attachment``'s ``UA1_BLOBS`` reference and prepare a digest-checked reader."""
 
-    The record's local path is resolved (links followed) and must lie inside
-    ``upload_folder``; anything else is refused and logged with the ids.
-    Inside the folder, when it exists here, a missing file was deleted (upload
-    retention, or its person left the team); when the folder is not here, the
-    file is on another host. Any other error while checking the file (no
-    permission, a link loop, an I/O error, or a file where the session
-    folder should be, ``NotADirectoryError``, which no clean-up produces)
-    makes it unreadable here: logged
-    with the ids and the error number, and never shown to the model, because
-    its text names where the file is stored.
-    """
-
-    resolved = _resolved_local_path(attachment)
-    if resolved is None:
-        return UnavailableUpload(UPLOAD_NO_LOCAL_COPY, "This file has no copy stored on a host's disk.")
-    if not upload_folder.contains(resolved):
-        _log_outside(attachment, task_id, conversation_id, action="it was not opened")
-        return UnavailableUpload(
-            UPLOAD_OUTSIDE_FOLDERS,
-            "This file's record does not point into this host's upload folder, so it cannot be opened.",
-        )
-    folder = upload_folder.path
+    del upload_folder
     try:
-        entry = resolved.stat()
-    except FileNotFoundError:  # only a removal: anything else is a fault, logged below
-        entry = None
-    except OSError as exc:
+        blob_ref, expected_sha = _validated_blob_ref(attachment)
+    except BlobCorrupted as exc:
         logger.warning(
-            "An upload's file could not be checked, so it is not opened. "
-            "event=attachment_upload_unreadable attachment_id=%s task_id=%s conversation_id=%s error_type=%s errno=%s",
+            "An attachment failed SHA-256/size metadata verification and was refused. "
+            "event=attachment_blob_digest_refused attachment_id=%s task_id=%s conversation_id=%s error=%s",
             attachment.attachment_id,
             task_id,
             conversation_id or "-",
-            type(exc).__name__,
-            exc.errno,
+            exc,
+        )
+        return UnavailableUpload(UPLOAD_CORRUPTED, UPLOAD_CORRUPTED_MESSAGE)
+    if blob_ref is None or expected_sha is None:
+        return UnavailableUpload(
+            UPLOAD_NO_LOCAL_COPY,
+            "This file has no UA1_BLOBS reference and cannot be opened on protocol 1.",
+        )
+    if blob_store is None:
+        logger.warning(
+            "An upload could not be opened because UA1_BLOBS is not configured on this host. "
+            "event=attachment_blob_store_unavailable attachment_id=%s task_id=%s conversation_id=%s",
+            attachment.attachment_id,
+            task_id,
+            conversation_id or "-",
         )
         return UnavailableUpload(UPLOAD_UNREADABLE, UPLOAD_UNREADABLE_MESSAGE)
-    if entry is not None and stat.S_ISREG(entry.st_mode):
-        return LocatedUpload(resolved, entry.st_size, folder)
-    if folder.is_dir():
-        logger.info(
-            "An upload's file is gone from this host's upload folder. "
-            "event=attachment_upload_missing attachment_id=%s task_id=%s conversation_id=%s",
-            attachment.attachment_id,
-            task_id,
-            conversation_id or "-",
-        )
-        return UnavailableUpload(UPLOAD_FILE_MISSING, UPLOAD_GONE_MESSAGE)
-    return UnavailableUpload(UPLOAD_NOT_ON_THIS_HOST, "This file is stored on another host, not where this agent runs.")
+    safe_name = Path(str(attachment.filename or attachment.attachment_id or "attachment").replace("\\", "/")).name
+    if safe_name in {"", ".", ".."}:
+        safe_name = "attachment"
+    return LocatedUpload(
+        path=Path(safe_name),
+        size_bytes=int(blob_ref["size"]),
+        blob_ref=blob_ref,
+        expected_sha256_b64=expected_sha,
+        blob_store=blob_store,
+        loop=loop,
+    )
 
 
 @dataclass(frozen=True)
@@ -1025,7 +1141,7 @@ def admit_request_files(
     *,
     team_id: str,
     person_id: Optional[str],
-    upload_folder: Callable[[], UploadFolder],
+    upload_folder: Optional[Callable[[], UploadFolder]] = None,
     agent: Any = None,
     valid_at: Optional[datetime] = None,
     reached_at: Optional[datetime] = None,
@@ -1034,14 +1150,11 @@ def admit_request_files(
 
     ``meta`` is the request's message meta; ``person_id`` is whom the task
     verifiably works for. The files stay only when the gateway vouches for
-    them (``sent_files_access``) and each lies in this host's upload folder
-    (``keep_upload_files``; ``upload_folder`` finds it, only when files are left
-    to check). Each dropped file is logged with why. The task's own files and
-    its turn then hold the same records. Blocking (it verifies the authority
-    token and resolves each record's path on the file system): run it in a
-    thread from async code.
+    them (``sent_files_access``) and each carries a self-consistent ``UA1_BLOBS``
+    reference (``keep_upload_files``). Each dropped file is logged with why.
     """
 
+    del upload_folder
     sent = list(task.attachments or [])
     if not sent:
         return AdmittedRequestFiles(task)
@@ -1056,7 +1169,7 @@ def admit_request_files(
         valid_at=valid_at,
         reached_at=reached_at,
     )
-    kept = keep_upload_files(vouched, upload_folder() if vouched else None, task_id=task.task_id, conversation_id=conversation_id)
+    kept = keep_upload_files(vouched, None, task_id=task.task_id, conversation_id=conversation_id)
     not_kept = len(sent) - len(kept)
     if not not_kept:
         return AdmittedRequestFiles(task)
@@ -1272,25 +1385,29 @@ def _text(value: Any) -> Optional[str]:
 
 def keep_upload_files(
     attachments: Iterable[UserTaskAttachment],
-    upload_folder: Optional[UploadFolder],
+    upload_folder: Optional[UploadFolder] = None,
     *,
     task_id: str,
     conversation_id: Optional[str],
 ) -> list[UserTaskAttachment]:
-    """The records trusted code may save for a task: those it could later read by id.
+    """The records trusted code may save for a task: those backed by a valid ``UA1_BLOBS`` reference.
 
-    A record with no local copy is kept (it opens as ``no_local_copy``). A
-    record whose local path resolves outside ``upload_folder`` (None: no folder is
-    trusted) is dropped and logged with the ids, so it is never saved in the
-    task's history or its conversation (module docstring). The file need not
-    exist: a deleted upload is reported when it is opened.
+    A record with no blob reference, or whose blob digest/size disagrees with the attachment's
+    declared digest/size, is dropped and logged with the ids so it is never saved in the task's
+    history or its conversation.
     """
 
+    del upload_folder
     kept: list[UserTaskAttachment] = []
     for attachment in attachments:
-        local_path = attachment.local_path()
-        if local_path and (upload_folder is None or not upload_folder.contains(Path(local_path).expanduser().resolve())):
-            _log_outside(attachment, task_id, conversation_id, action="it was not saved")
+        if not has_valid_blob_ref(attachment):
+            logger.warning(
+                "A file record lacks a valid UA1_BLOBS reference, so it was not saved. "
+                "event=attachment_missing_blob_ref attachment_id=%s task_id=%s conversation_id=%s",
+                attachment.attachment_id,
+                task_id,
+                conversation_id or "-",
+            )
             continue
         kept.append(attachment)
     return kept
@@ -1326,6 +1443,8 @@ __all__ = [
     "TASK_FILES_EVENT",
     "TASK_FILES_KEY",
     "TASK_NOT_FOUND_REASON",
+    "UPLOAD_CORRUPTED",
+    "UPLOAD_CORRUPTED_MESSAGE",
     "UPLOAD_FILE_MISSING",
     "UPLOAD_GONE_MESSAGE",
     "UPLOAD_NOT_ON_THIS_HOST",
@@ -1345,12 +1464,15 @@ __all__ = [
     "answer_files_check",
     "delegated_files",
     "describe_file",
+    "has_valid_blob_ref",
     "inventory_text",
     "keep_upload_files",
     "kept_message_files",
     "linked_request",
     "locate_upload",
     "log_refused_files",
+    "points_into_upload_folder",
+    "resolve_agent_blob_store",
     "sent_file_lines",
     "steering_files_check",
     "step_request",

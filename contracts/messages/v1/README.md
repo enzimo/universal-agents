@@ -79,7 +79,13 @@ progress, claims and reports go to (registry routing `requester`).
   `delivery.refused` (the schema cannot require it only for gateway routes: an outside
   agent's results carry none). The gateway takes a worker's result for a person as the
   reply the task's signed reply target asked for; only the gateway and the scheduler
-  name a gateway route there.
+  name a gateway route there. Each gateway reads only its own explicit edge consumer(s)
+  `edge~<team>~<edge>` on `UA1_EDGE_WORK_<team>`, provisioned by the installation
+  authority from the disjoint per-team `edges` list in `trust/expected-hosts.json`
+  (a gateway entry with empty `edges` for a served team is refused). A person's answer
+  goes back as `task.answer` (which may also carry optional `attachments` stored in
+  `UA1_BLOBS`, alongside `text` or `text_file`), and gateway delivery receipts go to
+  `UA1_TEAM_WORK_<team>` as `delivery.receipt`.
 - A kind routed to the requester that has no address for its target goes only to its
   copies: a scheduled run's claims, progress and handbacks reach the team services, and
   its worker tells the person things with `person.notify`.
@@ -1356,10 +1362,22 @@ yet, without anyone being told:
   for it as it reports other work that could not start: the gateway tells the person in
   their conversation; a lead or worker host ends the delegating agent's delegation as
   failed in that agent's task; the team services tell the person the work was for with
-  `person.notify`. Open for the step that builds the senders' outboxes: what the scheduler
-  records for a run whose task expired unsent, and what a task's holder does when a
-  result, question or progress report it sends up expires unsent (a result's copy to the
-  team services travels through `UA1_TEAM_WORK_<team>`, another stream).
+  `person.notify`. When a task's holder's `task.result` or `task.question` expires unsent
+  (for example because `UA1_EDGE_WORK_<team>` stayed full past the frame's expiry), the
+  holder records the failed delivery on the task's snapshot/history (closing an unsent
+  waiting question as failed rather than stranding it — that recorded failure is what the
+  lead sees from then on), logs the frame identifiers, and enqueues a `person.notify`
+  addressed to the person the task works for (taken from the task's authority token). That
+  `person.notify` waits in the holder's outbox for the same `UA1_EDGE_WORK_<team>` stream
+  with its own fresh expiry, so it is delivered once room returns (and expires unsent with
+  a logged error if the stream stays full past that fresh expiry too). Administrators'
+  signal during the outage is the Status page's stream-size warning
+  (`transport.queues.warn_at_percent`) and its Access Inbox alert, not this per-task
+  notice. Team services do not try to re-deliver a `task.result` copy whose primary frame
+  never reached the edge: the copy in `UA1_TEAM_WORK_<team>` only updates team services'
+  custody and request-lifecycle records. What the
+  scheduler records for a run whose task expired unsent stays open for the step that moves
+  the scheduler.
 - **Control messages share their stream's room.** An agent's control queue is stored in
   the same stream as its inbox ("An agent's two queues"), so a partition stream that new
   tasks have filled also refuses stops, steers, custody confirmations, access decisions and
@@ -1385,7 +1403,9 @@ yet, without anyone being told:
   lead host, team services and scheduler; their number grows with the team's hosts. The
   cap keeps room only while the stream can hold the senders' backlog at it, so the
   settings refuse a partition limit below five senders' waiting messages for one agent at
-  the cap, each of the largest message size (`max_message_bytes`). That is what the rule
+  the cap, each of the largest message size (`max_message_bytes`) plus 128 bytes of NATS
+  per-message storage overhead (`QUEUE_MESSAGE_STORAGE_OVERHEAD_BYTES`, covering the ~84
+  bytes measured on nats-server 2.15). That is what the rule
   guarantees: while at most four senders are at the cap for one agent with messages of the
   largest size, a fifth sender's worth of room stays free for control messages. It does
   not guarantee room when more senders are at the cap at once, such as many worker hosts
@@ -1925,7 +1945,11 @@ request or answer over `long_text`, the files a result or notice carries, Knowle
   recording every owner of each `{team}~{sha256}` object and delete an object only when no
   owner remains: when the last owner's retention (`agent.blob_retention_days`, default 7)
   ends, or at once when the last owner departs (via `team.delete_person_data` on `svc.team`,
-  called by the gateway and manager on person disable/remove and checked on upkeep). Writers
+  called by the gateway and manager on person disable/remove and checked on upkeep). For a
+  person's request, `TeamWorkInbox` records the `root_task_id -> request_id` link from the
+  gateway's `task.request` copy in `UA1_TEAM_WORK_<team>` and resets the request's owner
+  expiry to `ended_at + agent.blob_retention_days` when the lead's terminal root
+  `task.result` copy arrives. Writers
   register ownership with `blobs.register` on `svc.team`: the team services serialize
   ownership registration against expiration and departure deletion under one lock, verify
   that live metadata and chunks are intact in `OBJ_UA1_BLOBS`, and answer `present: true`
@@ -2072,7 +2096,7 @@ A deterministic per-receiver copy id does not cover cases where a different runt
   queued work; it creates only the team services' consumer and an administrator's
   inspection consumers here, and reads or deletes single messages only when it removes a
   team or the old streams at an upgrade.
-- **People's content.** A raw copy can hold a person's message. Copies expire with the stream after 30 days. When a person departs, the gateway and manager call `team.delete_person_data` on `svc.team`, which removes the person's blob ownership records and deletes their unowned blobs and raw dead-letter copies in one operation: the team services scan the team's raw copies subject by subject (`next_by_subj` on `ua.v1.<team>.*.dlq.raw.*`) and delete each one that names the person by the sequence that read returned (`dlq_copies_deleted` counts deleted copies; `dlq_copies_kept` counts scanned copies that did not name the person and were kept). To stay within the 30-second request expiry on a large stream, the scan runs under a bounded time budget; if the budget runs out, `team.delete_person_data` starts at most one background continuation per `(team, person)` and replies `retry_later` with the cumulative progress counts (`owners_removed`, `blobs_deleted`, `blobs_kept`, `dlq_copies_deleted`, and `dlq_copies_kept` scanned so far). A repeat call for the same person while that continuation is running joins it and returns its current cumulative counts without re-running blob deletion or starting a second scan; gateway and manager departure flows treat `retry_later` as accepted, log the partial counts, and do not mark the departure as failed because the background continuation and periodic upkeep finish deleting any remaining copies. A protocol 1 copy names a person in an authority token (`authority.person`) or a person reference. An `upgrade_old_format` copy is no frame: it matches only this closed set of legacy `MessageEnvelope` fields that hold the departing person's canonical id — `msg_meta.gateway_context.canonical_user_id` (the person who sent or owns the message), `msg_meta.gateway_context.task_context.context.person_id` (the signed task context's person), `msg_meta.gateway_context.schedule_run.permit.permit.person_id` (the signed schedule permit's person for a worker-started run), the same three `gateway_context` fields inside nested legacy payload snapshots (`msg_content.original_envelope_snapshot.msg_meta.gateway_context`, `msg_content.payload_meta.gateway_context`, and `msg_content.handed_back.meta.gateway_context`), `msg_content.canonical_user_id` (`TaskProgressStatus`), `msg_content.person_id` (`PersonStandingCommandV1`), and `msg_content.task_context.context.person_id` (`ScheduledRunContextReplyV1`). The notice watch also checks each newly fetched raw copy against departed standing and deletes matching copies straight away, and upkeep runs one shared raw-copy pass across all departed people alongside orphan cleanup. When a raw copy's bytes fail JSON parsing (for example truncated or deeply nested bytes), departure matching still matches opaque 128-bit `person_ref` tokens by substring and matches canonical person ids strictly field-anchored over the closed legacy field names (`canonical_user_id` and `person_id`), never as a bare text search; a copy that names nobody under those rules leaves with the stream after 30 days. Protocol 1 copies that name a person only by an opaque `delivery_ref` (`task.result`, `task.question`, and `person.notify`, none of which are sent on protocol 1 until steps 6–7) are not matched yet; matching them requires the gateway to pass the departing person's delivery references in `team.delete_person_data` before steps 6–7 move those messages onto protocol 1.
+- **People's content.** A raw copy can hold a person's message. Copies expire with the stream after 30 days. When a person departs, the gateway and manager call `team.delete_person_data` on `svc.team`, which removes the person's blob ownership records and deletes their unowned blobs and raw dead-letter copies in one operation: the team services scan the team's raw copies subject by subject (`next_by_subj` on `ua.v1.<team>.*.dlq.raw.*`) and delete each one that names the person by the sequence that read returned (`dlq_copies_deleted` counts deleted copies; `dlq_copies_kept` counts scanned copies that did not name the person and were kept). To stay within the 30-second request expiry on a large stream, the scan runs under a bounded time budget; if the budget runs out, `team.delete_person_data` starts at most one background continuation per `(team, person)` and replies `retry_later` with the cumulative progress counts (`owners_removed`, `blobs_deleted`, `blobs_kept`, `dlq_copies_deleted`, and `dlq_copies_kept` scanned so far). A repeat call for the same person while that continuation is running joins it and returns its current cumulative counts without re-running blob deletion or starting a second scan; gateway and manager departure flows treat `retry_later` as accepted, log the partial counts, and do not mark the departure as failed because the background continuation and periodic upkeep finish deleting any remaining copies. A protocol 1 copy names a person in an authority token (`authority.person`) or a person reference. An `upgrade_old_format` copy is no frame: it matches only this closed set of legacy `MessageEnvelope` fields that hold the departing person's canonical id — `msg_meta.gateway_context.canonical_user_id` (the person who sent or owns the message), `msg_meta.gateway_context.task_context.context.person_id` (the signed task context's person), `msg_meta.gateway_context.schedule_run.permit.permit.person_id` (the signed schedule permit's person for a worker-started run), the same three `gateway_context` fields inside nested legacy payload snapshots (`msg_content.original_envelope_snapshot.msg_meta.gateway_context`, `msg_content.payload_meta.gateway_context`, and `msg_content.handed_back.meta.gateway_context`), `msg_content.canonical_user_id` (`TaskProgressStatus`), `msg_content.person_id` (`PersonStandingCommandV1`), and `msg_content.task_context.context.person_id` (`ScheduledRunContextReplyV1`). The notice watch also checks each newly fetched raw copy against departed standing and deletes matching copies straight away, and upkeep runs one shared raw-copy pass across all departed people alongside orphan cleanup. When a raw copy's bytes fail JSON parsing (for example truncated or deeply nested bytes), departure matching still matches opaque 128-bit `person_ref` tokens by substring and matches canonical person ids strictly field-anchored over the closed legacy field names (`canonical_user_id` and `person_id`), never as a bare text search; a copy that names nobody under those rules leaves with the stream after 30 days. Protocol 1 copies that name a person only by an opaque `delivery_ref` (`task.result`, `task.question`, and `person.notify`) are matched by `body.delivery_ref`, `body.recipient.delivery_ref`, `body.work.delivery_ref`, and `body.state.decider.delivery_ref` (and by substring on unparsable bytes, like `person_ref`). Before the gateway deletes a departing person's sessions or sends `team.delete_person_data` (on both disable and remove), it computes their delivery references from their sessions and scheduled targets with `DeliveryRefs`, persists them in its own pending-departure store independent of any hold row until the team services confirm (retrying at startup, periodic upkeep, and later lifecycle calls), and sends them in `team.delete_person_data` in batches up to the schema limit; the team services accept `delivery_refs` only from a gateway sender that passed the administrator check (a lead-host safety-net request sends only the person, and a lead-host frame carrying `delivery_refs` is refused with `not_allowed`) and persist those references per departed person (pruned past the dead-letter stream's `max_age_seconds` or once the person becomes active again) so `team.delete_person_data`, its background continuation, the notice watch, and periodic upkeep all delete matching raw copies.
 - **Retry keys** name the receiver's runtime and the copy id, so two receivers' notices never share one. The team services record reported notices durably under two keys — `(team, issuer runtime, copy id)` for every notice (including permanently invalid ones) and `(team, original.stream, original.stream_sequence, raw.sha256)` for verified notices — so restarts with changed batches, duplicate notices, or two runtimes setting the same message aside never repeat administrators' alerts.
 - **When the stream is full.** The dead-letter stream refuses new messages when it reaches
   its byte limit ("Stream sizes"), so no unread copy or notice is ever dropped to make room.

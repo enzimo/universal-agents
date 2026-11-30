@@ -17,8 +17,8 @@ Covers:
 - A6 / C04 / C06 / C11: unified team.delete_person_data authorization, blob + DLQ deletion,
   bounded time budget returning retry_later with cumulative progress counts and single background
   continuation joined by repeat calls without re-running blob deletion.
-- C05: LegacyNatsChatNoticeSender produces real UserNotification envelopes accepted by
-  GatewayManagerClient as unsolicited autonomous notifications.
+- C05: Protocol1AdminNoticeSender produces signed protocol 1 person.notify frames
+  (recipient: administrators) delivered through GatewayProtocol1WorkBridge to GatewayManagerClient.
 """
 
 from __future__ import annotations
@@ -38,19 +38,18 @@ import pytest
 
 from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
+from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
 from assistant_gateway.application.manager_client import (
     GatewayManagerClient,
     GatewayManagerClientSettings,
 )
-from custom_agents.stuck_work import ChatRoute
+from assistant_gateway.protocol1_work import decode_person_notify_envelope
 from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding, TeamPersonV1
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext
 from custom_messages.wire.encoding import b64url
-from custom_messages.wire.frame import VerifiedAuthority, VerifiedFrame
+from custom_messages.wire.frame import HEADER_KIND, Receiver, VerifiedAuthority, VerifiedFrame, verify_frame
 from custom_messages.wire.kinds import MAX_FRAME_BYTES
-from custom_messages.transport_codec import decode_envelope
 from custom_transport.protocol1.dead_letters import (
     JS_ERR_NO_MESSAGE_FOUND,
     JS_ERR_STREAM_NOT_FOUND,
@@ -62,14 +61,14 @@ from custom_transport.protocol1.dead_letters import (
 )
 from custom_transport.protocol1.live import LiveHost
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from custom_transport.subjects import NatsSubjectMapper
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings, resolve_storage_settings
+from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from team_services.blobs import PersonDeleteResult
 from team_services.dead_letters import (
     DEAD_LETTER_NOTICE_REASON,
     DeadLetterService,
-    LegacyNatsChatNoticeSender,
+    Protocol1AdminNoticeSender,
     TeamPersonDataOperations,
     TeamPersonDepartureService,
     _VerifiedNoticeItem,
@@ -810,40 +809,26 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
         await asyncio.sleep(0.01)
 
 
-# -- C05: LegacyNatsChatNoticeSender integration with real GatewayManagerClient ------------------
+# -- C05: Protocol1AdminNoticeSender integration with real GatewayManagerClient ------------------
 
 
 @pytest.mark.asyncio
-async def test_c05_legacy_chat_sender_envelope_reaches_gateway_manager_client_unsolicited(
+async def test_c05_protocol1_admin_notice_sender_reaches_gateway_manager_client_unsolicited(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """C05: Real UserNotification envelope from LegacyNatsChatNoticeSender is accepted by GatewayManagerClient."""
+    """C05: Protocol1AdminNoticeSender publishes signed protocol 1 person.notify frames
+    (recipient: administrators, zero chat fields) accepted by GatewayManagerClient."""
 
     nc = DlqFakeNatsConnection()
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    people = PeopleDirectory(access, TEAM)
-    response_route = f"{TEAM}_gateway_response"
-    mapper = NatsSubjectMapper(team_id=TEAM, subject_prefix="ua", user_queue_name=response_route)
-    route = ChatRoute(
-        routing_key=response_route,
-        gateway_context=GatewayContext(
-            gateway_instance_name="inst-1",
-            session_key="default",
-            channel_name="telegram",
-            user_id=ADMIN_ID,
-            canonical_user_id=ADMIN_ID,
-            chat_id="chat-admin-1",
-            delivery_mode="agent_notification",
-        ),
-    )
-    sender = LegacyNatsChatNoticeSender(
-        nc_fn=lambda: nc,
-        mapper=mapper,
-        people=people,
-        owner_person_id=ADMIN_ID,
-        route_fn=lambda: route,
+    ts_live, _worker_live = _make_hosts(nc)
+    outbox_repo = Protocol1DurableOutboxRepository(_storage(tmp_path))
+    sender = Protocol1AdminNoticeSender(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        outbox_repository=outbox_repo,
+        edges_fn=lambda: ("web",),
+        clock=lambda: NOW,
     )
 
     ok = await sender.send_notice(
@@ -855,11 +840,42 @@ async def test_c05_legacy_chat_sender_envelope_reaches_gateway_manager_client_un
     assert ok is True
     assert len(nc.jetstream().published) == 1
     subject, payload, headers = nc.jetstream().published[0]
-    assert subject == mapper.gateway_response_subject(response_route)
-    assert headers["Nats-Msg-Id"] == "p1_dlq:test123"
+    assert subject == f"ua.v1.{TEAM}.team-services-1.work.edge.web"
+    assert headers[HEADER_KIND] == "person.notify"
+    raw_frame = json.loads(payload.decode("utf-8"))
+    assert raw_frame["body"]["recipient"] == {"type": "administrators"}
+    assert raw_frame["body"]["reason"] == {"source": "code", "code": DEAD_LETTER_NOTICE_REASON}
+    assert "chat_id" not in payload.decode("utf-8")
 
-    # Feed the real decoded envelope into GatewayManagerClient's response pipeline -> arrives at on_unsolicited!
-    envelope = decode_envelope(payload)
+    # Verify the signed frame as the gateway edge and feed it into GatewayManagerClient.
+    verified = verify_frame(
+        payload,
+        trust=fixtures.trust_store(),
+        receiver=Receiver(INSTALLATION, TEAM, "edge", "web", "gateway"),
+        arrived_on=subject,
+        now=NOW,
+        replay=lambda _k: None,
+        headers=headers,
+    )
+    admin_session = SimpleNamespace(
+        session_key="web:admin:main",
+        channel_name="web",
+        user_id=ADMIN_ID,
+        chat_id="chat-admin-1",
+        thread_id=None,
+    )
+    resolved = ResolvedProtocol1Delivery(
+        session_key="web:admin:main",
+        session=admin_session,  # type: ignore[arg-type]
+        delivery_ref="dr_admin0000000000000001",
+        conversation_id=None,
+        correlation_id=None,
+        scheduled_job_id=None,
+        original_message_id=None,
+        owner_canonical_user_id=ADMIN_ID,
+        request_record=None,
+    )
+    envelope = decode_person_notify_envelope(verified, resolved=resolved)
     received: list[MessageEnvelope] = []
 
     async def on_unsolicited(env: MessageEnvelope) -> None:
@@ -871,7 +887,7 @@ async def test_c05_legacy_chat_sender_envelope_reaches_gateway_manager_client_un
             user_display_name="Admin",
             team_id=TEAM,
             manager_named_agent_type="TeamArchitect",
-            response_route=response_route,
+            response_route="web",
             initial_manager_id="lead-1",
         ),
         id_generator=SimpleNamespace(new_id=lambda: "id-1"),
@@ -885,24 +901,66 @@ async def test_c05_legacy_chat_sender_envelope_reaches_gateway_manager_client_un
     assert delivered.msg_content.reason == DEAD_LETTER_NOTICE_REASON
     assert delivered.msg_meta is not None
     assert delivered.msg_meta.gateway_context is not None
-    assert delivered.msg_meta.gateway_context.delivery_mode == "autonomous"
-    assert delivered.msg_meta.gateway_context.chat_id == "chat-admin-1"
+    assert delivered.msg_meta.gateway_context.canonical_user_id == "person-admin"
+    assert not hasattr(delivered.msg_meta.gateway_context, "chat_id")
 
-    # Publish failure logs event=protocol1_dlq_chat_failed and returns False.
+    # Multi-edge sends distinct notice_ids (and distinct Nats-Msg-Ids) so UA1_EDGE_WORK does not deduplicate.
+    multi_sender = Protocol1AdminNoticeSender(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        outbox_repository=outbox_repo,
+        edges_fn=lambda: ("web", "chat"),
+        clock=lambda: NOW,
+    )
+    before = len(nc.jetstream().published)
+    assert await multi_sender.send_notice(
+        title="Alert", text="Multi-edge details", notice_id="p1_dlq:multi1", reason=DEAD_LETTER_NOTICE_REASON
+    ) is True
+    added = nc.jetstream().published[before:]
+    assert len(added) == 2
+    assert {item[0] for item in added} == {
+        f"ua.v1.{TEAM}.team-services-1.work.edge.web",
+        f"ua.v1.{TEAM}.team-services-1.work.edge.chat",
+    }
+    assert added[0][2]["Nats-Msg-Id"] != added[1][2]["Nats-Msg-Id"]
+
+    # F17: Deferred publish logs event=protocol1_dlq_chat_failed, keeps durable outbox row, returns True
+    # (durably accepted so DeadLetterService remembers it), and repeated retries deduplicate onto 1 row.
+    nc.jetstream().fail_on.append((subject, RuntimeError("nats publish refused")))
     nc.jetstream().fail_on.append((subject, RuntimeError("nats publish refused")))
     with caplog.at_level(logging.ERROR):
-        failed = await sender.send_notice(
+        first = await sender.send_notice(
             title="t", text="x", notice_id="p1_dlq:fail456", reason=DEAD_LETTER_NOTICE_REASON
         )
-    assert failed is False
+        second = await sender.send_notice(
+            title="t", text="x", notice_id="p1_dlq:fail456", reason=DEAD_LETTER_NOTICE_REASON
+        )
+    assert first is True and second is True
     assert any(
         "event=protocol1_dlq_chat_failed" in r.getMessage() and "p1_dlq:fail456" in r.getMessage()
         for r in caplog.records
     )
+    due_rows = outbox_repo.list_due(f"team_services:{TEAM}", now_utc=NOW + timedelta(hours=1))
+    matching_fail456 = [row for row in due_rows if row.correlation.get("notice_id") == "p1_dlq:fail456"]
+    assert len(matching_fail456) == 1, "F17: retries for the same notice_id must reuse the single unsent outbox row"
 
-    # Demoted / inactive owner receives no chat alert.
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_MEMBER,)))
-    assert await sender.send_notice(title="t", text="x", notice_id="p1_dlq:nonadmin", reason=DEAD_LETTER_NOTICE_REASON) is False
+    # No configured gateway edges returns False and logs event=protocol1_dlq_chat_failed.
+    caplog.clear()
+    no_edge_sender = Protocol1AdminNoticeSender(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        outbox_repository=outbox_repo,
+        edges_fn=lambda: (),
+        clock=lambda: NOW,
+    )
+    with caplog.at_level(logging.ERROR):
+        assert await no_edge_sender.send_notice(
+            title="t", text="x", notice_id="p1_dlq:noedges", reason=DEAD_LETTER_NOTICE_REASON
+        ) is False
+    assert any(
+        "event=protocol1_dlq_chat_failed" in r.getMessage() and "p1_dlq:noedges" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 # -- C19, C20, C22 fixes -------------------------------------------------------------------------
@@ -1206,7 +1264,7 @@ async def test_c23_budgeted_raw_scan_resumes_across_passes_with_departed_set(tmp
     assert rep4.copies_scanned == 0 and rep4.budget_reached is False
     assert service._raw_scan_resume_seq is None
     assert service._departed_rewalk_targets is None
-    assert service._last_departed_targets == (frozenset({BOB_REF}), frozenset({BOB_ID}))
+    assert service._last_departed_targets == (frozenset({BOB_REF}), frozenset({BOB_ID}), frozenset())
 
     # Pass 5 with the unchanged departed set does NOT restart a full re-walk!
     nc.requests.clear()
@@ -1667,7 +1725,7 @@ async def test_c30_shared_authority_constant_people_snapshot_and_alias_warning(
     service = DeadLetterService(
         team_id=TEAM, live_fn=lambda: ts_live, access_repository=access, people=people, logger=test_logger
     )
-    refs, ids, by_id = service._people_directory_snapshot()
+    refs, ids, _delivery_refs, by_id = service._people_directory_snapshot()
     assert refs == frozenset({ALICE_REF})
     assert ids == frozenset({ALICE_ID})
     assert by_id[ADMIN_ID].display_name == "Admin"
@@ -1959,3 +2017,363 @@ async def test_f8_crit3_departure_scan_breaks_when_stored_seq_exceeds_last_seq(t
     assert reply.dlq_copies_kept == 0
     # Seq 2 was past the snapshot bound info.last_seq=1, so the scan broke without reading past its bound.
     assert 2 in nc.messages[dlq_stream]
+
+
+@pytest.mark.asyncio
+async def test_f9_delete_person_data_deletes_dr_only_copies_persists_for_watch_and_upkeep_and_prunes(
+    tmp_path: Path,
+) -> None:
+    """F9 / A1: delivery_refs delete task.result, task.question, and person.notify raw copies while keeping Bob's."""
+
+    access = AccessRepository(_storage(tmp_path, "f9_dlq.db"))
+    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, roles=("owner",)))
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
+    access.record_person(_person(BOB_ID, BOB_REF, PersonStanding.ACTIVE))
+    people = PeopleDirectory(access, TEAM)
+    nc = DlqFakeNatsConnection()
+    ts_live, worker_live = _make_hosts(nc)
+
+    alice_dr_chat = "dr_" + "A" * 43
+    alice_dr_sched = "dr_" + "C" * 43
+    bob_dr = "dr_" + "B" * 43
+    dlq_stream = dlq_stream_name(TEAM)
+
+    alice_result = json.dumps(
+        {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t1", "delivery_ref": alice_dr_chat}}
+    ).encode()
+    alice_question = json.dumps(
+        {"protocol": "1.0-pre", "kind": "task.question", "body": {"question_id": "q1", "delivery_ref": alice_dr_sched}}
+    ).encode()
+    alice_notify = json.dumps(
+        {
+            "protocol": "1.0-pre",
+            "kind": "person.notify",
+            "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": alice_dr_chat}},
+        }
+    ).encode()
+    bob_result = json.dumps(
+        {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t2", "delivery_ref": bob_dr}}
+    ).encode()
+
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "1" * 64), alice_result)
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "2" * 64), alice_question)
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "3" * 64), alice_notify)
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "4" * 64), bob_result)
+
+    now = [NOW]
+    departure = TeamPersonDepartureService(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        people=people,
+        access_repository=access,
+        clock=lambda: now[0],
+    )
+    dead_letters = DeadLetterService(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        access_repository=access,
+        people=people,
+        clock=lambda: now[0],
+    )
+    ops = TeamPersonDataOperations(dead_letters=dead_letters, departure=departure, people=people)
+
+    # Validate the wire body against the generated Pydantic contract model and call the handler.
+    from custom_messages.wire.kinds import KINDS
+
+    wire_body = {
+        "request_id": "req_f9_delete_1",
+        "person": ALICE_REF,
+        "delivery_refs": [alice_dr_chat, alice_dr_sched],
+    }
+    KINDS["team.delete_person_data"].body_model.validate_python(wire_body)
+    req_frame = _verified_command(
+        "team.delete_person_data",
+        wire_body,
+        roles=("gateway",),
+        actor_person_ref=ADMIN_REF,
+    )
+    reply = await ops.handle_delete_person_data(req_frame)
+    assert reply["outcome"] == "ok"
+    assert reply["dlq_copies_deleted"] == 3
+    assert reply["dlq_copies_kept"] == 1
+    assert set(nc.messages[dlq_stream].keys()) == {4}, "Alice's 3 dr_-only copies deleted; Bob's copy kept"
+
+    # A late-arriving dr_-only copy for Alice is caught by periodic upkeep using persisted delivery_refs.
+    seq_late_notify = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "5" * 64), alice_notify)
+    scan_report = await dead_letters.scan_raw_copies()
+    assert scan_report.departed_deleted == 1
+    assert seq_late_notify not in nc.messages[dlq_stream]
+
+    # A newly fetched notice in the notice watch also deletes Alice's dr_-only raw copy immediately.
+    set_aside_res, notice_delivery = await _emit_set_aside_into_dlq(
+        nc,
+        worker_live,
+        raw_bytes=alice_result,
+        reason="delivery_limit",
+        original_subject=f"ua.v1.{TEAM}.lead-1.work.edge.gateway",
+        original_stream=f"UA1_EDGE_WORK_{TEAM}",
+        original_seq=6,
+    )
+    reported = await dead_letters.process_delivered_notices([notice_delivery])
+    assert reported == 1
+    assert not any(
+        entry["subject"] == set_aside_res.raw_subject for entry in nc.messages[dlq_stream].values()
+    )
+
+    # Once Alice becomes ACTIVE again, maintain() prunes her persisted delivery_refs and stops matching her copies.
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE))
+    await dead_letters.maintain()
+    assert access.list_departed_delivery_refs(TEAM, person_id=ALICE_ID) == frozenset()
+    seq_after_restore = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "7" * 64), alice_result)
+    scan_after_restore = await dead_letters.scan_raw_copies()
+    assert scan_after_restore.departed_deleted == 0
+    assert seq_after_restore in nc.messages[dlq_stream]
+
+
+@pytest.mark.asyncio
+async def test_c07_lead_host_delete_person_data_with_delivery_refs_refused(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C07: lead_host cannot supply delivery_refs on team.delete_person_data; nothing is stored or deleted."""
+
+    access = AccessRepository(_storage(tmp_path, "c07_dlq.db"))
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
+    access.record_person(_person(BOB_ID, BOB_REF, PersonStanding.ACTIVE))
+    people = PeopleDirectory(access, TEAM)
+    nc = DlqFakeNatsConnection()
+    ts_live, _worker_live = _make_hosts(nc)
+
+    bob_dr = "dr_" + "B" * 43
+    dlq_stream = dlq_stream_name(TEAM)
+    bob_result = json.dumps(
+        {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t_bob", "delivery_ref": bob_dr}}
+    ).encode()
+    alice_person_copy = json.dumps(
+        {"protocol": "1.0-pre", "kind": "task.request", "body": {"task_id": "t_alice", "person": ALICE_REF}}
+    ).encode()
+    seq_bob = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "a" * 64), bob_result)
+    seq_alice = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "b" * 64), alice_person_copy)
+
+    departure = TeamPersonDepartureService(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        people=people,
+        access_repository=access,
+        clock=lambda: NOW,
+    )
+    dead_letters = DeadLetterService(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        access_repository=access,
+        people=people,
+        clock=lambda: NOW,
+    )
+    ops = TeamPersonDataOperations(dead_letters=dead_letters, departure=departure, people=people)
+
+    # A compromised/faulty lead_host trying to attach active Bob's delivery_ref to departed Alice is refused.
+    malicious_frame = _verified_command(
+        "team.delete_person_data",
+        {"request_id": "req_c07_bad", "person": ALICE_REF, "delivery_refs": [bob_dr]},
+        roles=("lead_host",),
+        actor_person_ref=None,
+    )
+    with caplog.at_level(logging.WARNING):
+        reply = await ops.handle_delete_person_data(malicious_frame)
+    assert reply["outcome"] == "not_allowed"
+    assert "event=team_delete_person_data_delivery_refs_gateway_only" in caplog.text
+    assert access.list_departed_delivery_refs(TEAM, person_id=ALICE_ID) == frozenset()
+    assert seq_bob in nc.messages[dlq_stream]
+    assert seq_alice in nc.messages[dlq_stream]
+
+    # Periodic upkeep also keeps Bob's dr_-only copy untouched.
+    scan = await dead_letters.scan_raw_copies()
+    assert scan.departed_deleted == 1  # only Alice's person_ref copy
+    assert seq_bob in nc.messages[dlq_stream]
+    assert seq_alice not in nc.messages[dlq_stream]
+
+    # A normal lead_host safety-net call (person only, no delivery_refs) still succeeds.
+    normal_frame = _verified_command(
+        "team.delete_person_data",
+        {"request_id": "req_c07_ok", "person": ALICE_REF},
+        roles=("lead_host",),
+        actor_person_ref=None,
+    )
+    ok_reply = await ops.handle_delete_person_data(normal_frame)
+    assert ok_reply["outcome"] == "ok"
+    assert seq_bob in nc.messages[dlq_stream]
+
+
+@pytest.mark.asyncio
+async def test_c18_team_services_sweep_warns_and_notifies_admins_on_consumerless_edge_messages(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C18: team_services periodic sweep warns and alerts administrators when UA1_EDGE_WORK holds messages for an edge with no consumer."""
+
+    nc = DlqFakeNatsConnection()
+    ts_live, _worker_live = _make_hosts(nc)
+    ts_live.trust.store.partition_count = 1
+    access = AccessRepository(_storage(tmp_path, "c18_edge.db"))
+    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
+    people = PeopleDirectory(access, TEAM)
+    service = DeadLetterService(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        access_repository=access,
+        people=people,
+        clock=lambda: NOW,
+    )
+
+    edge_stream = f"UA1_EDGE_WORK_{TEAM}"
+    nc.streams[edge_stream] = {"created": "2026-10-20T00:00:00Z"}
+    nc.consumers[edge_stream] = [
+        {"name": f"edge~{TEAM}~telegram", "config": {"filter_subject": f"ua.v1.{TEAM}.*.work.edge.telegram"}},
+    ]
+    nc.messages[edge_stream] = {
+        1: {"subject": f"ua.v1.{TEAM}.lead-host-1.work.edge.chat", "data": b"orphaned-1", "time": "2026-10-28T00:00:00Z"},
+        2: {"subject": f"ua.v1.{TEAM}.lead-host-1.work.edge.chat", "data": b"orphaned-2", "time": "2026-10-28T00:01:00Z"},
+        3: {"subject": f"ua.v1.{TEAM}.lead-host-1.work.edge.telegram", "data": b"ok-1", "time": "2026-10-28T00:02:00Z"},
+    }
+    orig_req = nc.request
+
+    async def req_with_subjects(subject: str, payload: bytes = b"", timeout: float = 5.0) -> Any:
+        resp = await orig_req(subject, payload, timeout=timeout)
+        if subject == f"$JS.API.STREAM.INFO.{edge_stream}":
+            req_doc = json.loads(payload.decode("utf-8")) if payload else {}
+            if req_doc.get("subjects_filter"):
+                doc = json.loads(resp.data.decode("utf-8"))
+                counts: dict[str, int] = {}
+                for entry in nc.messages.get(edge_stream, {}).values():
+                    subj = str(entry["subject"])
+                    counts[subj] = counts.get(subj, 0) + 1
+                doc["state"]["subjects"] = counts
+                resp = SimpleNamespace(data=json.dumps(doc).encode("utf-8"))
+        return resp
+
+    nc.request = req_with_subjects  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.WARNING):
+        await service.sweep_work_streams()
+
+    assert "event=protocol1_dlq_orphaned_edge_messages" in caplog.text
+    assert "edge=chat" in caplog.text
+    assert "messages=2" in caplog.text
+    notices = access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))
+    assert len(notices) == 1
+    notice, _ = notices[0]
+    assert notice.kind is AccessNoticeKind.QUEUED_MESSAGE_EXPIRING
+    assert "chat" in notice.title
+    assert "2 message(s)" in notice.summary
+
+    # Repeat sweep is idempotent (no duplicate notice for the same first_seq).
+    await service.sweep_work_streams()
+    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 1
+
+
+@pytest.mark.asyncio
+async def test_c36_dead_letter_service_suppresses_chat_for_set_aside_admin_notify_frames(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C36: DeadLetterService keeps set-aside administrators person.notify frames in Inbox only
+    and never sends a chat copy back out (breaking any feedback loop), while still sending chat
+    copies for non-admin person.notify frames."""
+
+    nc = DlqFakeNatsConnection()
+    ts_live, worker_live = _make_hosts(nc)
+    access = AccessRepository(_storage(tmp_path, "c36_loop.db"))
+    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
+    people = PeopleDirectory(access, TEAM)
+    chat = RecordingChatSender()
+    service = DeadLetterService(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        access_repository=access,
+        people=people,
+        chat_sender=chat,
+        clock=lambda: NOW,
+    )
+
+    # 1. Set-aside administrators person.notify (messages_set_aside + lead work_stuck):
+    #    Inbox notice is stored, warning logged, chat_sender NOT called!
+    admin_dlq_frame = json.dumps(
+        {
+            "protocol": "1.0-pre",
+            "kind": "person.notify",
+            "message_id": "019a0000-0000-7000-8000-00000000c361",
+            "body": {
+                "notice_id": "p1_dlq:loop_test:slack",
+                "recipient": {"type": "administrators"},
+                "text": "1 message(s) could not be handled and were set aside",
+                "urgency": "normal",
+                "reason": {"source": "code", "code": "messages_set_aside"},
+            },
+        }
+    ).encode("utf-8")
+    lead_admin_frame = json.dumps(
+        {
+            "protocol": "1.0-pre",
+            "kind": "person.notify",
+            "message_id": "019a0000-0000-7000-8000-00000000c362",
+            "body": {
+                "notice_id": "lead_stuck_notice_1",
+                "recipient": {"type": "administrators"},
+                "text": "Work is stuck waiting on tool access",
+                "urgency": "normal",
+                "reason": {"source": "code", "code": "work_stuck"},
+            },
+        }
+    ).encode("utf-8")
+    _, deliv1 = await _emit_set_aside_into_dlq(
+        nc,
+        worker_live,
+        raw_bytes=admin_dlq_frame,
+        reason="handler_failed",
+        original_subject=f"ua.v1.{TEAM}.team-services-1.work.edge.slack",
+        original_seq=101,
+    )
+    _, deliv2 = await _emit_set_aside_into_dlq(
+        nc,
+        worker_live,
+        raw_bytes=lead_admin_frame,
+        reason="handler_failed",
+        original_subject=f"ua.v1.{TEAM}.lead-host-1.work.edge.slack",
+        original_seq=102,
+    )
+    with caplog.at_level(logging.WARNING):
+        reported = await service.process_delivered_notices([deliv1, deliv2])
+    assert reported == 2
+    assert deliv1.ack_calls == 1 and deliv2.ack_calls == 1
+    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 1
+    assert chat.sent == []
+    assert "event=protocol1_dlq_admin_notify_chat_suppressed" in caplog.text
+
+    # 2. A normal non-admin person.notify (targeting a person's delivery_ref) STILL triggers chat_sender.
+    user_notify_frame = json.dumps(
+        {
+            "protocol": "1.0-pre",
+            "kind": "person.notify",
+            "message_id": "019a0000-0000-7000-8000-00000000c363",
+            "body": {
+                "notice_id": "user_notice_1",
+                "recipient": {"type": "delivery_ref", "delivery_ref": "dr_alice_0123456789abcdef"},
+                "text": "Your scheduled summary is ready",
+                "urgency": "normal",
+                "reason": {"source": "agent", "note": "scheduled_update"},
+            },
+        }
+    ).encode("utf-8")
+    _, deliv3 = await _emit_set_aside_into_dlq(
+        nc,
+        worker_live,
+        raw_bytes=user_notify_frame,
+        reason="handler_failed",
+        original_subject=f"ua.v1.{TEAM}.lead-host-1.work.edge.web",
+        original_seq=103,
+    )
+    reported_user = await service.process_delivered_notices([deliv3])
+    assert reported_user == 1
+    assert deliv3.ack_calls == 1
+    assert len(chat.sent) == 1
+    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 2

@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import time
 from typing import Any, Awaitable, Callable, Optional
@@ -208,6 +209,39 @@ async def ensure_pull_consumer(
     await jetstream.add_consumer(stream_name, config=config)
 
 
+async def consumer_drain_state(
+    jetstream: Any,
+    *,
+    stream_name: str,
+    durable_name: str,
+) -> str:
+    """Inspect ``durable_name`` on ``stream_name``: ``'missing'``, ``'empty'``, or ``'busy'``."""
+
+    from nats.js.errors import NotFoundError
+
+    try:
+        info = await jetstream.consumer_info(stream_name, durable_name)
+    except NotFoundError:
+        return "missing"
+    pending = int(getattr(info, "num_pending", 0) or 0)
+    ack_pending = int(getattr(info, "num_ack_pending", 0) or 0)
+    return "empty" if (pending == 0 and ack_pending == 0) else "busy"
+
+
+async def consumer_is_empty(
+    jetstream: Any,
+    *,
+    stream_name: str,
+    durable_name: str,
+) -> bool:
+    """Whether ``durable_name`` on ``stream_name`` has nothing pending and nothing awaiting ack.
+
+    Returns ``True`` when the consumer no longer exists (``NotFoundError``).
+    """
+
+    return await consumer_drain_state(jetstream, stream_name=stream_name, durable_name=durable_name) != "busy"
+
+
 class PullRunner:
     """One durable pull subscription and the loop that asks for its messages."""
 
@@ -219,7 +253,7 @@ class PullRunner:
         stream_name: str,
         consumer_config: Any,
         policy: FetchPolicy,
-        ready: Optional[Callable[[], bool]],
+        ready: Optional[Callable[[], Any]],
         callback: Callable[[Any], Awaitable[None]],
         is_closing: Callable[[], bool],
         logger: logging.Logger,
@@ -227,6 +261,9 @@ class PullRunner:
         is_closed: Optional[Callable[[], bool]] = None,
         set_aside: Optional[Callable[[Any, str, str], Awaitable[bool]]] = None,
         on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
+        bind_only: bool = False,
+        on_handler_error: Optional[Callable[[Any, Exception], Awaitable[str]]] = None,
+        is_draining: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.name = name
         self._js = jetstream
@@ -236,6 +273,7 @@ class PullRunner:
         self._ready = ready
         self._callback = callback
         self._is_closing = is_closing
+        self._is_draining = is_draining
         self._is_connected_fn = is_connected
         self._is_closed_fn = is_closed
         self._logger = logger
@@ -252,6 +290,11 @@ class PullRunner:
         self._set_aside = set_aside
         # Told when the loop ends without being asked to (subscription name, error).
         self._on_stopped = on_stopped
+        # When True, binds an authority-owned consumer via pull_subscribe_bind without
+        # ever calling ensure_pull_consumer / add_consumer (protocol 1 durable queues).
+        self._bind_only = bool(bind_only)
+        # Optional protocol-specific handler-error containment (replaces default return_or_end).
+        self._on_handler_error = on_handler_error
         # When the last request ended (monotonic clock). How long the receiver
         # then asked for nothing tells whether NATS removed a process-owned
         # consumer for inactivity (_recover_from_fetch_error).
@@ -261,15 +304,104 @@ class PullRunner:
     def durable_name(self) -> str:
         return str(self._config.durable_name)
 
-    async def start(self) -> None:
-        """Make sure the consumer exists, bind to it and start asking."""
+    async def _drain_state(self) -> str:
+        if self._handling:
+            return "busy"
+        try:
+            return await consumer_drain_state(
+                self._js,
+                stream_name=self._stream_name,
+                durable_name=self.durable_name,
+            )
+        except Exception:
+            self._logger.warning(
+                "Could not inspect consumer state while waiting for drain to empty; keeping receiver active. "
+                "event=nats_pull_consumer_info_failed subscription=%s stream_name=%s consumer_name=%s",
+                self.name,
+                self._stream_name,
+                self.durable_name,
+                exc_info=True,
+            )
+            return "busy"
 
-        await ensure_pull_consumer(
-            self._js, stream_name=self._stream_name, config=self._config, logger=self._logger
-        )
+    async def is_empty(self) -> bool:
+        """Whether this runner is idle and its JetStream consumer has zero pending/ack-pending messages."""
+
+        return await self._drain_state() != "busy"
+
+    async def run_until_empty(
+        self,
+        stop: asyncio.Event,
+        *,
+        poll_interval: float = NOT_READY_POLL_SECONDS,
+        extra_busy: Optional[Callable[[], bool]] = None,
+        quiescence_seconds: float = 0.0,
+    ) -> None:
+        """Run as an ordinary pull receiver until the consumer has nothing pending or unacked (C30, F16).
+
+        Respects ``ready`` (capacity gate) and keeps running across retries, delayed ``nak``s,
+        and late arrivals until either the consumer no longer exists (``NotFoundError``),
+        ``stop`` is set, or ``consumer_info`` reports ``num_pending == 0`` and
+        ``num_ack_pending == 0`` continuously for at least ``quiescence_seconds``.
+        """
+
+        from nats.js.errors import NotFoundError
+
+        try:
+            await self.start()
+        except NotFoundError:
+            return
+
+        interval = max(0.01, float(poll_interval))
+        grace = max(0.0, float(quiescence_seconds))
+        empty_since: Optional[float] = None
+        try:
+            while not stop.is_set() and not self._is_closing():
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=interval)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                if self._is_closing():
+                    break
+                if self._task is None or self._task.done():
+                    break
+                if extra_busy is not None and extra_busy():
+                    empty_since = None
+                    continue
+                state = await self._drain_state()
+                if state == "missing":
+                    break
+                if state != "empty":
+                    empty_since = None
+                    continue
+                if grace <= 0.0:
+                    break
+                now_m = time.monotonic()
+                if empty_since is None:
+                    empty_since = now_m
+                elif now_m - empty_since >= grace:
+                    break
+        finally:
+            await self.unsubscribe()
+
+    async def start(self) -> None:
+        """Make sure the consumer exists (unless ``bind_only``), bind to it and start asking."""
+
+        self._stopping = False
+        self._connection_closed_error = None
+        if not self._bind_only:
+            await ensure_pull_consumer(
+                self._js, stream_name=self._stream_name, config=self._config, logger=self._logger
+            )
         self._subscription = await self._js.pull_subscribe_bind(
             durable=self.durable_name, stream=self._stream_name
         )
+        if self._stopping:
+            with contextlib.suppress(Exception):
+                await self._subscription.unsubscribe()
+            self._subscription = None
+            return
         # NATS counts a new consumer as idle from its creation, so a receiver
         # that may not ask from the start (a full inbox) is quiet from now.
         self._last_request_ended_at = time.monotonic()
@@ -350,11 +482,14 @@ class PullRunner:
             )
             return False
 
-    def _may_ask(self) -> bool:
+    async def _may_ask(self) -> bool:
         if self._ready is None:
             return True
         try:
-            return bool(self._ready())
+            result = self._ready()
+            if inspect.isawaitable(result):
+                result = await result
+            return bool(result)
         except Exception:
             self._logger.exception(
                 "Could not tell whether a subscription may ask for work; not asking. "
@@ -379,7 +514,7 @@ class PullRunner:
                 # buffer every request and burst them all at once on reconnect.
                 await asyncio.sleep(NOT_READY_POLL_SECONDS)
                 continue
-            if not self._may_ask():
+            if not await self._may_ask():
                 await self._return_buffered_messages()
                 await asyncio.sleep(NOT_READY_POLL_SECONDS)
                 continue
@@ -411,14 +546,14 @@ class PullRunner:
     async def _deliver(self, message: Any) -> None:
         """Hand one fetched message to the callback, or give it back to the queue."""
 
-        if self._stopping or self._is_closing():
+        if self._stopping or self._is_closing() or (self._is_draining is not None and self._is_draining()):
             await self._nak(message)
             return
-        if self._policy == FetchPolicy.WHEN_READY and not self._may_ask():
-            # The worker became busy while its request was open.
+        if self._policy == FetchPolicy.WHEN_READY and not await self._may_ask():
+            # Another worker may take this task while this one is busy.
             self._logger.debug(
-                "Returned a task to the shared queue because this worker became "
-                "busy. event=nats_pull_returned_to_queue subscription=%s",
+                "Returned a message to its queue because this worker is busy. "
+                "event=nats_pull_returned_to_queue subscription=%s",
                 self.name,
             )
             await self._nak(message)
@@ -432,18 +567,21 @@ class PullRunner:
                 return
             # The handling failed outside its own error handling. Keep asking for
             # messages; give this one back (or end it on its last delivery).
-            set_aside = self._set_aside
-            error_type = type(exc).__name__
-            outcome = await return_or_end(
-                message,
-                max_deliver=self._max_deliver,
-                set_aside=(
-                    (lambda: set_aside(message, REASON_HANDLER_FAILED, error_type))
-                    if set_aside is not None
-                    else None
-                ),
-                is_disconnected=lambda: not self._is_connected(),
-            )
+            if self._on_handler_error is not None:
+                outcome = await self._on_handler_error(message, exc)
+            else:
+                set_aside = self._set_aside
+                error_type = type(exc).__name__
+                outcome = await return_or_end(
+                    message,
+                    max_deliver=self._max_deliver,
+                    set_aside=(
+                        (lambda: set_aside(message, REASON_HANDLER_FAILED, error_type))
+                        if set_aside is not None
+                        else None
+                    ),
+                    is_disconnected=lambda: not self._is_connected(),
+                )
             self._logger.error(
                 "A received message could not be handled; this receiver keeps "
                 "asking for messages. event=nats_delivery_handler_failed "
@@ -526,18 +664,27 @@ class PullRunner:
         await asyncio.sleep(delay)
         if not consumer_gone or self._stopping or self._is_closing() or not self._is_connected():
             return False
-        # Recreate the consumer and bind again; its stored messages remain.
+        # Rebind (and recreate only when this process owns the consumer); stored messages remain.
         try:
-            await ensure_pull_consumer(
-                self._js, stream_name=self._stream_name, config=self._config, logger=self._logger
-            )
+            if not self._bind_only:
+                await ensure_pull_consumer(
+                    self._js, stream_name=self._stream_name, config=self._config, logger=self._logger
+                )
             old = self._subscription
             self._subscription = await self._js.pull_subscribe_bind(
                 durable=self.durable_name, stream=self._stream_name
             )
-            with contextlib.suppress(Exception):
-                await old.unsubscribe()
-            if expected:
+            if old is not None:
+                with contextlib.suppress(Exception):
+                    await old.unsubscribe()
+            if self._bind_only:
+                self._logger.info(
+                    "Rebound to authority-owned NATS consumer after fetch error. "
+                    "event=nats_pull_consumer_rebound subscription=%s consumer_name=%s",
+                    self.name,
+                    self.durable_name,
+                )
+            elif expected:
                 self._logger.info(
                     "Recreated this process's NATS consumer, which NATS removed after it asked for nothing "
                     "for its inactivity limit; expected while a receiver is full or idle, and its messages "

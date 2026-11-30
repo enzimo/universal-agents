@@ -111,7 +111,6 @@ from custom_agents.memory_plugins.manager import MemoryPluginManager
 from runtime_settings.governance import MAX_RETENTION_DAYS
 from runtime_settings.memory import MemoryConfig
 from runtime_settings.timed_waits import TimedWaitLimits
-from custom_agents.automation_runtime import handle_automation_message
 from custom_agents.agent_instructions import MESSAGE_FILL_NAME
 from custom_agents.agent_result_transformers import load_agent_result_transformer
 from custom_agents.agent_state_store import AgentStateStore
@@ -278,7 +277,7 @@ from custom_transport.base import (
     SubscriptionDelivery,
     TransportPublishOptions,
 )
-from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE, TEAM_LEAD_CONSUMER_ROLE, NatsTransportAdapter
+from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE, NatsTransportAdapter
 from custom_transport.subjects import NatsSubjectMapper
 from custom_transport.unexpected_close import UnexpectedCloseHandler
 from custom_agents.task_runtime_coordinator import (
@@ -308,7 +307,7 @@ from custom_messages.contracts.credentials_v1 import (
     ToolSetupResultV1,
     SignupAutomationRequest,
 )
-from custom_messages.contracts.delivery_v1 import DeliveryReceipt
+from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import (
     CommsMessage,
     ContentType,
@@ -320,10 +319,7 @@ from custom_messages.contracts.routing_v1 import (
     MessageMeta,
 )
 from custom_messages.contracts.runtime_snapshot_v3 import TURN_ACTION_DONE_STATUSES
-from custom_messages.contracts.schedule_v1 import (
-    AutomationMessage,
-    ScheduledMessage,
-)
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import (
     AfterActionReport,
     Task,
@@ -388,6 +384,28 @@ DEFAULT_TEAM_ID = AGENT_DEFAULTS.no_team_id.value
 _TURN_ACTION_ADAPTER = TypeAdapter(TurnAction)
 MARKDOWN_FENCE_PATTERN = re.compile(r"(?<!\\)```")
 MARKDOWN_INLINE_CODE_PATTERN = re.compile(r"(?<!\\)`")
+
+
+def _is_legacy_moved_gateway_delivery(msg_content: Any, msg_meta: Any) -> bool:
+    """True when a legacy NATS wrapper carries a gateway<->agent kind moved to protocol 1 (A3)."""
+
+    if isinstance(msg_content, UserNotification):
+        return True
+    requester_type = getattr(msg_meta, "requester_type", None)
+    if (
+        isinstance(msg_content, Task)
+        and msg_content.task_type == MessageMetaType.REQUEST
+        and msg_content.parent_task_id is None
+        and requester_type == RequesterType.USER_REQUESTER
+    ):
+        return True
+    if (
+        isinstance(msg_content, TaskQuery)
+        and msg_content.query_type == MessageMetaType.RESPONSE
+        and requester_type == RequesterType.USER_REQUESTER
+    ):
+        return True
+    return False
 MARKDOWN_BOLD_PATTERN = re.compile(r"(?<!\\)\*\*")
 MARKDOWN_SINGLE_STAR_PATTERN = re.compile(r"(?<!\\)\*")
 MARKDOWN_BULLET_PATTERN = re.compile(r"(?m)^\s*\*\s+")
@@ -1774,9 +1792,6 @@ class UniversalAgent(BaseModel):
                 effective_task_id or effective_parent_task_id
             )
         )
-        gateway_context = (
-            getattr(effective_meta, "gateway_context", None) if effective_meta else None
-        )
         manager_agent_id, manager_name = self._resolve_manager_identity()
         trace_id, span_id = current_trace_context()
 
@@ -1797,7 +1812,7 @@ class UniversalAgent(BaseModel):
             conversation_id=getattr(effective_meta, "conversation_id", None)
             if effective_meta
             else None,
-            session_key=getattr(gateway_context, "session_key", None),
+            session_key=None,
             agent_id=self.id,
             agent_name=self.name,
             named_agent_type=self.named_agent_type,
@@ -2768,10 +2783,14 @@ class UniversalAgent(BaseModel):
         await send_rejection_claim(
             self, task=task_request, header=msg_header, meta=msg_meta, routing_key=routing_key,
         )
-        await self.team_comms.send_message(
-            message=MessageEnvelope(
-                msg_content=error_task, msg_meta=error_meta, msg_header=header
-            ),
+        out_envelope = MessageEnvelope(
+            msg_content=error_task, msg_meta=error_meta, msg_header=header
+        )
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        await send_agent_outbound(
+            self,
+            message=out_envelope,
             routing_key=routing_key,
             team_id=publish_team_id
             if publish_team_id and publish_team_id != self.team_id
@@ -2992,10 +3011,14 @@ class UniversalAgent(BaseModel):
             agent_id=self.id,
             repair_recorder=self._record_runtime_repair_anomaly,
         )
-        await self.team_comms.send_message(
-            message=MessageEnvelope(
-                msg_content=query, msg_meta=outgoing_meta, msg_header=header
-            ),
+        out_envelope = MessageEnvelope(
+            msg_content=query, msg_meta=outgoing_meta, msg_header=header
+        )
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        await send_agent_outbound(
+            self,
+            message=out_envelope,
             routing_key=routing_key,
         )
         return query
@@ -4113,17 +4136,6 @@ class UniversalAgent(BaseModel):
                 msg_header=msg_header,
                 msg_meta=msg_meta,
             )
-        elif isinstance(msg_content, AutomationMessage):
-            await handle_automation_message(
-                self,
-                automation_message=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
-        elif isinstance(msg_content, DeliveryReceipt):
-            await self._handle_delivery_receipt(
-                receipt=msg_content, msg_header=msg_header, msg_meta=msg_meta
-            )
         elif isinstance(msg_content, Task):
             if msg_content.task_type is MessageMetaType.RESPONSE:
                 await self._handle_task_response(
@@ -4588,6 +4600,7 @@ class UniversalAgent(BaseModel):
                 msg_meta=envelope.msg_meta,
                 message_handled_at=datetime.now(timezone.utc).isoformat(),
                 source_queue_name="deferred",
+                message_stored_at=envelope.msg_header.stored_at,
             )
 
     def _can_continue_pending_work(self) -> bool:
@@ -4960,25 +4973,6 @@ class UniversalAgent(BaseModel):
                 # target the requesting agent id and are correlated in memory.
                 self._operational_queue_name = self.id
 
-                from custom_agents.contract_drain import drain_agent
-                from custom_agents.contract_drain_state import is_contract_draining
-
-                if self.is_team_lead and not is_contract_draining(self):
-                    await adapter.subscribe_route(
-                        name=f"{self.id}:lead",
-                        routing_key=self.team_id,
-                        handler=self.on_nats_delivery,
-                        durable_name=self._nats_mapper().durable_name(
-                            f"lead_{self.team_id}"
-                        ),
-                        consumer_role=TEAM_LEAD_CONSUMER_ROLE,
-                        owner_agent_id=self.id,
-                        ready=lambda: not is_contract_draining(self) and mailbox_has_room(self),
-                    )
-                    if is_contract_draining(self):
-                        await drain_agent(self, self._contract_drain.reason)
-
-
             if self.is_team_lead and self.named_agent_type:
                 # The lead is the only TeamArchitect; work addressed to its type
                 # (manager escalations) is admitted to its own queue like any
@@ -4987,9 +4981,11 @@ class UniversalAgent(BaseModel):
                     adapter, policy=FetchPolicy.CONTINUOUS, ready=lambda: mailbox_has_room(self)
                 )
 
+            user_name_postfix = getattr(self, "user_name_postfix", "user")
+            user_queue_postfix = getattr(self, "user_queue_postfix", "user_queue")
             self.named_agent_type_queue_map[
-                f"{self.team_id}_{self.user_name_postfix}"
-            ] = f"{self.team_id}_{self.user_queue_postfix}"
+                f"{self.team_id}_{user_name_postfix}"
+            ] = f"{self.team_id}_{user_queue_postfix}"
 
             if self.team_id:
                 self._self_refresh_task = asyncio.create_task(
@@ -5169,6 +5165,20 @@ class UniversalAgent(BaseModel):
             await delivery.ack()
             return
 
+        if _is_legacy_moved_gateway_delivery(msg_content, msg_meta):
+            self._logger.warning(
+                "Refused an obsolete gateway wrapper message on the legacy agent queue; "
+                "this message kind moved to protocol 1. "
+                "event=agent_legacy_moved_kind_refused agent_id=%s message_class=%s "
+                "message_id=%s task_id=%s",
+                self.id,
+                type(msg_content).__name__,
+                msg_header.message_id,
+                getattr(msg_content, "task_id", None) or getattr(msg_content, "parent_task_id", None),
+            )
+            await delivery.ack()
+            return
+
         effective_to_routing_path = msg_header.to_routing_path or delivery.logical_route
         is_for_me = (
             effective_to_routing_path == self.id or delivery.logical_route == self.id
@@ -5177,17 +5187,11 @@ class UniversalAgent(BaseModel):
             effective_to_routing_path in self.named_agent_type_queue_map.values()
             or delivery.logical_route in self.named_agent_type_queue_map.values()
         )
-        # The durable lead subscription uses the team id, not a process id or
-        # named-type queue. Accept it only on that subscription for this lead.
-        is_for_team_lead = (
-            effective_to_routing_path == self.team_id
-            and delivery.logical_route == self.team_id
-            and self.is_team_lead
-        )
 
-        # Nothing is broadcast to every agent's mailbox any more (message contract step 7d):
-        # a delivery is this agent's, its type's, or the lead's.
-        should_process = is_for_me or is_for_my_type or is_for_team_lead
+        # Nothing is broadcast to every agent's mailbox any more (message contract step 7d),
+        # and the obsolete lead_<team> consumer is deleted in step 6a: a legacy delivery is
+        # only this agent's or its type's.
+        should_process = is_for_me or is_for_my_type
         if not should_process:
             self._logger.warning(
                 "NATS delivery does not target this agent. "
@@ -5450,11 +5454,6 @@ class UniversalAgent(BaseModel):
 
     async def _handle_task_request(self, *args, **kwargs):
         return await task_message_runtime._handle_task_request(self, *args, **kwargs)
-
-    async def _handle_delivery_receipt(self, *args, **kwargs):
-        return await task_message_runtime._handle_delivery_receipt(
-            self, *args, **kwargs
-        )
 
     async def _check_and_process_next_task(self, lane: str = MAIN_LANE):
         """Start the lane's next queued task; a parallel lane's worker already holds its lane."""
@@ -5872,10 +5871,15 @@ class UniversalAgent(BaseModel):
                         )
                     ),
                     transform_result=self._transform_turn_result,
-                    publish=lambda **kwargs: self.team_comms.send_message(**kwargs),
+                    publish=self._publish_turn_outbound,
                 ),
             )
         return self._llm_turn_executor
+
+    async def _publish_turn_outbound(self, **kwargs: Any) -> Optional[int]:
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        return await send_agent_outbound(self, **kwargs)
 
     def _turn_runtime_settings(self) -> TurnRuntimeSettings:
         # A person's own model shows in the turn's settings while it is in use.
@@ -5904,6 +5908,10 @@ class UniversalAgent(BaseModel):
             instance_root=self.instance_root,
             is_team_lead=bool(self.is_team_lead),
             max_waits_per_task=MAX_WAITS_PER_TASK,
+            blob_store=(
+                getattr(self, "_blob_store", None)
+                or getattr(getattr(self, "_protocol1_work_bridge", None), "_blob_store", None)
+            ),
         ))
 
     def _transform_turn_result(

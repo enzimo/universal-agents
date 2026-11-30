@@ -149,3 +149,39 @@ class NatsStreamTopology:
                     await jetstream.update_stream(expected)
         # A successful API response is insufficient: prove effective settings.
         await self.validate(jetstream)
+
+
+def jetstream_context(nc: Any) -> Any:
+    """Return a JetStream context from a connected NATS client."""
+
+    return nc.jetstream()
+
+
+async def jetstream_stream_info(js: Any, stream_name: str) -> Any:
+    """Fetch JetStream stream info for ``stream_name``."""
+
+    return await js.stream_info(stream_name)
+
+
+async def jetstream_next_message(
+    js: Any,
+    stream_name: str,
+    *,
+    seq: int,
+    subject: str = ">",
+) -> Any:
+    """Fetch the first message at or after ``seq`` matching ``subject``."""
+
+    return await js.get_msg(stream_name, seq=seq, subject=subject, next=True)
+
+
+async def jetstream_delete_message(js: Any, stream_name: str, seq: int) -> Any:
+    """Delete one sequence from ``stream_name``."""
+
+    return await js.delete_msg(stream_name, seq)
+
+
+async def jetstream_delete_consumer(js: Any, stream_name: str, consumer_name: str) -> Any:
+    """Delete ``consumer_name`` on ``stream_name``."""
+
+    return await js.delete_consumer(stream_name, consumer_name)

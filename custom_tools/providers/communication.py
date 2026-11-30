@@ -186,14 +186,7 @@ def _active_gateway_context_can_receive_notification(active_context: Any) -> boo
     )
     if delivery_mode != DELIVERY_MODE_INTERACTIVE:
         return False
-    channel_name = (
-        str(getattr(active_context, "channel_name", "") or "").strip().lower()
-    )
-    if not channel_name:
-        return False
-    if channel_name in {"cli", "local"}:
-        return True
-    return bool(str(getattr(active_context, "chat_id", "") or "").strip())
+    return bool(str(getattr(active_context, "delivery_ref", "") or "").strip())
 
 
 def _is_memory_notification(agent: Any, *, reason: str) -> bool:
@@ -232,12 +225,8 @@ def _current_thread_context(config: Any, active_context: Any) -> GatewayContext:
         raise ValueError("target='current_thread' requires an active task with gateway_context.")
     return GatewayContext(
         gateway_instance_name=getattr(active_context, "gateway_instance_name", None) or config.instance_name,
-        session_key=getattr(active_context, "session_key", None) or config.user.default_session_key,
-        channel_name=getattr(active_context, "channel_name", None),
-        user_id=getattr(active_context, "user_id", None),
+        delivery_ref=getattr(active_context, "delivery_ref", None),
         canonical_user_id=getattr(active_context, "canonical_user_id", None) or config.user.canonical_user_id,
-        chat_id=getattr(active_context, "chat_id", None),
-        thread_id=getattr(active_context, "thread_id", None),
         delivery_mode=DELIVERY_MODE_INTERACTIVE,
         scheduled_job_id=getattr(active_context, "scheduled_job_id", None),
         schedule_owner_agent_id=(
@@ -245,25 +234,37 @@ def _current_thread_context(config: Any, active_context: Any) -> GatewayContext:
         ),
         heartbeat_source_id=getattr(active_context, "heartbeat_source_id", None) or config.heartbeat.source_id,
         original_message_id=getattr(active_context, "original_message_id", None),
+        task_context=getattr(active_context, "task_context", None),
+        schedule_run=getattr(active_context, "schedule_run", None),
     )
 
 
 def _default_context(config: Any, active_context: Any, person_id: str | None) -> GatewayContext:
     """The default destination of the person the task works for.
 
-    The configured default target is the configured user's chat, so it serves
-    only their work and work for no person. For anyone else the notice goes
-    through their own task's route (its session, or its schedule's delivery
-    target, as for their memory reviews); with none, it is refused rather than
-    sent to someone else's chat.
+    The configured default target is the configured user's opaque default
+    ``delivery_ref`` (published by the launcher/gateway), so it serves only
+    their work and work for no person and never copies an active interactive
+    thread's ``delivery_ref``. For anyone else the notice goes through their
+    own task's route (its opaque ``delivery_ref`` or its schedule's delivery
+    target, as for their memory reviews); with none, it is refused rather
+    than sent to someone else's chat.
     """
 
-    if not person_id or person_id == config.user.canonical_user_id:
-        return default_notification_gateway_context(config)
     active_person = str(getattr(active_context, "canonical_user_id", "") or "") if active_context is not None else ""
-    routed = active_context is not None and active_person == person_id and (
-        getattr(active_context, "session_key", None) or getattr(active_context, "scheduled_job_id", None)
-    )
+    active_ref = str(getattr(active_context, "delivery_ref", "") or "").strip() if active_context is not None else ""
+    active_schedule = getattr(active_context, "scheduled_job_id", None) if active_context is not None else None
+    if not person_id or person_id == config.user.canonical_user_id:
+        base = default_notification_gateway_context(config)
+        if active_context is not None and (not active_person or active_person == config.user.canonical_user_id):
+            return base.model_copy(
+                update={
+                    "task_context": getattr(active_context, "task_context", None),
+                    "schedule_run": getattr(active_context, "schedule_run", None),
+                }
+            )
+        return base
+    routed = active_context is not None and active_person == person_id and bool(active_ref or active_schedule)
     if not routed:
         logger.warning(
             "A notice for a person other than the configured user has no route to them and was not sent. "
@@ -476,18 +477,6 @@ def notify_user(
         )
     except ValueError as exc:
         return {"status": "error", "error": str(exc)}
-    if (
-        gateway_context.channel_name not in {"cli", "local"}
-        and not gateway_context.chat_id
-    ):
-        return {
-            "status": "error",
-            "error": (
-                "Preferred delivery target is missing chat_id. Set "
-                "delivery.default_target.chat_id in instance_config.yaml."
-            ),
-            "channel_name": gateway_context.channel_name,
-        }
 
     attachment_errors = _precheck_attachment_access(agent, attachments)
     if attachment_errors:
@@ -545,9 +534,11 @@ def notify_user(
     )
 
     try:
+        from custom_agents.protocol1_work import send_agent_outbound
+
         _run_agent_coroutine(
             agent,
-            agent.team_comms.send_message(message=envelope, routing_key=routing_key),
+            send_agent_outbound(agent, message=envelope, routing_key=routing_key),
         )
     except Exception as exc:
         return {
@@ -578,7 +569,6 @@ def notify_user(
                     "event": "notify_user_sent",
                     "notification_id": envelope.msg_content.notification_id,
                     "correlation_id": correlation_id,
-                    "channel_name": gateway_context.channel_name,
                     "target": effective_target,
                     "requested_target": requested_target,
                     "notification_class": notification_class,
@@ -595,11 +585,10 @@ def notify_user(
             )
             logger.warning(
                 "Failed to record notify_user task-history breadcrumb: source_task_id=%s "
-                "notification_id=%s correlation_id=%s channel_name=%s.",
+                "notification_id=%s correlation_id=%s.",
                 source_task_id,
                 envelope.msg_content.notification_id,
                 correlation_id,
-                gateway_context.channel_name,
                 exc_info=True,
             )
 
@@ -614,7 +603,6 @@ def notify_user(
         "status": "success",
         "notification_id": envelope.msg_content.notification_id,
         "routing_key": routing_key,
-        "channel_name": gateway_context.channel_name,
         "requested_target": requested_target,
         "effective_target": effective_target,
         "notification_class": notification_class,

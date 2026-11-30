@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids
 from custom_agents.orphaned_subtasks import stop_left_out_delegations
@@ -266,6 +266,62 @@ def _log_lost_takeover_race(agent: Any, store: CustodyStore, owner_agent_ids: Li
     )
 
 
+def _record_recovered_previous_agent_ids(agent: Any, owner_ids: Sequence[str]) -> tuple[str, ...]:
+    """Record previous agent IDs taken over during recovery so protocol 1 drains their inboxes (C42)."""
+
+    own_id = str(getattr(agent, "id", "") or "")
+    existing = tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
+    merged = tuple(
+        aid
+        for aid in dict.fromkeys((*existing, *(str(item) for item in owner_ids if item)))
+        if aid and aid != own_id
+    )
+    if merged:
+        agent._recovered_previous_agent_ids = merged
+    return merged
+
+
+async def _discover_gone_prior_lead_ids(agent: Any) -> tuple[str, ...]:
+    """Find dead prior team-lead agent records even when they held no active DB snapshot (C42)."""
+
+    if not getattr(agent, "is_team_lead", False):
+        return ()
+    team_id = getattr(agent, "team_id", None)
+    named_type = getattr(agent, "named_agent_type", None)
+    state_store = getattr(agent, "_agent_state_store", None)
+    if not team_id or not named_type or state_store is None:
+        return tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
+    try:
+        rows = state_store.query({"team_id": team_id, "named_agent_type": named_type})
+    except Exception:  # noqa: BLE001 - best-effort lookup beside task/deferred recovery
+        return tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
+    candidate_ids = [
+        str(row.self_id)
+        for row in rows
+        if getattr(row, "self_id", None) and str(row.self_id) != str(getattr(agent, "id", ""))
+    ]
+    if not candidate_ids:
+        return tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
+    dead_ids = await gone_owner_ids(
+        agent, candidate_ids, purpose=LivenessPurpose.STARTUP_TAKEOVER
+    )
+    return _record_recovered_previous_agent_ids(agent, dead_ids)
+
+
+def _trigger_gone_lead_protocol1_drains(agent: Any) -> None:
+    """Ask the attached protocol 1 bridge to drain recovered gone-lead consumers (C42)."""
+
+    if not getattr(agent, "is_team_lead", False):
+        return
+    gone_ids = tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
+    if not gone_ids:
+        return
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    request_drains = getattr(bridge, "request_gone_agent_drains", None)
+    if callable(request_drains):
+        request_drains(gone_ids)
+
+
 async def _take_over_saved_tasks(agent: Any, *, last_attempt: bool = False) -> Optional[Dict[str, Any]]:
     """Adopt the saved tasks of gone agents of this type (``agent_liveness``).
 
@@ -307,6 +363,8 @@ async def _take_over_saved_tasks(agent: Any, *, last_attempt: bool = False) -> O
             conflict,
         )
         return None
+    if owner_ids:
+        _record_recovered_previous_agent_ids(agent, owner_ids)
     return restored
 
 
@@ -327,6 +385,8 @@ async def _take_over_deferred_messages(agent: Any) -> bool:
     except RuntimeRecoveryConflict:
         _log_lost_takeover_race(agent, CustodyStore.DEFERRED_MESSAGES, decided)
         return False
+    if decided:
+        _record_recovered_previous_agent_ids(agent, decided)
     return restored
 
 
@@ -442,6 +502,10 @@ async def recover_runtime_after_restart(agent: Any) -> None:
             restored_deferred = await _take_over_deferred_messages(agent)
         if not restored_deferred:
             restored_deferred = await agent.deferred_inbox.restore()
+
+    if same_role_takeover_enabled and getattr(agent, "is_team_lead", False):
+        await _discover_gone_prior_lead_ids(agent)
+        _trigger_gone_lead_protocol1_drains(agent)
 
     if not restored_runtime and not restored_deferred:
         return

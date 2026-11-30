@@ -24,7 +24,6 @@ from custom_agents.schedule_repair_guidance import (
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.stuck_schedules import report_stuck_schedules
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.schedule_worker_v1 import (
@@ -39,14 +38,17 @@ from storage.stuck_work_repository import StuckWorkRepository
 NOW = datetime(2026, 10, 3, 9, 0, tzinfo=timezone.utc)
 HOUR = timedelta(hours=1)
 GATEWAY_ROUTE = "gateway.instance.responses"
+JORDAN_DELIVERY_REF = "dr_" + "J" * 43
 
 
 def make_lead(tmp_path):
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
     manager = TaskManager(db_path=str(tmp_path / "runtime.db"))
     manager.set_owner_identity(
         agent_id="lead", agent_name="lead", team_id="team", named_agent_type="TeamArchitect"
     )
-    return SimpleNamespace(
+    lead = SimpleNamespace(
         id="lead",
         name="lead",
         team_id="team",
@@ -59,6 +61,8 @@ def make_lead(tmp_path):
         _logger=logging.getLogger("stuck-schedules-test"),
         schedule_workers={},
     )
+    lead._p1_harness = attach_agent_protocol1_work(lead, tmp_path=tmp_path)
+    return lead
 
 
 def add_schedule(lead, schedule_id="nightly", *, due=NOW - 2 * HOUR, route=True, **changes):
@@ -71,9 +75,7 @@ def add_schedule(lead, schedule_id="nightly", *, due=NOW - 2 * HOUR, route=True,
         payload_meta=MessageMeta(
             gateway_context=GatewayContext(
                 canonical_user_id="jordan",
-                session_key="telegram:jordan",
-                channel_name="telegram",
-                chat_id="42",
+                delivery_ref=JORDAN_DELIVERY_REF,
                 scheduled_job_id=schedule_id,
                 delivery_mode="scheduled",
             )
@@ -95,7 +97,8 @@ def notices(lead, *, person_id="jordan", roles=()):
 
 
 def chats(lead):
-    return [call.kwargs["message"] for call in lead.team_comms.send_message.await_args_list]
+    lead.team_comms.send_message.assert_not_awaited()
+    return lead._p1_harness.js.person_notifies()
 
 
 @pytest.mark.asyncio
@@ -114,13 +117,10 @@ async def test_owner_is_told_once_after_the_wait_and_again_when_it_runs(tmp_path
     assert "Oct 3, 2026 at 3:30:00 AM CDT" in notice.summary  # the owner's time zone
     (admin_notice,) = notices(lead, person_id="admin-1", roles=(PERSON_ROLE_ADMIN,))
     assert admin_notice.title == notice.title  # only an administrator can fix this one
-    (envelope,) = chats(lead)
-    assert envelope.msg_header.to_routing_path == GATEWAY_ROUTE
-    assert isinstance(envelope.msg_content, UserNotification)
-    assert envelope.msg_content.reason == "work_stuck"
-    context = envelope.msg_meta.gateway_context
-    assert (context.session_key, context.chat_id, context.delivery_mode) == ("telegram:jordan", "42", "autonomous")
-    assert context.scheduled_job_id is None  # not a scheduled run's result
+    (frame,) = chats(lead)
+    assert frame.body["reason"] == {"source": "code", "code": "work_stuck"}
+    assert frame.body["recipient"] == {"type": "person", "delivery_ref": JORDAN_DELIVERY_REF}
+    assert frame.body.get("task_id") is None
 
     ran = lead._schedule_store.get_scheduled_message("nightly")
     ran.next_fire_at = (NOW + 20 * HOUR).isoformat()  # it ran; the next run is tomorrow
@@ -131,7 +131,7 @@ async def test_owner_is_told_once_after_the_wait_and_again_when_it_runs(tmp_path
         'Schedule "crypto-strategy-research-nightly" is running again',
         'Schedule "crypto-strategy-research-nightly" is not running',
     ]
-    assert chats(lead)[-1].msg_content.reason == "work_recovered"
+    assert chats(lead)[-1].body["reason"] == {"source": "code", "code": "work_recovered"}
     assert not StuckWorkRepository(lead.task_manager.storage_settings).open_incidents("team", "schedule")
     await report_stuck_schedules(lead, now=later + timedelta(minutes=6))
     assert len(chats(lead)) == 2
@@ -219,12 +219,23 @@ async def test_without_a_chat_route_the_owner_still_gets_the_inbox_notice(tmp_pa
 async def test_a_failed_chat_send_is_retried_without_a_second_inbox_notice(tmp_path, caplog):
     lead = make_lead(tmp_path)
     add_schedule(lead)
-    lead.team_comms.send_message.side_effect = [ConnectionError("NATS down"), None]
+    real_send = lead._protocol1_work_bridge.send_person_notify
+    attempts = 0
+
+    async def fail_once(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ConnectionError("NATS down")
+        return await real_send(**kwargs)
+
+    lead._protocol1_work_bridge.send_person_notify = AsyncMock(side_effect=fail_once)
     with caplog.at_level(logging.ERROR):
         await report_stuck_schedules(lead, now=NOW + HOUR)
     assert "event=stuck_work_report_failed" in caplog.text
     await report_stuck_schedules(lead, now=NOW + HOUR + timedelta(seconds=5))
-    assert lead.team_comms.send_message.await_count == 2
+    assert attempts == 2
+    assert len(chats(lead)) == 1
     assert len(notices(lead)) == 1
     (incident,) = StuckWorkRepository(lead.task_manager.storage_settings).open_incidents("team", "schedule")
     assert incident.notified_at_utc is not None
@@ -250,9 +261,9 @@ async def test_a_missed_one_time_reminder_is_turned_off_and_its_owner_told(tmp_p
     titles = {n.title for n in notices(lead)}
     assert 'Schedule "crew-13-launch-warning" was missed' in titles
     assert 'Schedule "daily-summary" is not running' in titles
-    missed = next(m for m in chats(lead) if "was missed" in m.msg_content.text)
-    assert missed.msg_content.reason == "schedule_run_missed"
-    assert "turned off so it does not arrive late" in missed.msg_content.text
+    missed = next(m for m in chats(lead) if "was missed" in m.body["text"])
+    assert missed.body["reason"] == {"source": "code", "code": "schedule_run_missed"}
+    assert "turned off so it does not arrive late" in missed.body["text"]
 
 
 @pytest.mark.asyncio
@@ -283,7 +294,7 @@ async def test_a_missed_reminder_a_worker_claims_meanwhile_is_not_turned_off(tmp
 
     assert lead._schedule_store.get_scheduled_message("crew-13").enabled
     assert not [n for n in notices(lead) if "was missed" in n.title]
-    assert not [m for m in chats(lead) if "was missed" in m.msg_content.text]
+    assert not [m for m in chats(lead) if "was missed" in m.body["text"]]
 
 
 @pytest.mark.asyncio
@@ -347,6 +358,77 @@ async def test_owner_not_vouched_refusal_notifies_owner_and_administrators_c25(t
     (admin_notice,) = notices(lead, person_id="admin-1", roles=(PERSON_ROLE_ADMIN,))
     assert admin_notice.title == owner_notice.title
     assert admin_notice.summary == owner_notice.summary
-    (chat_envelope,) = chats(lead)
-    assert chat_envelope.msg_content.reason == "work_stuck"
-    assert "vouched" in chat_envelope.msg_content.text.lower()
+    (chat_frame,) = chats(lead)
+    assert chat_frame.body["reason"] == {"source": "code", "code": "work_stuck"}
+    assert "vouched" in chat_frame.body["text"].lower()
+
+
+@pytest.mark.asyncio
+async def test_c56_stuck_schedule_without_delivery_ref_and_missing_default_ref_skips_protocol1_chat_cleanly(
+    tmp_path,
+):
+    """C56: owner_route_from_config and StuckSchedules.chat_route require a non-empty delivery_ref.
+
+    With AgentProtocol1WorkBridge attached, a schedule lacking delivery_ref when
+    runtime/default-delivery-ref.json is absent must skip chat cleanly instead of raising
+    ValueError inside build_person_notify_body, so the incident is still marked notified
+    and closed cleanly on recovery.
+    """
+    from assistant_gateway.config import GatewayInstanceConfig
+    from custom_agents.instance_delivery_context import owner_route_from_config
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+    from custom_agents.stuck_schedules import StuckSchedules
+
+    config = GatewayInstanceConfig.create(
+        instance_name="c56-instance",
+        instance_root=str(tmp_path / "inst"),
+        team_id="team",
+        timezone="UTC",
+    )
+    config.user.canonical_user_id = "jordan"
+    config.manager.response_queue_name = GATEWAY_ROUTE
+    config_path = config.save()
+    # Deliberately do NOT write runtime/default-delivery-ref.json.
+    assert owner_route_from_config(config, "jordan") is None
+
+    lead = make_lead(tmp_path)
+    lead.instance_config_path = str(config_path)
+    lead._protocol1_default_edge = "web"
+    lead._protocol1_work_bridge = build_agent_protocol1_work_bridge(
+        lead,
+        SimpleNamespace(team="team", profile=SimpleNamespace(runtime="host-c56"), host=None),
+        inbox_ready=lambda: True,
+        on_admitted=lambda: None,
+    )
+    add_schedule(
+        lead,
+        "legacy_no_ref",
+        due=NOW - 2 * HOUR,
+        payload_meta=MessageMeta(
+            gateway_context=GatewayContext(
+                canonical_user_id="jordan",
+                delivery_ref=None,
+                scheduled_job_id="legacy_no_ref",
+                delivery_mode="scheduled",
+            )
+        ),
+    )
+
+    schedule = lead._schedule_store.get_scheduled_message("legacy_no_ref")
+    assert StuckSchedules(lead).chat_route(schedule) is None
+
+    # Must not raise ValueError; incident must be marked notified and inbox notice recorded.
+    await report_stuck_schedules(lead, now=NOW + HOUR)
+    repo = StuckWorkRepository(lead.task_manager.storage_settings)
+    open_incidents = repo.open_incidents("team", "schedule")
+    assert len(open_incidents) == 1
+    assert open_incidents[0].notified_at_utc is not None
+    assert len(notices(lead)) == 1
+    assert not chats(lead)
+
+    # Recovery must also close the incident cleanly without raising.
+    ran = lead._schedule_store.get_scheduled_message("legacy_no_ref")
+    ran.next_fire_at = (NOW + 3 * HOUR).isoformat()
+    lead._schedule_store.add(ran)
+    await report_stuck_schedules(lead, now=NOW + 2 * HOUR)
+    assert not repo.open_incidents("team", "schedule")

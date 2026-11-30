@@ -302,6 +302,7 @@ def _chat_envelope(agent: Any, content: Any, task_info: Any, *, key: str, correl
         instance_config_path=getattr(agent, "instance_config_path", None),
         team_id=agent.team_id,
         requester_type=getattr(meta, "requester_type", None),
+        preserve_reply_edge=isinstance(content, UserNotification),
     )
     if not route:
         raise RuntimeError("No route reaches the person's chat.")
@@ -338,10 +339,12 @@ async def _announce_workflow(agent: Any, run: ToolSetupRunV1) -> ToolSetupRunV1:
         source_agent_name=agent.name,
     )
     try:
+        from custom_agents.protocol1_work import send_agent_outbound
+
         envelope, route = _chat_envelope(
             agent, notice, task_info, key=f"{run.run_id}:workflow", correlation_id=new_id("notify")
         )
-        await agent.team_comms.send_message(message=envelope, routing_key=route)
+        await send_agent_outbound(agent, message=envelope, routing_key=route)
     except Exception as exc:  # noqa: BLE001 - the pages still open; the result still names the workflow
         logger.warning(
             "The setup workflow could not be announced in chat. event=tool_setup_workflow_notice_failed "

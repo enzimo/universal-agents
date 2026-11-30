@@ -42,6 +42,7 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 from custom_messages.wire.authority_bindings import AUTHORITY_TOKEN_MAX_LIFETIME_SECONDS, AuthorityTokenRecord
@@ -55,6 +56,7 @@ from custom_transport.protocol1.authority_tokens import (
 )
 from custom_transport.protocol1.host_runtime import MessageHost
 from custom_transport.protocol1.joining import HostProfile, JoinRefused
+from installation_authority.expected_hosts import edge_conflict_for_host, read_expected_hosts
 from release_version import release_version
 from runtime_settings.instance_layout import InstanceLayout
 
@@ -96,6 +98,42 @@ def gateway_profile(
     )
 
 
+def _load_expected_host_edges(
+    path: Path,
+    runtime: str,
+    teams: tuple[str, ...],
+    logger: logging.Logger,
+) -> dict[str, tuple[str, ...]]:
+    """Load and validate this gateway's per-team edges through the authority's reader (C28, C32).
+
+    Returns an empty mapping when ``expected-hosts.json`` or ``runtime`` is absent or when
+    the authority's edge validator refuses the entry (invalid edge id, unserved team, missing
+    team edge, or overlap with another host), so ``edge_ids_for_team`` fails plainly instead of
+    binding edges the authority will refuse.
+    """
+
+    hosts = read_expected_hosts(path)
+    expected = hosts.get(runtime)
+    if expected is None:
+        return {}
+    conflict = edge_conflict_for_host(expected, hosts, served_teams=teams)
+    if conflict is not None:
+        logger.warning(
+            "Expected-hosts edge configuration for gateway %s is invalid; refusing to bind those edges: %s "
+            "event=gateway_expected_host_edges_invalid runtime=%s",
+            runtime,
+            conflict,
+            runtime,
+        )
+        return {}
+    allowed_teams = set(teams)
+    return {
+        team_name: tuple(edge_ids)
+        for team_name, edge_ids in expected.edges.items()
+        if team_name in allowed_teams and edge_ids
+    }
+
+
 def prepared_gateway_host(
     layout: InstanceLayout,
     team: str,
@@ -108,7 +146,9 @@ def prepared_gateway_host(
     """The gateway service's host when the launcher prepared this instance's message hosts, else ``None``.
 
     Without the launcher's bootstrap bundle the gateway cannot join, so it runs no host and
-    says so once.
+    says so once. When ``edges`` is omitted, reads the launcher's ``trust/expected-hosts.json``
+    entry for ``runtime`` through ``installation_authority.expected_hosts`` rather than inventing
+    a runtime-id fallback (C28, C32).
     """
 
     if not layout.trust_bootstrap_path.exists():
@@ -117,13 +157,18 @@ def prepared_gateway_host(
                        layout.trust_bootstrap_path)
         return None
     team_tuple = tuple(sorted(set(teams))) if teams is not None else (team,)
+    resolved_edges = (
+        dict(edges)
+        if edges is not None
+        else _load_expected_host_edges(layout.trust_expected_hosts_path, runtime, team_tuple, logger)
+    )
     return GatewayMessageHost(
         layout,
         team,
         logger,
         runtime_id=runtime,
         teams=team_tuple,
-        edges=dict(edges) if edges else {},
+        edges=resolved_edges,
     )
 
 
@@ -145,6 +190,8 @@ class GatewayMessageHost:
     _task: Optional[asyncio.Task[None]] = None
     # Who is live and who leads, read once joined (assistant_gateway.team_view).
     team_view: Optional[Any] = None
+    # Protocol 1 durable work bridge (edge queue receiver + outbox drainer), started once joined.
+    work_bridge: Optional[Any] = None
     _joined: bool = False
     # Why it cannot join while this process runs (module docstring).
     _refusal: Optional[str] = None
@@ -166,6 +213,29 @@ class GatewayMessageHost:
         """Read the team's agent records into ``view`` once joined (``GatewayTeamView.run``)."""
 
         self.team_view = view
+
+    def attach_work_bridge(self, bridge: Any) -> None:
+        """Run the gateway's protocol 1 durable work bridge once joined (``bridge.run(host, stop)``)."""
+
+        self.work_bridge = bridge
+
+    def edge_ids_for_team(self, team: Optional[str] = None) -> tuple[str, ...]:
+        """Configured protocol 1 edge ids owned by this gateway for ``team`` (decision 102)."""
+
+        target_team = self.team if team is None else team
+        if target_team not in self.teams:
+            raise ValueError(f"gateway {self.runtime_id!r} does not serve team {target_team!r}")
+        configured = tuple(self.edges.get(target_team, ()))
+        if not configured:
+            raise ValueError(
+                f"gateway {self.runtime_id!r} has no configured protocol 1 edges for team {target_team!r}"
+            )
+        return configured
+
+    def primary_edge_id(self, team: Optional[str] = None) -> str:
+        """Primary protocol 1 reply edge id for ``team``."""
+
+        return self.edge_ids_for_team(team)[0]
 
     @property
     def runtime(self) -> str:
@@ -222,10 +292,40 @@ class GatewayMessageHost:
         except Exception:
             self.logger.exception("The gateway's first host record could not be written; the upkeep writes it again. "
                                   "event=gateway_host_first_record_failed")
-        if self.team_view is None:
-            await self.host.keep_up(self._stop)
+        tasks: list[Any] = [self.host.keep_up(self._stop)]
+        if self.team_view is not None:
+            tasks.append(self.team_view.run(self.host, self._stop))
+        if self.work_bridge is not None:
+            tasks.append(self._supervise_work_bridge(self.work_bridge))
+        if len(tasks) == 1:
+            await tasks[0]
             return
-        await asyncio.gather(self.host.keep_up(self._stop), self.team_view.run(self.host, self._stop))
+        await asyncio.gather(*tasks)
+
+    async def _supervise_work_bridge(self, bridge: Any) -> None:
+        """Keep the protocol 1 work bridge running across transient startup/runtime errors (F15)."""
+
+        assert self.host is not None
+        backoff = (1.0, 2.0, 5.0, 10.0, 30.0)
+        attempt = 0
+        while not self._stop.is_set():
+            try:
+                await bridge.run(self.host, self._stop)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                delay = backoff[min(attempt, len(backoff) - 1)]
+                attempt += 1
+                self.logger.exception(
+                    "The gateway's protocol 1 work bridge stopped unexpectedly; restarting after backoff. "
+                    "event=gateway_work_bridge_failed runtime=%s attempt=%d retry_in_seconds=%.1f",
+                    self.runtime_id,
+                    attempt,
+                    delay,
+                )
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._stop.wait(), timeout=delay)
 
     def _refuse(self, refused: JoinRefused) -> None:
         self._refusal = _FINAL_REFUSALS.get(

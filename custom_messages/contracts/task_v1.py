@@ -2,6 +2,7 @@
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.delegated_work_v1 import TaskFailureV1
+from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.enums import ExecutionPlanItemStatus
 from custom_messages.enums import ExecutionUnknownStatus
@@ -41,6 +42,10 @@ class TaskAnswer(BaseModel):
     answer: str = Field(description="The final answer string.")
     tools_used: List[str] = Field(
         default_factory=list, description="List of tools used to produce the answer."
+    )
+    attachments: List[UserNotificationAttachment] = Field(
+        default_factory=list,
+        description="Staged file artifacts delivered alongside this answer.",
     )
 
 

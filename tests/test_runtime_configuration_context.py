@@ -114,9 +114,10 @@ def test_runtime_configuration_context_rereads_instance_config_on_explicit_call(
     ]
     assert first["config_file_snapshot"]["workspace"]["refresh_external_skills_on_start"] is True
     assert first["config_file_snapshot"]["interactive_apps"]["telegram"] is True
-    assert first["config_file_snapshot"]["user_communication"]["preferred_channel"] == "telegram"
-    assert first["config_file_snapshot"]["user_communication"]["preferred_chat_id"] == "-100123"
-    assert first["config_file_snapshot"]["user_communication"]["preferred_thread_id"] == "42"
+    assert "preferred_channel" not in first["config_file_snapshot"]["user_communication"]
+    assert "preferred_chat_id" not in first["config_file_snapshot"]["user_communication"]
+    assert "preferred_thread_id" not in first["config_file_snapshot"]["user_communication"]
+    assert "default_session_key" not in first["config_file_snapshot"]["user_communication"]
     assert first["config_file_snapshot"]["user_communication"]["notification_routing_mode"] == "default_target"
     assert first["config_file_snapshot"]["user_communication"]["tool"] == "notify_user"
     assert "workspace_file_link(path)" in first["config_file_snapshot"]["user_communication"]["note"]

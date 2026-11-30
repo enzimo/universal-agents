@@ -104,8 +104,10 @@ _CREDENTIAL_REFUSAL_MARKERS = (
     "authentication revoked",
 )
 # Consumer roles. A worker queue is shared by every worker of one type.
-TEAM_LEAD_CONSUMER_ROLE = "team_lead"
 NAMED_WORKER_CONSUMER_ROLE = "named_worker"
+# Legacy gateway<->agent message classes moved to protocol 1 in step 6a: never published
+# to legacy gateway response subjects (AGENTS.md section 1, A3).
+_PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES = frozenset({"Task", "TaskQuery", "UserNotification"})
 # What happened to an unreadable Core NATS message: nothing can give it back.
 _DROPPED = "dropped"
 # Longest text taken from an unreadable message into a log line.
@@ -1249,6 +1251,17 @@ class NatsTransportAdapter:
             subject = self.mapper.operational_subject()
         else:
             subject = self.mapper.route_subject(routing_key, envelope=envelope)
+        if (
+            not opts.operational
+            and ".gateway." in subject
+            and subject.endswith(".response")
+            and getattr(envelope.msg_content, "message_class", None)
+            in _PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES
+        ):
+            raise RuntimeError(
+                f"{type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
+                f"published to legacy gateway response subject {subject!r}."
+            )
         return await self.publish_subject(
             subject=subject, envelope=envelope, options=opts
         )
@@ -1499,64 +1512,6 @@ class NatsTransportAdapter:
             if "no message found" in str(exc).lower() or "not found" in str(exc).lower():
                 return False
             raise
-
-    async def put_object(
-        self,
-        *,
-        bucket: str,
-        object_name: str,
-        path: str,
-        ttl_seconds: Optional[float] = None,
-        max_bytes: Optional[int] = None,
-        headers: Optional[dict[str, str]] = None,
-    ) -> Any:
-        """Store a local file in a JetStream Object Store bucket."""
-
-        if self._nc is None:
-            await self.connect()
-        if self._js is None:
-            raise RuntimeError("NATS Object Store requires JetStream.")
-        try:
-            from nats.js.api import ObjectMeta, ObjectStoreConfig, StorageType
-            from nats.js.errors import BucketNotFoundError
-        except ImportError as exc:  # pragma: no cover
-            raise RuntimeError(
-                "Installed nats-py does not expose Object Store API classes."
-            ) from exc
-
-        try:
-            store = await self._js.object_store(bucket)
-        except BucketNotFoundError:
-            config = ObjectStoreConfig(
-                bucket=bucket,
-                ttl=float(ttl_seconds) if ttl_seconds else None,
-                max_bytes=int(max_bytes) if max_bytes else None,
-                storage=StorageType.FILE
-                if str(self.config.storage).lower() == "file"
-                else StorageType.MEMORY,
-                replicas=int(self.config.replicas or 1),
-            )
-            store = await self._js.create_object_store(bucket=bucket, config=config)
-        await before_send()
-        with open(path, "rb") as handle:
-            return await store.put(
-                object_name,
-                handle,
-                meta=ObjectMeta(name=object_name, headers=dict(headers or {})),
-            )
-
-    async def get_object(
-        self, *, bucket: str, object_name: str, destination_path: str
-    ) -> Any:
-        """Fetch a JetStream Object Store object to a local file path."""
-
-        if self._nc is None:
-            await self.connect()
-        if self._js is None:
-            raise RuntimeError("NATS Object Store requires JetStream.")
-        store = await self._js.object_store(bucket)
-        with open(destination_path, "wb") as handle:
-            return await store.get(object_name, writeinto=handle)
 
     def _headers_for(
         self, envelope: MessageEnvelope, options: TransportPublishOptions

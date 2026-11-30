@@ -320,6 +320,8 @@ class _Copies:
 
 @pytest.fixture
 def lead(tmp_path):
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
     manager = TaskManager(db_path=str(tmp_path / "runtime.db"))
     manager.set_owner_identity(agent_id="lead", agent_name="lead", team_id="team", named_agent_type="TeamArchitect")
     copies = _Copies(2)
@@ -328,7 +330,7 @@ def lead(tmp_path):
         fetch_dead_letters=copies.fetch_dead_letters,
         mapper=NatsSubjectMapper(team_id="team"),
     )
-    return SimpleNamespace(
+    agent = SimpleNamespace(
         id="lead",
         name="lead",
         team_id="team",
@@ -341,6 +343,9 @@ def lead(tmp_path):
         _logger=logging.getLogger("test.dead_letter_watch"),
         copies=copies,
     )
+    agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
+    agent._protocol1_default_edge = None
+    return agent
 
 
 def _admin_notices(lead) -> list:
@@ -350,14 +355,19 @@ def _admin_notices(lead) -> list:
     return [notice for notice, _read in rows]
 
 
-def _owner_chat(monkeypatch) -> None:
-    route = ChatRoute("gateway.instance.responses", GatewayContext(canonical_user_id="owner", channel_name="cli"))
-    monkeypatch.setattr("custom_agents.dead_letter_watch._owner_chat", lambda agent: route)
+def _owner_chat(monkeypatch, lead=None) -> None:
+    if lead is not None:
+        lead._protocol1_default_edge = "web"
+    route = ChatRoute(
+        "gateway.instance.responses",
+        GatewayContext(delivery_mode="agent_notification"),
+    )
+    monkeypatch.setattr("custom_agents.dead_letter_watch._protocol1_admin_chat", lambda agent: route)
 
 
 @pytest.mark.asyncio
 async def test_administrators_hear_about_set_aside_messages_in_the_inbox_and_chat(lead, monkeypatch) -> None:
-    _owner_chat(monkeypatch)
+    _owner_chat(monkeypatch, lead)
 
     await report_dead_letters(lead)
 
@@ -366,10 +376,10 @@ async def test_administrators_hear_about_set_aside_messages_in_the_inbox_and_cha
     assert notice.recipient_roles == (PERSON_ROLE_ADMIN,)
     assert notice.notice_id.startswith("dead_letters:")
     assert "FutureMessageV9 (m-1) for mailbox" in notice.summary and "release 0.8.0" in notice.summary
-    lead.team_comms.send_message.assert_awaited_once()
-    sent = lead.team_comms.send_message.await_args.kwargs["message"]
-    assert sent.msg_content.reason == "messages_set_aside"
-    assert sent.msg_meta.msg_correlation_id == notice.notice_id
+    lead.team_comms.send_message.assert_not_awaited()
+    [sent] = lead._p1_harness.js.person_notifies()
+    assert sent.body["reason"] == {"source": "code", "code": "messages_set_aside"}
+    assert sent.body["recipient"] == {"type": "administrators"}
     assert lead.copies.unacked == {}
 
 
@@ -486,13 +496,15 @@ def test_the_notice_names_what_was_set_aside_and_what_is_still_waiting() -> None
 async def test_inbox_success_allows_acknowledgement_despite_chat_failure(
     lead, monkeypatch, caplog, failure
 ) -> None:
-    _owner_chat(monkeypatch)
+    _owner_chat(monkeypatch, lead)
     if failure == "route":
         def broken_route(agent):
             raise RuntimeError("configuration unavailable")
-        monkeypatch.setattr("custom_agents.dead_letter_watch._owner_chat", broken_route)
+        monkeypatch.setattr("custom_agents.dead_letter_watch._protocol1_admin_chat", broken_route)
     else:
-        lead.team_comms.send_message.side_effect = RuntimeError("chat publish failed")
+        lead._protocol1_work_bridge.send_person_notify = AsyncMock(
+            side_effect=RuntimeError("chat publish failed")
+        )
 
     with caplog.at_level(logging.ERROR):
         await report_dead_letters(lead)
@@ -509,8 +521,8 @@ async def test_failed_inbox_and_chat_leave_copies_pending(lead, monkeypatch) -> 
         raise RuntimeError("Inbox unavailable")
 
     monkeypatch.setattr(AccessRepository, "create_notice_if_absent", broken_store)
-    _owner_chat(monkeypatch)
-    lead.team_comms.send_message.side_effect = RuntimeError("chat publish failed")
+    _owner_chat(monkeypatch, lead)
+    lead._protocol1_work_bridge.send_person_notify = AsyncMock(side_effect=RuntimeError("chat publish failed"))
 
     await report_dead_letters(lead)
 
@@ -533,6 +545,11 @@ async def test_failed_inbox_and_chat_leave_copies_pending(lead, monkeypatch) -> 
 async def test_chat_uses_current_administrator_standing(
     lead, tmp_path, roles, standing, can_receive
 ) -> None:
+    from custom_transport.protocol1.delivery_refs import (
+        default_target_session_key,
+        ensure_delivery_ref_key,
+        write_owner_default_delivery_ref,
+    )
     from tests.test_status_page import _config
 
     config = _config(tmp_path)
@@ -541,24 +558,66 @@ async def test_chat_uses_current_administrator_standing(
     config.manager.response_queue_name = "gateway.status.responses"
     config.delivery.default_target.channel_name = "cli"
     config.save()
+    ensure_delivery_ref_key(config.layout)
+    write_owner_default_delivery_ref(
+        config.layout,
+        team_id=config.manager.team_id,
+        owner_canonical_user_id=config.user.canonical_user_id,
+        default_session_key=default_target_session_key(
+            proactive_base_session_key=config.heartbeat.session_key,
+            interactive_default_session_key=config.user.default_session_key,
+        ),
+    )
     lead.instance_config_path = config.layout.instance_config_path
+    lead._protocol1_default_edge = "web"
     if standing is not None:
-        AccessRepository(lead.task_manager.storage_settings).record_person(
-            TeamPersonV1(
-                person_ref=new_person_ref(),
-                team_id=lead.team_id,
-                person_id=config.user.canonical_user_id,
-                roles=roles,
-                standing=standing,
-                changed_at_utc=datetime.now(timezone.utc),
-            )
+        person = TeamPersonV1(
+            person_ref=new_person_ref(),
+            team_id=lead.team_id,
+            person_id=config.user.canonical_user_id,
+            roles=roles,
+            standing=standing,
+            changed_at_utc=datetime.now(timezone.utc),
         )
+        AccessRepository(lead.task_manager.storage_settings).record_person(person)
+        AccessRepository(config.manager_storage_settings).record_person(person)
 
     await report_dead_letters(lead)
 
-    assert lead.team_comms.send_message.await_count == int(can_receive)
+    # On protocol 1 (C55), the lead always addresses recipient={"type": "administrators"}
+    # independent of the initial owner's standing; the gateway resolves current active
+    # administrators on delivery.
+    [sent] = lead._p1_harness.js.person_notifies()
+    assert sent.body["recipient"] == {"type": "administrators"}
+    assert sent.body["reason"] == {"source": "code", "code": "messages_set_aside"}
+    lead.team_comms.send_message.assert_not_awaited()
     assert len(_admin_notices(lead)) == 1
     assert lead.copies.unacked == {}
+
+    from assistant_gateway.gateway import _resolve_admin_targets
+    from assistant_gateway.store import GatewayStateStore
+
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    session_key = default_target_session_key(
+        proactive_base_session_key=config.heartbeat.session_key,
+        interactive_default_session_key=config.user.default_session_key,
+    )
+    store.upsert_session(
+        session_key=session_key,
+        channel_name="cli",
+        user_id="cli_user",
+        chat_id="cli_chat",
+        conversation_id="conv-admin",
+        last_task_id=None,
+        manager_agent_id=lead.id,
+        owner_canonical_user_id=config.user.canonical_user_id,
+    )
+    targets = _resolve_admin_targets(
+        config=config,
+        session_repository=store,
+        identity_repository=store,
+    )
+    assert len(targets) == int(can_receive)
 
 
 @pytest.mark.asyncio

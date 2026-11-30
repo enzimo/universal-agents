@@ -12,6 +12,14 @@
     "person": {
       "description": "Opaque reference to the disabled or removed person whose team-held data is deleted.",
       "$ref": "../common.schema.json#/$defs/person_ref"
+    },
+    "delivery_refs": {
+      "description": "Opaque delivery references of the departing person's gateway chats and scheduled targets, so raw dead-letter copies that name the person only by delivery_ref are deleted too.",
+      "type": "array",
+      "items": {
+        "$ref": "../common.schema.json#/$defs/delivery_ref"
+      },
+      "maxItems": 1000
     }
   },
   "required": [

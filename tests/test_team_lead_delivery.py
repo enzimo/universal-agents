@@ -73,9 +73,43 @@ def lead_delivery_probe(team_id="team_ua", *, is_team_lead=True, paused=False):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("paused", [False])
-async def test_team_lead_accepts_own_durable_team_route(paused):
+async def test_team_lead_accepts_own_named_type_queue_and_rejects_deleted_lead_route(paused):
     agent = lead_delivery_probe(paused=paused)
-    envelope = MessageEnvelope(
+    # Team-internal work arriving on the lead's named-type queue is accepted.
+    internal_envelope = MessageEnvelope(
+        msg_content=Task(
+            task_id="internal_worker_report_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Internal worker handback.",
+        ),
+        msg_header=MessageHeader(
+            from_agent_id="worker_1", to_routing_path="team_ua_TeamArchitect"
+        ),
+        msg_meta=MessageMeta(to_named_agent_type="TeamArchitect"),
+    )
+    ack = AsyncMock()
+    delivery = InboundDelivery(
+        envelope=internal_envelope,
+        logical_route="team_ua_TeamArchitect",
+        transport_subject="team_ua.type.TeamArchitect.work",
+        _ack=ack,
+    )
+
+    await agent.on_nats_delivery(delivery)
+
+    if paused:
+        agent.deferred_inbox.admit.assert_awaited_once_with(internal_envelope)
+    else:
+        agent._handle_task_request.assert_awaited_once()
+        assert agent._handle_task_request.call_args.kwargs["task_request"].task_id == (
+            internal_envelope.msg_content.task_id
+        )
+    ack.assert_awaited_once()
+
+    # The deleted legacy lead_<team> route (team_ua.lead.work) is refused on legacy NATS.
+    agent._handle_task_request.reset_mock()
+    legacy_ack = AsyncMock()
+    legacy_envelope = MessageEnvelope(
         msg_content=Task(
             task_id="human_clarify_human_msg_269992289c3f",
             task_type=MessageMetaType.REQUEST,
@@ -86,24 +120,16 @@ async def test_team_lead_accepts_own_durable_team_route(paused):
         ),
         msg_meta=MessageMeta(to_named_agent_type="TeamArchitect"),
     )
-    ack = AsyncMock()
-    delivery = InboundDelivery(
-        envelope=envelope,
-        logical_route="team_ua",
-        transport_subject="team_ua.lead.work",
-        _ack=ack,
-    )
-
-    await agent.on_nats_delivery(delivery)
-
-    if paused:
-        agent.deferred_inbox.admit.assert_awaited_once_with(envelope)
-    else:
-        agent._handle_task_request.assert_awaited_once()
-        assert agent._handle_task_request.call_args.kwargs["task_request"].task_id == (
-            envelope.msg_content.task_id
+    await agent.on_nats_delivery(
+        InboundDelivery(
+            envelope=legacy_envelope,
+            logical_route="team_ua",
+            transport_subject="team_ua.lead.work",
+            _ack=legacy_ack,
         )
-    ack.assert_awaited_once()
+    )
+    agent._handle_task_request.assert_not_awaited()
+    legacy_ack.assert_awaited_once()
 
 
 @pytest.mark.asyncio

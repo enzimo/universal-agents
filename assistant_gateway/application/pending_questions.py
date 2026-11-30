@@ -163,6 +163,8 @@ class GatewayPendingQuestions:
         conversation_id: str | None,
         query: TaskQuery,
         rendered_text: str,
+        asking_agent_id: str | None = None,
+        asking_agent_role: str | None = None,
     ) -> QuestionArrival:
         """Keep one arriving question and say what the chat should show.
 
@@ -179,6 +181,8 @@ class GatewayPendingQuestions:
             conversation_id=conversation_id,
             query_text=rendered_text,
             query_payload_json=query.model_dump_json(),
+            asking_agent_id=asking_agent_id,
+            asking_agent_role=asking_agent_role,
         )
         for earlier in added.replaced:
             self._logger.info(

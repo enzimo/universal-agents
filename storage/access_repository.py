@@ -465,6 +465,19 @@ class AccessRepository:
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (team_id, stream_name)
             )""")
+            # Departed people's opaque delivery references received via team.delete_person_data (F9).
+            # Kept so background continuations, the notice watch, and periodic upkeep delete raw
+            # copies (task.result, task.question, person.notify) that name a person only by delivery_ref.
+            # Pruned once older than UA1_DLQ max_age_seconds or when the person becomes active again.
+            conn.execute("""CREATE TABLE IF NOT EXISTS protocol1_departed_delivery_refs (
+                team_id TEXT NOT NULL, person_id TEXT NOT NULL, delivery_ref TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                PRIMARY KEY (team_id, person_id, delivery_ref)
+            )""")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS protocol1_departed_delivery_refs_recorded "
+                "ON protocol1_departed_delivery_refs(team_id, recorded_at)"
+            )
             conn.commit()
         self._approval_id_column()
         self._one_active_link_per_owner()
@@ -2424,6 +2437,123 @@ class AccessRepository:
                 (team_id, stream_name, int(last_scanned_seq), str(stream_created), ts),
             )
             conn.commit()
+
+    def record_departed_delivery_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        delivery_refs: Iterable[str],
+        *,
+        recorded_at_utc: datetime,
+    ) -> int:
+        """Persist opaque delivery references for a departed person so DLQ scans match ``dr_`` copies (F9)."""
+
+        unique_refs = list(dict.fromkeys(str(ref) for ref in delivery_refs if isinstance(ref, str) and ref))
+        if not unique_refs:
+            return 0
+        p = self.dialect.bind
+        ts = self._dlq_ts(recorded_at_utc)
+        upserted = 0
+        with self._connect() as conn:
+            conn.begin_write()
+            for ref in unique_refs:
+                conn.execute(
+                    f"INSERT INTO protocol1_departed_delivery_refs(team_id, person_id, delivery_ref, recorded_at) "
+                    f"VALUES ({p},{p},{p},{p}) "
+                    "ON CONFLICT(team_id, person_id, delivery_ref) DO UPDATE SET recorded_at = excluded.recorded_at",
+                    (team_id, person_id, ref, ts),
+                )
+                upserted += 1
+            conn.commit()
+        return upserted
+
+    def list_departed_delivery_refs(
+        self,
+        team_id: str,
+        *,
+        person_id: str | None = None,
+        person_ids: Iterable[str] | None = None,
+    ) -> frozenset[str]:
+        """Return stored delivery references for departed people in ``team_id`` (optionally filtered by person)."""
+
+        p = self.dialect.bind
+        if person_id is not None:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT delivery_ref FROM protocol1_departed_delivery_refs "
+                    f"WHERE team_id = {p} AND person_id = {p}",
+                    (team_id, person_id),
+                ).fetchall()
+            return frozenset(str(row[0]) for row in rows if row[0])
+        if person_ids is not None:
+            unique_ids = list(dict.fromkeys(str(pid) for pid in person_ids if pid))
+            if not unique_ids:
+                return frozenset()
+            found: set[str] = set()
+            chunk_size = 200
+            with self._connect() as conn:
+                for offset in range(0, len(unique_ids), chunk_size):
+                    chunk = unique_ids[offset : offset + chunk_size]
+                    placeholders = ",".join(p for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT delivery_ref FROM protocol1_departed_delivery_refs "
+                        f"WHERE team_id = {p} AND person_id IN ({placeholders})",
+                        (team_id, *chunk),
+                    ).fetchall()
+                    found.update(str(row[0]) for row in rows if row[0])
+            return frozenset(found)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT delivery_ref FROM protocol1_departed_delivery_refs WHERE team_id = {p}",
+                (team_id,),
+            ).fetchall()
+        return frozenset(str(row[0]) for row in rows if row[0])
+
+    def delete_departed_delivery_refs(self, team_id: str, person_id: str) -> int:
+        """Remove stored delivery references for a person (e.g. once restored/active again)."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"DELETE FROM protocol1_departed_delivery_refs WHERE team_id = {p} AND person_id = {p}",
+                (team_id, person_id),
+            )
+            conn.commit()
+        return int(cursor.rowcount or 0)
+
+    def prune_departed_delivery_refs(
+        self,
+        team_id: str,
+        *,
+        before_utc: datetime,
+        active_person_ids: Iterable[str] = (),
+    ) -> int:
+        """Delete expired delivery references (past DLQ retention) and any belonging to active people (F9)."""
+
+        p = self.dialect.bind
+        cutoff = self._dlq_ts(before_utc)
+        active = list(dict.fromkeys(str(pid) for pid in active_person_ids if pid))
+        deleted = 0
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"DELETE FROM protocol1_departed_delivery_refs WHERE team_id = {p} AND recorded_at < {p}",
+                (team_id, cutoff),
+            )
+            deleted += int(cursor.rowcount or 0)
+            chunk_size = 200
+            for offset in range(0, len(active), chunk_size):
+                chunk = active[offset : offset + chunk_size]
+                placeholders = ",".join(p for _ in chunk)
+                cursor = conn.execute(
+                    f"DELETE FROM protocol1_departed_delivery_refs "
+                    f"WHERE team_id = {p} AND person_id IN ({placeholders})",
+                    (team_id, *chunk),
+                )
+                deleted += int(cursor.rowcount or 0)
+            conn.commit()
+        return deleted
 
     def _visible_notices(
         self, conn: Any, team_id: str, *, person_id: str, roles: tuple[str, ...]

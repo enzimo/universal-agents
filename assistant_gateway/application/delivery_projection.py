@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -16,6 +17,7 @@ from assistant_gateway.application.gateway_application import GatewayDeliveryEve
 from assistant_gateway.domain.request_state import RequestRecord
 from assistant_gateway.domain.sessions import SessionRecord
 from assistant_gateway.ports.repositories import SessionRepository
+from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext
 
@@ -31,6 +33,8 @@ class GatewayDeliveryProjectionSettings:
     """Stable fallback settings for inbound delivery projection."""
 
     default_session_key: str
+    default_target_session_key: str | None = None
+    default_owner_canonical_user_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,44 @@ class DeliveryPersonMismatch(RuntimeError):
     """A message for one person would have been delivered to another person's session."""
 
 
+class UnknownDeliveryRefError(RuntimeError):
+    """A protocol 1 delivery reference could not be resolved from gateway records (A2).
+
+    Never guesses a chat or falls back to the default session: callers log the identifiers
+    and refuse/report the frame.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        delivery_ref: str | None = None,
+        task_id: str | None = None,
+        conversation_id: str | None = None,
+        message_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.delivery_ref = delivery_ref
+        self.task_id = task_id
+        self.conversation_id = conversation_id
+        self.message_id = message_id
+
+
+@dataclass(frozen=True)
+class ResolvedProtocol1Delivery:
+    """Gateway-owned chat target resolved strictly from a protocol 1 delivery reference."""
+
+    session_key: str
+    session: SessionRecord
+    delivery_ref: str
+    conversation_id: str | None
+    correlation_id: str | None
+    scheduled_job_id: str | None
+    original_message_id: str | None
+    owner_canonical_user_id: str | None
+    request_record: RequestRecord | None
+
+
 _DELIVERY_REF_SCAN_LIMIT = 10_000
 
 
@@ -70,6 +112,7 @@ class GatewayDeliveryProjection:
         presentation: GatewayDeliveryPresentation,
         attachments: GatewayDeliveryAttachmentResolver,
         delivery_refs: GatewayDeliveryRefResolver | None = None,
+        resolve_default_target_session: Callable[[], SessionRecord | None] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -78,6 +121,7 @@ class GatewayDeliveryProjection:
         self._presentation = presentation
         self._attachments = attachments
         self._delivery_refs = delivery_refs
+        self._resolve_default_target_session = resolve_default_target_session
         self._logger = logger or logging.getLogger(__name__)
 
     def project(
@@ -94,19 +138,15 @@ class GatewayDeliveryProjection:
             metadata,
             request_record=request_record,
         )
-        scheduled_job_id = self._resolve_scheduled_job_id(metadata)
-        context_route = self._context_route(metadata.gateway_context)
+        scheduled_job_id = self._resolve_scheduled_job_id(metadata, session_key=session_key)
         session_route = self._session_route(session)
         return GatewayDeliveryEvent(
             text=rendered_text,
             session_key=session_key,
-            channel_name=self._prefer(
-                context_route.channel_name,
-                session_route.channel_name,
-            ),
-            user_id=self._prefer(context_route.user_id, session_route.user_id),
-            chat_id=self._prefer(context_route.chat_id, session_route.chat_id),
-            thread_id=self._prefer(context_route.thread_id, session_route.thread_id),
+            channel_name=session_route.channel_name,
+            user_id=session_route.user_id,
+            chat_id=session_route.chat_id,
+            thread_id=session_route.thread_id,
             conversation_id=metadata.conversation_id,
             scheduled_job_id=scheduled_job_id,
             correlation_id=metadata.correlation_id,
@@ -168,17 +208,33 @@ class GatewayDeliveryProjection:
                 if not person or not existing_target.owner_canonical_user_id or person == existing_target.owner_canonical_user_id:
                     session_key = existing_target.session_key
         session = self._sessions.get_session(session_key) if session_key else None
-        if session is None and metadata.delivery_ref and self._delivery_refs is not None:
-            session = self._session_by_delivery_ref(metadata)
-            if session is not None:
-                session_key = session.session_key
-                if metadata.scheduled_job_id:
-                    self._record_scheduled_target(
-                        metadata=metadata,
-                        session=session,
-                        existing_target=existing_target,
-                        target_checked=target_checked,
-                    )
+        if session is None and metadata.delivery_ref:
+            if self._delivery_refs is not None:
+                session = self._session_by_delivery_ref(metadata)
+                if session is not None:
+                    session_key = session.session_key
+                    if metadata.scheduled_job_id:
+                        self._record_scheduled_target(
+                            metadata=metadata,
+                            session=session,
+                            existing_target=existing_target,
+                            target_checked=target_checked,
+                        )
+            if session is None:
+                self._logger.warning(
+                    "Gateway could not resolve delivery_ref from its session records; refusing delivery. "
+                    "event=gateway_unknown_delivery_ref delivery_ref=%s correlation_id=%s "
+                    "conversation_id=%s scheduled_job_id=%s",
+                    metadata.delivery_ref,
+                    metadata.correlation_id or "-",
+                    metadata.conversation_id or "-",
+                    metadata.scheduled_job_id or "-",
+                )
+                raise UnknownDeliveryRefError(
+                    f"Unknown delivery reference {metadata.delivery_ref!r}.",
+                    delivery_ref=metadata.delivery_ref,
+                    conversation_id=metadata.conversation_id,
+                )
         if session is None and metadata.conversation_id:
             session = self._sessions.get_session_by_conversation_id(
                 metadata.conversation_id
@@ -274,6 +330,10 @@ class GatewayDeliveryProjection:
 
         if not metadata.delivery_ref or self._delivery_refs is None:
             return None
+        default_session = self._match_default_target_session_ref(metadata.delivery_ref)
+        if default_session is not None:
+            self._refuse_other_persons_session(metadata, default_session)
+            return default_session
         person_id = (
             getattr(metadata.gateway_context, "canonical_user_id", None)
             if metadata.gateway_context is not None
@@ -299,9 +359,9 @@ class GatewayDeliveryProjection:
                 metadata.scheduled_job_id,
                 metadata.correlation_id,
             )
-        if person_id is not None:
+        if person_id is not None and self._can_match_unowned_session(person_id):
             # Legacy single-user sessions may have owner_canonical_user_id=None;
-            # query only ownerless sessions so a miss never scans other people's chats.
+            # match them only for the configured instance owner (F13).
             unowned = self._sessions.list_unowned_sessions(limit=_DELIVERY_REF_SCAN_LIMIT)
             for candidate in unowned:
                 if hmac.compare_digest(
@@ -337,7 +397,12 @@ class GatewayDeliveryProjection:
             )
             raise DeliveryPersonMismatch(person)
 
-    def _resolve_scheduled_job_id(self, metadata: _DeliveryMetadata) -> str | None:
+    def _resolve_scheduled_job_id(
+        self,
+        metadata: _DeliveryMetadata,
+        *,
+        session_key: str | None = None,
+    ) -> str | None:
         scheduled_job_id = metadata.scheduled_job_id
         scheduled_target = (
             self._delivery.get_scheduled_target(scheduled_job_id)
@@ -345,10 +410,15 @@ class GatewayDeliveryProjection:
             else None
         )
         if scheduled_target is None and metadata.conversation_id:
-            scheduled_target = self._delivery.get_scheduled_target_by_conversation_id(
+            candidate = self._delivery.get_scheduled_target_by_conversation_id(
                 metadata.conversation_id
             )
-            if scheduled_target is not None:
+            if candidate is not None and (
+                session_key is None
+                or not candidate.session_key
+                or candidate.session_key == session_key
+            ):
+                scheduled_target = candidate
                 self._logger.warning(
                     "Gateway reply routing fell back to conversation_id -> scheduled target mapping "
                     "(correlation_id=%s, conversation_id=%s, scheduled_job_id=%s).",
@@ -379,19 +449,8 @@ class GatewayDeliveryProjection:
                 gateway_context.scheduled_job_id if gateway_context else None
             ),
             correlation_id=msg_meta.msg_correlation_id,
-            session_key=gateway_context.session_key if gateway_context else None,
+            session_key=None,
             delivery_ref=gateway_context.delivery_ref if gateway_context else None,
-        )
-
-    @staticmethod
-    def _context_route(gateway_context: GatewayContext | None) -> _DeliveryRoute:
-        if gateway_context is None:
-            return _DeliveryRoute()
-        return _DeliveryRoute(
-            channel_name=gateway_context.channel_name,
-            user_id=gateway_context.user_id,
-            chat_id=gateway_context.chat_id,
-            thread_id=gateway_context.thread_id,
         )
 
     @staticmethod
@@ -404,10 +463,6 @@ class GatewayDeliveryProjection:
             chat_id=session.chat_id,
             thread_id=session.thread_id,
         )
-
-    @staticmethod
-    def _prefer(primary: str | None, fallback: str | None) -> str | None:
-        return primary or fallback
 
     def _log_missing_route_context(
         self,
@@ -428,9 +483,442 @@ class GatewayDeliveryProjection:
             )
         elif session_key is None and not delivery_ref:
             self._logger.warning(
-                "Gateway reply gateway_context missing session_key; attempting fallback routing via persisted state "
+                "Gateway reply gateway_context missing delivery_ref; attempting fallback routing via persisted state "
                 "(correlation_id=%s, conversation_id=%s, scheduled_job_id=%s).",
                 correlation_id,
                 conversation_id,
                 scheduled_job_id,
             )
+
+    def resolve_protocol1_delivery(
+        self,
+        *,
+        delivery_ref: str | None,
+        task_id: str | None,
+        conversation_id: str | None,
+        request_record: RequestRecord | None = None,
+        scheduled_job_id: str | None = None,
+        person_id: str | None = None,
+        message_id: str | None = None,
+        require_request_session_match: bool = True,
+        scheduled_targets_only: bool = False,
+    ) -> ResolvedProtocol1Delivery:
+        """Resolve a protocol 1 edge delivery strictly from gateway-owned records (A2).
+
+        Never guesses a chat and never falls back to ``default_session_key``.
+        Raises ``UnknownDeliveryRefError`` (after logging identifiers) when no gateway
+        session or scheduled target matches, or ``DeliveryPersonMismatch`` when the
+        resolved session belongs to another person. When ``scheduled_targets_only`` is
+        True (authority-less worker_host deliveries, F1/F12), only sessions registered in
+        ``gateway_scheduled_targets`` may match.
+        """
+
+        if (
+            person_id
+            and request_record is not None
+            and request_record.owner_canonical_user_id
+            and request_record.owner_canonical_user_id != person_id
+        ):
+            self._logger.error(
+                "Protocol 1 verified authority person disagreed with stored request owner; refusing delivery. "
+                "event=gateway_delivery_request_owner_mismatch person_id=%s request_owner=%s task_id=%s message_id=%s",
+                person_id,
+                request_record.owner_canonical_user_id,
+                task_id or "-",
+                message_id or "-",
+            )
+            raise DeliveryPersonMismatch(person_id)
+        expected_owner = person_id or (
+            request_record.owner_canonical_user_id if request_record is not None else None
+        )
+        if not delivery_ref or not delivery_ref.strip():
+            self._logger.warning(
+                "Gateway protocol 1 delivery carried no delivery_ref; refusing delivery (README Replies rule). "
+                "event=gateway_missing_delivery_ref task_id=%s conversation_id=%s scheduled_job_id=%s message_id=%s",
+                task_id or "-",
+                conversation_id or "-",
+                scheduled_job_id or "-",
+                message_id or "-",
+            )
+            raise UnknownDeliveryRefError(
+                "Protocol 1 edge delivery requires a delivery reference.",
+                delivery_ref=None,
+                task_id=task_id,
+                conversation_id=conversation_id,
+                message_id=message_id,
+            )
+
+        session = self._resolve_session_for_delivery_ref(
+            delivery_ref=delivery_ref,
+            request_record=request_record,
+            scheduled_job_id=scheduled_job_id,
+            expected_owner=expected_owner,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            message_id=message_id,
+            scheduled_targets_only=scheduled_targets_only,
+        )
+
+        self._verify_protocol1_session_binding(
+            session=session,
+            delivery_ref=delivery_ref,
+            request_record=request_record,
+            expected_owner=expected_owner,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            message_id=message_id,
+            require_request_session_match=require_request_session_match,
+        )
+        resolved_job_id = self._resolve_protocol1_scheduled_job_id(
+            scheduled_job_id=scheduled_job_id,
+            conversation_id=conversation_id,
+            session=session,
+            expected_owner=expected_owner,
+        )
+        if resolved_job_id:
+            self._record_scheduled_target_for_session(
+                scheduled_job_id=resolved_job_id,
+                session=session,
+                conversation_id=conversation_id,
+                person_id=expected_owner,
+                correlation_id=request_record.correlation_id if request_record is not None else None,
+            )
+        return ResolvedProtocol1Delivery(
+            session_key=session.session_key,
+            session=session,
+            delivery_ref=delivery_ref,
+            conversation_id=conversation_id or (request_record.conversation_id if request_record else None),
+            correlation_id=request_record.correlation_id if request_record is not None else None,
+            scheduled_job_id=resolved_job_id,
+            original_message_id=request_record.original_message_id if request_record is not None else None,
+            owner_canonical_user_id=expected_owner or session.owner_canonical_user_id,
+            request_record=request_record,
+        )
+
+    def project_protocol1_result(
+        self,
+        *,
+        resolved: ResolvedProtocol1Delivery,
+        rendered_text: str,
+        event_id: str,
+        message_type: str = "task",
+        message_level: str = "info",
+        attachments: tuple[UserNotificationAttachment, ...] = (),
+    ) -> GatewayDeliveryEvent:
+        """Build a channel-neutral delivery event strictly from gateway-resolved session state."""
+
+        route = self._session_route(resolved.session)
+        return GatewayDeliveryEvent(
+            text=rendered_text,
+            session_key=resolved.session_key,
+            channel_name=route.channel_name,
+            user_id=route.user_id,
+            chat_id=route.chat_id,
+            thread_id=route.thread_id,
+            conversation_id=resolved.conversation_id,
+            scheduled_job_id=resolved.scheduled_job_id,
+            correlation_id=resolved.correlation_id,
+            original_message_id=resolved.original_message_id,
+            message_type=message_type,
+            message_level=message_level,
+            attachments=attachments,
+            event_id=event_id,
+        )
+
+    def _resolve_protocol1_scheduled_job_id(
+        self,
+        *,
+        scheduled_job_id: str | None,
+        conversation_id: str | None,
+        session: SessionRecord,
+        expected_owner: str | None = None,
+    ) -> str | None:
+        """Bind a scheduled job id only when its stored target belongs to the resolved session (C25)."""
+
+        owner = expected_owner or session.owner_canonical_user_id
+        if scheduled_job_id:
+            target = self._delivery.get_scheduled_target(scheduled_job_id)
+            if target is None:
+                return scheduled_job_id
+            if target.session_key == session.session_key and (
+                not owner
+                or not target.owner_canonical_user_id
+                or target.owner_canonical_user_id == owner
+            ):
+                return scheduled_job_id
+            return None
+        if conversation_id:
+            target = self._delivery.get_scheduled_target_by_conversation_id(conversation_id)
+            if target is not None and target.session_key == session.session_key and (
+                not owner
+                or not target.owner_canonical_user_id
+                or target.owner_canonical_user_id == owner
+            ):
+                return target.scheduled_job_id
+        return None
+
+    def _can_match_unowned_session(self, expected_owner: str | None) -> bool:
+        """Allow ownerless legacy sessions only when ``expected_owner`` is None or the configured owner (F13)."""
+
+        if expected_owner is None:
+            return True
+        default_owner = (self._settings.default_owner_canonical_user_id or "").strip()
+        return bool(default_owner and expected_owner == default_owner)
+
+    def _match_scheduled_target_session_ref(
+        self,
+        *,
+        delivery_ref: str,
+        scheduled_job_id: str | None,
+        conversation_id: str | None,
+        expected_owner: str | None,
+    ) -> SessionRecord | None:
+        """Resolve ``delivery_ref`` strictly from registered ``gateway_scheduled_targets`` rows (F1, F12)."""
+
+        def _check_target(target: object | None) -> SessionRecord | None:
+            if target is None:
+                return None
+            target_owner = getattr(target, "owner_canonical_user_id", None)
+            if expected_owner and target_owner and target_owner != expected_owner:
+                return None
+            return self._session_if_ref_matches(getattr(target, "session_key", None), delivery_ref)
+
+        if scheduled_job_id:
+            matched = _check_target(self._delivery.get_scheduled_target(scheduled_job_id))
+            if matched is not None:
+                return matched
+        if conversation_id:
+            matched = _check_target(self._delivery.get_scheduled_target_by_conversation_id(conversation_id))
+            if matched is not None:
+                return matched
+        for target in self._delivery.list_scheduled_targets(limit=_DELIVERY_REF_SCAN_LIMIT):
+            matched = _check_target(target)
+            if matched is not None:
+                return matched
+        return None
+
+    def _resolve_session_for_delivery_ref(
+        self,
+        *,
+        delivery_ref: str,
+        request_record: RequestRecord | None,
+        scheduled_job_id: str | None,
+        expected_owner: str | None,
+        task_id: str | None,
+        conversation_id: str | None,
+        message_id: str | None,
+        scheduled_targets_only: bool = False,
+    ) -> SessionRecord:
+        if self._delivery_refs is None:
+            self._logger.error(
+                "Gateway cannot resolve a protocol 1 delivery reference without DeliveryRefs configured. "
+                "event=gateway_delivery_ref_resolver_missing delivery_ref=%s task_id=%s "
+                "conversation_id=%s message_id=%s",
+                delivery_ref,
+                task_id or "-",
+                conversation_id or "-",
+                message_id or "-",
+            )
+            raise UnknownDeliveryRefError(
+                "Gateway has no delivery-reference resolver configured.",
+                delivery_ref=delivery_ref,
+                task_id=task_id,
+                conversation_id=conversation_id,
+                message_id=message_id,
+            )
+
+        if scheduled_targets_only:
+            session = self._match_scheduled_target_session_ref(
+                delivery_ref=delivery_ref,
+                scheduled_job_id=scheduled_job_id,
+                conversation_id=conversation_id,
+                expected_owner=expected_owner,
+            )
+        else:
+            session = self._match_default_target_session_ref(delivery_ref)
+            if session is None:
+                session = self._match_direct_session_ref(
+                    delivery_ref=delivery_ref,
+                    request_record=request_record,
+                    scheduled_job_id=scheduled_job_id,
+                )
+            if session is None:
+                session = self._scan_sessions_for_delivery_ref(
+                    delivery_ref=delivery_ref,
+                    expected_owner=expected_owner,
+                    scheduled_job_id=scheduled_job_id,
+                    task_id=task_id,
+                )
+        if session is None:
+            self._logger.warning(
+                "Gateway could not resolve protocol 1 delivery reference from its session records; refusing delivery. "
+                "event=gateway_unknown_delivery_ref delivery_ref=%s task_id=%s conversation_id=%s "
+                "scheduled_job_id=%s message_id=%s scheduled_targets_only=%s",
+                delivery_ref,
+                task_id or "-",
+                conversation_id or "-",
+                scheduled_job_id or "-",
+                message_id or "-",
+                scheduled_targets_only,
+            )
+            raise UnknownDeliveryRefError(
+                f"Unknown delivery reference {delivery_ref!r}.",
+                delivery_ref=delivery_ref,
+                task_id=task_id,
+                conversation_id=conversation_id,
+                message_id=message_id,
+            )
+        return session
+
+    def _session_if_ref_matches(self, session_key: str | None, delivery_ref: str) -> SessionRecord | None:
+        if not session_key or self._delivery_refs is None:
+            return None
+        if not hmac.compare_digest(self._delivery_refs.ref(session_key), delivery_ref):
+            return None
+        return self._sessions.get_session(session_key)
+
+    def _match_default_target_session_ref(self, delivery_ref: str) -> SessionRecord | None:
+        """Resolve the owner's configured default target ONLY when ``delivery_ref`` matches its exact HMAC."""
+
+        target_key = self._settings.default_target_session_key
+        if self._delivery_refs is None or not target_key:
+            return None
+        if not hmac.compare_digest(
+            self._delivery_refs.ref(target_key),
+            delivery_ref,
+        ):
+            return None
+        if self._resolve_default_target_session is not None:
+            return self._resolve_default_target_session()
+        return self._sessions.get_session(target_key)
+
+    def _match_direct_session_ref(
+        self,
+        *,
+        delivery_ref: str,
+        request_record: RequestRecord | None,
+        scheduled_job_id: str | None,
+    ) -> SessionRecord | None:
+        if request_record is not None:
+            matched = self._session_if_ref_matches(request_record.session_key, delivery_ref)
+            if matched is not None:
+                return matched
+        if scheduled_job_id:
+            target = self._delivery.get_scheduled_target(scheduled_job_id)
+            if target is not None:
+                return self._session_if_ref_matches(target.session_key, delivery_ref)
+        return None
+
+    def _scan_sessions_for_delivery_ref(
+        self,
+        *,
+        delivery_ref: str,
+        expected_owner: str | None,
+        scheduled_job_id: str | None,
+        task_id: str | None,
+    ) -> SessionRecord | None:
+        assert self._delivery_refs is not None
+        candidates = self._sessions.list_sessions(
+            limit=_DELIVERY_REF_SCAN_LIMIT,
+            owner_canonical_user_id=expected_owner,
+        )
+        for candidate in candidates:
+            if hmac.compare_digest(self._delivery_refs.ref(candidate.session_key), delivery_ref):
+                return candidate
+        if len(candidates) >= _DELIVERY_REF_SCAN_LIMIT:
+            self._logger.warning(
+                "Delivery reference lookup reached the session scan limit without a match. "
+                "event=gateway_delivery_ref_scan_limit_reached scope=%s person_id=%s limit=%d "
+                "scheduled_job_id=%s task_id=%s",
+                "person" if expected_owner is not None else "all",
+                expected_owner or "-",
+                _DELIVERY_REF_SCAN_LIMIT,
+                scheduled_job_id or "-",
+                task_id or "-",
+            )
+        if expected_owner is not None and self._can_match_unowned_session(expected_owner):
+            unowned = self._sessions.list_unowned_sessions(limit=_DELIVERY_REF_SCAN_LIMIT)
+            for candidate in unowned:
+                if hmac.compare_digest(self._delivery_refs.ref(candidate.session_key), delivery_ref):
+                    return candidate
+        return None
+
+    def _verify_protocol1_session_binding(
+        self,
+        *,
+        session: SessionRecord,
+        delivery_ref: str | None,
+        request_record: RequestRecord | None,
+        expected_owner: str | None,
+        task_id: str | None,
+        conversation_id: str | None,
+        message_id: str | None,
+        require_request_session_match: bool = True,
+    ) -> None:
+        if expected_owner:
+            if session.owner_canonical_user_id is None:
+                if not self._can_match_unowned_session(expected_owner):
+                    self._logger.error(
+                        "Protocol 1 delivery reference resolved to an unowned legacy session for a non-owner user; "
+                        "refusing delivery. event=gateway_delivery_person_mismatch person_id=%s session_owner=- "
+                        "task_id=%s message_id=%s",
+                        expected_owner,
+                        task_id or "-",
+                        message_id or "-",
+                    )
+                    raise DeliveryPersonMismatch(expected_owner)
+            elif session.owner_canonical_user_id != expected_owner:
+                self._logger.error(
+                    "Protocol 1 delivery reference resolved to another person's session; refusing delivery. "
+                    "event=gateway_delivery_person_mismatch person_id=%s session_owner=%s task_id=%s message_id=%s",
+                    expected_owner,
+                    session.owner_canonical_user_id,
+                    task_id or "-",
+                    message_id or "-",
+                )
+                raise DeliveryPersonMismatch(expected_owner)
+        if (
+            require_request_session_match
+            and request_record is not None
+            and request_record.session_key
+            and session.session_key != request_record.session_key
+        ):
+            self._logger.error(
+                "Protocol 1 delivery_ref disagreed with the gateway's stored request session; refusing delivery. "
+                "event=gateway_delivery_ref_request_mismatch delivery_ref=%s task_id=%s "
+                "request_correlation_id=%s message_id=%s",
+                delivery_ref or "-",
+                task_id or "-",
+                request_record.correlation_id,
+                message_id or "-",
+            )
+            raise UnknownDeliveryRefError(
+                "Delivery reference did not match the stored request's session.",
+                delivery_ref=delivery_ref,
+                task_id=task_id,
+                conversation_id=conversation_id,
+                message_id=message_id,
+            )
+
+    def _record_scheduled_target_for_session(
+        self,
+        *,
+        scheduled_job_id: str,
+        session: SessionRecord,
+        conversation_id: str | None,
+        person_id: str | None,
+        correlation_id: str | None,
+    ) -> None:
+        metadata = _DeliveryMetadata(
+            gateway_context=GatewayContext(canonical_user_id=person_id) if person_id else None,
+            conversation_id=conversation_id,
+            scheduled_job_id=scheduled_job_id,
+            correlation_id=correlation_id,
+            session_key=session.session_key,
+        )
+        self._record_scheduled_target(
+            metadata=metadata,
+            session=session,
+            existing_target=None,
+            target_checked=False,
+        )

@@ -540,8 +540,7 @@ starts, three quarters of the free space on the disk that holds its store plus
 three quarters of what its stored messages take. It refuses every new or
 changed stream while its streams set aside that much or more, and every new
 message once its stored messages take more than that room. Until then the
-streams it has keep taking messages, but the attachment store Web Chat creates
-the first time it copies an attachment, adding a team, and a start after a
+streams it has keep taking messages, but adding a team and a start after a
 change to the message stream settings fail. So Status also warns, with one
 Inbox notice, when three quarters of that disk's free space and the stored
 messages together is no more than what the streams set aside: the server would
@@ -558,10 +557,10 @@ that one: the server takes its room only when the whole instance (the
 container, or `ua start`) starts, and a team-wide restart keeps it running
 with the room it has. While the server refuses new messages, it takes them
 again as soon as its streams store less than its room, for example once agents
-take queued work. Streams without a size limit, such as the attachment store,
-can store more than all the streams set aside. A start then takes new messages
-only if the disk's free space is more than a third of what they store, which
-the warning's amount to free may not reach, so both findings say that too.
+take queued work. Any stream created without a size limit can store more than
+all the bounded streams set aside. A start then takes new messages only if the
+disk's free space is more than a third of what they store, which the warning's
+amount to free may not reach, so both findings say that too.
 An external NATS server gets neither finding, because its storage is not on a
 disk the gateway can measure; give its account a limit, and Status shows the
 percentage.
@@ -606,8 +605,14 @@ because agents now announce themselves through the team's signed agent records. 
 upgrade to instance configuration version 14 (`config.yaml` version 12) then
 removes `agent.max_concurrent_top_level_tasks`, which files first written by
 0.9.4 or earlier still hold; later 0.9 releases ignored it, because worker
-pools decide how many tasks run at once. A 0.9 file goes through both
-upgrades in one run. The
+pools decide how many tasks run at once. The upgrade to instance configuration
+version 16 (`config.yaml` version 14) removes the obsolete `ua_attachments`
+object-store settings (`nats_object_bucket`, `nats_object_ttl_seconds`,
+`nats_object_max_bytes`, and `remote_copy_enabled`); attachments and long request or answer text now
+travel through the bounded `UA1_BLOBS` store sized by
+`transport.queues.max_bytes.blobs` and kept for `agent.blob_retention_days`
+after a request ends (or deleted immediately when the person departs). A 0.9
+file goes through these upgrades in one run. The
 container and the desktop app upgrade `instance_config.yaml` at their first
 start and keep the old file as `instance_config.yaml.bak.v12`. Services you
 start yourself (`assistant_cli.py run-gateway` and the other `run-*`

@@ -280,30 +280,57 @@ async def test_a_task_for_someone_else_is_refused_and_the_owners_follow_up_joins
         signed_task_token,
         use_broker_authority_verifier,
     )
+    from tests.protocol1_work_support import attach_agent_protocol1_work
 
     forget_task_context_keys()
     use_broker_authority_verifier()
     agent = _lead(tmp_path)
+    lead_p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     store = agent._conversation_store
+    delivery_ref = "dr_" + "A" * 43
     for_ann = signed_task_token(ANN, team_id=ADMISSION_TEAM, roles=("member",), root_task_id="t1")
     for_bob = signed_task_token(BOB, team_id=ADMISSION_TEAM, roles=("member",), root_task_id="t2")
     for_nobody = signed_scheduler_token(None, team_id=ADMISSION_TEAM, root_task_id="t3", schedule_id="sched_nobody")
-    await _admit(agent, GatewayContext(canonical_user_id=ANN, task_context=for_ann), task_id="t1", conversation_id="c1")
+    await _admit(
+        agent,
+        GatewayContext(canonical_user_id=ANN, delivery_ref=delivery_ref, task_context=for_ann),
+        task_id="t1",
+        conversation_id="c1",
+    )
 
     with caplog.at_level(logging.WARNING, logger=RUNTIME_LOGGER):
-        await _admit(agent, GatewayContext(canonical_user_id=BOB, task_context=for_bob), task_id="t2", conversation_id="c1")
-        await _admit(agent, GatewayContext(task_context=for_nobody), task_id="t3", conversation_id="c1")
+        await _admit(
+            agent,
+            GatewayContext(canonical_user_id=BOB, delivery_ref=delivery_ref, task_context=for_bob),
+            task_id="t2",
+            conversation_id="c1",
+        )
+        await _admit(
+            agent,
+            GatewayContext(delivery_ref=delivery_ref, task_context=for_nobody),
+            task_id="t3",
+            conversation_id="c1",
+        )
 
     assert agent.task_manager.get_task_info("t2") is None and agent.task_manager.get_task_info("t3") is None
     assert [turn["task_id"] for turn in store.get_conversation_turns(conversation_id="c1", start_turn=1, limit=10)] == ["t1"]
     assert "event=conversation_owner_mismatch_refused conversation_id=c1 task_id=t2" in caplog.text
     assert f"conversation_owner={ANN} task_person={BOB}" in caplog.text
     assert f"task_id=t3 conversation_owner={ANN} task_person=-" in caplog.text
-    answers = [call.kwargs["message"].msg_content for call in agent.team_comms.send_message.await_args_list]
-    refusals = [content for content in answers if getattr(content, "task_id", None) in {"t2", "t3"}]
-    assert len(refusals) == 2 and all("cannot continue it" in content.answer for content in refusals)
+    refusals = [frame.body for frame in lead_p1.js.task_results() if frame.body.get("task_id") in {"t2", "t3"}]
+    assert {body["task_id"] for body in refusals} == {"t2", "t3"}
+    assert len(refusals) == 2 and all(
+        body["outcome"]["state"] == "failed"
+        and "cannot continue it" in (body["outcome"].get("failure") or {}).get("message", "")
+        for body in refusals
+    )
 
-    await _admit(agent, GatewayContext(canonical_user_id=ANN, task_context=for_ann), task_id="t4", conversation_id="c1")
+    await _admit(
+        agent,
+        GatewayContext(canonical_user_id=ANN, delivery_ref=delivery_ref, task_context=for_ann),
+        task_id="t4",
+        conversation_id="c1",
+    )
     assert [turn["task_id"] for turn in store.get_conversation_turns(conversation_id="c1", start_turn=1, limit=10)] == ["t1", "t4"]
 
 

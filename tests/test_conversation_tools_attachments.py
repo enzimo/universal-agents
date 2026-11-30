@@ -20,7 +20,7 @@ import pytest
 from custom_agents.conversation_attachments import INVENTORY_LIMIT
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
@@ -50,7 +50,7 @@ def _signed_contexts(monkeypatch: pytest.MonkeyPatch):
 
 
 def _file(layout: InstanceLayout, attachment_id: str, *, filename: str = "receipt.jpg") -> UserTaskAttachment:
-    upload = layout.uploads_dir / "session_alice" / attachment_id
+    del layout
     return UserTaskAttachment(
         attachment_id=attachment_id,
         filename=filename,
@@ -58,8 +58,8 @@ def _file(layout: InstanceLayout, attachment_id: str, *, filename: str = "receip
         kind="image",
         size_bytes=2048,
         sha256="ab" * 32,
-        storage_refs=[AttachmentStorageRef(storage_type="local", path=str(upload))],
-    )
+        storage_refs=[],
+    ).to_blob_attachment()
 
 
 def _conversation_with(layout: InstanceLayout, files: list[UserTaskAttachment]) -> None:

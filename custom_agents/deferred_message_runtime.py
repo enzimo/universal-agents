@@ -17,7 +17,6 @@ from custom_messages.contracts.control_v1 import (
 )
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionResult, ToolSetupResultV1
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
-from custom_messages.contracts.delivery_v1 import DeliveryReceipt
 from custom_messages.contracts.envelope_v1 import GATEWAY_MANAGER_CONTROL_TYPES, MessageEnvelope
 from custom_messages.contracts.task_v1 import (
     AfterActionReport,
@@ -29,6 +28,7 @@ from custom_messages.contracts.task_v1 import (
 )
 from custom_messages.enums import MessageMetaType
 from custom_messages.contracts.worker_handback_v1 import WorkerTaskHandbackV1
+from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 from storage.runtime_state_repository import DeferredMessageSnapshotRow, RuntimeStateRepository
 from default_values import AGENT_DEFAULTS
@@ -221,6 +221,51 @@ class DeferredMessageInbox:
         """Return only after this message is durable, including ACK redelivery."""
         async with self._mutation_lock:
             await self._admit(envelope)
+
+    async def admit_with_replay(
+        self,
+        envelope: MessageEnvelope,
+        *,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        """Atomically record ``replay_admission`` and persist ``envelope`` in ``agent_deferred_messages`` (C03)."""
+
+        async with self._mutation_lock:
+            message_id = envelope.msg_header.message_id
+            already_present = any(item.msg_header.message_id == message_id for item in self._messages)
+            if not already_present and len(self) >= self.capacity:
+                raise DeferredInboxFull(
+                    f"Agent {self.owner.agent_id} deferred inbox is full ({self.capacity})."
+                )
+            first = is_priority_deferred_message(envelope)
+            candidate = (
+                list(self._messages)
+                if already_present
+                else ([envelope, *self._messages] if first else [*self._messages, envelope])
+            )
+
+            def adopt(status: ReplayStatus) -> None:
+                if status is ReplayStatus.NEW:
+                    self._holds_row = bool(candidate)
+                    self._adopt(candidate)
+
+            try:
+                return await self._io.run(
+                    self.repository.admit_protocol1_deferred_message,
+                    owner_agent_id=self.owner.agent_id,
+                    expect_existing=self._holds_row,
+                    committed=adopt,
+                    owner_agent_name=self.owner.agent_name,
+                    team_id=self.owner.team_id,
+                    owner_named_agent_type=self.owner.named_agent_type,
+                    message_id=message_id,
+                    envelope_json=json.dumps(envelope.model_dump(mode="json")),
+                    first=first,
+                    replay_admission=replay_admission,
+                )
+            except RuntimeCustodyLost as lost:
+                self._release_lost_custody(lost)
+                raise
 
     async def _admit(self, envelope: MessageEnvelope) -> None:
         message_id = envelope.msg_header.message_id
@@ -558,7 +603,6 @@ def requires_execution_slot(envelope: MessageEnvelope) -> bool:
             TaskProgressStatus,
             TaskStatus,
             TaskSteering,
-            DeliveryReceipt,
             AfterActionReport,
             WorkerTaskHandbackV1,
             AccessRequestResolvedV1,

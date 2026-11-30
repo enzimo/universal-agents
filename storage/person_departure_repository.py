@@ -169,7 +169,8 @@ class PersonDepartureRepository:
             conn.begin_write()
             conn.execute(f"DELETE FROM person_departures WHERE team_id={p} AND person_id={p}", (team_id, person_id))
             conn.execute(
-                f"INSERT INTO person_departures (team_id, person_id, removed_at, hold_until) VALUES ({p}, {p}, {p}, {p})",
+                "INSERT INTO person_departures (team_id, person_id, removed_at, hold_until) "
+                f"VALUES ({p}, {p}, {p}, {p})",
                 (team_id, person_id, _utc(at), _utc(hold_until)),
             )
             conn.commit()

@@ -94,7 +94,7 @@ def _chat_task(task_id: str, reply: str, agent_id: str) -> MessageEnvelope:
         ),
         msg_meta=MessageMeta(
             msg_correlation_id=f"corr_{task_id}",
-            requester_type=RequesterType.USER_REQUESTER,
+            requester_type=RequesterType.AGENT_REQUESTER,
             is_response_requested=True,
             gateway_context=GatewayContext(canonical_user_id="owner"),
         ),
@@ -147,7 +147,7 @@ async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, mo
     # No runtime mailbox events: every lane's drain finds none.
     object.__setattr__(agent, "_runtime_coordinator", idle_runtime_coordinator)
     agent._nats_transport_adapter = adapter
-    reply = f"{team}_gateway_response"
+    reply = f"{team}_test_responses"
     try:
         await adapter.connect(reconcile_topology=True)
         # The agent's own delivery handlers on its real work and operational subjects.
@@ -195,7 +195,7 @@ async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, mo
                 ),
                 msg_meta=MessageMeta(
                     msg_correlation_id="corr_steer",
-                    requester_type=RequesterType.USER_REQUESTER,
+                    requester_type=RequesterType.AGENT_REQUESTER,
                     is_response_requested=True,
                 ),
             ),

@@ -17,11 +17,9 @@ from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionR
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionResult
 from custom_messages.contracts.credentials_v1 import SignupAutomationRequest
 from custom_messages.contracts.credentials_v1 import SignupAutomationResult
-from custom_messages.contracts.delivery_v1 import DeliveryReceipt
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.routing_v1 import MessageHeader
 from custom_messages.contracts.routing_v1 import MessageMeta
-from custom_messages.contracts.schedule_v1 import AutomationMessage
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import AfterActionReport
 from custom_messages.contracts.task_v1 import Task
@@ -44,10 +42,8 @@ ContentType = Annotated[
         AgentCreationRequest,
         AgentStatus,
         AfterActionReport,
-        AutomationMessage,
         ControlInstruction,
         DelegatedTaskClaimedV1,
-        DeliveryReceipt,
         Instruction,  # Used directly? Or always via ControlPayload? Let's assume via ControlPayload
         ManagerRuntimeWorkCommand,
         NoOpMessage,

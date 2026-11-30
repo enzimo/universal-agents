@@ -39,18 +39,28 @@ from access_control.safe_open import REASON_NOT_FOUND, UnsafePath
 from custom_agents.conversation_attachments import (
     INVENTORY_LIMIT,
     UNRECORDED_TURNS_NOTE,
+    UPLOAD_CORRUPTED,
+    UPLOAD_CORRUPTED_MESSAGE,
     UPLOAD_FILE_MISSING,
     UPLOAD_GONE_MESSAGE,
     UPLOAD_OUTSIDE_FOLDERS,
     UPLOAD_UNREADABLE,
+    UPLOAD_UNREADABLE_MESSAGE,
     LocatedUpload,
     TaskAttachments,
     UnavailableUpload,
-    UploadFolder,
     locate_upload,
+    resolve_agent_blob_store,
 )
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
+from custom_transport.protocol1.blob_errors import (
+    BlobCorrupted,
+    BlobDeleted,
+    BlobError,
+    BlobNotFound,
+    BlobTooLarge,
+)
 from storage.turn_attachments import attachment_summary
 
 logger = logging.getLogger(__name__)
@@ -84,18 +94,13 @@ def described(attachment: UserTaskAttachment) -> dict[str, Any]:
     return {**attachment_summary(attachment), "sha256": attachment.sha256}
 
 
-def read_failed(attachment: UserTaskAttachment, exc: OSError) -> dict[str, Any]:
+def read_failed(attachment: UserTaskAttachment, exc: Exception) -> dict[str, Any]:
     """The error payload when an upload, or the copy of it written to the task's folder, fails.
 
-    Opening the upload itself fails with ``safe_open.UnsafePath`` (a link or
-    a second hard link appeared, it grew past the limit, or it is gone),
-    whose text names where it is stored, so only its reason is shown. A file
-    deleted after it was found (upload retention or a person's removal ran
-    meanwhile) gives ``upload_unavailable``, as one deleted before. Any other
-    error comes from writing the copy into the task's own folder
-    (``file_access``, which turns its own refusals into other errors), whose
-    text names only that folder, and is shown as is. All are logged with the
-    attachment id.
+    A deleted or missing ``UA1_BLOBS`` object gives ``upload_unavailable``, as one deleted
+    before. A SHA-256 or size mismatch (``BlobCorrupted``) gives ``refused`` and logs the
+    attachment id. Any other error comes from writing the copy into the task's own folder
+    (``file_access``), whose text names only that folder.
     """
 
     logger.warning(
@@ -103,6 +108,33 @@ def read_failed(attachment: UserTaskAttachment, exc: OSError) -> dict[str, Any]:
         attachment.attachment_id,
         exc,
     )
+    if isinstance(exc, (BlobDeleted, BlobNotFound)):
+        return {
+            "error": UPLOAD_GONE_MESSAGE,
+            "result": RESULT_UPLOAD_UNAVAILABLE,
+            "reason": UPLOAD_FILE_MISSING,
+            "attachment": described(attachment),
+        }
+    if isinstance(exc, BlobCorrupted):
+        return {
+            "error": UPLOAD_CORRUPTED_MESSAGE,
+            "result": RESULT_REFUSED,
+            "reason": UPLOAD_CORRUPTED,
+            "attachment": described(attachment),
+        }
+    if isinstance(exc, BlobTooLarge):
+        return {
+            "error": "This file is larger than the read limit.",
+            "reason": "too_large",
+            "attachment": described(attachment),
+        }
+    if isinstance(exc, BlobError):
+        return {
+            "error": UPLOAD_UNREADABLE_MESSAGE,
+            "result": RESULT_UPLOAD_UNAVAILABLE,
+            "reason": UPLOAD_UNREADABLE,
+            "attachment": described(attachment),
+        }
     if isinstance(exc, UnsafePath) and exc.reason == REASON_NOT_FOUND:
         return {
             "error": UPLOAD_GONE_MESSAGE,
@@ -151,8 +183,13 @@ def open_task_upload(attachment_id: str) -> TaskUpload | dict[str, Any]:
     if not found:
         return _not_in_scope(scope, wanted)
     attachment = found[0]
+    blob_store, loop = resolve_agent_blob_store(agent)
     located = locate_upload(
-        attachment, UploadFolder.for_agent(agent), task_id=scope.task_id, conversation_id=scope.conversation_id
+        attachment,
+        task_id=scope.task_id,
+        conversation_id=scope.conversation_id,
+        blob_store=blob_store,
+        loop=loop,
     )
     if isinstance(located, UnavailableUpload):
         return _unavailable(attachment, located)
@@ -204,7 +241,7 @@ def _unavailable(attachment: UserTaskAttachment, located: UnavailableUpload) -> 
     payload = {"attachment": described(attachment), "reason": located.reason, "error": located.message}
     if located.reason in {UPLOAD_FILE_MISSING, UPLOAD_UNREADABLE}:
         return tool_result("error", {**payload, "result": RESULT_UPLOAD_UNAVAILABLE})
-    if located.reason == UPLOAD_OUTSIDE_FOLDERS:
+    if located.reason in {UPLOAD_OUTSIDE_FOLDERS, UPLOAD_CORRUPTED}:
         return tool_result("error", {**payload, "result": RESULT_REFUSED})
     return remote_copy_required(payload)
 
