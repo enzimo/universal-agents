@@ -2727,10 +2727,7 @@ class GatewayProtocol1WorkBridge:
         repo = self._tool_setup_repository
         if repo is None or not task_id:
             return None
-        try:
-            records = repo.list_tool_setups(parent_task_id=task_id)
-        except Exception:  # noqa: BLE001 - optional lookup; fall back cleanly on transient storage errors
-            return None
+        records = repo.list_tool_setups(parent_task_id=task_id)
         for rec in reversed(records):
             corr = str(getattr(rec, "correlation_id", "") or "").strip()
             if not corr:

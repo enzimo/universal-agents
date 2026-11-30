@@ -813,6 +813,54 @@ async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_g
     assert env_clarif_late.msg_meta is not None
     assert env_clarif_late.msg_meta.msg_correlation_id == "corr_root_1"
 
+    # 2d. A transient storage error in list_tool_setups propagates for JetStream redelivery
+    #     instead of falling open to a new p1_setup:<task_id> correlation (C18).
+    orig_list_tool_setups = stack["state_repo"].list_tool_setups
+
+    def _boom_list_tool_setups(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("sqlite busy")
+
+    unsolicited_before_err = len(stack["unsolicited"])
+    req_clarif_err = req_delegated.model_copy(
+        update={"setup_request_id": "setup_del_clarif_err", "parent_task_id": "task_worker_clarif"}
+    )
+    frame_clarif_err = sign_durable_frame(
+        identity=stack["lead_id"],
+        kind="tool.setup.request",
+        team=TEAM,
+        body=build_tool_setup_request_body(
+            request=req_clarif_err,
+            root_task_id="task_root_1",
+            delivery_ref=delivery_ref,
+        ),
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        agent="lead",
+        authority=authority,
+        issued_at=clock.now,
+    )
+    msg_clarif_err = _FakeJetStreamMsg(
+        subject=frame_clarif_err.subject,
+        data=frame_clarif_err.frame_bytes,
+        headers=frame_clarif_err.headers,
+    )
+    stack["state_repo"].list_tool_setups = _boom_list_tool_setups  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="sqlite busy"):
+            await receiver._handle_message(msg_clarif_err)
+    finally:
+        stack["state_repo"].list_tool_setups = orig_list_tool_setups  # type: ignore[method-assign]
+    assert msg_clarif_err.ack_calls == 0
+    assert msg_clarif_err.term_calls == 0
+    assert len(stack["unsolicited"]) == unsolicited_before_err
+    # Redelivery after the transient storage error clears delivers on corr_root_1 (no split).
+    await receiver._handle_message(msg_clarif_err)
+    assert msg_clarif_err.ack_calls == 1
+    env_clarif_err = stack["unsolicited"][-1]
+    assert isinstance(env_clarif_err.msg_content, ToolSetupRequestV1)
+    assert env_clarif_err.msg_content.setup_request_id == "setup_del_clarif_err"
+    assert env_clarif_err.msg_meta is not None
+    assert env_clarif_err.msg_meta.msg_correlation_id == "corr_root_1"
+
     # 3. Once root request has ended, delegated tool.setup.request is refused immediately with task_closed (F4 / SEC-2).
     assert stack["request_service"].finish("corr_root_1") is True
     unsolicited_before = len(stack["unsolicited"])

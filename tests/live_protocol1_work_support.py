@@ -392,6 +392,7 @@ async def start_live_gateway_protocol1_work(
         identity_provider=lambda: identity,
         admin_targets_resolver=lambda: (),
         person_id_resolver=_person_id_resolver,
+        tool_setup_repository=gateway.state_store.tool_setup_repository,
         blob_store=resolved_blobs,
         attachment_bytes_loader=_load_attachment_bytes,
         outbound_attachment_stager=_stage_outbound,
