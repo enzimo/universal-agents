@@ -86,7 +86,7 @@ from secure_tool_broker.credential_collection_form import (
 )
 from secure_tool_broker.credential_expiry import CredentialExpiryError
 from secure_tool_broker.credential_transfer_api import add_transfer_routes
-from secure_tool_broker.janitor import revoke_expired_credential_links_before_delete
+from secure_tool_broker.janitor import revoke_credential_links_before_delete
 from secure_tool_broker.team_export_page import add_team_export_routes
 from secure_tool_broker.defaults import (
     AUTH_PAGE_STATUS_ROUTE,
@@ -1933,11 +1933,12 @@ class SecureToolBrokerService:
                 **(
                     {
                         "before_delete_credential": lambda delete_scope, delete_key, delete_cred: (
-                            revoke_expired_credential_links_before_delete(
+                            revoke_credential_links_before_delete(
                                 self._access_gate,
                                 delete_scope,
                                 delete_key,
                                 delete_cred,
+                                actor_person_id=session.tool_context.canonical_user_id,
                             )
                         )
                     }

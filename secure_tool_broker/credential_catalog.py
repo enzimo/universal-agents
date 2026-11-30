@@ -48,6 +48,8 @@ from secure_tool_broker.credential_expiry import (
     CREDENTIAL_EXPIRY_INVALID,
     CREDENTIAL_EXPIRY_SHARED_RECORD,
     CREDENTIAL_EXPIRY_UNSUPPORTED_SOURCE,
+    CREDENTIAL_LINKED_KEY_FORM_ONLY,
+    CREDENTIAL_LINKS_CHECK_UNAVAILABLE,
     CREDENTIAL_RECORD_NAME_NOT_ALLOWED,
     CREDENTIAL_REPLACEMENT_FORM_ONLY,
     CREDENTIAL_ROTATION_USERNAME_REQUIRED,
@@ -58,6 +60,7 @@ from secure_tool_broker.credential_expiry import (
     remaining_ttl_seconds,
     validate_storage_expiry,
 )
+from secure_tool_broker.credential_links import active_links_for_credential
 from secure_tool_broker.credential_sources import (
     CredentialRef,
     CredentialSecretRequest,
@@ -1623,6 +1626,172 @@ def is_agent_captured_for_person(credential: CatalogCredential | None, person_id
     return _string(credential.approval.get("captured_for_person_id")) == target_person
 
 
+def is_agent_collect_managed_credential(credential: CatalogCredential | None) -> bool:
+    """Return True only when ``credential`` was created by agent ``credential.collect``."""
+
+    if credential is None or not isinstance(credential.approval, Mapping):
+        return False
+    approval = credential.approval
+    if _string(approval.get("approved_by")):
+        return False
+    return (
+        _string(approval.get("recorded_by")).lower() == "agent"
+        and _string(approval.get("status")).lower() == "agent_generated"
+        and _string(approval.get("source")).lower() == "agent_credential_collect"
+    )
+
+
+def is_agent_registered_credential(credential: CatalogCredential | None) -> bool:
+    """Return True only when ``credential`` was created by agent ``credential.register_existing_source``."""
+
+    if credential is None or not isinstance(credential.approval, Mapping):
+        return False
+    approval = credential.approval
+    if _string(approval.get("approved_by")):
+        return False
+    return (
+        _string(approval.get("recorded_by")).lower() == "agent"
+        and _string(approval.get("status")).lower() == "registered_by_agent"
+        and _string(approval.get("source")).lower() == "existing_source_registration"
+    )
+
+
+def _agent_person_approved_key_refusal(
+    *,
+    action_name: str,
+    credential_key: str,
+    existing: CatalogCredential | None,
+) -> ToolResult | None:
+    """Fail closed when an agent tries to edit or overwrite a person-approved or non-agent-managed key."""
+
+    if existing is None:
+        return None
+    if action_name == "credential.collect" and is_agent_collect_managed_credential(existing):
+        return None
+    if action_name == "credential.register_existing_source" and is_agent_registered_credential(existing):
+        return None
+    if (
+        action_name == "credential.collect"
+        and (
+            is_agent_registered_credential(existing)
+            or any(_string(field.value_source) == "existing_source" for field in existing.fields.values())
+        )
+    ):
+        message = (
+            f"Credential {credential_key} is registered from an existing source or not managed by agent "
+            f"{action_name} and cannot be edited, rotated, or overwritten by an agent. Ask the person to "
+            "update or replace it through the secure broker form (secure_credential_collection_request)."
+        )
+    else:
+        message = (
+            f"Credential {credential_key} is person-approved or not managed by agent {action_name} and "
+            "cannot be edited, rotated, or overwritten by an agent. Ask the person to update or replace "
+            "it through the secure broker form (secure_credential_collection_request)."
+        )
+    return ToolResult(
+        status="error",
+        error=message,
+        content={
+            "error_code": CREDENTIAL_REPLACEMENT_FORM_ONLY,
+            "credential_key": credential_key,
+            "form_creation_action": "secure_credential_collection_request",
+            "next_step": (
+                "Ask the person to submit a secure credential form "
+                "(action_type=secure_credential_collection_request) to change, replace, or delete this credential."
+            ),
+        },
+    )
+
+
+def _active_account_link_refusal(
+    access_gate: Any,
+    scope: CredentialOwnerScope,
+    credential_key: str,
+    *,
+    action_name: str,
+) -> ToolResult | None:
+    """Refuse agent catalog writes when an active ``AccountLinkV1`` in ``scope`` already binds ``credential_key``.
+
+    Runs even when the catalog entry is absent (closing dangling-link hijack after
+    deletion). Fails closed when ``access_gate`` is present but its link store is
+    missing or raises.
+    """
+
+    if access_gate is None:
+        return None
+    links_store = getattr(access_gate, "links", None)
+    team_id = _string(getattr(access_gate, "team_id", None))
+    if links_store is None or not team_id:
+        _LOGGER.warning(
+            "Refusing %s because the broker access store is unavailable to check active account links. "
+            "event=credential_links_check_unavailable action=%s scope_kind=%s owner_id=%s credential_key=%s",
+            action_name,
+            action_name,
+            scope.scope_kind,
+            scope.owner_id,
+            credential_key,
+        )
+        return ToolResult(
+            status="error",
+            error=(
+                f"Refused {action_name} for {credential_key} because the broker access store is unavailable "
+                "to verify whether an active account link uses this key."
+            ),
+            content={
+                "error_code": CREDENTIAL_LINKS_CHECK_UNAVAILABLE,
+                "credential_key": credential_key,
+            },
+        )
+    try:
+        linked = active_links_for_credential(links_store, team_id, scope, credential_key)
+    except Exception as exc:  # noqa: BLE001 - fail closed when link lookup fails
+        _LOGGER.warning(
+            "Refusing %s because reading active account links failed. "
+            "event=credential_links_check_unavailable action=%s scope_kind=%s owner_id=%s "
+            "credential_key=%s error=%s",
+            action_name,
+            action_name,
+            scope.scope_kind,
+            scope.owner_id,
+            credential_key,
+            type(exc).__name__,
+        )
+        return ToolResult(
+            status="error",
+            error=(
+                f"Refused {action_name} for {credential_key} because the broker could not check active "
+                "account links."
+            ),
+            content={
+                "error_code": CREDENTIAL_LINKS_CHECK_UNAVAILABLE,
+                "credential_key": credential_key,
+            },
+        )
+    if not linked:
+        return None
+    linked_tools = sorted({link.tool_id for link in linked})
+    return ToolResult(
+        status="error",
+        error=(
+            f"Cannot create or overwrite credential {credential_key} through agent {action_name} because "
+            f"an active account link already uses this key ({', '.join(linked_tools)}). Ask the person to "
+            "replace it through the secure broker form (secure_credential_collection_request) or unlink "
+            "the tool first."
+        ),
+        content={
+            "error_code": CREDENTIAL_LINKED_KEY_FORM_ONLY,
+            "credential_key": credential_key,
+            "linked_tools": linked_tools,
+            "form_creation_action": "secure_credential_collection_request",
+            "next_step": (
+                "Ask the person to submit a secure credential form "
+                "(action_type=secure_credential_collection_request) to replace this credential or unlink "
+                "the tool first."
+            ),
+        },
+    )
+
+
 def _is_droppable_agent_capture(
     existing: CatalogCredential | None,
     *,
@@ -2190,6 +2359,7 @@ def collect_credential(
     overwrite_guard: Callable[[CatalogCredential | None], ToolResult | None] | None = None,
     pending_capture_notice: Callable[[], PendingCaptureNotice | None] | PendingCaptureNotice | None = None,
     approval: Mapping[str, Any] | None = None,
+    access_gate: Any = None,
     now: datetime | None = None,
 ) -> ToolResult:
     """Store a credential from trusted form submission or broker-side storage.
@@ -2458,9 +2628,24 @@ def collect_credential(
                         normalized_expires_at = existing_credential.expires_at
                         ttl_seconds = remaining_ttl_seconds(existing_credential.expires_at, now=lock_now)
                     if not allow_submitted_secrets:
+                        link_refusal = _active_account_link_refusal(
+                            access_gate,
+                            resolved_scope,
+                            credential_key,
+                            action_name="credential.collect",
+                        )
+                        if link_refusal is not None:
+                            return link_refusal
                         captured_refusal = _agent_captured_key_refusal(credential_key, existing_credential)
                         if captured_refusal is not None:
                             return captured_refusal
+                        person_approved_refusal = _agent_person_approved_key_refusal(
+                            action_name="credential.collect",
+                            credential_key=credential_key,
+                            existing=existing_credential,
+                        )
+                        if person_approved_refusal is not None:
+                            return person_approved_refusal
                         if write_source == "bitwarden":
                             shared_item = _find_shared_password_manager_item(
                                 catalog_snapshot,
@@ -2657,7 +2842,20 @@ def collect_credential(
                             if guard_refusal is not None:
                                 post_write_conflict = guard_refusal
                         if post_write_conflict is None and not allow_submitted_secrets:
+                            post_write_conflict = _active_account_link_refusal(
+                                access_gate,
+                                resolved_scope,
+                                credential_key,
+                                action_name="credential.collect",
+                            )
+                        if post_write_conflict is None and not allow_submitted_secrets:
                             post_write_conflict = _agent_captured_key_refusal(credential_key, latest_existing)
+                        if post_write_conflict is None and not allow_submitted_secrets:
+                            post_write_conflict = _agent_person_approved_key_refusal(
+                                action_name="credential.collect",
+                                credential_key=credential_key,
+                                existing=latest_existing,
+                            )
                         if post_write_conflict is None and not allow_submitted_secrets and latest_existing is not None:
                             post_write_conflict = _agent_existing_key_layout_refusal(
                                 action_name="credential.collect",
@@ -2965,6 +3163,7 @@ def register_existing_source(
     *,
     context: ToolContext | None = None,
     scope: CredentialOwnerScope | None = None,
+    access_gate: Any = None,
 ) -> ToolResult:
     try:
         resolved_scope = _owner_scope(context=context, scope=scope)
@@ -3009,6 +3208,17 @@ def register_existing_source(
         )
         if source_refusal is not None:
             return source_refusal
+        # Check order (C05): active link refusal -> temporary-key check ->
+        # person-approved key check -> layout check, all before probing any
+        # external password manager.
+        precheck_link_refusal = _active_account_link_refusal(
+            access_gate,
+            resolved_scope,
+            credential_key,
+            action_name="credential.register_existing_source",
+        )
+        if precheck_link_refusal is not None:
+            return precheck_link_refusal
         precheck_catalog = load_catalog(scope=resolved_scope)
         precheck_existing = precheck_catalog.credentials.get(credential_key)
         if precheck_existing is not None and precheck_existing.expires_at is not None:
@@ -3066,6 +3276,13 @@ def register_existing_source(
         sealbox_source_refusal = _agent_sealbox_source_refusal(credential_key, source_refs_by_field)
         if sealbox_source_refusal is not None:
             return sealbox_source_refusal
+        precheck_person_refusal = _agent_person_approved_key_refusal(
+            action_name="credential.register_existing_source",
+            credential_key=credential_key,
+            existing=precheck_existing,
+        )
+        if precheck_person_refusal is not None:
+            return precheck_person_refusal
         if precheck_existing is not None:
             layout_refusal = _agent_existing_key_layout_refusal(
                 action_name="credential.register_existing_source",
@@ -3142,6 +3359,14 @@ def register_existing_source(
                     existing_sealbox_keys = _credential_sealbox_record_keys(peek_existing)
             with sealbox_record_locks(resolved_scope, existing_sealbox_keys):
                 with _scope_catalog_lock(resolved_scope):
+                    locked_link_refusal = _active_account_link_refusal(
+                        access_gate,
+                        resolved_scope,
+                        credential_key,
+                        action_name="credential.register_existing_source",
+                    )
+                    if locked_link_refusal is not None:
+                        return locked_link_refusal
                     catalog = load_catalog(scope=resolved_scope)
                     existing_credential = catalog.credentials.get(credential_key)
                     if existing_credential is not None and existing_credential.expires_at is not None:
@@ -3158,6 +3383,13 @@ def register_existing_source(
                                 "expires_at": existing_credential.expires_at,
                             },
                         )
+                    locked_person_refusal = _agent_person_approved_key_refusal(
+                        action_name="credential.register_existing_source",
+                        credential_key=credential_key,
+                        existing=existing_credential,
+                    )
+                    if locked_person_refusal is not None:
+                        return locked_person_refusal
                     if existing_credential is not None:
                         locked_layout_refusal = _agent_existing_key_layout_refusal(
                             action_name="credential.register_existing_source",
@@ -4224,7 +4456,7 @@ def delete_credential(
     expected_updated_at: str | None = None,
     expected_expires_at: str | None = None,
     before_delete: Callable[[], ToolResult | None] | None = None,
-    before_delete_credential: Callable[[CredentialOwnerScope, str, CatalogCredential], ToolResult | None] | None = None,
+    before_delete_credential: Callable[[CredentialOwnerScope, str, CatalogCredential | None], ToolResult | None] | None = None,
 ) -> ToolResult:
     try:
         resolved_scope = _owner_scope(context=context, scope=scope)
@@ -4318,7 +4550,7 @@ def delete_credential(
                     hook_result = before_delete()
                     if isinstance(hook_result, ToolResult):
                         return hook_result
-                elif before_delete_credential is not None and credential is not None:
+                elif before_delete_credential is not None:
                     hook_result = before_delete_credential(resolved_scope, credential_key, credential)
                     if isinstance(hook_result, ToolResult):
                         return hook_result
@@ -5336,7 +5568,12 @@ def detect_manual_signup_boundary(params: Mapping[str, Any]) -> str | None:
     return None
 
 
-def execute_credential_catalog_action(action: ValidatedAction, context: ToolContext) -> ToolResult:
+def execute_credential_catalog_action(
+    action: ValidatedAction,
+    context: ToolContext,
+    *,
+    access_gate: Any = None,
+) -> ToolResult:
     params = dict(action.params or {})
     try:
         if action.action == "credential.collect":
@@ -5384,9 +5621,10 @@ def execute_credential_catalog_action(action: ValidatedAction, context: ToolCont
                 context=context,
                 allow_submitted_secrets=False,
                 approval=agent_approval,
+                access_gate=access_gate,
             )
         if action.action == "credential.register_existing_source":
-            return register_existing_source(params, context=context)
+            return register_existing_source(params, context=context, access_gate=access_gate)
         if action.action == "credential.get_metadata":
             return get_credential_metadata(
                 str(params.get("credential_key") or params.get("key") or ""),
