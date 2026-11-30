@@ -196,10 +196,10 @@ def validate_mcp_server_url(endpoint: str) -> str:
     try:
         parsed = urlparse(normalized)
         port = parsed.port
-    except ValueError as exc:
+    except ValueError:
         raise ValueError(
             "Remote MCP server_url must be a valid absolute HTTP(S) or WS(S) URL."
-        ) from exc
+        ) from None
     if port is not None and port < 1:
         raise ValueError(
             "Remote MCP server_url must use a valid port between 1 and 65535."
@@ -1087,15 +1087,21 @@ def _reconcile_locked(
         if grandfather
         else None
     )
-    desired: list[MCPConnectionRecordV1] = []
-    for raw, source, locator, targets in sources:
-        descriptor = descriptor_from_server_config(
-            raw,
-            source=source,
-            source_locator=locator,
-            team_id=config.manager.team_id,
-            owner_canonical_user_id=config.user.canonical_user_id,
+    planned = [
+        (
+            descriptor_from_server_config(
+                raw,
+                source=source,
+                source_locator=locator,
+                team_id=config.manager.team_id,
+                owner_canonical_user_id=config.user.canonical_user_id,
+            ),
+            targets,
         )
+        for raw, source, locator, targets in sources
+    ]
+    desired: list[MCPConnectionRecordV1] = []
+    for descriptor, targets in planned:
         existing = store.find_by_source_digest(
             descriptor.source_config_sha256,
             source=descriptor.source,
@@ -1126,14 +1132,9 @@ def _reconcile_locked(
             descriptor.descriptor_sha256,
         )
     desired_connection_ids = {record.connection_id for record in desired}
-    static_sources = {
-        MCPConnectionSource.STATIC_GLOBAL,
-        MCPConnectionSource.STATIC_AGENT_TYPE,
-        MCPConnectionSource.CONFIGURED_PROFILE,
-    }
     for existing in store.list_records():
         if (
-            existing.descriptor.source in static_sources
+            existing.descriptor.source in OPERATOR_CONFIGURED_MCP_SOURCES
             and existing.connection_id not in desired_connection_ids
             and existing.lifecycle
             not in {

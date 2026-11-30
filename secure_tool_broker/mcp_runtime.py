@@ -233,9 +233,23 @@ class BrokerMCPRuntime:
         return record
 
     @staticmethod
-    def _resolve_endpoint(record: MCPConnectionRecordV1, raw: Mapping[str, Any]) -> str:
+    def _validate_descriptor(record: MCPConnectionRecordV1) -> None:
         try:
             validate_mcp_descriptor_endpoint(record.descriptor)
+        except ValueError as exc:
+            LOGGER.warning(
+                "Broker refused an invalid MCP endpoint. "
+                "event=mcp_endpoint_rejected connection_id=%s source=%s error_type=%s",
+                record.connection_id,
+                record.descriptor.source.value,
+                type(exc).__name__,
+            )
+            raise PermissionError(str(exc)) from exc
+
+    @classmethod
+    def _resolve_endpoint(cls, record: MCPConnectionRecordV1, raw: Mapping[str, Any]) -> str:
+        cls._validate_descriptor(record)
+        try:
             endpoint = resolve_mcp_server_url(raw, source=record.descriptor.source)
         except ValueError as exc:
             LOGGER.warning(
@@ -502,6 +516,7 @@ class BrokerMCPRuntime:
         agent_type = payload.named_agent_type
         if not caller.runs_agents or caller.agent_type not in (None, agent_type):
             raise PermissionError(f"The {caller.label} process cannot list tools for {agent_type}.")
+        self._validate_descriptor(record)
         if record.operations:
             return self._discovery_payload(record)
         try:
