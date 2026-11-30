@@ -2039,9 +2039,9 @@ def raw_copy_names_person(
       authority tokens (``gateway_context.task_context.person``,
       ``gateway_context.schedule_run.permit.person``): ``authority.person`` and any
       opaque ``person_ref`` value anywhere in the JSON document.
-    - Protocol 1 frames addressing a person only by ``delivery_ref`` (``task.result``,
-      ``task.question``, ``person.notify``, ``task.request``, ``access.review``) and legacy
-      ``gateway_context.delivery_ref`` (F9).
+    - Protocol 1 frames addressing a person by ``delivery_ref`` (``task.result``,
+      ``task.question``, ``person.notify``, ``task.request``, ``credential.form.request``,
+      ``tool.setup.request``, ``access.review``) and legacy ``gateway_context.delivery_ref`` (F9).
     - Legacy ``MessageEnvelope`` objects (``msg_meta`` / ``msg_content``): only the closed set of
       person-id fields documented in ``contracts/messages/v1/README.md`` ("People's content", C13).
     - When JSON parsing fails (truncated, deeply nested, or corrupt bytes, F4/EA-3/F9): matches
@@ -2091,6 +2091,7 @@ def extract_old_envelope_summary(data: bytes) -> Optional[OldEnvelopeSummary]:
     task_id = _first_matching_id(
         (
             _nested_str(content, "task_id"),
+            _nested_str(content, "parent_task_id"),
             _nested_str(content, "root_task_id"),
             _nested_str(meta, "root_task_id"),
             _nested_str(content, "original_envelope_snapshot", "msg_content", "task_id"),
@@ -2100,6 +2101,9 @@ def extract_old_envelope_summary(data: bytes) -> Optional[OldEnvelopeSummary]:
     request_id = _first_matching_id(
         (
             _nested_str(content, "request_id"),
+            _nested_str(content, "credential_request_id"),
+            _nested_str(content, "signup_request_id"),
+            _nested_str(content, "setup_request_id"),
             _nested_str(meta, "msg_correlation_id"),
             _nested_str(header, "idempotency_key"),
         ),

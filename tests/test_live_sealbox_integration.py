@@ -15,7 +15,6 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -321,6 +320,10 @@ async def _assert_unknown_form_result_after_broker_restart(tmp_path: Path, sessi
     from assistant_gateway.http_secure_broker import HttpGatewaySecureBroker
     from assistant_gateway.store import GatewayStateStore
     from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
+    from tests.protocol1_work_support import (
+        attach_gateway_protocol1_work,
+        decode_captured_credential_form_result,
+    )
 
     config = GatewayInstanceConfig.create(
         instance_name="credential-restart-gateway",
@@ -341,7 +344,7 @@ async def _assert_unknown_form_result_after_broker_restart(tmp_path: Path, sessi
         manager_agent_id=config.manager.manager_agent_id,
         owner_canonical_user_id="live-user-a",
     )
-    gateway._manager_client.publish_durable = AsyncMock()
+    p1_gw = attach_gateway_protocol1_work(gateway, tmp_path=tmp_path)
     request = SecureCredentialCollectionRequest(
         service_name="Example", credential_key="example_signup", purpose="Store the signup details.",
         parent_task_id="credential-task",
@@ -364,7 +367,9 @@ async def _assert_unknown_form_result_after_broker_restart(tmp_path: Path, sessi
         "The secure form for `example_signup` could not be checked. "
         "The gateway cannot confirm whether anything was stored or changed."
     )
-    result = gateway._manager_client.publish_durable.await_args.args[0].msg_content
+    frames = p1_gw.js.credential_form_results()
+    assert len(frames) == 1
+    result = decode_captured_credential_form_result(frames[-1])
     assert result.status == "credential_unavailable"
     assert result.error == "Credential collection result could not be confirmed."
 

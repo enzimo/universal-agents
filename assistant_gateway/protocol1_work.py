@@ -2623,16 +2623,23 @@ class GatewayProtocol1WorkBridge:
         root_task_id: str,
         resolved: ResolvedProtocol1Delivery,
     ) -> Optional[str]:
-        """Choose correlation id for ``tool.setup.request`` while keeping ended-root protection (C05)."""
+        """Choose correlation id for ``tool.setup.request`` while keeping root-request lineage (C05, C13).
 
-        if not task_id or task_id == root_task_id:
+        When ``root_task_id`` has a gateway ``RequestRecord``, keep its correlation id so an
+        active chat wait for ``(correlation_id, task_id)`` (such as an escalation's answer turn)
+        receives the page directly, while unsolicited late or post-end requests hit
+        ``ToolSetupHandoffs`` lineage and ``request_task_ended`` checks. Only when no chat
+        ``RequestRecord`` exists for ``root_task_id`` fall back to ``p1_setup:<task_id>`` so
+        ``ToolSetupHandoffs._admit_delegated_request`` can admit a standalone delegated wait.
+        """
+
+        if resolved.correlation_id:
             return resolved.correlation_id
-        root_record = self._requests.get_by_task_id(root_task_id) if root_task_id else None
-        if root_record is not None and request_task_ended(root_record):
-            # Keep the ended root record's correlation id so ToolSetupHandoffs hits
-            # request_task_ended(record) and routes fail-closed instead of admitting a delegated wait.
-            return root_record.correlation_id
-        return f"{_DELEGATED_SETUP_CORR_PREFIX}{task_id}"
+        if root_task_id:
+            root_record = self._requests.get_by_task_id(root_task_id)
+            if root_record is not None:
+                return root_record.correlation_id
+        return f"{_DELEGATED_SETUP_CORR_PREFIX}{task_id}" if task_id else None
 
     async def _handle_tool_setup_request(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified

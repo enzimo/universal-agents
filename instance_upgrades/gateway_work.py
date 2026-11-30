@@ -66,6 +66,7 @@ from nats.js.errors import APIError, NotFoundError
 
 from access_control.people import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
+from custom_messages.contracts.credentials_v1 import is_legacy_delegate_credential_refusal
 from custom_messages.enums import RequesterType
 from custom_messages.wire.kinds import MAX_FRAME_BYTES
 from custom_transport.nats_topology import (
@@ -148,12 +149,36 @@ _HELD_ROW_JSON_COLUMNS: Final[tuple[str, ...]] = (
 # Conservative per-message overhead for dlq.notice + headers when checking UA1_DLQ_<team> room.
 _DLQ_NOTICE_OVERHEAD_BYTES: Final[int] = 4096
 
-# Old wrapper content classes moved to protocol 1 or deleted in step 6a.
+# Upgrade stage persisted in state/upgrades/gateway-work.json.
+# Stage 1 = step 6a (DB chat/attachment migration + person task/query/notification work drain).
+# Stage 2 = step 6b (credential form, manual signup, and tool setup work drain + retired SignupAutomationResult cleanup).
+CURRENT_UPGRADE_STAGE: Final[int] = 2
+
+# Old wrapper content classes moved to protocol 1 or deleted in steps 6a and 6b.
 _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
-    {"UserNotification", "DeliveryReceipt", "AutomationMessage"}
+    {
+        "UserNotification",
+        "DeliveryReceipt",
+        "AutomationMessage",
+        "ToolSetupRequestV1",
+        "ToolSetupResultV1",
+        "SignupAutomationResult",
+    }
 )
 _MOVED_GATEWAY_CLASSES: Final[frozenset[str]] = frozenset(
-    {"Task", "TaskQuery", "UserNotification", "DeliveryReceipt", "AutomationMessage"}
+    {
+        "Task",
+        "TaskQuery",
+        "UserNotification",
+        "DeliveryReceipt",
+        "AutomationMessage",
+        "SecureCredentialCollectionRequest",
+        "SecureCredentialCollectionResult",
+        "SignupAutomationRequest",
+        "SignupAutomationResult",
+        "ToolSetupRequestV1",
+        "ToolSetupResultV1",
+    }
 )
 
 
@@ -760,7 +785,14 @@ def _convert_retired_task_runtime(conn: Any, dialect: SqlDialect, ctx: _UpgradeC
 
 
 def _deferred_item_obsolete_class(item: Any) -> str | None:
-    """Return the content class name if a deferred envelope is an obsolete deleted wrapper class."""
+    """Return the content class name if a deferred envelope is an obsolete deleted wrapper class.
+
+    Per C03, active deferred ``SecureCredentialCollectionResult`` and ``ToolSetupResultV1``
+    (admitted by ``AgentProtocol1WorkBridge``) and agent-to-agent delegate credential/signup
+    requests stay intact in ``agent_deferred_messages``; only retired wrapper classes with no
+    agent handler (``UserNotification``, ``DeliveryReceipt``, ``AutomationMessage``,
+    ``SignupAutomationResult``) are removed.
+    """
 
     if not isinstance(item, Mapping):
         return None
@@ -768,7 +800,12 @@ def _deferred_item_obsolete_class(item: Any) -> str | None:
     if not isinstance(content, Mapping):
         return None
     msg_cls = content.get("message_class")
-    if msg_cls in ("UserNotification", "DeliveryReceipt", "AutomationMessage"):
+    if msg_cls in (
+        "UserNotification",
+        "DeliveryReceipt",
+        "AutomationMessage",
+        "SignupAutomationResult",
+    ):
         return str(msg_cls)
     if "notification_id" in content and "urgency" in content and "text" in content:
         return "UserNotification"
@@ -776,6 +813,8 @@ def _deferred_item_obsolete_class(item: Any) -> str | None:
         return "DeliveryReceipt"
     if "automation_id" in content or "automation_type" in content:
         return "AutomationMessage"
+    if "signup_request_id" in content and ("status" in content or "result_type" in content):
+        return "SignupAutomationResult"
     return None
 
 
@@ -797,6 +836,8 @@ def _convert_agent_deferred_messages(conn: Any, dialect: SqlDialect, ctx: _Upgra
                 and '"delivery_via"' not in raw_messages
                 and '"automation_id"' not in raw_messages
                 and '"AutomationMessage"' not in raw_messages
+                and '"signup_request_id"' not in raw_messages
+                and '"SignupAutomationResult"' not in raw_messages
             ):
                 continue
         parsed = json.loads(raw_messages)
@@ -815,11 +856,11 @@ def _convert_agent_deferred_messages(conn: Any, dialect: SqlDialect, ctx: _Upgra
                         table="agent_deferred_messages",
                         record_id=f"{owner_agent_id}:{msg_id}",
                         reason=f"obsolete_wrapper_{obsolete_cls}",
-                        detail="Removed obsolete pre-6a deferred wrapper entry.",
+                        detail="Removed obsolete deferred wrapper entry.",
                     )
                 )
                 LOGGER.warning(
-                    "Removed obsolete pre-6a deferred message during step 6a upgrade. "
+                    "Removed obsolete deferred message during gateway-work upgrade. "
                     "event=gateway_work_upgrade_deferred_removed owner_agent_id=%s message_id=%s class=%s",
                     owner_agent_id,
                     msg_id,
@@ -840,6 +881,80 @@ def _convert_agent_deferred_messages(conn: Any, dialect: SqlDialect, ctx: _Upgra
                 f"UPDATE agent_deferred_messages SET messages_json = {p} WHERE owner_agent_id = {p}",
                 (canonical_json(kept), owner_agent_id),
             )
+
+
+def _remove_stage2_obsolete_deferred_messages(
+    manager_storage: StorageSettings | None,
+    *,
+    team_id: str,
+    counts: GatewayWorkUpgradeCounts,
+    persist_issues: Callable[[Sequence[GatewayWorkUpgradeIssue]], None],
+) -> list[GatewayWorkUpgradeIssue]:
+    """For stage-1 -> stage-2 upgrades, prune only retired ``SignupAutomationResult`` rows (C03)."""
+
+    if manager_storage is None:
+        return []
+    connect = _open_connection_if_exists(manager_storage)
+    if connect is None:
+        return []
+    dialect = _dialect_for(manager_storage)
+    p = dialect.bind
+    issues: list[GatewayWorkUpgradeIssue] = []
+    with connect() as conn:
+        if not _table_exists(conn, dialect, "agent_deferred_messages"):
+            return []
+        rows = conn.execute(
+            f"SELECT owner_agent_id, messages_json FROM agent_deferred_messages "
+            f"WHERE (team_id = {p} OR team_id IS NULL)",
+            (team_id,),
+        ).fetchall()
+        updated_any = False
+        for row in rows:
+            owner_agent_id, raw_messages = _row_values(row)
+            if not raw_messages or (
+                '"signup_request_id"' not in raw_messages
+                and '"SignupAutomationResult"' not in raw_messages
+            ):
+                continue
+            parsed = json.loads(raw_messages)
+            if not isinstance(parsed, list):
+                continue
+            kept: list[Any] = []
+            row_changed = False
+            for idx, item in enumerate(parsed):
+                if _deferred_item_obsolete_class(item) == "SignupAutomationResult":
+                    msg_id = str((item.get("msg_header") or {}).get("message_id") or f"idx:{idx}")
+                    counts.deferred_messages_removed += 1
+                    issues.append(
+                        GatewayWorkUpgradeIssue(
+                            category="deferred_message_removed",
+                            table="agent_deferred_messages",
+                            record_id=f"{owner_agent_id}:{msg_id}",
+                            reason="obsolete_wrapper_SignupAutomationResult",
+                            detail="Removed retired SignupAutomationResult deferred wrapper entry.",
+                        )
+                    )
+                    LOGGER.warning(
+                        "Removed retired SignupAutomationResult deferred message during stage-2 upgrade. "
+                        "event=gateway_work_upgrade_deferred_removed owner_agent_id=%s message_id=%s class=%s",
+                        owner_agent_id,
+                        msg_id,
+                        "SignupAutomationResult",
+                    )
+                    row_changed = True
+                    continue
+                kept.append(item)
+            if row_changed:
+                conn.execute(
+                    f"UPDATE agent_deferred_messages SET messages_json = {p} WHERE owner_agent_id = {p}",
+                    (canonical_json(kept), owner_agent_id),
+                )
+                updated_any = True
+        if issues:
+            persist_issues(issues)
+        if updated_any:
+            conn.commit()
+    return issues
 
 
 def _extract_delivery_ref(doc: Any) -> str:
@@ -1335,14 +1450,18 @@ def classify_legacy_work_message(
     raw_bytes: bytes,
     prefix: str,
 ) -> tuple[bool, str]:
-    """Return ``(is_moved_in_step_6a, message_class)`` for one message in ``<prefix>_WORK``.
+    """Return ``(is_moved_in_step_6, message_class)`` for one message in ``<prefix>_WORK``.
 
     Every message on ``<prefix>.lead.work`` is set aside unconditionally because its consumer
-    is deleted in step 6a (leaving any message there would strand it unread). ``UserNotification``
-    and ``DeliveryReceipt`` anywhere, ``Task`` / ``TaskQuery`` on ``<prefix>.gateway.*.response``,
-    and gateway person-requester ``Task`` / ``TaskQuery`` envelopes are also set aside with
-    ``upgrade_old_format``. Non-moved classes on remaining subjects (delegation, stops, steering,
-    credential forms, tool setup, signup automation) stay untouched in ``<prefix>_WORK``.
+    is deleted in step 6a (leaving any message there would strand it unread). Always-gateway
+    classes (``UserNotification``, ``DeliveryReceipt``, ``AutomationMessage``,
+    ``ToolSetupRequestV1``, ``ToolSetupResultV1``, ``SignupAutomationResult``), all moved
+    step-6a/6b classes on ``<prefix>.gateway.*.response``, gateway person-requester ``Task`` /
+    ``TaskQuery`` envelopes, gateway-originated ``SecureCredentialCollectionRequest`` /
+    ``SignupAutomationRequest``, and every non-delegate-refusal ``SecureCredentialCollectionResult``
+    are set aside with ``upgrade_old_format``. Non-moved classes on remaining subjects
+    (delegation, stops, steering, and agent-to-agent delegate credential requests/refusals)
+    stay untouched in ``<prefix>_WORK`` until step 7a.
     """
 
     summary = extract_old_envelope_summary(raw_bytes)
@@ -1358,7 +1477,40 @@ def classify_legacy_work_message(
         return False, msg_class
     if msg_class in ("Task", "TaskQuery") and _is_gateway_user_requester_envelope(raw_bytes, msg_class):
         return True, msg_class
+    if msg_class in (
+        "SecureCredentialCollectionRequest",
+        "SecureCredentialCollectionResult",
+        "SignupAutomationRequest",
+    ) and _is_moved_legacy_form_envelope(raw_bytes, msg_class):
+        return True, msg_class
     return False, msg_class
+
+
+def _is_moved_legacy_form_envelope(raw_bytes: bytes, msg_class: str) -> bool:
+    """Whether a queued form/signup message on an agent subject moved to protocol 1 in step 6b."""
+
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return msg_class == "SecureCredentialCollectionResult"
+    if not isinstance(parsed, Mapping):
+        return msg_class == "SecureCredentialCollectionResult"
+    meta = parsed.get("msg_meta")
+    header = parsed.get("msg_header")
+    content = parsed.get("msg_content")
+    if msg_class == "SecureCredentialCollectionResult":
+        return not is_legacy_delegate_credential_refusal(content, meta, header)
+    requester_type = (
+        str(meta.get("requester_type") or "").strip().lower()
+        if isinstance(meta, Mapping)
+        else ""
+    )
+    from_agent_id = (
+        str(header.get("from_agent_id") or "").strip()
+        if isinstance(header, Mapping)
+        else ""
+    )
+    return requester_type == RequesterType.USER_REQUESTER.value or from_agent_id == "gateway"
 
 
 def _is_gateway_user_requester_envelope(raw_bytes: bytes, msg_class: str) -> bool:
@@ -1407,9 +1559,21 @@ def _infer_legacy_message_class(raw_bytes: bytes) -> str | None:
         return "TaskSteering"
     if "task_query_id" in content:
         return "TaskQuery"
-    if "collection_id" in content or "credential_collection_id" in content:
+    if (
+        "credential_request_id" in content
+        or "collection_id" in content
+        or "credential_collection_id" in content
+    ):
+        if "status" in content or "result_type" in content:
+            return "SecureCredentialCollectionResult"
         return "SecureCredentialCollectionRequest"
+    if "signup_request_id" in content:
+        if "status" in content or "result_type" in content:
+            return "SignupAutomationResult"
+        return "SignupAutomationRequest"
     if "setup_request_id" in content:
+        if "status" in content or "result_type" in content:
+            return "ToolSetupResultV1"
         return "ToolSetupRequestV1"
     if "task_id" in content and "task_type" in content:
         return "Task"
@@ -1813,12 +1977,25 @@ def _remove_pending_report(path: Path) -> None:
         path.unlink()
 
 
-def _marker_matches_team(path: Path, team_id: str) -> bool:
+def _marker_stage_for_team(path: Path, team_id: str) -> int:
+    """Return the completed upgrade stage for ``team_id`` (0 if absent/other team, 1 for step-6a markers)."""
+
     try:
         body = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, OSError, ValueError):
-        return False
-    return isinstance(body, dict) and body.get("team_id") == team_id
+        return 0
+    if not isinstance(body, dict) or body.get("team_id") != team_id:
+        return 0
+    raw_stage = body.get("stage", 1)
+    try:
+        stage = int(raw_stage)
+    except (TypeError, ValueError):
+        return 1
+    return max(1, stage)
+
+
+def _marker_matches_team(path: Path, team_id: str) -> bool:
+    return _marker_stage_for_team(path, team_id) >= CURRENT_UPGRADE_STAGE
 
 
 def _write_marker(
@@ -1831,6 +2008,7 @@ def _write_marker(
         "upgraded_at": now.isoformat(),
         "version": release_version(),
         "team_id": team_id,
+        "stage": CURRENT_UPGRADE_STAGE,
         "counts": counts.as_dict(),
     }
     atomic_write_bytes(path, (json.dumps(body, indent=2) + "\n").encode("utf-8"))
@@ -2165,7 +2343,8 @@ def upgrade_gateway_work(
     source_env = os.environ if env is None else env
 
     pending_issues = _load_pending_report(pending_path, team_id)
-    if _marker_matches_team(marker_path, team_id) and not pending_issues:
+    prior_stage = _marker_stage_for_team(marker_path, team_id)
+    if prior_stage >= CURRENT_UPGRADE_STAGE and not pending_issues:
         return GatewayWorkUpgradeResult(already_done=True)
 
     counts = GatewayWorkUpgradeCounts()
@@ -2181,9 +2360,25 @@ def upgrade_gateway_work(
     def _persist_one_issue(issue: GatewayWorkUpgradeIssue) -> None:
         _persist_issues([issue])
 
-    # 1. Backfill missing gateway edges in trust/expected-hosts.json if present (C06).
-    backfilled_hosts = backfill_expected_host_edges(config.layout, team_id=team_id)
-    counts.expected_hosts_backfilled = len(backfilled_hosts)
+    manager_storage, gateway_storage = _resolve_storages(config, env=source_env)
+
+    # If stage 2 already completed and only a pending administrator report remained, deliver it and finish.
+    if prior_stage >= CURRENT_UPGRADE_STAGE:
+        notice_stored = _report_issues(manager_storage, team_id=team_id, issues=persisted_issues, now=moment)
+        if persisted_issues:
+            _remove_pending_report(pending_path)
+        return GatewayWorkUpgradeResult(
+            already_done=False,
+            had_legacy_data=bool(persisted_issues),
+            counts=counts,
+            issues=tuple(persisted_issues),
+            notice_stored=notice_stored,
+        )
+
+    # 1. Backfill missing gateway edges in trust/expected-hosts.json if present (stage 1 only).
+    if prior_stage < 1:
+        backfilled_hosts = backfill_expected_host_edges(config.layout, team_id=team_id)
+        counts.expected_hosts_backfilled = len(backfilled_hosts)
 
     # 2. Drain old queued moved-kind messages from <prefix>_WORK FIRST (after checking UA1_DLQ room).
     #    If UA1_DLQ lacks room, this raises DeadLetterRoomInsufficientError before changing DBs or marker!
@@ -2203,34 +2398,47 @@ def upgrade_gateway_work(
         counts.queued_messages_set_aside = set_aside
         counts.obsolete_consumers_deleted = deleted_consumers
 
-    # 3. Ensure DeliveryRefs key exists and scan/convert manager & gateway databases.
-    manager_storage, gateway_storage = _resolve_storages(config, env=source_env)
-    has_any_db = any(
-        _open_connection_if_exists(st) is not None
-        for _role, st in _distinct_storages(config, env=source_env)
-    )
-
+    # 3. Database conversion:
+    #    - Stage 0 -> 2 (0.9 upgrade): run full stage-1 chat/attachment/target conversions plus stage-2 cleanup.
+    #    - Stage 1 -> 2 (already-upgraded step-6a instance): skip stage-1 DB conversions and only prune retired
+    #      SignupAutomationResult deferred rows (C03).
     ctx: _UpgradeContext | None = None
-    if has_any_db:
-        ensure_delivery_ref_key(config.layout)
-        delivery_refs = DeliveryRefs.load(config.layout, team_id)
-        ctx = _UpgradeContext(
-            team_id=team_id,
-            now=moment,
-            delivery_refs=delivery_refs,
-            counts=counts,
-            issues=list(nats_issues),
+    stage2_deferred_issues: list[GatewayWorkUpgradeIssue] = []
+    if prior_stage < 1:
+        has_any_db = any(
+            _open_connection_if_exists(st) is not None
+            for _role, st in _distinct_storages(config, env=source_env)
         )
-        _convert_databases(
-            manager_storage=manager_storage,
-            gateway_storage=gateway_storage,
-            ctx=ctx,
+        if has_any_db:
+            ensure_delivery_ref_key(config.layout)
+            delivery_refs = DeliveryRefs.load(config.layout, team_id)
+            ctx = _UpgradeContext(
+                team_id=team_id,
+                now=moment,
+                delivery_refs=delivery_refs,
+                counts=counts,
+                issues=list(nats_issues),
+            )
+            _convert_databases(
+                manager_storage=manager_storage,
+                gateway_storage=gateway_storage,
+                ctx=ctx,
+                persist_issues=_persist_issues,
+            )
+        elif nats_issues:
+            _persist_issues(nats_issues)
+    else:
+        stage2_deferred_issues = _remove_stage2_obsolete_deferred_messages(
+            manager_storage,
+            team_id=team_id,
+            counts=counts,
             persist_issues=_persist_issues,
         )
-    elif nats_issues:
-        _persist_issues(nats_issues)
+        if nats_issues and not stage2_deferred_issues:
+            _persist_issues(nats_issues)
 
-    all_issues = _merge_issues(persisted_issues, ctx.issues if ctx is not None else nats_issues)
+    new_issues = ctx.issues if ctx is not None else [*nats_issues, *stage2_deferred_issues]
+    all_issues = _merge_issues(persisted_issues, new_issues)
     notice_stored = _report_issues(manager_storage, team_id=team_id, issues=all_issues, now=moment)
     if all_issues:
         _remove_pending_report(pending_path)
@@ -2238,11 +2446,13 @@ def upgrade_gateway_work(
 
     had_legacy = any(v > 0 for v in counts.as_dict().values()) or bool(all_issues)
     LOGGER.info(
-        "Step 6a gateway-work first-start upgrade completed. event=gateway_work_upgraded "
-        "team_id=%s had_legacy=%s chat_converted=%d chat_unconvertible=%d pinned_cleared=%d "
+        "Protocol 1 gateway-work upgrade completed (stage=%d). event=gateway_work_upgraded "
+        "team_id=%s prior_stage=%d had_legacy=%s chat_converted=%d chat_unconvertible=%d pinned_cleared=%d "
         "scheduled_targets=%d attachments_converted=%d attachments_unconvertible=%d "
         "deferred_removed=%d queued_set_aside=%d consumers_deleted=%d edges_backfilled=%d",
+        CURRENT_UPGRADE_STAGE,
         team_id,
+        prior_stage,
         str(had_legacy).lower(),
         counts.chat_contexts_converted,
         counts.chat_contexts_unconvertible,
@@ -2265,6 +2475,7 @@ def upgrade_gateway_work(
 
 
 __all__ = [
+    "CURRENT_UPGRADE_STAGE",
     "DeadLetterRoomInsufficientError",
     "GatewayWorkUpgradeCounts",
     "GatewayWorkUpgradeIssue",

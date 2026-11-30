@@ -620,13 +620,68 @@ async def test_gateway_receives_credential_form_requests_with_template_variant_a
 
 @pytest.mark.asyncio
 async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_guard(tmp_path: Path) -> None:
-    """C05: delegated tool.setup.request gets p1_setup:<task_id> while root is active, but keeps ended root correlation."""
+    """C05/C13: delegated tool.setup.request gets p1_setup:<task_id> without a root row, and keeps root correlation when one exists."""
 
     clock = _FakeClock()
     stack = _setup_gateway_stack(tmp_path, clock)
     _configure_bridge_resolvers(stack)
-    delivery_ref = _add_session_and_request(stack, request_conversation_id=None, request_status="running")
+    # 1. Without a root RequestRecord, delegated tool.setup.request falls back to p1_setup:<task_id>
+    #    with conversation_id from the session so ToolSetupHandoffs._admit_delegated_request admits it.
+    stack["state_repo"].upsert_session(
+        session_key="web:alice:standalone",
+        channel_name="website",
+        user_id=USER_ALICE,
+        chat_id="web-chat",
+        conversation_id="conv_standalone",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id=USER_ALICE,
+    )
+    standalone_ref = stack["delivery_refs"].ref("web:alice:standalone")
     receiver = _make_edge_receiver(stack)
+    standalone_authority = root_task_token(
+        stack["gw_id"],
+        team=TEAM,
+        person_ref=PERSON_REF_ALICE,
+        root_task_id="task_no_row_root",
+        request_id="req_no_row_root",
+        issued=clock.now,
+    )
+    req_standalone = ToolSetupRequestV1(
+        setup_request_id="setup_del_0",
+        parent_task_id="task_worker_standalone",
+        tool_id="http:gitea",
+        kind="external_step",
+        owner="person",
+        reason="Create a Gitea token for the standalone delegated worker.",
+        step_id="create_token",
+    )
+    frame0 = sign_durable_frame(
+        identity=stack["lead_id"],
+        kind="tool.setup.request",
+        team=TEAM,
+        body=build_tool_setup_request_body(
+            request=req_standalone,
+            root_task_id="task_no_row_root",
+            delivery_ref=standalone_ref,
+        ),
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        agent="lead",
+        authority=standalone_authority,
+        issued_at=clock.now,
+    )
+    msg0 = _FakeJetStreamMsg(subject=frame0.subject, data=frame0.frame_bytes, headers=frame0.headers)
+    await receiver._handle_message(msg0)
+    assert msg0.ack_calls == 1
+    env0 = stack["unsolicited"][-1]
+    assert isinstance(env0.msg_content, ToolSetupRequestV1)
+    assert env0.msg_meta is not None
+    assert env0.msg_meta.msg_correlation_id == "p1_setup:task_worker_standalone"
+    assert env0.msg_meta.conversation_id == "conv_standalone"
+
+    # 2. With an active root RequestRecord, delegated tool.setup.request keeps corr_root_1 so active
+    #    chat waits receive it and unsolicited late requests hit ToolSetupHandoffs lineage checks.
+    delivery_ref = _add_session_and_request(stack, request_conversation_id=None, request_status="running")
     authority = root_task_token(
         stack["gw_id"],
         team=TEAM,
@@ -667,10 +722,10 @@ async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_g
     assert isinstance(env1.msg_content, ToolSetupRequestV1)
     assert env1.msg_content.step_id == "create_token"
     assert env1.msg_meta is not None
-    assert env1.msg_meta.msg_correlation_id == "p1_setup:task_worker_9"
+    assert env1.msg_meta.msg_correlation_id == "corr_root_1"
     assert env1.msg_meta.conversation_id == "conv_alice"
 
-    # Once root request has ended, delegated tool.setup.request keeps the ended root's correlation_id (fail-closed).
+    # 3. Once root request has ended, delegated tool.setup.request still keeps corr_root_1 (fail-closed).
     assert stack["request_service"].finish("corr_root_1") is True
     req_after_end = req_delegated.model_copy(update={"setup_request_id": "setup_del_2"})
     body2 = build_tool_setup_request_body(

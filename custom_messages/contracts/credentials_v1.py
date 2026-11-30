@@ -1,7 +1,8 @@
 """credentials v1 contracts, independent of runtime hosts and SDKs."""
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
-from custom_messages.enums import MessageMetaType
+from custom_messages.enums import MessageMetaType, RequesterType
 from id_generation import new_id
 from pydantic import BaseModel
 from pydantic import Field
@@ -16,6 +17,15 @@ from typing import Optional
 
 CREDENTIAL_DELETION_FLOWS = frozenset(
     {"credential_deletion", "credential_delete", "delete_credential"}
+)
+
+# What a specialist that asked for a credential form or signup is told: only
+# TeamArchitect may ask the person (ADR-018), so it escalates instead.
+DELEGATE_CREDENTIAL_REQUEST_REFUSAL = (
+    "Only TeamArchitect may ask the person for credentials, sign-ins or accounts. "
+    "Use manager_escalation with escalation_type needs_user_input: name the service "
+    "and what the task needs it for. TeamArchitect sets it up with the person and "
+    "answers; then continue the task."
 )
 
 
@@ -435,3 +445,52 @@ class SignupAutomationResult(BaseModel):
 
     def get_id(self) -> str:
         return self.signup_request_id
+
+
+def is_legacy_delegate_credential_refusal(
+    msg_content: Any,
+    msg_meta: Any,
+    msg_header: Any,
+) -> bool:
+    """True only for the exact legacy agent-to-agent delegate refusal kept until step 7a.
+
+    Every gateway-originated or forged ``SecureCredentialCollectionResult`` on a legacy NATS
+    subject is refused; only a refusal emitted by ``refuse_credential_request_from_delegate``
+    (``requester_type=AGENT_REQUESTER``, non-empty non-gateway ``from_agent_id``,
+    ``status="credential_unavailable"``, ``error=DELEGATE_CREDENTIAL_REQUEST_REFUSAL``,
+    ``continue_task=True``) remains allowed on non-lead worker queues until step 7a.
+    """
+
+    status: Any
+    error: Any
+    continue_task: Any
+    if isinstance(msg_content, SecureCredentialCollectionResult):
+        status = msg_content.status
+        error = msg_content.error
+        continue_task = msg_content.continue_task
+    elif isinstance(msg_content, Mapping):
+        status = msg_content.get("status")
+        error = msg_content.get("error")
+        continue_task = msg_content.get("continue_task")
+    else:
+        return False
+
+    requester_type = (
+        msg_meta.get("requester_type")
+        if isinstance(msg_meta, Mapping)
+        else getattr(msg_meta, "requester_type", None)
+    )
+    from_agent_id = (
+        msg_header.get("from_agent_id")
+        if isinstance(msg_header, Mapping)
+        else getattr(msg_header, "from_agent_id", None)
+    )
+    return (
+        requester_type == RequesterType.AGENT_REQUESTER
+        and isinstance(from_agent_id, str)
+        and bool(from_agent_id.strip())
+        and from_agent_id != "gateway"
+        and status == "credential_unavailable"
+        and error == DELEGATE_CREDENTIAL_REQUEST_REFUSAL
+        and continue_task is True
+    )

@@ -19,6 +19,7 @@ from custom_agents.conversation_attachments import has_valid_blob_ref
 from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.access_v2 import AccessNoticeKind
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.credentials_v1 import DELEGATE_CREDENTIAL_REQUEST_REFUSAL
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
@@ -36,6 +37,7 @@ from installation_authority.expected_hosts import (
     write_expected_hosts,
 )
 from instance_upgrades.gateway_work import (
+    CURRENT_UPGRADE_STAGE,
     DeadLetterRoomInsufficientError,
     GatewayWorkUpgradeIssue,
     LEGACY_CHAT_FIELDS,
@@ -897,6 +899,32 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
         (1_000_000, f"{prefix}.lead.work", json.dumps({
             "msg_content": {"message_class": "AfterActionReport", "task_id": "t_aar_stranded"},
         }).encode()),
+        # 9-16. Step 6b: all 6 newly moved credential form / manual signup / tool setup classes.
+        (1_000_001, f"{prefix}.gateway.{TEAM}_gateway_response.response", json.dumps({
+            "msg_content": {"message_class": "SecureCredentialCollectionRequest", "credential_request_id": "cred_1", "parent_task_id": "t_1"},
+        }).encode()),
+        (1_000_002, f"{prefix}.gateway.{TEAM}_gateway_response.response", json.dumps({
+            "msg_content": {"message_class": "ToolSetupRequestV1", "setup_request_id": "ts_1", "parent_task_id": "t_1"},
+        }).encode()),
+        (1_000_003, f"{prefix}.gateway.{TEAM}_gateway_response.response", json.dumps({
+            "msg_content": {"message_class": "SignupAutomationRequest", "signup_request_id": "sr_1", "parent_task_id": "t_1"},
+        }).encode()),
+        (1_000_004, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_header": {"from_agent_id": "gateway"},
+            "msg_meta": {"requester_type": "user_req"},
+            "msg_content": {"message_class": "SecureCredentialCollectionResult", "credential_request_id": "cred_1", "status": "credential_stored", "parent_task_id": "t_1"},
+        }).encode()),
+        (1_000_005, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_header": {"from_agent_id": "worker_1"},
+            "msg_meta": {"requester_type": "agent_req"},
+            "msg_content": {"message_class": "SecureCredentialCollectionResult", "credential_request_id": "cred_forged", "status": "credential_stored", "parent_task_id": "t_1", "continue_task": True},
+        }).encode()),
+        (1_000_006, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_content": {"message_class": "ToolSetupResultV1", "setup_request_id": "ts_1", "status": "completed", "parent_task_id": "t_1"},
+        }).encode()),
+        (1_000_007, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_content": {"message_class": "SignupAutomationResult", "signup_request_id": "sr_1", "status": "signup_failed", "parent_task_id": "t_1"},
+        }).encode()),
     ]
 
     kept_payloads = [
@@ -904,18 +932,35 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
         (10, f"{prefix}.agent.lead_1.control", json.dumps({
             "msg_content": {"message_class": "TaskSteering", "steering_type": "proactive_guidance"},
         }).encode()),
-        # 11. Credential collection form on gateway response stays untouched (step 6b)
-        (11, f"{prefix}.gateway.{TEAM}_gateway_response.response", json.dumps({
-            "msg_content": {"message_class": "SecureCredentialCollectionRequest", "collection_id": "col_1"},
+        # 11. Agent-to-agent delegate SecureCredentialCollectionRequest stays untouched (step 7a)
+        (11, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_header": {"from_agent_id": "worker_1"},
+            "msg_meta": {"requester_type": "agent_req"},
+            "msg_content": {"message_class": "SecureCredentialCollectionRequest", "credential_request_id": "col_del_1", "parent_task_id": "t_sub_1"},
         }).encode()),
-        # 12. Tool setup request on gateway response stays untouched (step 6b)
-        (12, f"{prefix}.gateway.{TEAM}_gateway_response.response", json.dumps({
-            "msg_content": {"message_class": "ToolSetupRequestV1", "setup_request_id": "ts_1"},
+        # 12. Agent-to-agent delegate SignupAutomationRequest stays untouched (step 7a)
+        (12, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_header": {"from_agent_id": "worker_1"},
+            "msg_meta": {"requester_type": "agent_req"},
+            "msg_content": {"message_class": "SignupAutomationRequest", "signup_request_id": "sr_del_1", "parent_task_id": "t_sub_1"},
         }).encode()),
         # 13. Delegated worker task on type.<worker>.work stays untouched (step 7a)
         (13, f"{prefix}.type.researcher.work", json.dumps({
-            "msg_meta": {"requester_type": "agent_requester"},
+            "msg_meta": {"requester_type": "agent_req"},
             "msg_content": {"message_class": "Task", "task_id": "t_sub_1", "parent_task_id": "t_root_1", "task_type": "request"},
+        }).encode()),
+        # 14. Exact legacy agent-to-agent delegate credential refusal stays untouched until step 7a (C12)
+        (14, f"{prefix}.agent.worker_1.work", json.dumps({
+            "msg_header": {"from_agent_id": "lead_1"},
+            "msg_meta": {"requester_type": "agent_req"},
+            "msg_content": {
+                "message_class": "SecureCredentialCollectionResult",
+                "credential_request_id": "col_del_1",
+                "status": "credential_unavailable",
+                "error": DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
+                "continue_task": True,
+                "parent_task_id": "t_sub_1",
+            },
         }).encode()),
     ]
 
@@ -961,25 +1006,28 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
         subject_prefix=prefix,
         now=NOW,
     )
-    assert set_aside == 8
+    assert set_aside == 15
     assert deleted_consumers == 3
-    assert len(issues) == 8
+    assert len(issues) == 15
     assert roomy_js.consumers[work_stream] == {"other_worker_consumer"}
-    assert set(roomy_js.streams[work_stream]) == {10, 11, 12, 13}
-    assert [seq for _s, seq in roomy_js.deleted_seqs] == [1, 2, 3, 4, 5, 6, 7, 1_000_000]
+    assert set(roomy_js.streams[work_stream]) == {10, 11, 12, 13, 14}
+    assert [seq for _s, seq in roomy_js.deleted_seqs] == [
+        1, 2, 3, 4, 5, 6, 7, 1_000_000,
+        1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005, 1_000_006, 1_000_007,
+    ]
     # C68: O(existing_messages) RPCs via next=True despite the 1,000,000-sequence gap!
     assert roomy_js.get_msg_calls == len(moved_payloads) + len(kept_payloads)
 
-    # Check dlq.notice frames: 7 raw copies + 8 notices (oversized #7 has raw.stored=False).
+    # Check dlq.notice frames: 14 raw copies + 15 notices (oversized #7 has raw.stored=False).
     raw_pubs = [p for p in roomy_js.published if ".dlq.raw." in p[0]]
     notice_pubs = [p for p in roomy_js.published if ".dlq.notice." in p[0]]
-    assert len(raw_pubs) == 7
-    assert len(notice_pubs) == 8
+    assert len(raw_pubs) == 14
+    assert len(notice_pubs) == 15
     notices_by_seq = {
         json.loads(payload)["body"]["original"]["stream_sequence"]: json.loads(payload)["body"]
         for _subj, payload, _hdrs in notice_pubs
     }
-    for seq in (1, 2, 3, 4, 5, 6, 1_000_000):
+    for seq in (1, 2, 3, 4, 5, 6, 1_000_000, 1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005, 1_000_006, 1_000_007):
         assert notices_by_seq[seq]["reason"] == "upgrade_old_format"
         assert notices_by_seq[seq]["raw"]["stored"] is True
     assert notices_by_seq[7]["reason"] == "upgrade_old_format"
@@ -1540,6 +1588,191 @@ async def test_f4_f5_f6_f22_row_values_user_req_lead_consumers_and_automation_me
     assert MessageEnvelope.model_validate(remaining[0]).msg_content.task_id == "t_keep_1"
 
 
+def test_stage2_upgrade_from_step6a_instance_drains_forms_preserves_active_deferred_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    """Step 6b stage-2 upgrade (A5, C03): upgrades a stage-1 marker without re-running stage-1 DB
+    conversions, infers raw form/setup/signup classes accurately, preserves active deferred
+    SecureCredentialCollectionResult/ToolSetupResultV1/delegate rows, removes only retired
+    SignupAutomationResult, and becomes idempotent at stage 2."""
+
+    from instance_upgrades.gateway_work import _infer_legacy_message_class
+
+    # 1. _infer_legacy_message_class distinguishes all 6 classes without message_class using real fields.
+    inferred_cases = [
+        ({"credential_request_id": "cr1", "request_type": "request", "service_name": "GH"}, "SecureCredentialCollectionRequest"),
+        ({"credential_request_id": "cr1", "status": "credential_stored"}, "SecureCredentialCollectionResult"),
+        ({"credential_request_id": "cr1", "result_type": "response"}, "SecureCredentialCollectionResult"),
+        ({"signup_request_id": "sr1", "signup_url": "https://ex.test"}, "SignupAutomationRequest"),
+        ({"signup_request_id": "sr1", "status": "signup_failed"}, "SignupAutomationResult"),
+        ({"setup_request_id": "ts1", "tool_id": "cli:gh", "kind": "sign_in", "owner": "person"}, "ToolSetupRequestV1"),
+        ({"setup_request_id": "ts1", "status": "completed", "kind": "external_step"}, "ToolSetupResultV1"),
+    ]
+    for content, expected_cls in inferred_cases:
+        raw = json.dumps({"msg_content": content}).encode("utf-8")
+        assert _infer_legacy_message_class(raw) == expected_cls
+
+    # 2. Seed an already-upgraded step-6a instance (marker has team_id, NO "stage" key -> stage 1)
+    #    with active deferred form/setup results + delegate requests + one retired SignupAutomationResult.
+    config = _make_config(tmp_path / "stage1_to_2")
+    config.layout.gateway_work_upgrade_path.parent.mkdir(parents=True, exist_ok=True)
+    config.layout.gateway_work_upgrade_path.write_text(
+        json.dumps({"team_id": TEAM, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+        encoding="utf-8",
+    )
+    assert not gateway_work_upgrade_done(config)
+
+    mgr_path = Path(config.manager_storage_settings.sqlite_path or "")
+    mgr_path.parent.mkdir(parents=True, exist_ok=True)
+    with connect_sqlite(str(mgr_path), row_factory=sqlite3.Row) as conn:
+        conn.execute(
+            "CREATE TABLE agent_deferred_messages ("
+            "owner_agent_id TEXT PRIMARY KEY, team_id TEXT, messages_json TEXT, updated_at TEXT)"
+        )
+        # Seed a legacy-looking active_task_runtime row to prove stage-1 DB conversions are NOT re-run.
+        conn.execute(
+            "CREATE TABLE active_task_runtime ("
+            "owner_agent_id TEXT PRIMARY KEY, team_id TEXT, runtime_state_json TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO active_task_runtime(owner_agent_id, team_id, runtime_state_json) VALUES (?, ?, ?)",
+            ("lead_1", TEAM, json.dumps({"sentinel": "stage1_skipped"})),
+        )
+        deferred_items = [
+            {
+                "msg_header": {"message_id": "m_cred_res"},
+                "msg_content": {
+                    "message_class": "SecureCredentialCollectionResult",
+                    "credential_request_id": "cr_keep_1",
+                    "status": "credential_stored",
+                    "credential_key": "gh_tok",
+                    "service_name": "GitHub",
+                    "parent_task_id": "t_1",
+                },
+            },
+            {
+                "msg_header": {"message_id": "m_setup_res"},
+                "msg_content": {
+                    "message_class": "ToolSetupResultV1",
+                    "setup_request_id": "ts_keep_1",
+                    "status": "completed",
+                    "parent_task_id": "t_1",
+                    "tool_id": "http:gitea",
+                    "kind": "external_step",
+                    "owner": "person",
+                    "step_id": "create_token",
+                },
+            },
+            {
+                "msg_header": {"message_id": "m_del_cred_req", "from_agent_id": "worker_1"},
+                "msg_meta": {"requester_type": "agent_req"},
+                "msg_content": {
+                    "message_class": "SecureCredentialCollectionRequest",
+                    "credential_request_id": "cr_del_1",
+                    "service_name": "GitHub",
+                    "credential_key": "gh_tok",
+                    "purpose": "API",
+                },
+            },
+            {
+                "msg_header": {"message_id": "m_del_signup_req", "from_agent_id": "worker_1"},
+                "msg_meta": {"requester_type": "agent_req"},
+                "msg_content": {
+                    "message_class": "SignupAutomationRequest",
+                    "signup_request_id": "sr_del_1",
+                    "service_name": "Acme",
+                    "signup_url": "https://acme.example",
+                    "credential_key": "acme",
+                },
+            },
+            {
+                "msg_header": {"message_id": "m_retired_signup_res"},
+                "msg_content": {
+                    "message_class": "SignupAutomationResult",
+                    "signup_request_id": "sr_retired_1",
+                    "status": "signup_failed",
+                    "credential_key": "acme",
+                },
+            },
+        ]
+        conn.execute(
+            "INSERT INTO agent_deferred_messages(owner_agent_id, team_id, messages_json, updated_at) "
+            "VALUES (?, ?, ?, ?)",
+            ("lead_1", TEAM, json.dumps(deferred_items), NOW.isoformat()),
+        )
+        conn.commit()
+
+    nats_drain_calls = 0
+
+    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+        nonlocal nats_drain_calls
+        nats_drain_calls += 1
+        return (
+            1,
+            0,
+            [
+                GatewayWorkUpgradeIssue(
+                    category="queued_message_set_aside",
+                    table=f"{TEAM.upper()}_WORK",
+                    record_id="seq:42",
+                    reason="upgrade_old_format",
+                    detail="class=ToolSetupRequestV1, copy_id=0123456789abcdef",
+                )
+            ],
+        )
+
+    res = upgrade_gateway_work(config, drain_work_stream=_fake_drain, now=NOW)
+    assert res.already_done is False
+    assert nats_drain_calls == 1
+    assert res.counts.queued_messages_set_aside == 1
+    assert res.counts.deferred_messages_removed == 1
+    assert res.counts.chat_contexts_converted == 0
+    assert res.counts.expected_hosts_backfilled == 0
+    assert res.notice_stored is True
+    assert gateway_work_upgrade_done(config)
+    marker = json.loads(config.layout.gateway_work_upgrade_path.read_text(encoding="utf-8"))
+    assert marker["stage"] == CURRENT_UPGRADE_STAGE
+
+    with connect_sqlite(str(mgr_path), row_factory=sqlite3.Row) as conn:
+        kept = json.loads(
+            conn.execute(
+                "SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = ?",
+                ("lead_1",),
+            ).fetchone()[0]
+        )
+    # C03: all 4 active/delegate entries preserved; only retired SignupAutomationResult removed!
+    assert [item["msg_content"]["message_class"] for item in kept] == [
+        "SecureCredentialCollectionResult",
+        "ToolSetupResultV1",
+        "SecureCredentialCollectionRequest",
+        "SignupAutomationRequest",
+    ]
+
+    # Second run is a clean no-op at stage 2.
+    def _forbid_nats(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+        raise AssertionError("stage-2 marker must short-circuit before touching NATS")
+
+    res2 = upgrade_gateway_work(config, drain_work_stream=_forbid_nats, now=NOW)
+    assert res2.already_done is True
+
+    # Stage 1 -> stage 2 with nothing to set aside or prune emits NO Access Inbox notice.
+    clean_cfg = _make_config(tmp_path / "stage1_clean")
+    clean_cfg.layout.gateway_work_upgrade_path.parent.mkdir(parents=True, exist_ok=True)
+    clean_cfg.layout.gateway_work_upgrade_path.write_text(
+        json.dumps({"team_id": TEAM, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+        encoding="utf-8",
+    )
+    clean_res = upgrade_gateway_work(
+        clean_cfg,
+        drain_work_stream=lambda _c, _n: (0, 0, []),
+        now=NOW,
+    )
+    assert clean_res.already_done is False
+    assert clean_res.had_legacy_data is False
+    assert clean_res.notice_stored is False
+    assert gateway_work_upgrade_done(clean_cfg)
+
+
 @pytest.mark.postgres
 def test_f4_gateway_work_upgrade_and_protocol1_repositories_postgres(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1674,6 +1907,38 @@ def test_f4_gateway_work_upgrade_and_protocol1_repositories_postgres(
                                 "msg_content": {"message_class": "AutomationMessage", "automation_id": "a1"},
                             },
                             {
+                                "msg_header": {"message_id": "m_signup_res_pg"},
+                                "msg_content": {
+                                    "message_class": "SignupAutomationResult",
+                                    "signup_request_id": "sr_pg_1",
+                                    "status": "signup_failed",
+                                    "credential_key": "k_1",
+                                },
+                            },
+                            {
+                                "msg_header": {"message_id": "m_cred_res_pg"},
+                                "msg_content": {
+                                    "message_class": "SecureCredentialCollectionResult",
+                                    "credential_request_id": "cr_pg_1",
+                                    "status": "credential_stored",
+                                    "credential_key": "k_1",
+                                    "service_name": "GitHub",
+                                    "parent_task_id": "t_def_1",
+                                },
+                            },
+                            {
+                                "msg_header": {"message_id": "m_setup_res_pg"},
+                                "msg_content": {
+                                    "message_class": "ToolSetupResultV1",
+                                    "setup_request_id": "ts_pg_1",
+                                    "status": "completed",
+                                    "parent_task_id": "t_def_1",
+                                    "tool_id": "cli:github",
+                                    "kind": "sign_in",
+                                    "owner": "person",
+                                },
+                            },
+                            {
                                 "msg_header": {"message_id": "m_keep_pg"},
                                 "msg_meta": {"gateway_context": legacy_gw},
                                 "msg_content": {"message_class": "Task", "task_id": "t_def_1", "task_type": "request"},
@@ -1728,7 +1993,7 @@ def test_f4_gateway_work_upgrade_and_protocol1_repositories_postgres(
         assert result.already_done is False
         assert result.counts.chat_contexts_converted >= 6
         assert result.counts.attachments_converted >= 1
-        assert result.counts.deferred_messages_removed == 1
+        assert result.counts.deferred_messages_removed == 2
         assert result.counts.scheduled_targets_backfilled == 1
 
         with connect_postgres(dsn) as conn:
@@ -1753,8 +2018,14 @@ def test_f4_gateway_work_upgrade_and_protocol1_repositories_postgres(
             def_list = json.loads(
                 conn.execute("SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = %s", ("lead_pg",)).fetchone()[0]
             )
-            assert len(def_list) == 1
-            assert def_list[0]["msg_meta"]["gateway_context"]["delivery_ref"] == expected_sess_ref
+            # C03: AutomationMessage and SignupAutomationResult removed; SecureCredentialCollectionResult,
+            # ToolSetupResultV1, and Task stay intact!
+            assert [item["msg_content"]["message_class"] for item in def_list] == [
+                "SecureCredentialCollectionResult",
+                "ToolSetupResultV1",
+                "Task",
+            ]
+            assert def_list[2]["msg_meta"]["gateway_context"]["delivery_ref"] == expected_sess_ref
 
             sched_row = conn.execute(
                 "SELECT schedule_json, delivery_ref FROM scheduled_messages WHERE schedule_id = %s", ("sched_pg_1",)
@@ -1772,13 +2043,82 @@ def test_f4_gateway_work_upgrade_and_protocol1_repositories_postgres(
             )
             assert held_doc["gateway_context"]["delivery_ref"] == expected_sess_ref
 
-        # Second start is idempotent.
+        # Second start is idempotent (marker is at stage 2).
+        marker_doc = json.loads(config.layout.gateway_work_upgrade_path.read_text(encoding="utf-8"))
+        assert marker_doc["stage"] == CURRENT_UPGRADE_STAGE
         second = upgrade_gateway_work(config, check_nats=False, now=NOW + timedelta(minutes=1))
         assert second.already_done is True
 
+        # Stage-1 -> stage-2 upgrade on PostgreSQL: re-insert a retired SignupAutomationResult + active
+        # ToolSetupResultV1, downgrade marker to stage 1 (no "stage" key), and verify stage-2 pass prunes
+        # only SignupAutomationResult and advances marker to stage 2!
+        config.layout.gateway_work_upgrade_path.write_text(
+            json.dumps({"team_id": TEAM, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+            encoding="utf-8",
+        )
+        assert not gateway_work_upgrade_done(config)
+        with connect_postgres(dsn) as conn:
+            conn.execute(
+                "UPDATE agent_deferred_messages SET messages_json = %s WHERE owner_agent_id = %s",
+                (
+                    json.dumps(
+                        [
+                            {
+                                "msg_header": {"message_id": "m_stage2_signup"},
+                                "msg_content": {"signup_request_id": "sr_pg_2", "status": "signup_failed"},
+                            },
+                            {
+                                "msg_header": {"message_id": "m_stage2_setup"},
+                                "msg_content": {
+                                    "message_class": "ToolSetupResultV1",
+                                    "setup_request_id": "ts_pg_2",
+                                    "status": "completed",
+                                    "parent_task_id": "t_def_1",
+                                    "tool_id": "http:gitea",
+                                    "kind": "external_step",
+                                    "owner": "person",
+                                    "step_id": "create_token",
+                                },
+                            },
+                        ]
+                    ),
+                    "lead_pg",
+                ),
+            )
+            conn.commit()
+        stage2_pg = upgrade_gateway_work(config, check_nats=False, now=NOW + timedelta(minutes=2))
+        assert stage2_pg.already_done is False
+        assert stage2_pg.counts.deferred_messages_removed == 1
+        assert gateway_work_upgrade_done(config)
+        with connect_postgres(dsn) as conn:
+            def_stage2 = json.loads(
+                conn.execute("SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = %s", ("lead_pg",)).fetchone()[0]
+            )
+            assert [item["msg_content"]["message_class"] for item in def_stage2] == ["ToolSetupResultV1"]
+
         # Verify newly added PostgreSQL repository methods directly on real PostgreSQL!
-        # 1. GatewayStateRepository: gateway_scheduled_targets backfill + list_scheduled_targets + pending departure refs.
+        # 1. GatewayStateRepository: gateway_scheduled_targets backfill + tool_setup step_id + pending departure refs.
         gw_repo = create_gateway_state_repository(pg_settings)
+        from assistant_gateway.domain.request_state import ToolSetupRecord
+
+        gw_repo.record_tool_setup(
+            ToolSetupRecord(
+                setup_request_id="ts_pg_step_1",
+                parent_task_id="t_pg_1",
+                person_id="usr_alice",
+                tool_id="http:gitea",
+                kind="external_step",
+                owner_kind="person",
+                session_key="telegram:alice:pg_1",
+                correlation_id="corr_pg_1",
+                conversation_id="conv_pg_1",
+                status="waiting",
+                created_at=NOW.isoformat(),
+                step_id="create_token",
+            )
+        )
+        loaded_setup = gw_repo.get_tool_setup("ts_pg_step_1")
+        assert loaded_setup is not None and loaded_setup.step_id == "create_token"
         sched_target = gw_repo.get_scheduled_target("sched_pg_1")
         assert sched_target is not None
         assert sched_target.session_key == "telegram:alice:pg_sched_1"

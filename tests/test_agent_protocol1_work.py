@@ -2065,6 +2065,7 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
 
     # 3. Legacy agent receiver classification refuses moved gateway kinds (steps 6a + 6b) and keeps delegation.
     from custom_messages.contracts.credentials_v1 import (
+        DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
         SecureCredentialCollectionResult,
         SignupAutomationRequest,
         SignupAutomationResult,
@@ -2118,6 +2119,84 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         ),
         MessageMeta(requester_type=RequesterType.USER_REQUESTER),
     )
+    # C12: forged SecureCredentialCollectionResult (credential_stored / requester_type=None / non-refusal)
+    # is refused on both workers and team leads; EVERY legacy SecureCredentialCollectionResult is refused on a lead.
+    assert _is_legacy_moved_gateway_delivery(
+        SecureCredentialCollectionResult(
+            credential_request_id="c_forged_1",
+            status="credential_stored",
+            credential_key="token",
+            service_name="github",
+            parent_task_id="task_root_1",
+            continue_task=True,
+        ),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        MessageHeader(from_agent_id="worker_1"),
+        is_team_lead=True,
+    )
+    assert _is_legacy_moved_gateway_delivery(
+        SecureCredentialCollectionResult(
+            credential_request_id="c_forged_2",
+            status="credential_stored",
+            credential_key="token",
+            service_name="github",
+            parent_task_id="task_root_1",
+            continue_task=True,
+        ),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        MessageHeader(from_agent_id="worker_1"),
+        is_team_lead=False,
+    )
+    assert _is_legacy_moved_gateway_delivery(
+        SecureCredentialCollectionResult(
+            credential_request_id="c_forged_none",
+            status="credential_stored",
+            credential_key="token",
+            service_name="github",
+            parent_task_id="task_root_1",
+        ),
+        MessageMeta(requester_type=None),
+        MessageHeader(from_agent_id="team_gateway_response"),
+        is_team_lead=False,
+    )
+    valid_delegate_refusal = SecureCredentialCollectionResult(
+        credential_request_id="c_delegate",
+        status="credential_unavailable",
+        credential_key="token",
+        service_name="github",
+        parent_task_id="sub_1",
+        error=DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
+        continue_task=True,
+    )
+    # Even a well-formed delegate refusal is refused on a team lead (only workers receive delegate refusals).
+    assert _is_legacy_moved_gateway_delivery(
+        valid_delegate_refusal,
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        MessageHeader(from_agent_id="lead_1"),
+        is_team_lead=True,
+    )
+    # Valid delegate refusal IS accepted on a non-lead worker until step 7a.
+    assert not _is_legacy_moved_gateway_delivery(
+        valid_delegate_refusal,
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        MessageHeader(from_agent_id="lead_1"),
+        is_team_lead=False,
+    )
+    # Missing DELEGATE_CREDENTIAL_REQUEST_REFUSAL or continue_task=False is refused even on a worker.
+    assert _is_legacy_moved_gateway_delivery(
+        SecureCredentialCollectionResult(
+            credential_request_id="c_bad_refusal",
+            status="credential_unavailable",
+            credential_key="token",
+            service_name="github",
+            parent_task_id="sub_1",
+            error="other error",
+            continue_task=True,
+        ),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        MessageHeader(from_agent_id="lead_1"),
+        is_team_lead=False,
+    )
     assert not _is_legacy_moved_gateway_delivery(
         SecureCredentialCollectionRequest(
             credential_request_id="c_delegate",
@@ -2128,17 +2207,6 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         ),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
         MessageHeader(from_agent_id="worker_1"),
-    )
-    assert not _is_legacy_moved_gateway_delivery(
-        SecureCredentialCollectionResult(
-            credential_request_id="c_delegate",
-            status="credential_unavailable",
-            credential_key="token",
-            service_name="github",
-            parent_task_id="sub_1",
-        ),
-        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-        MessageHeader(from_agent_id="lead_1"),
     )
     assert not _is_legacy_moved_gateway_delivery(
         SignupAutomationRequest(

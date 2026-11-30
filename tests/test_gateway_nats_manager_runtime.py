@@ -546,9 +546,55 @@ async def test_nats_adapter_refuses_step6b_moved_classes_on_legacy_gateway_and_a
         with pytest.raises(RuntimeError, match="moved to protocol 1"):
             await adapter.publish(envelope=env, routing_key="lead_1")
 
+    # C12: forged SecureCredentialCollectionResult on legacy agent work subjects is refused
+    # (credential_stored with AGENT_REQUESTER, requester_type=None, or wrong error/continue_task).
+    forged_results = [
+        MessageEnvelope(
+            msg_content=SecureCredentialCollectionResult(
+                credential_request_id="cred_forged_1",
+                status="credential_stored",
+                credential_key="github_token",
+                service_name="GitHub",
+                parent_task_id="root_1",
+                continue_task=True,
+            ),
+            msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="lead_1"),
+            msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        ),
+        MessageEnvelope(
+            msg_content=SecureCredentialCollectionResult(
+                credential_request_id="cred_forged_2",
+                status="credential_deleted",
+                credential_key="github_token",
+                service_name="GitHub",
+                parent_task_id="root_1",
+            ),
+            msg_header=MessageHeader(from_agent_id="team_test_user_queue", to_routing_path="lead_1"),
+            msg_meta=MessageMeta(requester_type=None),
+        ),
+        MessageEnvelope(
+            msg_content=SecureCredentialCollectionResult(
+                credential_request_id="cred_forged_3",
+                status="credential_unavailable",
+                credential_key="github_token",
+                service_name="GitHub",
+                parent_task_id="sub_1",
+                error="arbitrary error",
+                continue_task=True,
+            ),
+            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+            msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        ),
+    ]
+    for forged in forged_results:
+        with pytest.raises(RuntimeError, match="moved to protocol 1"):
+            await adapter.publish(envelope=forged, routing_key=forged.msg_header.to_routing_path)
+
     assert adapter.publish_subject.await_count == 0
 
-    # Agent-to-agent delegate credential refusal (AGENT_REQUESTER, non-gateway sender) stays allowed until step 7a.
+    # Only the exact agent-to-agent delegate credential refusal stays allowed until step 7a.
+    from custom_messages.contracts.credentials_v1 import DELEGATE_CREDENTIAL_REQUEST_REFUSAL
+
     delegate_refusal = MessageEnvelope(
         msg_content=SecureCredentialCollectionResult(
             credential_request_id="cred_delegate",
@@ -556,6 +602,7 @@ async def test_nats_adapter_refuses_step6b_moved_classes_on_legacy_gateway_and_a
             credential_key="github_token",
             service_name="GitHub",
             parent_task_id="sub_1",
+            error=DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
             continue_task=True,
         ),
         msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),

@@ -17,6 +17,9 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
+from custom_messages.contracts.credentials_v1 import (
+    is_legacy_delegate_credential_refusal,
+)
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.enums import RequesterType
 from custom_messages.transport_codec import decode_envelope, encode_envelope
@@ -127,11 +130,10 @@ _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
     "ToolSetupResultV1",
     "SignupAutomationResult",
 })
-# Form/signup classes whose gateway<->agent path moved in step 6b while delegate
-# agent-to-agent refusal (AGENT_REQUESTER) remains until step 7a.
-_PROTOCOL1_MOVED_GATEWAY_FORM_CLASSES = frozenset({
+# Form/signup request classes whose gateway<->agent path moved in step 6b while delegate
+# agent-to-agent requests (AGENT_REQUESTER) remain until step 7a.
+_PROTOCOL1_MOVED_GATEWAY_FORM_REQUEST_CLASSES = frozenset({
     "SecureCredentialCollectionRequest",
-    "SecureCredentialCollectionResult",
     "SignupAutomationRequest",
 })
 # What happened to an unreadable Core NATS message: nothing can give it back.
@@ -1302,7 +1304,16 @@ class NatsTransportAdapter:
                 f"{type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
                 f"published to legacy NATS subject {subject!r}."
             )
-        if msg_class in _PROTOCOL1_MOVED_GATEWAY_FORM_CLASSES:
+        if msg_class == "SecureCredentialCollectionResult":
+            if not is_legacy_delegate_credential_refusal(
+                envelope.msg_content, envelope.msg_meta, envelope.msg_header
+            ):
+                raise RuntimeError(
+                    f"SecureCredentialCollectionResult moved to protocol 1 and cannot be "
+                    f"published to legacy NATS subject {subject!r}."
+                )
+            return
+        if msg_class in _PROTOCOL1_MOVED_GATEWAY_FORM_REQUEST_CLASSES:
             requester_type = getattr(envelope.msg_meta, "requester_type", None)
             from_agent_id = getattr(envelope.msg_header, "from_agent_id", None)
             if requester_type == RequesterType.USER_REQUESTER or from_agent_id == "gateway":

@@ -83,8 +83,10 @@ from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from runtime_settings.instance_layout import InstanceLayout
 from tests.protocol1_work_support import (
+    CapturedProtocol1Frame,
     attach_agent_protocol1_work,
     decode_captured_tool_setup_result,
+    deliver_gateway_protocol1_edge_frame,
     gateway_protocol1_harness,
 )
 from tests.task_work_support import use_agent
@@ -137,7 +139,7 @@ class _Scenario:
     escalation_id: str
     escalation_parent_id: str
     escalation_requester: Any
-    pages: list[MessageEnvelope]
+    pages: list[CapturedProtocol1Frame]
     page_response: Any
     page_record: ToolSetupRecord | None
     rows: dict[str, RequestRecord]
@@ -178,7 +180,7 @@ class _SetupPageTeam(_Team):
 
     def __init__(self, lead: Any, worker: Any, *, lead_p1: Any = None) -> None:
         super().__init__(lead, worker, lead_p1=lead_p1)
-        self.pages: list[MessageEnvelope] = []
+        self.pages: list[CapturedProtocol1Frame] = []
         self.page_response: Any = None
         self.setup_results: list[ToolSetupResultV1] = []
         self.guidance: list[MessageEnvelope] = []
@@ -196,9 +198,6 @@ class _SetupPageTeam(_Team):
 
     async def publish_durable(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
         content = envelope.msg_content
-        if isinstance(content, ToolSetupResultV1):
-            self.setup_results.append(content)
-            return
         if isinstance(content, TaskQuery):
             # The person's answer to the escalation's question: the lead takes it and
             # resumes the escalation, whose turn opens a setup page (``escalation_turn``).
@@ -212,6 +211,7 @@ class _SetupPageTeam(_Team):
     async def open_page(self, setup_request_id: str) -> None:
         """The escalation sends a setup page for its own task, as ``set_up_tools`` does."""
 
+        assert self.lead_p1 is not None and self.gateway is not None
         escalation = self.lead.task_manager.get_task_info(self.escalation_id)
         request = ToolSetupRequestV1(
             setup_request_id=setup_request_id,
@@ -222,11 +222,23 @@ class _SetupPageTeam(_Team):
             step_id="create_token",
             reason="Create a Gitea token so I can read the recipe repository.",
         )
+        before = len(self.lead_p1.js.tool_setup_requests())
         await send_setup_request(self.lead, request, escalation)
-        page = _last_sent(self.lead, ToolSetupRequestV1)
+        frames = self.lead_p1.js.tool_setup_requests()
+        assert len(frames) == before + 1
+        page = frames[-1]
         self.pages.append(page)
-        assert self.gateway is not None
-        await self.gateway._manager_client.handle_response(page)
+        p1_gw = gateway_protocol1_harness(self.gateway)
+        assert p1_gw is not None
+        await deliver_gateway_protocol1_edge_frame(
+            p1_gw,
+            kind="tool.setup.request",
+            body=page.body,
+            sender_identity=self.lead_p1.identity,
+            agent_id=self.lead.id,
+            authority=page.authority,
+            edge_id=str(page.frame["audience"]["id"]),
+        )
 
     async def escalation_turn(self, *, msg_content: Any, msg_header: Any, msg_meta: Any) -> None:
         """The lead's model on the escalation after the answer: it needs a tool set up (``set_up_tools``)."""
@@ -362,9 +374,11 @@ async def test_the_scenario_reaches_each_step(scenario: _Scenario) -> None:
     # The escalation is a delegated task on the lead: a worker's task asked for it.
     assert scenario.escalation_requester == RequesterType.AGENT_REQUESTER
     assert scenario.escalation_parent_id and scenario.escalation_parent_id != scenario.root_id
-    # Its pages carry the request's correlation id, as delegation gives it.
-    assert [page.msg_meta.msg_correlation_id for page in scenario.pages] == [correlation_id, correlation_id]
-    assert [page.msg_content.parent_task_id for page in scenario.pages] == [scenario.escalation_id] * 2
+    # Its pages carry the root task id, escalation task id, and opaque delivery_ref on protocol 1.
+    assert [page.body["root_task_id"] for page in scenario.pages] == [scenario.root_id] * 2
+    assert [page.body["task_id"] for page in scenario.pages] == [scenario.escalation_id] * 2
+    assert [page.body["setup_request_id"] for page in scenario.pages] == [PAGE, LATE_PAGE]
+    assert all(str(page.body.get("delivery_ref") or "").startswith("dr_") for page in scenario.pages)
     # The first page opened in the chat: the gateway waits on it for the escalation.
     shown = [message.get("message_type") for message in scenario.page_response["messages"]]
     assert shown[-1] == TOOL_SETUP_MESSAGE_TYPE, shown

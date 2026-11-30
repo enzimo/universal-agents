@@ -307,6 +307,7 @@ from custom_messages.contracts.credentials_v1 import (
     SignupAutomationResult,
     ToolSetupRequestV1,
     ToolSetupResultV1,
+    is_legacy_delegate_credential_refusal,
 )
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import (
@@ -391,6 +392,8 @@ def _is_legacy_moved_gateway_delivery(
     msg_content: Any,
     msg_meta: Any,
     msg_header: Any = None,
+    *,
+    is_team_lead: bool = False,
 ) -> bool:
     """True when a legacy NATS wrapper carries a gateway<->agent kind moved to protocol 1 (steps 6a + 6b)."""
 
@@ -414,11 +417,16 @@ def _is_legacy_moved_gateway_delivery(
         and requester_type == RequesterType.USER_REQUESTER
     ):
         return True
+    if isinstance(msg_content, SecureCredentialCollectionResult):
+        # TeamLead only accepts credential form results from the gateway via protocol 1;
+        # non-lead workers only accept the exact legacy delegate-refusal reply until step 7a (C12).
+        if is_team_lead:
+            return True
+        return not is_legacy_delegate_credential_refusal(msg_content, msg_meta, msg_header)
     if isinstance(
         msg_content,
         (
             SecureCredentialCollectionRequest,
-            SecureCredentialCollectionResult,
             SignupAutomationRequest,
         ),
     ) and (requester_type == RequesterType.USER_REQUESTER or from_agent_id == "gateway"):
@@ -5183,7 +5191,12 @@ class UniversalAgent(BaseModel):
             await delivery.ack()
             return
 
-        if _is_legacy_moved_gateway_delivery(msg_content, msg_meta, msg_header):
+        if _is_legacy_moved_gateway_delivery(
+            msg_content,
+            msg_meta,
+            msg_header,
+            is_team_lead=bool(self.is_team_lead),
+        ):
             self._logger.warning(
                 "Refused an obsolete gateway wrapper message on the legacy agent queue; "
                 "this message kind moved to protocol 1. "

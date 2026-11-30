@@ -80,6 +80,7 @@ from custom_agents.turn_failure_runtime import (
 )
 from custom_messages.contracts.credentials_v1 import (
     CREDENTIAL_DECLINED,
+    DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
     SecureCredentialCollectionRequest,
     SecureCredentialCollectionResult,
     SignupAutomationRequest,
@@ -105,15 +106,6 @@ from custom_messages.enums import (
 # its waiting task; it ends the task's outside-result wait
 # (``custom_agents.task_wait_reasons``).
 SECURE_CREDENTIAL_RESULT_EVENT = "secure_credential_result"
-
-# What a specialist that asked for a credential form or signup is told: only
-# TeamArchitect may ask the person (ADR-018), so it escalates instead.
-DELEGATE_CREDENTIAL_REQUEST_REFUSAL = (
-    "Only TeamArchitect may ask the person for credentials, sign-ins or accounts. "
-    "Use manager_escalation with escalation_type needs_user_input: name the service "
-    "and what the task needs it for. TeamArchitect sets it up with the person and "
-    "answers; then continue the task."
-)
 
 _CREDENTIAL_DELETION_FLOWS = {
     "credential_deletion",
