@@ -13,6 +13,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Protocol
 
+from assistant_gateway.adapter_host.channels import (
+    parse_registered_channel_names,
+    validate_hosted_adapter_channel_name,
+    validate_hosted_adapter_channel_names,
+)
 from assistant_gateway.adapter_host.domain import (
     AdapterHostHealthSnapshot,
     AdapterInboxRecord,
@@ -85,6 +90,9 @@ class AdapterPluginPolicy:
     plugin_api_version: str
     channel_names: frozenset[str]
     capabilities: frozenset[AdapterCapabilityV1]
+
+    def __post_init__(self) -> None:
+        validate_hosted_adapter_channel_names(self.channel_names)
 
 
 @dataclass(frozen=True)
@@ -224,6 +232,128 @@ class AdapterHostApplicationService:
             )
         return plugin
 
+    def _validate_plugin_channel(
+        self,
+        *,
+        plugin_id: str,
+        adapter_instance_id: str,
+        channel_name: str,
+        registration: AdapterRegistrationRecord | None,
+        require_registration: bool,
+        context: str,
+    ) -> AdapterPluginPolicy:
+        try:
+            validated_channel = validate_hosted_adapter_channel_name(channel_name)
+        except ValueError as exc:
+            LOGGER.warning(
+                "Hosted adapter channel rejected. event=adapter_host_channel_rejected "
+                "context=%s plugin_id=%s adapter_instance_id=%s channel_name=%s "
+                "reason=reserved_or_invalid",
+                context,
+                plugin_id,
+                adapter_instance_id,
+                channel_name,
+            )
+            raise AdapterHostServiceError(
+                "channel_not_allowed",
+                str(exc),
+                http_status=403,
+            ) from exc
+        plugin = self._plugin_policy(plugin_id)
+        if adapter_instance_id != plugin.adapter_instance_id:
+            raise AdapterHostServiceError(
+                "adapter_instance_not_allowed",
+                f"{context} targets an adapter instance absent from operator configuration",
+                http_status=403,
+            )
+        if validated_channel not in plugin.channel_names:
+            LOGGER.warning(
+                "Hosted adapter channel rejected by policy allowlist. "
+                "event=adapter_host_channel_rejected context=%s plugin_id=%s "
+                "adapter_instance_id=%s channel_name=%s reason=not_in_policy",
+                context,
+                plugin_id,
+                adapter_instance_id,
+                validated_channel,
+            )
+            raise AdapterHostServiceError(
+                "channel_not_allowed",
+                f"channel {validated_channel!r} is not in the operator-owned channel allowlist",
+                http_status=403,
+            )
+        if require_registration and registration is None:
+            raise AdapterHostServiceError(
+                "adapter_not_registered",
+                "adapter registration does not exist",
+                http_status=403,
+            )
+        if registration is not None:
+            registered_channels = self._registered_channels_or_fail(
+                registration,
+                context=context,
+                channel_name=validated_channel,
+            )
+            if validated_channel not in registered_channels:
+                LOGGER.warning(
+                    "Hosted adapter channel rejected by registered allowlist. "
+                    "event=adapter_host_channel_rejected context=%s plugin_id=%s "
+                    "adapter_instance_id=%s channel_name=%s reason=not_registered",
+                    context,
+                    plugin_id,
+                    adapter_instance_id,
+                    validated_channel,
+                )
+                raise AdapterHostServiceError(
+                    "channel_not_allowed",
+                    f"channel {validated_channel!r} is not registered for this adapter session",
+                    http_status=403,
+                )
+        return plugin
+
+    def _registered_channels_or_fail(
+        self,
+        registration: AdapterRegistrationRecord,
+        *,
+        context: str,
+        channel_name: str,
+    ) -> frozenset[str]:
+        try:
+            return parse_registered_channel_names(registration.channel_names_json)
+        except ValueError as exc:
+            LOGGER.error(
+                "Stored adapter registration has an invalid channel allowlist; failing closed. "
+                "event=adapter_host_channel_rejected context=%s plugin_id=%s "
+                "adapter_instance_id=%s channel_name=%s reason=corrupt_registration_channels",
+                context,
+                registration.plugin_id,
+                registration.adapter_instance_id,
+                channel_name,
+            )
+            raise AdapterHostServiceError(
+                "channel_not_allowed",
+                "stored adapter registration channel allowlist is invalid",
+                http_status=403,
+            ) from exc
+
+    def assert_channel_allowed_for_plugin(
+        self,
+        *,
+        plugin_id: str,
+        adapter_instance_id: str,
+        channel_name: str,
+    ) -> None:
+        """Defense-in-depth channel check used by the gateway request handler."""
+
+        registration = self._repository.get_registration(plugin_id, adapter_instance_id)
+        self._validate_plugin_channel(
+            plugin_id=plugin_id,
+            adapter_instance_id=adapter_instance_id,
+            channel_name=channel_name,
+            registration=registration,
+            require_registration=True,
+            context="handler",
+        )
+
     def _current_registration(
         self,
         *,
@@ -262,6 +392,41 @@ class AdapterHostApplicationService:
                 )
         return registration
 
+    @staticmethod
+    def _validate_registration_channels(
+        peer: AdapterHostAuthenticatedPeer,
+        request: AdapterRegistrationV1,
+        plugin: AdapterPluginPolicy,
+    ) -> None:
+        try:
+            requested_channels = validate_hosted_adapter_channel_names(
+                request.channel_names
+            )
+            policy_channels = validate_hosted_adapter_channel_names(
+                plugin.channel_names
+            )
+        except ValueError as exc:
+            LOGGER.warning(
+                "Hosted adapter registration claimed a reserved or invalid channel. "
+                "event=adapter_host_registration_channel_rejected host_id=%s "
+                "plugin_id=%s adapter_instance_id=%s channels=%s",
+                peer.host_id,
+                request.plugin_id,
+                request.adapter_instance_id,
+                list(request.channel_names),
+            )
+            raise AdapterHostServiceError(
+                "reserved_channel_not_allowed",
+                str(exc),
+                http_status=403,
+            ) from exc
+        if requested_channels != policy_channels:
+            raise AdapterHostServiceError(
+                "channel_claim_mismatch",
+                "adapter channel claims do not match the operator allowlist",
+                http_status=403,
+            )
+
     def register(
         self,
         peer: AdapterHostAuthenticatedPeer,
@@ -293,12 +458,7 @@ class AdapterHostApplicationService:
                 "adapter configuration does not match operator-owned gateway configuration",
                 http_status=403,
             )
-        if set(request.channel_names) != set(plugin.channel_names):
-            raise AdapterHostServiceError(
-                "channel_claim_mismatch",
-                "adapter channel claims do not match the operator allowlist",
-                http_status=403,
-            )
+        self._validate_registration_channels(peer, request, plugin)
         offered = frozenset(
             AdapterCapabilityV1(value) for value in request.capabilities
         )
@@ -488,6 +648,14 @@ class AdapterHostApplicationService:
             adapter_instance_id=message.adapter_instance_id,
             session_epoch=message.session_epoch,
         )
+        self._validate_plugin_channel(
+            plugin_id=message.plugin_id,
+            adapter_instance_id=message.adapter_instance_id,
+            channel_name=message.channel_name,
+            registration=registration,
+            require_registration=True,
+            context="request",
+        )
         capabilities = set(json.loads(registration.negotiated_capabilities_json))
         required_capability = (
             AdapterCapabilityV1.INBOUND_TEXT.value
@@ -581,14 +749,34 @@ class AdapterHostApplicationService:
             return
         try:
             decoded = decode_adapter_host_message_v1(json.loads(record.payload_json))
-            if isinstance(decoded, ChannelInboundMessageV1):
-                deliveries = await handler.handle_inbound(decoded)
-            elif isinstance(decoded, ChannelCommandV1):
-                deliveries = await handler.handle_command(decoded)
-            else:  # pragma: no cover - repository corruption guard
+            if not isinstance(decoded, (ChannelInboundMessageV1, ChannelCommandV1)):
                 raise TypeError(
                     f"Unsupported admitted adapter request {type(decoded).__name__}."
                 )
+            if (
+                decoded.plugin_id != record.plugin_id
+                or decoded.adapter_instance_id != record.adapter_instance_id
+            ):
+                raise AdapterHostServiceError(
+                    "adapter_instance_not_allowed",
+                    "admitted adapter payload does not match its inbox plugin or instance",
+                    http_status=403,
+                )
+            registration = self._repository.get_registration(
+                record.plugin_id, record.adapter_instance_id
+            )
+            self._validate_plugin_channel(
+                plugin_id=record.plugin_id,
+                adapter_instance_id=record.adapter_instance_id,
+                channel_name=decoded.channel_name,
+                registration=registration,
+                require_registration=True,
+                context="recovery",
+            )
+            if isinstance(decoded, ChannelInboundMessageV1):
+                deliveries = await handler.handle_inbound(decoded)
+            else:
+                deliveries = await handler.handle_command(decoded)
             for delivery in deliveries:
                 await self.enqueue_event(delivery)
             self._repository.complete_inbox(
@@ -600,6 +788,23 @@ class AdapterHostApplicationService:
             )
         except asyncio.CancelledError:
             raise
+        except AdapterHostServiceError as exc:
+            self._repository.complete_inbox(
+                record.request_id,
+                status="failed",
+                error_code=exc.error_code,
+                detail=exc.detail[:2_000],
+            )
+            LOGGER.warning(
+                "Adapter-host request refused during processing. "
+                "event=adapter_host_request_refused plugin_id=%s adapter_instance_id=%s "
+                "request_id=%s correlation_id=%s error_code=%s",
+                record.plugin_id,
+                record.adapter_instance_id,
+                record.request_id,
+                record.correlation_id,
+                exc.error_code,
+            )
         except Exception as exc:
             self._repository.complete_inbox(
                 record.request_id,
@@ -620,17 +825,18 @@ class AdapterHostApplicationService:
     async def enqueue_event(
         self, event: GatewayDeliveryEventV1 | GatewayRequestStateV1
     ) -> int:
-        plugin = self._plugin_policy(event.plugin_id)
-        if event.adapter_instance_id != plugin.adapter_instance_id:
-            raise AdapterHostServiceError(
-                "adapter_instance_not_allowed",
-                "delivery targets an adapter instance absent from operator configuration",
-                http_status=403,
-            )
-        limits = self._policy.limits
         registration = self._repository.get_registration(
             event.plugin_id, event.adapter_instance_id
         )
+        self._validate_plugin_channel(
+            plugin_id=event.plugin_id,
+            adapter_instance_id=event.adapter_instance_id,
+            channel_name=event.channel_name,
+            registration=registration,
+            require_registration=False,
+            context="delivery",
+        )
+        limits = self._policy.limits
         if registration is not None:
             limits = AdapterProtocolLimitsV1.model_validate_json(
                 registration.negotiated_limits_json

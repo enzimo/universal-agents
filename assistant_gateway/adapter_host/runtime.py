@@ -10,6 +10,10 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from assistant_gateway.adapter_host.channels import (
+    validate_hosted_adapter_channel_name,
+    validate_hosted_adapter_channel_names,
+)
 from assistant_gateway.adapter_host.client_state import (
     AdapterClientDeliveryRecord,
     AdapterClientRegistrationState,
@@ -94,6 +98,9 @@ class HostedAdapterSpec:
     handle_request_state: RequestStateHandler = _noop_request_state
     start: LifecycleHandler = _noop_lifecycle
     stop: LifecycleHandler = _noop_lifecycle
+
+    def __post_init__(self) -> None:
+        validate_hosted_adapter_channel_names(self.channel_names)
 
 
 @dataclass
@@ -549,6 +556,22 @@ class AdapterHostRuntime:
             raise AdapterHostTransportError(
                 "adapter_not_configured",
                 "adapter is not configured in this host",
+            )
+        try:
+            validated_channel = validate_hosted_adapter_channel_name(
+                message.channel_name
+            )
+        except ValueError as exc:
+            raise AdapterHostTransportError(
+                "channel_not_allowed",
+                str(exc),
+                retryable=False,
+            ) from exc
+        if validated_channel not in adapter.spec.channel_names:
+            raise AdapterHostTransportError(
+                "channel_not_allowed",
+                f"channel {validated_channel!r} is not configured for plugin {message.plugin_id!r}",
+                retryable=False,
             )
         self._ensure_local_registration_state(adapter)
         local = self._require_local_state(adapter)
