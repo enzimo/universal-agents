@@ -3171,11 +3171,16 @@ async def dispatch_gateway_protocol1_outbound(
     routing_key: Optional[str],
     for_administrators: bool = False,
 ) -> bool:
-    """Route gateway-bound ``Task`` responses, ``TaskQuery`` requests, and ``UserNotification`` over protocol 1.
+    """Route gateway-bound moved kinds (step 6a + 6b) over protocol 1.
 
-    Returns ``True`` when the frame was enqueued on ``agent._protocol1_work_bridge`` and
-    ``False`` when the message belongs to a non-moved agent-to-agent / step-6b/7/8 path.
-    Raises ``RuntimeError`` when a moved gateway kind has no attached protocol 1 bridge.
+    Handles ``Task`` responses, ``TaskQuery`` requests, ``UserNotification``,
+    ``SecureCredentialCollectionRequest`` / ``SignupAutomationRequest``
+    (``credential.form.request``), and ``ToolSetupRequestV1``
+    (``tool.setup.request``). Returns ``True`` when the frame was enqueued on
+    ``agent._protocol1_work_bridge`` and ``False`` when the message belongs to
+    a non-moved agent-to-agent / step-7/8 path. Raises ``RuntimeError`` when a
+    moved gateway kind has no attached protocol 1 bridge or lacks required
+    protocol 1 context.
     """
 
     content = envelope.msg_content
@@ -3194,8 +3199,23 @@ async def dispatch_gateway_protocol1_outbound(
         and gateway_target
     )
     is_gateway_notify = isinstance(content, UserNotification)
+    is_gateway_credential_form = (
+        isinstance(content, (SecureCredentialCollectionRequest, SignupAutomationRequest))
+        and content.request_type == MessageMetaType.REQUEST
+        and gateway_target
+    )
+    is_gateway_tool_setup = (
+        isinstance(content, ToolSetupRequestV1)
+        and content.request_type == MessageMetaType.REQUEST
+    )
 
-    if not (is_gateway_result or is_gateway_question or is_gateway_notify):
+    if not (
+        is_gateway_result
+        or is_gateway_question
+        or is_gateway_notify
+        or is_gateway_credential_form
+        or is_gateway_tool_setup
+    ):
         return False
 
     bridge = getattr(agent, "_protocol1_work_bridge", None)
@@ -3251,6 +3271,50 @@ async def dispatch_gateway_protocol1_outbound(
         )
         return True
 
+    if is_gateway_credential_form:
+        assert isinstance(content, (SecureCredentialCollectionRequest, SignupAutomationRequest))
+        if not delivery_ref:
+            raise RuntimeError(
+                f"Cannot send protocol 1 credential.form.request {content.get_id()} without a delivery_ref."
+            )
+        token = getattr(gw_ctx, "task_context", None)
+        authority = token.model_dump(mode="json", exclude_none=True) if isinstance(token, AuthorityTokenRecord) else None
+        if authority is None:
+            raise RuntimeError(
+                f"Cannot send protocol 1 credential.form.request {content.get_id()} without a root_task authority token."
+            )
+        schedule_run = getattr(gw_ctx, "schedule_run", None)
+        await bridge.send_credential_form_request(
+            request=content,
+            reply_edge=reply_edge,
+            delivery_ref=delivery_ref,
+            authority=authority,
+            task_id=content.parent_task_id,
+            schedule_run=schedule_run,
+        )
+        return True
+
+    if is_gateway_tool_setup:
+        assert isinstance(content, ToolSetupRequestV1)
+        if not delivery_ref:
+            raise RuntimeError(
+                f"Cannot send protocol 1 tool.setup.request {content.setup_request_id} without a delivery_ref."
+            )
+        token = getattr(gw_ctx, "task_context", None)
+        authority = token.model_dump(mode="json", exclude_none=True) if isinstance(token, AuthorityTokenRecord) else None
+        if authority is None:
+            raise RuntimeError(
+                f"Cannot send protocol 1 tool.setup.request {content.setup_request_id} without a root_task authority token."
+            )
+        await bridge.send_tool_setup_request(
+            request=content,
+            reply_edge=reply_edge,
+            delivery_ref=delivery_ref,
+            authority=authority,
+            task_id=content.parent_task_id,
+        )
+        return True
+
     assert isinstance(content, UserNotification)
     token = getattr(gw_ctx, "task_context", None)
     authority = token.model_dump(mode="json", exclude_none=True) if isinstance(token, AuthorityTokenRecord) else None
@@ -3294,22 +3358,7 @@ async def send_agent_outbound(
     send_message = getattr(team_comms, "send_message", None)
     if not callable(send_message):
         return None
-    legacy_route = routing_key
-    if isinstance(legacy_route, str) and legacy_route.startswith(_EDGE_ROUTE_PREFIX):
-        # Non-moved step 6b/7/8 gateway messages (e.g. credential handoff forms) emitted
-        # during a protocol 1 task still travel on the gateway's legacy response queue.
-        configured_route = _configured_gateway_response_route(agent)
-        if configured_route:
-            legacy_route = configured_route
-            if isinstance(message, MessageEnvelope) and getattr(message, "msg_header", None) is not None:
-                message = message.model_copy(
-                    update={
-                        "msg_header": message.msg_header.model_copy(
-                            update={"to_routing_path": configured_route}
-                        )
-                    }
-                )
-    kwargs: dict[str, Any] = {"message": message, "routing_key": legacy_route}
+    kwargs: dict[str, Any] = {"message": message, "routing_key": routing_key}
     if message_exchange is not None:
         kwargs["message_exchange"] = message_exchange
     if team_id is not None:

@@ -7,6 +7,14 @@ import pytest
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
 from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
+from custom_messages.contracts.credentials_v1 import (
+    SecureCredentialCollectionRequest,
+    SecureCredentialCollectionResult,
+    SignupAutomationRequest,
+    SignupAutomationResult,
+    ToolSetupRequestV1,
+    ToolSetupResultV1,
+)
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -260,6 +268,50 @@ async def test_a_durable_message_nats_already_held_is_logged(tmp_path, caplog) -
         Task(task_type=MessageMetaType.REQUEST, problem_statement="hello"),
         TaskQuery(task_id="task_1", query_type=MessageMetaType.REQUEST, question="which one?"),
         UserNotification(text="done"),
+        SecureCredentialCollectionRequest(
+            credential_request_id="cred_1",
+            service_name="GitHub",
+            credential_key="github_token",
+            purpose="Read repos",
+            parent_task_id="task_1",
+        ),
+        SecureCredentialCollectionResult(
+            credential_request_id="cred_1",
+            status="credential_stored",
+            credential_key="github_token",
+            service_name="GitHub",
+            parent_task_id="task_1",
+        ),
+        SignupAutomationRequest(
+            signup_request_id="signup_1",
+            service_name="GitHub",
+            signup_url="https://github.com/signup",
+            credential_key="github_token",
+            parent_task_id="task_1",
+        ),
+        SignupAutomationResult(
+            signup_request_id="signup_1",
+            status="signup_completed",
+            credential_key="github_token",
+            service_name="GitHub",
+            parent_task_id="task_1",
+        ),
+        ToolSetupRequestV1(
+            setup_request_id="setup_1",
+            parent_task_id="task_1",
+            tool_id="cli:github",
+            kind="sign_in",
+            owner="person",
+            reason="Sign in to GitHub",
+        ),
+        ToolSetupResultV1(
+            setup_request_id="setup_1",
+            status="completed",
+            parent_task_id="task_1",
+            tool_id="cli:github",
+            kind="sign_in",
+            owner="person",
+        ),
     ],
 )
 async def test_nats_manager_runtime_refuses_moved_protocol1_kinds(
@@ -267,7 +319,7 @@ async def test_nats_manager_runtime_refuses_moved_protocol1_kinds(
     payload,
     caplog,
 ) -> None:
-    """Moved step 6a kinds are refused unconditionally on both legacy publish and inbound delivery."""
+    """Moved step 6a and 6b kinds are refused unconditionally on both legacy publish and inbound delivery."""
     adapter = _CaptureNatsAdapter()
     runtime = NatsGatewayManagerRuntime.from_gateway_config(
         _config(tmp_path),
@@ -399,3 +451,115 @@ async def test_a_send_refused_while_reconnecting_reaches_the_gateway_as_its_own_
     with pytest.raises(RuntimeError, match="publish failed") as other:
         await runtime.publish_durable(_envelope(), routing_key="manager_1")
     assert not isinstance(other.value, GatewayMessageServerReconnecting)
+
+
+@pytest.mark.asyncio
+async def test_nats_adapter_refuses_step6b_moved_classes_on_legacy_gateway_and_agent_subjects() -> None:
+    """NatsTransportAdapter refuses all 6 moved classes on legacy gateway/agent paths while keeping delegate refusals."""
+
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from custom_messages.enums import RequesterType
+    from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
+    from custom_transport.subjects import NatsSubjectMapper
+
+    mapper = NatsSubjectMapper(team_id="team_test", subject_prefix="team_test", user_queue_name="team_test_user_queue")
+    adapter = NatsTransportAdapter(config=NatsTransportConfig(servers=["nats://127.0.0.1:4222"]), mapper=mapper)
+    adapter._nc = SimpleNamespace()
+    adapter.publish_subject = AsyncMock(return_value=None)  # type: ignore[method-assign]
+
+    moved_payloads = [
+        SecureCredentialCollectionRequest(
+            credential_request_id="cred_1",
+            service_name="GitHub",
+            credential_key="github_token",
+            purpose="Read repos",
+            parent_task_id="task_1",
+        ),
+        SecureCredentialCollectionResult(
+            credential_request_id="cred_1",
+            status="credential_stored",
+            credential_key="github_token",
+            service_name="GitHub",
+            parent_task_id="task_1",
+        ),
+        SignupAutomationRequest(
+            signup_request_id="signup_1",
+            service_name="GitHub",
+            signup_url="https://github.com/signup",
+            credential_key="github_token",
+            parent_task_id="task_1",
+        ),
+        SignupAutomationResult(
+            signup_request_id="signup_1",
+            status="signup_completed",
+            credential_key="github_token",
+            service_name="GitHub",
+            parent_task_id="task_1",
+        ),
+        ToolSetupRequestV1(
+            setup_request_id="setup_1",
+            parent_task_id="task_1",
+            tool_id="cli:github",
+            kind="sign_in",
+            owner="person",
+            reason="Sign in",
+        ),
+        ToolSetupResultV1(
+            setup_request_id="setup_1",
+            status="completed",
+            parent_task_id="task_1",
+            tool_id="cli:github",
+            kind="sign_in",
+            owner="person",
+        ),
+    ]
+
+    # All 6 refused on legacy gateway response subject.
+    for payload in moved_payloads:
+        env = MessageEnvelope(
+            msg_content=payload,
+            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="team_test_user_queue"),
+            msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        )
+        with pytest.raises(RuntimeError, match="moved to protocol 1"):
+            await adapter.publish(envelope=env, routing_key="team_test_user_queue")
+
+    # Always-gateway classes refused on legacy agent subject too, even with AGENT_REQUESTER.
+    for payload in moved_payloads[3:]:
+        env = MessageEnvelope(
+            msg_content=payload,
+            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+            msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        )
+        with pytest.raises(RuntimeError, match="moved to protocol 1"):
+            await adapter.publish(envelope=env, routing_key="worker_1")
+
+    # Gateway-originated form/signup results refused on legacy agent subject.
+    for payload in moved_payloads[:3]:
+        env = MessageEnvelope(
+            msg_content=payload,
+            msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead_1"),
+            msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        )
+        with pytest.raises(RuntimeError, match="moved to protocol 1"):
+            await adapter.publish(envelope=env, routing_key="lead_1")
+
+    assert adapter.publish_subject.await_count == 0
+
+    # Agent-to-agent delegate credential refusal (AGENT_REQUESTER, non-gateway sender) stays allowed until step 7a.
+    delegate_refusal = MessageEnvelope(
+        msg_content=SecureCredentialCollectionResult(
+            credential_request_id="cred_delegate",
+            status="credential_unavailable",
+            credential_key="github_token",
+            service_name="GitHub",
+            parent_task_id="sub_1",
+            continue_task=True,
+        ),
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    await adapter.publish(envelope=delegate_refusal, routing_key="worker_1")
+    assert adapter.publish_subject.await_count == 1

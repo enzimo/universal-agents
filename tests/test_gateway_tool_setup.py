@@ -2064,3 +2064,131 @@ async def test_pre_upgrade_finished_external_step_without_step_id_is_marked_unse
     stored = _setups(gateway).get_tool_setup("tool_setup_req_no_step_id")
     assert stored is not None and stored.result_state == "unsendable"
     assert "event=gateway_tool_setup_result_unsendable" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_unencodable_kept_setup_result_does_not_head_of_line_block_newer_results(
+    chat_setup_gateway, monkeypatch, caplog
+) -> None:
+    """C10: permanent payload/schema encoding errors skip the broken record instead of blocking newer kept results."""
+
+    from assistant_gateway.application import tool_setup as tool_setup_module
+
+    gateway, _broker, transport, _events = chat_setup_gateway
+    setups = gateway._credential_workflow.tool_setups
+    monkeypatch.setattr(tool_setup_module, "SECURE_RESULT_RETRY_MIN_SECONDS", 0.001)
+    monkeypatch.setattr(tool_setup_module, "SECURE_RESULT_RETRY_MAX_SECONDS", 0.002)
+
+    # Record 1 (older): valid ToolSetupResultV1 JSON on disk, but attempt=99 fails v1 schema (maximum: 3).
+    _waiting_record(
+        gateway,
+        "cli:github",
+        "sign_in",
+        "person",
+        setup_request_id="tool_setup_req_bad_schema",
+        created_at="2026-09-28T07:00:00+00:00",
+    )
+    bad_result = ToolSetupResultV1(
+        setup_request_id="tool_setup_req_bad_schema",
+        status="completed",
+        parent_task_id=TASK,
+        tool_id="cli:github",
+        kind="sign_in",
+        owner="person",
+        source="task_request",
+        attempt=99,
+        message="Invalid attempt count for protocol 1 schema.",
+    )
+    assert _setups(gateway).finish_tool_setup(
+        "tool_setup_req_bad_schema",
+        status="completed",
+        result_json=bad_result.model_dump_json(),
+    )
+
+    # Record 2 (newer): valid kept setup result behind it.
+    _waiting_record(
+        gateway,
+        "http:portainer",
+        "account_link",
+        "person",
+        setup_request_id="tool_setup_req_good_after_bad",
+        created_at="2026-09-28T08:00:00+00:00",
+    )
+    good_result = ToolSetupResultV1(
+        setup_request_id="tool_setup_req_good_after_bad",
+        status="completed",
+        parent_task_id=TASK,
+        tool_id="http:portainer",
+        kind="account_link",
+        owner="person",
+        source="task_request",
+        attempt=1,
+        message="Portainer account linked.",
+    )
+    assert _setups(gateway).finish_tool_setup(
+        "tool_setup_req_good_after_bad",
+        status="completed",
+        result_json=good_result.model_dump_json(),
+    )
+
+    with caplog.at_level("INFO"):
+        sending = await setups.resend_kept_results()
+        await _until(lambda: setups._retries.count == 0)
+
+    assert sending.sent == 1
+    assert sending.stopped is None
+    assert sending.failed is True
+    assert sending.result_failed is True
+    assert [result.setup_request_id for result, _queue, _msg_id in _setup_results(transport)] == [
+        "tool_setup_req_good_after_bad"
+    ]
+    assert _setups(gateway).get_tool_setup("tool_setup_req_good_after_bad").result_state == "sent"
+    assert _setups(gateway).get_tool_setup("tool_setup_req_bad_schema").result_state == "unsent"
+    assert "event=gateway_tool_setup_resend_failed" in caplog.text
+    assert "event=gateway_tool_setup_resend_gave_up" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_gateway_host_unavailable_returns_publish_failed_and_keeps_result(
+    chat_setup_gateway, monkeypatch, caplog
+) -> None:
+    """C10: transient GatewayHostUnavailable during direct publish returns PUBLISH_FAILED cleanly."""
+
+    from assistant_gateway.application.secure_results import SendOutcome
+    from assistant_gateway.message_host import GatewayHostUnavailable
+
+    gateway, _broker, transport, _events = chat_setup_gateway
+    setups = gateway._credential_workflow.tool_setups
+    bridge = gateway.protocol1_work_bridge
+
+    def _host_unavailable():
+        raise GatewayHostUnavailable("gateway host has not joined yet")
+
+    monkeypatch.setattr(bridge, "_identity_provider", _host_unavailable)
+    _waiting_record(gateway, "cli:github", "sign_in", "person", setup_request_id="tool_setup_req_host_down")
+    valid_result = ToolSetupResultV1(
+        setup_request_id="tool_setup_req_host_down",
+        status="completed",
+        parent_task_id=TASK,
+        tool_id="cli:github",
+        kind="sign_in",
+        owner="person",
+        source="task_request",
+        attempt=1,
+        message="GitHub signed in.",
+    )
+    assert _setups(gateway).finish_tool_setup(
+        "tool_setup_req_host_down",
+        status="completed",
+        result_json=valid_result.model_dump_json(),
+    )
+
+    with caplog.at_level("WARNING"):
+        sending = await setups._send_pass()
+
+    assert sending.sent == 0
+    assert sending.stopped is SendOutcome.PUBLISH_FAILED
+    assert sending.failed is False
+    assert _setup_results(transport) == []
+    assert _setups(gateway).get_tool_setup("tool_setup_req_host_down").result_state == "unsent"
+    assert "reason=host_unavailable" in caplog.text

@@ -765,3 +765,263 @@ async def test_handle_agent_outbox_expired_marshals_setup_run_onto_agent_runtime
     )
     assert observed_loops == {}
     assert "event=agent_protocol1_outbox_expired_setup_loop_stopped" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_c06_credential_form_result_duplicate_vs_terminal_ordering_and_unroutable_orphans(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """C06: duplicate detection precedes terminal/missing checks (including archived tasks), terminal tasks close via stored delivery_ref without resuming, and unroutable protocol 1 orphans skip cleanly."""
+
+    from unittest.mock import AsyncMock
+
+    from custom_agents import task_message_runtime
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+    from tests.broker_access_support import signed_task_token, use_broker_authority_verifier
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
+    use_broker_authority_verifier()
+    manager = TaskManager(db_path=str(tmp_path / "c06_manager.db"))
+    manager.set_owner_identity("lead_c06", "TeamArchitect", TEAM, "TeamArchitect")
+    resume_mock = AsyncMock()
+    monkeypatch.setattr(task_message_runtime, "resume_task_with_directive", resume_mock)
+
+    agent = SimpleNamespace(
+        id="lead_c06",
+        name="TeamArchitect",
+        named_agent_type="TeamArchitect",
+        team_id=TEAM,
+        is_team_lead=True,
+        task_manager=manager,
+        _conversation_store=None,
+        _conversation_compactor=None,
+        _conversation_artifact_offloader=None,
+        _conversation_summary_generator=None,
+        _agent_id_by_name={},
+        named_agent_type_queue_map={},
+        _logger=logging.getLogger("test.c06"),
+        team_comms=SimpleNamespace(send_message=AsyncMock()),
+        _extract_team_id_from_routing_value=lambda _r: TEAM,
+        _notify_context_after_turn=AsyncMock(),
+        _complete_task_and_schedule_aar_review=AsyncMock(
+            side_effect=lambda tid, ts: manager.complete_task(tid, ts)
+        ),
+    )
+    p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
+
+    p1_wire_header = MessageHeader(from_agent_id="gw_main", to_routing_path="lead_c06")
+    p1_wire_meta = MessageMeta(
+        from_agent_name="gw_main",
+        requester_type=RequesterType.USER_REQUESTER,
+        is_response_requested=False,
+        gateway_context=GatewayContext(delivery_mode="interactive"),
+    )
+
+    def _add_p1_task(task_id: str) -> None:
+        token = signed_task_token("user-1", team_id=TEAM)
+        meta = MessageMeta(
+            from_agent_name="user",
+            msg_correlation_id=f"corr_{task_id}",
+            conversation_id="conv_c06",
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(
+                delivery_ref=DELIVERY_REF,
+                delivery_mode="interactive",
+                canonical_user_id="user-1",
+                task_context=token,
+            ),
+        )
+        manager.add_task(
+            Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Store secret"),
+            MessageHeader(from_agent_id="gw_main", response_routing_key="edge:web"),
+            meta,
+            owner_person_id="user-1",
+        )
+
+    # 1. continue_task=True duplicate does not double-resume.
+    _add_p1_task("task_c06_active")
+    res_active = SecureCredentialCollectionResult(
+        credential_request_id="cred_req_active",
+        status="credential_stored",
+        credential_key="api_key",
+        service_name="Example",
+        parent_task_id="task_c06_active",
+        continue_task=True,
+    )
+    with caplog.at_level("INFO", logger="test.c06"):
+        await task_message_runtime._handle_secure_credential_collection_result(
+            agent, res_active, p1_wire_header, p1_wire_meta
+        )
+        await task_message_runtime._handle_secure_credential_collection_result(
+            agent, res_active, p1_wire_header, p1_wire_meta
+        )
+    assert resume_mock.await_count == 1
+    assert "event=secure_credential_result_duplicate_ignored" in caplog.text
+
+    # 2. continue_task=False completes & archives the task; a duplicate afterward hits archived history and emits NO spurious orphaned task.result.
+    caplog.clear()
+    _add_p1_task("task_c06_completed")
+    res_complete = SecureCredentialCollectionResult(
+        credential_request_id="cred_req_complete",
+        status="credential_stored",
+        credential_key="api_key",
+        service_name="Example",
+        parent_task_id="task_c06_completed",
+        continue_task=False,
+    )
+    with caplog.at_level("INFO", logger="test.c06"):
+        await task_message_runtime._handle_secure_credential_collection_result(
+            agent, res_complete, p1_wire_header, p1_wire_meta
+        )
+        assert manager.get_task_info("task_c06_completed") is None
+        results_before_dup = len(p1.js.task_results())
+        assert results_before_dup == 1
+        await task_message_runtime._handle_secure_credential_collection_result(
+            agent, res_complete, p1_wire_header, p1_wire_meta
+        )
+    assert len(p1.js.task_results()) == results_before_dup
+    assert "event=secure_credential_result_duplicate_ignored" in caplog.text
+
+    # 3. Non-duplicate late result for an already-terminal in-memory task closes via parent_task_info.header/meta without resuming.
+    caplog.clear()
+    _add_p1_task("task_c06_terminal")
+    manager.update_main_task_state("task_c06_terminal", ProgressState.CANCELLED, "2026-11-30T12:00:00+00:00")
+    res_late = SecureCredentialCollectionResult(
+        credential_request_id="cred_req_late",
+        status="credential_stored",
+        credential_key="api_key",
+        service_name="Example",
+        parent_task_id="task_c06_terminal",
+        continue_task=True,
+    )
+    with caplog.at_level("INFO", logger="test.c06"):
+        await task_message_runtime._handle_secure_credential_collection_result(
+            agent, res_late, p1_wire_header, p1_wire_meta
+        )
+        # Second delivery of that same late result is ignored as duplicate.
+        await task_message_runtime._handle_secure_credential_collection_result(
+            agent, res_late, p1_wire_header, p1_wire_meta
+        )
+    assert resume_mock.await_count == 1  # unchanged; never resumed terminal task
+    terminal_results = [f for f in p1.js.task_results() if f.body["task_id"] == "task_c06_terminal"]
+    assert len(terminal_results) == 1
+    assert terminal_results[0].body["delivery_ref"] == DELIVERY_REF
+    assert "event=secure_credential_result_terminal_task" in caplog.text
+    assert "event=secure_credential_result_duplicate_ignored" in caplog.text
+
+    # 4. Missing/pruned task with protocol 1 wire envelope (no delivery_ref / no reply route) skips cleanly without crashing.
+    caplog.clear()
+    res_orphan = SecureCredentialCollectionResult(
+        credential_request_id="cred_req_orphan",
+        status="credential_unavailable",
+        credential_key="api_key",
+        service_name="Example",
+        parent_task_id="task_never_existed",
+        continue_task=True,
+    )
+    with caplog.at_level("WARNING", logger="test.c06"):
+        await task_message_runtime._handle_secure_credential_collection_result(
+            agent, res_orphan, p1_wire_header, p1_wire_meta
+        )
+    assert "event=secure_credential_result_orphaned_unroutable" in caplog.text
+    agent.team_comms.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tool_setup_result_terminal_task_uses_stored_delivery_ref_and_missing_task_skips_cleanly(
+    tmp_path: Path, caplog
+) -> None:
+    """Protocol 1 tool.setup.result uses stored task header/meta for terminal tasks and skips unroutable orphans cleanly."""
+
+    from unittest.mock import AsyncMock
+
+    from custom_agents import tool_setup_runtime
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+    from tests.broker_access_support import signed_task_token, use_broker_authority_verifier
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
+    use_broker_authority_verifier()
+    manager = TaskManager(db_path=str(tmp_path / "setup_orphan.db"))
+    manager.set_owner_identity("lead_setup", "TeamArchitect", TEAM, "TeamArchitect")
+    agent = SimpleNamespace(
+        id="lead_setup",
+        name="TeamArchitect",
+        named_agent_type="TeamArchitect",
+        team_id=TEAM,
+        is_team_lead=True,
+        task_manager=manager,
+        _agent_id_by_name={},
+        named_agent_type_queue_map={},
+        _logger=logging.getLogger("test.setup_orphan"),
+        team_comms=SimpleNamespace(send_message=AsyncMock()),
+        _extract_team_id_from_routing_value=lambda _r: TEAM,
+    )
+    p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
+
+    p1_wire_header = MessageHeader(from_agent_id="gw_main", to_routing_path="lead_setup")
+    p1_wire_meta = MessageMeta(
+        from_agent_name="gw_main",
+        requester_type=RequesterType.USER_REQUESTER,
+        is_response_requested=False,
+        gateway_context=GatewayContext(delivery_mode="interactive"),
+    )
+
+    # Terminal in-memory task closes cleanly via stored edge:web + delivery_ref.
+    manager.add_task(
+        Task(task_id="task_setup_term", task_type=MessageMetaType.REQUEST, problem_statement="Link account"),
+        MessageHeader(from_agent_id="gw_main", response_routing_key="edge:web"),
+        MessageMeta(
+            from_agent_name="user",
+            msg_correlation_id="corr_term",
+            conversation_id="conv_term",
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(
+                delivery_ref=DELIVERY_REF,
+                delivery_mode="interactive",
+                canonical_user_id="user-1",
+                task_context=signed_task_token("user-1", team_id=TEAM),
+            ),
+        ),
+        owner_person_id="user-1",
+    )
+    manager.update_main_task_state("task_setup_term", ProgressState.CANCELLED, "2026-11-30T12:00:00+00:00")
+    await tool_setup_runtime.handle_tool_setup_result(
+        agent,
+        ToolSetupResultV1(
+            setup_request_id="setup_term_1",
+            status="completed",
+            parent_task_id="task_setup_term",
+            tool_id="cli:github",
+            kind="sign_in",
+            owner="person",
+        ),
+        p1_wire_header,
+        p1_wire_meta,
+    )
+    [frame] = p1.js.task_results()
+    assert frame.body["task_id"] == "task_setup_term"
+    assert frame.body["delivery_ref"] == DELIVERY_REF
+
+    # Missing task with no wire delivery_ref logs warning and returns cleanly without crashing.
+    with caplog.at_level("WARNING", logger="test.setup_orphan"):
+        await tool_setup_runtime.handle_tool_setup_result(
+            agent,
+            ToolSetupResultV1(
+                setup_request_id="setup_missing_1",
+                status="expired",
+                parent_task_id="task_does_not_exist",
+                tool_id="cli:github",
+                kind="sign_in",
+                owner="person",
+            ),
+            p1_wire_header,
+            p1_wire_meta,
+        )
+    assert "event=tool_setup_result_orphaned_unroutable" in caplog.text
+    agent.team_comms.send_message.assert_not_awaited()

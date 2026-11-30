@@ -614,6 +614,8 @@ def attach_agent_protocol1_work(
         identity_provider=lambda: resolved_identity,
         on_task_request=_noop_admit,
         on_task_answer=_noop_admit,
+        on_credential_form_result=_noop_admit,
+        on_tool_setup_result=_noop_admit,
         blob_store=blob_store,
         outgoing_attachment_loader=_load_outgoing_attachment,
         partitions=partitions,

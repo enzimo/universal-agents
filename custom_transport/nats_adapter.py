@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from pydantic import ValidationError
 
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.enums import RequesterType
 from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_transport.base import (
     ConsumerScope,
@@ -105,9 +106,34 @@ _CREDENTIAL_REFUSAL_MARKERS = (
 )
 # Consumer roles. A worker queue is shared by every worker of one type.
 NAMED_WORKER_CONSUMER_ROLE = "named_worker"
-# Legacy gateway<->agent message classes moved to protocol 1 in step 6a: never published
-# to legacy gateway response subjects (AGENTS.md section 1, A3).
-_PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES = frozenset({"Task", "TaskQuery", "UserNotification"})
+# Legacy gateway<->agent message classes moved to protocol 1 in steps 6a and 6b:
+# never published to legacy gateway response subjects (AGENTS.md section 1, A5).
+_PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES = frozenset({
+    "Task",
+    "TaskQuery",
+    "UserNotification",
+    "SecureCredentialCollectionRequest",
+    "SecureCredentialCollectionResult",
+    "SignupAutomationRequest",
+    "SignupAutomationResult",
+    "ToolSetupRequestV1",
+    "ToolSetupResultV1",
+})
+# Gateway-only classes that have no agent-to-agent legacy path at all: refused on
+# every non-operational legacy NATS subject (gateway or agent).
+_PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
+    "UserNotification",
+    "ToolSetupRequestV1",
+    "ToolSetupResultV1",
+    "SignupAutomationResult",
+})
+# Form/signup classes whose gateway<->agent path moved in step 6b while delegate
+# agent-to-agent refusal (AGENT_REQUESTER) remains until step 7a.
+_PROTOCOL1_MOVED_GATEWAY_FORM_CLASSES = frozenset({
+    "SecureCredentialCollectionRequest",
+    "SecureCredentialCollectionResult",
+    "SignupAutomationRequest",
+})
 # What happened to an unreadable Core NATS message: nothing can give it back.
 _DROPPED = "dropped"
 # Longest text taken from an unreadable message into a log line.
@@ -1251,20 +1277,39 @@ class NatsTransportAdapter:
             subject = self.mapper.operational_subject()
         else:
             subject = self.mapper.route_subject(routing_key, envelope=envelope)
+        if not opts.operational:
+            self._refuse_moved_legacy_publish(subject, envelope)
+        return await self.publish_subject(
+            subject=subject, envelope=envelope, options=opts
+        )
+
+    @staticmethod
+    def _refuse_moved_legacy_publish(subject: str, envelope: MessageEnvelope) -> None:
+        msg_class = getattr(envelope.msg_content, "message_class", None)
+        if not msg_class:
+            return
         if (
-            not opts.operational
-            and ".gateway." in subject
+            ".gateway." in subject
             and subject.endswith(".response")
-            and getattr(envelope.msg_content, "message_class", None)
-            in _PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES
+            and msg_class in _PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES
         ):
             raise RuntimeError(
                 f"{type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
                 f"published to legacy gateway response subject {subject!r}."
             )
-        return await self.publish_subject(
-            subject=subject, envelope=envelope, options=opts
-        )
+        if msg_class in _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES:
+            raise RuntimeError(
+                f"{type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
+                f"published to legacy NATS subject {subject!r}."
+            )
+        if msg_class in _PROTOCOL1_MOVED_GATEWAY_FORM_CLASSES:
+            requester_type = getattr(envelope.msg_meta, "requester_type", None)
+            from_agent_id = getattr(envelope.msg_header, "from_agent_id", None)
+            if requester_type == RequesterType.USER_REQUESTER or from_agent_id == "gateway":
+                raise RuntimeError(
+                    f"Gateway {type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
+                    f"published to legacy NATS subject {subject!r}."
+                )
 
     async def publish_subject(
         self,

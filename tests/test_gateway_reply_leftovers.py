@@ -30,7 +30,11 @@ from datetime import datetime, timezone
 
 import pytest
 
-from custom_agents.protocol1_work import build_person_notify_body, build_tool_setup_request_body
+from custom_agents.protocol1_work import (
+    build_person_notify_body,
+    build_task_result_body,
+    build_tool_setup_request_body,
+)
 from custom_messages.contracts.control_v1 import AgentStatus, SystemStatusMessage
 from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
 from custom_messages.contracts.delivery_v1 import UserNotification
@@ -154,6 +158,32 @@ async def _deliver_person_notify_p1(
         sender_identity=lead_identity,
         agent_id=lead_id,
         authority=resolved_authority,
+    )
+    return msg_id
+
+
+async def _deliver_task_result_p1(
+    gateway,
+    task: Task,
+    *,
+    session_key: str = SESSION,
+    request_id: str = CHAT_REQUEST,
+    conversation_id: str = "conversation_binding",
+) -> str:
+    p1, lead_id, lead_identity, resolved_authority = _protocol1_lead_and_authority(
+        gateway, task_id=task.task_id, request_id=request_id
+    )
+    body = build_task_result_body(
+        task=task,
+        delivery_ref=p1.delivery_refs.ref(session_key),
+        conversation_id=conversation_id,
+    )
+    msg_id, _status = await deliver_gateway_protocol1_edge_frame(
+        p1,
+        kind="task.result",
+        body=body,
+        sender_identity=lead_identity,
+        agent_id=lead_id,
     )
     return msg_id
 
@@ -447,6 +477,43 @@ async def test_a_notification_left_on_the_live_reply_reaches_the_chat(chat):
 
     await _until(lambda: bool(shown()), what="the notification is in the chat history")
     assert shown() == [notice_content.text]
+
+
+@pytest.mark.asyncio
+async def test_a_correlated_task_result_left_on_the_live_reply_reaches_the_chat(chat, caplog):
+    """C11: a protocol 1 task.result correlated to the live reply behind a setup page passes through reply_leftovers."""
+
+    gateway, _envelope, _create, _transport = chat
+    caplog.set_level(logging.INFO)
+    client = gateway._manager_client
+    owner = gateway.config.user.canonical_user_id
+    final_task = Task(
+        task_id=TASK,
+        task_type=MessageMetaType.RESPONSE,
+        answer="Setup finished and the comparison is ready.",
+    )
+
+    async with client.response_channel(CHAT_REQUEST, task_id=TASK):
+        await _deliver_setup_page_p1(gateway, "tool_setup_req_first", tool_id="cli:huggingface")
+        result_msg_id = await _deliver_task_result_p1(gateway, final_task)
+        response = await gateway._response_coordinator.await_terminal_response(
+            correlation_id=CHAT_REQUEST, session_key=SESSION, query_handler=None, response_task_id=TASK
+        )
+    assert response.transient_action is not None
+    assert response.transient_action.request_id == "tool_setup_req_first"
+
+    def answers() -> list[str]:
+        history = gateway.application.transcripts.list_messages(
+            owner_canonical_user_id=owner, session_key=SESSION, before_cursor=None, limit=20
+        )
+        return [message.content for message in history.messages if message.message_type == "task"]
+
+    await _until(lambda: bool(answers()), what="the correlated task.result leftover reaches chat history")
+    assert answers() == [final_task.answer]
+    assert (
+        f"event=gateway_reply_leftover_passed_on correlation_id={CHAT_REQUEST} task_id={TASK} "
+        f"message_id={result_msg_id} content_type=Task content_id={TASK} route=response"
+    ) in caplog.text
 
 
 # A3: a timed-out wait ---------------------------------------------------------------------

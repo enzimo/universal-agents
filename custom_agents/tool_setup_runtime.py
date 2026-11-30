@@ -25,6 +25,7 @@ from typing import Any
 
 from custom_agents.task_message_runtime import (
     _ORPHANED_CREDENTIAL_WORKFLOW_ERROR,
+    _can_publish_orphaned_task_response,
     _publish_task_response,
 )
 from custom_messages.contracts.credentials_v1 import (
@@ -89,17 +90,28 @@ async def handle_tool_setup_result(
             setup_result.kind,
             setup_result.status,
         )
-        await _publish_task_response(
-            self,
-            response_task=Task(
-                task_id=parent_task_id,
-                task_type=MessageMetaType.RESPONSE,
-                answer=orphaned_tool_setup_answer(setup_result),
-                errors=[setup_result.message or _ORPHANED_CREDENTIAL_WORKFLOW_ERROR],
-            ),
-            incoming_header=incoming_msg_header,
-            incoming_meta=incoming_msg_meta,
-        )
+        response_header = parent_task_info.header if parent_task_info is not None else incoming_msg_header
+        response_meta = parent_task_info.meta if parent_task_info is not None else incoming_msg_meta
+        if _can_publish_orphaned_task_response(self, response_header, response_meta):
+            await _publish_task_response(
+                self,
+                response_task=Task(
+                    task_id=parent_task_id,
+                    task_type=MessageMetaType.RESPONSE,
+                    answer=orphaned_tool_setup_answer(setup_result),
+                    errors=[setup_result.message or _ORPHANED_CREDENTIAL_WORKFLOW_ERROR],
+                ),
+                incoming_header=response_header,
+                incoming_meta=response_meta,
+            )
+        else:
+            self._logger.warning(
+                "[%s] Orphaned tool setup result %s for task %s has no delivery_ref or reply route; "
+                "skipping task.result. event=tool_setup_result_orphaned_unroutable",
+                self.id,
+                setup_result.setup_request_id,
+                parent_task_id,
+            )
         # After the answer: a failed answer is retried with the message, and
         # a later copy does not answer again.
         if applied.run is not None:

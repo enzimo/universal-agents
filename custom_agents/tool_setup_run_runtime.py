@@ -302,7 +302,6 @@ def _chat_envelope(agent: Any, content: Any, task_info: Any, *, key: str, correl
         instance_config_path=getattr(agent, "instance_config_path", None),
         team_id=agent.team_id,
         requester_type=getattr(meta, "requester_type", None),
-        preserve_reply_edge=isinstance(content, UserNotification),
     )
     if not route:
         raise RuntimeError("No route reaches the person's chat.")
@@ -368,8 +367,10 @@ async def _announce_workflow(agent: Any, run: ToolSetupRunV1) -> ToolSetupRunV1:
 async def send_setup_request(agent: Any, request: ToolSetupRequestV1, task_info: Any) -> None:
     """Send one setup page request to the gateway for the person's chat (module docstring)."""
 
+    from custom_agents.protocol1_work import send_agent_outbound
+
     envelope, route = _chat_envelope(agent, request, task_info, key=request.setup_request_id)
-    await agent.team_comms.send_message(message=envelope, routing_key=route)
+    await send_agent_outbound(agent, message=envelope, routing_key=route)
 
 
 def _page_reason(run: ToolSetupRunV1, piece: RunPieceV1, name: str) -> str:

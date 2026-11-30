@@ -32,8 +32,10 @@ from assistant_gateway.protocol1_work import (
 )
 from custom_agents.protocol1_work import (
     AgentProtocol1WorkBridge,
+    DecodedProtocol1CredentialFormResult,
     DecodedProtocol1TaskAnswer,
     DecodedProtocol1TaskRequest,
+    DecodedProtocol1ToolSetupResult,
     create_agent_protocol1_work_bridge,
 )
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
@@ -410,6 +412,14 @@ async def start_live_gateway_protocol1_work(
     gateway._clarification_core._protocol1_work = bridge
     gateway._deferred_delivery_application._protocol1_work = bridge
     gateway._thread_guidance._protocol1_work = bridge
+    credential_workflow = getattr(gateway, "_credential_workflow", None)
+    if credential_workflow is not None:
+        publisher = getattr(credential_workflow, "_publisher", None)
+        if publisher is not None:
+            publisher._protocol1_work = bridge
+        tool_setups = getattr(credential_workflow, "tool_setups", None)
+        if tool_setups is not None and getattr(tool_setups, "_publisher", None) is not None:
+            tool_setups._publisher._protocol1_work = bridge
 
     tr = contract_transport()
     cons = edge_consumer(tr, team_id, edge_id)
@@ -557,8 +567,12 @@ async def start_live_agent_protocol1_work(
                 notify()
         return status
 
-    async def _admit_answer(
-        decoded: DecodedProtocol1TaskAnswer,
+    async def _admit_deferred(
+        decoded: (
+            DecodedProtocol1TaskAnswer
+            | DecodedProtocol1CredentialFormResult
+            | DecodedProtocol1ToolSetupResult
+        ),
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
         status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
@@ -583,7 +597,9 @@ async def start_live_agent_protocol1_work(
         owner_scope=f"host:{team_id}:{identity.runtime}",
         identity_provider=lambda: identity,
         on_task_request=_admit_request,
-        on_task_answer=_admit_answer,
+        on_task_answer=_admit_deferred,
+        on_credential_form_result=_admit_deferred,
+        on_tool_setup_result=_admit_deferred,
         person_resolver=_person_resolver,
         blob_store=resolved_blobs,
         outgoing_attachment_loader=_load_outgoing_attachment,
@@ -741,6 +757,56 @@ async def publish_live_protocol1_task_answer(
         audience={"installation": TEST_INSTALLATION, "team": team_id, "target": "agent", "id": manager_id},
         team=team_id,
         authority=authority,
+        issued_at=utc_now(),
+    )
+    await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)
+
+
+async def publish_live_protocol1_tool_setup_result(
+    *,
+    js: Any,
+    team_id: str,
+    manager_id: str,
+    result: Any,
+) -> None:
+    """Publish a real signed protocol 1 ``tool.setup.result`` from the test gateway onto live JetStream."""
+
+    from assistant_gateway.protocol1_work import build_tool_setup_result_body
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+
+    identity = broker_gateway_identity(team_id)
+    body = build_tool_setup_result_body(result)
+    signed = sign_durable_frame(
+        identity=identity,
+        kind="tool.setup.result",
+        body=body,
+        audience={"installation": TEST_INSTALLATION, "team": team_id, "target": "agent", "id": manager_id},
+        team=team_id,
+        issued_at=utc_now(),
+    )
+    await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)
+
+
+async def publish_live_protocol1_credential_form_result(
+    *,
+    js: Any,
+    team_id: str,
+    manager_id: str,
+    result: Any,
+) -> None:
+    """Publish a real signed protocol 1 ``credential.form.result`` from the test gateway onto live JetStream."""
+
+    from assistant_gateway.protocol1_work import build_credential_form_result_body
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+
+    identity = broker_gateway_identity(team_id)
+    body = build_credential_form_result_body(result)
+    signed = sign_durable_frame(
+        identity=identity,
+        kind="credential.form.result",
+        body=body,
+        audience={"installation": TEST_INSTALLATION, "team": team_id, "target": "agent", "id": manager_id},
+        team=team_id,
         issued_at=utc_now(),
     )
     await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)

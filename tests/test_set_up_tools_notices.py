@@ -73,7 +73,9 @@ async def test_the_person_is_told_about_the_workflow_once_with_its_full_address(
         "I need 2 things before I can list the private repos you can access in GitHub:"
     )
     assert "Access to GitHub" in notice_frame.body["text"] and "Sign in to GitHub" in notice_frame.body["text"]
-    assert isinstance(sent(lead)[0], ToolSetupRequestV1)
+    assert len(sent_pages(lead)) == 1
+    assert isinstance(sent_pages(lead)[0], ToolSetupRequestV1)
+    assert sent(lead) == []
     # A later wake-up (another result) never repeats it.
     [request] = store(lead).list_requests(TEAM)
     await decide(lead, request.request_id, AccessReviewChoice.APPROVE)

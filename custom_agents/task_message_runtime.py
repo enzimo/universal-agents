@@ -580,6 +580,75 @@ async def refuse_credential_request_from_delegate(
     )
 
 
+def _can_publish_orphaned_task_response(
+    agent: Any,
+    incoming_header: MessageHeader,
+    incoming_meta: MessageMeta,
+) -> bool:
+    """True when an orphaned result carries enough route/delivery context to send a ``Task`` response.
+
+    Protocol 1 ``credential.form.result`` and ``tool.setup.result`` frames carry no
+    ``delivery_ref`` or reply route on the wire, so when their parent task is already
+    gone we log and return cleanly instead of crashing in protocol 1 outbound dispatch
+    or misrouting a reply to the gateway runtime id.
+    """
+
+    from custom_agents.protocol1_work import _is_gateway_outbound_route
+
+    reply_route = str(getattr(incoming_header, "response_routing_key", "") or "").strip()
+    sender_route = str(getattr(incoming_header, "from_agent_id", "") or "").strip()
+    requester_type = getattr(incoming_meta, "requester_type", None)
+    gw_ctx = getattr(incoming_meta, "gateway_context", None)
+    delivery_ref = str(getattr(gw_ctx, "delivery_ref", "") or "").strip()
+
+    if requester_type == RequesterType.USER_REQUESTER:
+        if not reply_route:
+            return False
+        if _is_gateway_outbound_route(agent, reply_route):
+            return bool(delivery_ref)
+        return True
+    if not reply_route and not sender_route:
+        return False
+    effective_route = reply_route or sender_route
+    if _is_gateway_outbound_route(agent, effective_route):
+        return bool(delivery_ref)
+    return True
+
+
+async def _credential_result_already_recorded(
+    agent: Any,
+    *,
+    parent_task_id: str,
+    credential_request_id: str,
+    parent_task_info: Any,
+) -> bool:
+    """True when ``SECURE_CREDENTIAL_RESULT_EVENT`` for ``credential_request_id`` is already in task history.
+
+    Checks both the active task's history and archived task history so a duplicate
+    delivery (for example from a gone-lead drain plus gateway resend) never
+    double-resumes an active task or emits a spurious orphaned response after a
+    ``continue_task=False`` form already completed and archived the parent task (C06).
+    """
+
+    if parent_task_info is not None:
+        entries = list(getattr(parent_task_info.task, "execution_history", None) or ())
+    else:
+        get_entries = getattr(agent.task_manager, "get_task_history_entries", None)
+        if not callable(get_entries):
+            return False
+        entries = list(
+            await agent.task_manager.operations_runtime.run(
+                partial(get_entries, parent_task_id, limit=None)
+            )
+            or ()
+        )
+    return any(
+        (entry.details or {}).get("event") == SECURE_CREDENTIAL_RESULT_EVENT
+        and (entry.details or {}).get("credential_request_id") == credential_request_id
+        for entry in entries
+    )
+
+
 async def _handle_secure_credential_collection_result(
     self,
     credential_result: SecureCredentialCollectionResult,
@@ -603,6 +672,14 @@ async def _handle_secure_credential_collection_result(
             self.id,
             credential_result.credential_request_id,
         )
+        if not _can_publish_orphaned_task_response(self, incoming_msg_header, incoming_msg_meta):
+            self._logger.warning(
+                "[%s] Orphaned secure credential result %s has no delivery_ref or reply route; "
+                "skipping task.result. event=secure_credential_result_orphaned_unroutable",
+                self.id,
+                credential_result.credential_request_id,
+            )
+            return
         answer, errors = _orphaned_credential_collection_response(credential_result)
         await _publish_task_response(
             self,
@@ -620,6 +697,21 @@ async def _handle_secure_credential_collection_result(
     parent_task_info = await self.task_manager.operations_runtime.run(
         self.task_manager.get_task_info, parent_task_id
     )
+    if await _credential_result_already_recorded(
+        self,
+        parent_task_id=parent_task_id,
+        credential_request_id=credential_result.credential_request_id,
+        parent_task_info=parent_task_info,
+    ):
+        self._logger.info(
+            "[%s] Ignoring duplicate secure credential result %s for parent_task_id=%s "
+            "(already recorded in task history). event=secure_credential_result_duplicate_ignored",
+            self.id,
+            credential_result.credential_request_id,
+            parent_task_id,
+        )
+        return
+
     if not parent_task_info:
         self._logger.error(
             "[%s] Parent task %s for secure credential result %s was not active. "
@@ -628,6 +720,16 @@ async def _handle_secure_credential_collection_result(
             parent_task_id,
             credential_result.credential_request_id,
         )
+        if not _can_publish_orphaned_task_response(self, incoming_msg_header, incoming_msg_meta):
+            self._logger.warning(
+                "[%s] Orphaned secure credential result %s for missing parent_task_id=%s has no "
+                "delivery_ref or reply route; skipping task.result. "
+                "event=secure_credential_result_orphaned_unroutable",
+                self.id,
+                credential_result.credential_request_id,
+                parent_task_id,
+            )
+            return
         answer, errors = _orphaned_credential_collection_response(credential_result)
         await _publish_task_response(
             self,
@@ -640,6 +742,61 @@ async def _handle_secure_credential_collection_result(
             incoming_header=incoming_msg_header,
             incoming_meta=incoming_msg_meta,
         )
+        return
+
+    is_terminal = getattr(self.task_manager, "is_terminal_state", None)
+    if callable(is_terminal) and await self.task_manager.operations_runtime.run(
+        is_terminal, parent_task_info.state
+    ):
+        self._logger.warning(
+            "[%s] Parent task %s for secure credential result %s is already in terminal state %s; "
+            "closing without resuming the task. event=secure_credential_result_terminal_task",
+            self.id,
+            parent_task_id,
+            credential_result.credential_request_id,
+            parent_task_info.state,
+        )
+        now_ts = datetime.now(timezone.utc).isoformat()
+        await self.task_manager.operations_runtime.run(
+            self.task_manager.append_history_entry,
+            parent_task_id,
+            f"Secure credential result for {credential_result.credential_key}: {credential_result.status}.",
+            source=TaskHistorySource.SYSTEM,
+            entry_type=TaskHistoryType.QUERY_EVENT,
+            importance=TaskHistoryImportance.HIGH,
+            timestamp=now_ts,
+            related_task_id=credential_result.credential_request_id,
+            details={
+                "event": SECURE_CREDENTIAL_RESULT_EVENT,
+                "credential_request_id": credential_result.credential_request_id,
+                "credential_key": credential_result.credential_key,
+                "status": credential_result.status,
+                "metadata": credential_result.metadata,
+                "broker_session_id": credential_result.broker_session_id,
+                "error": credential_result.error,
+            },
+        )
+        if _can_publish_orphaned_task_response(self, parent_task_info.header, parent_task_info.meta):
+            answer, errors = _orphaned_credential_collection_response(credential_result)
+            await _publish_task_response(
+                self,
+                response_task=Task(
+                    task_id=parent_task_id,
+                    task_type=MessageMetaType.RESPONSE,
+                    answer=answer,
+                    errors=errors,
+                ),
+                incoming_header=parent_task_info.header,
+                incoming_meta=parent_task_info.meta,
+            )
+        else:
+            self._logger.warning(
+                "[%s] Terminal parent task %s for secure credential result %s has no delivery_ref "
+                "or reply route; skipping task.result. event=secure_credential_result_orphaned_unroutable",
+                self.id,
+                parent_task_id,
+                credential_result.credential_request_id,
+            )
         return
 
     now_ts = datetime.now(timezone.utc).isoformat()

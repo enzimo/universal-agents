@@ -8,6 +8,14 @@ from typing import TYPE_CHECKING, Any
 
 from assistant_gateway.application.ports import GatewayManagerEnvelopeHandler, GatewayMessageServerReconnecting
 from assistant_gateway.config import GatewayInstanceConfig
+from custom_messages.contracts.credentials_v1 import (
+    SecureCredentialCollectionRequest,
+    SecureCredentialCollectionResult,
+    SignupAutomationRequest,
+    SignupAutomationResult,
+    ToolSetupRequestV1,
+    ToolSetupResultV1,
+)
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import Task, TaskQuery
@@ -34,10 +42,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Gateway<->agent work kinds moved to protocol 1 in step 6a. The legacy gateway_response
-# consumer stays alive strictly for step 6b forms/setup and step 7/8 steering/control, and
-# must never send or accept moved kinds on the old wrapper (AGENTS.md section 1, A3).
-_PROTOCOL1_MOVED_GATEWAY_KINDS = (Task, TaskQuery, UserNotification)
+# Gateway<->agent work kinds moved to protocol 1 in steps 6a and 6b. The legacy
+# gateway_response consumer stays alive strictly for step 7/8 steering/control, and
+# must never send or accept moved kinds on the old wrapper (AGENTS.md section 1, A5).
+_PROTOCOL1_MOVED_GATEWAY_KINDS = (
+    Task,
+    TaskQuery,
+    UserNotification,
+    SecureCredentialCollectionRequest,
+    SecureCredentialCollectionResult,
+    SignupAutomationRequest,
+    SignupAutomationResult,
+    ToolSetupRequestV1,
+    ToolSetupResultV1,
+)
 
 # How long the response receiver waits before it offers again a message whose
 # handling failed. A message left on a closed reply wait is retried on the same

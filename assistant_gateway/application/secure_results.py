@@ -53,6 +53,8 @@ from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionResult,
     ToolSetupResultV1,
 )
+from custom_messages.wire.frame import body_model
+from custom_transport.protocol1.durable_outbox import DurableOutboxError
 
 # The page ended; the chat request waits for the resumed task's reply.
 REQUEST_STATUS_WAITING_FOR_CREDENTIAL_RESULT = "waiting_for_credential_result"
@@ -150,6 +152,10 @@ class SecureResultPublisher:
                 f"Gateway protocol 1 work bridge is required to send {request_kind} "
                 f"(result_id={result.get_id()})."
             )
+        # Validate payload encoding and wire schema before updating the request record so
+        # permanent encoding/schema errors propagate (never converted to PUBLISH_FAILED and
+        # never head-of-line blocking newer kept setup results).
+        self._validate_result_payload(result)
         self._request_service.record(
             correlation_id=correlation_id,
             session_key=session.session_key,
@@ -176,7 +182,9 @@ class SecureResultPublisher:
                         correlation_id=correlation_id,
                     )
                 )
-        except Exception as error:  # noqa: BLE001 - the caller keeps the result and sends it again
+        except (ValueError, TypeError, DurableOutboxError):
+            raise
+        except Exception as error:  # noqa: BLE001 - transient publish failure; the caller keeps the result and sends it again
             self._log_not_sent(
                 SendOutcome.PUBLISH_FAILED, result, session, correlation_id, request_kind,
                 manager_id=manager_id, error=error,
@@ -195,6 +203,24 @@ class SecureResultPublisher:
             )
             return SendOutcome.PUBLISH_FAILED
         return SendOutcome.SENT
+
+    @staticmethod
+    def _validate_result_payload(
+        result: SecureCredentialCollectionResult | ToolSetupResultV1,
+    ) -> None:
+        from assistant_gateway.protocol1_work import (
+            build_credential_form_result_body,
+            build_tool_setup_result_body,
+        )
+
+        if isinstance(result, SecureCredentialCollectionResult):
+            body = build_credential_form_result_body(result)
+            model, _shape = body_model("credential.form.result")
+            model.validate_python(body)
+        else:
+            body = build_tool_setup_result_body(result)
+            model, _shape = body_model("tool.setup.result")
+            model.validate_python(body)
 
     def _log_not_sent(
         self,

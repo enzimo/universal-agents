@@ -1806,7 +1806,28 @@ class GatewayProtocol1WorkBridge:
         target_lead = str(manager_id or "").strip()
         if not target_lead:
             raise ValueError(f"Sending protocol 1 {kind} requires a non-empty manager_id")
-        identity = self._identity_provider()
+        try:
+            identity = self._identity_provider()
+        except GatewayHostUnavailable as exc:
+            self._logger.warning(
+                "Skipped protocol 1 %s direct publish because the gateway host identity is unavailable. "
+                "event=gateway_protocol1_kept_result_publish_failed team=%s kind=%s result_id=%s task_id=%s "
+                "lead_id=%s reason=host_unavailable error=%s",
+                kind,
+                self.team_id,
+                kind,
+                result_id,
+                task_id,
+                target_lead,
+                exc,
+            )
+            return GatewayDirectPublishResult(
+                published=False,
+                message_id="",
+                idempotency_key="",
+                subject="",
+                reason="host_unavailable",
+            )
         audience = {
             "installation": identity.installation,
             "team": self.team_id,

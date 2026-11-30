@@ -100,14 +100,23 @@ def broker_states(monkeypatch: pytest.MonkeyPatch, states: dict[str, dict[str, A
 
 
 def sent_pages(agent: Any) -> list[ToolSetupRequestV1]:
-    """Every setup page request sent to the gateway, in order."""
+    """Every setup page request sent to the gateway on protocol 1, in order."""
 
-    pages = []
-    for call in agent.team_comms.send_message.await_args_list:
-        message = call.kwargs["message"]
-        assert call.kwargs["routing_key"] == GATEWAY_ROUTE
-        if isinstance(message.msg_content, ToolSetupRequestV1):
-            pages.append(message.msg_content)
+    pages: list[ToolSetupRequestV1] = []
+    for captured in agent._p1_harness.js.tool_setup_requests():
+        body = captured.body
+        setup = body["setup"]
+        pages.append(
+            ToolSetupRequestV1(
+                setup_request_id=body["setup_request_id"],
+                parent_task_id=body["task_id"],
+                tool_id=body["tool_id"],
+                kind=setup["type"],
+                owner=setup["owner"],
+                step_id=setup.get("step_id"),
+                reason=body["reason"],
+            )
+        )
     return pages
 
 
