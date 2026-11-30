@@ -1105,17 +1105,6 @@ class SecureToolBrokerService:
             return web.json_response(
                 await asyncio.to_thread(tool_setup_status, validated.params, context, self._access_gate)
             )
-        if (
-            validated.provider == "credential_catalog"
-            and validated.action == "signup.manual_fallback_session"
-        ):
-            request_payload = dict(validated.params.get("request") or validated.params)
-            return self._create_credential_collection_session_response(
-                request=request,
-                request_payload=request_payload,
-                tool_context=context,
-                session_status="manual_signup_required",
-            )
         result = await asyncio.to_thread(
             execute_validated_action, validated, context, access_gate=self._access_gate
         )
@@ -1677,9 +1666,8 @@ class SecureToolBrokerService:
     ) -> web.Response:
         payload = await self._read_json_payload(request)
         request_payload = dict(payload.get("request") or payload)
-        context_payload = (
-            payload.get("context") if isinstance(payload.get("context"), dict) else {}
-        )
+        raw_context = payload.get("context")
+        context_payload: dict[str, Any] = raw_context if isinstance(raw_context, dict) else {}
         tool_context = ToolContext(
             agent_id=str(context_payload.get("agent_id") or "") or None,
             task_id=str(context_payload.get("task_id") or "") or None,
@@ -1693,6 +1681,16 @@ class SecureToolBrokerService:
         if not tool_context.canonical_user_id or tool_context.principal_type != "user":
             raise web.HTTPForbidden(
                 text="A trusted registered user context is required."
+            )
+        person_roles = tuple(
+            str(role) for role in context_payload.get("person_roles") or () if str(role).strip()
+        )
+        owner_scope_kind = (
+            str(request_payload.get("owner_scope_kind") or "user").strip().lower()
+        )
+        if owner_scope_kind == "team" and not is_administrator(person_roles):
+            raise web.HTTPForbidden(
+                text="Only administrators can open team credential collection sessions."
             )
         return self._create_credential_collection_session_response(
             request=request,

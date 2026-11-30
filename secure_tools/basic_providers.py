@@ -337,10 +337,6 @@ class CredentialCatalogProvider(DeclaredProvider):
             "signup.execute_approved",
             "Run or classify a user-approved signup attempt; manual boundaries return manual_signup_required.",
         ),
-        "signup.manual_fallback_session": ActionSpec(
-            "signup.manual_fallback_session",
-            "Create a secure broker web form session for user-completed signup credential submission.",
-        ),
     }
     action_aliases = {
         "credential_collect": "credential.collect",
@@ -364,8 +360,6 @@ class CredentialCatalogProvider(DeclaredProvider):
         "render_template_request": "template.render_request",
         "signup_prepare": "signup.prepare",
         "signup_execute_approved": "signup.execute_approved",
-        "manual_fallback_session": "signup.manual_fallback_session",
-        "signup_manual_fallback_session": "signup.manual_fallback_session",
     }
 
 

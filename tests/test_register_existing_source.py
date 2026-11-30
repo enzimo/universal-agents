@@ -420,6 +420,7 @@ def _store_bitwarden_backed_entry(
 _USERNAME_FIELD = {"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "orig-user"}
 
 
+@pytest.mark.parametrize("owner_provenance", ["person", "agent"])
 @pytest.mark.parametrize(
     "fields",
     [
@@ -469,12 +470,22 @@ _USERNAME_FIELD = {"name": "username", "kind": "username", "visibility": "metada
 )
 def test_g2_refuses_layout_or_secret_source_change_over_existing_key(
     monkeypatch: pytest.MonkeyPatch,
+    owner_provenance: str,
     fields: list[dict[str, Any]],
 ) -> None:
-    """Over an existing key only non-secret details may change; the stored row stays byte-identical."""
+    """Person-approved keys refuse agent changes; agent-registered keys refuse layout or secret-source changes."""
 
     store = CredentialCatalogStore(resolve_catalog_db_path())
-    row_before = _store_bitwarden_backed_entry(store, "service_api_key")
+    approval = (
+        {
+            "status": "registered_by_agent",
+            "recorded_by": "agent",
+            "source": "existing_source_registration",
+        }
+        if owner_provenance == "agent"
+        else None
+    )
+    row_before = _store_bitwarden_backed_entry(store, "service_api_key", approval=approval)
     fake_bw = _FakePasswordManagerSource(
         "bitwarden",
         {("bw-attacker", None, "password"): "attacker-secret", ("bw-orig", None, "password"): "orig-secret"},
@@ -484,7 +495,11 @@ def test_g2_refuses_layout_or_secret_source_change_over_existing_key(
 
     assert result.status == "error"
     assert result.content.get("error_code") == "credential_replacement_form_only"
-    assert fake_bw.calls == [], "the layout refusal happens before any password-manager lookup"
+    if owner_provenance == "agent":
+        assert "person-approved" not in (result.error or "").lower()
+    else:
+        assert "person-approved" in (result.error or "").lower()
+    assert fake_bw.calls == [], "the refusal happens before any password-manager lookup"
     assert _raw_catalog_row(store, TEST_SCOPE, "service_api_key") == row_before
     resolved = resolve_secret_field("service_api_key", "token", scope=TEST_SCOPE)
     assert not isinstance(resolved, ToolResult)

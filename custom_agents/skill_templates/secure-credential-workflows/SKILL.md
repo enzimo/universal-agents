@@ -717,8 +717,7 @@ raw credential in any field.
   `template.list`, `template.get`, `template.render_request`,
   `credential.bind_for_openshell`,
   `credential.release_openshell_binding`, `credential.api_request`,
-  `signup.prepare`, `signup.execute_approved`, and
-  `signup.manual_fallback_session`.
+  `signup.prepare`, and `signup.execute_approved`.
   - Common collection templates include `generic_username_password`,
     `generic_signup_username_password`, `generic_api_token`,
     `generic_oauth_client_secret`, `generic_service_account_file`,

@@ -950,3 +950,202 @@ def test_c04_delete_hook_edge_cases_malformed_expiry_failure_and_concurrent_reli
     state = ToolSetupStates(access_store).get(TEST_TEAM, USER_ID, "http:stripe")
     assert state is not None and state.how == HOW_TEAM_LINK
 
+
+def test_f4_post_revocation_setup_state_error_does_not_abort_credential_deletion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F4: once revoke_link commits, a best-effort setup-state error must log and let deletion complete."""
+
+    from secure_tool_broker.janitor import revoke_credential_links_before_delete
+
+    secrets, _writes = _fake_sealbox(monkeypatch)
+    stripe = _stripe_tool()
+    access_store, gate = _make_gate(tmp_path, stripe)
+
+    saved = collect_credential(
+        {
+            "credential_key": "setup_err_key",
+            "display_name": "Setup Err Key",
+            "purpose": "test",
+            "store_target": "sealbox",
+            "fields": [{"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
+        },
+        {"api_token": "delete-me-despite-setup-err"},
+        scope=OWNER_SCOPE,
+        allow_expiry_change=True,
+        allow_drop_stored_records=True,
+        now=BASE_NOW,
+    )
+    assert saved.status == "success", saved.error
+    rec_key = (
+        load_catalog(scope=OWNER_SCOPE).credentials["setup_err_key"].fields["api_token"].resolution_order[0].item_id
+    )
+    assert rec_key and rec_key in secrets
+    access_store.create_link(
+        AccountLinkV1(
+            link_id="link-setup-err",
+            team_id=TEST_TEAM,
+            tool_id="http:stripe",
+            owner_kind=LinkOwnerKind.PERSON,
+            owner_id=USER_ID,
+            purpose=LinkPurpose.ACCOUNT,
+            credential_key="setup_err_key",
+            injections=stripe.credential_injections,
+            created_by=SubjectRefV1(kind=SubjectKind.USER, id=USER_ID),
+            created_at_utc=BASE_NOW,
+        )
+    )
+
+    # Inject a failure in post-revocation fallback lookup after revoke_link commits.
+    monkeypatch.setattr(
+        gate,
+        "resolve_account_link",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("transient setup-state lookup error")),
+    )
+    deleted = delete_credential(
+        {"credential_key": "setup_err_key"},
+        scope=OWNER_SCOPE,
+        before_delete_credential=lambda s, k, c: revoke_credential_links_before_delete(
+            gate, s, k, c, actor_person_id=USER_ID, now=BASE_NOW
+        ),
+    )
+    assert deleted.status == "success", deleted.error
+    assert "setup_err_key" not in load_catalog(scope=OWNER_SCOPE).credentials
+    assert rec_key not in secrets
+    revoked_link = access_store.get_link("link-setup-err")
+    assert revoked_link is not None and revoked_link.status is AccountLinkStatus.REVOKED
+
+
+def test_f6_metadata_only_collect_call2_failure_never_flags_partial_store_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F6: skip_secret_store_write=True Call 2 refusal/failure must not run Sealbox rollback or set partial_store_write."""
+
+    from secure_tool_broker.credential_expiry import CREDENTIAL_LINKS_CHECK_UNAVAILABLE
+
+    secrets, _writes = _fake_sealbox(monkeypatch)
+    _access_store, gate = _make_gate(tmp_path, _stripe_tool())
+    agent_ctx = _agent_tool_context()
+
+    # Seed an agent-created Sealbox-backed key (eligible for metadata-only update).
+    created = execute_credential_catalog_action(
+        ValidatedAction(
+            provider="credential_catalog",
+            action="credential.collect",
+            params={
+                "request": {
+                    "credential_key": "f6_agent_key",
+                    "display_name": "Agent Key",
+                    "purpose": "test",
+                    "store_target": "sealbox",
+                    "fields": [
+                        {
+                            "name": "username",
+                            "kind": "username",
+                            "visibility": "metadata_visible",
+                            "value_source": "agent_supplied_metadata",
+                            "value": "bot-v1",
+                        },
+                        {
+                            "name": "password",
+                            "kind": "password",
+                            "visibility": "secret",
+                            "value_source": "store_generated_secret",
+                        },
+                    ],
+                }
+            },
+        ),
+        agent_ctx,
+        access_gate=gate,
+    )
+    assert created.status == "success", created.error
+    rec_key = (
+        load_catalog(scope=OWNER_SCOPE).credentials["f6_agent_key"].fields["password"].resolution_order[0].item_id
+    )
+    assert rec_key and rec_key in secrets
+    secret_before = secrets[rec_key]
+
+    # 1. Call 2 post_write_conflict via transient links-store failure during locked check.
+    calls = {"count": 0}
+    real_active = credential_catalog.active_links_for_credential
+
+    def fail_on_second_call(*args: Any, **kwargs: Any) -> Any:
+        calls["count"] += 1
+        if calls["count"] >= 2:
+            raise RuntimeError("transient links db error in Call 2")
+        return real_active(*args, **kwargs)
+
+    monkeypatch.setattr(credential_catalog, "active_links_for_credential", fail_on_second_call)
+    conflict_res = execute_credential_catalog_action(
+        ValidatedAction(
+            provider="credential_catalog",
+            action="credential.collect",
+            params={
+                "request": {
+                    "credential_key": "f6_agent_key",
+                    "display_name": "Agent Key Updated",
+                    "purpose": "metadata only",
+                    "store_target": "sealbox",
+                    "fields": [
+                        {
+                            "name": "username",
+                            "kind": "username",
+                            "visibility": "metadata_visible",
+                            "value_source": "agent_supplied_metadata",
+                            "value": "bot-v2",
+                        },
+                    ],
+                }
+            },
+        ),
+        agent_ctx,
+        access_gate=gate,
+    )
+    monkeypatch.setattr(credential_catalog, "active_links_for_credential", real_active)
+    assert conflict_res.status == "error"
+    assert conflict_res.content.get("error_code") == CREDENTIAL_LINKS_CHECK_UNAVAILABLE
+    assert "partial_store_write" not in conflict_res.content
+    assert secrets[rec_key] == secret_before
+
+    # 2. Call 2 save_error when _save_catalog_credential raises during metadata-only update.
+    real_save = credential_catalog._save_catalog_credential
+    monkeypatch.setattr(
+        credential_catalog,
+        "_save_catalog_credential",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("sqlite busy")),
+    )
+    save_err_res = execute_credential_catalog_action(
+        ValidatedAction(
+            provider="credential_catalog",
+            action="credential.collect",
+            params={
+                "request": {
+                    "credential_key": "f6_agent_key",
+                    "display_name": "Agent Key Updated",
+                    "purpose": "metadata only",
+                    "store_target": "sealbox",
+                    "fields": [
+                        {
+                            "name": "username",
+                            "kind": "username",
+                            "visibility": "metadata_visible",
+                            "value_source": "agent_supplied_metadata",
+                            "value": "bot-v3",
+                        },
+                    ],
+                }
+            },
+        ),
+        agent_ctx,
+        access_gate=gate,
+    )
+    monkeypatch.setattr(credential_catalog, "_save_catalog_credential", real_save)
+    assert save_err_res.status == "error"
+    assert "partial_store_write" not in save_err_res.content
+    assert "after writing to sealbox" not in (save_err_res.error or "").lower()
+    assert secrets[rec_key] == secret_before
+
+

@@ -1357,12 +1357,12 @@ def _rollback_new_sealbox_writes(
 ) -> bool:
     """Delete brand-new Sealbox records written by a failed save; return True if any written record remains."""
 
-    if written_credential is not None:
-        written_targets = _sealbox_delete_targets_for_credential(written_credential)
-    elif written_refs:
+    if written_refs is not None:
         written_targets = _sealbox_delete_targets(
             [ref for ref in written_refs if normalize_credential_source_name(ref.source) == "sealbox"]
         )
+    elif written_credential is not None:
+        written_targets = _sealbox_delete_targets_for_credential(written_credential)
     else:
         written_targets = []
     if not written_targets:
@@ -2994,7 +2994,7 @@ def collect_credential(
                     save_error = exc
                 if post_write_conflict is not None or save_error is not None:
                     partial_write = False
-                    if write_source == "sealbox":
+                    if write_source == "sealbox" and not skip_secret_store_write:
                         rollback_catalog = latest_catalog_for_rollback or catalog_snapshot
                         partial_write = _rollback_new_sealbox_writes(
                             credential,
@@ -3015,9 +3015,14 @@ def collect_credential(
                     error_content: dict[str, Any] = {"credential_key": credential_key}
                     if partial_write:
                         error_content["partial_store_write"] = True
+                    save_error_message = (
+                        f"Credential catalog save failed: {save_error}"
+                        if skip_secret_store_write
+                        else f"Credential catalog save failed after writing to {write_source}: {save_error}"
+                    )
                     return ToolResult(
                         status="error",
-                        error=f"Credential catalog save failed after writing to {write_source}: {save_error}",
+                        error=save_error_message,
                         content=error_content,
                     )
         assert credential is not None
@@ -5655,7 +5660,8 @@ def execute_credential_catalog_action(
         if action.action == "signup.manual_fallback_session":
             return ToolResult(
                 status="error",
-                error="signup.manual_fallback_session is available through the broker HTTP session API, not secure_cli.",
+                error="Agents cannot create broker credential collection sessions directly; request the secure form through the gateway.",
+                content={"error_code": "signup_manual_fallback_session_refused"},
             )
         if action.action == "credential.capture_file":
             return ToolResult(

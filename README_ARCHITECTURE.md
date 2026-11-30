@@ -4467,11 +4467,13 @@ or clear one, and non-Sealbox write sources refuse an expiry
   service is shared). There is deliberately no janitor job that auto-revokes
   links with no catalog row: during a team transfer, links are imported before
   credentials arrive in a later batch, so auto-revoking missing-row links would
-  destroy valid links before their credentials arrive. Deleting an
-  already-expired credential by hand through `delete_credential` runs the same
-  `revoke_expired_credential_links_before_delete` hook before removing the
-  Sealbox records and catalog row so hand deletion never leaves active links
-  dangling without an expiry notice.
+  destroy valid links before their credentials arrive. Deleting any credential
+  by hand through `delete_credential` runs the
+  `revoke_credential_links_before_delete` hook before removing the Sealbox
+  records and catalog row (revoking active links for all deleted credentials,
+  and delegating already-expired credentials to
+  `revoke_links_for_expired_credential` with one expiry notice) so hand deletion
+  never leaves active links dangling.
 - **Team transfer of temporary and expired credentials.** `broker_credentials/3`
   carries `expires_at` on active `catalog_entry` records (import applies the
   remaining TTL to Sealbox and refuses or retries if dropped-record deletion

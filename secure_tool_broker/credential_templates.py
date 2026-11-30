@@ -247,6 +247,33 @@ class LoadedCredentialTemplate:
     path: Path
 
 
+def is_missing_template_path_error(exc: safe_open.UnsafePath) -> bool:
+    """Return True only when an UnsafePath error indicates a missing file or missing root directory."""
+
+    return exc.reason == safe_open.REASON_NOT_FOUND or (
+        exc.reason == safe_open.REASON_ROOT_UNAVAILABLE
+        and isinstance(exc.__cause__, FileNotFoundError)
+    )
+
+
+def _parse_template_registry_yaml(
+    content: str,
+    *,
+    source_label: str,
+) -> CredentialTemplateRegistry:
+    try:
+        raw = yaml.safe_load(content) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid credential template YAML in {source_label}: {exc}") from exc
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Credential template file must contain a YAML mapping: {source_label}")
+    registry = CredentialTemplateRegistry.model_validate(raw)
+    for template_id, template in registry.templates.items():
+        _template_id(template_id)
+        _reject_secret_values(template)
+    return registry
+
+
 def _load_template_file_safe(
     root: Path,
     parts: tuple[str, ...],
@@ -257,27 +284,85 @@ def _load_template_file_safe(
     try:
         raw_bytes = safe_open.read_bytes(root, parts)
     except safe_open.UnsafePath as exc:
-        if not required and exc.reason in {
-            safe_open.REASON_NOT_FOUND,
-            safe_open.REASON_ROOT_UNAVAILABLE,
-        }:
+        if not required and is_missing_template_path_error(exc):
             return CredentialTemplateRegistry()
         if required and exc.reason == safe_open.REASON_NOT_FOUND:
             raise FileNotFoundError(f"Credential template file does not exist: {path}") from exc
         raise
-    raw = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
-    if not isinstance(raw, Mapping):
-        raise ValueError(f"Credential template file must contain a YAML mapping: {path}")
-    registry = CredentialTemplateRegistry.model_validate(raw)
-    for template_id, template in registry.templates.items():
-        _template_id(template_id)
-        _reject_secret_values(template)
-    return registry
+    return _parse_template_registry_yaml(raw_bytes.decode("utf-8"), source_label=str(path))
 
 
-def _load_template_file(path: Path, *, required: bool) -> CredentialTemplateRegistry:
-    root, parts = _root_and_parts_for_path(path)
-    return _load_template_file_safe(root, parts, required=required)
+def _resolve_template_entries(
+    raw_templates: Mapping[str, Mapping[str, Any]],
+    sources: Mapping[str, tuple[str, Path]],
+) -> dict[str, LoadedCredentialTemplate]:
+    resolved: dict[str, LoadedCredentialTemplate] = {}
+    resolving: set[str] = set()
+
+    def resolve_one(template_id: str) -> LoadedCredentialTemplate:
+        if template_id in resolved:
+            return resolved[template_id]
+        if template_id in resolving:
+            raise ValueError(f"Credential template inheritance cycle includes {template_id}.")
+        raw = raw_templates.get(template_id)
+        if raw is None:
+            raise ValueError(f"Credential template does not exist: {template_id}")
+        resolving.add(template_id)
+        parent_id = _string(raw.get("extends")) or None
+        merged = dict(raw)
+        if parent_id:
+            parent = resolve_one(parent_id).template.model_dump(mode="json", exclude_none=True)
+            merged = _deep_merge(parent, raw)
+            merged["base_template_id"] = parent_id
+        merged["template_id"] = template_id
+        _reject_secret_values(merged)
+        template = CredentialTemplate.model_validate(merged)
+        source, path = sources[template_id]
+        loaded = LoadedCredentialTemplate(template=template, source=source, path=path)
+        resolved[template_id] = loaded
+        resolving.remove(template_id)
+        return loaded
+
+    for template_id in sorted(raw_templates):
+        resolve_one(template_id)
+    return resolved
+
+
+def validate_template_overrides_yaml(
+    content: str,
+    *,
+    source_label: str = "credential_template_overrides",
+) -> CredentialTemplateRegistry:
+    """Validate imported/staged template overrides YAML before publishing it to disk."""
+
+    overrides = _parse_template_registry_yaml(content, source_label=source_label)
+    builtins = _load_template_file_safe(
+        BUILTIN_TEMPLATE_PATH.parent,
+        (BUILTIN_TEMPLATE_PATH.name,),
+        required=True,
+    )
+    builtin_ids = set(builtins.templates)
+    raw_templates: dict[str, dict[str, Any]] = {}
+    sources: dict[str, tuple[str, Path]] = {}
+    for template_id, raw in builtins.templates.items():
+        payload = dict(raw)
+        payload["template_id"] = template_id
+        raw_templates[template_id] = payload
+        sources[template_id] = ("builtin", BUILTIN_TEMPLATE_PATH)
+    for template_id, raw in overrides.templates.items():
+        if template_id in builtin_ids:
+            raise ValueError(f"Template override cannot shadow built-in template {template_id!r}.")
+        inner_id = _string(raw.get("template_id"))
+        if inner_id and (inner_id in builtin_ids or inner_id != template_id):
+            raise ValueError(
+                f"Template override {template_id!r} has invalid inner template_id {inner_id!r}."
+            )
+        payload = dict(raw)
+        payload["template_id"] = template_id
+        raw_templates[template_id] = payload
+        sources[template_id] = ("approved_variant", Path(source_label))
+    _resolve_template_entries(raw_templates, sources)
+    return overrides
 
 
 def _reject_secret_values(raw: Any) -> None:
@@ -310,7 +395,7 @@ def load_credential_templates(
     builtin_ids = set(builtins.templates)
     for template_id, raw in builtins.templates.items():
         payload = dict(raw)
-        payload.setdefault("template_id", template_id)
+        payload["template_id"] = template_id
         raw_templates[template_id] = payload
         sources[template_id] = ("builtin", BUILTIN_TEMPLATE_PATH)
     for template_id, raw in overrides.templates.items():
@@ -322,41 +407,22 @@ def load_credential_templates(
                 resolved_overrides_path,
             )
             continue
+        inner_id = _string(raw.get("template_id"))
+        if inner_id and (inner_id in builtin_ids or inner_id != template_id):
+            LOGGER.warning(
+                "Ignored credential template override with invalid or mismatched inner template_id. "
+                "event=credential_template_invalid_override_id_ignored template_id=%s inner_template_id=%s path=%s",
+                template_id,
+                inner_id,
+                resolved_overrides_path,
+            )
+            continue
         payload = dict(raw)
-        payload.setdefault("template_id", template_id)
+        payload["template_id"] = template_id
         raw_templates[template_id] = payload
         sources[template_id] = ("approved_variant", resolved_overrides_path)
 
-    resolved: dict[str, LoadedCredentialTemplate] = {}
-    resolving: set[str] = set()
-
-    def resolve_one(template_id: str) -> LoadedCredentialTemplate:
-        if template_id in resolved:
-            return resolved[template_id]
-        if template_id in resolving:
-            raise ValueError(f"Credential template inheritance cycle includes {template_id}.")
-        raw = raw_templates.get(template_id)
-        if raw is None:
-            raise ValueError(f"Credential template does not exist: {template_id}")
-        resolving.add(template_id)
-        parent_id = _string(raw.get("extends")) or None
-        merged = dict(raw)
-        if parent_id:
-            parent = resolve_one(parent_id).template.model_dump(mode="json", exclude_none=True)
-            merged = _deep_merge(parent, raw)
-            merged["base_template_id"] = parent_id
-            merged["template_id"] = template_id
-        _reject_secret_values(merged)
-        template = CredentialTemplate.model_validate(merged)
-        source, path = sources[template_id]
-        loaded = LoadedCredentialTemplate(template=template, source=source, path=path)
-        resolved[template_id] = loaded
-        resolving.remove(template_id)
-        return loaded
-
-    for template_id in sorted(raw_templates):
-        resolve_one(template_id)
-    return resolved
+    return _resolve_template_entries(raw_templates, sources)
 
 
 def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:

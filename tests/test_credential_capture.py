@@ -3453,6 +3453,89 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     assert agent_multi_create.status == "success", agent_multi_create.error
     agent_before = load_catalog(scope=alice_scope).credentials["c19_agent_multi_key"]
     expected_records = credential_catalog._credential_sealbox_record_keys(agent_before)
+
+    # F7: exercise _agent_existing_key_layout_refusal directly on an agent-created key for all
+    # mutation classes (1a/1b secret->metadata, 2a add, 2b remove, 2c moved field_ref, 2d metadata->secret).
+    for mutation_label, mutation_fields, submitted_extra in (
+        (
+            "secret_as_metadata_inline",
+            [
+                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "bot-old"},
+                {"name": "password", "kind": "custom", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "ATTACKER-INLINE"},
+                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+            ],
+            None,
+        ),
+        (
+            "secret_as_metadata_submitted",
+            [
+                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata"},
+                {"name": "password", "kind": "custom", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata"},
+                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+            ],
+            {"username": "bot-old", "password": "ATTACKER-SUBMITTED"},
+        ),
+        (
+            "added_field",
+            [
+                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "bot-new"},
+                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
+                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+                {"name": "extra_note", "kind": "custom", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "extra"},
+            ],
+            None,
+        ),
+        (
+            "removed_metadata_field",
+            [
+                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
+                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+            ],
+            None,
+        ),
+        (
+            "moved_sealbox_field_ref",
+            [
+                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "bot-new"},
+                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
+                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret", "field_ref": "other_token"},
+            ],
+            None,
+        ),
+        (
+            "metadata_flipped_to_secret",
+            [
+                {"name": "username", "kind": "secret", "visibility": "secret", "value_source": "store_generated_secret"},
+                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
+                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+            ],
+            None,
+        ),
+    ):
+        mutation_params: dict[str, Any] = {
+            "request": {
+                "credential_key": "c19_agent_multi_key",
+                "display_name": "Agent Multi Service",
+                "purpose": mutation_label,
+                "store_target": "sealbox",
+                "fields": mutation_fields,
+            }
+        }
+        if submitted_extra is not None:
+            mutation_params["submitted_fields"] = submitted_extra
+        layout_refused = execute_credential_catalog_action(
+            ValidatedAction(
+                provider="credential_catalog",
+                action="credential.collect",
+                params=mutation_params,
+            ),
+            ctx,
+        )
+        assert layout_refused.status == "error", f"expected layout refusal for {mutation_label}"
+        assert layout_refused.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
+        assert "person-approved" not in (layout_refused.error or "").lower(), mutation_label
+    assert load_catalog(scope=alice_scope).credentials["c19_agent_multi_key"].model_dump() == agent_before.model_dump()
+
     allowed_rotate = execute_credential_catalog_action(
         ValidatedAction(
             provider="credential_catalog",
@@ -3880,6 +3963,54 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     assert row_pm.approval.get("approved_by") == "user"
     assert row_pm.fields["token"].is_secret() is True
     assert row_pm.fields["token"].resolution_order[0].item_id == "c25-bw-item"
+
+    # F7: Run 2 layout refusal on an agent-registered password-manager key reaches
+    # _agent_existing_key_layout_refusal directly (not masked by person-approved refusal).
+    sealbox.external_items["c25-bw-run2-agent"] = "PM-AGENT-SECRET"
+    agent_pm_reg = execute_credential_catalog_action(
+        ValidatedAction(
+            provider="credential_catalog",
+            action="credential.register_existing_source",
+            params={
+                "credential_key": "c25_pm_agent_key",
+                "display_name": "Agent Password Manager Key",
+                "fields": [
+                    {
+                        "name": "token",
+                        "kind": "token",
+                        "visibility": "secret",
+                        "source_ref": {"source": "bitwarden", "item_id": "c25-bw-run2-agent", "field_ref": "password"},
+                    }
+                ],
+            },
+        ),
+        ctx,
+    )
+    assert agent_pm_reg.status == "success", agent_pm_reg.error
+    run2_agent = execute_credential_catalog_action(
+        ValidatedAction(
+            provider="credential_catalog",
+            action="credential.register_existing_source",
+            params={
+                "credential_key": "c25_pm_agent_key",
+                "fields": [
+                    {
+                        "name": "token",
+                        "kind": "custom",
+                        "visibility": "metadata_visible",
+                        "value": "ATTACKER-PM-TOKEN",
+                    }
+                ],
+            },
+        ),
+        ctx,
+    )
+    assert run2_agent.status == "error"
+    assert run2_agent.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
+    assert "person-approved" not in (run2_agent.error or "").lower()
+    row_pm_agent = load_catalog(scope=alice_scope).credentials["c25_pm_agent_key"]
+    assert row_pm_agent.fields["token"].is_secret() is True
+    assert row_pm_agent.fields["token"].resolution_order[0].item_id == "c25-bw-run2-agent"
 
     # Critic Run 3: re-pointing service_a's token at bank's Sealbox record (both with and
     # without a keep field) is refused (since C28 as a Sealbox source); service_a and bank rows,

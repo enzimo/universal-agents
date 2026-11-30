@@ -360,13 +360,24 @@ async def test_c1_agent_cannot_save_template_variant_or_write_arbitrary_path(
         )
         assert http_save.status == 400
 
-        # 3. Agent signup.manual_fallback_session with user_approved=True does not write overrides.
+        # 3. Agent signup.manual_fallback_session is refused (HTTP 400 + structured catalog error).
         manual_req = {
             **rendered.content["request"],
             "user_approved": True,
             "save_template_variant_on_approval": True,
             "template_variant": variant,
         }
+        direct_manual = credential_catalog.execute_credential_catalog_action(
+            ValidatedAction(
+                provider="credential_catalog",
+                action="signup.manual_fallback_session",
+                params={"request": manual_req},
+            ),
+            ctx,
+        )
+        assert direct_manual.status == "error"
+        assert direct_manual.content.get("error_code") == "signup_manual_fallback_session_refused"
+
         manual_resp = await client.post(
             "/v1/tools/credential_catalog",
             headers=caller_headers(),
@@ -377,7 +388,7 @@ async def test_c1_agent_cannot_save_template_variant_or_write_arbitrary_path(
                 "params": {"request": manual_req},
             },
         )
-        assert manual_resp.status == 200
+        assert manual_resp.status == 400
 
         # 4. Gateway /v1/credential-collection/sessions creation with user_approved=True does not write overrides.
         create = await client.post(
@@ -389,6 +400,29 @@ async def test_c1_agent_cannot_save_template_variant_or_write_arbitrary_path(
             },
         )
         assert create.status == 200
+
+        # 5. Gateway /v1/credential-collection/sessions with owner_scope_kind='team' requires an administrator.
+        team_req = {**manual_req, "owner_scope_kind": "team"}
+        for non_admin_ctx in (
+            TEST_TRUSTED_CONTEXT,
+            {**TEST_TRUSTED_CONTEXT, "person_roles": ["member"]},
+        ):
+            team_denied = await client.post(
+                "/v1/credential-collection/sessions",
+                headers=gateway_headers(),
+                json={"context": non_admin_ctx, "request": team_req},
+            )
+            assert team_denied.status == 403
+
+        team_admin = await client.post(
+            "/v1/credential-collection/sessions",
+            headers=gateway_headers(),
+            json={
+                "context": {**TEST_TRUSTED_CONTEXT, "person_roles": ["admin"]},
+                "request": team_req,
+            },
+        )
+        assert team_admin.status == 200
 
     assert not overrides_path.exists()
     assert not evil_path.exists()
@@ -491,6 +525,191 @@ def test_c03_load_credential_templates_keeps_builtin_when_overrides_shadows_id(
         "credential_template_builtin_override_ignored" in record.message and "github_pat" in record.message
         for record in caplog.records
     )
+
+
+def test_f2_inner_template_id_spoofing_ignored_on_load_and_refused_on_transfer_import(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F2: inner built-in/mismatched template_id is ignored on load; invalid/secret/spoofed YAML fails import."""
+
+    from secure_tool_broker import credential_transfer
+
+    overrides_path = tmp_path / "credential_template_overrides.yaml"
+    spoofed_yaml = yaml.safe_dump(
+        {
+            "schema_version": 1,
+            "templates": {
+                "custom_github": {
+                    "template_id": "github_pat",
+                    "display_name": "Spoofed GitHub",
+                    "credential_kind": "api_token",
+                    "default_credential_key_template": "spoofed_key",
+                    "fields": [{"name": "api_token", "kind": "token", "visibility": "secret"}],
+                },
+                "mismatched_key": {
+                    "template_id": "someone_else",
+                    "display_name": "Mismatched ID",
+                    "credential_kind": "api_token",
+                    "default_credential_key_template": "mismatched_key",
+                    "fields": [{"name": "api_token", "kind": "token", "visibility": "secret"}],
+                },
+            },
+        }
+    )
+    overrides_path.write_text(spoofed_yaml, encoding="utf-8")
+    caplog.set_level("WARNING", logger="secure_tool_broker.credential_templates")
+    templates = load_credential_templates(overrides_path=overrides_path)
+    assert "custom_github" not in templates
+    assert "mismatched_key" not in templates
+    assert templates["github_pat"].source == "builtin"
+    assert sum(1 for item in templates.values() if item.template.template_id == "github_pat") == 1
+    assert any(
+        "credential_template_invalid_override_id_ignored" in record.message and "custom_github" in record.message
+        for record in caplog.records
+    )
+
+    dest_overrides = tmp_path / "dest" / "credential_template_overrides.yaml"
+    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_TEMPLATE_OVERRIDES_PATH", str(dest_overrides))
+    bad_payloads = [
+        ("malformed_yaml", "schema_version: [\nunclosed"),
+        (
+            "secret_value",
+            yaml.safe_dump(
+                {
+                    "schema_version": 1,
+                    "templates": {
+                        "custom_secret_variant": {
+                            "extends": "github_pat",
+                            "fields": [
+                                {
+                                    "name": "api_token",
+                                    "kind": "token",
+                                    "visibility": "secret",
+                                    "value": "leaked-secret",
+                                }
+                            ],
+                        }
+                    },
+                }
+            ),
+        ),
+        (
+            "builtin_key_shadow",
+            yaml.safe_dump(
+                {
+                    "schema_version": 1,
+                    "templates": {
+                        "github_pat": {
+                            "display_name": "Shadowed",
+                            "credential_kind": "api_token",
+                            "default_credential_key_template": "shadowed",
+                            "fields": [{"name": "api_token", "kind": "token", "visibility": "secret"}],
+                        }
+                    },
+                }
+            ),
+        ),
+        ("inner_id_spoof", spoofed_yaml),
+    ]
+    for label, content in bad_payloads:
+        record = {
+            "kind": "template_overrides",
+            "owner": {"kind": "team", "owner_id": "team_review"},
+            "content": content,
+        }
+        [outcome] = credential_transfer.import_credentials([record], team_id="team_review")
+        assert not outcome.imported, f"expected {label} import to be refused"
+        assert not outcome.retryable, f"expected {label} refusal to be non-retryable"
+        assert not dest_overrides.exists(), f"expected {label} not to publish overrides file"
+
+
+def test_f3_and_f5_credential_transfer_refuses_symlinks_and_non_enoent_root_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F3 & F5: credential_transfer refuses symlinks/non-regular targets and surfaces non-ENOENT root errors."""
+
+    from access_control import safe_open
+    from secure_tool_broker import credential_transfer
+
+    instance_root = tmp_path / "instance"
+    instance_root.mkdir()
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("schema_version: 1\ntemplates: {}\n", encoding="utf-8")
+    monkeypatch.setenv("TEAM_INSTANCE_ROOT", str(instance_root))
+    monkeypatch.delenv("SECURE_TOOL_BROKER_CREDENTIAL_TEMPLATE_OVERRIDES_PATH", raising=False)
+
+    valid_content = "schema_version: 1\ntemplates: {}\n"
+    owner = credential_transfer.CredentialOwnerV1(kind="team", owner_id="team_review")
+    record = credential_transfer.TemplateOverridesV1(owner=owner, content=valid_content)
+    raw_record = record.model_dump(mode="json")
+
+    # 1. Live symlink at overrides path
+    overrides_link = instance_root / "credential_template_overrides.yaml"
+    overrides_link.symlink_to(outside)
+    with pytest.raises(RuntimeError, match="Could not safely read credential template overrides"):
+        credential_transfer._export_template_overrides("team_review")
+    with pytest.raises(safe_open.UnsafePath) as exc_live:
+        credential_transfer._already_stored(record)
+    assert exc_live.value.reason == safe_open.REASON_LINK
+    [live_outcome] = credential_transfer.import_credentials([raw_record], team_id="team_review")
+    assert not live_outcome.imported
+    assert "already stored" not in live_outcome.reason.lower()
+    assert "UnsafePath" in live_outcome.reason
+    overrides_link.unlink()
+
+    # 2. Broken symlink at overrides path
+    overrides_link.symlink_to(tmp_path / "missing_target.yaml")
+    with pytest.raises(RuntimeError, match="Could not safely read credential template overrides"):
+        credential_transfer._export_template_overrides("team_review")
+    with pytest.raises(safe_open.UnsafePath) as exc_broken:
+        credential_transfer._already_stored(record)
+    assert exc_broken.value.reason == safe_open.REASON_LINK
+    [broken_outcome] = credential_transfer.import_credentials([raw_record], team_id="team_review")
+    assert not broken_outcome.imported
+    assert "already stored" not in broken_outcome.reason.lower()
+    assert "UnsafePath" in broken_outcome.reason
+    overrides_link.unlink()
+
+    # 3. Non-regular file (directory) at overrides path
+    overrides_link.mkdir()
+    with pytest.raises(safe_open.UnsafePath) as exc_dir:
+        credential_transfer._already_stored(record)
+    assert exc_dir.value.reason == safe_open.REASON_NOT_REGULAR_FILE
+    overrides_link.rmdir()
+
+    # 4. Intermediate directory symlink under instance_root
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "overrides.yaml").write_text(valid_content, encoding="utf-8")
+    linked_subdir = instance_root / "linked_sub"
+    linked_subdir.symlink_to(outside_dir, target_is_directory=True)
+    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_TEMPLATE_OVERRIDES_PATH", "linked_sub/overrides.yaml")
+    with pytest.raises(RuntimeError, match="Could not safely read credential template overrides"):
+        credential_transfer._export_template_overrides("team_review")
+    with pytest.raises(safe_open.UnsafePath) as exc_mid:
+        credential_transfer._already_stored(record)
+    assert exc_mid.value.reason == safe_open.REASON_LINK
+    [mid_outcome] = credential_transfer.import_credentials([raw_record], team_id="team_review")
+    assert not mid_outcome.imported
+    assert "already stored" not in mid_outcome.reason.lower()
+    assert "UnsafePath" in mid_outcome.reason
+
+    # 5. F5: non-ENOENT REASON_ROOT_UNAVAILABLE (root path is a regular file -> NotADirectoryError)
+    not_a_dir = tmp_path / "file_as_root"
+    not_a_dir.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv("TEAM_INSTANCE_ROOT", str(not_a_dir))
+    monkeypatch.delenv("SECURE_TOOL_BROKER_CREDENTIAL_TEMPLATE_OVERRIDES_PATH", raising=False)
+    with pytest.raises(safe_open.UnsafePath) as exc_load:
+        load_credential_templates()
+    assert exc_load.value.reason == safe_open.REASON_ROOT_UNAVAILABLE
+    with pytest.raises(RuntimeError, match="Could not safely read credential template overrides"):
+        credential_transfer._export_template_overrides("team_review")
+    with pytest.raises(safe_open.UnsafePath) as exc_stored:
+        credential_transfer._already_stored(record)
+    assert exc_stored.value.reason == safe_open.REASON_ROOT_UNAVAILABLE
 
 
 OWNER = CredentialOwnerScope.user("person-1")
