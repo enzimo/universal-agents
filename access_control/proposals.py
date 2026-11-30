@@ -154,6 +154,7 @@ from mcp_control.registry import (
     MCPConnectionRecordV1,
     MCPConnectionStore,
     MCPConnectionTransport,
+    validate_mcp_descriptor_endpoint,
 )
 from storage.access_repository import AccessStoreConflict, DecisionClaim, DecisionRecovery
 
@@ -832,6 +833,10 @@ class ProposalCompiler:
                 raise ProposalRefused(f"The MCP server {name} changed after it was proposed; propose it again.")
             if record.descriptor.team_id != self.team_id:
                 raise ProposalRefused(f"The MCP server {name} belongs to another team.")
+            try:
+                validate_mcp_descriptor_endpoint(record.descriptor)
+            except ValueError as exc:
+                raise ProposalRefused(f"The MCP server {name} has an invalid endpoint: {exc}") from exc
             if any(existing.connection_id == record.connection_id for existing in servers):
                 raise ProposalRefused(f"The MCP server {name} is named twice.")
             servers.append(record)
@@ -1535,6 +1540,12 @@ class ProposalApplier:
                     f"The MCP server {record.descriptor.connection_name} changed after the review; "
                     "TeamLead must propose it again."
                 )
+            try:
+                validate_mcp_descriptor_endpoint(record.descriptor)
+            except ValueError as exc:
+                raise HandDownRefused(
+                    f"The MCP server {record.descriptor.connection_name} has an invalid endpoint: {exc}"
+                ) from exc
             before_install(record)
             with self.requests().service.store.decision_effect_transaction(claim):
                 store.update_lifecycle(record.connection_id, lifecycle=MCPConnectionLifecycle.ACTIVE, approval=approval)

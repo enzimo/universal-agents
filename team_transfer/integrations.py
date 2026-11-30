@@ -186,7 +186,7 @@ def _validate_mcp(record: McpRecordV1) -> tuple[Any, Any, Any]:
 
     from mcp_control.hosting import MCPHostedServerDefinitionV1
     from mcp_control.operation_levels import MCPOperationLevelsV1
-    from mcp_control.registry import MCPConnectionRecordV1
+    from mcp_control.registry import MCPConnectionRecordV1, validate_mcp_descriptor_endpoint
 
     if record.kind is McpKind.STATIC_BASELINE:
         _validate_baseline(record)
@@ -194,6 +194,7 @@ def _validate_mcp(record: McpRecordV1) -> tuple[Any, Any, Any]:
     if record.kind is McpKind.HOSTED:
         return None, None, MCPHostedServerDefinitionV1.model_validate(record.document)
     connection = MCPConnectionRecordV1.model_validate(record.document)
+    validate_mcp_descriptor_endpoint(connection.descriptor)
     levels = MCPOperationLevelsV1.model_validate(record.levels) if record.levels is not None else None
     if levels is not None and levels.connection_id != connection.connection_id:
         raise ValueError("its operation levels belong to another connection")
@@ -208,14 +209,29 @@ def accepted_mcp_tool_definitions(context: ImportContext) -> dict[str, Any]:
 
     accepted = context.accepted("mcp")
     definitions = {}
-    for raw in [*context.baseline.get("mcp", ()), *context.records("mcp")]:
-        record = McpRecordV1.model_validate(raw)
-        if record.kind is not McpKind.CONNECTION or f"connection/{record.record_id}" not in accepted:
-            continue
-        connection, levels, _ = _validate_mcp(record)
-        if connection.lifecycle is MCPConnectionLifecycle.ACTIVE:
-            tool = mcp_tool_definition(connection, levels.operations if levels is not None else None)
-            definitions[tool.tool_id] = tool
+    for is_baseline, entries in (
+        (True, context.baseline.get("mcp", ())),
+        (False, context.records("mcp")),
+    ):
+        for raw in entries:
+            record = McpRecordV1.model_validate(raw)
+            if record.kind is not McpKind.CONNECTION or f"connection/{record.record_id}" not in accepted:
+                continue
+            try:
+                connection, levels, _ = _validate_mcp(record)
+            except ValueError as exc:
+                if not is_baseline:
+                    raise
+                logger.warning(
+                    "Skipped invalid existing MCP connection in transfer baseline. "
+                    "event=team_transfer_mcp_baseline_skipped record_id=%s error_type=%s",
+                    record.record_id,
+                    type(exc).__name__,
+                )
+                continue
+            if connection.lifecycle is MCPConnectionLifecycle.ACTIVE:
+                tool = mcp_tool_definition(connection, levels.operations if levels is not None else None)
+                definitions[tool.tool_id] = tool
     return definitions
 
 

@@ -184,15 +184,17 @@ async def mcp_connections(
       authorization off, explain the server, get the person's agreement, and call again with
       confirmed=true.
 
-    Agents cannot propose stdio commands, headers, environment values or credential material. Each
-    credential injection names only a slot ({"target_kind": "header", "target_name": "Authorization",
-    "field_name": "api_token", "template": "Bearer {value}"}); the broker fills it from the account
-    linked to the server's tool, and the approver is asked to link one.
+    Agents cannot propose stdio commands, headers, environment values, `server_url_env`, or
+    credential material; `endpoint` must be a literal HTTP(S) or WS(S) URL with no `$` or
+    environment variable references. Each credential injection names only a slot
+    ({"target_kind": "header", "target_name": "Authorization", "field_name": "api_token",
+    "template": "Bearer {value}"}); the broker fills it from the account linked to the
+    server's tool, and the approver is asked to link one.
 
     Args:
         action: What to do; see Actions.
         connection_name: The name to install the server under.
-        endpoint: The server's URL.
+        endpoint: The server's literal HTTP(S) or WS(S) URL (no `$` or env references).
         reason: Why the person's work needs it.
         transport: streamable_http (the default) or sse where the operator allows it.
         tool_name_prefix: A prefix for the server's tool names.

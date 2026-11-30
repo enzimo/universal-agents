@@ -3565,6 +3565,17 @@ server to the person who proposed it), fills credential slots from the calling
 person's own account link, then the team's while the team shares the server, and returns a refusal's reason,
 tool, operation, level and next step as the JSON body of its 403, which the
 agent's MCP client gives to the model (`custom_agents/sdk/strands/mcp.py`).
+Remote MCP server URLs are strictly literal (`mcp_control/registry.py`,
+`mcp_control/transports.py`, `secure_tool_broker/mcp_runtime.py`): `server_url`
+never expands `$NAME` or `${NAME}` environment variables and rejects unencoded
+`$`, operator environment materialization applies only to `headers` and `stdio`
+fields (`command`, `args`, `env`, `cwd`), `server_url_env` is restricted to
+operator-owned static/profile configs and non-secret, non-internal variables
+(never `docker/secret_env_vars.yaml` entries, removed secret variables,
+`SECURE_TOOL_BROKER_*`/`SEALBOX_*` prefixes, or `*_FILE` variables) with no
+re-expansion of the resolved value, and legacy stored records violating these
+rules are refused at approval, team transfer import, and broker connect time
+before DNS resolution.
 Rationale: installing a server is a team decision, like a new web API tool,
 while using it is each person's decision for their own work.
 

@@ -1030,7 +1030,8 @@ YAML, a reachable URL or team-lead status as authority.
 1. Inspect `mcp_connections(action="list")` before proposing a duplicate semantic name.
    A pending record can be installed; an active one is already a team tool.
 2. To add a remote server, call `mcp_connections(action="propose")` once, with a
-   secret-free Streamable HTTP endpoint, an exact `tool_name_prefix` and
+   secret-free literal Streamable HTTP endpoint (no `$NAME`/`${NAME}`
+   environment references or `server_url_env`), an exact `tool_name_prefix` and
    `include_tools`/`exclude_tools` list, `target_agent_types` when a specialist
    should use it too, and a short `reason` grounded in the person's request.
    Never put a token, header value, command, package, import, executable path,

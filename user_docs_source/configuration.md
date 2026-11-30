@@ -1572,13 +1572,27 @@ MCP registry or hosted settings; use an environment reference or an account
 link, described below.
 
 Static operator configuration may use environment references such as
-`Authorization: "Bearer ${DOCS_SEARCH_TOKEN}"`. The secret-free reference is
+`Authorization: "Bearer ${DOCS_SEARCH_TOKEN}"` in header values and in `stdio`
+`command`, `args`, `env`, and `cwd` fields. The secret-free reference is
 included in the installed definition digest, while its value is materialized
 only from the secure broker process environment immediately before the
 transport is constructed. Missing or empty references fail closed and identify
 the variable name without logging its value. A reference `${NAME}` can also
 be filled from a Docker secret file named by `NAME_FILE`; a missing or
 unreadable file fails closed the same way.
+
+`server_url` is always a strictly literal HTTP(S) or WS(S) URL: it never
+expands `$NAME` or `${NAME}` environment references and rejects any unencoded
+`$` (percent-encode a literal dollar sign in a path or query as `%24`).
+`server_url_env` is supported only in operator-owned static or profile MCP
+configurations (never in agent proposals), cannot reference any secret,
+withheld, broker-internal, or `*_FILE` variable (including every entry in
+`docker/secret_env_vars.yaml`), overrides `server_url` when set, and its
+resolved value is used literally without `$NAME` or `${NAME}` expansion before
+network policy validation. Pre-existing stored records with `$` in `server_url`
+or a disallowed `server_url_env` are refused at approval, team transfer import,
+and broker connect time, while remaining listable and removable by
+administrators.
 
 A connection can instead use a credential from the credential store. Declare
 where each credential field goes with `credential_injections`:
