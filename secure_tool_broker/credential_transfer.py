@@ -43,6 +43,8 @@ from typing import TYPE_CHECKING, Any, Callable, ContextManager, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from access_control import safe_open
+
 if TYPE_CHECKING:
     from team_transfer.team_ids import TeamIds
 
@@ -363,13 +365,17 @@ def _stored_secret_value(owner: CredentialOwnerV1, key: str, field_name: str, *,
 
 
 def _export_template_overrides(team_id: str) -> list[TemplateOverridesV1]:
-    from secure_tool_broker.credential_templates import resolve_template_overrides_path
+    from secure_tool_broker.credential_templates import resolve_template_overrides_root_and_parts
 
-    path = resolve_template_overrides_path()
-    if not path.is_file():
-        return []
+    root, parts = resolve_template_overrides_root_and_parts()
+    try:
+        content = safe_open.read_bytes(root, parts).decode("utf-8")
+    except safe_open.UnsafePath as exc:
+        if exc.reason in {safe_open.REASON_NOT_FOUND, safe_open.REASON_ROOT_UNAVAILABLE}:
+            return []
+        raise RuntimeError(f"Could not safely read credential template overrides: {exc}") from exc
     owner = CredentialOwnerV1(kind=TEAM_OWNER, owner_id=team_id)
-    return [TemplateOverridesV1(owner=owner, content=path.read_text(encoding="utf-8"))]
+    return [TemplateOverridesV1(owner=owner, content=content)]
 
 
 def _internal(spec: Any) -> bool:
@@ -664,9 +670,15 @@ def _already_stored(record: Any, *, now: datetime | None = None) -> bool:
         if parts[0] not in OWNER_FILE_FOLDERS or any(part in {"", ".", ".."} for part in parts):
             raise ValueError("unexpected path")
         return folder.joinpath(*parts).exists() or folder.joinpath(*parts).is_symlink()
-    from secure_tool_broker.credential_templates import resolve_template_overrides_path
+    from secure_tool_broker.credential_templates import resolve_template_overrides_root_and_parts
 
-    return resolve_template_overrides_path().exists()
+    root, parts = resolve_template_overrides_root_and_parts()
+    try:
+        return safe_open.entry_status(root, parts) is not None
+    except safe_open.UnsafePath as exc:
+        if exc.reason in {safe_open.REASON_NOT_FOUND, safe_open.REASON_ROOT_UNAVAILABLE}:
+            return False
+        return True
 
 
 def _record_name(record: Any) -> str:
@@ -1006,11 +1018,11 @@ def _import_owner_file(record: OwnerFileV1) -> None:
 
 
 def _import_template_overrides(record: TemplateOverridesV1) -> None:
-    from secure_tool_broker.credential_templates import resolve_template_overrides_path
+    from secure_tool_broker.credential_templates import resolve_template_overrides_root_and_parts
 
-    path = resolve_template_overrides_path()
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _publish_import_file(path.parent, (path.name,), record.content.encode("utf-8"))
+    root, parts = resolve_template_overrides_root_and_parts()
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _publish_import_file(root, parts, record.content.encode("utf-8"))
 
 
 def _publish_import_file(root: Path, parts: tuple[str, ...], content: bytes) -> None:

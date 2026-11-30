@@ -325,10 +325,6 @@ class CredentialCatalogProvider(DeclaredProvider):
             "template.render_request",
             "Render a credential template into a SecureCredentialCollectionRequest for gateway form creation.",
         ),
-        "template.save_approved_variant": ActionSpec(
-            "template.save_approved_variant",
-            "Persist a user-approved non-secret credential template variant for reuse.",
-        ),
         "signup.prepare": ActionSpec(
             "signup.prepare",
             "Validate a signup proposal without generating secrets or creating a user-facing form.",
@@ -362,8 +358,6 @@ class CredentialCatalogProvider(DeclaredProvider):
         "template_get": "template.get",
         "template_render_request": "template.render_request",
         "render_template_request": "template.render_request",
-        "template_save_approved_variant": "template.save_approved_variant",
-        "save_approved_template_variant": "template.save_approved_variant",
         "signup_prepare": "signup.prepare",
         "signup_execute_approved": "signup.execute_approved",
         "manual_fallback_session": "signup.manual_fallback_session",

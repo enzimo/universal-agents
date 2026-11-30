@@ -138,7 +138,6 @@ tools:
       template.list: read
       template.get: read
       template.render_request: read
-      template.save_approved_variant: write
       signup.prepare: write
       signup.execute_approved: full
       signup.manual_fallback_session: write

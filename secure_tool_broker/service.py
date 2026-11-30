@@ -142,7 +142,6 @@ from secure_tool_broker.credential_catalog import (
     warn_legacy_env_catalog_credentials,
 )
 from secure_tool_broker.credential_state import credential_owner_context
-from secure_tool_broker.credential_templates import save_approved_template_variant
 from secure_tool_broker.defaults import DEFAULT_BIND_HOST, DEFAULT_BIND_PORT
 from secure_tool_broker.executors import (
     BITWARDEN_RESTART_UNLOCK_ACTION,
@@ -1645,32 +1644,6 @@ class SecureToolBrokerService:
             status="pending",
             state={"initial_status": session_status},
         )
-        if normalized_payload.get(
-            "save_template_variant_on_approval"
-        ) and normalized_payload.get("user_approved"):
-            save_result = save_approved_template_variant(
-                {
-                    "user_approved": True,
-                    "template_variant": normalized_payload.get("template_variant"),
-                    "request": normalized_payload,
-                }
-            )
-            session.state["template_variant_save_result"] = {
-                "status": save_result.status,
-                "content": dict(save_result.content or {}),
-                "error": redact_text(save_result.error or "")
-                if save_result.error
-                else None,
-            }
-            if save_result.status != "success":
-                raise web.HTTPBadRequest(
-                    text=redact_text(
-                        save_result.error or "Unable to save approved template variant."
-                    )
-                )
-            normalized_payload["approved_template_variant_id"] = (
-                save_result.content.get("template_id")
-            )
         self._credential_collection_sessions[session_id] = session
         base_url = f"{request.scheme}://{request.host}"
         form_url = f"{base_url}/credential-collection/{session_id}"

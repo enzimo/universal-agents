@@ -88,7 +88,6 @@ from secure_tool_broker.credential_templates import (
     get_credential_template,
     list_credential_templates,
     render_credential_template_request,
-    save_approved_template_variant,
 )
 from secure_tool_broker.defaults import DEFAULT_API_REQUEST_USER_AGENT
 from secure_tool_broker.redaction import SECRET_VALUE_RE, redact_json, redact_text
@@ -5406,7 +5405,11 @@ def execute_credential_catalog_action(action: ValidatedAction, context: ToolCont
         if action.action == "template.render_request":
             return render_credential_template_request(params)
         if action.action == "template.save_approved_variant":
-            return save_approved_template_variant(params)
+            return ToolResult(
+                status="error",
+                error="Agents cannot write team-wide credential template overrides.",
+                content={"error_code": "template_variant_agent_write_refused"},
+            )
         if action.action == "signup.prepare":
             return signup_prepare(params)
         if action.action == "signup.execute_approved":
