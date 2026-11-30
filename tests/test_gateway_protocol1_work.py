@@ -3159,7 +3159,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     administrator person.notify, and authority-less person.notify outside gateway_scheduled_targets;
     legitimate worker scheduled-target result/notify and lead/team_services admin notices succeed."""
 
-    from custom_transport.protocol1.authority_tokens import root_task_token
+    from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
     from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
     from tests.test_protocol1_trust_kernel import example_identity
@@ -3175,6 +3175,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
 
     worker_id = example_identity("worker-host-1", "test-worker-key-1", 3, {"researcher-2": "s-researcher-2-1"})
     ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+    scheduler_id = example_identity("scheduler-1", "test-scheduler-key-1", 1)
 
     state_repo.upsert_session(
         session_key="web:owner:main",
@@ -3571,6 +3572,79 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
         agent="researcher-2",
     )
     assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(valid_worker_auth_notify))) is ReplayStatus.NEW
+
+    # C71: worker_host presenting a personless scheduler system-work AuthorityToken (person_ref=None)
+    #      is still restricted to gateway_scheduled_targets and refused on interactive chats or gateway requests.
+    system_work_permit = schedule_permit_token(
+        scheduler_id,
+        team=TEAM,
+        schedule_id="sched_system_1",
+        issued=clock.now,
+        person_ref=None,
+    )
+    delivered_before_c71 = len(received)
+    worker_sys_token_spoof = sign_durable_frame(
+        identity=worker_id,
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "n_worker_sys_token_spoof",
+            "recipient": {"type": "person", "delivery_ref": owner_ref},
+            "text": "Spoofed urgent notice with personless system-work token",
+            "urgency": "urgent",
+            "reason": {"source": "agent", "note": "spoof"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        authority=system_work_permit,
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    with pytest.raises(DeliveryRefused) as exc_c71_chat:
+        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_sys_token_spoof)))
+    assert exc_c71_chat.value.reason == "not_holder"
+    assert len(received) == delivered_before_c71
+
+    worker_sys_token_req_spoof = sign_durable_frame(
+        identity=worker_id,
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "n_worker_sys_token_req_spoof",
+            "task_id": "task_lead_owned_1",
+            "recipient": {"type": "person", "delivery_ref": sched_ref},
+            "text": "Spoofed notice referencing a gateway request with personless token",
+            "urgency": "normal",
+            "reason": {"source": "agent", "note": "spoof"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        authority=system_work_permit,
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    with pytest.raises(DeliveryRefused) as exc_c71_req:
+        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_sys_token_req_spoof)))
+    assert exc_c71_req.value.reason in {"not_holder", "task_unknown"}
+    assert len(received) == delivered_before_c71
+
+    worker_sys_token_sched = sign_durable_frame(
+        identity=worker_id,
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "n_worker_sys_token_sched",
+            "recipient": {"type": "person", "delivery_ref": sched_ref},
+            "conversation_id": "conv_alice_sched",
+            "text": "Legitimate scheduled-target notice with system-work token",
+            "urgency": "normal",
+            "reason": {"source": "agent", "note": "schedule"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        authority=system_work_permit,
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_sys_token_sched))) is ReplayStatus.NEW
+    assert len(received) == delivered_before_c71 + 1
 
 
 def test_f13_unowned_legacy_session_refused_for_non_owner_users(tmp_path: Path) -> None:

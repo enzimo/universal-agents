@@ -1626,17 +1626,22 @@ class GatewayProtocol1WorkBridge:
                     verified.frame.message_id,
                 )
                 raise DeliveryRefused("task_unknown", task_id=task_id)
-        worker_without_authority = verified.authority is None and not (is_lead or is_team_services)
-        if worker_without_authority and task_id and self._requests.get_by_task_id(task_id) is not None:
+        worker_without_person_authority = person_id is None and not (is_lead or is_team_services)
+        if worker_without_person_authority and (
+            (task_id and self._requests.get_by_task_id(task_id) is not None)
+            or (root_task_id and self._requests.get_by_task_id(root_task_id) is not None)
+        ):
             self._logger.warning(
-                "Gateway refused authority-less worker_host person.notify referencing a gateway request. "
-                "event=gateway_edge_worker_notify_not_holder task_id=%s message_id=%s issuer_runtime=%s issuer_agent=%s",
-                task_id,
+                "Gateway refused worker_host person.notify without person-scoped authority referencing a gateway request. "
+                "event=gateway_edge_worker_notify_not_holder task_id=%s root_task_id=%s message_id=%s "
+                "issuer_runtime=%s issuer_agent=%s",
+                task_id or "-",
+                root_task_id or "-",
                 verified.frame.message_id,
                 verified.frame.issuer.runtime,
                 verified.frame.issuer.agent or "-",
             )
-            raise DeliveryRefused("not_holder", task_id=task_id)
+            raise DeliveryRefused("not_holder", task_id=task_id or root_task_id or None)
         raw_conv = body.get("conversation_id")
         resolved = self._resolve_delivery_or_refuse(
             kind="person.notify",
@@ -1647,8 +1652,8 @@ class GatewayProtocol1WorkBridge:
             require_request_session_match=False,
             person_id=person_id,
             root_task_id=root_task_id,
-            scheduled_targets_only=worker_without_authority,
-            refusal_reason="not_holder" if worker_without_authority else "task_unknown",
+            scheduled_targets_only=worker_without_person_authority,
+            refusal_reason="not_holder" if worker_without_person_authority else "task_unknown",
         )
         staged_attachments = await self._download_and_stage_blob_attachments(
             body.get("attachments"),

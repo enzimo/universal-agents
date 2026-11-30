@@ -138,7 +138,10 @@ def test_delivery_ref_scan_logs_when_limit_reached_and_queries_only_unowned_sess
         ]
 
     projection = GatewayDeliveryProjection(
-        settings=GatewayDeliveryProjectionSettings(default_session_key="session_first"),
+        settings=GatewayDeliveryProjectionSettings(
+            default_session_key="session_first",
+            default_owner_canonical_user_id="usr_ben",
+        ),
         sessions=SimpleNamespace(
             get_session=lambda key: owners_session if key == "session_first" else None,
             get_session_by_conversation_id=lambda _conversation: None,
@@ -171,6 +174,31 @@ def test_delivery_ref_scan_logs_when_limit_reached_and_queries_only_unowned_sess
     assert unowned_calls == [2]
     assert "event=gateway_delivery_ref_scan_limit_reached scope=person" in caplog.text
     assert "event=gateway_delivery_ref_scan_limit_reached scope=unowned" in caplog.text
+    assert "event=gateway_unknown_delivery_ref" in caplog.text
+
+    # F13/C72: a non-owner user must not query list_unowned_sessions at all.
+    list_calls.clear()
+    unowned_calls.clear()
+    caplog.clear()
+    other_envelope = MessageEnvelope(
+        msg_content=Task(task_type=MessageMetaType.RESPONSE, problem_statement="Ada's reminder."),
+        msg_header=MessageHeader(from_agent_id="agent"),
+        msg_meta=MessageMeta(
+            gateway_context=GatewayContext(
+                canonical_user_id="usr_ada",
+                delivery_ref="dr_legacy_1",
+                scheduled_job_id="sched_unmatched",
+            )
+        ),
+    )
+    with caplog.at_level(logging.WARNING, logger="test.projection.c31"):
+        with pytest.raises(UnknownDeliveryRefError):
+            projection.project(envelope=other_envelope, rendered_text="Ada's reminder.", request_record=None)
+
+    assert list_calls == [(2, "usr_ada")]
+    assert unowned_calls == []
+    assert "event=gateway_delivery_ref_scan_limit_reached scope=person" in caplog.text
+    assert "event=gateway_delivery_ref_scan_limit_reached scope=unowned" not in caplog.text
     assert "event=gateway_unknown_delivery_ref" in caplog.text
 
 

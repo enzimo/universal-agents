@@ -632,6 +632,20 @@ def _extract_answer_attachments(raw_attachments: Any) -> tuple[dict[str, Any], .
     return tuple(dict(item) for item in raw_attachments if isinstance(item, Mapping))
 
 
+def _verified_sender_gateway_info(verified: VerifiedFrame) -> tuple[bool, Optional[str]]:
+    """Return ``(sender_is_gateway, issuer_agent)`` from a verified protocol 1 frame (F3/C73)."""
+
+    cert_roles = set(verified.certificate.roles) if verified.certificate is not None else set()
+    raw_issuer_agent = verified.frame.issuer.agent
+    issuer_agent = (
+        raw_issuer_agent.strip()
+        if isinstance(raw_issuer_agent, str) and raw_issuer_agent.strip()
+        else None
+    )
+    sender_is_gateway = "gateway" in cert_roles and issuer_agent is None
+    return sender_is_gateway, issuer_agent
+
+
 def decode_task_answer_envelope(
     verified: VerifiedFrame,
     *,
@@ -684,10 +698,12 @@ def decode_task_answer_envelope(
         task_context=task_context,
         canonical_user_id=canonical_user_id,
     )
-    issuer_agent = verified.frame.issuer.agent
-    sender_id = issuer_agent if isinstance(issuer_agent, str) and issuer_agent else verified.frame.issuer.runtime
+    sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
+    sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
     requester_type = (
-        RequesterType.USER_REQUESTER if verified.authority is not None else RequesterType.AGENT_REQUESTER
+        RequesterType.USER_REQUESTER
+        if sender_is_gateway and verified.authority is not None
+        else RequesterType.AGENT_REQUESTER
     )
     envelope = MessageEnvelope(
         msg_content=query,
@@ -1023,10 +1039,7 @@ class AgentProtocol1WorkBridge:
         task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
         if self._on_task_answer is None:
             raise DeliveryRefused("task_unknown", task_id=task_id or None)
-        cert_roles = set(verified.certificate.roles) if verified.certificate is not None else set()
-        raw_issuer_agent = verified.frame.issuer.agent
-        issuer_agent = raw_issuer_agent.strip() if isinstance(raw_issuer_agent, str) and raw_issuer_agent.strip() else None
-        sender_is_gateway = "gateway" in cert_roles and issuer_agent is None
+        sender_is_gateway, _issuer_agent = _verified_sender_gateway_info(verified)
         if sender_is_gateway:
             authority = verified.authority
             bound_to = getattr(getattr(authority, "token", None), "bound_to", None) if authority is not None else None
@@ -2156,10 +2169,7 @@ def build_agent_protocol1_work_bridge(
         """Enforce gateway authority for person questions/pauses and open-question matching for agent answers (F3)."""
 
         agent_logger = getattr(agent, "_logger", _LOGGER)
-        cert_roles = set(verified.certificate.roles) if verified.certificate is not None else set()
-        raw_issuer_agent = verified.frame.issuer.agent
-        issuer_agent = raw_issuer_agent.strip() if isinstance(raw_issuer_agent, str) and raw_issuer_agent.strip() else None
-        sender_is_gateway = "gateway" in cert_roles and issuer_agent is None
+        sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
         parent_task_info = agent.task_manager.get_task_info(decoded.task_id)
 
         if sender_is_gateway:

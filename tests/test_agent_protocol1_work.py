@@ -3058,6 +3058,8 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
     )
     assert await bridge.handle_inbox_delivery(await _lead_delivery(gw_valid)) is ReplayStatus.NEW
     assert admitted_count["n"] == 1
+    gw_admitted = next(m for m in deferred_inbox.messages if m.msg_header.message_id == gw_valid.message_id)
+    assert gw_admitted.msg_meta.requester_type == RequesterType.USER_REQUESTER
 
     # 6. Agent-to-agent task.answer: wrong question_id is refused, exact open question_id from asked issuer succeeds.
     wrong_q_ans = sign_durable_frame(
@@ -3092,6 +3094,39 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
     )
     assert await bridge.handle_inbox_delivery(await _lead_delivery(valid_agent_ans)) is ReplayStatus.NEW
     assert admitted_count["n"] == 2
+    agent_admitted = next(
+        m for m in deferred_inbox.messages if m.msg_header.message_id == valid_agent_ans.message_id
+    )
+    assert agent_admitted.msg_meta.requester_type == RequesterType.AGENT_REQUESTER
+
+    # 6b (C73): worker_host task.answer carrying a delegated root_task authority token is still
+    #           decoded as AGENT_REQUESTER (never USER_REQUESTER), even with verified.authority present.
+    valid_agent_ans_with_delegated_auth = sign_durable_frame(
+        identity=worker_id,
+        kind="task.answer",
+        team=TEAM,
+        body={
+            "question_id": "q_sub_open_1",
+            "task_id": "task_sub_1",
+            "text": "Use dataset C",
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        authority=owner_token,
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    assert (
+        await bridge.handle_inbox_delivery(await _lead_delivery(valid_agent_ans_with_delegated_auth))
+        is ReplayStatus.NEW
+    )
+    assert admitted_count["n"] == 3
+    delegated_admitted = next(
+        m
+        for m in deferred_inbox.messages
+        if m.msg_header.message_id == valid_agent_ans_with_delegated_auth.message_id
+    )
+    assert delegated_admitted.msg_header.from_agent_id == "researcher-2"
+    assert delegated_admitted.msg_meta.requester_type == RequesterType.AGENT_REQUESTER
 
     # 7. Standalone bridge without validator also refuses non-gateway task.answer.
     standalone = AgentProtocol1WorkBridge(
