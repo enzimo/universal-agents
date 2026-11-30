@@ -122,7 +122,7 @@ async def _reply_for(replies, task_id: str) -> Task:
 
 @pytest.mark.parametrize("resumed_turn_fails", [False, True], ids=["resumed_turn_answers", "resumed_turn_raises"])
 async def test_queue_keeps_moving_after_a_task_resumes_from_a_setup_wait(resumed_turn_fails: bool) -> None:
-    team_id = new_id("team_setup_wait")
+    team_id = new_id("sw")
     manager_id = new_id("manager")
     task_a = new_id("task_a")
     run_id = new_id("tool_setup_run")

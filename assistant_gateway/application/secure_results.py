@@ -53,8 +53,6 @@ from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionResult,
     ToolSetupResultV1,
 )
-from custom_messages.wire.frame import body_model
-from custom_transport.protocol1.durable_outbox import DurableOutboxError
 
 # The page ended; the chat request waits for the resumed task's reply.
 REQUEST_STATUS_WAITING_FOR_CREDENTIAL_RESULT = "waiting_for_credential_result"
@@ -182,9 +180,11 @@ class SecureResultPublisher:
                         correlation_id=correlation_id,
                     )
                 )
-        except (ValueError, TypeError, DurableOutboxError):
+        except (ValueError, TypeError):
             raise
         except Exception as error:  # noqa: BLE001 - transient publish failure; the caller keeps the result and sends it again
+            if any(cls.__name__ == "DurableOutboxError" for cls in type(error).__mro__):
+                raise
             self._log_not_sent(
                 SendOutcome.PUBLISH_FAILED, result, session, correlation_id, request_kind,
                 manager_id=manager_id, error=error,
@@ -204,23 +204,13 @@ class SecureResultPublisher:
             return SendOutcome.PUBLISH_FAILED
         return SendOutcome.SENT
 
-    @staticmethod
     def _validate_result_payload(
+        self,
         result: SecureCredentialCollectionResult | ToolSetupResultV1,
     ) -> None:
-        from assistant_gateway.protocol1_work import (
-            build_credential_form_result_body,
-            build_tool_setup_result_body,
-        )
-
-        if isinstance(result, SecureCredentialCollectionResult):
-            body = build_credential_form_result_body(result)
-            model, _shape = body_model("credential.form.result")
-            model.validate_python(body)
-        else:
-            body = build_tool_setup_result_body(result)
-            model, _shape = body_model("tool.setup.result")
-            model.validate_python(body)
+        validator = getattr(self._protocol1_work, "validate_secure_result", None)
+        if callable(validator):
+            validator(result)
 
     def _log_not_sent(
         self,

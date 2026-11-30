@@ -5195,7 +5195,7 @@ class UniversalAgent(BaseModel):
             msg_content,
             msg_meta,
             msg_header,
-            is_team_lead=bool(self.is_team_lead),
+            is_team_lead=bool(getattr(self, "is_team_lead", False)),
         ):
             self._logger.warning(
                 "Refused an obsolete gateway wrapper message on the legacy agent queue; "

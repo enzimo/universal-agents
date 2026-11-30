@@ -116,7 +116,7 @@ from custom_messages.enums import (
     TaskQueryReason,
 )
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import Receiver, VerifiedFrame
+from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model
 from custom_messages.wire.models import (
     CredentialFieldKind,
     CredentialVisibleKind,
@@ -1892,6 +1892,21 @@ class GatewayProtocol1WorkBridge:
             idempotency_key=signed.idempotency_key,
             subject=signed.subject,
         )
+
+    @staticmethod
+    def validate_secure_result(
+        result: SecureCredentialCollectionResult | ToolSetupResultV1,
+    ) -> None:
+        """Validate secure page result encoding and wire schema before recording a wait (C10)."""
+
+        if isinstance(result, SecureCredentialCollectionResult):
+            body = build_credential_form_result_body(result)
+            model, _shape = body_model("credential.form.result")
+            model.validate_python(body)
+        else:
+            body = build_tool_setup_result_body(result)
+            model, _shape = body_model("tool.setup.result")
+            model.validate_python(body)
 
     async def send_credential_form_result(
         self,

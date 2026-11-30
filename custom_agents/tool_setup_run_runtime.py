@@ -1030,6 +1030,38 @@ def outcome_for(agent: Any, run: ToolSetupRunV1) -> dict[str, Any]:
     return outcome(run, _names(agent, run))
 
 
+async def _advance_expired_tool_setup_run(
+    owner_agent: Any,
+    expired_result: ToolSetupResultV1,
+    task_id: str,
+) -> None:
+    """Apply an outbox-expired ``ToolSetupResultV1`` and continue the setup run on the agent loop (C06, C09)."""
+
+    applied = await apply_page_result(owner_agent, expired_result)
+    if applied.outcome is PageResultOutcome.APPLIED:
+        task_manager = getattr(owner_agent, "task_manager", None)
+        if task_manager is None:
+            task_info = None
+        else:
+            ops_runtime = getattr(task_manager, "operations_runtime", None)
+            if ops_runtime is not None and callable(getattr(ops_runtime, "run", None)):
+                task_info = await ops_runtime.run(task_manager.get_task_info, task_id)
+            else:
+                task_info = task_manager.get_task_info(task_id)
+        header = getattr(task_info, "header", None)
+        meta = getattr(task_info, "meta", None)
+        await continue_after_page_result(owner_agent, expired_result, applied, header, meta)
+
+
+def _register_outbox_expiry_hook() -> None:
+    from custom_agents.protocol1_work import register_expired_tool_setup_handler
+
+    register_expired_tool_setup_handler(_advance_expired_tool_setup_run)
+
+
+_register_outbox_expiry_hook()
+
+
 __all__ = [
     "AppliedPageResult",
     "PageResultOutcome",

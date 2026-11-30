@@ -2728,6 +2728,17 @@ def _unexpired_authority(
     return raw_authority if expires_at > now else None
 
 
+ExpiredToolSetupHandler = Callable[[Any, ToolSetupResultV1, str], Awaitable[None]]
+_EXPIRED_TOOL_SETUP_HANDLER: Optional[ExpiredToolSetupHandler] = None
+
+
+def register_expired_tool_setup_handler(handler: ExpiredToolSetupHandler) -> None:
+    """Register the higher-layer setup-run handler invoked when an outbound ``tool.setup.request`` expires."""
+
+    global _EXPIRED_TOOL_SETUP_HANDLER
+    _EXPIRED_TOOL_SETUP_HANDLER = handler
+
+
 async def _fail_expired_tool_setup_run_piece(
     owner_agent: Any,
     *,
@@ -2748,13 +2759,10 @@ async def _fail_expired_tool_setup_run_piece(
     owner = str(setup.get("owner") or "").strip()
     if not tool_id or not kind or not owner:
         return
+    handler = _EXPIRED_TOOL_SETUP_HANDLER
+    if handler is None:
+        return
     try:
-        from custom_agents.tool_setup_run_runtime import (
-            PageResultOutcome,
-            apply_page_result,
-            continue_after_page_result,
-        )
-
         expired_result = ToolSetupResultV1(
             setup_request_id=setup_request_id,
             status=TOOL_SETUP_UNAVAILABLE,
@@ -2769,21 +2777,9 @@ async def _fail_expired_tool_setup_run_piece(
             message="The tool setup request expired before reaching the gateway.",
             step_id=_optional_str(setup, "step_id"),
         )
+
         async def _advance_setup_run() -> None:
-            applied = await apply_page_result(owner_agent, expired_result)
-            if applied.outcome is PageResultOutcome.APPLIED:
-                task_manager = getattr(owner_agent, "task_manager", None)
-                if task_manager is None:
-                    task_info = None
-                else:
-                    ops_runtime = getattr(task_manager, "operations_runtime", None)
-                    if ops_runtime is not None and callable(getattr(ops_runtime, "run", None)):
-                        task_info = await ops_runtime.run(task_manager.get_task_info, task_id)
-                    else:
-                        task_info = task_manager.get_task_info(task_id)
-                header = getattr(task_info, "header", None)
-                meta = getattr(task_info, "meta", None)
-                await continue_after_page_result(owner_agent, expired_result, applied, header, meta)
+            await handler(owner_agent, expired_result, task_id)
 
         agent_loop = getattr(owner_agent, "_runtime_loop", None)
         current_loop = asyncio.get_running_loop()
