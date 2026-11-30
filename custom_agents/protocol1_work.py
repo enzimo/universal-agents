@@ -776,6 +776,7 @@ TaskAnswerAdmissionHandler = Callable[
     [DecodedProtocol1TaskAnswer, ReplayAdmission],
     Awaitable[ReplayStatus],
 ]
+TaskAnswerAuthorizer = Callable[[VerifiedFrame, DecodedProtocol1TaskAnswer], Any]
 ControlDeliveryHandler = Callable[[DurableDelivery], Awaitable[ReplayStatus]]
 AgentLoopRunner = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
 
@@ -809,6 +810,7 @@ class AgentProtocol1WorkBridge:
         identity_provider: Callable[[], HostIdentity],
         on_task_request: TaskRequestAdmissionHandler,
         on_task_answer: Optional[TaskAnswerAdmissionHandler] = None,
+        validate_task_answer: Optional[TaskAnswerAuthorizer] = None,
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
         inbox_ready: Optional[Callable[[], Any]] = None,
         person_resolver: Optional[Callable[[str], Optional[str]]] = None,
@@ -831,6 +833,7 @@ class AgentProtocol1WorkBridge:
         self._identity_provider = identity_provider
         self._on_task_request = on_task_request
         self._on_task_answer = on_task_answer
+        self._validate_task_answer = validate_task_answer
         self._on_control_delivery = on_control_delivery
         self._inbox_ready = inbox_ready
         self._person_resolver = person_resolver
@@ -1015,10 +1018,43 @@ class AgentProtocol1WorkBridge:
         *,
         taken_over_from_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
-        body = delivery.verified.raw.get("body")
+        verified = delivery.verified
+        body = verified.raw.get("body")
         task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
         if self._on_task_answer is None:
             raise DeliveryRefused("task_unknown", task_id=task_id or None)
+        cert_roles = set(verified.certificate.roles) if verified.certificate is not None else set()
+        raw_issuer_agent = verified.frame.issuer.agent
+        issuer_agent = raw_issuer_agent.strip() if isinstance(raw_issuer_agent, str) and raw_issuer_agent.strip() else None
+        sender_is_gateway = "gateway" in cert_roles and issuer_agent is None
+        if sender_is_gateway:
+            authority = verified.authority
+            bound_to = getattr(getattr(authority, "token", None), "bound_to", None) if authority is not None else None
+            if (
+                authority is None
+                or getattr(bound_to, "type", None) != "root_task"
+                or not str(getattr(bound_to, "id", "") or "").strip()
+            ):
+                self._logger.warning(
+                    "Agent refused gateway task.answer without a valid root_task authority token. "
+                    "event=agent_task_answer_missing_authority agent_id=%s task_id=%s message_id=%s",
+                    self.agent_id,
+                    task_id or "-",
+                    verified.frame.message_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=task_id or None)
+        elif self._validate_task_answer is None:
+            self._logger.warning(
+                "Agent refused non-gateway task.answer because no agent-to-agent question validator is configured. "
+                "event=agent_task_answer_not_gateway agent_id=%s task_id=%s message_id=%s "
+                "issuer_runtime=%s issuer_agent=%s",
+                self.agent_id,
+                task_id or "-",
+                verified.frame.message_id,
+                verified.frame.issuer.runtime,
+                verified.frame.issuer.agent or "-",
+            )
+            raise DeliveryRefused("not_holder", task_id=task_id or None)
         answer_text_override: Optional[str] = None
         raw_text_file = body.get("text_file") if isinstance(body, Mapping) else None
         if isinstance(raw_text_file, Mapping):
@@ -1063,6 +1099,15 @@ class AgentProtocol1WorkBridge:
                 exc,
             )
             raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+        if self._validate_task_answer is not None:
+            validator = self._validate_task_answer
+
+            async def _run_validate() -> None:
+                res = validator(verified, decoded)
+                if inspect.isawaitable(res):
+                    await res
+
+            await self._invoke_on_agent_loop(_run_validate)
         answer_handler = self._on_task_answer
         return await self._invoke_on_agent_loop(
             lambda: answer_handler(decoded, delivery.admission)
@@ -1726,6 +1771,7 @@ def create_agent_protocol1_work_bridge(
     identity_provider: Callable[[], HostIdentity],
     on_task_request: TaskRequestAdmissionHandler,
     on_task_answer: Optional[TaskAnswerAdmissionHandler] = None,
+    validate_task_answer: Optional[TaskAnswerAuthorizer] = None,
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
     inbox_ready: Optional[Callable[[], Any]] = None,
     person_resolver: Optional[Callable[[str], Optional[str]]] = None,
@@ -1762,6 +1808,7 @@ def create_agent_protocol1_work_bridge(
         identity_provider=identity_provider,
         on_task_request=on_task_request,
         on_task_answer=on_task_answer,
+        validate_task_answer=validate_task_answer,
         on_control_delivery=on_control_delivery,
         inbox_ready=inbox_ready,
         person_resolver=person_resolver,
@@ -2102,6 +2149,121 @@ def build_agent_protocol1_work_bridge(
             on_admitted()
         return status
 
+    def _validate_task_answer(
+        verified: VerifiedFrame,
+        decoded: DecodedProtocol1TaskAnswer,
+    ) -> None:
+        """Enforce gateway authority for person questions/pauses and open-question matching for agent answers (F3)."""
+
+        agent_logger = getattr(agent, "_logger", _LOGGER)
+        cert_roles = set(verified.certificate.roles) if verified.certificate is not None else set()
+        raw_issuer_agent = verified.frame.issuer.agent
+        issuer_agent = raw_issuer_agent.strip() if isinstance(raw_issuer_agent, str) and raw_issuer_agent.strip() else None
+        sender_is_gateway = "gateway" in cert_roles and issuer_agent is None
+        parent_task_info = agent.task_manager.get_task_info(decoded.task_id)
+
+        if sender_is_gateway:
+            authority = verified.authority
+            bound_to = getattr(getattr(authority, "token", None), "bound_to", None) if authority is not None else None
+            authority_root = str(getattr(bound_to, "id", "") or "").strip()
+            if authority is None or getattr(bound_to, "type", None) != "root_task" or not authority_root:
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            if parent_task_info is not None:
+                if parent_task_info.owner_person_id and decoded.canonical_user_id != parent_task_info.owner_person_id:
+                    agent_logger.warning(
+                        "Agent refused gateway task.answer whose authority person disagreed with task owner. "
+                        "event=agent_task_answer_owner_mismatch agent_id=%s task_id=%s "
+                        "expected_owner=%s actual_owner=%s message_id=%s",
+                        agent_id,
+                        decoded.task_id,
+                        parent_task_info.owner_person_id,
+                        decoded.canonical_user_id or "-",
+                        verified.frame.message_id,
+                    )
+                    raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+                task_gw_ctx = getattr(parent_task_info.meta, "gateway_context", None)
+                task_token = getattr(task_gw_ctx, "task_context", None)
+                task_bound = getattr(task_token, "bound_to", None)
+                expected_root = str(getattr(task_bound, "id", "") or "").strip()
+                if not expected_root and parent_task_info.task.parent_task_id is None:
+                    expected_root = parent_task_info.task.task_id
+                if expected_root and authority_root != expected_root:
+                    agent_logger.warning(
+                        "Agent refused gateway task.answer whose authority root_task_id disagreed with task. "
+                        "event=agent_task_answer_root_task_mismatch agent_id=%s task_id=%s "
+                        "expected_root=%s actual_root=%s message_id=%s",
+                        agent_id,
+                        decoded.task_id,
+                        expected_root,
+                        authority_root,
+                        verified.frame.message_id,
+                    )
+                    raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            return
+
+        if not issuer_agent or parent_task_info is None:
+            agent_logger.warning(
+                "Agent refused non-gateway task.answer for unknown task or unnamed issuer. "
+                "event=agent_task_answer_not_holder agent_id=%s task_id=%s issuer_agent=%s message_id=%s",
+                agent_id,
+                decoded.task_id,
+                issuer_agent or "-",
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+        if (
+            parent_task_info.meta.requester_type == RequesterType.USER_REQUESTER
+            or parent_task_info.task.parent_task_id is None
+        ):
+            agent_logger.warning(
+                "Agent refused non-gateway task.answer on a top-level person task. "
+                "event=agent_task_answer_person_task_forged agent_id=%s task_id=%s issuer_agent=%s message_id=%s",
+                agent_id,
+                decoded.task_id,
+                issuer_agent,
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+        if agent.task_manager.get_pending_recoverable_pause(decoded.task_id) is not None:
+            agent_logger.warning(
+                "Agent refused non-gateway task.answer while task has a pending recoverable runtime pause. "
+                "event=agent_task_answer_pause_forged agent_id=%s task_id=%s issuer_agent=%s message_id=%s",
+                agent_id,
+                decoded.task_id,
+                issuer_agent,
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+        queries = list(agent.task_manager.get_task_queries(decoded.task_id))
+        open_request: Optional[TaskQuery] = None
+        for query in queries:
+            if query.task_query_id != decoded.question_id:
+                continue
+            if query.query_type == MessageMetaType.REQUEST:
+                open_request = query
+            elif query.query_type == MessageMetaType.RESPONSE:
+                open_request = None
+        asked_agent = str(getattr(parent_task_info.header, "from_agent_id", "") or "").strip()
+        if (
+            open_request is None
+            or open_request.query_reason == TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE
+            or not asked_agent
+            or asked_agent != issuer_agent
+            or issuer_agent == agent_id
+        ):
+            agent_logger.warning(
+                "Agent refused non-gateway task.answer that did not match an open agent question to issuer. "
+                "event=agent_task_answer_agent_mismatch agent_id=%s task_id=%s question_id=%s "
+                "issuer_agent=%s expected_agent=%s message_id=%s",
+                agent_id,
+                decoded.task_id,
+                decoded.question_id,
+                issuer_agent,
+                asked_agent or "-",
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+
     async def _admit_answer(
         decoded: DecodedProtocol1TaskAnswer,
         replay_admission: ReplayAdmission,
@@ -2128,6 +2290,7 @@ def build_agent_protocol1_work_bridge(
         identity_provider=_identity_provider,
         on_task_request=_admit_request,
         on_task_answer=_admit_answer,
+        validate_task_answer=_validate_task_answer,
         inbox_ready=inbox_ready,
         person_resolver=_person_resolver,
         gone_agent_ids=gone_agent_ids,

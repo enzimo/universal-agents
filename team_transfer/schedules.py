@@ -986,38 +986,58 @@ def _strip_legacy_schedule_credentials(
         return record, None
     meta = doc.get("payload_meta")
     gw = meta.get("gateway_context") if isinstance(meta, dict) else None
-    if not isinstance(gw, dict):
-        return record, None
 
     synthesized_target: Optional[dict[str, Any]] = None
-    legacy_session_key = str(gw.get("session_key") or "").strip()
-    schedule_id = str(doc.get("schedule_id") or record.get("record_id") or "").strip()
-    if legacy_session_key and schedule_id and schedule_id not in existing_target_ids:
-        raw_conv = meta.get("conversation_id") if isinstance(meta, dict) else None
-        conversation_id = str(raw_conv).strip() if isinstance(raw_conv, str) and raw_conv.strip() else None
-        raw_owner = gw.get("canonical_user_id") or doc.get("owner_canonical_user_id")
-        owner_person_id = str(raw_owner).strip() if isinstance(raw_owner, str) and raw_owner.strip() else None
-        synthesized_target = _record(
-            ScheduleRecordKind.SCHEDULED_TARGET,
-            schedule_id,
-            target=ScheduledTargetV1(
-                schedule_id=schedule_id,
-                session_key=legacy_session_key,
-                conversation_id=conversation_id,
-                owner_person_id=owner_person_id,
-            ),
-        )
-        existing_target_ids.add(schedule_id)
-
     changed = False
-    for key in ("task_context", "schedule_run", "delivery_ref"):
-        if gw.get(key) is not None:
-            gw[key] = None
-            changed = True
-    for legacy_chat_key in ("session_key", "channel_name", "user_id", "chat_id", "thread_id"):
-        if legacy_chat_key in gw:
-            gw.pop(legacy_chat_key, None)
-            changed = True
+    if isinstance(gw, dict):
+        legacy_session_key = str(gw.get("session_key") or "").strip()
+        schedule_id = str(doc.get("schedule_id") or record.get("record_id") or "").strip()
+        if legacy_session_key and schedule_id and schedule_id not in existing_target_ids:
+            raw_conv = meta.get("conversation_id") if isinstance(meta, dict) else None
+            conversation_id = str(raw_conv).strip() if isinstance(raw_conv, str) and raw_conv.strip() else None
+            raw_owner = gw.get("canonical_user_id") or doc.get("owner_canonical_user_id")
+            owner_person_id = str(raw_owner).strip() if isinstance(raw_owner, str) and raw_owner.strip() else None
+            synthesized_target = _record(
+                ScheduleRecordKind.SCHEDULED_TARGET,
+                schedule_id,
+                target=ScheduledTargetV1(
+                    schedule_id=schedule_id,
+                    session_key=legacy_session_key,
+                    conversation_id=conversation_id,
+                    owner_person_id=owner_person_id,
+                ),
+            )
+            existing_target_ids.add(schedule_id)
+
+        for key in ("task_context", "schedule_run", "delivery_ref"):
+            if gw.get(key) is not None:
+                gw[key] = None
+                changed = True
+        for legacy_chat_key in ("session_key", "channel_name", "user_id", "chat_id", "thread_id"):
+            if legacy_chat_key in gw:
+                gw.pop(legacy_chat_key, None)
+                changed = True
+
+    # Strip pre-6a non-blob attachment storage_refs (e.g. storage_type="local" or "nats_object_store")
+    # so v3-v7 schedule archives validate cleanly against step 6a's blob-only AttachmentStorageRef (F20).
+    payload = doc.get("payload")
+    raw_attachments = payload.get("attachments") if isinstance(payload, dict) else None
+    if isinstance(raw_attachments, list):
+        for attachment in raw_attachments:
+            if not isinstance(attachment, dict):
+                continue
+            raw_refs = attachment.get("storage_refs")
+            if not isinstance(raw_refs, list):
+                continue
+            filtered_refs = [
+                ref
+                for ref in raw_refs
+                if isinstance(ref, dict) and str(ref.get("storage_type") or "") == "blob"
+            ]
+            if len(filtered_refs) != len(raw_refs):
+                attachment["storage_refs"] = filtered_refs
+                changed = True
+
     if not changed:
         return record, synthesized_target
     dumped = yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)

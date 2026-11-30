@@ -77,7 +77,9 @@ def _task_result_sender_flags(verified: Any) -> tuple[bool, bool]:
 
     cert_roles = set(verified.certificate.roles) if verified.certificate is not None else set()
     session = verified.session
-    sender_is_team_services = "team_services" in cert_roles and verified.frame.issuer.agent is None
+    raw_agent = verified.frame.issuer.agent
+    has_agent = isinstance(raw_agent, str) and bool(raw_agent.strip())
+    sender_is_team_services = "team_services" in cert_roles and not has_agent
     sender_is_lead = "lead_host" in cert_roles and session is not None and session.agent_role == "lead"
     return sender_is_lead, sender_is_team_services
 

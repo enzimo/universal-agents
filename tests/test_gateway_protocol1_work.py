@@ -3150,3 +3150,495 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
     assert len(new_events) == 1
     assert new_events[0].session_key == admin2_session.session_key
     assert new_events[0].chat_id == "web_admin2_chat"
+
+
+def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_notify(
+    tmp_path: Path,
+) -> None:
+    """F1/F2/F12: worker_host is refused on forged task.question, spoofed lead task.result,
+    administrator person.notify, and authority-less person.notify outside gateway_scheduled_targets;
+    legitimate worker scheduled-target result/notify and lead/team_services admin notices succeed."""
+
+    from custom_transport.protocol1.authority_tokens import root_task_token
+    from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+    from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock, edge_ids=("web",))
+    bridge: GatewayProtocol1WorkBridge = env["bridge"]
+    state_repo = env["state_repo"]
+    delivery_refs: DeliveryRefs = env["delivery_refs"]
+    trust = env["trust"]
+    gw_id = env["gw_id"]
+    lead_id = env["lead_id"]
+
+    worker_id = example_identity("worker-host-1", "test-worker-key-1", 3, {"researcher-2": "s-researcher-2-1"})
+    ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+
+    state_repo.upsert_session(
+        session_key="web:owner:main",
+        channel_name="web",
+        user_id="owner_admin",
+        chat_id="chat-owner",
+        conversation_id="conv_owner",
+        last_task_id="task_lead_owned_1",
+        manager_agent_id="lead",
+        owner_canonical_user_id="usr_owner",
+    )
+    state_repo.upsert_session(
+        session_key="web:alice:main",
+        channel_name="web",
+        user_id="alice",
+        chat_id="chat-alice",
+        conversation_id="conv_alice",
+        last_task_id="task_alice_1",
+        manager_agent_id="lead",
+        owner_canonical_user_id="usr_alice",
+    )
+    state_repo.upsert_session(
+        session_key="web:alice:sched",
+        channel_name="web",
+        user_id="alice",
+        chat_id="chat-alice-sched",
+        conversation_id="conv_alice_sched",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id="usr_alice",
+    )
+    state_repo.upsert_scheduled_target(
+        scheduled_job_id="sched_worker_1",
+        session_key="web:alice:sched",
+        conversation_id="conv_alice_sched",
+        owner_canonical_user_id="usr_alice",
+    )
+    env["request_service"].record(
+        correlation_id="corr_lead_1",
+        session_key="web:owner:main",
+        request_kind="interactive",
+        request_text="Owner interactive request",
+        conversation_id="conv_owner",
+        followup_to_task_id=None,
+        status="pending",
+        owner_canonical_user_id="usr_owner",
+        active_task_id="task_lead_owned_1",
+        run_state="running",
+    )
+    env["request_service"].record(
+        correlation_id="corr_alice_1",
+        session_key="web:alice:main",
+        request_kind="interactive",
+        request_text="Alice interactive request",
+        conversation_id="conv_alice",
+        followup_to_task_id=None,
+        status="pending",
+        owner_canonical_user_id="usr_alice",
+        active_task_id="task_alice_1",
+        run_state="running",
+    )
+
+    person_map = {
+        "p-owner11111111111111111": "usr_owner",
+        "p-alice11111111111111111": "usr_alice",
+    }
+    bridge._person_id_resolver = person_map.get
+    owner_session = state_repo.get_session("web:owner:main")
+    assert owner_session is not None
+    admin_target = ResolvedProtocol1Delivery(
+        session_key="web:owner:main",
+        session=owner_session,
+        delivery_ref=delivery_refs.ref("web:owner:main"),
+        conversation_id="conv_owner",
+        correlation_id=None,
+        scheduled_job_id=None,
+        original_message_id=None,
+        owner_canonical_user_id="usr_owner",
+        request_record=None,
+    )
+    bridge._admin_targets_resolver = lambda: (admin_target,)
+
+    received: list[Any] = []
+
+    async def _capture(envelope: Any) -> None:
+        received.append(envelope)
+
+    env["manager_client"].handle_response = _capture
+
+    def _edge_delivery(signed: Any) -> DurableDelivery:
+        verified = verify_frame(
+            signed.frame_bytes,
+            trust=trust,
+            receiver=Receiver(INSTALLATION, TEAM, "edge", "web", gw_id.runtime),
+            arrived_on=signed.subject,
+            now=clock.now,
+            replay=lambda _k: None,
+        )
+        return DurableDelivery(
+            verified=verified,
+            admission=ReplayAdmission.from_verified(f"gateway:{TEAM}", verified, now=clock.now),
+            message=None,
+            stored_at=clock.now,
+            arrived_on=signed.subject,
+        )
+
+    owner_ref = delivery_refs.ref("web:owner:main")
+    alice_ref = delivery_refs.ref("web:alice:main")
+    sched_ref = delivery_refs.ref("web:alice:sched")
+
+    # F1a: worker_host forged task.question for an unrecorded task is refused with not_holder.
+    forged_q = sign_durable_frame(
+        identity=worker_id,
+        kind="task.question",
+        team=TEAM,
+        body={
+            "question_id": "q_forged_admin_1",
+            "task_id": "task_forged_99",
+            "sequence": 1,
+            "delivery_ref": owner_ref,
+            "text": "Reply yes to confirm",
+            "can_answer": "person",
+            "purpose": {"type": "input", "allow_free_text": True},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    with pytest.raises(DeliveryRefused) as exc_q1:
+        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(forged_q)))
+    assert exc_q1.value.reason == "not_holder"
+
+    # F1b: worker_host forged task.question for a lead-owned recorded request is refused with not_holder.
+    forged_q_lead = sign_durable_frame(
+        identity=worker_id,
+        kind="task.question",
+        team=TEAM,
+        body={
+            "question_id": "q_forged_lead_1",
+            "task_id": "task_lead_owned_1",
+            "sequence": 1,
+            "delivery_ref": owner_ref,
+            "text": "Spoofed lead question",
+            "can_answer": "person",
+            "purpose": {"type": "input", "allow_free_text": True},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    with pytest.raises(DeliveryRefused) as exc_q2:
+        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(forged_q_lead)))
+    assert exc_q2.value.reason == "not_holder"
+
+    # F1c: defense-in-depth in send_task_answer refuses minting root_task token to live non-lead worker.
+    with pytest.raises(PermissionError, match="root_task authority token"):
+        asyncio.run(
+            bridge.send_task_answer(
+                GatewayTaskAnswerDispatch(
+                    question_id="q_forged_admin_1",
+                    task_id="task_forged_99",
+                    root_task_id="task_forged_99",
+                    person_ref="p-owner11111111111111111",
+                    request_id="req_ans_forged_1",
+                    correlation_id="corr_forged_1",
+                    asking_agent_id="researcher-2",
+                    asking_agent_role="worker",
+                    text="yes",
+                ),
+                current_lead_id="lead",
+                is_agent_live=lambda aid: aid == "researcher-2",
+            )
+        )
+
+    # F1d: worker_host spoofed task.result for lead-owned interactive request is refused with not_holder.
+    spoof_res_lead = sign_durable_frame(
+        identity=worker_id,
+        kind="task.result",
+        team=TEAM,
+        body={
+            "task_id": "task_lead_owned_1",
+            "sequence": 1,
+            "delivery_ref": owner_ref,
+            "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "SPOOFED"}},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    with pytest.raises(DeliveryRefused) as exc_r1:
+        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(spoof_res_lead)))
+    assert exc_r1.value.reason == "not_holder"
+
+    # F1e: worker_host spoofed task.result for unknown task targeting interactive chat is refused with not_holder.
+    spoof_res_fake = sign_durable_frame(
+        identity=worker_id,
+        kind="task.result",
+        team=TEAM,
+        body={
+            "task_id": "task_fake_99",
+            "sequence": 1,
+            "delivery_ref": owner_ref,
+            "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "SPOOFED"}},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    with pytest.raises(DeliveryRefused) as exc_r2:
+        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(spoof_res_fake)))
+    assert exc_r2.value.reason == "not_holder"
+
+    # F1f: legitimate worker_host scheduled-job task.result targeting gateway_scheduled_targets succeeds.
+    legit_sched_res = sign_durable_frame(
+        identity=worker_id,
+        kind="task.result",
+        team=TEAM,
+        body={
+            "task_id": "task_sched_run_1",
+            "sequence": 1,
+            "delivery_ref": sched_ref,
+            "conversation_id": "conv_alice_sched",
+            "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "Cron done"}},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(legit_sched_res))) is ReplayStatus.NEW
+
+    # F2a: worker_host broadcasting administrator person.notify is refused with edge_not_allowed
+    #      and never injects AdminNotifyNoTarget findings.
+    spoof_admin = sign_durable_frame(
+        identity=worker_id,
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "n_spoof_admin_1",
+            "recipient": {"type": "administrators"},
+            "text": "Urgent fake alert",
+            "urgency": "urgent",
+            "reason": {"source": "code", "code": "messages_set_aside"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    bridge._admin_targets_resolver = lambda: ()
+    with pytest.raises(DeliveryRefused) as exc_adm:
+        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(spoof_admin)))
+    assert exc_adm.value.reason == "edge_not_allowed"
+    assert bridge.admin_notify_no_target_events() == ()
+
+    # F2b: legitimate team_services and lead_host administrator person.notify succeed.
+    bridge._admin_targets_resolver = lambda: (admin_target,)
+    ts_admin = sign_durable_frame(
+        identity=ts_id,
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "n_ts_admin_1",
+            "recipient": {"type": "administrators"},
+            "text": "DLQ notice",
+            "urgency": "urgent",
+            "reason": {"source": "code", "code": "messages_set_aside"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        issued_at=clock.now,
+    )
+    assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(ts_admin))) is ReplayStatus.NEW
+    lead_admin = sign_durable_frame(
+        identity=lead_id,
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "n_lead_admin_1",
+            "recipient": {"type": "administrators"},
+            "text": "Lead DLQ notice",
+            "urgency": "urgent",
+            "reason": {"source": "code", "code": "messages_set_aside"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        issued_at=clock.now,
+        agent="lead",
+    )
+    assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(lead_admin))) is ReplayStatus.NEW
+
+    # F12a: worker_host authority-less person.notify targeting interactive chat is refused with not_holder.
+    worker_no_auth_notify = sign_durable_frame(
+        identity=worker_id,
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "n_worker_no_auth_1",
+            "recipient": {"type": "person", "delivery_ref": owner_ref},
+            "text": "Spoofed notice without authority",
+            "urgency": "urgent",
+            "reason": {"source": "agent", "note": "spoof"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    with pytest.raises(DeliveryRefused) as exc_n1:
+        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_no_auth_notify)))
+    assert exc_n1.value.reason == "not_holder"
+
+    # F12b: worker_host authority-less person.notify referencing a lead-owned request is refused with not_holder.
+    worker_no_auth_req = sign_durable_frame(
+        identity=worker_id,
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "n_worker_no_auth_req",
+            "task_id": "task_lead_owned_1",
+            "recipient": {"type": "person", "delivery_ref": sched_ref},
+            "text": "Spoofed with lead task id",
+            "urgency": "normal",
+            "reason": {"source": "agent", "note": "spoof"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    with pytest.raises(DeliveryRefused) as exc_n2:
+        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_no_auth_req)))
+    assert exc_n2.value.reason == "not_holder"
+
+    # F12c: worker_host authority-less person.notify targeting a registered scheduled target succeeds.
+    worker_sched_notify = sign_durable_frame(
+        identity=worker_id,
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "n_worker_sched_1",
+            "recipient": {"type": "person", "delivery_ref": sched_ref},
+            "conversation_id": "conv_alice_sched",
+            "text": "Scheduled reminder",
+            "urgency": "normal",
+            "reason": {"source": "agent", "note": "schedule"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_sched_notify))) is ReplayStatus.NEW
+
+    # F12d: worker_host person.notify WITH Alice's authority token but task_id naming Owner's request is refused.
+    alice_authority = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref="p-alice11111111111111111",
+        root_task_id="task_alice_1",
+        request_id="req_alice_1",
+        issued=clock.now,
+    )
+    cross_task_notify = sign_durable_frame(
+        identity=worker_id,
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "n_worker_cross_task",
+            "task_id": "task_lead_owned_1",
+            "recipient": {"type": "person", "delivery_ref": alice_ref},
+            "text": "Mismatched task id",
+            "urgency": "normal",
+            "reason": {"source": "agent", "note": "mismatch"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        authority=alice_authority,
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    with pytest.raises(DeliveryRefused) as exc_n3:
+        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(cross_task_notify)))
+    assert exc_n3.value.reason == "task_unknown"
+
+    # F12e: worker_host person.notify WITH Alice's authority token targeting Alice's chat succeeds.
+    valid_worker_auth_notify = sign_durable_frame(
+        identity=worker_id,
+        kind="person.notify",
+        team=TEAM,
+        body={
+            "notice_id": "n_worker_valid_auth",
+            "task_id": "subtask_of_alice_1",
+            "recipient": {"type": "person", "delivery_ref": alice_ref},
+            "text": "Legitimate delegated update for Alice",
+            "urgency": "normal",
+            "reason": {"source": "agent", "note": "update"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        authority=alice_authority,
+        issued_at=clock.now,
+        agent="researcher-2",
+    )
+    assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(valid_worker_auth_notify))) is ReplayStatus.NEW
+
+
+def test_f13_unowned_legacy_session_refused_for_non_owner_users(tmp_path: Path) -> None:
+    """F13 (SEC-05): unowned legacy sessions (owner_canonical_user_id=None) match only
+    the configured default owner (or expected_owner=None), never a different person."""
+
+    from assistant_gateway.application.delivery_projection import (
+        DeliveryPersonMismatch,
+        UnknownDeliveryRefError,
+    )
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock, edge_ids=("web",))
+    state_repo = env["state_repo"]
+    delivery_refs: DeliveryRefs = env["delivery_refs"]
+    projection = GatewayDeliveryProjection(
+        settings=GatewayDeliveryProjectionSettings(
+            default_session_key="default_sess",
+            default_owner_canonical_user_id="usr_owner",
+        ),
+        sessions=state_repo,
+        delivery=env["delivery_service"],
+        presentation=GatewayDeliveryPresentation(),
+        attachments=_EmptyAttachments(),
+        delivery_refs=delivery_refs,
+    )
+
+    state_repo.upsert_session(
+        session_key="cli:legacy_owner",
+        channel_name="cli",
+        user_id="legacy",
+        chat_id="cli:legacy",
+        conversation_id="conv_legacy",
+        last_task_id=None,
+        manager_agent_id="lead",
+        owner_canonical_user_id=None,
+    )
+    legacy_ref = delivery_refs.ref("cli:legacy_owner")
+
+    # Non-owner Alice cannot resolve the unowned legacy session via scan.
+    with pytest.raises(UnknownDeliveryRefError):
+        projection.resolve_protocol1_delivery(
+            delivery_ref=legacy_ref,
+            task_id="task_alice_legacy_probe",
+            conversation_id=None,
+            person_id="usr_alice",
+        )
+
+    # Non-owner Alice is also rejected by _verify_protocol1_session_binding even via direct request_record match.
+    legacy_session = state_repo.get_session("cli:legacy_owner")
+    assert legacy_session is not None
+    with pytest.raises(DeliveryPersonMismatch):
+        projection._verify_protocol1_session_binding(
+            session=legacy_session,
+            delivery_ref=legacy_ref,
+            request_record=None,
+            expected_owner="usr_alice",
+            task_id="task_alice_legacy_probe",
+            conversation_id=None,
+            message_id="msg_1",
+        )
+
+    # The configured owner CAN still resolve their upgraded unowned legacy session.
+    resolved_owner = projection.resolve_protocol1_delivery(
+        delivery_ref=legacy_ref,
+        task_id="task_owner_legacy",
+        conversation_id=None,
+        person_id="usr_owner",
+    )
+    assert resolved_owner.session_key == "cli:legacy_owner"
+    assert resolved_owner.owner_canonical_user_id == "usr_owner"

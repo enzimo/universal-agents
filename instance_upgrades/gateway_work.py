@@ -66,6 +66,7 @@ from nats.js.errors import APIError, NotFoundError
 
 from access_control.people import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
+from custom_messages.enums import RequesterType
 from custom_messages.wire.kinds import MAX_FRAME_BYTES
 from custom_transport.nats_topology import (
     jetstream_context,
@@ -147,12 +148,12 @@ _HELD_ROW_JSON_COLUMNS: Final[tuple[str, ...]] = (
 # Conservative per-message overhead for dlq.notice + headers when checking UA1_DLQ_<team> room.
 _DLQ_NOTICE_OVERHEAD_BYTES: Final[int] = 4096
 
-# Old wrapper content classes moved to protocol 1 in step 6a.
+# Old wrapper content classes moved to protocol 1 or deleted in step 6a.
 _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
-    {"UserNotification", "DeliveryReceipt"}
+    {"UserNotification", "DeliveryReceipt", "AutomationMessage"}
 )
 _MOVED_GATEWAY_CLASSES: Final[frozenset[str]] = frozenset(
-    {"Task", "TaskQuery", "UserNotification", "DeliveryReceipt"}
+    {"Task", "TaskQuery", "UserNotification", "DeliveryReceipt", "AutomationMessage"}
 )
 
 
@@ -325,6 +326,11 @@ def _table_columns(conn: Any, dialect: SqlDialect, table: str) -> set[str]:
 def _row_values(row: Any) -> tuple[Any, ...]:
     if isinstance(row, tuple):
         return row
+    values = getattr(row, "_values", None)
+    if isinstance(values, tuple):
+        return values
+    if isinstance(row, Mapping):
+        return tuple(row.values())
     return tuple(row)
 
 
@@ -614,6 +620,8 @@ def _raw_may_contain_legacy_data(raw: str | None) -> bool:
             "storage_type",
             "DeliveryReceipt",
             "UserNotification",
+            "AutomationMessage",
+            "automation_id",
             "source_gateway_session_key",
             "source_channel_name",
             "source_chat_id",
@@ -759,10 +767,15 @@ def _deferred_item_obsolete_class(item: Any) -> str | None:
     content = item.get("msg_content")
     if not isinstance(content, Mapping):
         return None
+    msg_cls = content.get("message_class")
+    if msg_cls in ("UserNotification", "DeliveryReceipt", "AutomationMessage"):
+        return str(msg_cls)
     if "notification_id" in content and "urgency" in content and "text" in content:
         return "UserNotification"
     if "delivered_at" in content and "delivery_via" in content and "task_id" in content and "conversation_id" in content:
         return "DeliveryReceipt"
+    if "automation_id" in content or "automation_type" in content:
+        return "AutomationMessage"
     return None
 
 
@@ -780,7 +793,10 @@ def _convert_agent_deferred_messages(conn: Any, dialect: SqlDialect, ctx: _Upgra
         if not raw_messages or not _raw_may_contain_legacy_data(raw_messages):
             # Still inspect for obsolete deferred wrapper entries even without chat fields.
             if not raw_messages or (
-                '"notification_id"' not in raw_messages and '"delivery_via"' not in raw_messages
+                '"notification_id"' not in raw_messages
+                and '"delivery_via"' not in raw_messages
+                and '"automation_id"' not in raw_messages
+                and '"AutomationMessage"' not in raw_messages
             ):
                 continue
         parsed = json.loads(raw_messages)
@@ -1359,7 +1375,7 @@ def _is_gateway_user_requester_envelope(raw_bytes: bytes, msg_class: str) -> boo
     if not isinstance(meta, Mapping) or not isinstance(content, Mapping):
         return False
     requester_type = str(meta.get("requester_type") or "").strip().lower()
-    if requester_type != "user_requester":
+    if requester_type != RequesterType.USER_REQUESTER.value:
         return False
     if msg_class == "Task":
         # Delegated tasks always carry parent_task_id and stay on the delegation path until step 7a.
@@ -1378,10 +1394,15 @@ def _infer_legacy_message_class(raw_bytes: bytes) -> str | None:
     content = parsed.get("msg_content")
     if not isinstance(content, Mapping):
         return None
+    msg_cls = content.get("message_class")
+    if isinstance(msg_cls, str) and msg_cls.strip():
+        return msg_cls.strip()
     if "notification_id" in content and "urgency" in content:
         return "UserNotification"
     if "delivered_at" in content and "delivery_via" in content:
         return "DeliveryReceipt"
+    if "automation_id" in content or "automation_type" in content:
+        return "AutomationMessage"
     if "steering_type" in content:
         return "TaskSteering"
     if "task_query_id" in content:
@@ -1508,7 +1529,7 @@ async def _check_dlq_room(
         raise DeadLetterRoomInsufficientError(
             f"Cannot set aside {len(moved_messages)} old queued message(s) into {dlq_stream}: "
             f"need about {required_bytes:,} bytes, but only {available:,} bytes are free "
-            f"(used {current_bytes:,} of {max_bytes:,} bytes). Increase transport.queues.max_bytes.dlq "
+            f"(used {current_bytes:,} of {max_bytes:,} bytes). Increase transport.queues.max_bytes.dead_letter "
             f"or clear older dead letters, then start again. Nothing in the old work stream was changed."
         )
 
@@ -1519,6 +1540,7 @@ async def _delete_obsolete_lead_consumers(
     """Delete the obsolete ``lead_<team>`` consumer(s) on ``<prefix>_WORK`` if present."""
 
     candidate_names = {
+        mapper.durable_name(f"lead_{team_id}"),
         mapper.durable_name(team_id),
         encode_durable_name(f"lead_{team_id}"),
         f"lead_{team_id}",

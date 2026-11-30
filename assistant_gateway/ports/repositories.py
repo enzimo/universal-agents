@@ -481,6 +481,12 @@ class DeliveryRepository(Protocol):
         conversation_id: str,
     ) -> ScheduledTargetRecord | None: ...
 
+    def list_scheduled_targets(
+        self,
+        *,
+        limit: int = 10_000,
+    ) -> list[ScheduledTargetRecord]: ...
+
     def remove_scheduled_target(self, scheduled_job_id: str) -> bool: ...
 
 

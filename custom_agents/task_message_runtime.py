@@ -884,6 +884,41 @@ async def _handle_task_query_for_parent(
             )
         return
 
+    if task_query_msg.query_type == MessageMetaType.RESPONSE:
+        # Defense-in-depth (F3): an agent-originated answer can never answer a person's task,
+        # and an answer carrying a conflicting person id can never resolve another person's task.
+        if (
+            parent_task_info.meta.requester_type == RequesterType.USER_REQUESTER
+            and incoming_msg_meta.requester_type != RequesterType.USER_REQUESTER
+        ):
+            self._logger.warning(
+                "Discarded non-user TaskQuery RESPONSE targeting a person task. "
+                "event=task_query_answer_requester_mismatch task_id=%s task_query_id=%s "
+                "from_agent_id=%s requester_type=%s",
+                parent_task_id,
+                task_query_msg.task_query_id,
+                getattr(incoming_msg_header, "from_agent_id", None) or "-",
+                getattr(incoming_msg_meta.requester_type, "value", incoming_msg_meta.requester_type),
+            )
+            return
+        incoming_gw_ctx = getattr(incoming_msg_meta, "gateway_context", None)
+        incoming_person = getattr(incoming_gw_ctx, "canonical_user_id", None) if incoming_gw_ctx else None
+        if (
+            parent_task_info.owner_person_id
+            and incoming_person
+            and incoming_person != parent_task_info.owner_person_id
+        ):
+            self._logger.warning(
+                "Discarded TaskQuery RESPONSE whose person disagreed with parent task owner. "
+                "event=task_query_answer_owner_mismatch task_id=%s task_query_id=%s "
+                "expected_owner=%s actual_owner=%s",
+                parent_task_id,
+                task_query_msg.task_query_id,
+                parent_task_info.owner_person_id,
+                incoming_person,
+            )
+            return
+
     # Files on the message are kept with its text, and only those the gateway
     # sent with this answer: the stored query and everything after use the copy.
     accepted_query = await _accept_answer_files(

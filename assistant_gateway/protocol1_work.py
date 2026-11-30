@@ -92,6 +92,7 @@ from custom_transport.protocol1.durable_outbox import (
     jetstream_for_host,
 )
 from custom_transport.protocol1.durable_receiver import (
+    DeliveryRefusalReason,
     DeliveryRefused,
     DurableConsumerSpec,
     DurableDelivery,
@@ -788,6 +789,25 @@ def build_delivery_receipt_body(
     return body
 
 
+def _issuer_agent_id(verified: VerifiedFrame) -> Optional[str]:
+    raw_agent = verified.frame.issuer.agent
+    if isinstance(raw_agent, str) and raw_agent.strip():
+        return raw_agent.strip()
+    return None
+
+
+def _sender_role_flags(verified: VerifiedFrame) -> tuple[bool, bool, bool]:
+    """Derive ``(is_lead, is_team_services, is_worker)`` from verified certificate + session (F1, F2, F12)."""
+
+    cert_roles = set(verified.certificate.roles) if verified.certificate is not None else set()
+    session = verified.session
+    issuer_agent = _issuer_agent_id(verified)
+    is_team_services = "team_services" in cert_roles and issuer_agent is None
+    is_lead = "lead_host" in cert_roles and session is not None and session.agent_role == "lead"
+    is_worker = "worker_host" in cert_roles and session is not None and session.agent_role == "worker"
+    return is_lead, is_team_services, is_worker
+
+
 class GatewayProtocol1WorkBridge:
     """Own protocol 1 durable ``task.request`` sending and ``edge~<team>~<edge>`` receiving."""
 
@@ -1060,6 +1080,10 @@ class GatewayProtocol1WorkBridge:
                     f"The worker ({target_agent_id}) that asked question {dispatch.question_id!r} "
                     "is no longer running, so this answer cannot be delivered to it."
                 )
+            raise PermissionError(
+                f"Refusing to mint a root_task authority token for non-lead worker {target_agent_id!r} "
+                f"on task {dispatch.task_id!r} without verified worker custody."
+            )
 
         identity = self._identity_provider()
         owner = BlobOwner(request_id=dispatch.request_id, person_ref=dispatch.person_ref)
@@ -1239,6 +1263,8 @@ class GatewayProtocol1WorkBridge:
         require_request_session_match: bool = True,
         person_id: Optional[str] = None,
         root_task_id: Optional[str] = None,
+        scheduled_targets_only: bool = False,
+        refusal_reason: DeliveryRefusalReason = "task_unknown",
     ) -> ResolvedProtocol1Delivery:
         request_record = self._requests.get_by_task_id(task_id) if task_id else None
         if request_record is None and root_task_id and root_task_id != task_id:
@@ -1252,6 +1278,7 @@ class GatewayProtocol1WorkBridge:
                 person_id=person_id,
                 message_id=message_id,
                 require_request_session_match=require_request_session_match,
+                scheduled_targets_only=scheduled_targets_only,
             )
         except (UnknownDeliveryRefError, DeliveryPersonMismatch) as exc:
             self._logger.warning(
@@ -1264,7 +1291,7 @@ class GatewayProtocol1WorkBridge:
                 delivery_ref or "-",
                 exc,
             )
-            raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+            raise DeliveryRefused(refusal_reason, task_id=task_id or None) from exc
 
     async def _download_and_stage_blob_attachments(
         self,
@@ -1391,6 +1418,20 @@ class GatewayProtocol1WorkBridge:
         if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
+        is_lead, is_team_services, _ = _sender_role_flags(verified)
+        request_record = self._requests.get_by_task_id(task_id) if task_id else None
+        if not (is_lead or is_team_services) and request_record is not None:
+            self._logger.warning(
+                "Gateway refused protocol 1 task.result for a gateway-originated request from non-lead sender. "
+                "event=gateway_edge_result_not_holder task_id=%s message_id=%s issuer_runtime=%s issuer_agent=%s",
+                task_id or "-",
+                verified.frame.message_id,
+                verified.frame.issuer.runtime,
+                verified.frame.issuer.agent or "-",
+            )
+            raise DeliveryRefused("not_holder", task_id=task_id or None)
+        scheduled_targets_only = not (is_lead or is_team_services)
+
         raw_conv = body.get("conversation_id")
         conversation_id = str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None
         resolved = self._resolve_delivery_or_refuse(
@@ -1399,6 +1440,8 @@ class GatewayProtocol1WorkBridge:
             task_id=task_id or None,
             conversation_id=conversation_id,
             message_id=verified.frame.message_id,
+            scheduled_targets_only=scheduled_targets_only,
+            refusal_reason="not_holder" if scheduled_targets_only else "task_unknown",
         )
         answer_text_override, staged_artifacts = await self._resolve_result_blobs(
             body,
@@ -1425,6 +1468,19 @@ class GatewayProtocol1WorkBridge:
         delivery_ref = str(raw_delivery_ref) if isinstance(raw_delivery_ref, str) and raw_delivery_ref else None
         if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+
+        is_lead, _, _ = _sender_role_flags(verified)
+        if not is_lead:
+            self._logger.warning(
+                "Gateway refused protocol 1 task.question from non-lead sender to prevent unauthorized "
+                "question injection and root_task authority minting. "
+                "event=gateway_edge_question_not_holder task_id=%s message_id=%s issuer_runtime=%s issuer_agent=%s",
+                task_id or "-",
+                verified.frame.message_id,
+                verified.frame.issuer.runtime,
+                verified.frame.issuer.agent or "-",
+            )
+            raise DeliveryRefused("not_holder", task_id=task_id or None)
 
         raw_conv = body.get("conversation_id")
         conversation_id = str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None
@@ -1537,13 +1593,50 @@ class GatewayProtocol1WorkBridge:
         delivery_ref = str(raw_delivery_ref) if isinstance(raw_delivery_ref, str) and raw_delivery_ref else None
         if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+        is_lead, is_team_services, _ = _sender_role_flags(verified)
         if str(recipient.get("type") or "") == "administrators":
+            if not (is_team_services or is_lead):
+                self._logger.warning(
+                    "Gateway refused administrator person.notify from unauthorized sender role. "
+                    "event=gateway_edge_admin_notify_not_allowed task_id=%s message_id=%s "
+                    "issuer_runtime=%s issuer_agent=%s",
+                    task_id or "-",
+                    verified.frame.message_id,
+                    verified.frame.issuer.runtime,
+                    verified.frame.issuer.agent or "-",
+                )
+                raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
             return await self._deliver_admin_notify(delivery, body=body, task_id=task_id)
         person_id, root_task_id = self._authority_context(
             verified,
             kind="person.notify",
             task_id=task_id or None,
         )
+        if verified.authority is not None and task_id and root_task_id and task_id != root_task_id:
+            task_req = self._requests.get_by_task_id(task_id)
+            if task_req is not None and task_req.owner_canonical_user_id != person_id:
+                self._logger.warning(
+                    "Gateway refused protocol 1 person.notify whose task_id named another request than its "
+                    "verified authority. event=gateway_edge_notify_task_authority_mismatch task_id=%s "
+                    "root_task_id=%s person_id=%s request_owner=%s message_id=%s",
+                    task_id,
+                    root_task_id,
+                    person_id or "-",
+                    task_req.owner_canonical_user_id or "-",
+                    verified.frame.message_id,
+                )
+                raise DeliveryRefused("task_unknown", task_id=task_id)
+        worker_without_authority = verified.authority is None and not (is_lead or is_team_services)
+        if worker_without_authority and task_id and self._requests.get_by_task_id(task_id) is not None:
+            self._logger.warning(
+                "Gateway refused authority-less worker_host person.notify referencing a gateway request. "
+                "event=gateway_edge_worker_notify_not_holder task_id=%s message_id=%s issuer_runtime=%s issuer_agent=%s",
+                task_id,
+                verified.frame.message_id,
+                verified.frame.issuer.runtime,
+                verified.frame.issuer.agent or "-",
+            )
+            raise DeliveryRefused("not_holder", task_id=task_id)
         raw_conv = body.get("conversation_id")
         resolved = self._resolve_delivery_or_refuse(
             kind="person.notify",
@@ -1554,6 +1647,8 @@ class GatewayProtocol1WorkBridge:
             require_request_session_match=False,
             person_id=person_id,
             root_task_id=root_task_id,
+            scheduled_targets_only=worker_without_authority,
+            refusal_reason="not_holder" if worker_without_authority else "task_unknown",
         )
         staged_attachments = await self._download_and_stage_blob_attachments(
             body.get("attachments"),

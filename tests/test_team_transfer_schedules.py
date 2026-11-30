@@ -478,3 +478,79 @@ def test_c50_v6_schedule_archive_without_scheduled_target_preserves_chat_route_a
     imported_sched = new_store.get_scheduled_message("sched_daily")
     assert imported_sched is not None
     assert imported_sched.payload_meta.gateway_context.delivery_ref == expected_ref
+
+
+def test_f20_v7_schedule_archive_with_local_attachment_imports_cleanly_to_v8(
+    tmp_path: Path,
+) -> None:
+    """F20 (DI-5): v3-v7 schedule archives carrying storage_type='local' attachments strip
+    legacy non-blob storage_refs during upgrade to v8 and validate cleanly."""
+
+    import hashlib
+    import yaml
+    from assistant_gateway.config import GatewayInstanceConfig
+    from team_transfer.schedule_markdown import _BLOCK
+    from team_transfer.schedules import SchedulesSection
+
+    digest_hex = hashlib.sha256(b"legacy-schedule-attachment").hexdigest()
+    legacy_attachment = {
+        "attachment_id": "att_v7_local_1",
+        "filename": "notes.pdf",
+        "content_type": "application/pdf",
+        "kind": "document",
+        "size_bytes": 26,
+        "sha256": digest_hex,
+        "origin": "web_chat",
+        "storage_refs": [
+            {"storage_type": "local", "path": "/var/lib/ua/old/notes.pdf"},
+        ],
+    }
+
+    class SchedulesAsV7WithLocalAttachment(SchedulesSection):
+        schema_version = 7
+
+        def export(self, source: Any, files: Any) -> Any:
+            exported = super().export(source, files)
+            v7_records = []
+            for rec in exported.records:
+                if rec.get("kind") == "schedule" and rec.get("record_id") == "sched_daily":
+                    md = rec["schedule"]["markdown"]
+                    match = _BLOCK.search(md)
+                    assert match is not None
+                    parsed = yaml.safe_load(match.group(1))
+                    parsed["payload"]["attachments"] = [legacy_attachment]
+                    dumped = yaml.safe_dump(parsed, sort_keys=False, allow_unicode=True)
+                    new_md = md[: match.start()] + "```yaml\n" + dumped + "```" + md[match.end() :]
+                    rec = {**rec, "schedule": {**rec["schedule"], "markdown": new_md}}
+                v7_records.append(rec)
+            from dataclasses import replace as _replace_export
+
+            return _replace_export(exported, records=v7_records)
+
+    config_path, _old_store = _old_instance(tmp_path / "old_v7")
+    v7_archive = tmp_path / "v7_local_att.uatransfer"
+    v7_sections = tuple(
+        SchedulesAsV7WithLocalAttachment() if s.name == "schedules" else s for s in SECTIONS
+    )
+    export_team(
+        export_source(config_path),
+        v7_archive,
+        PASSPHRASE,
+        owner_person_id="usr_ana",
+        sections=v7_sections,
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+
+    with TransferReader.open(v7_archive, PASSPHRASE) as reader:
+        plan = import_team(reader, tmp_path / "new_v8", dry_run=False, sections=SECTIONS)
+
+    outcomes = {r.key: r for r in plan.records if r.section == "schedules"}
+    assert outcomes["schedule/sched_daily"].outcome is RecordOutcome.IMPORT
+
+    new_config = GatewayInstanceConfig.load(tmp_path / "new_v8" / "instance_config.yaml")
+    new_store = ScheduleStore(storage_settings=new_config.manager_storage_settings, default_cron_timezone="UTC")
+    imported_sched = new_store.get_scheduled_message("sched_daily")
+    assert imported_sched is not None
+    assert len(imported_sched.payload.attachments) == 1
+    assert imported_sched.payload.attachments[0].attachment_id == "att_v7_local_1"
+    assert imported_sched.payload.attachments[0].storage_refs == []

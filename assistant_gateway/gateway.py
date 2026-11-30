@@ -837,6 +837,7 @@ def _build_delivery_projection(
         settings=GatewayDeliveryProjectionSettings(
             default_session_key=config.user.default_session_key,
             default_target_session_key=proactive_default_key,
+            default_owner_canonical_user_id=config.user.canonical_user_id,
         ),
         sessions=sessions,
         delivery=delivery,

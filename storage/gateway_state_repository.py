@@ -611,6 +611,10 @@ class GatewayStateRepository(
         self, conversation_id: str
     ) -> Optional[ScheduledTargetRecord]: ...
 
+    def list_scheduled_targets(
+        self, *, limit: int = 10_000
+    ) -> list[ScheduledTargetRecord]: ...
+
     def remove_scheduled_target(self, scheduled_job_id: str) -> bool: ...
 
     def create_gateway_user(
@@ -3973,6 +3977,21 @@ class _RelationalGatewayStateRepository:
         if not row:
             return None
         return ScheduledTargetRecord(**dict(row))
+
+    def list_scheduled_targets(
+        self, *, limit: int = 10_000
+    ) -> list[ScheduledTargetRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id
+                FROM gateway_scheduled_targets
+                ORDER BY updated_at DESC
+                LIMIT {self._dialect.bind}
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [ScheduledTargetRecord(**dict(row)) for row in rows]
 
     def remove_scheduled_target(self, scheduled_job_id: str) -> bool:
         with self._connect() as conn:
