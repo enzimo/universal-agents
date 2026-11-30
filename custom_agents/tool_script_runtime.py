@@ -360,6 +360,19 @@ async def run_script(
     return run
 
 
+def _sandbox_settings() -> dict[str, str]:
+    """Only sandbox mode and protected-root locations; never operator extra paths."""
+
+    from custom_tools.code_sandbox import ENV_CODE_SANDBOX_MODE
+
+    keys = (
+        ENV_CODE_SANDBOX_MODE,
+        "TEAM_INSTANCE_ROOT",
+        "SECURE_TOOL_BROKER_CREDENTIALS_DIR",
+    )
+    return {key: os.environ[key] for key in keys if key in os.environ}
+
+
 async def _run_in(scratch: Path, session: _Session, code: str, tool_stop: Any) -> None:
     """Start the sandboxed runner in ``scratch`` and serve it; every descriptor and the process end here."""
 
@@ -381,6 +394,7 @@ async def _run_in(scratch: Path, session: _Session, code: str, tool_stop: Any) -
             ),
             task_roots=(),
             env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+            settings_env=_sandbox_settings(),
             network=False,
             scratch_dir=str(scratch),
             block_sockets=True,
