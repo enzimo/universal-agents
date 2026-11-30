@@ -826,7 +826,7 @@ async def test_a_page_ending_while_the_team_lead_is_away_reaches_the_next_lead_a
 
     await _lead_announces(gateway, "manager_third")
 
-    assert len(_setup_results(transport)) == 1, "a result is sent once"
+    assert len(_setup_results(gateway)) == 1, "a result is sent once"
 
 
 @pytest.mark.asyncio
