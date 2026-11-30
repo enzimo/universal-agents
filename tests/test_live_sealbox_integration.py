@@ -344,7 +344,7 @@ async def _assert_unknown_form_result_after_broker_restart(tmp_path: Path, sessi
         manager_agent_id=config.manager.manager_agent_id,
         owner_canonical_user_id="live-user-a",
     )
-    p1_gw = attach_gateway_protocol1_work(gateway, tmp_path=tmp_path)
+    p1_gw = attach_gateway_protocol1_work(gateway)
     request = SecureCredentialCollectionRequest(
         service_name="Example", credential_key="example_signup", purpose="Store the signup details.",
         parent_task_id="credential-task",

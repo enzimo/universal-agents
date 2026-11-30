@@ -2723,7 +2723,7 @@ def _upgrade_gateway_work(args: argparse.Namespace) -> None:
     except (DeadLetterRoomInsufficientError, ValueError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from exc
     if result.already_done:
-        print("Step 6a gateway-work upgrade was already completed for this team.")
+        print("Gateway-work upgrade was already completed for this team.")
         return
     if not result.had_legacy_data:
         print("No legacy agent-side chat fields, local attachment refs, or old queued gateway work found; marked upgrade complete.")

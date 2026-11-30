@@ -2033,7 +2033,7 @@ def _report_issues(
         ("Legacy local attachment records missing a valid digest", [
             i for i in issues if i.category == "legacy_attachment"
         ]),
-        ("Obsolete pre-6a deferred messages removed", [
+        ("Obsolete deferred messages removed", [
             i for i in issues if i.category == "deferred_message_removed"
         ]),
     ]
@@ -2105,16 +2105,18 @@ def has_pending_gateway_work_report(config: "GatewayInstanceConfig") -> bool:
 def has_existing_instance_state(
     config: "GatewayInstanceConfig", *, env: Mapping[str, str] | None = None
 ) -> bool:
-    """Whether this instance already has persisted databases or trust files (not a fresh install).
+    """Whether this instance already has persisted databases, trust files, or a prior upgrade marker.
 
-    A fresh instance has neither existing database state nor a pre-existing
-    ``trust/expected-hosts.json``, so it writes ``state/upgrades/gateway-work.json`` without
-    touching NATS. An existing/upgraded instance runs ``assistant_cli.py upgrade gateway-work``
-    after ``installation-authority`` is ready so both stored records and ``<prefix>_WORK`` are
-    checked.
+    A fresh instance has no existing database state, no pre-existing
+    ``trust/expected-hosts.json``, and no prior ``state/upgrades/gateway-work.json`` marker, so
+    it writes ``state/upgrades/gateway-work.json`` without touching NATS. An existing/upgraded
+    instance runs ``assistant_cli.py upgrade gateway-work`` after ``installation-authority`` is
+    ready so both stored records and ``<prefix>_WORK`` are checked.
     """
 
     if config.layout.trust_expected_hosts_path.is_file():
+        return True
+    if config.layout.gateway_work_upgrade_path.is_file():
         return True
     source_env = os.environ if env is None else env
     probe_tables = (

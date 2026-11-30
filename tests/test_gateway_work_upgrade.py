@@ -45,6 +45,7 @@ from instance_upgrades.gateway_work import (
     classify_legacy_work_message,
     drain_legacy_work_stream_with_host,
     gateway_work_upgrade_done,
+    has_existing_instance_state,
     has_pending_gateway_work_report,
     upgrade_gateway_work,
 )
@@ -1756,12 +1757,16 @@ def test_stage2_upgrade_from_step6a_instance_drains_forms_preserves_active_defer
     assert res2.already_done is True
 
     # Stage 1 -> stage 2 with nothing to set aside or prune emits NO Access Inbox notice.
+    # C15: a stage-1 marker alone (without expected-hosts.json or populated DB tables) must
+    # still count as existing instance state so launch_headless schedules the NATS drain hook.
     clean_cfg = _make_config(tmp_path / "stage1_clean")
     clean_cfg.layout.gateway_work_upgrade_path.parent.mkdir(parents=True, exist_ok=True)
     clean_cfg.layout.gateway_work_upgrade_path.write_text(
         json.dumps({"team_id": TEAM, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
         encoding="utf-8",
     )
+    assert has_existing_instance_state(clean_cfg) is True
+    assert prepare_gateway_work_for_launch(clean_cfg, clean_cfg.config_path, {}) is not None
     clean_res = upgrade_gateway_work(
         clean_cfg,
         drain_work_stream=lambda _c, _n: (0, 0, []),

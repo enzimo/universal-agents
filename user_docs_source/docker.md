@@ -411,15 +411,17 @@ protocol 1 dead-letter notices (`dlq.notice`); the records of which agents and
 hosts are running; and person-facing work between the gateway and agents:
 person requests (`task.request` with a gateway-signed root-task authority
 token), results (`task.result`), questions (`task.question`), answers
-(`task.answer`), notices (`person.notify`), and delivery receipts
-(`delivery.receipt`). Those messages carry only an opaque delivery reference
-(`dr_...`) and delivery mode rather than chat or account identifiers, travel
-back to the gateway through its per-edge queue on `UA1_EDGE_WORK_<team>`, and
-store attachments and long text in `UA1_BLOBS` with SHA-256 verification.
-Delegation between agents, stops, steering, credential forms, tool setup,
-creating schedules and scheduled runs, and legacy 0.9 dead letters stay on
-their current paths until later steps. Keep the NATS login private to this
-instance.
+(`task.answer`), notices (`person.notify`), delivery receipts
+(`delivery.receipt`), credential and manual-signup forms
+(`credential.form.request` and `credential.form.result`), and tool setup
+(`tool.setup.request` and `tool.setup.result`). Those messages carry only an
+opaque delivery reference (`dr_...`) and delivery mode rather than chat or
+account identifiers, travel back to the gateway through its per-edge queue on
+`UA1_EDGE_WORK_<team>`, and store attachments, long text, and credential form
+template variants in `UA1_BLOBS` with SHA-256 verification.
+Delegation between agents, stops, steering, creating schedules and scheduled
+runs, and legacy 0.9 dead letters stay on their current paths until later
+steps. Keep the NATS login private to this instance.
 
 The authority creates the `UA1_*` key-value buckets in NATS on its first start and
 updates their settings on every later start. NATS lists each bucket as a stream
