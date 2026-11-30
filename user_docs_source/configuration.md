@@ -1825,20 +1825,25 @@ other. A link without
 entries to the tool definition and link the account again.
 Credential onboarding templates help agents create the right broker form for a
 service. Built-in templates live in `ua_definitions/credential_templates/builtins.yaml`;
-approved agent-customized variants default to
-`<instance_root>/credential_template_overrides.yaml`; see
+operator-managed override variants default to
+`<instance_root>/credential_template_overrides.yaml` (agents cannot write or
+overwrite template overrides or shadow built-in template IDs); see
 `ua_definitions/credential_templates/credential_template_overrides.example.yaml` for a
 non-secret override example.
 
 Workflow credentials in the catalog never read process environment variables,
 `team.env`, or Docker secrets. Agents can register a credential only against an
 existing password-manager item (`bitwarden`, `onepassword`, `keepass` or
-`vault`) that no other key uses. Over an existing key, an agent may change only
-non-secret details such as a username; it cannot point a secret at another item
-or add, remove or reclassify fields. To add or replace a credential, enter it
-through the broker's secure form or `/link`. The form saves the value in the
-instance's configured credential store (Sealbox unless
-`SECURE_TOOL_BROKER_DEFAULT_CREDENTIAL_WRITE_SOURCE` names another).
+`vault`) that no other key uses, and cannot create or overwrite keys bound by an
+active account link or edit person-approved credentials. Over an existing
+unlinked agent-created key, an agent may change only non-secret details such as
+a username; it cannot point a secret at another item or add, remove or
+reclassify fields. To add, edit, or replace a person-approved or linked
+credential, use the broker's secure form or `/link`; deleting a credential
+through the deletion form automatically revokes any active account links using
+that key. The form saves the value in the instance's configured credential store
+(Sealbox unless `SECURE_TOOL_BROKER_DEFAULT_CREDENTIAL_WRITE_SOURCE` names
+another).
 
 Catalog entries saved by older versions with an `env` source no longer resolve
 (`credential_env_source_removed`). At startup and when a team transfer imports

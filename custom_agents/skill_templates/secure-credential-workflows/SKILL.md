@@ -323,17 +323,21 @@ When a workflow needs a new named credential:
   through the secure form clears its expiry; direct agent `credential.collect`
   or `credential.register_existing_source` calls cannot set or clear an expiry.
   Both agent-callable saves (`credential.collect` and
-  `credential.register_existing_source`) enforce the same rule over an existing
-  key: field names and secret/non-secret status per field must stay identical
-  (no field added, removed, or reclassified; adding a field always requires the
-  person's secure form), only values of existing non-secret metadata fields may
-  change, and every existing secret field either stays untouched (omit it from
-  the request, or in `credential.register_existing_source` pass its exact
-  current password-manager reference) or, in `credential.collect` only,
-  rotates to a store-generated value (`value_source="store_generated_secret"`)
-  on its existing stored record. You cannot rotate a field registered from an
-  existing source; when rotating a username-and-password record, send the
-  username field with kind `username`, `email` or `login` (otherwise
+  `credential.register_existing_source`) refuse to create or overwrite any key
+  bound by an active account link (`credential_linked_key_form_only`) and refuse
+  to edit, rotate, or overwrite person-approved credentials
+  (`credential_replacement_form_only` — ask the person to use the secure broker
+  form). Over an existing unlinked key created by that same agent action, field
+  names and secret/non-secret status per field must stay identical (no field
+  added, removed, or reclassified; adding a field always requires the person's
+  secure form), only values of existing non-secret metadata fields may change,
+  and every existing secret field either stays untouched (omit it from the
+  request, or in `credential.register_existing_source` pass its exact current
+  password-manager reference) or, in `credential.collect` only, rotates to a
+  store-generated value (`value_source="store_generated_secret"`) on its
+  existing stored record. You cannot rotate a field registered from an existing
+  source; when rotating a username-and-password record, send the username field
+  with kind `username`, `email` or `login` (otherwise
   `credential_rotation_username_required`, nothing written). You never name
   where a secret is stored (`credential_record_name_not_allowed`): agent
   `credential.collect` refuses `item_id`, `item_name` and `sealbox_key` (an
@@ -440,14 +444,19 @@ When a workflow needs a new named credential:
   deletion form; one that also names an external password-manager item cannot,
   so re-entering it is the repair.
 - Direct agent saves (`credential.collect` and
-  `credential.register_existing_source`) cannot add, remove, or reclassify
-  fields, change stored source references, or drop Sealbox records on an
-  existing catalog key (for example adding a field, changing a secret field's
-  source, or moving a Sealbox-backed key to another record). To update existing non-secret metadata without rotating secrets,
-  omit the existing secret fields from the request so they stay untouched; to
-  rotate a secret field, pass `value_source="store_generated_secret"` in
-  `credential.collect`. Any other layout or source change is refused before
-  writing with `credential_replacement_form_only`; return a terminal
+  `credential.register_existing_source`) cannot create or overwrite keys bound
+  by an active account link (`credential_linked_key_form_only`), cannot edit or
+  overwrite person-approved credentials (`credential_replacement_form_only`),
+  and over an existing unlinked agent-created key cannot add, remove, or
+  reclassify fields, change stored source references, or drop Sealbox records
+  (for example adding a field, changing a secret field's source, or moving a
+  Sealbox-backed key to another record). To update existing non-secret metadata
+  on an unlinked agent-created key without rotating secrets, omit the existing
+  secret fields from the request so they stay untouched; to rotate a secret
+  field on an unlinked agent-created key, pass
+  `value_source="store_generated_secret"` in `credential.collect`. Any change to
+  a person-approved or linked credential, or any other layout or source change,
+  is refused before writing; return a terminal
   `secure_credential_collection_request` action so the person decides through
   the secure form. Agent `credential.collect` also refuses `item_id`,
   `item_name` and `sealbox_key` and keys stored by `credential.capture_file`,
@@ -706,7 +715,7 @@ raw credential in any field.
   `credential.capture_file`, `credential.get_metadata`,
   `credential.register_existing_source`,
   `template.list`, `template.get`, `template.render_request`,
-  `template.save_approved_variant`, `credential.bind_for_openshell`,
+  `credential.bind_for_openshell`,
   `credential.release_openshell_binding`, `credential.api_request`,
   `signup.prepare`, `signup.execute_approved`, and
   `signup.manual_fallback_session`.
@@ -717,13 +726,14 @@ raw credential in any field.
     `credential.collect` is the broker-owned storage action for
     store-generated secrets and non-secret metadata (refusing agent-submitted
     secrets, agent-chosen `item_id`/`item_name`/`sealbox_key`, records shared
-    with another catalog key, and keys stored by `credential.capture_file`;
-    over an existing key, omit existing secret fields to leave them untouched
-    while updating existing non-secret metadata, or pass
+    with another catalog key, keys bound by an active account link,
+    person-approved credentials, and keys stored by `credential.capture_file`;
+    over an existing unlinked agent-created key, omit existing secret fields to
+    leave them untouched while updating existing non-secret metadata, or pass
     `value_source="store_generated_secret"` to rotate them on their existing
-    stored record, never a field registered from an existing source; adding,
-    removing, or reclassifying fields always requires the person's secure
-    form);
+    stored record, never a field registered from an existing source; editing
+    person-approved or linked credentials, or adding, removing, or reclassifying
+    fields, always requires the person's secure form);
     `signup.prepare` only validates. A user-facing form requires the terminal
     `secure_credential_collection_request` structured action.
   - `credential.capture_file` stores a temporary person-scoped Sealbox
@@ -750,14 +760,19 @@ raw credential in any field.
     and any password-manager item another catalog key uses. A spaced manager
     item name such as `team-nats-agents :: default :: home_assistant` is valid
     as `item_name`, but do not reuse it as the catalog key. `::` is valid
-    inside a catalog key; ` :: ` with spaces is not. Over an existing key, only
+    inside a catalog key; ` :: ` with spaces is not. Keys bound by an active
+    account link (`credential_linked_key_form_only`) and person-approved
+    credentials (`credential_replacement_form_only`) are refused before probing
+    any password manager. Over an existing unlinked agent-registered key, only
     existing non-secret metadata may change (omit existing secret fields to
     keep them untouched, or repeat their exact existing password-manager
     references).
   - `credential.collect` and `credential.register_existing_source` refuse with
-    `credential_replacement_form_only` if saving over an existing key would
-    add, remove, or reclassify fields, change a secret's stored source
-    reference, or drop any Sealbox record it currently uses (use
+    `credential_linked_key_form_only` if an active account link uses the key and
+    with `credential_replacement_form_only` if the existing key is
+    person-approved or saving over an existing agent-managed key would add,
+    remove, or reclassify fields, change a secret's stored source reference, or
+    drop any Sealbox record it currently uses (use
     `secure_credential_collection_request` so the person decides on the form).
     Either action can also return `credential_dropped_cleanup_pending` while a
     replaced Sealbox record is still waiting to be deleted (retried within

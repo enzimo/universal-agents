@@ -4185,10 +4185,26 @@ agent which variables exist.
   environment variable is refused before any catalog or source lookup with
   `credential_env_source_unsupported`; the log names owner, agent and the
   requested variable (cut to 128 characters), never a value.
-- over an existing key, follows the same exact-layout rule as
-  `credential.collect` (described below): only non-secret details may change,
-  so an agent cannot re-point an existing key's secret at an environment
-  variable or at another item.
+- over an existing key, follows the same ownership, active-link, and exact-layout
+  rules as `credential.collect` (described below): person-approved credentials
+  and keys bound by an active `AccountLinkV1` are refused before probing any
+  password manager, and over an agent-registered key only non-secret details may
+  change, so an agent cannot hijack a linked key or re-point an existing key's
+  secret at another item.
+
+Team-wide credential onboarding template overrides
+(`secure_tool_broker/credential_templates.py`, default
+`<instance_root>/credential_template_overrides.yaml`) are read-only for agents:
+`template.save_approved_variant` is removed from `CredentialCatalogProvider` and
+`broker.yaml` (and explicitly refused in `execute_credential_catalog_action`),
+session creation in `secure_tool_broker/service.py` never writes template
+overrides from caller-supplied `user_approved` flags, `save_approved_template_variant`
+requires keyword-only `verified_approval=True` and rejects caller `path` params
+and built-in `template_id` collisions, `load_credential_templates` ignores any
+override attempting to shadow a built-in template ID, and both template loading
+and team transfer export/import resolve paths without following symlinks on the
+target or below `instance_root` (`access_control.safe_open` and
+`secure_tool_broker.private_files.write_private_file`).
 
 Catalog entries saved by older versions with `source: env` are no longer
 resolved. Using one fails with `credential_env_source_removed`, also when a
@@ -4274,16 +4290,41 @@ or clear one, and non-Sealbox write sources refuse an expiry
     `write_credential_to_source` before catalog commit routes through
     `_rollback_new_sealbox_writes` so a failed re-capture leaves the prior
     record's value and TTL untouched. Both agent-callable catalog saves
-    (`credential.collect` and `credential.register_existing_source`) enforce
-    the same existing-key layout rule: over an existing key, field names and
-    secret/non-secret status per field must stay identical (no field added,
-    removed, or reclassified), only existing non-secret metadata values may
-    change, and every existing secret field either stays untouched (by omitting
-    it from the request or, in `credential.register_existing_source`, naming
-    its exact current stored password-manager references) or, in
-    `credential.collect` only, rotates to a store-generated value
-    (`store_generated_secret`) on its existing stored record; any other change
-    is refused before writing with `credential_replacement_form_only`.
+    (`credential.collect` and `credential.register_existing_source`) also
+    enforce three shared ownership and link invariants (checked pre-write /
+    pre-lookup and again inside the commit lock):
+    1. *Active account link protection*: when `access_gate` is wired (always in
+       `SecureToolBrokerService`, failing closed with
+       `credential_links_check_unavailable` if the link store is missing or
+       raises), both actions refuse to create or overwrite any `credential_key`
+       bound by an active `AccountLinkV1` in that scope
+       (`credential_linked_key_form_only`), even when the catalog row is absent
+       (blocking dangling-link hijacks). Deleting any credential via the broker
+       deletion form revokes all active links in that scope first
+       (`secure_tool_broker.janitor.revoke_credential_links_before_delete`,
+       failing closed before Sealbox or catalog deletion), and
+       `secure_tool_broker.account_links.create_link` acquires
+       `credential_key_lock(scope, credential_key)` so link creation cannot race
+       with deletion or agent saves (strict lock order: `_NEW_CREDENTIAL_LOCK`
+       released before `create_link` -> `credential_key_lock` ->
+       `sealbox_record_locks` -> `_scope_catalog_lock` -> leaf `AccessRepository`
+       calls).
+    2. *Person-approved credential protection*: both actions fail closed with
+       `credential_replacement_form_only` over any existing row not created by
+       that same agent action (protecting person-approved metadata, secrets, and
+       `approved_by="user"` provenance — including the metadata-only
+       `skip_secret_store_write` path — so only the person's secure broker form
+       may edit or replace person-approved credentials).
+    3. *Exact-layout rule over agent-managed keys*: over an existing unlinked
+       agent-created key, field names and secret/non-secret status per field must
+       stay identical (no field added, removed, or reclassified), only existing
+       non-secret metadata values may change, and every existing secret field
+       either stays untouched (by omitting it from the request or, in
+       `credential.register_existing_source`, naming its exact current stored
+       password-manager references) or, in `credential.collect` only, rotates to
+       a store-generated value (`store_generated_secret`) on its existing stored
+       record; any other change is refused before writing with
+       `credential_replacement_form_only`.
     Rotation never touches a field registered from an existing source
     (`value_source="existing_source"`): that value belongs to an environment
     variable (in entries saved by older versions), a password-manager item or
