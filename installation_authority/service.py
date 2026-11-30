@@ -469,16 +469,26 @@ class InstallationAuthority:
                                        partitions=self.partitions, logger=self.logger)
         await self._topology.ensure(teams, edges_by_team=edges_by_team)
 
-    async def follow_placements(self, stop: asyncio.Event) -> None:
+    async def follow_placements(
+        self,
+        stop: asyncio.Event,
+        *,
+        unplaced_grace_seconds: Optional[float] = None,
+    ) -> None:
         """Keep each placed agent's inbox and control consumers in step with its team's placements,
         and watch ``host_lost`` released partition ownership records to revoke cut-off hosts' NATS keys (C01)."""
 
         assert self._topology is not None and self._trust is not None and self.live is not None, "start() first"
         trust, live = self._trust, self.live
         records = StateRecords(self._js, lambda: live.identity, trust)
+        placement_kwargs: dict[str, Any] = {}
+        if unplaced_grace_seconds is not None:
+            placement_kwargs["unplaced_grace_seconds"] = unplaced_grace_seconds
         self.placements = PlacedConsumers(
             records, self._topology, teams=self._teams, logger=self.logger,
-            verify=lambda raw: trust.store.verify(raw, record=PLACEMENT, now=self.clock()))
+            verify=lambda raw: trust.store.verify(raw, record=PLACEMENT, now=self.clock()),
+            **placement_kwargs,
+        )
         release_watcher = ReleasedPartitionWatcher(
             records,
             verify=lambda raw: trust.store.verify(raw, record=PARTITION_OWNER, now=self.clock()),

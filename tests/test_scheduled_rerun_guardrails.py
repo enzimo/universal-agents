@@ -259,11 +259,12 @@ async def test_fire_merges_into_an_unfinished_run_on_a_live_worker(
 
 
 @pytest.mark.asyncio
-async def test_local_merge_notifies_the_user_once(monkeypatch):
+async def test_local_merge_notifies_the_user_once(tmp_path, monkeypatch):
     from custom_agents.task_manager import TaskInfo
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
+    from tests.protocol1_work_support import attach_agent_protocol1_work
 
     active = TaskInfo(
         Task(task_id="running", task_type=MessageMetaType.REQUEST),
@@ -276,6 +277,8 @@ async def test_local_merge_notifies_the_user_once(monkeypatch):
     agent = SimpleNamespace(
         id="worker_a",
         name="Worker",
+        team_id="test_team",
+        is_team_lead=False,
         task_manager=SimpleNamespace(
             operations_runtime=TaskOperationRuntime(),
             list_task_infos=lambda: [active],
@@ -285,8 +288,14 @@ async def test_local_merge_notifies_the_user_once(monkeypatch):
         team_comms=SimpleNamespace(send_message=send),
         _logger=logging.getLogger("test.local"),
     )
+    p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     header = MessageHeader(response_routing_key="gateway_route")
-    meta = MessageMeta(gateway_context=GatewayContext(canonical_user_id="alice"))
+    meta = MessageMeta(
+        gateway_context=GatewayContext(
+            canonical_user_id="alice",
+            delivery_ref="dr_" + "M" * 43,
+        )
+    )
 
     merged = await scheduled_runtime._coalesce_scheduled_fire_if_active(
         agent,
@@ -298,6 +307,8 @@ async def test_local_merge_notifies_the_user_once(monkeypatch):
     )
 
     assert merged
-    send.assert_awaited_once()
-    assert send.await_args.kwargs["routing_key"] == "gateway_route"
+    send.assert_not_awaited()
+    notifies = p1.js.person_notifies()
+    assert len(notifies) == 1
+    assert notifies[0].body["recipient"] == {"type": "person", "delivery_ref": "dr_" + "M" * 43}
     assert any(item.get("event") == "scheduled_fire_coalesced_user_notified" for item in history)

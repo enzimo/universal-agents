@@ -24,7 +24,6 @@ from custom_agents.schedule_repair_guidance import (
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.stuck_schedules import report_stuck_schedules
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.schedule_worker_v1 import (
@@ -39,14 +38,17 @@ from storage.stuck_work_repository import StuckWorkRepository
 NOW = datetime(2026, 10, 3, 9, 0, tzinfo=timezone.utc)
 HOUR = timedelta(hours=1)
 GATEWAY_ROUTE = "gateway.instance.responses"
+JORDAN_DELIVERY_REF = "dr_" + "J" * 43
 
 
 def make_lead(tmp_path):
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
     manager = TaskManager(db_path=str(tmp_path / "runtime.db"))
     manager.set_owner_identity(
         agent_id="lead", agent_name="lead", team_id="team", named_agent_type="TeamArchitect"
     )
-    return SimpleNamespace(
+    lead = SimpleNamespace(
         id="lead",
         name="lead",
         team_id="team",
@@ -59,6 +61,8 @@ def make_lead(tmp_path):
         _logger=logging.getLogger("stuck-schedules-test"),
         schedule_workers={},
     )
+    lead._p1_harness = attach_agent_protocol1_work(lead, tmp_path=tmp_path)
+    return lead
 
 
 def add_schedule(lead, schedule_id="nightly", *, due=NOW - 2 * HOUR, route=True, **changes):
@@ -71,7 +75,7 @@ def add_schedule(lead, schedule_id="nightly", *, due=NOW - 2 * HOUR, route=True,
         payload_meta=MessageMeta(
             gateway_context=GatewayContext(
                 canonical_user_id="jordan",
-                delivery_ref="dr_telegram_jordan",
+                delivery_ref=JORDAN_DELIVERY_REF,
                 scheduled_job_id=schedule_id,
                 delivery_mode="scheduled",
             )
@@ -93,7 +97,8 @@ def notices(lead, *, person_id="jordan", roles=()):
 
 
 def chats(lead):
-    return [call.kwargs["message"] for call in lead.team_comms.send_message.await_args_list]
+    lead.team_comms.send_message.assert_not_awaited()
+    return lead._p1_harness.js.person_notifies()
 
 
 @pytest.mark.asyncio
@@ -112,17 +117,10 @@ async def test_owner_is_told_once_after_the_wait_and_again_when_it_runs(tmp_path
     assert "Oct 3, 2026 at 3:30:00 AM CDT" in notice.summary  # the owner's time zone
     (admin_notice,) = notices(lead, person_id="admin-1", roles=(PERSON_ROLE_ADMIN,))
     assert admin_notice.title == notice.title  # only an administrator can fix this one
-    (envelope,) = chats(lead)
-    assert envelope.msg_header.to_routing_path == GATEWAY_ROUTE
-    assert isinstance(envelope.msg_content, UserNotification)
-    assert envelope.msg_content.reason == "work_stuck"
-    context = envelope.msg_meta.gateway_context
-    assert (context.delivery_ref, context.canonical_user_id, context.delivery_mode) == (
-        "dr_telegram_jordan",
-        "jordan",
-        "autonomous",
-    )
-    assert context.scheduled_job_id is None  # not a scheduled run's result
+    (frame,) = chats(lead)
+    assert frame.body["reason"] == {"source": "code", "code": "work_stuck"}
+    assert frame.body["recipient"] == {"type": "person", "delivery_ref": JORDAN_DELIVERY_REF}
+    assert frame.body.get("task_id") is None
 
     ran = lead._schedule_store.get_scheduled_message("nightly")
     ran.next_fire_at = (NOW + 20 * HOUR).isoformat()  # it ran; the next run is tomorrow
@@ -133,7 +131,7 @@ async def test_owner_is_told_once_after_the_wait_and_again_when_it_runs(tmp_path
         'Schedule "crypto-strategy-research-nightly" is running again',
         'Schedule "crypto-strategy-research-nightly" is not running',
     ]
-    assert chats(lead)[-1].msg_content.reason == "work_recovered"
+    assert chats(lead)[-1].body["reason"] == {"source": "code", "code": "work_recovered"}
     assert not StuckWorkRepository(lead.task_manager.storage_settings).open_incidents("team", "schedule")
     await report_stuck_schedules(lead, now=later + timedelta(minutes=6))
     assert len(chats(lead)) == 2
@@ -221,12 +219,23 @@ async def test_without_a_chat_route_the_owner_still_gets_the_inbox_notice(tmp_pa
 async def test_a_failed_chat_send_is_retried_without_a_second_inbox_notice(tmp_path, caplog):
     lead = make_lead(tmp_path)
     add_schedule(lead)
-    lead.team_comms.send_message.side_effect = [ConnectionError("NATS down"), None]
+    real_send = lead._protocol1_work_bridge.send_person_notify
+    attempts = 0
+
+    async def fail_once(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ConnectionError("NATS down")
+        return await real_send(**kwargs)
+
+    lead._protocol1_work_bridge.send_person_notify = AsyncMock(side_effect=fail_once)
     with caplog.at_level(logging.ERROR):
         await report_stuck_schedules(lead, now=NOW + HOUR)
     assert "event=stuck_work_report_failed" in caplog.text
     await report_stuck_schedules(lead, now=NOW + HOUR + timedelta(seconds=5))
-    assert lead.team_comms.send_message.await_count == 2
+    assert attempts == 2
+    assert len(chats(lead)) == 1
     assert len(notices(lead)) == 1
     (incident,) = StuckWorkRepository(lead.task_manager.storage_settings).open_incidents("team", "schedule")
     assert incident.notified_at_utc is not None
@@ -252,9 +261,9 @@ async def test_a_missed_one_time_reminder_is_turned_off_and_its_owner_told(tmp_p
     titles = {n.title for n in notices(lead)}
     assert 'Schedule "crew-13-launch-warning" was missed' in titles
     assert 'Schedule "daily-summary" is not running' in titles
-    missed = next(m for m in chats(lead) if "was missed" in m.msg_content.text)
-    assert missed.msg_content.reason == "schedule_run_missed"
-    assert "turned off so it does not arrive late" in missed.msg_content.text
+    missed = next(m for m in chats(lead) if "was missed" in m.body["text"])
+    assert missed.body["reason"] == {"source": "code", "code": "schedule_run_missed"}
+    assert "turned off so it does not arrive late" in missed.body["text"]
 
 
 @pytest.mark.asyncio
@@ -285,7 +294,7 @@ async def test_a_missed_reminder_a_worker_claims_meanwhile_is_not_turned_off(tmp
 
     assert lead._schedule_store.get_scheduled_message("crew-13").enabled
     assert not [n for n in notices(lead) if "was missed" in n.title]
-    assert not [m for m in chats(lead) if "was missed" in m.msg_content.text]
+    assert not [m for m in chats(lead) if "was missed" in m.body["text"]]
 
 
 @pytest.mark.asyncio
@@ -349,9 +358,9 @@ async def test_owner_not_vouched_refusal_notifies_owner_and_administrators_c25(t
     (admin_notice,) = notices(lead, person_id="admin-1", roles=(PERSON_ROLE_ADMIN,))
     assert admin_notice.title == owner_notice.title
     assert admin_notice.summary == owner_notice.summary
-    (chat_envelope,) = chats(lead)
-    assert chat_envelope.msg_content.reason == "work_stuck"
-    assert "vouched" in chat_envelope.msg_content.text.lower()
+    (chat_frame,) = chats(lead)
+    assert chat_frame.body["reason"] == {"source": "code", "code": "work_stuck"}
+    assert "vouched" in chat_frame.body["text"].lower()
 
 
 @pytest.mark.asyncio

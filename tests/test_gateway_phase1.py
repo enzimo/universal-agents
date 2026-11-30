@@ -70,7 +70,6 @@ from custom_messages.contracts.delivery_v1 import (
     UserNotification,
     UserNotificationAttachment,
 )
-from assistant_gateway.domain.protocol1_ports import GatewayDeliveryReceiptDispatch
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -100,6 +99,9 @@ from runtime_settings.instance_layout import InstanceLayout
 from runtime_settings.transport import TransportSettings
 from storage.conversation_repository import SqliteConversationRepository
 from custom_messages.contracts.access_v2 import PERSON_REF_PATTERN
+from custom_transport.protocol1.ids import new_message_id
+from tests.broker_access_support import broker_person_ref
+from tests.protocol1_work_support import CapturedProtocol1Frame, attach_gateway_protocol1_work
 from tests.team_services_support import InProcessTeamServices
 
 
@@ -649,6 +651,7 @@ def _response_envelope(
             conversation_id=conversation_id,
         ),
         msg_header=MessageHeader(
+            message_id=new_message_id(),
             from_agent_id="manager_1234",
             to_routing_path="user_queue",
             agent_signature="",
@@ -685,6 +688,7 @@ def _timer_response_envelope(
             ),
         ),
         msg_header=MessageHeader(
+            message_id=new_message_id(),
             from_agent_id="manager_1234",
             to_routing_path="user_queue",
             agent_signature="",
@@ -2809,36 +2813,37 @@ async def test_gateway_send_user_message_threads_followups(tmp_path: Path):
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
     )
 
-    published: list[MessageEnvelope] = []
+    published: list[CapturedProtocol1Frame] = []
 
-    async def fake_publish(envelope: MessageEnvelope, routing_key: str) -> None:
-        published.append(envelope)
-        correlation_id = envelope.msg_meta.msg_correlation_id
+    async def on_publish(captured: CapturedProtocol1Frame) -> None:
+        if captured.kind != "task.request":
+            return
+        published.append(captured)
+        task_id = str(captured.body["task_id"])
+        req = gateway.state_store.get_request_by_task_id(task_id)
+        assert req is not None
         response = _response_envelope(
-            correlation_id=correlation_id,
+            correlation_id=req.correlation_id,
             conversation_id="conv_phase1",
-            task_id=envelope.msg_content.task_id,
+            task_id=task_id,
             answer=f"answer_{len(published)}",
         )
         await gateway._manager_client.handle_response(response)
 
-    gateway._manager_client.publish_durable = fake_publish  # type: ignore[method-assign]
+    attach_gateway_protocol1_work(gateway, on_publish=on_publish)
 
     first = await gateway.application.send_user_message("hello")
     second = await gateway.application.send_user_message("follow up")
 
     assert first.conversation_id == "conv_phase1"
     assert second.conversation_id == "conv_phase1"
-    assert published[0].msg_content.problem_statement == "hello"
-    assert published[1].msg_content.problem_statement == "follow up"
-    assert published[0].msg_meta.conversation_id is not None
-    assert published[1].msg_meta.conversation_id == "conv_phase1"
-    assert published[1].msg_meta.followup_to_task_id == published[0].msg_content.task_id
-    assert published[0].msg_meta.gateway_context is not None
-    assert (
-        published[0].msg_meta.gateway_context.canonical_user_id
-        == config.user.canonical_user_id
-    )
+    assert published[0].body["instructions"] == "hello"
+    assert published[1].body["instructions"] == "follow up"
+    assert published[0].body["work"].get("conversation_id") is not None
+    assert published[1].body["work"].get("conversation_id") == "conv_phase1"
+    assert published[1].body["work"].get("follows_task_id") == published[0].body["task_id"]
+    assert published[0].authority is not None
+    assert published[0].authority["person"] == broker_person_ref(config.user.canonical_user_id)
 
 
 @pytest.mark.asyncio
@@ -2910,21 +2915,25 @@ async def test_newuser_command_binds_channel_and_gateway_uses_canonical_user(
         channel_name="telegram",
         external_user_id="tg_123",
     )
-    published: list[MessageEnvelope] = []
+    published: list[CapturedProtocol1Frame] = []
 
-    async def fake_publish(envelope: MessageEnvelope, routing_key: str) -> None:
-        published.append(envelope)
-        correlation_id = envelope.msg_meta.msg_correlation_id
+    async def on_publish(captured: CapturedProtocol1Frame) -> None:
+        if captured.kind != "task.request":
+            return
+        published.append(captured)
+        task_id = str(captured.body["task_id"])
+        req = gateway.state_store.get_request_by_task_id(task_id)
+        assert req is not None
         await gateway._manager_client.handle_response(
             _response_envelope(
-                correlation_id=correlation_id,
+                correlation_id=req.correlation_id,
                 conversation_id="conv_app",
-                task_id=envelope.msg_content.task_id,
+                task_id=task_id,
                 answer="ok",
             )
         )
 
-    gateway._manager_client.publish_durable = fake_publish  # type: ignore[method-assign]
+    attach_gateway_protocol1_work(gateway, on_publish=on_publish)
     await gateway.application.send_user_message(
         "hello from registered telegram",
         channel_name="telegram",
@@ -2937,11 +2946,8 @@ async def test_newuser_command_binds_channel_and_gateway_uses_canonical_user(
     assert "Registered user" in message
     assert binding is not None
     assert binding.canonical_user_id.startswith("usr_")
-    assert published[0].msg_meta.gateway_context is not None
-    assert (
-        published[0].msg_meta.gateway_context.canonical_user_id
-        == binding.canonical_user_id
-    )
+    assert published[0].authority is not None
+    assert published[0].authority["person"] == broker_person_ref(binding.canonical_user_id)
 
 
 @pytest.mark.asyncio
@@ -2973,24 +2979,25 @@ async def test_web_only_invited_user_is_named_from_canonical_profile(
         for user in gateway.state_store.list_gateway_users(limit=100)
         if user.display_name == "Alice"
     )
-    published: list[MessageEnvelope] = []
+    published: list[CapturedProtocol1Frame] = []
 
-    async def fake_publish(
-        envelope: MessageEnvelope,
-        routing_key: str,
-    ) -> None:
-        published.append(envelope)
-        correlation_id = envelope.msg_meta.msg_correlation_id
+    async def on_publish(captured: CapturedProtocol1Frame) -> None:
+        if captured.kind != "task.request":
+            return
+        published.append(captured)
+        task_id = str(captured.body["task_id"])
+        req = gateway.state_store.get_request_by_task_id(task_id)
+        assert req is not None
         await gateway._manager_client.handle_response(
             _response_envelope(
-                correlation_id=correlation_id,
+                correlation_id=req.correlation_id,
                 conversation_id="conv_alice_web",
-                task_id=envelope.msg_content.task_id,
+                task_id=task_id,
                 answer="Hello Alice",
             )
         )
 
-    gateway._manager_client.publish_durable = fake_publish  # type: ignore[method-assign]
+    attach_gateway_protocol1_work(gateway, on_publish=on_publish)
     await gateway.application.send_user_message(
         "Hello",
         session_key="website:web-chat:alice",
@@ -3004,13 +3011,9 @@ async def test_web_only_invited_user_is_named_from_canonical_profile(
     assert invite_message is not None
     assert "Registered web-only user." in invite_message
     assert len(published) == 1
-    assert published[0].msg_meta.from_agent_name == "Alice"
-    assert published[0].msg_meta.from_agent_name != config.user.display_name
-    assert published[0].msg_meta.gateway_context is not None
-    assert (
-        published[0].msg_meta.gateway_context.canonical_user_id
-        == alice.canonical_user_id
-    )
+    assert published[0].authority is not None
+    assert published[0].authority["person"] == broker_person_ref(alice.canonical_user_id)
+    assert published[0].authority["person"] != broker_person_ref(config.user.canonical_user_id)
     alice_session = gateway.state_store.get_session("website:web-chat:alice")
     assert alice_session is not None
     assert alice_session.owner_canonical_user_id == alice.canonical_user_id
@@ -3093,15 +3096,7 @@ async def test_task_query_reply_uses_session_owner_display_name(
         chat_id="web-chat",
         owner_canonical_user_id=alice.canonical_user_id,
     )
-    published: list[MessageEnvelope] = []
-
-    async def fake_publish(
-        envelope: MessageEnvelope,
-        routing_key: str,
-    ) -> None:
-        published.append(envelope)
-
-    gateway._manager_client.publish_durable = fake_publish  # type: ignore[method-assign]
+    p1 = attach_gateway_protocol1_work(gateway)
     await gateway._clarification_core.reply_to_task_query(
         TaskQuery(
             task_query_id="query_alice",
@@ -3115,14 +3110,13 @@ async def test_task_query_reply_uses_session_owner_display_name(
         conversation_id=session.conversation_id,
     )
 
-    assert len(published) == 1
-    assert published[0].msg_meta.from_agent_name == "Alice"
-    assert published[0].msg_meta.request_timezone == "America/Chicago"
-    assert published[0].msg_meta.gateway_context is not None
-    assert (
-        published[0].msg_meta.gateway_context.canonical_user_id
-        == alice.canonical_user_id
-    )
+    answers = p1.js.task_answers()
+    assert len(answers) == 1
+    assert answers[0].body["question_id"] == "query_alice"
+    assert answers[0].body["text"] == "Option B"
+    assert answers[0].authority is not None
+    assert answers[0].authority["person"] == broker_person_ref(alice.canonical_user_id)
+    assert answers[0].authority["person"] != broker_person_ref(config.user.canonical_user_id)
 
 
 @pytest.mark.asyncio
@@ -3531,21 +3525,25 @@ async def test_admin_can_disable_and_enable_user_without_deleting_history(
         user_id="tg_admin",
         chat_id="chat_admin",
     )
-    published: list[MessageEnvelope] = []
+    published: list[CapturedProtocol1Frame] = []
 
-    async def fake_publish(envelope: MessageEnvelope, routing_key: str) -> None:
-        published.append(envelope)
-        correlation_id = envelope.msg_meta.msg_correlation_id
+    async def on_publish(captured: CapturedProtocol1Frame) -> None:
+        if captured.kind != "task.request":
+            return
+        published.append(captured)
+        task_id = str(captured.body["task_id"])
+        req = gateway.state_store.get_request_by_task_id(task_id)
+        assert req is not None
         await gateway._manager_client.handle_response(
             _response_envelope(
-                correlation_id=correlation_id,
+                correlation_id=req.correlation_id,
                 conversation_id="member_conversation",
-                task_id=envelope.msg_content.task_id,
+                task_id=task_id,
                 answer="ok",
             )
         )
 
-    gateway._manager_client.publish_durable = fake_publish  # type: ignore[method-assign]
+    attach_gateway_protocol1_work(gateway, on_publish=on_publish)
     enabled_response = await gateway.application.send_user_message(
         "hello after enable",
         channel_name="telegram",
@@ -4536,20 +4534,24 @@ async def test_gateway_send_user_message_can_target_specific_conversation(
         last_task_id="task_prev_extra",
     )
 
-    published: list[MessageEnvelope] = []
+    published: list[CapturedProtocol1Frame] = []
 
-    async def fake_publish(envelope: MessageEnvelope, routing_key: str) -> None:
-        published.append(envelope)
-        correlation_id = envelope.msg_meta.msg_correlation_id
+    async def on_publish(captured: CapturedProtocol1Frame) -> None:
+        if captured.kind != "task.request":
+            return
+        published.append(captured)
+        task_id = str(captured.body["task_id"])
+        req = gateway.state_store.get_request_by_task_id(task_id)
+        assert req is not None
         response = _response_envelope(
-            correlation_id=correlation_id,
+            correlation_id=req.correlation_id,
             conversation_id="conv_extra",
-            task_id=envelope.msg_content.task_id,
+            task_id=task_id,
             answer="answer_extra",
         )
         await gateway._manager_client.handle_response(response)
 
-    gateway._manager_client.publish_durable = fake_publish  # type: ignore[method-assign]
+    attach_gateway_protocol1_work(gateway, on_publish=on_publish)
 
     response = await gateway.application.send_user_message(
         "follow this extra conversation",
@@ -4558,15 +4560,15 @@ async def test_gateway_send_user_message_can_target_specific_conversation(
     )
 
     assert response.conversation_id == "conv_extra"
-    assert published[0].msg_meta.conversation_id == "conv_extra"
-    assert published[0].msg_meta.followup_to_task_id == "task_prev_extra"
+    assert published[0].body["work"]["conversation_id"] == "conv_extra"
+    assert published[0].body["work"]["follows_task_id"] == "task_prev_extra"
     assert (
         gateway.state_store.get_session(session.session_key).conversation_id
         == "conv_extra"
     )
     assert (
         gateway.state_store.get_session_conversation("conv_extra").last_task_id
-        == published[0].msg_content.task_id
+        == published[0].body["task_id"]
     )
 
 
@@ -4580,11 +4582,7 @@ async def test_gateway_send_user_message_marks_request_timed_out(tmp_path: Path)
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
     )
-
-    async def fake_publish(envelope: MessageEnvelope, routing_key: str) -> None:
-        return None
-
-    gateway._manager_client.publish_durable = fake_publish  # type: ignore[method-assign]
+    attach_gateway_protocol1_work(gateway)
 
     with pytest.raises(
         TimeoutError,
@@ -4816,6 +4814,7 @@ def test_delivery_presentation_prefers_cancelled_answer_over_failed_errors() -> 
         ),
         msg_meta=MessageMeta(),
         msg_header=MessageHeader(
+            message_id=new_message_id(),
             from_agent_id="manager_1234",
             to_routing_path="user_queue",
             agent_signature="",
@@ -4840,6 +4839,7 @@ def test_delivery_presentation_prefers_friendly_answer_over_diagnostic_errors() 
         ),
         msg_meta=MessageMeta(),
         msg_header=MessageHeader(
+            message_id=new_message_id(),
             from_agent_id="manager_1234",
             to_routing_path="user_queue",
             agent_signature="",
@@ -5062,6 +5062,7 @@ def test_delivery_presentation_renders_task_query_choices() -> None:
     envelope = MessageEnvelope(
         msg_content=query,
         msg_header=MessageHeader(
+            message_id=new_message_id(),
             from_agent_id="manager_1234",
             to_routing_path="user_queue",
             agent_signature="",
@@ -5130,6 +5131,7 @@ async def test_gateway_pending_task_query_preserves_structured_payload(
             msg_correlation_id=correlation_id, conversation_id="conversation_choices"
         ),
         msg_header=MessageHeader(
+            message_id=new_message_id(),
             from_agent_id="manager_1234",
             to_routing_path="user_queue",
             agent_signature="",
@@ -5222,14 +5224,13 @@ async def test_late_pause_query_retains_reply_target_after_gateway_restart(
 
     assert pending.query_payload_json == query.model_dump_json()
 
-    async def finish(envelope, routing_key):
-        assert isinstance(envelope.msg_content, TaskQuery)
-        assert envelope.msg_content.query_type == MessageMetaType.RESPONSE
-        assert envelope.msg_content.task_query_id == query.task_query_id
-        assert envelope.msg_content.parent_task_id == "paused_task"
-        assert envelope.msg_content.message == "1"
-        assert envelope.msg_meta.msg_correlation_id == correlation_id
-        assert envelope.msg_meta.conversation_id == session.conversation_id
+    async def finish(captured: CapturedProtocol1Frame) -> None:
+        if captured.kind != "task.answer":
+            return
+        body = captured.body
+        assert body["question_id"] == query.task_query_id
+        assert body["task_id"] == "paused_task"
+        assert body["text"] == "1"
         await restarted._manager_client.handle_response(
             MessageEnvelope(
                 msg_content=Task(
@@ -5242,13 +5243,14 @@ async def test_late_pause_query_retains_reply_target_after_gateway_restart(
             )
         )
 
-    transport = _CaptureGatewayManagerTransport(on_durable=finish)
+    transport = _CaptureGatewayManagerTransport()
     restarted = UserGateway(
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
         manager_transport=transport,
     )
+    p1 = attach_gateway_protocol1_work(restarted, on_publish=finish)
     responses = await ChannelBridge(restarted.application).handle_inbound(
         ChannelInboundMessage(
             channel_name="telegram",
@@ -5259,7 +5261,8 @@ async def test_late_pause_query_retains_reply_target_after_gateway_restart(
         )
     )
     assert responses[0].text == "Review finished"
-    assert len(transport.durable) == 1
+    assert transport.durable == []
+    assert len(p1.js.task_answers()) == 1
     assert restarted.state_store.list_open_pending_queries(session.session_key) == []
     assert restarted.state_store.get_pending_query(query.task_query_id).status == "answered"
 
@@ -5274,16 +5277,18 @@ async def test_query_reply_consumed_only_after_publication(
     config = _build_test_config(tmp_path)
     store = GatewayStateStore(str(tmp_path / "state.db"))
 
-    async def publish(envelope, routing_key):
-        if publish_fails:
-            raise RuntimeError("Publication failed")
-
     gateway = UserGateway(
         config,
         output_sink=None,
         state_store=store,
-        manager_transport=_CaptureGatewayManagerTransport(on_durable=publish),
+        manager_transport=_CaptureGatewayManagerTransport(),
     )
+    attach_gateway_protocol1_work(gateway)
+    if publish_fails:
+        async def fail_send_answer(*_args, **_kwargs):
+            raise RuntimeError("Publication failed")
+
+        gateway.protocol1_work_bridge.send_task_answer = fail_send_answer  # type: ignore[method-assign]
     session = gateway.application.start_new_session()
     store.add_pending_query(
         session_key=session.session_key,
@@ -5321,7 +5326,9 @@ async def test_answering_query_preserves_next_question(tmp_path: Path) -> None:
         message="Continue again?",
     )
 
-    async def ask_again(envelope, routing_key):
+    async def ask_again(captured: CapturedProtocol1Frame) -> None:
+        if captured.kind != "task.answer":
+            return
         await gateway._manager_client.handle_response(
             MessageEnvelope(
                 msg_content=query,
@@ -5337,8 +5344,9 @@ async def test_answering_query_preserves_next_question(tmp_path: Path) -> None:
         config,
         output_sink=None,
         state_store=store,
-        manager_transport=_CaptureGatewayManagerTransport(on_durable=ask_again),
+        manager_transport=_CaptureGatewayManagerTransport(),
     )
+    attach_gateway_protocol1_work(gateway, on_publish=ask_again)
     session = gateway.application.start_new_session()
     store.add_pending_query(
         session_key=session.session_key,
@@ -5491,6 +5499,7 @@ def test_delivery_projection_logs_fallback_routing(tmp_path: Path, caplog):
             conversation_id=session.conversation_id,
         ),
         msg_header=MessageHeader(
+            message_id=new_message_id(),
             from_agent_id="manager_1234",
             to_routing_path="user_queue",
             agent_signature="",
@@ -5562,8 +5571,6 @@ async def test_gateway_delivers_urgent_user_notification_through_gateway_context
     config.delivery.urgent_keywords = []
     delivered_events: list[gateway_module.GatewayDeliveryEvent] = []
     manager_transport = _CaptureGatewayManagerTransport()
-    captured_receipts: list[GatewayDeliveryReceiptDispatch] = []
-    p1_work = SimpleNamespace(send_delivery_receipt=AsyncMock(side_effect=captured_receipts.append))
     from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
 
     ensure_delivery_ref_key(config.layout)
@@ -5586,8 +5593,8 @@ async def test_gateway_delivers_urgent_user_notification_through_gateway_context
         event_sink=lambda event: delivered_events.append(event),
         state_store=state_store,
         manager_transport=manager_transport,
-        protocol1_work_bridge=p1_work,
     )
+    p1 = attach_gateway_protocol1_work(gateway)
     envelope = MessageEnvelope(
         msg_content=UserNotification(
             text="Finished the GitHub task and posted the result.",
@@ -5620,6 +5627,7 @@ async def test_gateway_delivers_urgent_user_notification_through_gateway_context
             ),
         ),
         msg_header=MessageHeader(
+            message_id=new_message_id(),
             from_agent_id="agent_1",
             to_routing_path=config.manager.response_queue_name,
             agent_signature="",
@@ -5644,10 +5652,11 @@ async def test_gateway_delivers_urgent_user_notification_through_gateway_context
     assert delivered_events[0].attachments[0].sha256 == hashlib.sha256(b"png-data").hexdigest()
     assert not gateway.state_store.list_pending_deliveries()
     assert manager_transport.durable == []
-    assert len(captured_receipts) == 1
-    assert captured_receipts[0].task_id == "task_1"
-    assert captured_receipts[0].conversation_id == "conversation_1"
-    assert captured_receipts[0].via == "immediate"
+    receipts = p1.js.delivery_receipts()
+    assert len(receipts) == 1
+    assert receipts[0].body["task_id"] == "task_1"
+    assert receipts[0].body["conversation_id"] == "conversation_1"
+    assert receipts[0].body["via"] == "immediate"
 
 
 @pytest.mark.asyncio
@@ -5661,8 +5670,6 @@ async def test_gateway_delivers_current_thread_user_notification_during_quiet_ho
     config.delivery.quiet_hours.allow_urgent_delivery = False
     delivered_events: list[gateway_module.GatewayDeliveryEvent] = []
     manager_transport = _CaptureGatewayManagerTransport()
-    captured_receipts: list[GatewayDeliveryReceiptDispatch] = []
-    p1_work = SimpleNamespace(send_delivery_receipt=AsyncMock(side_effect=captured_receipts.append))
     from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
 
     ensure_delivery_ref_key(config.layout)
@@ -5685,8 +5692,8 @@ async def test_gateway_delivers_current_thread_user_notification_during_quiet_ho
         event_sink=lambda event: delivered_events.append(event),
         state_store=state_store,
         manager_transport=manager_transport,
-        protocol1_work_bridge=p1_work,
     )
+    p1 = attach_gateway_protocol1_work(gateway)
     envelope = MessageEnvelope(
         msg_content=UserNotification(
             text="Created usermem #3.",
@@ -5709,6 +5716,7 @@ async def test_gateway_delivers_current_thread_user_notification_during_quiet_ho
             ),
         ),
         msg_header=MessageHeader(
+            message_id=new_message_id(),
             from_agent_id="agent_1",
             to_routing_path=config.manager.response_queue_name,
             agent_signature="",
@@ -5724,10 +5732,11 @@ async def test_gateway_delivers_current_thread_user_notification_during_quiet_ho
     assert delivered_events[0].thread_id == "99"
     assert not gateway.state_store.list_pending_deliveries()
     assert manager_transport.durable == []
-    assert len(captured_receipts) == 1
-    assert captured_receipts[0].task_id == "task_1"
-    assert captured_receipts[0].conversation_id == "conversation_1"
-    assert captured_receipts[0].via == "immediate"
+    receipts = p1.js.delivery_receipts()
+    assert len(receipts) == 1
+    assert receipts[0].body["task_id"] == "task_1"
+    assert receipts[0].body["conversation_id"] == "conversation_1"
+    assert receipts[0].body["via"] == "immediate"
 
 
 @pytest.mark.asyncio
@@ -5953,6 +5962,7 @@ async def test_gateway_does_not_restore_interactive_delivery_for_agent_task(
             ),
         ),
         msg_header=MessageHeader(
+            message_id=new_message_id(),
             from_agent_id="agent_1",
             to_routing_path=config.manager.response_queue_name,
             agent_signature="",
@@ -6080,6 +6090,7 @@ async def test_autonomous_force_immediate_intent_is_persisted(tmp_path: Path) ->
         manager_transport=manager_transport,
         id_generator=_FixedGatewayIds("corr_id_force_immediate"),
     )
+    p1 = attach_gateway_protocol1_work(gateway)
     session = gateway.application.start_new_session()
 
     correlation_id = await gateway.automated_submission.submit_autonomous_task(
@@ -6094,9 +6105,9 @@ async def test_autonomous_force_immediate_intent_is_persisted(tmp_path: Path) ->
     request = gateway.state_store.get_request(correlation_id)
     assert request is not None
     assert request.request_kind == "interactive"
-    published, _routing_key = manager_transport.durable[0]
-    assert published.msg_meta.gateway_context is not None
-    assert published.msg_meta.gateway_context.delivery_mode == "interactive"
+    assert manager_transport.durable == []
+    published = p1.js.task_requests()[0]
+    assert published.body["work"]["delivery_mode"] == "interactive"
 
 
 @pytest.mark.asyncio
@@ -6106,8 +6117,6 @@ async def test_gateway_unsolicited_timer_delivery_emits_receipt_immediately(
     config = _build_test_config(tmp_path)
     outputs: list[str] = []
     manager_transport = _CaptureGatewayManagerTransport()
-    captured_receipts: list[GatewayDeliveryReceiptDispatch] = []
-    p1_work = SimpleNamespace(send_delivery_receipt=AsyncMock(side_effect=captured_receipts.append))
     delivered_at = datetime(2026, 1, 2, 18, 0, tzinfo=timezone.utc)
     gateway = UserGateway(
         config,
@@ -6115,8 +6124,8 @@ async def test_gateway_unsolicited_timer_delivery_emits_receipt_immediately(
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
         manager_transport=manager_transport,
         clock=_FixedGatewayClock(delivered_at),
-        protocol1_work_bridge=p1_work,
     )
+    p1 = attach_gateway_protocol1_work(gateway)
     gateway.state_store.create_session(
         session_key="session_sched1234",
         conversation_id="conversation_id_sched1234",
@@ -6157,10 +6166,11 @@ async def test_gateway_unsolicited_timer_delivery_emits_receipt_immediately(
     assert request is not None
     assert request.status == "delivered"
     assert manager_transport.durable == []
-    assert len(captured_receipts) == 1
-    assert captured_receipts[0].task_id == "task_id_reminder_fire"
-    assert captured_receipts[0].via == "immediate"
-    assert captured_receipts[0].schedule_id == "sched_test1234"
+    receipts = p1.js.delivery_receipts()
+    assert len(receipts) == 1
+    assert receipts[0].body["task_id"] == "task_id_reminder_fire"
+    assert receipts[0].body["via"] == "immediate"
+    assert receipts[0].body["schedule_id"] == "sched_test1234"
 
 
 @pytest.mark.asyncio
@@ -6170,15 +6180,13 @@ async def test_gateway_deferred_timer_delivery_emits_receipt_on_digest_release(
     config = _build_test_config(tmp_path)
     outputs: list[str] = []
     manager_transport = _CaptureGatewayManagerTransport()
-    captured_receipts: list[GatewayDeliveryReceiptDispatch] = []
-    p1_work = SimpleNamespace(send_delivery_receipt=AsyncMock(side_effect=captured_receipts.append))
     gateway = UserGateway(
         config,
         output_sink=lambda text: outputs.append(text),
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
         manager_transport=manager_transport,
-        protocol1_work_bridge=p1_work,
     )
+    p1 = attach_gateway_protocol1_work(gateway)
     gateway.state_store.create_session(
         session_key="session_sched1234",
         conversation_id="conversation_id_sched1234",
@@ -6219,7 +6227,7 @@ async def test_gateway_deferred_timer_delivery_emits_receipt_on_digest_release(
     assert request is not None
     assert request.status == "deferred"
     assert manager_transport.durable == []
-    assert captured_receipts == []
+    assert p1.js.delivery_receipts() == []
 
     released = await gateway.application.release_due_deliveries()
 
@@ -6229,9 +6237,10 @@ async def test_gateway_deferred_timer_delivery_emits_receipt_on_digest_release(
     assert request is not None
     assert request.status == "delivered"
     assert manager_transport.durable == []
-    assert len(captured_receipts) == 1
-    assert captured_receipts[0].task_id == "task_id_reminder_fire"
-    assert captured_receipts[0].via == "digest"
+    receipts = p1.js.delivery_receipts()
+    assert len(receipts) == 1
+    assert receipts[0].body["task_id"] == "task_id_reminder_fire"
+    assert receipts[0].body["via"] == "digest"
 
 
 @pytest.mark.asyncio
@@ -6241,15 +6250,13 @@ async def test_gateway_automation_reply_still_emits_delivery_receipt(
     config = _build_test_config(tmp_path)
     outputs: list[str] = []
     manager_transport = _CaptureGatewayManagerTransport()
-    captured_receipts: list[GatewayDeliveryReceiptDispatch] = []
-    p1_work = SimpleNamespace(send_delivery_receipt=AsyncMock(side_effect=captured_receipts.append))
     gateway = UserGateway(
         config,
         output_sink=lambda text: outputs.append(text),
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
         manager_transport=manager_transport,
-        protocol1_work_bridge=p1_work,
     )
+    p1 = attach_gateway_protocol1_work(gateway)
     gateway.state_store.create_session(
         session_key="session_auto1234",
         conversation_id="conversation_auto1234",
@@ -6283,15 +6290,12 @@ async def test_gateway_automation_reply_still_emits_delivery_receipt(
             conversation_id="conversation_auto1234",
             requester_type=RequesterType.TIMER_REQUESTER,
             gateway_context=GatewayContext(
-                session_key="session_auto1234",
-                channel_name="local",
-                user_id="test-user",
-                chat_id="chat_101",
                 delivery_mode="automation",
                 scheduled_job_id="automation_1234",
             ),
         ),
         msg_header=MessageHeader(
+            message_id=new_message_id(),
             from_agent_id="manager_1234",
             to_routing_path="user_queue",
             agent_signature="",
@@ -6305,9 +6309,10 @@ async def test_gateway_automation_reply_still_emits_delivery_receipt(
     assert request is not None
     assert request.status == "delivered"
     assert manager_transport.durable == []
-    assert len(captured_receipts) == 1
-    assert captured_receipts[0].task_id == "task_automation_reply_1234"
-    assert captured_receipts[0].via == "immediate"
+    receipts = p1.js.delivery_receipts()
+    assert len(receipts) == 1
+    assert receipts[0].body["task_id"] == "task_automation_reply_1234"
+    assert receipts[0].body["via"] == "immediate"
 
 
 def _manager_status(config, manager_id: str = "manager_live_123") -> AgentStatus:

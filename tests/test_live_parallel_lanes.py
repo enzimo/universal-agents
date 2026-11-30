@@ -51,10 +51,10 @@ def _request(task_id: str, reply: str, agent_id: str, *, parallel: bool) -> Mess
         msg_meta=MessageMeta(
             msg_correlation_id=f"corr_{task_id}",
             conversation_id=f"conversation_{task_id}",
-            requester_type=RequesterType.USER_REQUESTER,
+            requester_type=RequesterType.AGENT_REQUESTER,
             is_response_requested=True,
             gateway_context=GatewayContext(
-                canonical_user_id="owner", delivery_mode="interactive", parallel_thread=parallel
+                canonical_user_id="owner", delivery_ref="dr_" + "P" * 43, delivery_mode="interactive", parallel_thread=parallel
             ),
         ),
     )
@@ -121,7 +121,7 @@ async def test_a_parallel_threads_request_runs_while_another_turn_is_held(tmp_pa
     monkeypatch.setattr(task_message_runtime, "_apply_task_processing_result", apply_result)
     object.__setattr__(agent, "_drain_due_turn_action_outbox", AsyncMock(return_value=False))
     agent._nats_transport_adapter = adapter
-    reply = f"{team}_gateway_response"
+    reply = f"{team}_requester_response"
     try:
         await adapter.connect(reconcile_topology=True)
         await adapter.subscribe_route(
@@ -151,7 +151,11 @@ async def test_a_parallel_threads_request_runs_while_another_turn_is_held(tmp_pa
             message=MessageEnvelope(
                 msg_content=question,
                 msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path=agent.id, response_routing_key=reply),
-                msg_meta=MessageMeta(from_agent_name="Worker", msg_correlation_id="corr_query"),
+                msg_meta=MessageMeta(
+                    from_agent_name="Worker",
+                    msg_correlation_id="corr_query",
+                    requester_type=RequesterType.AGENT_REQUESTER,
+                ),
             ),
             routing_key=agent.id,
         )

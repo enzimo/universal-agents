@@ -25,9 +25,10 @@ from assistant_gateway.domain.sessions import ParallelSettingOutcome
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
+from tests.protocol1_work_support import CapturedProtocol1Frame, attach_gateway_protocol1_work
 from tests.test_gateway_task_steering import RUN_STATE_RUNNING, _SteeringTransport
 from tests.test_gateway_task_steering import _config as steering_config
 from tests.test_gateway_website_app import InternalWebsiteInteractiveApp
@@ -42,6 +43,7 @@ class _AnsweringTransport(_SteeringTransport):
     def __init__(self) -> None:
         super().__init__()
         self.durable: list[MessageEnvelope] = []
+        self.protocol1_requests: list[CapturedProtocol1Frame] = []
 
     async def publish_durable(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
         del routing_key
@@ -61,8 +63,40 @@ class _AnsweringTransport(_SteeringTransport):
             )
         )
 
+    async def on_protocol1_publish(self, captured: CapturedProtocol1Frame) -> None:
+        if captured.kind != "task.request":
+            return
+        self.protocol1_requests.append(captured)
+        assert self.gateway is not None
+        body = captured.body
+        work = body.get("work") or {}
+        task_id = str(body["task_id"])
+        req_record = self.gateway.state_store.get_request_by_task_id(task_id)
+        corr_id = req_record.correlation_id if req_record is not None else None
+        await self.gateway._manager_client.handle_response(
+            MessageEnvelope(
+                msg_content=Task(
+                    task_id=task_id, task_type=MessageMetaType.RESPONSE, answer="Done."
+                ),
+                msg_header=MessageHeader(
+                    from_agent_id="manager_agent_1", to_routing_path="team_steering_gateway", agent_signature=""
+                ),
+                msg_meta=MessageMeta(
+                    msg_correlation_id=corr_id,
+                    conversation_id=work.get("conversation_id"),
+                    requester_type=RequesterType.USER_REQUESTER,
+                    is_response_requested=False,
+                    gateway_context=GatewayContext(
+                        delivery_ref=work.get("delivery_ref"),
+                        delivery_mode=work.get("delivery_mode") or "interactive",
+                        parallel_thread=bool(work.get("parallel_thread", False)),
+                    ),
+                ),
+            )
+        )
+
     def marks(self) -> list[bool]:
-        return [envelope.msg_meta.gateway_context.parallel_thread for envelope in self.durable]
+        return [bool((frame.body.get("work") or {}).get("parallel_thread", False)) for frame in self.protocol1_requests]
 
 
 def _gateway(
@@ -88,6 +122,7 @@ def _gateway(
         token_signer=token_signer,
     )
     transport.gateway = gateway
+    attach_gateway_protocol1_work(gateway, on_publish=transport.on_protocol1_publish)
     return gateway, transport
 
 
@@ -150,8 +185,8 @@ async def test_each_request_carries_its_threads_setting_and_others_do_not(tmp_pa
     await gateway.application.send_user_message("Ordinary request", session_key=ordinary.session_key, **route)
 
     assert [
-        (envelope.msg_meta.gateway_context.parallel_thread, envelope.msg_meta.gateway_context.delivery_mode)
-        for envelope in transport.durable
+        (bool((frame.body.get("work") or {}).get("parallel_thread", False)), (frame.body.get("work") or {}).get("delivery_mode"))
+        for frame in transport.protocol1_requests
     ] == [(True, "interactive"), (True, "interactive"), (False, "interactive")]
 
 
@@ -185,9 +220,13 @@ async def test_the_switch_keeps_the_conversation_and_later_requests_follow_it(
         history = await (await client.get(f"/api/web-chat/sessions/{thread['session_key']}/messages")).json()
 
     assert transport.marks() == [False, True, True, False]
-    assert {envelope.msg_meta.conversation_id for envelope in transport.durable} == {thread["conversation_id"]}
-    first_task = transport.durable[0].msg_content.task_id
-    assert transport.durable[1].msg_meta.followup_to_task_id == first_task, "the model keeps the thread's history"
+    assert {(frame.body.get("work") or {}).get("conversation_id") for frame in transport.protocol1_requests} == {
+        thread["conversation_id"]
+    }
+    first_task = transport.protocol1_requests[0].body["task_id"]
+    assert (
+        (transport.protocol1_requests[1].body.get("work") or {}).get("follows_task_id") == first_task
+    ), "the model keeps the thread's history"
     user_rows = [item["content"] for item in history["messages"] if item["role"] == "user"]
     assert user_rows == ["Message 0", "Message 1", "Message 2", "Message 3"]
 
@@ -334,7 +373,7 @@ async def test_a_thread_moved_to_another_conversation_turns_the_setting_off(tmp_
     moved = gateway.session_repository.get_session(thread.session_key)
     assert moved is not None and moved.conversation_id == "conv_older" and not moved.parallel_thread
     await gateway.application.send_user_message("Next request", session_key=thread.session_key, **route)
-    assert transport.durable[-1].msg_meta.gateway_context.parallel_thread is False
+    assert bool((transport.protocol1_requests[-1].body.get("work") or {}).get("parallel_thread", False)) is False
     again = await gateway.command_application.execute(
         GatewayCommandRequest(
             raw_text=f"/switch_conversation {thread.conversation_id}", current_session_key=thread.session_key, **route

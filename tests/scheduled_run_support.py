@@ -215,6 +215,7 @@ class FakeSchedulerHost:
         self.team_agents = None
         self.loop = None
         self.blob_store = _InMemoryBlobStore()
+        self.profile = SimpleNamespace(runtime=f"fake-host-{team.replace('_', '-')}")
         self.logger = logging.getLogger("test.fake_scheduler_host")
 
     def report(self, *_args: Any, **_kwargs: Any) -> None:
@@ -523,7 +524,7 @@ def save_schedule(
         payload_meta=MessageMeta(
             gateway_context=GatewayContext(
                 canonical_user_id=owner,
-                delivery_ref=f"dr_{schedule_id}",
+                delivery_ref=f"dr_{b64url(hashlib.sha256(schedule_id.encode('utf-8')).digest())}",
                 task_context=signed,
                 heartbeat_source_id=heartbeat_source_id,
             )

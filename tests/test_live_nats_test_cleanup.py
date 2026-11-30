@@ -307,10 +307,18 @@ async def test_buckets_every_installation_shares_are_neither_marked_nor_deleted(
         async with AsyncExitStack() as stack:
             await installation(stack, server, InstanceLayout.at(tmp_path / "instance"), team_services_profile(TEAM))
 
+    from custom_messages.wire.queues import delivery_advisory_stream_name
+
     team_streams = {stream.name for stream in team_queue_streams(transport(), TEAM, DEFAULT_PARTITION_COUNT)}
-    assert set(ownership.tried) == {f"KV_UA1_BLOCK_LIST_{TEAM}", f"KV_UA1_TEAM_VIEW_{TEAM}"} | team_streams
-    assert await _stream_names(mine) == INSTALLATION_WIDE_BUCKETS
-    for name in INSTALLATION_WIDE_BUCKETS:
+    advisory_stream = delivery_advisory_stream_name(transport(), TEAM)
+    assert set(ownership.tried) == {
+        f"KV_UA1_BLOCK_LIST_{TEAM}",
+        f"KV_UA1_TEAM_VIEW_{TEAM}",
+        advisory_stream,
+    } | team_streams
+    shared_buckets = INSTALLATION_WIDE_BUCKETS | {"OBJ_UA1_BLOBS"}
+    assert await _stream_names(mine) == shared_buckets
+    for name in shared_buckets:
         assert OWNER_METADATA_KEY not in ((await mine.jetstream().stream_info(name)).config.metadata or {})
 
 

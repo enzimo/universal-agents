@@ -23,10 +23,8 @@ from assistant_gateway.application.session_service import (
     GatewaySessionService,
 )
 from assistant_gateway.domain.sessions import SessionRecord
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RequesterType
+from custom_messages.enums import MessageMetaType
 
 
 @dataclass(frozen=True)
@@ -117,24 +115,6 @@ class GatewayAutomatedSubmissionApplication:
                 task.task_id,
             )
             raise
-        envelope = MessageEnvelope(
-            msg_content=task,
-            msg_meta=MessageMeta(
-                from_agent_name=f"{self._settings.instance_name}_gateway",
-                msg_correlation_id=correlation_id,
-                conversation_id=session.conversation_id,
-                request_timezone=self._settings.default_timezone,
-                requester_type=RequesterType.TIMER_REQUESTER,
-                is_response_requested=True,
-                gateway_context=gateway_context,
-            ),
-            msg_header=MessageHeader(
-                from_agent_id=self._settings.response_route,
-                to_routing_path=manager_id,
-                response_routing_key=self._settings.response_route,
-                agent_signature="",
-            ),
-        )
         self._requests.record(
             correlation_id=correlation_id,
             session_key=session.session_key,
@@ -144,31 +124,32 @@ class GatewayAutomatedSubmissionApplication:
             followup_to_task_id=None,
             active_task_id=task.task_id,
         )
-        if self._protocol1_work is not None:
-            delivery_ref = getattr(gateway_context, "delivery_ref", None)
-            token = getattr(gateway_context, "task_context", None)
-            person_ref = getattr(token, "person", None)
-            request_id = getattr(getattr(token, "bound_to", None), "request_id", None) or task.task_id
-            if not delivery_ref or not person_ref:
-                raise RuntimeError(
-                    "Autonomous protocol 1 task.request requires a delivery reference and signed person token."
-                )
-            await self._protocol1_work.send_task_request(
-                GatewayTaskRequestDispatch(
-                    task_id=task.task_id,
-                    manager_id=manager_id,
-                    instructions=str(task.problem_statement or ""),
-                    delivery_ref=delivery_ref,
-                    person_ref=person_ref,
-                    request_id=request_id,
-                    correlation_id=correlation_id,
-                    delivery_mode=delivery_mode,
-                    conversation_id=session.conversation_id,
-                    time_zone=self._settings.default_timezone,
-                )
+        if self._protocol1_work is None:
+            raise RuntimeError(
+                "Gateway protocol 1 work bridge is required to send autonomous task.request."
             )
-            return correlation_id
-        await self._manager.publish_durable(envelope, routing_key=manager_id)
+        delivery_ref = getattr(gateway_context, "delivery_ref", None)
+        token = getattr(gateway_context, "task_context", None)
+        person_ref = getattr(token, "person", None)
+        request_id = getattr(getattr(token, "bound_to", None), "request_id", None) or task.task_id
+        if not delivery_ref or not person_ref:
+            raise RuntimeError(
+                "Autonomous protocol 1 task.request requires a delivery reference and signed person token."
+            )
+        await self._protocol1_work.send_task_request(
+            GatewayTaskRequestDispatch(
+                task_id=task.task_id,
+                manager_id=manager_id,
+                instructions=str(task.problem_statement or ""),
+                delivery_ref=delivery_ref,
+                person_ref=person_ref,
+                request_id=request_id,
+                correlation_id=correlation_id,
+                delivery_mode=delivery_mode,
+                conversation_id=session.conversation_id,
+                time_zone=self._settings.default_timezone,
+            )
+        )
         return correlation_id
 
     def _resolve_session(

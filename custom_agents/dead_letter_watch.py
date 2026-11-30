@@ -28,7 +28,7 @@ from functools import partial
 from hashlib import sha256
 from typing import Any, Sequence
 
-from access_control.people import PERSON_ROLE_ADMIN, is_administrator
+from access_control.people import PERSON_ROLE_ADMIN
 from custom_agents.stuck_work import ChatRoute, StuckMessage, send_chat_notice
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
 from custom_transport.dead_letters import (
@@ -111,24 +111,6 @@ def dead_letter_notice(
     )
 
 
-def _owner_chat(agent: Any) -> ChatRoute | None:
-    """The configured chat, only while its person is an active administrator."""
-
-    from assistant_gateway.config import GatewayInstanceConfig
-    from custom_agents.instance_delivery_context import configured_owner_route
-    from custom_agents.task_context_runtime import people_directory
-
-    path = getattr(agent, "instance_config_path", None)
-    if not path:
-        return None
-    owner = GatewayInstanceConfig.load_for_process(path).user.canonical_user_id
-    person = people_directory(agent).person(owner)
-    if not person.active or not is_administrator(person.roles):
-        return None
-    configured = configured_owner_route(path, owner)
-    return ChatRoute(*configured) if configured else None
-
-
 def _notice_in_place(agent: Any, notice_id: str, message: StuckMessage) -> bool:
     """Whether administrators' Inbox has the notice after this call (stored now or on an earlier pass).
 
@@ -206,13 +188,8 @@ async def _send_chat(agent: Any, message: StuckMessage, notice_id: str) -> bool:
     """A chat failure must not undo successful durable Inbox reporting."""
 
     try:
-        route_loader = (
-            _protocol1_admin_chat
-            if getattr(agent, "_protocol1_work_bridge", None) is not None
-            else _owner_chat
-        )
         route = await agent.task_manager.operations_runtime.run(
-            partial(route_loader, agent)
+            partial(_protocol1_admin_chat, agent)
         )
         return await send_chat_notice(
             agent,

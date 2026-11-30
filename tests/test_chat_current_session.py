@@ -46,6 +46,7 @@ from team_transfer.sections import RecordOutcome
 from team_transfer.service import export_source, export_team, import_team
 from team_transfer.settings import SettingsSection
 from tests.pinned_memory_support import new_instance
+from tests.protocol1_work_support import CapturedProtocol1Frame, attach_gateway_protocol1_work
 
 TEAM = "team_a"
 PERSON = "usr_ana"
@@ -233,9 +234,32 @@ class _Manager:
         self.gateway = gateway
         self.published: list[MessageEnvelope] = []
         self.hold = False
-        gateway._manager_client.publish_durable = self.publish  # type: ignore[method-assign]
+        attach_gateway_protocol1_work(gateway, on_publish=self.on_protocol1_publish)
 
-    async def publish(self, envelope: MessageEnvelope, routing_key: str) -> None:
+    async def on_protocol1_publish(self, captured: CapturedProtocol1Frame) -> None:
+        if captured.kind != "task.request":
+            return
+        body = captured.body
+        work = body.get("work") or {}
+        task_id = str(body["task_id"])
+        req = self.gateway.state_store.get_request_by_task_id(task_id)
+        corr_id = req.correlation_id if req is not None else None
+        envelope = MessageEnvelope(
+            msg_content=Task(
+                task_id=task_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=str(body.get("instructions") or ""),
+            ),
+            msg_meta=MessageMeta(
+                msg_correlation_id=corr_id,
+                conversation_id=work.get("conversation_id"),
+                gateway_context=GatewayContext(
+                    delivery_ref=work.get("delivery_ref"),
+                    delivery_mode=work.get("delivery_mode") or "interactive",
+                ),
+            ),
+            msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="manager_1234", agent_signature=""),
+        )
         self.published.append(envelope)
         if not self.hold:
             await self.answer(envelope)

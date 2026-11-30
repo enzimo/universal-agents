@@ -3761,3 +3761,154 @@ async def test_f14_c77_agent_host_work_upkeep_prunes_departed_worker_replay_rows
     assert lead_ledger.lookup(adm_lead_exp.replay_key) is None
     assert worker_active_ledger.lookup(adm_worker_live.replay_key) == "C" * 43
     assert other_team_ledger.lookup(adm_other_team.replay_key) == "D" * 43
+
+
+@pytest.mark.asyncio
+async def test_f23_dispatch_gateway_protocol1_outbound_fails_fast_without_bridge_and_keeps_agent_to_agent() -> None:
+    """F23: moved gateway outbound kinds raise RuntimeError when no bridge is attached, while
+    non-moved agent-to-agent kinds return False and preserve notice_id idempotency."""
+
+    from custom_agents.protocol1_work import (
+        build_person_notify_body,
+        dispatch_gateway_protocol1_outbound,
+    )
+    from custom_messages.contracts.delivery_v1 import UserNotification
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task, TaskQuery
+    from custom_messages.enums import MessageMetaType
+
+    agent = SimpleNamespace(id="lead", team_id=TEAM, is_team_lead=True)
+    gw_ctx = GatewayContext(delivery_ref="dr_" + "A" * 43)
+
+    gw_route = f"{TEAM}_gateway_response"
+
+    # Moved gateway kinds MUST fail fast without a bridge.
+    for env, route in (
+        (
+            MessageEnvelope(
+                msg_content=Task(task_id="t1", task_type=MessageMetaType.RESPONSE, answer="done"),
+                msg_header=MessageHeader(from_agent_id="lead"),
+                msg_meta=MessageMeta(gateway_context=gw_ctx),
+            ),
+            gw_route,
+        ),
+        (
+            MessageEnvelope(
+                msg_content=TaskQuery(
+                    task_query_id="q1",
+                    parent_task_id="t1",
+                    query_type=MessageMetaType.REQUEST,
+                    message="which?",
+                ),
+                msg_header=MessageHeader(from_agent_id="lead"),
+                msg_meta=MessageMeta(gateway_context=gw_ctx),
+            ),
+            gw_route,
+        ),
+        (
+            MessageEnvelope(
+                msg_content=UserNotification(text="Heads up"),
+                msg_header=MessageHeader(from_agent_id="lead"),
+                msg_meta=MessageMeta(gateway_context=gw_ctx),
+            ),
+            gw_route,
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="without an attached protocol 1 work bridge"):
+            await dispatch_gateway_protocol1_outbound(agent, envelope=env, routing_key=route)
+
+    # Non-moved agent-to-agent kinds MUST return False (not moved in step 6a).
+    agent_to_agent = MessageEnvelope(
+        msg_content=Task(task_id="sub1", parent_task_id="t1", task_type=MessageMetaType.REQUEST, problem_statement="work"),
+        msg_header=MessageHeader(from_agent_id="lead"),
+        msg_meta=MessageMeta(),
+    )
+    assert await dispatch_gateway_protocol1_outbound(agent, envelope=agent_to_agent, routing_key="worker_1") is False
+
+    # build_person_notify_body honors deterministic notice_id from idempotency_key.
+    body_a = build_person_notify_body(
+        notification=UserNotification(text="Retryable notice"),
+        delivery_ref="dr_" + "A" * 43,
+        notice_id="stuck_work:sched_1:failed",
+    )
+    body_b = build_person_notify_body(
+        notification=UserNotification(text="Retryable notice"),
+        delivery_ref="dr_" + "A" * 43,
+        notice_id="stuck_work:sched_1:failed",
+    )
+    assert body_a["notice_id"] == body_b["notice_id"] == "stuck_work:sched_1:failed"
+
+
+@pytest.mark.asyncio
+async def test_send_task_cancel_response_routes_through_protocol1_work_bridge() -> None:
+    """Cancelling a gateway task must emit a protocol 1 task.result (cancelled) through
+    AgentProtocol1WorkBridge rather than bypassing send_agent_outbound via team_comms."""
+
+    import logging
+
+    from custom_agents.control_runtime import send_task_cancel_response
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+
+    enqueued: list[dict[str, Any]] = []
+    legacy_calls: list[Any] = []
+
+    class _FakeBridge:
+        async def send_task_result(self, **kwargs: Any) -> None:
+            enqueued.append(kwargs)
+
+    class _FakeComms:
+        async def send_message(self, *args: Any, **kwargs: Any) -> None:
+            legacy_calls.append((args, kwargs))
+
+    dref = "dr_" + "B" * 43
+    gw_ctx = GatewayContext(delivery_ref=dref)
+    task = Task(
+        task_id="task_cancel_p1_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Long task",
+    )
+    task_env = MessageEnvelope(
+        msg_content=task,
+        msg_header=MessageHeader(
+            from_agent_id="gateway",
+            to_routing_path="lead",
+            response_routing_key="edge:web",
+        ),
+        msg_meta=MessageMeta(
+            conversation_id="conv_cancel_1",
+            gateway_context=gw_ctx,
+        ),
+    )
+    agent = SimpleNamespace(
+        id="lead",
+        name="TeamLead",
+        team_id=TEAM,
+        is_team_lead=True,
+        _protocol1_work_bridge=_FakeBridge(),
+        team_comms=_FakeComms(),
+        named_agent_type_queue_map={},
+        _agent_id_by_name={},
+        _logger=logging.getLogger("test.cancel"),
+        instance_config_path=None,
+    )
+
+    await send_task_cancel_response(
+        agent,
+        task,
+        task_env.msg_header,
+        task_env.msg_meta,
+        "Stopped by user.",
+    )
+
+    assert legacy_calls == []
+    assert len(enqueued) == 1
+    assert enqueued[0]["reply_edge"] == "web"
+    assert enqueued[0]["delivery_ref"] == dref
+    assert enqueued[0]["task"].task_id == "task_cancel_p1_1"
+    assert enqueued[0]["task"].task_state[-1][0] == ProgressState.CANCELLED
+
+

@@ -45,7 +45,6 @@ from custom_messages.contracts.credentials_v1 import (
     ToolSetupRequestV1,
     ToolSetupResultV1,
 )
-from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
     MessageHeader,
@@ -1051,7 +1050,7 @@ def test_user_guided_timeout_resolution_terminalizes_affected_child(
         agent._handle_task_query_message(
             task_query_msg=response,
             incoming_msg_header=MessageHeader(from_agent_id="gateway"),
-            incoming_msg_meta=MessageMeta(),
+            incoming_msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
         )
     )
 
@@ -2247,6 +2246,8 @@ def test_live_agent_probe_timeout_does_not_fall_back_to_durable_status(
 def test_delegation_preserves_user_scope_and_sends_one_interactive_wait_notification(
     tmp_path,
 ) -> None:
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
     manager = _make_task_manager(tmp_path)
     parent = _add_active_parent_task(manager)
     parent_info = manager.get_task_info(parent.task_id)
@@ -2254,14 +2255,13 @@ def test_delegation_preserves_user_scope_and_sends_one_interactive_wait_notifica
     parent_info.meta.request_timezone = "America/Chicago"
     parent_info.meta.gateway_context = GatewayContext(
         gateway_instance_name="instance_test_user",
-        session_key="session_compare",
-        channel_name="telegram",
+        delivery_ref="dr_" + "C" * 43,
         canonical_user_id="usr_test_user",
-        chat_id="100200300",
         delivery_mode="interactive",
         original_message_id="2110",
     )
     agent = _make_agent(tmp_path, task_manager=manager)
+    p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     decision = StructuredAgentTurnDecision(
         actions=[
             DelegateTaskAction(
@@ -2290,18 +2290,13 @@ def test_delegation_preserves_user_scope_and_sends_one_interactive_wait_notifica
     delegated = next(
         envelope for envelope in sent if isinstance(envelope.msg_content, Task)
     )
-    notification = next(
-        envelope
-        for envelope in sent
-        if isinstance(envelope.msg_content, UserNotification)
-    )
+    [notify_frame] = p1.js.person_notifies()
     assert delegated.msg_meta.gateway_context.canonical_user_id == "usr_test_user"
     assert delegated.msg_meta.gateway_context is not parent_info.meta.gateway_context
     assert delegated.msg_meta.objective_id == "objective_compare_cars"
     assert delegated.msg_meta.request_timezone == "America/Chicago"
-    assert notification.msg_meta.gateway_context.canonical_user_id == "usr_test_user"
-    assert notification.msg_header.to_routing_path == "user_reply"
-    assert notification.msg_header.idempotency_key == f"notif_del_wait_{parent.task_id}"
+    assert notify_frame.body["recipient"] == {"type": "person", "delivery_ref": "dr_" + "C" * 43}
+    assert notify_frame.body["task_id"] == parent.task_id
 
     sent_again = asyncio.run(
         agent._notify_user_delegated_work_started(
@@ -2311,7 +2306,8 @@ def test_delegation_preserves_user_scope_and_sends_one_interactive_wait_notifica
         )
     )
     assert sent_again is False
-    assert len(agent.team_comms.send_message.await_args_list) == 2
+    assert len(agent.team_comms.send_message.await_args_list) == 1
+    assert len(p1.js.person_notifies()) == 1
 
 
 def test_partial_failure_blocks_later_actions_and_builds_inline_recovery_brief(

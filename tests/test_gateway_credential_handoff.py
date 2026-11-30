@@ -61,6 +61,9 @@ async def handoff(tmp_path, monkeypatch):
     gateway = UserGateway(
         config, output_sink=None, state_store=store, manager_transport=transport
     )
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
+
+    attach_gateway_protocol1_work(gateway)
     owner = config.user.canonical_user_id
     store.create_session(
         session_key="session_binding",
@@ -413,6 +416,7 @@ async def test_the_setup_workflow_notice_shows_in_web_chat_with_its_link(handoff
     """set_up_tools tells the person about its workflow in one chat message (live run, 2026-09-28)."""
 
     from custom_messages.contracts.delivery_v1 import UserNotification
+    from custom_transport.protocol1.ids import new_message_id
 
     gateway, envelope, _create, _transport = handoff
     # Quiet hours (22:00-08:00 in the owner's zone by default) hold a non-urgent
@@ -421,6 +425,7 @@ async def test_the_setup_workflow_notice_shows_in_web_chat_with_its_link(handoff
     owner = gateway.config.user.canonical_user_id
     link = "http://gateway.example/workflows/access_flow_958d726dd6b4"
     notice = envelope.model_copy(deep=True)
+    notice.msg_header.message_id = new_message_id()
     notice.msg_content = UserNotification(
         text=f"I need 2 things before I can list your private repos: Access to GitHub; Sign in to GitHub. "
         f"Follow along here: {link}",

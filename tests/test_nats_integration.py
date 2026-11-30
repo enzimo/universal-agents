@@ -31,7 +31,7 @@ from live_nats_client import (
     resolve_live_transport_settings,
 )
 from runtime_settings.projection import _project_transport
-from id_generation import new_id, new_id_suffix
+from id_generation import new_id
 
 
 pytestmark = [
@@ -198,7 +198,7 @@ async def test_universal_agent_receives_nats_task_and_replies(tmp_path) -> None:
     from custom_agents.strands_agent import UniversalAgent
 
     team_id = new_id("nats_agent")
-    response_route = f"{team_id}_gateway_user_{new_id_suffix()}_response"
+    response_route = new_id("requester")
     fake_model = FakeStrandsAgent(_response("nats agent ok"))
     agent_task = None
     transport = resolve_live_transport_settings()
@@ -238,7 +238,7 @@ async def test_universal_agent_receives_nats_task_and_replies(tmp_path) -> None:
                     ),
                     msg_meta=MessageMeta(
                         from_agent_name="live-nats-test",
-                        requester_type=RequesterType.USER_REQUESTER,
+                        requester_type=RequesterType.AGENT_REQUESTER,
                         is_response_requested=True,
                         msg_correlation_id=new_id("corr"),
                     ),
@@ -310,7 +310,7 @@ async def test_an_agent_flushes_its_records_before_it_replies(tmp_path, monkeypa
     monkeypatch.setattr(JetStreamContext, "publish", recording_publish)
 
     team_id = new_id("nats_flush")
-    response_route = f"{team_id}_gateway_user_{new_id_suffix()}_response"
+    response_route = new_id("req_resp")
     fake_model = FakeStrandsAgent(_response("flushed reply"))
     agent_task = None
     transport = resolve_live_transport_settings()
@@ -342,7 +342,7 @@ async def test_an_agent_flushes_its_records_before_it_replies(tmp_path, monkeypa
                     ),
                     msg_meta=MessageMeta(
                         from_agent_name="live-nats-test",
-                        requester_type=RequesterType.USER_REQUESTER,
+                        requester_type=RequesterType.AGENT_REQUESTER,
                         is_response_requested=True,
                         msg_correlation_id=new_id("corr"),
                     ),
@@ -364,7 +364,7 @@ async def test_an_agent_flushes_its_records_before_it_replies(tmp_path, monkeypa
 
     kinds = [(kind, value) for kind, value in events]
     received = next(i for i, (kind, value) in enumerate(kinds) if kind == "publish" and value.endswith(".work"))
-    replied = next(i for i, (kind, value) in enumerate(kinds) if kind == "publish" and "response" in value)
+    replied = next(i for i, (kind, value) in enumerate(kinds) if kind == "publish" and response_route in value)
     handling = kinds[received:replied]
     # The task records were committed many times, each without a flush of its own ...
     assert sum(1 for kind, value in handling if kind == "note" and value == database) >= 10

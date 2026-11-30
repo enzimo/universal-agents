@@ -18,7 +18,11 @@ from custom_messages.contracts.task_v1 import Task
 from custom_agents.task_queue_notifications import check_queue_pressure
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from test_turn_action_outbox import _make_agent
-from test_gateway_manager_client import _client, _FakeManagerRuntime
+
+
+from tests.protocol1_work_support import attach_agent_protocol1_work
+
+ALICE_DELIVERY_REF = "dr_" + "A" * 43
 
 
 def _request(task_id):
@@ -35,7 +39,7 @@ def _request(task_id):
             msg_correlation_id=f"corr_{task_id}",
             requester_type=RequesterType.USER_REQUESTER,
             gateway_context=GatewayContext(
-                canonical_user_id="alice", delivery_ref="dr_session_alice_0001"
+                canonical_user_id="alice", delivery_ref=ALICE_DELIVERY_REF
             ),
         ),
     )
@@ -80,7 +84,7 @@ def _protocol1_task_request_delivery(
                 "topology": "hub_and_spoke",
                 "root_task_id": task_id,
                 "reply_to": {"target": "edge", "id": "web"},
-                "delivery_ref": "dr_0123456789abcdef",
+                "delivery_ref": ALICE_DELIVERY_REF,
                 "delivery_mode": "interactive",
                 "parallel_thread": parallel_thread,
                 **({"conversation_id": conversation_id} if conversation_id else {}),
@@ -215,6 +219,7 @@ async def test_waiting_tasks_warn_at_90_percent_once_and_rearm_after_recovery(tm
     )
     manager.set_owner_identity("lead", "Lead", "test_team", "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=manager)
+    p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     for index in range(44):
         assert manager.add_task(*_request(f"waiting_{index}"), owner_person_id=None)
         manager.update_main_task_state(
@@ -223,28 +228,21 @@ async def test_waiting_tasks_warn_at_90_percent_once_and_rearm_after_recovery(tm
             datetime.now(timezone.utc).isoformat(),
         )
     await check_queue_pressure(agent)
-    agent.team_comms.send_message.assert_not_awaited()
+    assert p1.js.person_notifies() == []
     assert manager.add_task(*_request("threshold"), owner_person_id=None)
     await asyncio.gather(check_queue_pressure(agent), check_queue_pressure(agent))
-    agent.team_comms.send_message.assert_awaited_once()
-    warning = agent.team_comms.send_message.call_args.kwargs["message"]
-    assert "45 of 50" in warning.msg_content.text
-    assert "44 waiting" in warning.msg_content.text
-    assert warning.msg_meta.gateway_context.canonical_user_id == "alice"
-    assert warning.msg_meta.msg_correlation_id != "corr_threshold"
-    assert warning.msg_content.source_task_id is None
-    unsolicited = []
-    client = _client(_FakeManagerRuntime(), unsolicited=unsolicited)
-    pending = client.register_response_channel("corr_threshold")
-    await client.handle_response(warning)
-    assert unsolicited == [warning]
-    assert pending.empty()  # The advisory must not finish the accepted chat request.
+    agent.team_comms.send_message.assert_not_awaited()
+    [warning] = p1.js.person_notifies()
+    assert "45 of 50" in warning.body["text"]
+    assert "44 waiting" in warning.body["text"]
+    assert warning.body["recipient"] == {"type": "person", "delivery_ref": ALICE_DELIVERY_REF}
+    assert warning.body.get("task_id") is None
     assert manager.get_tracked_top_level_task_count() == 45
     manager.remove_task("threshold")
     await check_queue_pressure(agent)
     assert manager.add_task(*_request("threshold_again"), owner_person_id=None)
     await check_queue_pressure(agent)
-    assert agent.team_comms.send_message.await_count == 2
+    assert len(p1.js.person_notifies()) == 2
 
 
 @pytest.mark.asyncio
@@ -256,6 +254,7 @@ async def test_admission_capacity_race_reports_rejection(tmp_path, monkeypatch):
     )
     manager.set_owner_identity("lead", "Lead", "test_team", "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=manager)
+    p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     agent._conversation_store = ConversationStore(
         db_path=str(tmp_path / "conversations.db"), artifacts_dir=tmp_path / "conversation_artifacts"
     )
@@ -267,8 +266,12 @@ async def test_admission_capacity_race_reports_rejection(tmp_path, monkeypatch):
 
     monkeypatch.setattr(manager, "add_task", racing_add)
     await task_message_runtime._handle_task_request(agent, *_request("rejected"))
-    response = agent.team_comms.send_message.call_args.kwargs["message"]
-    assert "not queued" in response.msg_content.answer
+    agent.team_comms.send_message.assert_not_awaited()
+    [response] = p1.js.task_results()
+    assert response.body["task_id"] == "rejected"
+    outcome = response.body["outcome"]
+    result_text = (outcome.get("failure") or {}).get("message") or (outcome.get("answer") or {}).get("text") or ""
+    assert "not queued" in result_text
     assert manager.get_task_info("rejected") is None
     assert (
         agent._conversation_store.get_turn_by_task_id("rejected")["task_status"]
@@ -282,7 +285,6 @@ async def test_internal_review_backlog_uses_only_its_owners_configured_notificat
     tmp_path, owner
 ):
     from test_notify_user_tool import _write_config
-    from assistant_gateway.config import GatewayInstanceConfig
 
     path = _write_config(tmp_path)
     manager = TaskManager(
@@ -290,6 +292,7 @@ async def test_internal_review_backlog_uses_only_its_owners_configured_notificat
     )
     manager.set_owner_identity("lead", "Lead", "test_team", "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=manager)
+    p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     agent.instance_config_path = str(path)
     task, _, _ = _request("internal_review")
     assert manager.add_task(
@@ -302,23 +305,16 @@ async def test_internal_review_backlog_uses_only_its_owners_configured_notificat
         owner_person_id=owner,
     )
     await check_queue_pressure(agent)
+    agent.team_comms.send_message.assert_not_awaited()
     if owner == "another_user":
-        agent.team_comms.send_message.assert_not_awaited()
+        assert p1.js.person_notifies() == []
         assert not agent._queue_pressure_notifications.notified_owners
         return
-    sent = agent.team_comms.send_message.call_args.kwargs
-    assert (
-        sent["routing_key"]
-        == GatewayInstanceConfig.load(path).manager.response_queue_name
-    )
-    notice = sent["message"]
-    assert notice.msg_meta.gateway_context.canonical_user_id == owner
-    assert not hasattr(notice.msg_meta.gateway_context, "chat_id")
-    assert not hasattr(notice.msg_meta.gateway_context, "session_key")
-    assert notice.msg_meta.gateway_context.scheduled_job_id is None
-    assert notice.msg_meta.gateway_context.schedule_owner_agent_id is None
-    assert notice.msg_meta.conversation_id is None
-    assert notice.msg_content.source_task_id is None
+    [notice] = p1.js.person_notifies()
+    assert notice.body["recipient"]["type"] == "person"
+    assert notice.body["recipient"]["delivery_ref"].startswith("dr_")
+    assert notice.body.get("conversation_id") is None
+    assert notice.body.get("task_id") is None
 
 
 @pytest.mark.asyncio
@@ -431,6 +427,7 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
         issued=issued,
         lifetime_seconds=60,
     )
+    p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     bridge = _protocol1_bridge_for_agent(agent, person_id="alice", person_ref=person.person_ref)
     delivery = _protocol1_task_request_delivery(
         agent,
@@ -448,7 +445,8 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
             # Alice's conversation is refused and the task is never queued.
             assert agent.task_manager.get_task_info(task_id) is None
             assert task_id not in agent.task_manager.task_state.task_queue
-            agent.team_comms.send_message.assert_awaited()
+            agent.team_comms.send_message.assert_not_awaited()
+            assert len(p1.js.task_results()) == 1
     finally:
         await close_pending_work(agent)
 
@@ -529,7 +527,7 @@ async def test_c56_queue_pressure_and_safety_notices_skip_missing_delivery_ref_w
     reasons = [item["reason"]["code"] for item in sent_notifies]
     assert "task_queue_safety" in reasons
     assert "task_queue_near_capacity" in reasons
-    assert all(item["recipient"] == {"type": "person", "delivery_ref": "dr_session_alice_0001"} for item in sent_notifies)
+    assert all(item["recipient"] == {"type": "person", "delivery_ref": ALICE_DELIVERY_REF} for item in sent_notifies)
     assert "alice" in agent._queue_pressure_notifications.notified_owners
     assert "legacy_owner" not in agent._queue_pressure_notifications.notified_owners
     alice_history = manager.get_task_info("alice_task").task.execution_history

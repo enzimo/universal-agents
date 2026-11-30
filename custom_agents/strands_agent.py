@@ -4968,9 +4968,11 @@ class UniversalAgent(BaseModel):
                     adapter, policy=FetchPolicy.CONTINUOUS, ready=lambda: mailbox_has_room(self)
                 )
 
+            user_name_postfix = getattr(self, "user_name_postfix", "user")
+            user_queue_postfix = getattr(self, "user_queue_postfix", "user_queue")
             self.named_agent_type_queue_map[
-                f"{self.team_id}_{self.user_name_postfix}"
-            ] = f"{self.team_id}_{self.user_queue_postfix}"
+                f"{self.team_id}_{user_name_postfix}"
+            ] = f"{self.team_id}_{user_queue_postfix}"
 
             if self.team_id:
                 self._self_refresh_task = asyncio.create_task(

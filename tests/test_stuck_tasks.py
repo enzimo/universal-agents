@@ -117,16 +117,20 @@ from tests.broker_access_support import (
 from time_presentation import format_user_timestamp
 
 GATEWAY_ROUTE = "gateway.instance.responses"
+JORDAN_DELIVERY_REF = "dr_" + "J" * 43
+OWNER_DELIVERY_REF = "dr_" + "O" * 43
 REQUEST = "Compare ETH/BTC momentum strategies and report the backtest results"
 
 
 @pytest.fixture
 def lead(tmp_path, monkeypatch):
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
     forget_task_context_keys()
     use_broker_authority_verifier()
     manager = TaskManager(db_path=str(tmp_path / "runtime.db"))
     manager.set_owner_identity(agent_id="lead", agent_name="lead", team_id="team", named_agent_type="TeamArchitect")
-    yield SimpleNamespace(
+    agent = SimpleNamespace(
         id="lead",
         name="lead",
         team_id="team",
@@ -140,6 +144,8 @@ def lead(tmp_path, monkeypatch):
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         _logger=logging.getLogger("stuck-tasks-test"),
     )
+    agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
+    yield agent
     forget_task_context_keys()
 
 
@@ -153,7 +159,7 @@ def record(
     at = at or datetime.now(timezone.utc)
     context = GatewayContext(
         canonical_user_id="jordan",
-        delivery_ref="dr_telegram_jordan",
+        delivery_ref=JORDAN_DELIVERY_REF,
         task_context=signed_task_context("jordan", team_id="team", root_task_id=task_id) if signed else None,
     )
     task = Task(
@@ -218,7 +224,13 @@ def record_people(lead, *people):
 
 
 def chats(lead):
-    return [call.kwargs["message"] for call in lead.team_comms.send_message.await_args_list]
+    lead.team_comms.send_message.assert_not_awaited()
+    return lead._p1_harness.js.person_notifies()
+
+
+def _reason_code(frame) -> str:
+    reason = frame.body["reason"]
+    return str(reason.get("code") or reason.get("note") or "")
 
 
 def open_incidents(lead):
@@ -251,18 +263,16 @@ async def test_a_request_whose_worker_stopped_is_reported_once_as_the_persons_re
     (admin,) = admin_notices(lead)
     assert REQUEST not in admin.title + admin.summary  # a person's task stays private
     assert "WebResearchAgent" in admin.summary
-    (envelope,) = chats(lead)
-    assert envelope.msg_header.to_routing_path == GATEWAY_ROUTE
-    assert envelope.msg_content.reason == "work_stuck"
-    assert envelope.msg_meta.gateway_context.delivery_ref == "dr_telegram_jordan"
-    assert not hasattr(envelope.msg_meta.gateway_context, "session_key")
+    (frame,) = chats(lead)
+    assert _reason_code(frame) == "work_stuck"
+    assert frame.body["recipient"] == {"type": "person", "delivery_ref": JORDAN_DELIVERY_REF}
     (incident,) = open_incidents(lead)
     assert (incident.subject_id, incident.reason) == ("root", TASK_OWNER_GONE)
 
     lead.task_manager.runtime_state_store.clear_task_runtime("worker-1")  # taken over
     await report_stuck_tasks(lead, now=later + timedelta(minutes=1))
-    assert chats(lead)[-1].msg_content.reason == "work_recovered"
-    assert f'The warning for your request "{REQUEST}" has cleared' in chats(lead)[-1].msg_content.text
+    assert _reason_code(chats(lead)[-1]) == "work_recovered"
+    assert f'The warning for your request "{REQUEST}" has cleared' in chats(lead)[-1].body["text"]
     assert not open_incidents(lead)
 
 
@@ -354,8 +364,8 @@ async def test_without_a_verified_person_only_administrators_are_told(lead):
     await report_stuck_tasks(lead, now=datetime.now(timezone.utc) + timedelta(minutes=11))
     assert not notices(lead)  # no Inbox notice for an unverified person
     assert admin_notices(lead)
-    (envelope,) = chats(lead)  # the chat the request came from still hears about it
-    assert envelope.msg_header.to_routing_path == GATEWAY_ROUTE
+    (frame,) = chats(lead)  # the chat the request came from still hears about it
+    assert frame.body["recipient"] == {"type": "person", "delivery_ref": JORDAN_DELIVERY_REF}
 
 
 @pytest.mark.asyncio
@@ -518,10 +528,9 @@ async def test_a_request_holding_files_sent_before_the_upgrade_tells_its_person_
     assert "send them again in this chat" in notice.summary
     assert "report.pdf" not in notice.summary and no_storage_path(notice.summary)
     assert not admin_notices(lead)
-    (envelope,) = chats(lead)
-    assert envelope.msg_header.to_routing_path == GATEWAY_ROUTE
-    assert envelope.msg_content.reason == "work_stuck"
-    assert "photo.png" in envelope.msg_content.text and no_storage_path(envelope.msg_content.text)
+    (frame,) = chats(lead)
+    assert _reason_code(frame) == "work_stuck"
+    assert "photo.png" in frame.body["text"] and no_storage_path(frame.body["text"])
     (incident,) = incidents_besides_waiting_on_nothing(lead)
     assert (incident.subject_id, incident.reason) == ("root", TASK_FILES_SENT_BEFORE_UPGRADE)
     assert "event=stuck_work_notified" in caplog.text
@@ -584,8 +593,8 @@ async def test_a_file_sent_as_guidance_before_the_upgrade_is_named_once_in_its_r
     assert notice.title == f'Your request "{REQUEST}" needs files sent again'
     assert "files you sent before the team was upgraded (receipt.png)." in notice.summary
     assert notice.summary.count("receipt.png") == 1 and no_storage_path(notice.summary)
-    (envelope,) = chats(lead)
-    assert envelope.msg_content.text.count("receipt.png") == 1
+    (frame,) = chats(lead)
+    assert frame.body["text"].count("receipt.png") == 1
     assert [(incident.subject_id, incident.reason) for incident in incidents_besides_waiting_on_nothing(lead)] == [
         ("root", TASK_FILES_SENT_BEFORE_UPGRADE)
     ]
@@ -763,9 +772,8 @@ async def test_files_sent_before_the_upgrade_of_unverified_work_go_to_the_reques
 
     # No person to give an Inbox notice to: the chat the files came from gets the message.
     assert not notices(lead)
-    (envelope,) = chats(lead)
-    assert envelope.msg_header.to_routing_path == GATEWAY_ROUTE
-    assert "photo.png" in envelope.msg_content.text and no_storage_path(envelope.msg_content.text)
+    (frame,) = chats(lead)
+    assert "photo.png" in frame.body["text"] and no_storage_path(frame.body["text"])
     (admin,) = admin_notices(lead)
     assert admin.title.endswith("needs files sent again")
     assert "uses 1 file sent before the upgrade" in admin.summary
@@ -780,7 +788,7 @@ async def test_unverified_work_with_no_chat_of_its_own_never_uses_a_configured_p
 
     def configured_route(config_path, person_id):  # the configured user's chat, as instance config gives it
         asked.append(person_id)
-        return "gateway.instance.owner", GatewayContext(delivery_ref="dr_telegram_owner")
+        return "gateway.instance.owner", GatewayContext(delivery_ref=OWNER_DELIVERY_REF)
 
     monkeypatch.setattr(stuck_tasks_module, "configured_owner_route", configured_route)
     old = stored_file(lead, "att_old", "photo.png", folder=ADAPTER_HOST_FOLDER)
@@ -794,9 +802,9 @@ async def test_unverified_work_with_no_chat_of_its_own_never_uses_a_configured_p
     # Only the verified request falls back to its person's configured chat (each
     # of its findings looks it up, the untold waiting-on-nothing one too).
     assert set(asked) == {"jordan"}
-    (envelope,) = chats(lead)
-    assert envelope.msg_header.to_routing_path == "gateway.instance.owner"
-    assert envelope.msg_content.source_task_id == "jordans" and "chart.png" in envelope.msg_content.text
+    (frame,) = chats(lead)
+    assert frame.body["recipient"] == {"type": "person", "delivery_ref": OWNER_DELIVERY_REF}
+    assert frame.body.get("task_id") == "jordans" and "chart.png" in frame.body["text"]
     (admin,) = admin_notices(lead)
     assert "uses 1 file sent before the upgrade" in admin.summary and "photo.png" not in admin.summary
 
@@ -964,9 +972,8 @@ async def test_the_incidents_stranded_request_is_reported_once_and_cleared_when_
     assert "/stop task root" in notice.summary and "Settings > Tasks" in notice.summary
     assert "send your request again" in notice.summary and "ask your assistant" not in notice.summary
     assert not admin_notices(lead)  # the person can recover; the warning records it for operators
-    (envelope,) = chats(lead)
-    assert envelope.msg_content.reason == "work_stuck"
-    assert envelope.msg_header.to_routing_path == GATEWAY_ROUTE
+    (frame,) = chats(lead)
+    assert _reason_code(frame) == "work_stuck"
     assert caplog.text.count("event=stuck_work_notified") == 1
     assert "reason=task_waiting_on_nothing" in caplog.text
     assert "detail=task_id=root owner_agent_id=lead owner_agent_type=TeamArchitect state=waiting" in caplog.text
@@ -975,8 +982,8 @@ async def test_the_incidents_stranded_request_is_reported_once_and_cleared_when_
     manager.update_main_task_state("root", ProgressState.ACCEPTED, iso(first + PAST_THRESHOLD))
     assert manager.enqueue_task("root")
     await report_stuck_tasks(lead, now=first + PAST_THRESHOLD + timedelta(minutes=5))
-    assert chats(lead)[-1].msg_content.reason == "work_recovered"
-    assert f'The warning for your request "{REQUEST}" has cleared' in chats(lead)[-1].msg_content.text
+    assert _reason_code(chats(lead)[-1]) == "work_recovered"
+    assert f'The warning for your request "{REQUEST}" has cleared' in chats(lead)[-1].body["text"]
     assert not open_incidents(lead)
 
 
@@ -1128,7 +1135,7 @@ async def test_guidance_neither_restarts_nor_clears_the_wait(lead):
 
     save(lead, "lead", "TeamArchitect", [with_history(stranded, guidance(asked), guidance(first + PAST_THRESHOLD))])
     await report_stuck_tasks(lead, now=first + timedelta(hours=3))
-    assert [envelope.msg_content.reason for envelope in chats(lead)] == ["work_stuck"]
+    assert [_reason_code(frame) for frame in chats(lead)] == ["work_stuck"]
     assert waiting_reasons(lead) == {TASK_WAITING_ON_NOTHING}
 
 
@@ -1223,7 +1230,7 @@ async def test_when_the_worker_holding_it_stops_the_person_hears_stopped_and_not
     titles = [notice.title for notice in notices(lead)]
     assert f'Your request "{REQUEST}" stopped' in titles
     assert not [title for title in titles if "has cleared" in title]
-    assert "work_recovered" not in [envelope.msg_content.reason for envelope in chats(lead)]
+    assert "work_recovered" not in [_reason_code(frame) for frame in chats(lead)]
     assert TASK_WAITING_ON_NOTHING not in waiting_reasons(lead)
 
 
@@ -1522,7 +1529,7 @@ async def test_an_unreadable_row_keeps_its_warning_and_the_other_notices_go_on(l
     assert f"event=stuck_task_wait_reason_unreadable task_id=root owner_agent_id=lead store={store} error_type=ValueError" in caplog.text
     kept = next(incident for incident in open_incidents(lead) if incident.subject_id == "root")
     assert kept == told  # neither told again nor closed
-    assert "work_recovered" not in [envelope.msg_content.reason for envelope in chats(lead)]
+    assert "work_recovered" not in [_reason_code(frame) for frame in chats(lead)]
     assert (lambda reasons: TASK_OWNER_GONE in reasons)({i.reason for i in open_incidents(lead) if i.subject_id == "other"})
 
 
@@ -1542,4 +1549,4 @@ async def test_an_unreadable_team_wide_list_stops_the_pass_and_keeps_every_warni
     await report_stuck_tasks(lead, now=first + PAST_THRESHOLD + timedelta(minutes=1))
     assert "event=stuck_task_scan_failed" in caplog.text
     assert open_incidents(lead) == told
-    assert [envelope.msg_content.reason for envelope in chats(lead)] == ["work_stuck"]
+    assert [_reason_code(frame) for frame in chats(lead)] == ["work_stuck"]

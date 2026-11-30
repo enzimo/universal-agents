@@ -105,6 +105,8 @@ def world(tmp_path: Path) -> SimpleNamespace:
         owner_canonical_user_id=PERSON,
         default_session_key=proactive_key,
     )
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
     lead = SimpleNamespace(
         id=LEAD_ID,
         name="TeamLead",
@@ -115,12 +117,14 @@ def world(tmp_path: Path) -> SimpleNamespace:
         _pinned_memory_repository=create_pinned_memory_repository(config.manager_storage_settings),
         _logger=logging.getLogger("test.retired_gateway_commands"),
     )
+    p1 = attach_agent_protocol1_work(lead, tmp_path=tmp_path)
     return SimpleNamespace(
         config=config,
         config_path=config_path,
         proactive_key=proactive_key,
         expected_default_ref=expected_default_ref,
         lead=lead,
+        p1=p1,
         tmp_path=tmp_path,
     )
 
@@ -197,29 +201,37 @@ async def test_a_memory_command_queued_before_the_upgrade_is_answered_in_the_per
     assert requires_execution_slot(envelope) is False
     assert RetiredGatewayCommand in GATEWAY_MANAGER_CONTROL_TYPES
 
-    (routing_key, notice), = world.lead.team_comms.sent
-    assert routing_key == world.config.manager.response_queue_name
-    assert isinstance(notice.msg_content, UserNotification)
-    assert notice.msg_content.text == f"Your memory command was not carried out\n\n{REFUSAL}"
-    assert notice.msg_content.reason == "retired_gateway_command"
-    assert notice.msg_header.idempotency_key == "retired_gateway_command:manager_memory_0f3c2a9b"
-    assert notice.msg_meta.requester_type == RequesterType.AGENT_REQUESTER
-    context = notice.msg_meta.gateway_context
-    assert context.delivery_ref == world.expected_default_ref
-    assert context.canonical_user_id == PERSON
-    for removed in ("session_key", "channel_name", "user_id", "chat_id", "thread_id"):
-        assert not hasattr(context, removed)
-    assert context.delivery_mode == "autonomous"
+    assert world.lead.team_comms.sent == []
+    [sent] = world.p1.js.person_notifies()
+    assert sent.body["text"] == f"Your memory command was not carried out\n\n{REFUSAL}"
+    assert sent.body["reason"] == {"source": "agent", "note": "retired_gateway_command"}
+    assert sent.body["notice_id"] == "retired_gateway_command:manager_memory_0f3c2a9b"
+    assert sent.body["recipient"] == {"type": "person", "delivery_ref": world.expected_default_ref}
+    assert sent.headers["Nats-Msg-Id"].startswith("person.notify:")
     assert _memory_unchanged(world)
     answered = next(r.getMessage() for r in caplog.records if "event=retired_gateway_command_answered" in r.getMessage())
     assert "command_class=ManagerMemoryCommand" in answered
     assert "command_id=manager_memory_0f3c2a9b" in answered and f"person_id={PERSON}" in answered
 
     # The restarted 0.10 gateway resolves the opaque delivery_ref from its own records and shows the notice.
+    notice = MessageEnvelope(
+        msg_content=UserNotification(text=sent.body["text"], reason="retired_gateway_command"),
+        msg_header=envelope.msg_header.model_copy(
+            update={"from_agent_id": LEAD_ID, "idempotency_key": "retired_gateway_command:manager_memory_0f3c2a9b"}
+        ),
+        msg_meta=envelope.msg_meta.model_copy(
+            update={
+                "requester_type": RequesterType.AGENT_REQUESTER,
+                "gateway_context": envelope.msg_meta.gateway_context.model_copy(
+                    update={"delivery_ref": world.expected_default_ref, "delivery_mode": "autonomous"}
+                ),
+            }
+        ),
+    )
     await gateway._manager_client.handle_response(notice)
 
     (event,) = delivered
-    assert event.text == notice.msg_content.text
+    assert event.text == sent.body["text"]
     assert (event.channel_name, event.session_key) == ("cli", world.proactive_key)
 
 
@@ -233,18 +245,14 @@ async def test_a_knowledge_page_request_queued_before_the_upgrade_is_answered_in
     command = envelope.msg_content
     assert isinstance(command, RetiredGatewayCommand)
     assert (command.message_class, command.command_id) == ("ManagerKnowledgeCommand", "mgr_knowledge_5d2e7a41")
-    (routing_key, notice), = world.lead.team_comms.sent
-    assert routing_key == world.config.manager.response_queue_name
-    assert notice.msg_content.text == (
+    assert world.lead.team_comms.sent == []
+    [sent] = world.p1.js.person_notifies()
+    assert sent.body["text"] == (
         "Your Knowledge page request was not carried out\n\nYour Knowledge page request was sent before the team "
         "was upgraded, so nothing was changed. Please send it again."
     )
-    assert notice.msg_header.idempotency_key == "retired_gateway_command:mgr_knowledge_5d2e7a41"
-    context = notice.msg_meta.gateway_context
-    assert context.delivery_ref == world.expected_default_ref
-    assert context.canonical_user_id == PERSON
-    for removed in ("session_key", "channel_name", "user_id", "chat_id", "thread_id"):
-        assert not hasattr(context, removed)
+    assert sent.body["recipient"] == {"type": "person", "delivery_ref": world.expected_default_ref}
+    assert sent.headers["Nats-Msg-Id"].startswith("person.notify:")
     answered = next(r.getMessage() for r in caplog.records if "event=retired_gateway_command_answered" in r.getMessage())
     assert "command_class=ManagerKnowledgeCommand" in answered
 
@@ -255,12 +263,13 @@ async def test_a_topic_command_queued_before_the_upgrade_is_answered(world) -> N
     assert isinstance(envelope.msg_content, RetiredGatewayCommand)
     assert envelope.msg_content.message_class == "ManagerTopicCommand"
     assert requires_execution_slot(envelope) is False
-    (_, notice), = world.lead.team_comms.sent
-    assert notice.msg_content.text == (
+    assert world.lead.team_comms.sent == []
+    [sent] = world.p1.js.person_notifies()
+    assert sent.body["text"] == (
         "Your topic command was not carried out\n\nYour topic command was sent before the team was upgraded, "
         "so nothing was changed. Please send it again."
     )
-    assert notice.msg_header.idempotency_key == "retired_gateway_command:manager_topic_41c2a7b9"
+    assert sent.headers["Nats-Msg-Id"].startswith("person.notify:")
 
 
 @pytest.mark.asyncio
@@ -269,12 +278,13 @@ async def test_a_schedule_command_queued_before_the_upgrade_is_answered_without_
     assert isinstance(envelope.msg_content, RetiredGatewayCommand)
     assert envelope.msg_content.message_class == "ManagerScheduleCommand"
     assert requires_execution_slot(envelope) is False
-    (_, notice), = world.lead.team_comms.sent
-    assert notice.msg_content.text == (
+    assert world.lead.team_comms.sent == []
+    [sent] = world.p1.js.person_notifies()
+    assert sent.body["text"] == (
         "Your schedule command was not carried out\n\nYour schedule command was sent before the team was upgraded, "
         "so nothing was changed. Please send it again."
     )
-    assert notice.msg_header.idempotency_key == "retired_gateway_command:mgr_sched_41c2a7b9"
+    assert sent.headers["Nats-Msg-Id"].startswith("person.notify:")
 
 
 @pytest.mark.asyncio
@@ -285,8 +295,12 @@ async def test_a_redelivered_command_sends_the_same_notice(world) -> None:
     await _lead_handles(world, payload)
     await _lead_handles(world, payload)
 
-    keys = {notice.msg_header.idempotency_key for _route, notice in world.lead.team_comms.sent}
-    assert keys == {"retired_gateway_command:manager_memory_0f3c2a9b"}
+    assert world.lead.team_comms.sent == []
+    notifies = world.p1.js.person_notifies()
+    assert len(notifies) == 2
+    keys = {frame.headers["Nats-Msg-Id"] for frame in notifies}
+    assert len(keys) == 1
+    assert next(iter(keys)).startswith("person.notify:")
 
 
 @pytest.mark.asyncio

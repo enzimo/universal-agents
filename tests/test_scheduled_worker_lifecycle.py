@@ -94,6 +94,10 @@ async def test_three_occurrences_spawn_retire_and_complete_without_lead_turn(
     from custom_agents import strands_team
     from custom_agents.agent_instantiation_service import AgentInstantiationService
     from custom_agents.schedule_store import ScheduleStore
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+    from storage.access_repository import AccessRepository
+    from tests.broker_access_support import broker_person_ref, forget_task_context_keys, signed_task_token
+    from tests.scheduled_run_support import bind_test_scheduler
 
     team = "team_" + uuid4().hex[:12]
     from custom_transport.nats_adapter import NatsTransportAdapter
@@ -188,6 +192,22 @@ async def test_three_occurrences_spawn_retire_and_complete_without_lead_turn(
     lead._schedule_store = ScheduleStore(
         storage_settings=lead.task_manager.storage_settings
     )
+    AccessRepository(lead.task_manager.storage_settings).record_person(
+        TeamPersonV1(
+            team_id=team,
+            person_id="owner",
+            person_ref=broker_person_ref("owner"),
+            standing=PersonStanding.ACTIVE,
+            roles=("owner",),
+            changed_at_utc=utc_now(),
+        )
+    )
+    bound_scheduler = bind_test_scheduler(
+        monkeypatch,
+        store=lead._schedule_store,
+        team_id=team,
+        storage_settings=lead.task_manager.storage_settings,
+    )
     schedule = ScheduledMessage(
         schedule_id="recurring",
         management_class=ScheduleManagementClass.SYSTEM if memory_timer else ScheduleManagementClass.USER,
@@ -198,7 +218,13 @@ async def test_three_occurrences_spawn_retire_and_complete_without_lead_turn(
         ),
         payload_meta=MessageMeta(
             gateway_context=GatewayContext(
-                canonical_user_id="owner", scheduled_job_id="recurring"
+                canonical_user_id="owner",
+                scheduled_job_id="recurring",
+                task_context=(
+                    None
+                    if memory_timer
+                    else signed_task_token("owner", team_id=team, roles=("owner",), root_task_id="setup")
+                ),
             )
         ),
         claim_team_id=team,
@@ -213,6 +239,8 @@ async def test_three_occurrences_spawn_retire_and_complete_without_lead_turn(
     schedule, conversation = ensure_dedicated_schedule_conversation(lead, schedule)
     assert (conversation is None) is memory_timer
     lead._schedule_store.add(schedule)
+    if not memory_timer:
+        bound_scheduler.scheduler.renew_permits()
     if memory_timer:
         from custom_agents.local_schedule_upgrade import apply_local_schedule_upgrade
 
@@ -265,3 +293,4 @@ async def test_three_occurrences_spawn_retire_and_complete_without_lead_turn(
         supervisor.cancel()
         await asyncio.gather(supervisor, return_exceptions=True)
         strands_team.shutdown_spawned_agents(team, lead.id, 10)
+        forget_task_context_keys()

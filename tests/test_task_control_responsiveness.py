@@ -25,7 +25,7 @@ from custom_messages.contracts.routing_v1 import (
     GatewayContext, MessageHeader, MessageMeta,
 )
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType
+from custom_messages.enums import MessageMetaType, RequesterType
 from custom_tools.comms_tools import TeamComms
 from test_live_nats_replacement_semantics import _adapter, _subscribe_queue, _team
 from test_turn_action_outbox import _make_agent
@@ -57,8 +57,17 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
     tmp_path, is_team_lead, gateway_signed_commands, slow_cleanup, monkeypatch, caplog,
 ):
     from custom_agents import control_runtime
+    import json
+    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+    from custom_messages.wire.queues import edge_consumer, edge_stream_name
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        start_live_agent_protocol1_work,
+    )
 
-    team = _team("controls")
+    team = _team("ctrl")
     manager = TaskManager(db_path=str(tmp_path / "tasks.db"), max_queued_top_level_tasks=50)
     manager.set_owner_identity("lead", "Lead", team, "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=manager)
@@ -97,9 +106,30 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
     # No runtime mailbox events: every lane's drain finds none.
     object.__setattr__(agent, "_runtime_coordinator", idle_runtime_coordinator)
     agent._nats_transport_adapter = adapter
-    reply = f"{team}_gateway_response"
+    reply = f"{team}_control_replies"
+    delivery_ref = "dr_" + "C" * 43
+    created_streams: list[str] = []
+    agent_p1 = None
+    edge_sub = None
     try:
         await adapter.connect(reconcile_topology=True)
+        created_streams = await ensure_live_protocol1_streams(adapter._js, team, agent_ids=[agent.id])
+        agent_p1 = await start_live_agent_protocol1_work(
+            agent, js=adapter._js, tmp_path=tmp_path, subscribe_inbox=False
+        )
+        tr = contract_transport()
+        cons = edge_consumer(tr, team, "web")
+        edge_sub = await adapter._js.pull_subscribe(
+            cons.config["filter_subject"],
+            durable=cons.config["durable_name"],
+            stream=edge_stream_name(tr, team),
+            config=ConsumerConfig(
+                durable_name=cons.config["durable_name"],
+                filter_subject=cons.config["filter_subject"],
+                ack_policy=AckPolicy.EXPLICIT,
+                deliver_policy=DeliverPolicy.ALL,
+            ),
+        )
         await _subscribe_manager_control_route(agent, adapter)
         responses = await _subscribe_queue(
             adapter, name="responses", routing_key=reply,
@@ -108,14 +138,18 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
         agent.team_comms = TeamComms(team_id=team, nats_adapter=adapter)
         for task_id in ["held", *(f"queued_{index}" for index in range(49))]:
             task = Task(task_id=task_id, problem_statement=task_id, task_type=MessageMetaType.REQUEST)
-            header = MessageHeader(from_agent_id="gateway", response_routing_key=reply)
+            header = MessageHeader(from_agent_id="gateway", response_routing_key="edge:web")
             meta = ensure_task_conversation_context(
                 conversation_store=agent._conversation_store, team_id=team,
                 owner_agent_id=agent.id, owner_agent_name="Lead", task_request=task,
-                msg_header=header, msg_meta=MessageMeta(gateway_context=GatewayContext(
-                    canonical_user_id="owner",
-                    task_context=signed_task_token("owner", team_id=team, roles=("member",), root_task_id=task_id),
-                )),
+                msg_header=header, msg_meta=MessageMeta(
+                    requester_type=RequesterType.USER_REQUESTER,
+                    gateway_context=GatewayContext(
+                        canonical_user_id="owner",
+                        delivery_ref=delivery_ref,
+                        task_context=signed_task_token("owner", team_id=team, roles=("member",), root_task_id=task_id),
+                    ),
+                ),
                 owner_person_id="owner",
             )
             # Admission records the verified task person independently of the
@@ -126,17 +160,37 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
             )
             await check_queue_pressure(agent)
 
+        async def _next_edge_frame(timeout: float = 3.0) -> dict:
+            [msg] = await edge_sub.fetch(batch=1, timeout=timeout)
+            await msg.ack()
+            return json.loads(msg.data.decode("utf-8"))
+
         if is_team_lead:
-            warning = await asyncio.wait_for(responses.get(), 3)
-            assert warning.envelope.msg_content.reason == "task_queue_near_capacity"
-            assert "45 of 50" in warning.envelope.msg_content.text
-            await warning.ack()
+            warning = await _next_edge_frame(timeout=3.0)
+            assert warning["kind"] == "person.notify"
+            assert warning["body"]["reason"] == {"source": "code", "code": "task_queue_near_capacity"}
+            assert "45 of 50" in warning["body"]["text"]
 
         cancelled: list[str] = []  # the last exchange's cancellation replies
         # The person the gateway's command token names, in the gateway's copy of the people.
         AccessRepository(agent.task_manager.storage_settings).record_person(TeamPersonV1(
             team_id=team, person_id="owner", person_ref=OWNER_REF, standing=PersonStanding.ACTIVE,
             roles=("member",), changed_at_utc=datetime.now(timezone.utc)))
+
+        async def _drain_cancelled(timeout: float = 0.5) -> None:
+            from nats.errors import TimeoutError as NatsTimeoutError
+
+            cancelled.clear()
+            while True:
+                try:
+                    batch = await edge_sub.fetch(batch=16, timeout=timeout)
+                except (asyncio.TimeoutError, NatsTimeoutError):
+                    return
+                for msg in batch:
+                    await msg.ack()
+                    frame = json.loads(msg.data.decode("utf-8"))
+                    assert frame["kind"] == "task.result" and frame["body"]["outcome"]["state"] == "cancelled"
+                    cancelled.append(frame["body"]["task_id"])
 
         async def relayed(action, **kwargs):
             """A person's task-list command as the team services relay it to this agent's host."""
@@ -146,17 +200,9 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
             if kind == "tasks.list":
                 body.update(offset=0, limit=20)
             reply = await RELAYED_HANDLERS[kind](agent, relayed_frame(team, kind, body, person_ref=OWNER_REF))
-            # Each stopped request also gets its final reply, its cancellation.
-            cancelled.clear()
-            while True:
-                try:
-                    received = await asyncio.wait_for(responses.get(), 1.0)
-                except asyncio.TimeoutError:
-                    return reply
-                await received.ack()
-                content = received.envelope.msg_content
-                assert isinstance(content, Task) and content.task_state[-1][0].value == "cancelled"
-                cancelled.append(content.task_id)
+            # Each stopped request also gets its final reply, its cancellation, over UA1_EDGE_WORK.
+            await _drain_cancelled(timeout=1.0)
+            return reply
 
         async def exchange(action, **kwargs):
             command = ManagerRuntimeWorkCommand(
@@ -169,24 +215,18 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
                                              response_routing_key=reply),
                     msg_meta=MessageMeta(gateway_context=GatewayContext(
                         canonical_user_id="owner",
+                        delivery_ref=delivery_ref,
                         task_context=signed_task_token("owner", team_id=team, roles=("member",)),
                     )),
                 ), routing_key=agent.id,
             )
-            # Each stopped request also gets its final reply, its cancellation,
-            # before the command's answer (control_runtime.stop_task_execution):
-            # the explicit stop owns this reply for current and queued work.
-            cancelled.clear()
-            while True:
-                received = await asyncio.wait_for(responses.get(), MANAGER_CONTROL_TIMEOUT_SECONDS)
-                await received.ack()
-                content = received.envelope.msg_content
-                if not isinstance(content, Task):
-                    break
-                assert action in {"cancel", "remove_task", "purge_tasks"}
-                assert content.task_state[-1][0].value == "cancelled"
-                cancelled.append(content.task_id)
+            received = await asyncio.wait_for(responses.get(), MANAGER_CONTROL_TIMEOUT_SECONDS)
+            await received.ack()
+            content = received.envelope.msg_content
+            assert not isinstance(content, Task)
             assert content.command_id == command.command_id
+            if action in {"cancel", "remove_task", "purge_tasks"}:
+                await _drain_cancelled(timeout=1.0)
             return content
 
         await relayed("list_tasks")
@@ -194,35 +234,43 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
         schedule_pending_work(agent)
         await asyncio.wait_for(entered.wait(), 3)
         if is_team_lead:
-            # Real durable chat delivery must receive a rejection while the model
+            # Real protocol 1 chat delivery must receive a rejection while the model
             # still owns execution, without first entering the deferred inbox.
-            requests = await _subscribe_queue(
-                adapter, name="full-queue-chat", routing_key=agent.id,
-                durable_name=adapter.mapper.durable_name("full_queue_chat"),
+            rejected_task = Task(
+                task_id="rejected_chat", task_type=MessageMetaType.REQUEST, problem_statement="Please answer me"
             )
-            await agent.team_comms.send_message(
-                message=MessageEnvelope(
-                    msg_content=Task(task_id="rejected_chat", task_type=MessageMetaType.REQUEST,
-                                     problem_statement="Please answer me"),
-                    msg_header=MessageHeader(from_agent_id="gateway", to_routing_path=agent.id,
-                                             response_routing_key=reply),
-                    msg_meta=MessageMeta(msg_correlation_id="corr_rejected_chat",
-                                         gateway_context=GatewayContext(
-                                             canonical_user_id="owner",
-                                             task_context=signed_task_token(
-                                                 "owner", team_id=team, roles=("member",), root_task_id="rejected_chat",
-                                             ),
-                                         )),
-                ), routing_key=agent.id,
+            rejected_header = MessageHeader(
+                from_agent_id="gateway", to_routing_path=agent.id, response_routing_key="edge:web"
             )
-            delivery = await asyncio.wait_for(requests.get(), 3)
-            await asyncio.wait_for(agent.on_nats_delivery(delivery), 3)
-            rejection = await asyncio.wait_for(responses.get(), 3)
-            assert rejection.envelope.msg_meta.msg_correlation_id == "corr_rejected_chat"
-            assert "not queued" in rejection.envelope.msg_content.answer
+            rejected_meta = MessageMeta(
+                msg_correlation_id="corr_rejected_chat",
+                requester_type=RequesterType.USER_REQUESTER,
+                is_response_requested=True,
+                gateway_context=GatewayContext(
+                    canonical_user_id="owner",
+                    delivery_ref=delivery_ref,
+                    task_context=signed_task_token(
+                        "owner", team_id=team, roles=("member",), root_task_id="rejected_chat",
+                    ),
+                ),
+            )
+            await asyncio.wait_for(
+                agent._handle_task_request(
+                    task_request=rejected_task,
+                    msg_header=rejected_header,
+                    msg_meta=rejected_meta,
+                    message_handled_at=datetime.now(timezone.utc).isoformat(),
+                    source_queue_name="protocol1:web",
+                ),
+                3,
+            )
+            rejection = await _next_edge_frame(timeout=3.0)
+            assert rejection["kind"] == "task.result"
+            assert rejection["body"]["task_id"] == "rejected_chat"
+            assert rejection["body"]["outcome"]["state"] == "failed"
+            assert "not queued" in rejection["body"]["outcome"]["failure"]["message"]
             assert not release.is_set()
             assert not agent.deferred_inbox.messages
-            await rejection.ack()
         view = await relayed("list_tasks")
         assert view["current_count"] == 1
         purged = await relayed("purge_tasks", seen_queue_digest=view["queue_digest"])
@@ -267,4 +315,9 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
         pending = getattr(agent, "_pending_work_task", None)
         if pending is not None:
             await asyncio.gather(pending, return_exceptions=True)
+        if edge_sub is not None:
+            await edge_sub.unsubscribe()
+        if agent_p1 is not None:
+            await agent_p1.stop()
+        await delete_live_protocol1_streams(adapter._js, created_streams)
         await adapter.close()

@@ -69,10 +69,9 @@ from assistant_gateway.inbound_attachments import attachment_debug_summary
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, GatewayContext
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RequesterType
+from custom_messages.enums import MessageMetaType
 
 
 @dataclass(frozen=True)
@@ -551,7 +550,7 @@ class GatewayInteractiveSubmissionService:
                 )
             await self._request_context.ensure_signer_ready()
             source_attachments = tuple(request.attachments)
-            if self._protocol1_work is not None and task.attachments:
+            if task.attachments:
                 task = task.model_copy(
                     update={"attachments": [a.to_blob_attachment() for a in task.attachments]}
                 )
@@ -589,25 +588,6 @@ class GatewayInteractiveSubmissionService:
                     query_handler=request.query_handler,
                     response_task_id=task.task_id,
                 )
-            envelope = MessageEnvelope(
-                msg_content=task,
-                msg_meta=MessageMeta(
-                    from_agent_name=thread.requester_display_name,
-                    msg_correlation_id=correlation_id,
-                    conversation_id=thread.conversation_id,
-                    followup_to_task_id=thread.followup_to_task_id,
-                    request_timezone=thread.request_timezone,
-                    requester_type=RequesterType.USER_REQUESTER,
-                    is_response_requested=True,
-                    gateway_context=gateway_context,
-                ),
-                msg_header=MessageHeader(
-                    from_agent_id=self._settings.response_route,
-                    to_routing_path=manager_id,
-                    response_routing_key=self._settings.response_route,
-                    agent_signature="",
-                ),
-            )
             self._logger.info(
                 "Gateway publishing interactive user request. "
                 "event=gateway_user_request_publish correlation_id=%s task_id=%s "
@@ -622,7 +602,11 @@ class GatewayInteractiveSubmissionService:
                 len(request.attachments),
             )
             await self._publish_request(
-                envelope,
+                task,
+                gateway_context=gateway_context,
+                conversation_id=thread.conversation_id,
+                followup_to_task_id=thread.followup_to_task_id,
+                request_timezone=thread.request_timezone,
                 routing_key=manager_id,
                 correlation_id=correlation_id,
                 request_id=request_context_id(task),
@@ -649,8 +633,12 @@ class GatewayInteractiveSubmissionService:
 
     async def _publish_request(
         self,
-        envelope: MessageEnvelope,
+        task: Task,
         *,
+        gateway_context: GatewayContext,
+        conversation_id: str | None,
+        followup_to_task_id: str | None,
+        request_timezone: str | None,
         routing_key: str,
         correlation_id: str,
         request_id: str,
@@ -658,38 +646,36 @@ class GatewayInteractiveSubmissionService:
         source_attachments: tuple[UserTaskAttachment, ...] = (),
     ) -> None:
         try:
-            if self._protocol1_work is not None:
-                task = envelope.msg_content
-                meta = envelope.msg_meta
-                gw_ctx = meta.gateway_context if meta is not None else None
-                delivery_ref = getattr(gw_ctx, "delivery_ref", None)
-                token = getattr(gw_ctx, "task_context", None)
-                person_ref = getattr(token, "person", None)
-                if not delivery_ref or not person_ref or not isinstance(task, Task):
-                    raise RuntimeError(
-                        "Interactive protocol 1 task.request requires a delivery reference and signed person token."
-                    )
-                await self._protocol1_work.send_task_request(
-                    GatewayTaskRequestDispatch(
-                        task_id=task.task_id,
-                        manager_id=routing_key,
-                        instructions=str(task.problem_statement or ""),
-                        delivery_ref=delivery_ref,
-                        person_ref=person_ref,
-                        request_id=request_id,
-                        correlation_id=correlation_id,
-                        delivery_mode=DELIVERY_MODE_INTERACTIVE,
-                        origin="person_request",
-                        conversation_id=meta.conversation_id if meta is not None else None,
-                        follows_task_id=meta.followup_to_task_id if meta is not None else None,
-                        time_zone=meta.request_timezone if meta is not None else None,
-                        parallel_thread=parallel_thread,
-                        replied_message=task.replied_message,
-                        source_attachments=source_attachments,
-                    )
+            if self._protocol1_work is None:
+                raise RuntimeError(
+                    "Gateway protocol 1 work bridge is required to send interactive task.request."
                 )
-                return
-            await self._manager.publish_durable(envelope, routing_key=routing_key)
+            delivery_ref = getattr(gateway_context, "delivery_ref", None)
+            token = getattr(gateway_context, "task_context", None)
+            person_ref = getattr(token, "person", None)
+            if not delivery_ref or not person_ref:
+                raise RuntimeError(
+                    "Interactive protocol 1 task.request requires a delivery reference and signed person token."
+                )
+            await self._protocol1_work.send_task_request(
+                GatewayTaskRequestDispatch(
+                    task_id=task.task_id,
+                    manager_id=routing_key,
+                    instructions=str(task.problem_statement or ""),
+                    delivery_ref=delivery_ref,
+                    person_ref=person_ref,
+                    request_id=request_id,
+                    correlation_id=correlation_id,
+                    delivery_mode=DELIVERY_MODE_INTERACTIVE,
+                    origin="person_request",
+                    conversation_id=conversation_id,
+                    follows_task_id=followup_to_task_id,
+                    time_zone=request_timezone,
+                    parallel_thread=parallel_thread,
+                    replied_message=task.replied_message,
+                    source_attachments=source_attachments,
+                )
+            )
         except Exception:
             # A missing publication acknowledgment does not prove the broker
             # refused the request. Keep its identity while it may be running,

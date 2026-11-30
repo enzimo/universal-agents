@@ -298,6 +298,7 @@ async def test_live_backlogged_schedule_is_persisted_during_startup(
     receiver = NatsTransportAdapter(config=config, mapper=mapper)
     delivered = asyncio.Event()
     subscribe = receiver.subscribe_route
+    subscribe_subject = receiver.subscribe_subject
 
     async def subscribe_with_startup_delivery(**kwargs):
         if kwargs["routing_key"] != route:
@@ -313,7 +314,22 @@ async def test_live_backlogged_schedule_is_persisted_during_startup(
         await asyncio.wait_for(delivered.wait(), timeout=5)
         raise SubscriptionProbeComplete()
 
+    async def subscribe_subject_with_startup_delivery(**kwargs):
+        if kwargs.get("logical_route") != route:
+            return await subscribe_subject(**kwargs)
+        handler = kwargs["handler"]
+
+        async def receive(delivery):
+            await handler(delivery)
+            delivered.set()
+
+        kwargs["handler"] = receive
+        await subscribe_subject(**kwargs)
+        await asyncio.wait_for(delivered.wait(), timeout=5)
+        raise SubscriptionProbeComplete()
+
     monkeypatch.setattr(receiver, "subscribe_route", subscribe_with_startup_delivery)
+    monkeypatch.setattr(receiver, "subscribe_subject", subscribe_subject_with_startup_delivery)
     agent._ensure_nats_transport_adapter = lambda: receiver
     agent._nats_mapper = lambda: mapper
     try:

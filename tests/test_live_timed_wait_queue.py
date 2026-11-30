@@ -191,9 +191,9 @@ def _chat(task_id: str, text: str, reply_queue: str, manager_id: str) -> Message
             from_agent_name="person",
             msg_correlation_id=f"corr_{task_id}",
             conversation_id="conv_live_tw",
-            requester_type=RequesterType.USER_REQUESTER,
+            requester_type=RequesterType.AGENT_REQUESTER,
             is_response_requested=True,
-            gateway_context=GatewayContext(canonical_user_id="owner", session_key="session_live_tw"),
+            gateway_context=GatewayContext(canonical_user_id="owner", delivery_ref="dr_" + "T" * 43),
         ),
     )
 

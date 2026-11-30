@@ -934,17 +934,7 @@ def _gateway_protocol1_work_bridge(
     edge_ids_for_team = getattr(message_host, "edge_ids_for_team", None)
     if not callable(edge_ids_for_team):
         return None
-    try:
-        edge_ids = edge_ids_for_team(config.manager.team_id)
-    except ValueError as exc:
-        logger.warning(
-            "Gateway protocol 1 work bridge not started because no valid edge id is configured for team %s: %s "
-            "event=gateway_protocol1_work_bridge_no_edges team=%s",
-            config.manager.team_id,
-            exc,
-            config.manager.team_id,
-        )
-        return None
+    edge_ids = edge_ids_for_team(config.manager.team_id)
 
     from assistant_gateway.attachments import (
         gateway_staged_attachment_reader,

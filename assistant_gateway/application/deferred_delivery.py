@@ -110,13 +110,10 @@ class GatewayDeferredDeliveryApplication:
         if dispatch is None:
             return
         if self._protocol1_work is None:
-            self._logger.debug(
-                "Skipping protocol 1 delivery.receipt because no protocol 1 work bridge is attached. "
-                "event=gateway_delivery_receipt_no_bridge receipt_id=%s task_id=%s",
-                dispatch.receipt_id,
-                dispatch.task_id,
+            raise RuntimeError(
+                f"Gateway protocol 1 work bridge is required to send delivery.receipt "
+                f"(receipt_id={dispatch.receipt_id}, task_id={dispatch.task_id})."
             )
-            return
         await self._protocol1_work.send_delivery_receipt(dispatch)
 
     async def run(self, stop_event: asyncio.Event) -> None:

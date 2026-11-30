@@ -146,7 +146,7 @@ async def test_a_hosted_chats_file_is_saved_in_the_gateways_uploads_and_sent_wit
     # Saved in the chat session's folder of state/uploads, under an id the gateway gave it.
     assert saved.parent.parent == uploads_dir.resolve()
     assert saved.read_bytes() == PHOTO
-    assert (file.filename, file.content_type, file.kind, file.origin) == ("receipt.png", "image/png", "image", "telegram")
+    assert (file.filename, file.content_type, file.kind, file.origin) == ("receipt.png", "image/png", "image", "other")
     assert file.attachment_id.startswith("att_") and file.attachment_id != sent.attachment_id
     # The file tools validate its UA1_BLOBS reference with a blob store.
     class _SingleBlobStore:

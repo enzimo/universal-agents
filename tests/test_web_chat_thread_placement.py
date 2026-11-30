@@ -21,9 +21,10 @@ from assistant_gateway.domain.transcript import TRANSCRIPT_SOURCE_GUIDANCE_ANSWE
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import TaskSteering, TaskSteeringInterruptRecord
 from custom_messages.enums import RequesterType, TaskSteeringType
+from tests.protocol1_work_support import attach_gateway_protocol1_work
 from tests.test_gateway_parallel_threads import WEB_CHAT_TOKEN, _AnsweringTransport, _send
 from tests.test_gateway_question_queue import REPORT_QUESTION, _Chat, _finished, _question
 from tests.test_gateway_task_steering import _config as steering_config
@@ -60,6 +61,7 @@ def _gateway(tmp_path: Path, monkeypatch, clock: _Clock) -> UserGateway:
     )
     transport.gateway = gateway
     gateway.test_transport = transport  # type: ignore[attr-defined]
+    attach_gateway_protocol1_work(gateway, on_publish=transport.on_protocol1_publish)
     return gateway
 
 
@@ -264,7 +266,8 @@ async def _snoozed_with_running_request(client: TestClient, browser: _Browser, g
 
 
 def _team_pause(gateway: UserGateway, task_id: str) -> MessageEnvelope:
-    first = gateway.test_transport.durable[0]  # type: ignore[attr-defined]
+    first = gateway.test_transport.protocol1_requests[0]  # type: ignore[attr-defined]
+    work = first.body.get("work") or {}
     return MessageEnvelope(
         msg_content=TaskSteering(
             steering_type=TaskSteeringType.INTERRUPT_REQUEST,
@@ -273,8 +276,15 @@ def _team_pause(gateway: UserGateway, task_id: str) -> MessageEnvelope:
             interrupts=[TaskSteeringInterruptRecord(interrupt_id="ask_1", reason={"kind": "question"})],
         ),
         msg_header=MessageHeader(from_agent_id="manager_agent_1", to_routing_path="team_steering_gateway", agent_signature=""),
-        msg_meta=first.msg_meta.model_copy(
-            update={"msg_correlation_id": "corr_running", "requester_type": RequesterType.USER_REQUESTER, "is_response_requested": False}
+        msg_meta=MessageMeta(
+            msg_correlation_id="corr_running",
+            conversation_id=work.get("conversation_id"),
+            requester_type=RequesterType.USER_REQUESTER,
+            is_response_requested=False,
+            gateway_context=GatewayContext(
+                delivery_ref=work.get("delivery_ref"),
+                delivery_mode=work.get("delivery_mode") or "interactive",
+            ),
         ),
     )
 

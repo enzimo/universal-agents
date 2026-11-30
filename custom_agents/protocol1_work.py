@@ -24,9 +24,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence, TypeVar, get_args
@@ -761,6 +763,18 @@ def _build_notify_reason(raw_reason: Optional[str]) -> dict[str, Any]:
     return {"source": "agent", "note": (cleaned or "Agent notification")[:_SHORT_TEXT_MAX]}
 
 
+_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+
+
+def _normalize_notice_id(raw_id: Optional[str], fallback: str) -> str:
+    candidate = str(raw_id or "").strip()
+    if candidate:
+        if _RECORD_ID_RE.match(candidate):
+            return candidate
+        return f"notice_{hashlib.sha256(candidate.encode('utf-8')).hexdigest()[:32]}"
+    return fallback
+
+
 def build_person_notify_body(
     *,
     notification: UserNotification,
@@ -768,6 +782,7 @@ def build_person_notify_body(
     for_administrators: bool = False,
     conversation_id: Optional[str] = None,
     attachments: Sequence[Mapping[str, Any]] = (),
+    notice_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a protocol 1 ``person.notify`` body from a ``UserNotification`` (no chat fields)."""
 
@@ -776,8 +791,9 @@ def build_person_notify_body(
         raise ValueError("person.notify requires non-empty text")
     if len(text) > _LONG_TEXT_MAX:
         raise ValueError(f"person.notify text ({len(text)} chars) exceeds {_LONG_TEXT_MAX}")
+    effective_notice_id = _normalize_notice_id(notice_id, notification.notification_id)
     body: dict[str, Any] = {
-        "notice_id": notification.notification_id,
+        "notice_id": effective_notice_id,
         "recipient": _build_notify_recipient(delivery_ref, for_administrators),
         "text": text,
         "urgency": "urgent" if notification.urgency == "urgent" else "normal",
@@ -1406,6 +1422,7 @@ class AgentProtocol1WorkBridge:
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
+        notice_id: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Sign once with this agent's session, enqueue, and publish ``person.notify`` to ``reply_edge``."""
 
@@ -1427,6 +1444,7 @@ class AgentProtocol1WorkBridge:
             for_administrators=for_administrators,
             conversation_id=conversation_id,
             attachments=wire_attachments,
+            notice_id=notice_id,
         )
         audience = {
             "installation": identity.installation,
@@ -1442,7 +1460,7 @@ class AgentProtocol1WorkBridge:
             agent=self.agent_id,
             authority=authority,
             correlation={
-                "notice_id": notification.notification_id,
+                "notice_id": body["notice_id"],
                 "task_id": notification.source_task_id,
                 "agent_id": self.agent_id,
                 "reply_edge": reply_edge.strip(),
@@ -2240,8 +2258,8 @@ async def dispatch_gateway_protocol1_outbound(
     """Route gateway-bound ``Task`` responses, ``TaskQuery`` requests, and ``UserNotification`` over protocol 1.
 
     Returns ``True`` when the frame was enqueued on ``agent._protocol1_work_bridge`` and
-    ``False`` when the message belongs to a non-moved agent-to-agent / step-6b/7/8 path
-    (or when no protocol 1 bridge is attached in an isolated non-NATS unit test).
+    ``False`` when the message belongs to a non-moved agent-to-agent / step-6b/7/8 path.
+    Raises ``RuntimeError`` when a moved gateway kind has no attached protocol 1 bridge.
     """
 
     content = envelope.msg_content
@@ -2266,7 +2284,10 @@ async def dispatch_gateway_protocol1_outbound(
 
     bridge = getattr(agent, "_protocol1_work_bridge", None)
     if bridge is None:
-        return False
+        raise RuntimeError(
+            f"Cannot send protocol 1 {type(content).__name__} for agent {getattr(agent, 'id', '-')} "
+            f"without an attached protocol 1 work bridge."
+        )
 
     reply_edge = _resolve_outbound_reply_edge(agent, routing_key)
     if not reply_edge:
@@ -2327,6 +2348,7 @@ async def dispatch_gateway_protocol1_outbound(
         authority=authority,
         schedule_run=schedule_run,
         person_id=getattr(gw_ctx, "canonical_user_id", None),
+        notice_id=getattr(envelope.msg_header, "idempotency_key", None),
     )
     return True
 
@@ -2356,7 +2378,22 @@ async def send_agent_outbound(
     send_message = getattr(team_comms, "send_message", None)
     if not callable(send_message):
         return None
-    kwargs: dict[str, Any] = {"message": message, "routing_key": routing_key}
+    legacy_route = routing_key
+    if isinstance(legacy_route, str) and legacy_route.startswith(_EDGE_ROUTE_PREFIX):
+        # Non-moved step 6b/7/8 gateway messages (e.g. credential handoff forms) emitted
+        # during a protocol 1 task still travel on the gateway's legacy response queue.
+        configured_route = _configured_gateway_response_route(agent)
+        if configured_route:
+            legacy_route = configured_route
+            if isinstance(message, MessageEnvelope) and getattr(message, "msg_header", None) is not None:
+                message = message.model_copy(
+                    update={
+                        "msg_header": message.msg_header.model_copy(
+                            update={"to_routing_path": configured_route}
+                        )
+                    }
+                )
+    kwargs: dict[str, Any] = {"message": message, "routing_key": legacy_route}
     if message_exchange is not None:
         kwargs["message_exchange"] = message_exchange
     if team_id is not None:

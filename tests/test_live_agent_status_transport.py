@@ -84,7 +84,7 @@ async def test_local_memory_schedule_does_not_publish_to_remote_memreview_queue(
     from custom_messages.contracts.routing_v1 import GatewayContext
     from custom_messages.enums import ScheduleManagementClass
 
-    team_id = new_id("live_memreview")
+    team_id = new_id("memrev")
     memreview_route = f"{team_id}_MemReviewAgent"
     agent_task = None
 
@@ -176,7 +176,7 @@ async def test_live_gateway_manager_controls_use_nats_and_separate_storage(tmp_p
 
     # The manager acts only for the person the gateway signed onto each command.
     use_gateway_key(monkeypatch)
-    team_id = new_id("live_decoupled")
+    team_id = new_id("dec")
     try:
         await _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id)
     finally:
@@ -202,23 +202,29 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
     # Memory and schedule commands go to the team services (tests/test_live_team_memory.py covers
     # them over NATS); here they run in process on the manager's database, which the gateway never
     # opens. A chat's schedule list names the chat with the launcher's delivery reference key.
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
+    from tests.broker_access_support import bind_gateway_test_signer
+
     ensure_delivery_ref_key(config.layout)
+    delivery_refs = DeliveryRefs.load(config.layout, team_id)
     gateway = UserGateway(
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(gateway_db)),
         team_services=InProcessTeamServices(config),
     )
+    bind_gateway_test_signer(gateway)
     session = gateway.application.resolve_session(
         session_key=config.user.default_session_key
     )
+    session_ref = delivery_refs.ref(session.session_key)
     ScheduleStore(storage_settings=config.manager_storage_settings).add(ScheduledMessage(
         schedule_id="sched_live_decoupled",
         management_class=ScheduleManagementClass.USER,
         claim_team_id=team_id,
         payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Check the vehicle listings."),
         payload_meta=MessageMeta(gateway_context=GatewayContext(
-            canonical_user_id=config.user.canonical_user_id, session_key=session.session_key)),
+            canonical_user_id=config.user.canonical_user_id, delivery_ref=session_ref)),
         interval_ms=3_600_000,
     ))
     root_task = Task(
@@ -237,7 +243,7 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
             conversation_id=session.conversation_id,
             gateway_context=GatewayContext(
                 canonical_user_id=config.user.canonical_user_id,
-                session_key=session.session_key,
+                delivery_ref=session_ref,
                 task_context=signed_task_token(
                     config.user.canonical_user_id, team_id=team_id, roles=("admin",),
                 ),
@@ -376,7 +382,7 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
                     conversation_id=session.conversation_id,
                     gateway_context=GatewayContext(
                         canonical_user_id=config.user.canonical_user_id,
-                        session_key=session.session_key,
+                        delivery_ref=session_ref,
                         task_context=signed_task_token(
                             config.user.canonical_user_id, team_id=team_id, roles=("admin",),
                         ),

@@ -3,7 +3,6 @@
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-import asyncio
 import logging
 
 import pytest
@@ -54,7 +53,7 @@ def add_task(manager, task_id="audit"):
         MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
         MessageMeta(
             gateway_context=GatewayContext(
-                canonical_user_id="alice", session_key="session_alice"
+                canonical_user_id="alice", delivery_ref="dr_" + "A" * 43
             )
         ),
         owner_person_id="alice",
@@ -273,24 +272,26 @@ def notification_agent(manager):
 @pytest.mark.nats
 @pytest.mark.asyncio
 async def test_queue_safety_notice_reaches_requester_through_jetstream(manager):
+    import json
+    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
     from custom_agents.task_queue_notifications import check_queue_pressure
-    from custom_tools.comms_tools import TeamComms
-    from test_live_nats_replacement_semantics import _adapter, _subscribe_queue, _team
+    from custom_messages.wire.queues import edge_consumer, edge_stream_name
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+    from test_live_nats_replacement_semantics import _adapter, _team
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        start_live_agent_protocol1_work,
+    )
 
-    team = _team("queue_safety")
+    team = _team("qsaf")
     adapter = _adapter(team)
-    route = f"{team}_gateway_response"
+    created_streams: list[str] = []
+    agent_p1 = None
     try:
         await adapter.connect(reconcile_topology=True)
-        responses = await _subscribe_queue(
-            adapter,
-            name="responses",
-            routing_key=route,
-            durable_name=adapter.mapper.durable_name("responses"),
-        )
+        created_streams = await ensure_live_protocol1_streams(adapter._js, team)
         task = add_task(manager)
-        info = manager.get_task_info(task.task_id)
-        info.header.response_routing_key = route
         manager.update_main_task_state(
             task.task_id, ProgressState.WAITING, datetime.now(timezone.utc).isoformat()
         )
@@ -298,16 +299,40 @@ async def test_queue_safety_notice_reaches_requester_through_jetstream(manager):
         record_human_interaction_blocker(manager, task.task_id, blocker)
         manager.task_state.task_queue.appendleft(task.task_id)
         agent = notification_agent(manager)
-        agent.team_comms = TeamComms(team_id=team, nats_adapter=adapter)
+        agent.team_id = team
+        agent_p1 = await start_live_agent_protocol1_work(
+            agent, js=adapter._js, subscribe_inbox=False
+        )
         await check_queue_pressure(agent)
-        delivered = await asyncio.wait_for(responses.get(), timeout=3)
-        envelope = delivered.envelope
-        assert envelope.msg_content.reason == "task_queue_safety"
-        assert envelope.msg_content.source_task_id == task.task_id
-        assert envelope.msg_meta.gateway_context.canonical_user_id == "alice"
-        assert envelope.msg_meta.msg_correlation_id != info.meta.msg_correlation_id
-        await delivered.ack()
+
+        tr = contract_transport()
+        cons = edge_consumer(tr, team, "web")
+        sub = await adapter._js.pull_subscribe(
+            cons.config["filter_subject"],
+            durable=cons.config["durable_name"],
+            stream=edge_stream_name(tr, team),
+            config=ConsumerConfig(
+                durable_name=cons.config["durable_name"],
+                filter_subject=cons.config["filter_subject"],
+                ack_policy=AckPolicy.EXPLICIT,
+                deliver_policy=DeliverPolicy.ALL,
+            ),
+        )
+        try:
+            [msg] = await sub.fetch(batch=1, timeout=5.0)
+            frame = json.loads(msg.data.decode("utf-8"))
+            assert frame["kind"] == "person.notify"
+            body = frame["body"]
+            assert body["reason"] == {"source": "code", "code": "task_queue_safety"}
+            assert body["task_id"] == task.task_id
+            assert body["recipient"] == {"type": "person", "delivery_ref": "dr_" + "A" * 43}
+            await msg.ack()
+        finally:
+            await sub.unsubscribe()
         assert manager.task_state.human_interaction_blockers[task.task_id] == blocker
         assert not manager.task_state.task_queue
     finally:
+        if agent_p1 is not None:
+            await agent_p1.stop()
+        await delete_live_protocol1_streams(adapter._js, created_streams)
         await adapter.close()

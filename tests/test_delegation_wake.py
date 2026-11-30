@@ -21,7 +21,6 @@ from custom_agents.task_resume_runtime import resume_task_with_directive as real
 from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory, TaskFailureV1
-from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
@@ -62,7 +61,7 @@ def _lead(tmp_path, monkeypatch, *, children: int, interactive: bool = True, par
     manager.parallel_lanes_enabled = parallel
     context = GatewayContext(
         canonical_user_id="jordan",
-        session_key="s",
+        delivery_ref="dr_" + "W" * 43,
         delivery_mode="interactive" if interactive else "background",
         parallel_thread=parallel,
     )
@@ -81,6 +80,9 @@ def _lead(tmp_path, monkeypatch, *, children: int, interactive: bool = True, par
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         _logger=logging.getLogger("delegation-wake-test"),
     )
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
+    agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     agent._execution_gate = _ExecutionGate()
     agent._execution_lanes = agent._execution_gate.lanes
     agent._execution_scope = agent._execution_gate.scope
@@ -112,9 +114,8 @@ def _lead(tmp_path, monkeypatch, *, children: int, interactive: bool = True, par
 
 def _notes(agent) -> list[str]:
     return [
-        call.kwargs["message"].msg_content.text
-        for call in agent.team_comms.send_message.await_args_list
-        if isinstance(call.kwargs["message"].msg_content, UserNotification)
+        frame.body["text"]
+        for frame in agent._p1_harness.js.person_notifies()
     ]
 
 
@@ -128,6 +129,9 @@ async def test_recovered_work_finds_its_workers_progress_and_check_backs_under_a
     # The saved task tree belongs to this runtime after recovery, but the delegated
     # rows and check-back still name the earlier requester.
     agent.id = "lead_after_restart"
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
+    agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     holders = await subtask_watchdog_runtime._delegated_holders(agent)
     assert holders["child_0"].holder_agent_id == "worker_old"
     assert await delegation_wake.send_progress_notes(agent, now=NOW) == 1
@@ -153,9 +157,9 @@ async def test_progress_notes_send_counts_at_most_every_interval_and_only_on_cha
     agent, _ = _lead(tmp_path, monkeypatch, children=4)
     assert await delegation_wake.send_progress_notes(agent, now=NOW) == 1
     assert _notes(agent) == ["Progress on your request: 0 of 4 done, 4 waiting for a free worker."]
-    sent = agent.team_comms.send_message.await_args.kwargs
-    assert sent["routing_key"] == "gateway_reply"
-    assert sent["message"].msg_content.reason == delegation_wake.PROGRESS_NOTICE_REASON
+    [sent] = agent._p1_harness.js.person_notifies()
+    assert sent.body["recipient"] == {"type": "person", "delivery_ref": "dr_" + "W" * 43}
+    assert sent.body["task_id"] == "root"
 
     # Too soon, then unchanged: nothing more.
     assert await delegation_wake.send_progress_notes(agent, now=NOW + timedelta(minutes=1)) == 0

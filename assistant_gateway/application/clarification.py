@@ -315,13 +315,8 @@ class GatewayClarificationCore:
             route=GatewaySessionRoute(),
             enforce_owner_scope=False,
         )
-        presentation = self._request_context.requester_presentation_for_session(session)
         source_attachments = tuple(attachments)
-        answer_attachments = (
-            [a.to_blob_attachment() for a in source_attachments]
-            if self._protocol1_work is not None and source_attachments
-            else list(source_attachments)
-        )
+        answer_attachments = [a.to_blob_attachment() for a in source_attachments]
         answer = TaskQuery(
             task_query_id=task_query.task_query_id,
             query_type=MessageMetaType.RESPONSE,
@@ -353,63 +348,37 @@ class GatewayClarificationCore:
             conversation_id=conversation_id,
             context_id=answer_context_id(answer),
         )
-        if self._protocol1_work is not None:
-            stored = self._questions.get(task_query.task_query_id)
-            resolved_agent_id = asking_agent_id or (stored.asking_agent_id if stored is not None else None)
-            resolved_role = asking_agent_role or (stored.asking_agent_role if stored is not None else None)
-            if not resolved_role:
-                resolved_role = "lead" if (not resolved_agent_id or resolved_agent_id == manager_id) else "worker"
-            token = getattr(gateway_context, "task_context", None)
-            person_ref = getattr(token, "person", None)
-            if not person_ref or not task_query.parent_task_id:
-                raise RuntimeError("Protocol 1 task.answer requires a signed person token and parent task id.")
-            live_fn = self._is_agent_live or (lambda agent_id: agent_id == manager_id)
-            await self._protocol1_work.send_task_answer(
-                GatewayTaskAnswerDispatch(
-                    question_id=answer.task_query_id,
-                    task_id=task_query.parent_task_id,
-                    root_task_id=task_query.parent_task_id,
-                    person_ref=person_ref,
-                    request_id=answer_context_id(answer),
-                    correlation_id=correlation_id,
-                    asking_agent_id=resolved_agent_id,
-                    asking_agent_role=resolved_role,
-                    text=response_text,
-                    source_attachments=source_attachments,
-                    selected_choice_ids=tuple(answer.selected_choice_ids or ()),
-                    replied_message=replied_message,
-                ),
-                current_lead_id=manager_id,
-                is_agent_live=live_fn,
+        if self._protocol1_work is None:
+            raise RuntimeError(
+                "Gateway protocol 1 work bridge is required to send task.answer."
             )
-            self._requests.record(
+        stored = self._questions.get(task_query.task_query_id)
+        resolved_agent_id = asking_agent_id or (stored.asking_agent_id if stored is not None else None)
+        resolved_role = asking_agent_role or (stored.asking_agent_role if stored is not None else None)
+        if not resolved_role:
+            resolved_role = "lead" if (not resolved_agent_id or resolved_agent_id == manager_id) else "worker"
+        token = getattr(gateway_context, "task_context", None)
+        person_ref = getattr(token, "person", None)
+        if not person_ref or not task_query.parent_task_id:
+            raise RuntimeError("Protocol 1 task.answer requires a signed person token and parent task id.")
+        live_fn = self._is_agent_live or (lambda agent_id: agent_id == manager_id)
+        await self._protocol1_work.send_task_answer(
+            GatewayTaskAnswerDispatch(
+                question_id=answer.task_query_id,
+                task_id=task_query.parent_task_id,
+                root_task_id=task_query.parent_task_id,
+                person_ref=person_ref,
+                request_id=answer_context_id(answer),
                 correlation_id=correlation_id,
-                session_key=session.session_key,
-                request_kind="interactive_query_response",
-                request_text=response_text,
-                conversation_id=conversation_id,
-                followup_to_task_id=task_query.parent_task_id,
-                status="responded",
-            )
-            return
-        envelope = MessageEnvelope(
-            msg_content=answer,
-            msg_meta=MessageMeta(
-                from_agent_name=presentation.display_name,
-                msg_correlation_id=correlation_id,
-                conversation_id=conversation_id,
-                request_timezone=presentation.timezone,
-                requester_type=RequesterType.USER_REQUESTER,
-                is_response_requested=True,
-                gateway_context=gateway_context,
+                asking_agent_id=resolved_agent_id,
+                asking_agent_role=resolved_role,
+                text=response_text,
+                source_attachments=source_attachments,
+                selected_choice_ids=tuple(answer.selected_choice_ids or ()),
+                replied_message=replied_message,
             ),
-            msg_header=MessageHeader(
-                from_agent_id=self._settings.response_route,
-                to_routing_path=manager_id,
-                response_routing_key=self._settings.response_route,
-                agent_signature="",
-                idempotency_key=f"question_answer:{task_query.task_query_id}",
-            ),
+            current_lead_id=manager_id,
+            is_agent_live=live_fn,
         )
         self._requests.record(
             correlation_id=correlation_id,
@@ -420,7 +389,6 @@ class GatewayClarificationCore:
             followup_to_task_id=task_query.parent_task_id,
             status="responded",
         )
-        await self._manager.publish_durable(envelope, routing_key=manager_id)
 
 
 class GatewayClarificationApplication:

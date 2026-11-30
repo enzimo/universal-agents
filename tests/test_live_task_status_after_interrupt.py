@@ -74,21 +74,31 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
         services_host = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
         serving = asyncio.create_task(serve_team(services_host, TEAM, stop))
 
-        requester = _make_agent(tmp_path / "requester", task_manager=_make_task_manager(tmp_path, owner_id="requester"))
-        worker = _make_agent(tmp_path / "worker", task_manager=_make_task_manager(tmp_path, owner_id="worker"))
+        requester_host = AgentProcessHost(layout, lead_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS))
+        worker_host = AgentProcessHost(layout, worker_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS))
+        req_nc = await connect(stack, broker, LEAD_HOST_RUNTIME)
+        wrk_nc = await connect(stack, broker, WORKER_RUNTIME)
+        requester_host.ensure_started(req_nc)
+        worker_host.ensure_started(wrk_nc)
+        await requester_host.wait_for_usable_partition(timeout=15)
+        await worker_host.wait_for_usable_partition(timeout=15)
+        req_id = requester_host.draw_agent_id(prefix="req")
+        wrk_id = worker_host.draw_agent_id(prefix="wrk")
+        requester = _make_agent(tmp_path / "requester", task_manager=_make_task_manager(tmp_path, owner_id=req_id))
+        worker = _make_agent(tmp_path / "worker", task_manager=_make_task_manager(tmp_path, owner_id=wrk_id))
+        requester.id, worker.id = req_id, wrk_id
         for agent, name, agent_type in ((requester, "requester", "TeamArchitect"), (worker, "worker", "WebResearchAgent")):
             agent.team_id, agent.name, agent.named_agent_type = TEAM, name, agent_type
         requester.subtask_status_probe_timeout_seconds = 2.0
-        requester_host = AgentProcessHost(layout, lead_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS))
-        worker_host = AgentProcessHost(layout, worker_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS))
         # The requester's process: ask_agent and team_view go through its host.
         monkeypatch.setattr(agent_requests, "_PROCESS_HOST", requester_host)
         requester_host.attach(requester, agent_type="TeamArchitect", definition=DEFINITION,
-                              nc=await connect(stack, broker, LEAD_HOST_RUNTIME), state=("busy", True))
+                              nc=req_nc, state=("busy", True))
         worker_host.attach(worker, agent_type="WebResearchAgent", definition=DEFINITION,
-                           nc=await connect(stack, broker, WORKER_RUNTIME), state=("busy", True))
+                           nc=wrk_nc, state=("busy", True))
         await _until(lambda: agent_requests.team_view() is not None
-                     and agent_requests.team_view().agent(str(worker.id)) is not None)
+                     and agent_requests.team_view().agent(str(worker.id)) is not None
+                     and agent_requests.team_view().agent(str(requester.id)) is not None)
 
         task = Task(task_id="delegated_task", task_type=MessageMetaType.REQUEST)
         worker.task_manager.add_task(task, MessageHeader(from_agent_id=requester.id), MessageMeta(),

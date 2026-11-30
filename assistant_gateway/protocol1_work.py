@@ -703,7 +703,9 @@ def decode_person_notify_envelope(
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
-            msg_correlation_id=effective_resolved.correlation_id or str(body["notice_id"]),
+            # Notifications are unsolicited; reusing the active request's correlation_id
+            # would prematurely satisfy an in-flight synchronous send_user_message wait.
+            msg_correlation_id=str(body["notice_id"]),
             conversation_id=effective_resolved.conversation_id,
             requester_type=requester_type,
             is_response_requested=False,
@@ -1742,6 +1744,10 @@ class GatewayProtocol1WorkBridge:
                 "Your request could not be delivered to the team before it expired. "
                 "Please try sending it again."
             )
+            refs = getattr(self._projection, "_delivery_refs", None)
+            delivery_ref = str(entry.correlation.get("delivery_ref") or "").strip() or (
+                refs.ref(req.session_key) if refs is not None and req.session_key else None
+            )
             envelope = MessageEnvelope(
                 msg_header=MessageHeader(
                     from_agent_id="gateway",
@@ -1756,11 +1762,11 @@ class GatewayProtocol1WorkBridge:
                     errors=[error_text],
                 ),
                 msg_meta=MessageMeta(
-                    correlation_id=req.correlation_id,
+                    msg_correlation_id=req.correlation_id,
                     conversation_id=req.conversation_id,
                     requester_type=RequesterType.USER_REQUESTER,
                     gateway_context=GatewayContext(
-                        session_key=req.session_key,
+                        delivery_ref=delivery_ref,
                         canonical_user_id=req.owner_canonical_user_id,
                         delivery_mode=DELIVERY_MODE_INTERACTIVE,
                     ),
@@ -1780,6 +1786,10 @@ class GatewayProtocol1WorkBridge:
                 req = self._requests.get_by_task_id(entry.task_id)
             if req is None:
                 return
+            refs = getattr(self._projection, "_delivery_refs", None)
+            delivery_ref = str(entry.correlation.get("delivery_ref") or "").strip() or (
+                refs.ref(req.session_key) if refs is not None and req.session_key else None
+            )
             envelope = MessageEnvelope(
                 msg_header=MessageHeader(
                     from_agent_id="gateway",
@@ -1796,11 +1806,11 @@ class GatewayProtocol1WorkBridge:
                     source_task_id=entry.task_id or req.active_task_id,
                 ),
                 msg_meta=MessageMeta(
-                    correlation_id=req.correlation_id,
+                    msg_correlation_id=req.correlation_id,
                     conversation_id=req.conversation_id,
                     requester_type=RequesterType.USER_REQUESTER,
                     gateway_context=GatewayContext(
-                        session_key=req.session_key,
+                        delivery_ref=delivery_ref,
                         canonical_user_id=req.owner_canonical_user_id,
                         delivery_mode=DELIVERY_MODE_INTERACTIVE,
                     ),

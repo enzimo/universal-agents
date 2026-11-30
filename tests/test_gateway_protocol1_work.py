@@ -3980,3 +3980,244 @@ def test_f15_gateway_bridge_partial_start_cleans_up_retries_bind_and_message_hos
         assert attempts["n"] == 2
 
     asyncio.run(_run_bridge_check())
+
+
+def test_f23_gateway_moved_paths_fail_fast_without_protocol1_work_bridge(tmp_path: Path) -> None:
+    """F23: moved step-6a gateway paths never fall back to legacy publish_durable or drop receipts."""
+
+    from types import SimpleNamespace
+
+    from assistant_gateway.application.automated_submission import (
+        GatewayAutonomousTaskRequest,
+    )
+    from assistant_gateway.gateway import UserGateway, _gateway_protocol1_work_bridge
+    from assistant_gateway.store import GatewayStateStore
+    from custom_messages.contracts.routing_v1 import GatewayContext
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from tests.broker_access_support import bind_gateway_test_signer
+    from tests.test_gateway_phase1 import _build_test_config, _CaptureGatewayManagerTransport
+
+    async def _run() -> None:
+        # 1. _gateway_protocol1_work_bridge propagates ValueError on invalid/missing edge config.
+        cfg = _build_test_config(tmp_path / "f23_cfg")
+        bad_host = SimpleNamespace(
+            edge_ids_for_team=lambda _team: (_ for _ in ()).throw(ValueError("no edge for team"))
+        )
+        with pytest.raises(ValueError, match="no edge for team"):
+            _gateway_protocol1_work_bridge(
+                cfg,
+                runtime=SimpleNamespace(message_host=bad_host),
+                state_storage_settings=cfg.state_storage_settings,
+                projection=SimpleNamespace(),
+                requests=SimpleNamespace(),
+                manager_client=SimpleNamespace(),
+                delivery_service=None,
+                session_repository=SimpleNamespace(),
+                identity_repository=SimpleNamespace(),
+            )
+
+        transport = _CaptureGatewayManagerTransport()
+        gateway = UserGateway(
+            cfg,
+            output_sink=None,
+            state_store=GatewayStateStore(str(tmp_path / "f23_gw.db")),
+            manager_transport=transport,
+        )
+        bind_gateway_test_signer(gateway)
+        assert gateway.protocol1_work_bridge is None
+        dr = "dr_" + "A" * 43
+
+        # 2. Interactive submission fails fast when protocol1_work is None.
+        with pytest.raises(RuntimeError, match="protocol 1 work bridge is required"):
+            await gateway._interactive_submission_service._publish_request(
+                Task(task_id="t_f23", task_type=MessageMetaType.REQUEST, problem_statement="hi"),
+                gateway_context=GatewayContext(delivery_ref=dr),
+                conversation_id="c1",
+                followup_to_task_id=None,
+                request_timezone="UTC",
+                routing_key="lead",
+                correlation_id="corr1",
+                request_id="req1",
+                parallel_thread=False,
+            )
+
+        # 3. Automated submission fails fast when protocol1_work is None.
+        with pytest.raises(RuntimeError, match="protocol 1 work bridge is required"):
+            await gateway.automated_submission.submit_autonomous_task(
+                GatewayAutonomousTaskRequest(
+                    instruction="run",
+                    session_key=cfg.user.default_session_key,
+                    origin_kind="heartbeat",
+                )
+            )
+
+        # 4. Clarification answer submission fails fast when protocol1_work is None.
+        from custom_messages.contracts.envelope_v1 import MessageEnvelope
+        from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+        from custom_messages.contracts.task_v1 import TaskQuery
+        from custom_transport.protocol1.ids import new_message_id
+
+        gateway.state_store.upsert_session(
+            session_key=cfg.user.default_session_key,
+            channel_name="cli",
+            user_id="u1",
+            chat_id="ch1",
+            conversation_id="c1",
+            last_task_id="t1",
+            manager_agent_id="lead",
+            owner_canonical_user_id=cfg.user.canonical_user_id,
+        )
+        with pytest.raises(RuntimeError, match="protocol 1 work bridge is required"):
+            await gateway._clarification_core.reply_to_task_query(
+                TaskQuery(
+                    task_query_id="q1",
+                    parent_task_id="t1",
+                    query_type=MessageMetaType.REQUEST,
+                    message="which?",
+                ),
+                correlation_id="corr1",
+                response_text="yes",
+                session_key=cfg.user.default_session_key,
+                conversation_id="c1",
+            )
+
+        # 5. Deferred delivery receipt emission fails fast when protocol1_work is None.
+        from custom_messages.enums import RequesterType
+
+        receipt_env = MessageEnvelope(
+            msg_content=Task(task_id="t1", task_type=MessageMetaType.RESPONSE, answer="done"),
+            msg_header=MessageHeader(message_id=new_message_id(), from_agent_id="lead"),
+            msg_meta=MessageMeta(
+                conversation_id="c1",
+                requester_type=RequesterType.TIMER_REQUESTER,
+                gateway_context=GatewayContext(delivery_ref=dr, delivery_mode="scheduled"),
+            ),
+        )
+        with pytest.raises(RuntimeError, match="protocol 1 work bridge is required"):
+            await gateway._deferred_delivery_application.send_receipt(
+                envelope=receipt_env,
+                delivery_state="delivered",
+                delivery_via="interactive",
+                delivered_at="2026-11-30T00:00:00Z",
+            )
+
+        assert transport.durable == []
+
+    asyncio.run(_run())
+
+
+def test_person_notify_uses_notice_id_not_active_request_correlation_id() -> None:
+    """Unsolicited person.notify frames must never inherit an active request's correlation_id,
+    otherwise a progress notice prematurely resolves the waiting synchronous send_user_message call."""
+
+    from types import SimpleNamespace
+
+    from assistant_gateway.protocol1_work import decode_person_notify_envelope
+
+    dref = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789").ref("web:alice:main")
+    resolved = ResolvedProtocol1Delivery(
+        session_key="web:alice:main",
+        session=None,
+        delivery_ref=dref,
+        conversation_id="conv_active_1",
+        correlation_id="corr_active_wait_1",
+        scheduled_job_id=None,
+        original_message_id="orig_msg_1",
+        owner_canonical_user_id="alice",
+        request_record=None,
+    )
+    body = {
+        "notice_id": "notice_progress_1",
+        "recipient": {"type": "person", "delivery_ref": dref},
+        "task_id": "task_active_1",
+        "text": "Working on your request with a specialist...",
+        "reason": {"source": "code", "code": "delegation_progress"},
+    }
+    verified = SimpleNamespace(
+        raw={"body": body, "id": "p1_msg_notify_1"},
+        frame=SimpleNamespace(
+            message_id="p1_msg_notify_1",
+            idempotency_key="notice_progress_1",
+            issuer=SimpleNamespace(agent="lead", runtime="lead-host-1"),
+        ),
+    )
+    env = decode_person_notify_envelope(
+        verified,  # type: ignore[arg-type]
+        resolved=resolved,
+    )
+    assert env.msg_meta.msg_correlation_id == "notice_progress_1"
+    assert env.msg_meta.msg_correlation_id != "corr_active_wait_1"
+    assert env.msg_meta.conversation_id == "conv_active_1"
+
+
+def test_manager_client_matches_step6b_credential_form_by_parent_task_id() -> None:
+    """Non-moved step-6b forms (SecureCredentialCollectionRequest) emitted during a protocol 1
+    task carry parent_task_id instead of the gateway-local correlation_id and must wake the
+    waiting request queue."""
+
+    from assistant_gateway.application.manager_client import (
+        GatewayManagerClient,
+        GatewayManagerClientSettings,
+    )
+    from custom_messages.contracts.credentials_v1 import (
+        SecureCredentialCollectionRequest,
+        SecureCredentialFieldSpec,
+    )
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+
+    class _Ids:
+        def new_correlation_id(self) -> str:
+            return "corr_wait_1"
+
+        def new_session_key(self) -> str:
+            return "s1"
+
+        def new_conversation_id(self) -> str:
+            return "c1"
+
+    async def _run() -> None:
+        unsolicited: list[MessageEnvelope] = []
+
+        async def _on_unsolicited(env: MessageEnvelope) -> None:
+            unsolicited.append(env)
+
+        client = GatewayManagerClient(
+            settings=GatewayManagerClientSettings(
+                instance_name="test-gw",
+                user_display_name="Alice",
+                team_id=TEAM,
+                manager_named_agent_type="TeamLead",
+                response_route="gateway_response",
+                initial_manager_id="lead",
+            ),
+            id_generator=_Ids(),
+            logger=logging.getLogger("test.gateway_manager_client"),
+            on_unsolicited=_on_unsolicited,
+        )
+        queue = client.register_response_channel("corr_wait_1", task_id="task_p1_cred_1")
+
+        cred_req = SecureCredentialCollectionRequest(
+            credential_request_id="col_1",
+            parent_task_id="task_p1_cred_1",
+            service_name="Acme",
+            credential_key="acme_key",
+            display_name="Acme API Key",
+            purpose="Need API key",
+            fields=[SecureCredentialFieldSpec(name="api_key", label="API key", secret=True)],
+        )
+        env = MessageEnvelope(
+            msg_content=cred_req,
+            msg_header=MessageHeader(from_agent_id="lead"),
+            msg_meta=MessageMeta(msg_correlation_id="unrelated_agent_corr"),
+        )
+        await client.handle_response(env)
+
+        assert unsolicited == []
+        delivered = queue.get_nowait()
+        assert delivered.msg_content == cred_req
+
+    asyncio.run(_run())
+
+

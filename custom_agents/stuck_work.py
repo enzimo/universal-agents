@@ -230,13 +230,16 @@ async def send_chat_notice(
     """Send one notice to a person's chat through the gateway; False without a route."""
     if route is None:
         return False
-    # A standalone notice: never a scheduled run's result, and never the answer
-    # to the chat's current request.
+    # A standalone notice from the team lead: never a scheduled run's result,
+    # never the answer to the chat's current request, and never bound to an
+    # old task's (possibly already expired) root-task authority token.
     context = route.gateway_context.model_copy(
         update={
             "scheduled_job_id": None,
             "schedule_owner_agent_id": None,
             "heartbeat_source_id": None,
+            "task_context": None,
+            "schedule_run": None,
             "delivery_mode": "autonomous",
         }
     )

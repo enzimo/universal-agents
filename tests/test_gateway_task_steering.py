@@ -417,17 +417,21 @@ async def test_guidance_for_a_task_the_lead_has_not_admitted_is_held_without_new
 async def test_uncertain_request_publication_keeps_later_messages_on_that_request(
     tmp_path: Path,
 ) -> None:
-    class UncertainPublication(_SteeringTransport):
-        durable_attempts = 0
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
 
-        async def publish_durable(self, envelope, *, routing_key):
-            self.durable_attempts += 1
-            # The broker may have saved the message before this error.
-            raise RuntimeError("Publication acknowledgment was lost")
-
-    transport = UncertainPublication()
+    transport = _SteeringTransport()
     gateway = UserGateway(_config(tmp_path), manager_transport=transport)
     transport.gateway = gateway
+    attach_gateway_protocol1_work(gateway)
+    attempts = 0
+
+    async def fail_send_task_request(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        # The broker may have saved the message before this error.
+        raise RuntimeError("Publication acknowledgment was lost")
+
+    gateway.protocol1_work_bridge.send_task_request = fail_send_task_request  # type: ignore[method-assign]
     session = gateway.application.start_new_session()
 
     with pytest.raises(RuntimeError, match="acknowledgment was lost"):
@@ -443,7 +447,7 @@ async def test_uncertain_request_publication_keeps_later_messages_on_that_reques
     )
 
     assert response.message_type == "task_steering"
-    assert transport.durable_attempts == 1
+    assert attempts == 1
     steering = transport.operational[0][0].msg_content
     assert steering.target_task_id == running.active_task_id
     assert steering.target_correlation_id == running.correlation_id
@@ -583,29 +587,43 @@ async def test_unconfirmed_older_guidance_keeps_its_order_after_gateway_restart(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("root_status", ["open_wait", "timed_out", "waiting_for_credential", "waiting_for_credential_result"])
 async def test_sibling_schedule_final_never_finishes_the_original_chat_request(tmp_path: Path, root_status: str) -> None:
-    class CaptureRoot(_SteeringTransport):
-        def __init__(self):
-            super().__init__()
-            self.root = None
-            self.started = asyncio.Event()
+    from custom_messages.contracts.routing_v1 import GatewayContext
+    from tests.protocol1_work_support import CapturedProtocol1Frame, attach_gateway_protocol1_work
 
-        async def publish_durable(self, envelope, *, routing_key):
-            self.root = envelope
-            self.started.set()
+    captured_root: list[CapturedProtocol1Frame] = []
+    started = asyncio.Event()
 
-    transport = CaptureRoot()
+    async def on_publish(captured: CapturedProtocol1Frame) -> None:
+        if captured.kind == "task.request":
+            captured_root.append(captured)
+            started.set()
+
+    transport = _SteeringTransport()
     gateway = UserGateway(_config(tmp_path), manager_transport=transport)
     transport.gateway = gateway
+    attach_gateway_protocol1_work(gateway, on_publish=on_publish)
     session = gateway.application.start_new_session()
     original = asyncio.create_task(gateway.application.send_user_message(
         "Save a timer and delegate the rest", session_key=session.session_key
     ))
     try:
         async with asyncio.timeout(10):
-            await transport.started.wait()
-            root = transport.root
-            correlation = root.msg_meta.msg_correlation_id
-            root_id = root.msg_content.task_id
+            await started.wait()
+            root_frame = captured_root[0]
+            root_id = str(root_frame.body["task_id"])
+            req_record = gateway.state_store.get_request_by_task_id(root_id)
+            assert req_record is not None
+            correlation = req_record.correlation_id
+            work = root_frame.body.get("work") or {}
+            root_meta = MessageMeta(
+                msg_correlation_id=correlation,
+                conversation_id=work.get("conversation_id"),
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(
+                    delivery_ref=work.get("delivery_ref"),
+                    delivery_mode=work.get("delivery_mode") or "interactive",
+                ),
+            )
             if root_status != "open_wait":
                 original.cancel()
                 with pytest.raises(asyncio.CancelledError):
@@ -617,7 +635,7 @@ async def test_sibling_schedule_final_never_finishes_the_original_chat_request(t
                 return MessageEnvelope(
                     msg_content=Task(task_id=task_id, task_type=MessageMetaType.RESPONSE, answer=text),
                     msg_header=MessageHeader(from_agent_id="manager_agent_1"),
-                    msg_meta=root.msg_meta,
+                    msg_meta=root_meta,
                 )
 
             await gateway._manager_client.handle_response(response("task_scheduled", "Timer result"))

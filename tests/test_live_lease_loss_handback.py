@@ -267,7 +267,7 @@ async def test_lost_lease_hands_the_running_task_to_another_worker(monkeypatch, 
                     msg_meta=MessageMeta(
                         from_agent_name="live-test-user",
                         to_named_agent_type=WORKER_TYPE,
-                        requester_type=RequesterType.USER_REQUESTER,
+                        requester_type=RequesterType.AGENT_REQUESTER,
                         is_response_requested=True,
                         msg_correlation_id=f"corr_{task_id}",
                         conversation_id=f"conversation_{task_id}",
