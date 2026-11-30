@@ -4221,3 +4221,180 @@ def test_manager_client_matches_step6b_credential_form_by_parent_task_id() -> No
     asyncio.run(_run())
 
 
+def test_pre_enqueue_blob_upload_disconnect_translates_to_reconnecting_while_inline_still_queues(
+    tmp_path: Path,
+) -> None:
+    """Pre-enqueue UA1_BLOBS failures during disconnect/reconnect raise GatewayMessageServerReconnecting
+    without enqueueing, non-reconnect blob errors propagate, and inline frames still queue durably."""
+
+    import hashlib
+    from types import SimpleNamespace
+    from nats.errors import ConnectionClosedError, TimeoutError as NatsTimeoutError
+    from nats.js.errors import NoStreamResponseError, ServiceUnavailableError
+
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+    from assistant_gateway.application.team_commands import (
+        TeamServicesNoAnswer,
+        TeamServicesUnavailable,
+    )
+    from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+    from custom_messages.wire.refusals import FrameRefused
+    from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS
+    from custom_transport.protocol1.blobs import BlobStoreFull, BlobTooLarge
+    from custom_transport.protocol1.ids import new_message_id
+
+    clock = _FakeClock()
+    stack = _setup_gateway_stack(tmp_path, clock)
+    bridge: GatewayProtocol1WorkBridge = stack["bridge"]
+    js = stack["js"]
+    outbox_repo = stack["outbox_repo"]
+
+    payload_bytes = b"quarterly-report-bytes"
+    attachment = UserTaskAttachment(
+        attachment_id="att_reconnect_1",
+        filename="report.txt",
+        content_type="text/plain",
+        size_bytes=len(payload_bytes),
+        sha256=hashlib.sha256(payload_bytes).hexdigest(),
+        kind="document",
+    )
+
+    class _FailingBlobStore:
+        def __init__(self) -> None:
+            self.error: Optional[BaseException] = None
+            self.put_calls = 0
+
+        async def put(self, data: bytes, *, media_type: str, owner: Any, name: Optional[str] = None) -> dict[str, Any]:
+            del data, media_type, owner, name
+            self.put_calls += 1
+            if self.error is not None:
+                raise self.error
+            raise AssertionError("Expected error to be configured")
+
+        async def get(self, ref: Any, *, max_bytes: Optional[int] = None) -> bytes:
+            del ref, max_bytes
+            return b""
+
+    blob_store = _FailingBlobStore()
+    bridge._blob_store = blob_store  # type: ignore[assignment]
+    bridge._attachment_bytes_loader = lambda _att: payload_bytes
+    dref = stack["delivery_refs"].ref("web:alice:main")
+    oversized_text = "x" * (INLINE_TEXT_MAX_CHARS + 500)
+
+    person_ref = "p-" + "a" * 22
+
+    def _req_dispatch(*, instructions: str = "hello", source_attachments: tuple[Any, ...] = ()) -> GatewayTaskRequestDispatch:
+        return GatewayTaskRequestDispatch(
+            task_id=f"task_{new_message_id()}",
+            manager_id="lead",
+            instructions=instructions,
+            delivery_ref=dref,
+            person_ref=person_ref,
+            request_id=new_message_id(),
+            correlation_id=f"corr_{new_message_id()}",
+            source_attachments=source_attachments,
+        )
+
+    def _ans_dispatch(*, text: str = "answer", source_attachments: tuple[Any, ...] = ()) -> GatewayTaskAnswerDispatch:
+        return GatewayTaskAnswerDispatch(
+            question_id=f"q_{new_message_id()}",
+            task_id="task_1",
+            root_task_id="task_1",
+            person_ref=person_ref,
+            request_id=new_message_id(),
+            correlation_id=f"corr_{new_message_id()}",
+            asking_agent_id="lead",
+            asking_agent_role="lead",
+            text=text,
+            source_attachments=source_attachments,
+        )
+
+    async def _run() -> None:
+        # 1. NATS/JetStream disconnect/timeout failures on attachment or oversized text uploads
+        #    translate into GatewayMessageServerReconnecting and enqueue nothing.
+        for err in (
+            ConnectionClosedError(),
+            NatsTimeoutError(),
+            NoStreamResponseError(),
+            ServiceUnavailableError(),
+            TeamServicesNoAnswer("timeout"),
+        ):
+            blob_store.error = err
+            with pytest.raises(GatewayMessageServerReconnecting):
+                await bridge.send_task_request(_req_dispatch(source_attachments=(attachment,)))
+            with pytest.raises(GatewayMessageServerReconnecting):
+                await bridge.send_task_request(_req_dispatch(instructions=oversized_text))
+            with pytest.raises(GatewayMessageServerReconnecting):
+                await bridge.send_task_answer(
+                    _ans_dispatch(source_attachments=(attachment,)),
+                    current_lead_id="lead",
+                    is_agent_live=lambda _aid: True,
+                )
+            with pytest.raises(GatewayMessageServerReconnecting):
+                await bridge.send_task_answer(
+                    _ans_dispatch(text=oversized_text),
+                    current_lead_id="lead",
+                    is_agent_live=lambda _aid: True,
+                )
+        assert outbox_repo.pending_backlog(stack["outbox"].owner_scope).pending_count == 0
+        assert js.published == []
+
+        # 2. Non-reconnect blob errors (integrity refusal, full store, too large) are NOT translated.
+        blob_store.error = BlobStoreFull("full")
+        with pytest.raises(BlobStoreFull):
+            await bridge.send_task_request(_req_dispatch(source_attachments=(attachment,)))
+
+        blob_store.error = BlobTooLarge("too large")
+        with pytest.raises(BlobTooLarge):
+            await bridge.send_task_answer(
+                _ans_dispatch(text=oversized_text),
+                current_lead_id="lead",
+                is_agent_live=lambda _aid: True,
+            )
+
+        refused_err = TeamServicesUnavailable("bad reply")
+        refused_err.__cause__ = FrameRefused("bad_signature", "bad", at="/signature")
+        blob_store.error = refused_err
+        with pytest.raises(TeamServicesUnavailable):
+            await bridge.send_task_request(_req_dispatch(source_attachments=(attachment,)))
+
+        # 3. When the live NATS client is already disconnected or closed, connected is False,
+        #    pre-enqueue blob uploads fail fast without calling put(), while inline frames still enqueue.
+        live_nc = SimpleNamespace(is_connected=False, is_closed=False)
+        js._nc = live_nc  # type: ignore[attr-defined]
+        assert bridge.connected is False
+        puts_before = blob_store.put_calls
+        blob_store.error = None
+
+        with pytest.raises(GatewayMessageServerReconnecting):
+            await bridge.send_task_request(_req_dispatch(source_attachments=(attachment,)))
+        with pytest.raises(GatewayMessageServerReconnecting):
+            await bridge.send_task_answer(
+                _ans_dispatch(text=oversized_text),
+                current_lead_id="lead",
+                is_agent_live=lambda _aid: True,
+            )
+        assert blob_store.put_calls == puts_before
+
+        # Closed connection also reports connected=False.
+        live_nc.is_connected = True
+        live_nc.is_closed = True
+        assert bridge.connected is False
+        with pytest.raises(GatewayMessageServerReconnecting):
+            await bridge.send_task_request(_req_dispatch(instructions=oversized_text))
+        assert blob_store.put_calls == puts_before
+
+        # Inline task.request (no pre-enqueue blob upload) still queues durably via Step 6a outbox.
+        live_nc.is_connected = False
+        live_nc.is_closed = False
+        inline_result = await bridge.send_task_request(_req_dispatch(instructions="inline works"))
+        assert inline_result.published is True
+        assert len(js.published) == 2  # copy + primary
+
+        live_nc.is_connected = True
+        assert bridge.connected is True
+
+    asyncio.run(_run())
+
+
+

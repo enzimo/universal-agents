@@ -34,6 +34,21 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, get_args
 
+from nats.errors import (
+    ConnectionClosedError as NatsConnectionClosedError,
+    ConnectionDrainingError as NatsConnectionDrainingError,
+    ConnectionReconnectingError as NatsConnectionReconnectingError,
+    NoRespondersError as NatsNoRespondersError,
+    NoServersError as NatsNoServersError,
+    OutboundBufferLimitError as NatsOutboundBufferLimitError,
+    StaleConnectionError as NatsStaleConnectionError,
+    TimeoutError as NatsTimeoutError,
+)
+from nats.js.errors import (
+    NoStreamResponseError as NatsNoStreamResponseError,
+    ServiceUnavailableError as NatsServiceUnavailableError,
+)
+
 from assistant_gateway.application.delivery_projection import (
     DeliveryPersonMismatch,
     GatewayDeliveryProjection,
@@ -41,6 +56,11 @@ from assistant_gateway.application.delivery_projection import (
     UnknownDeliveryRefError,
 )
 from assistant_gateway.application.manager_client import GatewayManagerClient
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+from assistant_gateway.application.team_commands import (
+    TeamServicesNoAnswer,
+    TeamServicesUnavailable,
+)
 from assistant_gateway.domain.protocol1_ports import (
     AdminNotifyNoTarget,
     GatewayDeliveryReceiptDispatch,
@@ -49,6 +69,7 @@ from assistant_gateway.domain.protocol1_ports import (
     TargetWorkerEndedError,
 )
 from assistant_gateway.application.request_service import GatewayRequestService, request_task_ended
+from assistant_gateway.message_host import GatewayHostUnavailable
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -77,6 +98,8 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.models import DeliveryReceiptBody
 from custom_messages.wire.queues import edge_consumer
+from custom_messages.wire.refusals import FrameRefused
+from custom_transport.base import TransportMessageNotSentError
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import (
     BlobCorrupted,
@@ -84,6 +107,7 @@ from custom_transport.protocol1.blobs import (
     BlobNotFound,
     BlobOwner,
     BlobTooLarge,
+    BlobWriteTimedOut,
     sha256_unpadded,
 )
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
@@ -103,7 +127,7 @@ from custom_transport.protocol1.durable_receiver import (
 )
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.knowledge_blobs import BlobStore
-from custom_transport.protocol1.live import utc_now
+from custom_transport.protocol1.live import ServiceUnavailable, utc_now
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.work_blobs import (
     MAX_OUTGOING_BLOB_BYTES,
@@ -147,6 +171,37 @@ PROTOCOL1_ANSWER_DECISIONS = frozenset(decision.value for decision in TaskQueryD
 PROTOCOL1_DELIVERY_RECEIPT_VIA: frozenset[str] = frozenset(
     str(via) for via in get_args(DeliveryReceiptBody.model_fields["via"].annotation)
 )
+
+_BLOB_UPLOAD_RECONNECT_ERRORS: tuple[type[BaseException], ...] = (
+    TransportMessageNotSentError,
+    NatsConnectionClosedError,
+    NatsConnectionDrainingError,
+    NatsConnectionReconnectingError,
+    NatsNoRespondersError,
+    NatsNoServersError,
+    NatsOutboundBufferLimitError,
+    NatsStaleConnectionError,
+    NatsTimeoutError,
+    NatsNoStreamResponseError,
+    NatsServiceUnavailableError,
+    TimeoutError,
+    ConnectionError,
+    BlobWriteTimedOut,
+    ServiceUnavailable,
+    GatewayHostUnavailable,
+    TeamServicesNoAnswer,
+)
+
+
+def _is_blob_upload_reconnect_error(exc: BaseException) -> bool:
+    """Whether a pre-enqueue ``UA1_BLOBS`` upload failure indicates a disconnected/reconnecting/timed-out server."""
+
+    if isinstance(exc, _BLOB_UPLOAD_RECONNECT_ERRORS):
+        return True
+    if isinstance(exc, TeamServicesUnavailable):
+        # Reply signature/schema refusals (FrameRefused) are integrity failures, not reconnects.
+        return not isinstance(exc.__cause__, FrameRefused)
+    return False
 
 
 def default_origin_for_delivery_mode(delivery_mode: str) -> str:
@@ -891,6 +946,69 @@ class GatewayProtocol1WorkBridge:
     def primary_edge(self) -> str:
         return self.edge_ids[0]
 
+    def _is_live_connection_disconnected(self) -> bool:
+        """Whether the live NATS client backing this bridge is known to be disconnected or closed."""
+
+        raw_js = getattr(self._outbox, "_js", None)
+        if callable(raw_js):
+            try:
+                js = raw_js()
+            except Exception:  # noqa: BLE001
+                return True
+            if js is None:
+                return True
+        else:
+            js = raw_js
+        if js is None:
+            return False
+        nc = getattr(js, "_nc", None)
+        if nc is None:
+            nc = getattr(js, "nc", None)
+        if nc is None:
+            return False
+        if bool(getattr(nc, "is_closed", False)):
+            return True
+        return not bool(getattr(nc, "is_connected", True))
+
+    @property
+    def connected(self) -> bool:
+        """Whether the live NATS connection backing protocol 1 work is currently connected."""
+
+        return not self._is_live_connection_disconnected()
+
+    async def _run_pre_enqueue_blob_upload(
+        self,
+        upload: Callable[[], Any],
+        *,
+        context: str,
+    ) -> Any:
+        """Run a pre-enqueue ``UA1_BLOBS`` upload, translating disconnect/timeout failures to ``GatewayMessageServerReconnecting``."""
+
+        if self._blob_store is not None and self._is_live_connection_disconnected():
+            self._logger.warning(
+                "Skipped pre-enqueue UA1_BLOBS upload because the message server is disconnected or reconnecting. "
+                "event=gateway_protocol1_blob_upload_reconnecting team=%s context=%s",
+                self.team_id,
+                context,
+            )
+            raise GatewayMessageServerReconnecting()
+        try:
+            return await upload()
+        except GatewayMessageServerReconnecting:
+            raise
+        except Exception as exc:
+            if _is_blob_upload_reconnect_error(exc):
+                self._logger.warning(
+                    "Pre-enqueue UA1_BLOBS upload failed while the message server is unavailable or reconnecting. "
+                    "event=gateway_protocol1_blob_upload_reconnecting team=%s context=%s error_type=%s error=%s",
+                    self.team_id,
+                    context,
+                    type(exc).__name__,
+                    exc,
+                )
+                raise GatewayMessageServerReconnecting() from exc
+            raise
+
     async def _upload_source_attachments(
         self,
         source_attachments: Sequence[Any],
@@ -907,6 +1025,7 @@ class GatewayProtocol1WorkBridge:
             raise RuntimeError(
                 "Sending attachments on protocol 1 requires an attachment bytes loader on this gateway."
             )
+        blob_store = self._blob_store
         encoded: list[dict[str, Any]] = []
         for raw_attachment in source_attachments:
             if not isinstance(raw_attachment, UserTaskAttachment):
@@ -922,11 +1041,22 @@ class GatewayProtocol1WorkBridge:
                 )
             media_type = validate_protocol1_media_type(raw_attachment.content_type)
             filename = normalize_blob_name(raw_attachment.filename, fallback=raw_attachment.attachment_id)
-            blob_ref = await self._blob_store.put(
-                data,
-                media_type=media_type,
-                owner=owner,
-                name=filename,
+
+            async def _put_attachment(
+                payload: bytes = data,
+                media: str = media_type,
+                blob_name: str = filename,
+            ) -> dict[str, Any]:
+                return await blob_store.put(
+                    payload,
+                    media_type=media,
+                    owner=owner,
+                    name=blob_name,
+                )
+
+            blob_ref = await self._run_pre_enqueue_blob_upload(
+                _put_attachment,
+                context="attachment",
             )
             encoded.append(encode_protocol1_attachment(raw_attachment, blob_ref))
         return encoded
@@ -971,12 +1101,15 @@ class GatewayProtocol1WorkBridge:
         if root_request_blob is None and needs_root_request_blob(
             instructions, replied_message, attachments=wire_attachments
         ):
-            instructions, replied_message, root_request_blob = await encode_root_request_text(
-                self._blob_store,
-                owner=owner,
-                instructions=instructions,
-                replied_message=replied_message,
-                attachments=wire_attachments,
+            instructions, replied_message, root_request_blob = await self._run_pre_enqueue_blob_upload(
+                lambda: encode_root_request_text(
+                    self._blob_store,
+                    owner=owner,
+                    instructions=instructions,
+                    replied_message=replied_message,
+                    attachments=wire_attachments,
+                ),
+                context="task.request root_request",
             )
         body = build_task_request_body(
             task_id=dispatch.task_id,
@@ -1109,11 +1242,15 @@ class GatewayProtocol1WorkBridge:
             attachments=wire_attachments,
         ):
             assert answer_text is not None
-            text_file = await encode_long_text_blob(
-                self._blob_store,
-                answer_text,
-                owner=owner,
-                name="answer.txt",
+            raw_answer_text = answer_text
+            text_file = await self._run_pre_enqueue_blob_upload(
+                lambda: encode_long_text_blob(
+                    self._blob_store,
+                    raw_answer_text,
+                    owner=owner,
+                    name="answer.txt",
+                ),
+                context="task.answer text_file",
             )
             answer_text = None
         body = build_task_answer_body(

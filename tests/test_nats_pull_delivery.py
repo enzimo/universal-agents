@@ -674,3 +674,71 @@ async def test_c34_is_draining_returns_fetched_message_without_calling_ready_aga
     assert msg.naked is True
     assert handled == []
     assert ready_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_pull_runner_start_resets_connection_closed_error_on_restart():
+    """Restarting PullRunner after ConnectionClosedError clears stale error state and keeps delivering."""
+
+    from nats.errors import ConnectionClosedError
+
+    class _FailOnceSub(_Subscription):
+        async def fetch(self, batch, timeout):
+            self.fetches += 1
+            raise ConnectionClosedError()
+
+    class _SwappingJetStream:
+        def __init__(self, subs):
+            self._subs = list(subs)
+            self.bound = 0
+
+        async def pull_subscribe_bind(self, *, durable, stream):
+            self.bound += 1
+            return self._subs.pop(0)
+
+    handled: list[str] = []
+    stopped: list[tuple[str, BaseException | None]] = []
+
+    async def callback(message):
+        handled.append(message.name)
+
+    first_sub = _FailOnceSub([])
+    second_sub = _Subscription([[_Message("m1")], [_Message("m2")]])
+    js = _SwappingJetStream([first_sub, second_sub])
+
+    runner = PullRunner(
+        name="p1:restart",
+        jetstream=js,
+        stream_name="S",
+        consumer_config=SimpleNamespace(durable_name="edge~team~web"),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=lambda: True,
+        callback=callback,
+        is_closing=lambda: False,
+        logger=logging.getLogger("test.pull.restart"),
+        on_stopped=lambda name, err: stopped.append((name, err)),
+        bind_only=True,
+    )
+
+    await runner.start()
+    assert runner.task is not None
+    await asyncio.wait_for(runner.task, timeout=2.0)
+    assert isinstance(runner._connection_closed_error, ConnectionClosedError)
+    assert len(stopped) == 1 and isinstance(stopped[0][1], ConnectionClosedError)
+
+    # Restarting the runner must clear _connection_closed_error so the loop does not exit after
+    # the first message or emit a stale on_stopped callback.
+    await runner.start()
+    assert runner._connection_closed_error is None
+    try:
+        for _ in range(100):
+            if len(handled) >= 2:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await runner.unsubscribe()
+
+    assert handled == ["m1", "m2"]
+    assert js.bound == 2
+    assert len(stopped) == 1
+

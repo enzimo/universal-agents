@@ -389,6 +389,7 @@ class PullRunner:
         """Make sure the consumer exists (unless ``bind_only``), bind to it and start asking."""
 
         self._stopping = False
+        self._connection_closed_error = None
         if not self._bind_only:
             await ensure_pull_consumer(
                 self._js, stream_name=self._stream_name, config=self._config, logger=self._logger

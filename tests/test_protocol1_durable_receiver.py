@@ -1786,6 +1786,124 @@ def test_f26_post_commit_ack_failure_on_final_delivery_never_dead_letters(tmp_pa
     assert len(nc.dlq_publishes) == 2
 
 
+def test_protocol1_durable_receiver_pauses_while_disconnected_exits_on_close_and_skips_nak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Protocol1DurableReceiver wires nc.is_connected/is_closed into PullRunner and skips nak when disconnected."""
+
+    from nats.errors import ConnectionClosedError
+    import custom_transport.nats_pull as nats_pull
+    from custom_transport.nats_pull import RETURNED
+
+    monkeypatch.setattr(nats_pull, "NOT_READY_POLL_SECONDS", 0.02)
+
+    clock = _FakeClock()
+    _trust, gw_id, _lead_id, nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock)
+    nc.is_connected = False  # type: ignore[attr-defined]
+    nc.is_closed = False  # type: ignore[attr-defined]
+
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "conn.db")))
+    ledger = Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:lead")
+    js = _BindOnlyFakeJetStream()
+    inbox_spec = DurableConsumerSpec.from_queue_consumer(
+        next(qc for qc in agent_consumers(contract_transport(), TEAM, "lead", 8) if qc.name == "agent~lead"),
+        policy=FetchPolicy.CONTINUOUS,
+    )
+    receiver_id = Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead")
+
+    delivered_ids: list[str] = []
+    stopped: list[tuple[str, Optional[BaseException]]] = []
+
+    async def _handler(delivery: DurableDelivery) -> ReplayStatus:
+        delivered_ids.append(delivery.verified.frame.message_id)
+        return ledger.record_standalone(delivery.admission)
+
+    receiver = Protocol1DurableReceiver(
+        spec=inbox_spec,
+        js=js,
+        live=lead_live,
+        receiver=receiver_id,
+        handler=_handler,
+        replay_ledger=ledger,
+        dead_letter_setter=DeadLetterSetter(lead_live),
+        on_stopped=lambda name, err: stopped.append((name, err)),
+    )
+
+    body = _load_example_body("task.request", "for-person.json")
+    authority = _signed_root_authority(gw_id, root_task_id=body["work"]["root_task_id"], issued_at=clock.now)
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"}
+    signed = sign_durable_frame(
+        identity=gw_id,
+        kind="task.request",
+        team=TEAM,
+        body=body,
+        audience=audience,
+        issued_at=clock.now,
+        authority=authority,
+    )
+    arrived = arrival_subject(signed.subject, count=8)
+    msg = _FakeJetStreamMsg(
+        subject=arrived,
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=inbox_spec.stream,
+        seq=1,
+    )
+
+    async def _run() -> None:
+        await js.queue.put(msg)
+        await receiver.start()
+        try:
+            # 1. While nc.is_connected is False, PullRunner pauses without issuing fetch().
+            await asyncio.sleep(0.1)
+            assert js.subscriptions[0].fetch_calls == 0
+            assert delivered_ids == []
+
+            # 2. Once nc.is_connected flips True, PullRunner resumes and delivers the queued frame.
+            nc.is_connected = True  # type: ignore[attr-defined]
+            await _wait_until(lambda: len(delivered_ids) == 1)
+            assert delivered_ids == [signed.message_id]
+            assert msg.ack_calls == 1
+
+            # 3. _on_handler_error sends delayed nak while connected, and skips nak when disconnected.
+            connected_err_msg = _FakeJetStreamMsg(
+                subject=arrived,
+                data=signed.frame_bytes,
+                headers=signed.headers,
+                stream=inbox_spec.stream,
+                seq=2,
+                num_delivered=1,
+            )
+            outcome_connected = await receiver._on_handler_error(connected_err_msg, RuntimeError("boom"))
+            assert outcome_connected == RETURNED
+            assert connected_err_msg.nak_calls == [UNHANDLED_RETURN_DELAY_SECONDS]
+
+            nc.is_connected = False  # type: ignore[attr-defined]
+            disconnected_err_msg = _FakeJetStreamMsg(
+                subject=arrived,
+                data=signed.frame_bytes,
+                headers=signed.headers,
+                stream=inbox_spec.stream,
+                seq=3,
+                num_delivered=1,
+            )
+            outcome_disconnected = await receiver._on_handler_error(disconnected_err_msg, RuntimeError("offline"))
+            assert outcome_disconnected == RETURNED
+            assert disconnected_err_msg.nak_calls == []
+
+            # 4. When nc.is_closed becomes True, the pull loop exits cleanly and reports ConnectionClosedError.
+            nc.is_closed = True  # type: ignore[attr-defined]
+            assert receiver.runner.task is not None
+            await asyncio.wait_for(receiver.runner.task, timeout=2.0)
+            assert len(stopped) == 1
+            assert isinstance(stopped[0][1], ConnectionClosedError)
+        finally:
+            await receiver.stop()
+
+    asyncio.run(_run())
+
+
 @pytest.mark.postgres
 def test_c03_protocol1_replay_ledger_postgres_atomic_rollback() -> None:
     """Verify transactional protocol1_replay_ledger rollback, duplicate, conflict, and prune on real PostgreSQL."""

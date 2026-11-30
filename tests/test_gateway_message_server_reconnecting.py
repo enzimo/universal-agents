@@ -252,3 +252,113 @@ async def test_pre_send_close_during_publish_wait_frees_thread_while_in_flight_c
     req2 = chat.store.list_requests_for_session(chat.session.session_key, limit=1)[0]
     assert req2.request_text == "Second request after in-flight failure"
     assert req2.run_state == "running"
+
+
+@pytest.mark.asyncio
+async def test_pre_enqueue_blob_upload_failure_frees_thread_and_pending_question(
+    tmp_path: Path,
+) -> None:
+    """When pre-enqueue UA1_BLOBS put fails with a NATS disconnect/timeout error, both
+    task.request (oversized text or attachment) and task.answer (oversized text) translate
+    to GatewayMessageServerReconnecting, reply with MESSAGE_NOT_SENT_RECONNECTING_TEXT,
+    and leave the thread / question cleanly freed instead of stuck in run_state='running'."""
+
+    import hashlib
+    from nats.errors import ConnectionClosedError, TimeoutError as NatsTimeoutError
+    from nats.js.errors import NoStreamResponseError
+
+    from assistant_gateway.channel_bridge import ChannelBridge, ChannelInboundMessage
+    from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+    from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS
+
+    chat = _Chat(tmp_path)
+    chat.config.gateway.users.enabled = False
+    chat.restart()
+
+    original_put = chat.p1.blob_store.put
+    oversized_text = "A" * (INLINE_TEXT_MAX_CHARS + 256)
+
+    # 1. Oversized task.request whose pre-enqueue UA1_BLOBS put times out frees the thread.
+    async def _timeout_put(*_args, **_kwargs):
+        raise NatsTimeoutError()
+
+    chat.p1.blob_store.put = _timeout_put  # type: ignore[method-assign]
+    replies = await chat.person_says(oversized_text)
+
+    assert [reply.text for reply in replies] == [MESSAGE_NOT_SENT_RECONNECTING_TEXT]
+    req = chat.store.list_requests_for_session(chat.session.session_key, limit=1)[0]
+    assert (req.status, req.run_state) == (REQUEST_STATUS_NOT_SENT, RUN_STATE_FINISHED)
+    assert chat.p1.captured == []
+
+    # 2. task.request with an attachment whose pre-enqueue UA1_BLOBS put fails with
+    #    NoStreamResponseError also frees the thread cleanly.
+    payload = b"attachment-payload-bytes"
+    att_path = tmp_path / "notes.txt"
+    att_path.write_bytes(payload)
+    attachment = UserTaskAttachment(
+        attachment_id="att_reconnecting_1",
+        filename="notes.txt",
+        content_type="text/plain",
+        size_bytes=len(payload),
+        sha256=hashlib.sha256(payload).hexdigest(),
+        kind="document",
+    )
+    chat.p1.bridge._attachment_bytes_loader = lambda _att: payload
+
+    async def _no_stream_put(*_args, **_kwargs):
+        raise NoStreamResponseError()
+
+    chat.p1.blob_store.put = _no_stream_put  # type: ignore[method-assign]
+    replies_att = await ChannelBridge(chat.gateway.application).handle_inbound(
+        ChannelInboundMessage(
+            channel_name="telegram",
+            user_id=chat.session.user_id,
+            chat_id=chat.session.chat_id,
+            session_key=chat.session.session_key,
+            text="Please read this file",
+            attachments=(attachment,),
+        )
+    )
+
+    assert [reply.text for reply in replies_att] == [MESSAGE_NOT_SENT_RECONNECTING_TEXT]
+    req_att = chat.store.list_requests_for_session(chat.session.session_key, limit=1)[0]
+    assert (req_att.status, req_att.run_state) == (REQUEST_STATUS_NOT_SENT, RUN_STATE_FINISHED)
+    assert chat.p1.captured == []
+
+    # 3. Once reconnected, a follow-up request on the freed thread succeeds normally.
+    chat.p1.blob_store.put = original_put  # type: ignore[method-assign]
+
+    async def _answer(envelope: MessageEnvelope) -> None:
+        content = envelope.msg_content
+        if isinstance(content, Task):
+            await chat.lead_sends(
+                envelope.msg_meta.msg_correlation_id,
+                _finished(content.task_id, f"Done: {content.problem_statement}"),
+            )
+
+    chat.lead.on_answer = _answer
+    ok_replies = await chat.person_says("Follow-up after reconnect")
+    assert [reply.text for reply in ok_replies] == ["Done: Follow-up after reconnect"]
+
+    # 4. Oversized task.answer whose pre-enqueue UA1_BLOBS put fails with ConnectionClosedError
+    #    leaves the pending question open so the person can answer again after reconnect.
+    chat.record_request("corr_blob_q", "Summarize the sales report")
+    question = _question("task_blob_q", REPORT_QUESTION)
+    await chat.lead_sends("corr_blob_q", question)
+
+    async def _closed_put(*_args, **_kwargs):
+        raise ConnectionClosedError()
+
+    chat.p1.blob_store.put = _closed_put  # type: ignore[method-assign]
+    ans_replies = await chat.person_says(oversized_text)
+
+    assert [reply.text for reply in ans_replies] == [MESSAGE_NOT_SENT_RECONNECTING_TEXT]
+    assert chat.open_question_ids() == [question.task_query_id]
+
+    # Answering again once UA1_BLOBS is reachable succeeds and closes the question.
+    chat.p1.blob_store.put = original_put  # type: ignore[method-assign]
+    chat.finish_each_answered_task()
+    await chat.person_says("The shared reports folder")
+    assert chat.open_question_ids() == []
+    assert question.task_query_id in chat.lead.answer_ids()
+

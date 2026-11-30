@@ -343,6 +343,8 @@ class Protocol1DurableReceiver:
             ready=self._is_ready,
             callback=self._handle_message,
             is_closing=self._is_stopping_or_closing,
+            is_connected=self._is_connection_connected,
+            is_closed=self._is_connection_closed,
             logger=logger,
             on_stopped=on_stopped,
             bind_only=True,
@@ -360,6 +362,20 @@ class Protocol1DurableReceiver:
 
     def _is_stopping_or_closing(self) -> bool:
         return self._stop.is_set() or bool(self._is_closing())
+
+    def _is_connection_closed(self) -> bool:
+        nc = getattr(self._live, "nc", None)
+        if nc is None:
+            return False
+        return bool(getattr(nc, "is_closed", False))
+
+    def _is_connection_connected(self) -> bool:
+        nc = getattr(self._live, "nc", None)
+        if nc is None:
+            return True
+        if bool(getattr(nc, "is_closed", False)):
+            return False
+        return bool(getattr(nc, "is_connected", True))
 
     def _own_revocations_current(self) -> bool:
         """Whether this host holds a current revocations record for its own installation (F9 / FA-3)."""
@@ -818,8 +834,9 @@ class Protocol1DurableReceiver:
                         verified.frame.kind,
                         verified.frame.message_id,
                     )
-                    with contextlib.suppress(Exception):
-                        await message.ack()
+                    if self._is_connection_connected():
+                        with contextlib.suppress(Exception):
+                            await message.ack()
                     return ALREADY_SETTLED
             except Exception:  # noqa: BLE001 - fall through to standard handler-error containment
                 pass
@@ -833,8 +850,9 @@ class Protocol1DurableReceiver:
                 ack_wait_seconds=self.spec.ack_wait_seconds,
             )
             return ENDED
-        with contextlib.suppress(Exception):
-            await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
+        if self._is_connection_connected():
+            with contextlib.suppress(Exception):
+                await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
         return RETURNED
 
 
