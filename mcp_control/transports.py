@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import socket
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -29,6 +28,7 @@ from mcp.shared.message import SessionMessage
 from mcp.shared._httpx_utils import McpHttpClientFactory, create_mcp_http_client
 
 from mcp_control import sdk_compat
+from mcp_control.registry import resolve_mcp_server_url
 from websockets.asyncio.client import connect as websocket_connect
 from websockets.typing import Subprotocol
 
@@ -397,6 +397,13 @@ async def _websocket_client(
             pinned_socket.close()
 
 
+def _remote_server_url(server_config: Mapping[str, Any], *, transport_label: str) -> str:
+    server_url = resolve_mcp_server_url(server_config)
+    if not server_url:
+        raise ValueError(f"{transport_label} MCP server config requires `server_url`.")
+    return server_url
+
+
 def build_mcp_transport(server_config: Mapping[str, Any]):
     transport = (server_config.get("transport") or "").strip().lower()
     pinned_addresses = tuple(
@@ -419,15 +426,10 @@ def build_mcp_transport(server_config: Mapping[str, Any]):
         )
 
     if transport == "sse":
-        server_url_env = str(server_config.get("server_url_env") or "").strip()
-        server_url = (
-            str(os.getenv(server_url_env) or "").strip() if server_url_env else ""
-        ) or server_config.get("server_url")
-        if not server_url:
-            raise ValueError("sse MCP server config requires `server_url`.")
+        server_url = _remote_server_url(server_config, transport_label="sse")
         httpx_client_factory = (
             _pinned_http_client_factory(
-                endpoint=str(server_url),
+                endpoint=server_url,
                 addresses=pinned_addresses,
             )
             if pinned_addresses
@@ -442,15 +444,12 @@ def build_mcp_transport(server_config: Mapping[str, Any]):
         )
 
     if transport in {"streamable_http", "streamable-http"}:
-        server_url_env = str(server_config.get("server_url_env") or "").strip()
-        server_url = (
-            str(os.getenv(server_url_env) or "").strip() if server_url_env else ""
-        ) or server_config.get("server_url")
-        if not server_url:
-            raise ValueError("streamable_http MCP server config requires `server_url`.")
+        server_url = _remote_server_url(
+            server_config, transport_label="streamable_http"
+        )
         httpx_client_factory = (
             _pinned_http_client_factory(
-                endpoint=str(server_url),
+                endpoint=server_url,
                 addresses=pinned_addresses,
             )
             if pinned_addresses
@@ -466,14 +465,9 @@ def build_mcp_transport(server_config: Mapping[str, Any]):
         )
 
     if transport in {"websocket", "web_socket", "web-socket", "ws"}:
-        server_url_env = str(server_config.get("server_url_env") or "").strip()
-        server_url = (
-            str(os.getenv(server_url_env) or "").strip() if server_url_env else ""
-        ) or server_config.get("server_url")
-        if not server_url:
-            raise ValueError("websocket MCP server config requires `server_url`.")
+        server_url = _remote_server_url(server_config, transport_label="websocket")
         return lambda: _websocket_client(
-            str(server_url),
+            server_url,
             headers=dict(server_config.get("headers") or {}) or None,
             open_timeout=float(server_config.get("timeout", 30)),
             max_message_bytes=int(
