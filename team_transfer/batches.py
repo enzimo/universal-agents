@@ -8,7 +8,7 @@ import fcntl
 from contextlib import contextmanager
 from typing import Any
 
-from team_transfer.errors import TransferError
+from transfer_codec.errors import TransferError
 from team_transfer.sections import ExportSource, ImportContext
 from team_transfer.selection import keyed_records
 
@@ -33,7 +33,7 @@ class _SnapshotFiles:
         self.context = context
 
     def add(self, relative: str, data: bytes) -> str:
-        from team_transfer.format import section_files_prefix
+        from transfer_codec.format import section_files_prefix
 
         name = section_files_prefix(self.section) + relative
         self.context.baseline_files[name] = data

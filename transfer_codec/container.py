@@ -3,7 +3,7 @@
 Writing: members go into a ZIP created next to the destination with mode
 0600, then the finished file is published with ``os.link``, which never
 replaces an existing file. The manifest is written last, after every member's
-size and SHA-256 is known, and carries the MAC (``team_transfer.crypto``).
+size and SHA-256 is known, and carries the MAC (``transfer_codec.crypto``).
 
 Reading checks the whole file before anything is used:
 
@@ -32,14 +32,14 @@ from typing import Any, Final, Iterator
 
 from pydantic import ValidationError
 
-from team_transfer.crypto import (
+from transfer_codec.crypto import (
     TransferKeys,
     canonical_json,
     derive_keys,
     manifest_mac,
     verify_manifest,
 )
-from team_transfer.format import (
+from transfer_codec.format import (
     MANIFEST_MEMBER,
     MEMBER_ROOTS,
     TRANSFER_FORMAT,
@@ -208,7 +208,7 @@ class TransferWriter:
         self._temporary.unlink(missing_ok=True)
 
 
-PARTIAL_SUFFIX = ".partial"
+PARTIAL_SUFFIX: Final = ".partial"
 
 
 def partial_path(target: Path, pid: int) -> Path:
@@ -440,6 +440,7 @@ def iter_files(root: Path) -> Iterator[Path]:
 
 
 __all__ = [
+    "MAX_MANIFEST_BYTES",
     "MAX_MEMBERS",
     "MAX_MEMBER_BYTES",
     "MAX_TOTAL_BYTES",

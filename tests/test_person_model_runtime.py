@@ -35,7 +35,7 @@ from custom_agents.model_keys import ModelKeys
 from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
 from custom_messages.contracts.routing_v1 import GatewayContext
-from model_providers.endpoints import EndpointKind
+from custom_messages.endpoints import EndpointKind
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import TEST_TEAM, context_signer, context_verify_keys

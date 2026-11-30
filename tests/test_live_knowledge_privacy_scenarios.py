@@ -137,8 +137,8 @@ from custom_tools.providers.knowledge_curation import PROVIDER as CURATION_TOOLS
 from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_tools.tool_results import result_text
 from knowledge_base.vocabulary import ContributionKind, ContributionStatus
+from custom_messages.endpoints import EndpointKind
 from model_providers.endpoints import (
-    EndpointKind,
     ModelEndpoint,
     openai_compatible_endpoint,
     well_known_endpoint,

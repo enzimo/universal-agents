@@ -32,7 +32,7 @@ from nacl.encoding import RawEncoder
 from nacl.exceptions import CryptoError
 from nacl.hash import blake2b
 
-from team_transfer.format import KeyDerivationV1, TransferManifestV1
+from transfer_codec.format import KeyDerivationV1, TransferManifestV1
 
 # A passphrase this short is guessable offline from a stolen file.
 MIN_PASSPHRASE_CHARS: Final = 12

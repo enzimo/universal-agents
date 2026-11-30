@@ -16,14 +16,14 @@ import pytest
 from storage.access_repository import AccessRepository
 from team_transfer import broker_credentials, credential_handover
 from team_transfer.broker_credentials import BrokerCredentialsSection, BrokerUnavailable, CredentialImportReport
-from team_transfer.container import TransferReader
+from transfer_codec.container import TransferReader
 from team_transfer.credential_handover import (
     import_handed_over_credentials,
     read_credential_handover,
     write_credential_handover,
 )
-from team_transfer.crypto import new_key_derivation
-from team_transfer.errors import TransferError
+from transfer_codec.crypto import new_key_derivation
+from transfer_codec.errors import TransferError
 from team_transfer.service import export_source, export_team
 from tests.pinned_memory_support import new_instance
 

@@ -25,9 +25,9 @@ from pathlib import Path
 import pytest
 
 from team_transfer.access import AccessSection
-from team_transfer.container import TransferFileError, TransferReader
-from team_transfer.crypto import new_key_derivation
-from team_transfer.format import SectionDocumentV1
+from transfer_codec.container import TransferFileError, TransferReader
+from transfer_codec.crypto import new_key_derivation
+from transfer_codec.format import SectionDocumentV1
 from team_transfer.knowledge import KnowledgeSection
 from team_transfer.people import PeopleSection
 from team_transfer.registry import TRANSFER_SECTIONS
@@ -43,11 +43,21 @@ PASSPHRASE = "correct horse battery staple"
 
 
 def test_previous_release_sections_read_and_validate_with_current_record_models():
-    # The broker registers its own conversion steps; load them like the broker does.
-    import secure_tool_broker.credential_transfer_api  # noqa: F401
+    # The broker owns its own conversion steps in BROKER_CREDENTIALS_UPGRADES.
+    from secure_tool_broker.credential_transfer_api import (
+        BROKER_CREDENTIALS_SCHEMA_VERSION,
+        BROKER_CREDENTIALS_UPGRADES,
+        upgrade_credential_records,
+    )
 
     sections = {section.name: section for section in TRANSFER_SECTIONS}
     fixtures = json.loads(FIXTURES.read_text())
+    for version, target in BROKER_CREDENTIALS_UPGRADES:
+        assert version == fixtures["broker_credentials"]["schema_version"]
+        assert target == BROKER_CREDENTIALS_SCHEMA_VERSION
+    assert not any(name == "broker_credentials" for name, _version, _target in SECTION_UPGRADES), (
+        "broker_credentials steps belong in secure_tool_broker.credential_transfer_api.BROKER_CREDENTIALS_UPGRADES"
+    )
     for name, version, target in SECTION_UPGRADES:
         # The schedule section changed three times while retaining the frozen
         # source fixture; versions 4 and 5 were exported by stable releases
@@ -65,7 +75,10 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
     for name, raw in fixtures.items():
         section = sections[name]
         document = SectionDocumentV1.model_validate(raw)
-        converted = upgrade_records(document, section.schema_version)
+        if name == "broker_credentials":
+            converted = upgrade_credential_records(document)
+        else:
+            converted = upgrade_records(document, section.schema_version)
         if name == "settings":
             # The last stable release's version 6 reads through its own step too.
             as_six = SectionDocumentV1.model_validate({**raw, "schema_version": 6})
@@ -97,7 +110,7 @@ def test_previous_release_credentials_are_read_inside_the_broker():
         CredentialImportRequestV1,
         decrypt_records,
     )
-    from team_transfer.crypto import canonical_json, encrypt_with_key
+    from transfer_codec.crypto import canonical_json, encrypt_with_key
 
     raw = json.loads(FIXTURES.read_text())["broker_credentials"]
     key = bytes(range(32))

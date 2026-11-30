@@ -15,8 +15,8 @@ from custom_messages.records.objectives import (
 )
 from storage.objective_repository import create_objective_repository
 from storage.objective_work_repository import create_objective_work_repository
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from transfer_codec.container import TransferReader
+from transfer_codec.crypto import new_key_derivation
 from team_transfer.objectives import ObjectivesSection, owner_scope
 from team_transfer.people import PeopleSection
 from team_transfer.sections import RecordOutcome

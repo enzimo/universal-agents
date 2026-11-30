@@ -35,7 +35,7 @@ from typing import Any, ClassVar, Optional
 
 from pydantic import BaseModel, Field, JsonValue
 
-from team_transfer.format import TransferModel
+from transfer_codec.format import TransferModel
 from team_transfer.sections import (
     ExportSource,
     ImportContext,
@@ -295,7 +295,7 @@ def _require_active_owner(people: list[PersonV1]) -> None:
         person.role == PERSON_ROLE_OWNER and person.status == PERSON_STATUS_ACTIVE
         for person in people
     ):
-        from team_transfer.errors import TransferError
+        from transfer_codec.errors import TransferError
 
         raise TransferError(
             "No active owner would be imported, so nobody could administer the new instance."

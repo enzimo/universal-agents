@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import BaseModel, Field, JsonValue
 
-from team_transfer.format import TransferModel
+from transfer_codec.format import TransferModel
 from team_transfer.sections import (
     ExportSource,
     ImportContext,
@@ -184,7 +184,7 @@ class PinnedMemorySection:
                 "event=team_transfer_pinned_memory_no_room facts=%s",
                 ",".join(no_room),
             )
-            from team_transfer.errors import TransferError
+            from transfer_codec.errors import TransferError
 
             raise TransferError(
                 "Pinned memory capacity changed while importing; the import is unfinished."

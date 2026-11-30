@@ -40,7 +40,7 @@ from typing import Any, Callable, ClassVar, Optional
 
 from pydantic import BaseModel, Field, JsonValue
 
-from team_transfer.format import TransferModel
+from transfer_codec.format import TransferModel
 from team_transfer.sections import (
     ExportSource,
     ImportContext,
@@ -83,7 +83,7 @@ def owner_scope(config: Any) -> str:
 
     scope = manager_durable_scope_id(team_id=config.gateway.team_id, named_agent_type=config.gateway.named_agent_type)
     if not scope:
-        from team_transfer.errors import TransferError
+        from transfer_codec.errors import TransferError
 
         raise TransferError("The configuration names no team lead team and agent type, so objectives have no owner.")
     return scope
@@ -103,7 +103,7 @@ def _work(storage: Any) -> Any:
 
 def _capped(records: list[Any], what: str) -> list[Any]:
     if len(records) >= _LIST_LIMIT:
-        from team_transfer.errors import TransferError
+        from transfer_codec.errors import TransferError
 
         raise TransferError(
             f"The team has {_LIST_LIMIT} or more {what}, more than the export can read at once. Close or remove "

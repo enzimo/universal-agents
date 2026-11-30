@@ -426,8 +426,8 @@ async def test_live_workers_that_crash_at_start_are_retried_ever_later_and_revie
 
     world = controller_world
     # Short waits for the test: 1 s after one failure, 2 s after two or more.
-    monkeypatch.setattr("custom_agents.worker_pool_controller.FAILED_START_RETRY_SECONDS", 1.0)
-    monkeypatch.setattr("custom_agents.worker_pool_controller.FAILED_START_MAX_RETRY_SECONDS", 2.0)
+    world.settings.start_failure_backoff_seconds = 1.0
+    world.settings.start_failure_max_backoff_seconds = 2.0
     repository = AgentLaunchRepository(world.storage)
     crash = "crashed_before_ready: BadRequestError (NATS 10026: maximum consumers limit reached)"
     outcome = {"next": "crash"}

@@ -368,9 +368,16 @@ each. They run in parallel on as many workers as the team allows:
   switched off), one ended by a schedule's own startup timeout that is shorter
   than its type's (`schedule_startup_timed_out`), and an older release's record
   without a reason or with its free error text (never shown either) do not.
-  After a failure the controller waits 10 seconds before the next start of the
-  type, doubling with each failure in a row up to 10 minutes (fixed values; a
-  new setting would change the team transfer's settings section), then makes
+  After a failure the controller waits
+  `agent.worker_pools.start_failure_backoff_seconds` (10 seconds by default)
+  before the next start of the type, doubling with each failure in a row up to
+  `agent.worker_pools.start_failure_max_backoff_seconds` (600 seconds by
+  default; both capped at 3600 seconds by `START_FAILURE_MEMORY_SECONDS` in
+  `runtime_settings/worker_pools.py`, with the controller's `start_history`
+  lookback widening automatically to at least
+  `2 * start_failure_max_backoff_seconds + max(HUNG_START_MARGIN, lease_seconds)`
+  so consecutive failures at high backoff still open and sustain
+  `start_failed` incidents), then makes
   exactly one start and none while it is still starting. A start the launcher
   stopped, or cannot check, that has stayed unknown for over five minutes (or
   the start lease, when longer) is hung: it no longer holds the next start,
@@ -4405,12 +4412,14 @@ Limits:
 
 ### Model provider keys
 
-Model keys belong to an endpoint *address* (scheme, host and port,
-`model_providers/endpoints.py`), never to a provider name: well-known
-providers have one fixed address each, and the OpenAI-compatible endpoint
-(`llm.litellm_api_base`, which can be switched) and an OpenAI-compatible
-embedding service have their configured one. A key entered for one address
-is never sent to another.
+Model keys belong to an endpoint *address* (scheme, host and port, normalized
+and validated with `EndpointKind`, `checked_endpoint_url`, and
+`endpoint_address` in `custom_messages/endpoints.py`), never to a provider
+name: `model_providers/endpoints.py` imports those primitives downward and owns
+well-known provider tables and `ModelEndpoint`. Well-known providers have one
+fixed address each, and the OpenAI-compatible endpoint (`llm.litellm_api_base`,
+which can be switched) and an OpenAI-compatible embedding service have their
+configured one. A key entered for one address is never sent to another.
 
 - **Model metadata at startup.** `custom_agents/litellm_runtime.py` selects the
   catalog bundled with LiteLLM before importing it. `strands_main` warms it on
@@ -4855,12 +4864,27 @@ version through a transfer file (`team_transfer`, `assistant_cli team export |
 inspect | review | import | import-credentials | finish-import |
 export-requested`; guide: `user_docs_source/team-transfer.md`).
 
+- **Zero-host codec leaf and decoupled boundaries.** Wire format, ZIP container
+  limits, Argon2id/BLAKE2b/SecretBox crypto, atomic private JSON writes,
+  section summary catalog, version-upgrade dispatch, `/upgrade` export-request
+  contracts, and the unfinished-import startup guard live in the
+  zero-runtime-host leaf package `transfer_codec` (`transfer_codec.format`,
+  `transfer_codec.container`, `transfer_codec.crypto`, `transfer_codec.errors`,
+  `transfer_codec.private_files`, `transfer_codec.section_catalog`,
+  `transfer_codec.versioning`, `transfer_codec.export_requests`,
+  `transfer_codec.runtime_guard`). Neither `secure_tool_broker` nor
+  `assistant_gateway` imports `team_transfer`. The credential broker owns its
+  own `broker_credentials` record upgrade table
+  (`secure_tool_broker.credential_transfer_api.BROKER_CREDENTIALS_UPGRADES`),
+  while `team_transfer.broker_credentials.BrokerCredentialsSection` reads its
+  schema version and readability check downward from the broker.
+
 - **Owners export from chat.** `/upgrade` (owners only,
   `access_control.people.team_export_refusal`) opens the broker's export page
   (`secure_tool_broker.team_export_page`); the gateway never sees the
   passphrase. The page keeps the passphrase in broker memory and writes a
   request without any secret under `InstanceLayout.team_export_requests_dir`
-  (`team_transfer.export_requests`). The supervisor
+  (`transfer_codec.export_requests`). The supervisor
   (`docker/launch_headless.py`, `TeamExportRunner`) takes it and starts
   `team export-requested` with its full environment, because only the
   supervisor holds the broker root (for the `operator` token) and every
@@ -4899,10 +4923,14 @@ export-requested`; guide: `user_docs_source/team-transfer.md`).
 
 - **Two pages, one review.** The operator's loopback page (`team review`,
   `team_transfer.review_web`) and onboarding's **Import a team export**
-  (`assistant_gateway.onboarding_web.team_import`, for an export copied into
+  (`team_transfer.onboarding_import`, mounted into
+  `assistant_gateway.onboarding_web.server` through the
+  `assistant_gateway.onboarding_web.extensions` port by
+  `assistant_cli._onboard_web`, for an export copied into
   `InstanceLayout.import_dir`) both run `team_transfer.review_session`: the
   same selection, edits, schedule confirmation, validated digest and import,
-  with readable record names from `team_transfer.titles`. Each page decides who
+  with readable record names from `team_transfer.titles` and section titles
+  from `transfer_codec.section_catalog`. Each page decides who
   may call it: the loopback page by host and printed token, onboarding by the
   export's passphrase, which gives one browser tab a token sent only as a
   header. Onboarding also asks where secrets come from
@@ -4938,28 +4966,38 @@ export-requested`; guide: `user_docs_source/team-transfer.md`).
   (`data/schemas/team-transfer/v1`, a test fails when they drift). The manifest
   identifies persisted payload models and their owning sections. Frozen
   fingerprints in `data/schemas/team-transfer/section-contracts.json` detect
-  payload changes even after schema regeneration: append a new version and
-  converter rather than replacing an existing fingerprint. When `main` and the
-  development branch (such as `release/0.10`) both change one section, the
-  number `main` gave it keeps `main`'s meaning, because `main` ships first:
+  payload changes for rigid sections even after schema regeneration: append a
+  new version and converter rather than replacing an existing fingerprint. The
+  `settings` section carries only changed leaf paths onto the destination's
+  defaults and uses an append-only path ledger in
+  `data/schemas/team-transfer/settings-contracts.json`
+  (`team_transfer.settings_contract`), keyed by `settings/<version>`: adding
+  an optional setting with a default (recorded with
+  `scripts/export_team_transfer_schemas.py --record-settings-additions`) never
+  forces a global `settings` integer version bump or branch collision, while
+  removing, renaming, making required, or changing the schema of any recorded
+  setting still fails contract checks until `SettingsSection.schema_version` is
+  bumped, a converter is added, and a new version entry is appended with
+  `--freeze-settings-baseline`. When `main` and a development branch (such as
+  `release/0.10`, which uses `settings/18`) merge, adopt the append-only ledger
+  on the development branch by recording its `settings/18` baseline in
+  `settings-contracts.json` and removing `settings` from its strict
+  `section_contract_digests`; until merged, `release/0.10` accepts `main`'s
+  `agent.max_wait_minutes_*` records at `settings/9` and refuses the new
+  `worker_pools` backoff records record by record without blocking the rest of
+  the import. When `main` and a development branch both change a rigid section,
+  the number `main` gave it keeps `main`'s meaning, because `main` ships first:
   each merge of `main` into the development branch keeps `main`'s fingerprint
   for that number (the development branch's own fingerprint for it is
   replaced), gives the development branch's section the next number above it,
   and reads `main`'s version through one conversion step. That merge also tests
   the development branch's own earlier shape of the number with a real import,
-  since its pre-release exports may still exist. One deliberate exception to
-  this rule applies on `main` (owner decision, 2026-11-26): `settings` stays
-  at version 9 and leaves `agent.max_wait_minutes_without_approval` and
-  `agent.max_wait_minutes_with_approval` out of export via
-  `team_transfer.settings.NOT_CARRIED_SETTINGS` and
-  `settings_payload_contract()` (emitting `event=team_transfer_setting_not_carried`
-  and an export report note when either was changed), rather than taking
-  `settings/10` and forcing `release/0.10` to renumber its `settings/10`–`16`
-  for two rarely changed limits; the `release/0.10` port carries them at its
-  next free settings version. A version
+  since its pre-release exports may still exist. A version
   imports its own section versions and the ones the previous release exported,
   through one conversion step per section that changed since
-  (`team_transfer.sections.SECTION_UPGRADES`). This is the one deliberate
+  (`team_transfer.sections.SECTION_UPGRADES`, with `broker_credentials` steps
+  owned locally in
+  `secure_tool_broker.credential_transfer_api.BROKER_CREDENTIALS_UPGRADES`). This is the one deliberate
   compatibility layer. Steps are pruned by release: when a release ships, the
   steps from older releases' versions are deleted, and files from those
   releases are refused before anything is written. Refusal messages explain

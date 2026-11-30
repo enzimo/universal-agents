@@ -2,7 +2,7 @@
 
 import yaml
 
-from team_transfer.errors import TransferError
+from transfer_codec.errors import TransferError
 
 
 class _UniqueLoader(yaml.SafeLoader):

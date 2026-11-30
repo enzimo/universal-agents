@@ -33,7 +33,7 @@ from secure_tool_broker import team_export_page
 from secure_tool_broker.auth_flows import BrokerAuthSession
 from secure_tool_broker.defaults import TEAM_EXPORT_PASSPHRASE_ROUTE, TEAM_EXPORT_RESULT_ROUTE
 from secure_tool_broker.service import SecureToolBrokerService
-from team_transfer.export_requests import (
+from transfer_codec.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
     take_export_request,
@@ -362,11 +362,17 @@ async def test_the_page_says_exactly_what_the_passphrase_protects(broker: TestCl
 async def test_the_file_holds_list_follows_the_sections_the_export_writes(
     broker: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import team_transfer.registry as registry
-    from team_transfer.broker_credentials import BrokerCredentialsSection
-    from team_transfer.people import PeopleSection
+    from transfer_codec import section_catalog
+    from transfer_codec.section_catalog import SectionSummary
 
-    monkeypatch.setattr(registry, "TRANSFER_SECTIONS", (PeopleSection(), BrokerCredentialsSection()))
+    monkeypatch.setattr(
+        section_catalog,
+        "TRANSFER_SECTION_CATALOG",
+        (
+            SectionSummary("people", "People"),
+            SectionSummary("broker_credentials", "Stored sign-ins and keys", encrypted=True),
+        ),
+    )
 
     page = await (await broker.get(await _page_path(broker))).text()
 
@@ -516,7 +522,7 @@ async def test_an_overlong_passphrase_is_refused_at_the_form(broker: TestClient,
 def test_a_passphrase_reply_that_fails_validation_never_repeats_the_passphrase() -> None:
     from pydantic import ValidationError
 
-    from team_transfer.export_requests import TeamExportPassphraseV1
+    from transfer_codec.export_requests import TeamExportPassphraseV1
 
     with pytest.raises(ValidationError) as raised:
         TeamExportPassphraseV1(passphrase=LONG_PASSPHRASE, collection_token="t" * 32)
@@ -589,3 +595,38 @@ def test_a_success_whose_size_and_parts_were_unreadable_shows_neither() -> None:
     assert "could not be read afterwards" in panel
     assert "0 bytes" not in panel and "It holds" not in panel
     assert "Next steps" in panel
+
+
+@pytest.mark.asyncio
+async def test_write_export_request_oserror_discards_passphrase_from_broker_ram(
+    broker: TestClient, launched_team: InstanceLayout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4: an OSError while writing the request must remove and zero the queued passphrase."""
+    captured: list[tuple[str, team_export_page._WaitingExport]] = []
+    original_add = team_export_page._EXPORTS.add
+
+    def spy_add(export_id: str, waiting: team_export_page._WaitingExport) -> None:
+        captured.append((export_id, waiting))
+        original_add(export_id, waiting)
+
+    def fail_write(_folder: object, _request: object) -> object:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(team_export_page._EXPORTS, "add", spy_add)
+    monkeypatch.setattr(team_export_page, "write_export_request", fail_write)
+
+    page = await _page_path(broker)
+    response = await broker.post(
+        page,
+        data={"action": "export", "passphrase": PASSPHRASE, "passphrase_again": PASSPHRASE},
+    )
+    body = await response.text()
+
+    assert response.status == 200
+    assert "its request could not be saved" in body
+    assert len(captured) == 1
+    export_id, waiting = captured[0]
+    assert waiting.passphrase == ""
+    assert export_id not in team_export_page._EXPORTS._by_id
+    status = await (await broker.get(f"{page}/status")).json()
+    assert status["status"] == "created"

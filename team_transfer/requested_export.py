@@ -1,7 +1,7 @@
 """The export process an owner's ``/upgrade`` starts (``assistant_cli team export-requested``).
 
 The supervisor starts this process for one export request
-(``team_transfer.export_requests``), with its full environment, because the
+(``transfer_codec.export_requests``), with its full environment, because the
 export carries every operator secret and needs the broker's operator token.
 It runs the same engine as ``team export``:
 
@@ -17,7 +17,7 @@ It runs the same engine as ``team export``:
 What the passphrase protects: the archive's stored sign-ins and keys and its
 operator secrets are encrypted with it, and the whole archive is signed with
 it. The other records are readable by anyone holding the file
-(``team_transfer.export_requests``), so the file must stay private.
+(``transfer_codec.export_requests``), so the file must stay private.
 
 Any failure after the request was taken is reported the same way, so the page
 and the chat always say how the export ended: expected failures with their
@@ -66,12 +66,11 @@ from team_transfer.broker_credentials import (
     call_broker,
     supervisor_broker_endpoint,
 )
-from team_transfer.container import PARTIAL_SUFFIX, TransferFileError
-from team_transfer.crypto import TransferKeyError
-from team_transfer.errors import TransferError
-from team_transfer.export_requests import (
+from transfer_codec.container import PARTIAL_SUFFIX, TransferFileError
+from transfer_codec.crypto import TransferKeyError
+from transfer_codec.errors import TransferError
+from transfer_codec.export_requests import (
     EXPORT_FILE_SUFFIX,
-    NOTE_MAX_CHARS,
     TeamExportPassphraseRequestV1,
     TeamExportPassphraseV1,
     TeamExportProcessEndedV1,
@@ -240,7 +239,7 @@ def _published(
 ) -> TeamExportResultV1:
     """The success result for a published archive; nothing after publishing undoes it (module docstring)."""
 
-    notes = list(report.notes)
+    note = ""
     try:
         _give_to_data_folder_owner((exports_dir, report.path), source.layout.root)
     except Exception as exc:  # OSError mostly; a stop signal now must not hide a written file either
@@ -251,7 +250,7 @@ def _published(
             report.path.name,
             type(exc).__name__,
         )
-        notes.append(OWNER_NOT_SET_NOTE)
+        note = OWNER_NOT_SET_NOTE
     return TeamExportResultV1(
         export_id=export_id,
         team_id=source.team_id,
@@ -261,15 +260,8 @@ def _published(
         file_name=report.path.name,
         size_bytes=_file_size(report.path, export_id),
         sections=export_sections(report.manifest),
-        note=result_note(notes),
+        note=note,
     )
-
-
-def result_note(notes: list[str]) -> str:
-    """The notes in one line within the result's limit; a cut one ends with an ellipsis (the CLI prints them whole)."""
-
-    text = " ".join(notes)
-    return text if len(text) <= NOTE_MAX_CHARS else text[: NOTE_MAX_CHARS - 1] + "\u2026"
 
 
 def _file_size(path: Path, export_id: str) -> int:
@@ -388,7 +380,7 @@ def report_export_process_ended(
 def remove_leftover_partials(exports_dir: Path, pid: int) -> tuple[str, ...]:
     """Remove the half-written archives process ``pid`` left in ``exports/``; their names.
 
-    Only that process's own temporary files (``team_transfer.container.partial_path``):
+    Only that process's own temporary files (``transfer_codec.container.partial_path``):
     another export's work and finished archives stay.
     """
 

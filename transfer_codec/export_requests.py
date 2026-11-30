@@ -58,14 +58,15 @@ from typing import Callable, Final, Literal, Mapping
 from pydantic import ConfigDict, Field, ValidationError
 
 from size_presentation import size_words
-from team_transfer.format import (
+from transfer_codec.format import (
     TransferManifestV1,
     TransferModel,
+    encrypted_member,
     section_files_prefix,
     section_member,
 )
-from team_transfer.private_files import write_private_json
-from team_transfer.sections import encrypted_member
+from transfer_codec.private_files import write_private_json
+from transfer_codec.section_catalog import section_title
 
 logger = logging.getLogger(__name__)
 
@@ -115,8 +116,6 @@ _REQUEST_SUFFIX = ".json"
 _REQUEST_MAX_BYTES = 64 * 1024
 _FILE_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9_-]+")
 _ERROR_MAX_CHARS = 2000
-# A result's note (a warning beside a success) fits in this many characters.
-NOTE_MAX_CHARS = _ERROR_MAX_CHARS
 # Collection tokens are URL-safe base64 (secrets.token_urlsafe): ASCII only,
 # so comparing them can never fail on the characters themselves.
 _TOKEN_PATTERN = r"^[A-Za-z0-9_-]{0,128}$"
@@ -232,7 +231,7 @@ class TeamExportResultV1(TransferModel):
     size_bytes: int = Field(default=0, ge=0)
     sections: tuple[TeamExportSectionV1, ...] = ()
     error: str = Field(default="", max_length=_ERROR_MAX_CHARS)
-    note: str = Field(default="", max_length=NOTE_MAX_CHARS)
+    note: str = Field(default="", max_length=_ERROR_MAX_CHARS)
 
 
 class TeamExportProcessEndedV1(TransferModel):
@@ -262,8 +261,6 @@ def export_file_name(instance_name: str, when: datetime) -> str:
 
 def section_lines(result: TeamExportResultV1) -> tuple[str, ...]:
     """One readable line per part: ``People: 3 records, 4 KB (encrypted)``."""
-
-    from team_transfer.titles import section_title
 
     lines = []
     for section in result.sections:
@@ -404,15 +401,15 @@ __all__ = [
     "EXPORT_PAGE_FAILED",
     "EXPORT_PAGE_FINAL_STATUSES",
     "EXPORT_PAGE_RESTARTED",
-    "EXPORT_PASSPHRASE_MAX_CHARS",
     "EXPORT_PAGE_SUCCESS",
+    "EXPORT_PASSPHRASE_MAX_CHARS",
     "EXPORT_REQUESTS_BY_SUPERVISOR",
     "EXPORT_REQUESTS_ENV",
     "NEXT_STEPS",
     "PROCESS_ENDED_MESSAGE",
     "PROCESS_ENDED_UNCOLLECTED_MESSAGE",
-    "RepeatedProblemLog",
     "RESULT_UNCONFIRMED",
+    "RepeatedProblemLog",
     "TEAM_EXPORT_PAGE_METHOD",
     "TEAM_EXPORT_PAGE_PROVIDER",
     "TeamExportPassphraseRequestV1",

@@ -3,7 +3,7 @@
 An owner types ``/upgrade``; the gateway opens the secure broker's export page
 (``secure_tool_broker.team_export_page``) for them. The passphrase goes from
 that page to the broker only; the supervisor's export process writes the
-archive (``team_transfer.export_requests``). The gateway watches the page with
+archive (``transfer_codec.export_requests``). The gateway watches the page with
 the shared broker watcher and posts one message in the chat where
 ``/upgrade`` ran (``link_results.GatewayLinkResults.watch_team_export``): the
 file's name and size, what it holds and the next steps, or why nothing was
@@ -34,7 +34,7 @@ from assistant_gateway.application.broker_session_watch import (
 )
 from secure_tools.chat_commands import UPGRADE_COMMAND
 from size_presentation import size_words
-from team_transfer.export_requests import (
+from transfer_codec.export_requests import (
     EXPORT_PAGE_CLOSED,
     EXPORT_PAGE_FAILED,
     EXPORT_PAGE_FINAL_STATUSES,

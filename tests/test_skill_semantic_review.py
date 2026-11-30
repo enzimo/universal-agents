@@ -40,7 +40,8 @@ from custom_agents.skill_repository import build_skill_tree_manifest
 from custom_agents.turn_registry import end_turn, start_turn
 from custom_messages.contracts.model_keys_v1 import KeySource
 from custom_tools.runtime_context import current_task_work, task_work
-from model_providers.endpoints import EndpointKind, ModelEndpoint
+from custom_messages.endpoints import EndpointKind
+from model_providers.endpoints import ModelEndpoint
 from runtime_settings.skill_assessment import SkillSemanticReviewSettings
 from tests.change_approval_support import TASK_ID, agreement, use_signed_contexts
 from tests.task_work_support import run_tool_in_turn, turn_agent, with_turn_bookkeeping

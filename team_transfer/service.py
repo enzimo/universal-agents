@@ -22,27 +22,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
-from team_transfer.container import TransferFileError, TransferReader, TransferWriter
-from team_transfer.errors import TransferError
-from team_transfer.crypto import (
+from transfer_codec.container import TransferReader, TransferWriter
+from transfer_codec.crypto import (
     TransferKeys,
     check_passphrase,
     derive_keys,
     new_key_derivation,
 )
-from team_transfer.format import (
+from transfer_codec.errors import TransferError
+from transfer_codec.format import (
     ExporterV1,
     KeyDerivationV1,
     SectionDocumentV1,
     SectionEntryV1,
     TransferManifestV1,
+    encrypted_member,
 )
-from team_transfer.private_files import write_private_json
-from team_transfer.runtime_guard import import_writer, require_finished_import
+from transfer_codec.private_files import write_private_json
+from transfer_codec.runtime_guard import import_writer, require_finished_import
 from team_transfer.sections import (
     DestinationChoices,
     ExportSource,
-    encrypted_member,
     ImportContext,
     PlannedRecord,
     RecordOutcome,
@@ -88,8 +88,6 @@ def _section_versions(sections: Sequence[TransferSection]) -> dict[str, int]:
 class ExportReport:
     path: Path
     manifest: TransferManifestV1
-    # What the operator must know about the export (``SectionExport.notes``).
-    notes: tuple[str, ...] = ()
 
 
 def export_source(config_path: str | Path) -> ExportSource:
@@ -158,9 +156,8 @@ def export_team(
     derivation = key_derivation or new_key_derivation()
     keys = derive_keys(passphrase, derivation)
     writer = TransferWriter.create(out_path)
-    notes: list[str] = []
     try:
-        entries = [_export_section(section, source, writer, keys, notes) for section in chosen]
+        entries = [_export_section(section, source, writer, keys) for section in chosen]
         manifest = TransferManifestV1(
             application_version=application_version(),
             exported_at_utc=utc_now_iso(),
@@ -174,7 +171,7 @@ def export_team(
     except BaseException:
         writer.discard()
         raise
-    return ExportReport(writer.destination, signed, tuple(notes))
+    return ExportReport(writer.destination, signed)
 
 
 def _export_section(
@@ -182,10 +179,8 @@ def _export_section(
     source: ExportSource,
     writer: TransferWriter,
     keys: TransferKeys,
-    notes: list[str],
 ) -> SectionEntryV1:
     exported = section.export(source, SectionFiles(section.name, writer, keys))
-    notes.extend(exported.notes)
     if section.encrypted:
         if exported.ciphertext is None:
             raise TransferError(
@@ -333,12 +328,17 @@ def _check_later_section(section, reader):
 
     from team_transfer.sections import readable_version_problem
 
-    problem = readable_version_problem(
-        section.name,
-        reader.manifest.section(section.name).schema_version,
-        section.schema_version,
-        exported_by=reader.manifest.application_version,
-    )
+    stored = reader.manifest.section(section.name).schema_version
+    check = getattr(section, "version_problem", None)
+    if callable(check):
+        problem = check(stored, exported_by=reader.manifest.application_version)
+    else:
+        problem = readable_version_problem(
+            section.name,
+            stored,
+            section.schema_version,
+            exported_by=reader.manifest.application_version,
+        )
     if problem:
         raise TransferError(problem)
 
@@ -578,15 +578,12 @@ __all__ = [
     "DestinationChoices",
     "ExportReport",
     "ImportPlan",
-    "TransferError",
-    "TransferFileError",
+    "active_owner_problem",
     "application_version",
     "export_source",
     "export_team",
     "import_team",
     "plan_import",
-    "active_owner_problem",
     "require_active_owner",
-    "require_finished_import",
     "require_fresh_target",
 ]

@@ -63,8 +63,8 @@ from pydantic import BaseModel, Field, JsonValue
 
 from custom_messages.contracts.access_v2 import MODEL_KEYS_SHARING_SUBJECT, LinkPurpose
 from secure_tools.chat_commands import ACCOUNTS_SHARE, accounts_command
-from team_transfer.format import TransferModel
-from team_transfer.errors import TransferError
+from transfer_codec.format import TransferModel
+from transfer_codec.errors import TransferError
 from team_transfer.sections import (
     SECTION_UPGRADES,
     ExportSource,

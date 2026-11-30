@@ -5,9 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from team_transfer.container import TransferReader
+from transfer_codec.container import TransferReader
 from team_transfer.control import ControlSection, ControlUnitV1
-from team_transfer.crypto import new_key_derivation
+from transfer_codec.crypto import new_key_derivation
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import export_source, export_team, import_team
 from team_transfer.settings import SettingsSection
@@ -169,7 +169,7 @@ def test_an_edited_control_file_is_refused_before_anything_is_written(tmp_path: 
 
     import pytest
 
-    from team_transfer.container import TransferFileError
+    from transfer_codec.container import TransferFileError
 
     path, _config = _old_instance(tmp_path)
     out = _export(tmp_path, path)

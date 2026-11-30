@@ -13,14 +13,16 @@ from aiohttp.test_utils import TestClient, TestServer
 from access_control import safe_open
 from assistant_gateway.onboarding_web.server import OnboardingWebService, OnboardingWebSettings
 from runtime_settings.instance_layout import InstanceLayout
-from team_transfer.container import TransferReader
+from transfer_codec.container import TransferReader
+from team_transfer.onboarding_import import create_team_import_extension
 from team_transfer.review import prepare_review, text_digest
 from tests.test_team_transfer_review import PASSPHRASE, backup as backup
 
 
 def _onboarding(root: Path) -> OnboardingWebService:
     return OnboardingWebService(
-        OnboardingWebSettings(host="127.0.0.1", port=18090, instance_root=str(root))
+        OnboardingWebSettings(host="127.0.0.1", port=18090, instance_root=str(root)),
+        extensions=(create_team_import_extension,),
     )
 
 

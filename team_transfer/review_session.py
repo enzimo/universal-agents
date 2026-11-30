@@ -2,7 +2,7 @@
 
 Two pages serve the same review: the operator's loopback page
 (``team_transfer.review_web``, ``assistant_cli team review``) and onboarding's
-Import (``assistant_gateway.onboarding_web.team_import``). Each page checks
+Import (``team_transfer.onboarding_import``). Each page checks
 who may call it; this class holds what they share, so both apply the same
 rules:
 
@@ -30,12 +30,13 @@ from typing import Any, Callable
 from pydantic import Field
 
 from access_control import safe_open
-from team_transfer.errors import TransferError
-from team_transfer.format import TransferModel
+from transfer_codec.errors import TransferError
+from transfer_codec.format import TransferModel
+from transfer_codec.section_catalog import section_title
 from team_transfer.review import ReviewFiles, ReviewRecordV1, text_digest
 from team_transfer.sections import DestinationChoices, PlannedRecord, RecordOutcome
 from team_transfer.service import default_sections, import_team, plan_import
-from team_transfer.titles import record_title, section_title
+from team_transfer.titles import record_title
 
 CREDENTIAL_SECTION = "broker_credentials"
 # Prepares or stores selected credentials; returns one

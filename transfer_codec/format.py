@@ -1,6 +1,6 @@
 """The transfer file's manifest and the shapes every section shares.
 
-A transfer file is a ZIP archive (written by ``team_transfer.container``):
+A transfer file is a ZIP archive (written by ``transfer_codec.container``):
 
 - ``manifest.json``: this module's ``TransferManifestV1``;
 - ``sections/<name>.json``: one ``SectionDocumentV1`` per section;
@@ -40,6 +40,10 @@ def section_files_prefix(name: str) -> str:
     return f"{FILES_DIR}/{name}/"
 
 
+def encrypted_member(section: str) -> str:
+    return f"{CREDENTIALS_DIR}/{section}.enc"
+
+
 class TransferModel(BaseModel):
     """Strict and immutable: an unknown field is a format change, never ignored."""
 
@@ -47,7 +51,7 @@ class TransferModel(BaseModel):
 
 
 class KeyDerivationV1(TransferModel):
-    """How the transfer passphrase becomes keys (``team_transfer.crypto``)."""
+    """How the transfer passphrase becomes keys (``transfer_codec.crypto``)."""
 
     algorithm: Literal["argon2id"] = "argon2id"
     salt_b64: str = Field(min_length=1, max_length=64)
@@ -129,7 +133,7 @@ class SectionDocumentV1(TransferModel):
 
     ``records`` stays a plain list here; each section validates it with its
     own export models after any one-version-back conversion
-    (``team_transfer.sections``).
+    (``transfer_codec.versioning``).
     """
 
     section: str = Field(pattern=SECTION_NAME_PATTERN)
@@ -157,6 +161,7 @@ __all__ = [
     "TRANSFER_FORMAT_VERSION",
     "TransferManifestV1",
     "TransferModel",
+    "encrypted_member",
     "section_files_prefix",
     "section_member",
     "valid_section_name",

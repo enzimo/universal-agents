@@ -19,7 +19,7 @@
     },
     "KeyDerivationV1": {
       "additionalProperties": false,
-      "description": "How the transfer passphrase becomes keys (``team_transfer.crypto``).",
+      "description": "How the transfer passphrase becomes keys (``transfer_codec.crypto``).",
       "properties": {
         "algorithm": {
           "const": "argon2id",

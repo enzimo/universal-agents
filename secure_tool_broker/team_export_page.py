@@ -3,7 +3,7 @@
 The gateway opens this page for an owner
 (``assistant_gateway.application.team_exports``) and watches it. The owner
 types a passphrase twice. This page keeps it in the broker's memory only and
-leaves an export request for the supervisor (``team_transfer.export_requests``;
+leaves an export request for the supervisor (``transfer_codec.export_requests``;
 the request holds no secret). The supervisor's export process collects the
 passphrase once through ``TEAM_EXPORT_PASSPHRASE_ROUTE`` (operator caller
 only, ``secure_tool_broker.defaults``) with a token for that collection,
@@ -76,7 +76,8 @@ from secure_tool_broker.model_key_page import NOT_ACTIVE_MESSAGE, current_person
 from secure_tool_broker.sign_in_pages import SESSION_RESTORED_AFTER_RESTART
 from secure_tools.chat_commands import UPGRADE_COMMAND
 from size_presentation import size_words
-from team_transfer.export_requests import (
+from transfer_codec.crypto import TransferKeyError, check_passphrase
+from transfer_codec.export_requests import (
     EXPORT_PAGE_CLOSED,
     EXPORT_PAGE_CREATED,
     EXPORT_PAGE_EXPORTING,
@@ -100,7 +101,7 @@ from team_transfer.export_requests import (
     supervisor_runs_exports,
     write_export_request,
 )
-from team_transfer.titles import section_title
+from transfer_codec import section_catalog
 
 LOGGER = logging.getLogger(__name__)
 
@@ -200,6 +201,7 @@ class _Exports:
             if waiting.collected:
                 raise web.HTTPConflict(text="This export's passphrase was already collected.")
             if waiting.overdue(now):
+                waiting.passphrase = ""
                 del self._by_id[request.export_id]
                 unusable = False
             else:
@@ -208,6 +210,7 @@ class _Exports:
                         passphrase=waiting.passphrase, collection_token=secrets.token_urlsafe(24)
                     )
                 except ValidationError:
+                    waiting.passphrase = ""
                     del self._by_id[request.export_id]
                     unusable = True
                 else:
@@ -239,6 +242,7 @@ class _Exports:
                     raise web.HTTPConflict(text="This result is not from the process that collected the passphrase.")
             elif result.ok or result.collection_token:
                 raise web.HTTPConflict(text="Nothing collected this export's passphrase, so it cannot have finished.")
+            waiting.passphrase = ""
             del self._by_id[result.export_id]
         waiting.session.state[_RESULT] = result.model_dump(mode="json", exclude={"collection_token"})
         waiting.session.state[_STATUS] = STATUS_SUCCESS if result.ok else STATUS_FAILED
@@ -259,6 +263,7 @@ class _Exports:
                 mismatch = True
             else:
                 mismatch = False
+                waiting.passphrase = ""
                 del self._by_id[report.export_id]
         if mismatch:
             LOGGER.warning(
@@ -298,13 +303,20 @@ class _Exports:
             waiting = self._by_id.get(export_id)
             if waiting is None or not waiting.overdue(now):
                 return
+            waiting.passphrase = ""
             del self._by_id[export_id]
         _say_not_started(export_id, waiting)
 
-    def discard(self, session: Any) -> None:
-        export_id = str(session.state.get(_EXPORT_ID) or "")
+    def discard_id(self, export_id: str) -> None:
+        if not export_id:
+            return
         with self._lock:
-            self._by_id.pop(export_id, None)
+            waiting = self._by_id.pop(export_id, None)
+            if waiting is not None:
+                waiting.passphrase = ""
+
+    def discard(self, session: Any) -> None:
+        self.discard_id(str(session.state.get(_EXPORT_ID) or ""))
 
 
 def _say_unusable(export_id: str, waiting: _WaitingExport) -> None:
@@ -414,13 +426,16 @@ class TeamExportFlow:
         try:
             write_export_request(requests_dir, request)
         except OSError as exc:
-            _EXPORTS.discard(session)
+            _EXPORTS.discard_id(request.export_id)
             logger.error(
                 "The export request could not be written. event=team_export_request_write_failed error=%s",
                 type(exc).__name__,
             )
             session.state[_FORM_ERROR] = "The export did not start: its request could not be saved. Try again."
             return
+        except BaseException:
+            _EXPORTS.discard_id(request.export_id)
+            raise
         session.state[_EXPORT_ID] = request.export_id
         session.state[_STATUS] = STATUS_EXPORTING
 
@@ -472,8 +487,6 @@ def _stop_if_restored(session: Any) -> None:
 
 def _submission_problem(session: Any, form: Mapping[str, Any]) -> str:
     """Why this submission cannot start an export, or "" when it can."""
-
-    from team_transfer.crypto import TransferKeyError, check_passphrase
 
     person = current_person(str(session.owner_canonical_user_id or ""))
     if person is not None and not person.active:
@@ -557,13 +570,11 @@ def _close_form() -> str:
 
 
 def _section_items() -> str:
-    """What the file holds, from the sections the export writes (``team_transfer.registry``)."""
-
-    from team_transfer.registry import TRANSFER_SECTIONS
+    """What the file holds, from the static section catalog (``transfer_codec.section_catalog``)."""
 
     return "".join(
-        f"<li>{_e(section_title(section.name))}{' (encrypted)' if section.encrypted else ''}</li>"
-        for section in TRANSFER_SECTIONS
+        f"<li>{_e(section.title)}{' (encrypted)' if section.encrypted else ''}</li>"
+        for section in section_catalog.TRANSFER_SECTION_CATALOG
     )
 
 

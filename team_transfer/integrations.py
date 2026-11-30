@@ -35,7 +35,7 @@ from typing import Any, ClassVar, Optional
 
 from pydantic import BaseModel, Field, JsonValue
 
-from team_transfer.format import TransferModel
+from transfer_codec.format import TransferModel
 from team_transfer.sections import (
     ExportSource,
     ImportContext,

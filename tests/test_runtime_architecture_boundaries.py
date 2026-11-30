@@ -310,6 +310,7 @@ forbidden_prefixes = (
     "custom_agents",
     "custom_tools",
     "strands",
+    "team_transfer",
 )
 loaded = sorted(
     name
@@ -360,8 +361,10 @@ def test_cross_process_message_kernel_does_not_import_runtime_hosts() -> None:
         "custom_agents",
         "custom_tools",
         "custom_transport",
+        "model_providers",
         "secure_tool_broker",
         "storage",
+        "team_transfer",
     )
     violations: list[tuple[str, str]] = []
     for path in (REPO_ROOT / "custom_messages").rglob("*.py"):
@@ -400,7 +403,7 @@ def test_standalone_capability_canaries_load_catalog_composition_root() -> None:
 
 
 def test_broker_does_not_import_agent_gateway_or_strands_runtimes() -> None:
-    forbidden_prefixes = ("assistant_gateway", "custom_agents", "strands")
+    forbidden_prefixes = ("assistant_gateway", "custom_agents", "strands", "team_transfer")
     violations: list[tuple[str, str]] = []
     for path in (REPO_ROOT / "secure_tool_broker").rglob("*.py"):
         for imported in _imports(path):
@@ -408,6 +411,153 @@ def test_broker_does_not_import_agent_gateway_or_strands_runtimes() -> None:
             if imported.startswith(forbidden_prefixes):
                 violations.append((relative_path, imported))
 
+    assert violations == []
+
+
+def test_assistant_gateway_does_not_import_team_transfer() -> None:
+    violations: list[tuple[str, str]] = []
+    for path in (REPO_ROOT / "assistant_gateway").rglob("*.py"):
+        for imported in _imports(path):
+            if imported == "team_transfer" or imported.startswith("team_transfer."):
+                violations.append((str(path.relative_to(REPO_ROOT)), imported))
+
+    assert violations == []
+
+
+def test_transfer_codec_is_a_zero_runtime_host_leaf_package() -> None:
+    forbidden_prefixes = (
+        "access_catalog",
+        "access_control",
+        "assistant_gateway",
+        "custom_agents",
+        "custom_messages",
+        "custom_tools",
+        "custom_transport",
+        "mcp_control",
+        "model_providers",
+        "runtime_hosting",
+        "runtime_settings",
+        "secure_tool_broker",
+        "storage",
+        "strands",
+        "team_transfer",
+    )
+    violations: list[tuple[str, str]] = []
+    for path in (REPO_ROOT / "transfer_codec").rglob("*.py"):
+        for imported in _imports(path):
+            if imported.startswith(forbidden_prefixes):
+                violations.append((str(path.relative_to(REPO_ROOT)), imported))
+
+    assert violations == []
+
+
+def test_transfer_section_catalog_matches_registry() -> None:
+    from team_transfer.registry import TRANSFER_SECTIONS
+    from transfer_codec.section_catalog import TRANSFER_SECTION_CATALOG
+
+    assert [(entry.name, entry.encrypted) for entry in TRANSFER_SECTION_CATALOG] == [
+        (section.name, section.encrypted) for section in TRANSFER_SECTIONS
+    ]
+
+
+def test_phase1_moved_transfer_modules_stay_deleted() -> None:
+    moved = (
+        "team_transfer/container.py",
+        "team_transfer/crypto.py",
+        "team_transfer/errors.py",
+        "team_transfer/export_requests.py",
+        "team_transfer/format.py",
+        "team_transfer/private_files.py",
+        "team_transfer/runtime_guard.py",
+        "assistant_gateway/onboarding_web/team_import.py",
+    )
+    assert [path for path in moved if (REPO_ROOT / path).exists()] == []
+
+
+def test_team_transfer_does_not_reexport_transfer_codec_symbols() -> None:
+    """No team_transfer module's __all__ may re-export names imported from transfer_codec."""
+
+    violations: list[tuple[str, str]] = []
+    for path in sorted((REPO_ROOT / "team_transfer").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        imported_from_codec: set[str] = set()
+        exported: set[str] = set()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module
+                and (node.module == "transfer_codec" or node.module.startswith("transfer_codec."))
+            ):
+                for alias in node.names:
+                    imported_from_codec.add(alias.asname or alias.name)
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            if not any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets):
+                continue
+            if isinstance(node.value, (ast.List, ast.Tuple)):
+                for element in node.value.elts:
+                    if isinstance(element, ast.Constant) and isinstance(element.value, str):
+                        exported.add(element.value)
+        for name in sorted(exported & imported_from_codec):
+            violations.append((path.relative_to(REPO_ROOT).as_posix(), name))
+
+    assert violations == []
+
+
+def test_custom_messages_runtime_import_does_not_load_model_providers_or_team_transfer() -> None:
+    probe = """
+import importlib
+import pkgutil
+import sys
+import custom_messages
+
+for info in pkgutil.walk_packages(custom_messages.__path__, custom_messages.__name__ + "."):
+    importlib.import_module(info.name)
+
+forbidden_prefixes = (
+    "assistant_gateway",
+    "custom_agents",
+    "custom_tools",
+    "model_providers",
+    "strands",
+    "team_transfer",
+)
+loaded = sorted(
+    name
+    for name in sys.modules
+    if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden_prefixes)
+)
+if loaded:
+    raise SystemExit("custom_messages import loaded forbidden packages: " + ", ".join(loaded))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+
+
+def test_moved_endpoint_primitives_are_not_imported_from_model_providers() -> None:
+    moved = {
+        "EndpointKind",
+        "InvalidEndpointAddress",
+        "checked_endpoint_url",
+        "endpoint_address",
+    }
+    violations: list[tuple[str, str]] = []
+    for path in REPO_ROOT.rglob("*.py"):
+        if any(part in {".venv", "target", "node_modules", "deleteme"} for part in path.relative_to(REPO_ROOT).parts):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "model_providers.endpoints":
+                for alias in node.names:
+                    if alias.name in moved:
+                        violations.append((path.relative_to(REPO_ROOT).as_posix(), alias.name))
     assert violations == []
 
 

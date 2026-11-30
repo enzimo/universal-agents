@@ -41,7 +41,7 @@ from custom_agents.governance.authorized_operations import atomic_write_json
 from custom_messages.contracts.common_v1 import utc_now
 from id_generation import new_id
 from runtime_settings.instance_layout import InstanceLayout
-from team_transfer.export_requests import (
+from transfer_codec.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
     RepeatedProblemLog,
@@ -2001,7 +2001,7 @@ def refresh_external_skills_before_launch(
 class TeamExportRunner:
     """Runs the exports owners ask for with ``/upgrade``, one at a time.
 
-    The broker's export page leaves a request (``team_transfer.export_requests``,
+    The broker's export page leaves a request (``transfer_codec.export_requests``,
     no secret in it); on each pass of the supervisor's loop this takes the
     oldest one and starts ``assistant_cli team export-requested`` with the
     supervisor's full environment, because the export carries every operator
@@ -2763,9 +2763,10 @@ def main() -> int:
     startup_notice = ensure_instance_config_ready_for_headless_launch(config_path)
     # The saved file plus this deployment's details (for the Docker bundle, its
     # own NATS and PostgreSQL), applied in memory and never saved.
-    # A half-imported team must never run (team_transfer.service). Checked
+    # A half-imported team must never run (transfer_codec.runtime_guard). Checked
     # first, so the operator sees this cause rather than a missing folder.
-    from team_transfer.service import TransferError, require_finished_import
+    from transfer_codec.errors import TransferError
+    from transfer_codec.runtime_guard import require_finished_import
 
     try:
         config = GatewayInstanceConfig.load_for_process(config_path)

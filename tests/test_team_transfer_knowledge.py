@@ -11,8 +11,8 @@ from knowledge_base.service import DraftInput, KnowledgeService
 from knowledge_base.vocabulary import ContributionKind, PageStatus
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.knowledge_repository import create_knowledge_repository
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from transfer_codec.container import TransferReader
+from transfer_codec.crypto import new_key_derivation
 from team_transfer.knowledge import KnowledgeSection
 from team_transfer.people import PeopleSection
 from team_transfer.sections import RecordOutcome
@@ -173,7 +173,7 @@ def _select_knowledge(files, keys: set[str]) -> dict[str, Any]:
 
 @pytest.mark.parametrize("kind", [ContributionKind.NOTE, ContributionKind.EDIT, ContributionKind.ARCHIVE])
 def test_review_requires_a_contributions_page_and_can_import_it_later(tmp_path: Path, kind: ContributionKind) -> None:
-    from team_transfer.errors import TransferError
+    from transfer_codec.errors import TransferError
     from team_transfer.review import prepare_review
 
     config_path = _old_instance(tmp_path)
@@ -242,7 +242,7 @@ def test_later_link_selection_checks_the_destination_pages_current_text(
 ) -> None:
     """Selecting the pages again does not make the backup's text decide the links:
     the destination keeps its own page rows, so its text is what the links must match."""
-    from team_transfer.errors import TransferError
+    from transfer_codec.errors import TransferError
     from team_transfer.review import prepare_review
 
     config_path = _old_instance(tmp_path)

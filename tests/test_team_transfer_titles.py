@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 
 from team_transfer.registry import TRANSFER_SECTIONS
-from team_transfer.titles import SECTION_TITLES, record_title
+from transfer_codec.section_catalog import SECTION_TITLES
+from team_transfer.titles import record_title
 
 ARCHIVE = {
     "people": {"usr_ana": {"person_id": "usr_ana", "display_name": "Ana Lima", "role": "owner", "status": "active"}},

@@ -49,8 +49,8 @@ from runtime_settings.instance_layout import (
     TEAM_COMPOSITION_FILENAME,
     TEAM_TEMPLATES_FILENAME,
 )
-from team_transfer.container import TransferFileError, iter_files
-from team_transfer.format import TransferModel
+from transfer_codec.container import TransferFileError, iter_files
+from transfer_codec.format import TransferModel
 from team_transfer.sections import (
     ExportSource,
     ImportContext,

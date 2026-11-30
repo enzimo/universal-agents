@@ -2330,7 +2330,7 @@ def test_stream_setup_connects_to_nothing_without_jetstream(tmp_path: Path) -> N
 
 
 def test_every_launched_process_knows_the_supervisor_runs_team_exports(tmp_path: Path) -> None:
-    from team_transfer.export_requests import EXPORT_REQUESTS_BY_SUPERVISOR, EXPORT_REQUESTS_ENV, supervisor_runs_exports
+    from transfer_codec.export_requests import EXPORT_REQUESTS_BY_SUPERVISOR, EXPORT_REQUESTS_ENV, supervisor_runs_exports
 
     env_defaults = build_instance_env_defaults(_make_config(tmp_path))
 
@@ -2341,7 +2341,7 @@ def test_every_launched_process_knows_the_supervisor_runs_team_exports(tmp_path:
 def _export_request(requests_dir: Path, export_id: str, minute: int) -> None:
     from datetime import datetime, timezone
 
-    from team_transfer.export_requests import TeamExportRequestV1, write_export_request
+    from transfer_codec.export_requests import TeamExportRequestV1, write_export_request
 
     write_export_request(
         requests_dir,
@@ -2492,7 +2492,7 @@ def test_an_export_process_that_cannot_start_is_logged_and_the_supervisor_contin
 @pytest.mark.parametrize("process", ["gateway", "secure_broker"])
 def test_the_gateway_and_broker_keep_the_export_marker_and_the_instance_root(tmp_path: Path, process: str) -> None:
     from env_secrets import environment_for
-    from team_transfer.export_requests import EXPORT_REQUESTS_ENV, supervisor_runs_exports
+    from transfer_codec.export_requests import EXPORT_REQUESTS_ENV, supervisor_runs_exports
 
     scoped = environment_for(process, build_instance_env_defaults(_make_config(tmp_path)))
 
@@ -2548,7 +2548,7 @@ def test_a_lasting_export_runner_problem_logs_in_full_once_then_a_count_each_min
 
 
 def test_a_repeated_problem_comes_back_as_one_counted_line_a_minute() -> None:
-    from team_transfer.export_requests import RepeatedProblemLog
+    from transfer_codec.export_requests import RepeatedProblemLog
 
     now = [0.0]
     problems = RepeatedProblemLog(clock=lambda: now[0])
@@ -2565,7 +2565,7 @@ def test_a_repeated_problem_comes_back_as_one_counted_line_a_minute() -> None:
 
 
 def test_a_problem_that_stayed_away_for_a_minute_is_logged_in_full_again() -> None:
-    from team_transfer.export_requests import RepeatedProblemLog
+    from transfer_codec.export_requests import RepeatedProblemLog
 
     now = [0.0]
     problems = RepeatedProblemLog(clock=lambda: now[0])

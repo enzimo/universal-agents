@@ -269,6 +269,8 @@ agent:
     max_launches_per_type_per_hour: 60          # Operator limit on worker starts per type per hour.
     scale_up_wait_seconds: 20                   # A task waiting this long with no free worker starts another worker (a type with none starts one at once).
     max_starts_per_pass: 4                      # Most workers started in one controller pass.
+    start_failure_backoff_seconds: 10           # Initial wait in seconds after a failed worker start; doubles on each consecutive failure (max 3600).
+    start_failure_max_backoff_seconds: 600      # Longest wait in seconds between failed-start retries; at least start_failure_backoff_seconds (max 3600; failure history lookback widens automatically when needed).
     capacity_warning_ratio: 0.95                # Share of a limit at which TeamArchitect gets a capacity review while tasks wait.
     review_repeat_after_minutes: 30             # A problem still present this long after TeamArchitect's review of it is reviewed again.
     recurring_incident_count: 3                 # Repeats of one problem in the window that TeamArchitect reports to administrators (who also get an Inbox notice).

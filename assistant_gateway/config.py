@@ -585,6 +585,8 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.worker_pools.max_launches_per_type_per_hour": "Operator limit on worker starts per type per hour.",
     "agent.worker_pools.scale_up_wait_seconds": "How long a task waits with no free worker before another worker starts (a type with no worker starts one at once).",
     "agent.worker_pools.max_starts_per_pass": "Most workers started in one controller pass.",
+    "agent.worker_pools.start_failure_backoff_seconds": "Initial wait in seconds before retrying a worker type after a failed start; doubles on consecutive failures (capped at the one-hour failure memory, 3600 s).",
+    "agent.worker_pools.start_failure_max_backoff_seconds": "Longest wait in seconds between failed-start retries for a worker type; at least start_failure_backoff_seconds and capped by the one-hour failure memory (3600 s).",
     "agent.worker_pools.capacity_warning_ratio": "Share of a pool or team limit at which TeamArchitect gets a capacity review while tasks wait.",
     "agent.worker_pools.review_repeat_after_minutes": "A problem that persists this long after TeamArchitect's last review of it is reviewed again.",
     "agent.worker_pools.recurring_incident_count": "Repeats of the same problem within the window that TeamArchitect must report to administrators (who also get an Inbox notice).",
@@ -2491,7 +2493,7 @@ class GatewayInstanceConfig(BaseModel):
         """
 
         from assistant_gateway.deployment_environment import apply_deployment_environment
-        from team_transfer.runtime_guard import require_finished_import
+        from transfer_codec.runtime_guard import require_finished_import
 
         saved = cls.load_saved(path)
         require_finished_import(saved.layout)

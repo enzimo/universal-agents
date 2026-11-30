@@ -17,14 +17,10 @@ What it carries, and why:
   do not exist on the new host.
 - The configuration file holds no secrets (``_strip_persisted_instance_config_secrets``);
   database connection strings come from the new instance's environment.
-- Settings this line's transfer does not carry (``NOT_CARRIED_SETTINGS``): the
-  two wait limits (``agent.max_wait_minutes_*``, ``runtime_settings.timed_waits``).
-  This line keeps the section at version 9, because release/0.10 already gives
-  settings versions 10 and later other meanings, and the same number must never
-  mean two formats. The export leaves them out; when the team changed one, it
-  logs a warning and the export's report names it, so the operator sets it again
-  after the move. The section's fingerprint and tracked schema describe exactly
-  what is carried (``settings_payload_contract``).
+- Additive optional settings with defaults travel normally without forcing a
+  ``settings`` section version bump; frozen baseline compatibility checks live
+  in ``team_transfer.settings_contract`` and
+  ``data/schemas/team-transfer/settings-contracts.json``.
 
 The import builds the new configuration from this version's defaults plus the
 carried choices, validates it with this version's loader, then runs the same
@@ -37,16 +33,15 @@ from __future__ import annotations
 import copy
 import logging
 import os
+import re
 from contextlib import contextmanager
 from pathlib import Path
-from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Iterator
 
 import yaml
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
-from runtime_settings.timed_waits import WITH_APPROVAL_PATH, WITHOUT_APPROVAL_PATH
-from team_transfer.format import TransferModel
+from transfer_codec.format import TransferModel
 from team_transfer.sections import (
     SECTION_UPGRADES,
     ExportSource,
@@ -64,11 +59,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 INSTANCE_ROOT_TOKEN: Final = "${INSTANCE_ROOT}"
-# Settings this line's transfer leaves out (module docstring); release/0.10 adds
-# them as its next settings version.
-NOT_CARRIED_SETTINGS: Final = frozenset(
-    tuple(path.split(".")) for path in (WITHOUT_APPROVAL_PATH, WITH_APPROVAL_PATH)
-)
 # Describe which instance this is; the import sets them itself.
 _DERIVED_SETTINGS: Final = frozenset(
     {
@@ -127,17 +117,13 @@ class SettingsSection:
         ).to_yaml_dict()
         root = str(source.layout.root)
         records = []
-        notes = []
         for path, value in changed_settings(saved, baseline):
             if path in _DERIVED_SETTINGS:
-                continue
-            if path in NOT_CARRIED_SETTINGS:
-                notes.append(_not_carried_note(path, value))
                 continue
             records.append(
                 SettingV1(path=path, value=_relative_to_root(value, root)).model_dump(mode="json")
             )
-        return SectionExport(records=records, notes=notes)
+        return SectionExport(records=records)
 
     # -- import ----------------------------------------------------------------
 
@@ -299,7 +285,7 @@ def _valid_candidate(
             break
         blamed = _blame(failure, settings, refused)
         if not blamed:
-            from team_transfer.errors import TransferError
+            from transfer_codec.errors import TransferError
 
             raise TransferError(
                 "The carried settings cannot form a valid configuration for this version, and the problem is "
@@ -381,62 +367,6 @@ def _refresh_unchanged_model_defaults(context, config):
             render_bootstrap_control_file(config, LLM_OVERRIDES_FILENAME),
             encoding="utf-8",
         )
-
-
-def _not_carried_note(path: tuple[str, ...], value: Any) -> str:
-    """Log a changed setting the export leaves out; the line the export's report shows for it."""
-
-    dotted = ".".join(path)
-    logger.warning(
-        "A changed setting is not carried by this version's team transfer; set it again after the move. "
-        "event=team_transfer_setting_not_carried path=%s value=%s",
-        dotted,
-        value,
-    )
-    return (
-        f"{dotted} is {value} here, but this version's team transfer does not carry it: "
-        "set it again in the new instance's instance_config.yaml."
-    )
-
-
-@lru_cache(maxsize=1)
-def settings_payload_contract() -> type[BaseModel]:
-    """What a settings record describes on this line: the instance configuration without ``NOT_CARRIED_SETTINGS``.
-
-    The section's fingerprint (``data/schemas/team-transfer/section-contracts.json``)
-    and its tracked schema (``GatewayInstanceConfig.schema.json``) are computed from
-    it (``scripts/export_team_transfer_schemas.py``), so adding a setting this
-    line does not carry leaves settings/9 exactly as release/0.10 knows it. It
-    keeps the configuration's own name, which the schema file, the manifest and
-    the fingerprint use.
-    """
-
-    from assistant_gateway.config import GatewayInstanceConfig
-
-    class CarriedInstanceConfig(GatewayInstanceConfig):
-        @classmethod
-        def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
-            return without_not_carried(GatewayInstanceConfig.model_json_schema(*args, **kwargs))
-
-    CarriedInstanceConfig.__name__ = GatewayInstanceConfig.__name__
-    CarriedInstanceConfig.__qualname__ = GatewayInstanceConfig.__qualname__
-    return CarriedInstanceConfig
-
-
-def without_not_carried(schema: dict[str, Any]) -> dict[str, Any]:
-    """The configuration's JSON schema without ``NOT_CARRIED_SETTINGS`` (raises if one is not in it)."""
-
-    result = copy.deepcopy(schema)
-    for path in sorted(NOT_CARRIED_SETTINGS):
-        node = result
-        for key in path[:-1]:
-            child = node["properties"][key]
-            reference = child.get("$ref", "")
-            node = result["$defs"][reference.rsplit("/", 1)[-1]] if reference else child
-        del node["properties"][path[-1]]
-        if path[-1] in node.get("required", ()):
-            node["required"].remove(path[-1])
-    return result
 
 
 def changed_settings(
@@ -546,20 +476,47 @@ def _blame(
     }
 
 
+def _setting_named_in_message(
+    setting: SettingV1, location: tuple[str, ...], message: str
+) -> bool:
+    """Whether ``message`` names ``setting`` (either dotted or relative to ``location``)."""
+
+    for start in range(len(location) + 1):
+        token = ".".join(setting.path[start:])
+        if not token:
+            continue
+        if re.search(rf"(?<![A-Za-z0-9_.]){re.escape(token)}(?![A-Za-z0-9_]|\.[A-Za-z0-9_])", message):
+            return True
+    return False
+
+
 def _blame_locations(
     failure: ValidationError, candidates: list[SettingV1]
 ) -> dict[str, str]:
     blamed: dict[str, str] = {}
     for error in failure.errors():
         location = tuple(str(part) for part in error.get("loc", ()))
-        reason = f"this version does not accept it: {error.get('msg', 'invalid')}"
-        blamed.update(
-            {
-                setting.dotted: reason
-                for setting in candidates
-                if _overlaps(setting.path, location)
-            }
-        )
+        message = str(error.get("msg", "invalid"))
+        reason = f"this version does not accept it: {message}"
+        overlapping = [
+            setting for setting in candidates if _overlaps(setting.path, location)
+        ]
+        # Parent-scoped @model_validator errors report the containing object
+        # (for example ('agent',) or ('agent', 'worker_pools')). Narrow to
+        # overlapping candidates explicitly named in the message so unrelated
+        # sibling settings stay imported; fall back to the full subtree only
+        # when the message names none of them.
+        if len(overlapping) > 1 and all(
+            len(location) < len(setting.path) for setting in overlapping
+        ):
+            named = [
+                setting
+                for setting in overlapping
+                if _setting_named_in_message(setting, location, message)
+            ]
+            if named:
+                overlapping = named
+        blamed.update({setting.dotted: reason for setting in overlapping})
     return blamed
 
 
@@ -610,7 +567,7 @@ def _require_storage_connection(
 
     from internal_credentials import parse_env_file
     from env_secrets import get_env_with_file_fallback
-    from team_transfer.errors import TransferError
+    from transfer_codec.errors import TransferError
 
     backends = {
         str(
@@ -692,7 +649,7 @@ def require_empty_postgres(context: ImportContext) -> None:
 def _require_empty_postgres_database(dsn: str) -> None:
     from storage.postgres_connection import connect_postgres
     from storage.read_only import read_only_repositories
-    from team_transfer.errors import TransferError
+    from transfer_codec.errors import TransferError
 
     try:
         with read_only_repositories(), connect_postgres(dsn) as connection:
@@ -726,7 +683,7 @@ def planned_config(context: ImportContext) -> "GatewayInstanceConfig":
 
     config = context.scratch.get(_CONFIG_KEY)
     if not isinstance(config, GatewayInstanceConfig):
-        from team_transfer.errors import TransferError
+        from transfer_codec.errors import TransferError
 
         raise TransferError(
             "The settings section must be part of the import and come before this one."
@@ -743,13 +700,10 @@ def _read_yaml(path: Path) -> dict[str, Any]:
 
 __all__ = [
     "INSTANCE_ROOT_TOKEN",
-    "NOT_CARRIED_SETTINGS",
     "SettingV1",
     "SettingsSection",
     "changed_settings",
     "planned_config",
-    "settings_payload_contract",
-    "without_not_carried",
 ]
 
 

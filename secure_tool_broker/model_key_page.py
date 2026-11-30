@@ -64,13 +64,15 @@ from model_providers.connection_test import (
     check_endpoint_address,
     failure_explanation,
 )
-from model_providers.endpoints import (
-    WELL_KNOWN_PROVIDERS,
+from custom_messages.endpoints import (
     EndpointKind,
     InvalidEndpointAddress,
     checked_endpoint_url,
-    display_host,
     endpoint_address,
+)
+from model_providers.endpoints import (
+    WELL_KNOWN_PROVIDERS,
+    display_host,
 )
 from runtime_settings.model_request_options import (
     LITELLM_API_MODE_CHAT_COMPLETIONS,

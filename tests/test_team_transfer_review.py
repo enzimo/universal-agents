@@ -11,8 +11,9 @@ from assistant_gateway.config import GatewayInstanceConfig
 from custom_agents.schedule_store import ScheduleStore
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from transfer_codec.container import TransferReader
+from transfer_codec.crypto import new_key_derivation
+from transfer_codec.errors import TransferError
 from team_transfer.people import PeopleSection
 from team_transfer.pinned_memory import PinnedMemorySection
 from team_transfer.review import ReviewFiles, prepare_review, text_digest
@@ -20,7 +21,6 @@ from team_transfer.review_web import build_review_app
 from team_transfer.schedules import SchedulesSection
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import (
-    TransferError,
     default_sections,
     export_source,
     export_team,

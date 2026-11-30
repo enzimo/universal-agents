@@ -369,7 +369,7 @@ def test_setup_shows_what_is_left_after_the_person_set_some_of_it_up(tmp_path: P
     from custom_messages.contracts.access_v2 import AccountLinkV1, LinkOwnerKind, SubjectKind, SubjectRefV1
     from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
     from datetime import datetime, timezone
-    from model_providers.endpoints import EndpointKind
+    from custom_messages.endpoints import EndpointKind
 
     world = World(tmp_path, model_keys=AccountSharing.PRIVATE)
     world.admin_uses("cli:github")

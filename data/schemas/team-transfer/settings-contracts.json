@@ -1,0 +1,5482 @@
+{
+  "settings/9": {
+    "paths": {
+      "access_workflows": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "access_workflows.diagnostic_event_limit": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 10000,
+          "minimum": 20,
+          "type": "integer"
+        }
+      },
+      "access_workflows.max_steps": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 64,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "activity_collector": {
+        "kind": "object",
+        "required": false
+      },
+      "activity_collector.admin_url_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "activity_collector.base_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "activity_collector.batch_max_events": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "activity_collector.bind_host": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "activity_collector.bind_port": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "activity_collector.connect_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "activity_collector.drop_when_unavailable": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "activity_collector.flush_interval_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "activity_collector.ingest_token_env_var": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "activity_collector.max_buffered_events": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "activity_collector.otel_trace_base_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "activity_collector.request_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "activity_collector.storage": {
+        "kind": "object",
+        "required": false
+      },
+      "activity_collector.storage.backend": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "activity_collector.storage.postgres": {
+        "kind": "object",
+        "required": false
+      },
+      "activity_collector.storage.postgres.dsn": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "activity_collector.storage.sqlite": {
+        "kind": "object",
+        "required": false
+      },
+      "activity_collector.storage.sqlite.path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "activity_collector.user_url_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "agent": {
+        "kind": "object",
+        "required": false
+      },
+      "agent.agent_definition_paths": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "agent.context_engine": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "agent.conversation_compactor": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "agent.conversation_summary_generator_type": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "agent.debug": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "agent.default_request_timezone": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "agent.deferred_message_warning_threshold": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "agent.external_mcp_servers": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "agent.inner_loop_context": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "agent.knowledge": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "agent.knowledge.curation": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "agent.knowledge.curation.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "agent.knowledge.curation.person_interval_minutes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 10080,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.curation.team_interval_minutes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 10080,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "agent.knowledge.limits": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "agent.knowledge.limits.archives_per_agent_per_hour": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.limits.edit_war_edits": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 1000,
+          "minimum": 2,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.limits.edit_war_freeze_minutes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 10080,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.limits.max_body_chars": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 500000,
+          "minimum": 1000,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.limits.max_note_chars": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 50000,
+          "minimum": 100,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.limits.max_summary_chars": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 4000,
+          "minimum": 20,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.limits.max_tags": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 100,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.limits.max_title_chars": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 1000,
+          "minimum": 10,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.limits.new_pages_per_work": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.limits.page_edits_per_agent": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.limits.recent_revisions_compared": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.limits.window_minutes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 1440,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.limits.writes_per_agent_per_hour": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 10000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.search": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "agent.knowledge.search.max_results": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 50,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.knowledge.sensitive_content": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "agent.knowledge.sensitive_content.blocked_patterns": {
+        "kind": "array_of_objects",
+        "required": false
+      },
+      "agent.knowledge.sensitive_content.blocked_patterns.[]": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "agent.knowledge.sensitive_content.blocked_patterns.[].name": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "maxLength": 60,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "agent.knowledge.sensitive_content.blocked_patterns.[].pattern": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "maxLength": 500,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "agent.max_deferred_messages": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.max_queued_top_level_tasks": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "agent.max_tool_calls_per_task": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent.max_tool_result_tokens_per_call": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent.max_wait_minutes_with_approval": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.max_wait_minutes_without_approval": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.memory": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "agent.memory_graph_enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "agent.mid_turn_steering": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "agent.prompt_skill_description_exclusions": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "agent.prompt_skill_description_limit": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.request_conflict_checks": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "agent.restart_executing_task_grace_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent.result_transformer": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent.runtime_budget_policy": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "agent.runtime_coordinator": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "agent.same_role_runtime_takeover_enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "agent.schedule_maintenance": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "agent.schedule_workers": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "agent.schedule_workers.default_startup_policy_enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "agent.schedule_workers.defaults": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "agent.schedule_workers.defaults.admission_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 3600,
+          "type": "number"
+        }
+      },
+      "agent.schedule_workers.defaults.claim_wait_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 86400,
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "agent.schedule_workers.defaults.idle_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 86400,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent.schedule_workers.defaults.interrupted_run_skip_window_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 86400,
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "agent.schedule_workers.defaults.launch_when_busy": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "agent.schedule_workers.defaults.max_launch_attempts_per_occurrence": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 10,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.schedule_workers.defaults.retry_backoff_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 300,
+          "type": "number"
+        }
+      },
+      "agent.schedule_workers.defaults.startup_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 3600,
+          "type": "number"
+        }
+      },
+      "agent.schedule_workers.denied_agent_types": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "agent.schedule_workers.eligible_agent_types": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "agent.schedule_workers.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "agent.schedule_workers.lease_loss_wait_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 86400,
+          "minimum": 60,
+          "type": "number"
+        }
+      },
+      "agent.schedule_workers.lease_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 3600,
+          "minimum": 10,
+          "type": "number"
+        }
+      },
+      "agent.schedule_workers.max_admission_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 3600,
+          "type": "number"
+        }
+      },
+      "agent.schedule_workers.max_claim_wait_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 86400,
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "agent.schedule_workers.max_consecutive_interruptions": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 10,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.schedule_workers.max_idle_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 86400,
+          "type": "number"
+        }
+      },
+      "agent.schedule_workers.max_launch_attempts_per_occurrence": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 10,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.schedule_workers.max_startup_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 3600,
+          "type": "number"
+        }
+      },
+      "agent.schedule_workers.missed_one_time_after_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 604800,
+          "minimum": 60,
+          "type": "number"
+        }
+      },
+      "agent.schedule_workers.reconcile_interval_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 60,
+          "type": "number"
+        }
+      },
+      "agent.schedule_workers.retention_days": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 365,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.schedule_workers.review_interval_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 86400,
+          "minimum": 60,
+          "type": "number"
+        }
+      },
+      "agent.structured_output_failure_threshold": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent.subtask_status_probe_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "agent.subtask_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent.subtask_watchdog_interval_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "agent.task_queue_warning_threshold": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "agent.tool_allowlist": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent.tool_blocklist": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "agent.turn_action_outbox": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "agent.worker_pools": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "agent.worker_pools.capacity_warning_ratio": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 1.0,
+          "minimum": 0.5,
+          "type": "number"
+        }
+      },
+      "agent.worker_pools.default_max_workers_per_type": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.worker_pools.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "agent.worker_pools.max_launches_per_type_per_hour": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 10000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.worker_pools.max_retries_after_worker_loss": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 20,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "agent.worker_pools.max_starts_per_pass": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.worker_pools.max_total_workers_per_team": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.worker_pools.max_workers_per_type_ceiling": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.worker_pools.progress_notices": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "agent.worker_pools.progress_notices.interval_minutes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 1440,
+          "type": "number"
+        }
+      },
+      "agent.worker_pools.progress_notices.min_tasks": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 10000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.worker_pools.provider_limit": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "agent.worker_pools.provider_limit.cooldown_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 3600,
+          "type": "number"
+        }
+      },
+      "agent.worker_pools.provider_limit.max_cooldown_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 86400,
+          "type": "number"
+        }
+      },
+      "agent.worker_pools.provider_limit.max_retries": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 20,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "agent.worker_pools.provider_limit.review_events": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "agent.worker_pools.provider_limit.review_window_minutes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 1440,
+          "type": "number"
+        }
+      },
+      "agent.worker_pools.recurring_incident_count": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 100,
+          "minimum": 2,
+          "type": "integer"
+        }
+      },
+      "agent.worker_pools.recurring_incident_window_hours": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 720,
+          "type": "number"
+        }
+      },
+      "agent.worker_pools.review_repeat_after_minutes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 10080,
+          "type": "number"
+        }
+      },
+      "agent.worker_pools.scale_up_wait_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 3600,
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "agent.worker_pools.start_failure_backoff_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 3600.0,
+          "type": "number"
+        }
+      },
+      "agent.worker_pools.start_failure_max_backoff_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "maximum": 3600.0,
+          "type": "number"
+        }
+      },
+      "agent_types": {
+        "kind": "mapping",
+        "required": false
+      },
+      "agent_types.*": {
+        "kind": "object",
+        "required": false
+      },
+      "agent_types.*.agent": {
+        "kind": "object",
+        "required": false
+      },
+      "agent_types.*.agent.agent_definition_paths": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.context_engine": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.conversation_compactor": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.conversation_summary_generator_type": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.debug": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.deferred_message_warning_threshold": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.external_mcp_servers": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.inner_loop_context": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.max_deferred_messages": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.max_queued_top_level_tasks": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.max_tool_calls_per_task": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.max_tool_result_tokens_per_call": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.memory": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.memory_graph_enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.mid_turn_steering": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.prompt_skill_description_exclusions": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.prompt_skill_description_limit": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.restart_executing_task_grace_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.result_transformer": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.runtime_budget_policy": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.runtime_coordinator": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.same_role_runtime_takeover_enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.schedule_worker_rules": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.structured_output_failure_threshold": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.subtask_status_probe_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.subtask_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.subtask_watchdog_interval_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.task_queue_warning_threshold": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.tool_allowlist": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.tool_blocklist": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.agent.turn_action_outbox": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm": {
+        "kind": "object",
+        "nullable": true,
+        "required": false
+      },
+      "agent_types.*.llm.compaction_model_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.compaction_model_provider": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.context_window_tokens": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.failover": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.litellm_api_base": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.litellm_api_mode": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.max_output_tokens": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.model_call_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.model_capabilities": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.model_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.openai_codex": {
+        "kind": "object",
+        "nullable": true,
+        "required": false
+      },
+      "agent_types.*.llm.openai_codex.allow_shared_codex_auth_read": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "agent_types.*.llm.openai_codex.auth_store_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.openai_codex.base_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "agent_types.*.llm.openai_codex.model_discovery": {
+        "kind": "object",
+        "required": false
+      },
+      "agent_types.*.llm.openai_codex.model_discovery.cache_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.openai_codex.model_discovery.cache_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "agent_types.*.llm.openai_codex.model_discovery.client_version": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "agent_types.*.llm.openai_codex.model_discovery.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "agent_types.*.llm.openai_codex.refresh_skew_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "agent_types.*.llm.openai_codex.refresh_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "agent_types.*.llm.openai_codex.shared_codex_home": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.provider": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.reasoning_effort": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.reasoning_summary": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.reasoning_trace_retention_messages": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.request_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.stream": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.stream_idle_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.supports_audio_input": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.supports_file_input": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.supports_image_input": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.temperature": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.xai_oauth": {
+        "kind": "object",
+        "nullable": true,
+        "required": false
+      },
+      "agent_types.*.llm.xai_oauth.auth_store_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "agent_types.*.llm.xai_oauth.base_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "agent_types.*.llm.xai_oauth.refresh_skew_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "agent_types.*.llm.xai_oauth.refresh_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "assistant": {
+        "kind": "object",
+        "required": false
+      },
+      "assistant.available_message_template": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "assistant.display_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "assistant.manager_transition_notices_enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "assistant.unavailable_message_template": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "authorization": {
+        "kind": "object",
+        "required": false
+      },
+      "authorization.cedar_binary_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "authorization.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "authorization.presentation": {
+        "kind": "object",
+        "required": false
+      },
+      "authorization.presentation.mode": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "enum": [
+            "friendly",
+            "technical"
+          ],
+          "type": "string"
+        }
+      },
+      "authorization.starter_profile": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "enum": [
+            "trusted",
+            "careful",
+            "manual"
+          ],
+          "type": "string"
+        }
+      },
+      "delivery": {
+        "kind": "object",
+        "required": false
+      },
+      "delivery.default_target": {
+        "kind": "object",
+        "required": false
+      },
+      "delivery.default_target.channel_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "delivery.default_target.chat_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "delivery.default_target.thread_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "delivery.digest_delivery_hour_local": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "delivery.notification_routing": {
+        "kind": "object",
+        "required": false
+      },
+      "delivery.notification_routing.mode": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "delivery.quiet_hours": {
+        "kind": "object",
+        "required": false
+      },
+      "delivery.quiet_hours.allow_urgent_delivery": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "delivery.quiet_hours.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "delivery.quiet_hours.end_hour_local": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "delivery.quiet_hours.start_hour_local": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "delivery.summarize_deferred": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "delivery.urgent_keywords": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "embedding": {
+        "kind": "object",
+        "required": false
+      },
+      "embedding.api_base": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "embedding.dimensions": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "embedding.extra_headers": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "embedding.model_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "embedding.organization": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "embedding.provider": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "embedding.timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "execution_control": {
+        "kind": "object",
+        "required": false
+      },
+      "execution_control.artifact_store": {
+        "kind": "object",
+        "required": false
+      },
+      "execution_control.artifact_store.maximum_artifact_bytes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "execution_control.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "execution_control.kubernetes": {
+        "kind": "object",
+        "required": false
+      },
+      "execution_control.kubernetes.kubectl_executable": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "execution_control.kubernetes.network_policy_enforced": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "execution_control.profiles": {
+        "kind": "array_of_objects",
+        "required": false
+      },
+      "execution_control.profiles.[]": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "execution_control.profiles.[].allow_controller_host_execution": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "execution_control.profiles.[].artifact_fetcher_executable": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "execution_control.profiles.[].backend": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "enum": [
+            "local",
+            "openshell",
+            "kubernetes"
+          ],
+          "type": "string"
+        }
+      },
+      "execution_control.profiles.[].builder_executable": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "execution_control.profiles.[].kubernetes_artifact_pvc_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "maxLength": 253,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "execution_control.profiles.[].kubernetes_namespace": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "maxLength": 240,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "execution_control.profiles.[].kubernetes_service_account_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "maxLength": 240,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "execution_control.profiles.[].kubernetes_workload_pvc_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "maxLength": 253,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "execution_control.profiles.[].language": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "enum": [
+            "python",
+            "rust"
+          ],
+          "type": "string"
+        }
+      },
+      "execution_control.profiles.[].limits": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "execution_control.profiles.[].limits.artifact_bytes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "minimum": 1024,
+          "type": "integer"
+        }
+      },
+      "execution_control.profiles.[].limits.cpu_time_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 86400,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "execution_control.profiles.[].limits.memory_bytes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "minimum": 16777216,
+          "type": "integer"
+        }
+      },
+      "execution_control.profiles.[].limits.process_count": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 4096,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "execution_control.profiles.[].limits.stderr_bytes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "minimum": 1024,
+          "type": "integer"
+        }
+      },
+      "execution_control.profiles.[].limits.stdout_bytes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "minimum": 1024,
+          "type": "integer"
+        }
+      },
+      "execution_control.profiles.[].limits.wall_time_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 86400,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "execution_control.profiles.[].limits.writable_bytes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "minimum": 1048576,
+          "type": "integer"
+        }
+      },
+      "execution_control.profiles.[].network_enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "execution_control.profiles.[].openshell_sandbox_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "maxLength": 240,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "execution_control.profiles.[].openshell_workspace_mount": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "execution_control.profiles.[].profile_digest": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "execution_control.profiles.[].profile_id": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "execution_control.profiles.[].read_only_root": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "execution_control.profiles.[].run_as_non_root": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "execution_control.profiles.[].runtime_executable": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "execution_control.profiles.[].runtime_image": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "execution_control.profiles.[].schema_version": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "const": 1,
+          "type": "integer"
+        }
+      },
+      "execution_control.profiles.[].toolchain_identity": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "maxLength": 512,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "execution_control.runner": {
+        "kind": "object",
+        "required": false
+      },
+      "execution_control.runner.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "execution_control.runner.lease_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "execution_control.runner.max_concurrent_jobs": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "execution_control.runner.service_reconcile_interval_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "execution_control.runner.tick_interval_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "execution_control.ssh": {
+        "kind": "object",
+        "required": false
+      },
+      "execution_control.ssh.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "execution_control.ssh.lease_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "execution_control.ssh.ssh_executable": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "execution_control.ssh.targets": {
+        "kind": "array_of_objects",
+        "required": false
+      },
+      "execution_control.ssh.targets.[]": {
+        "kind": "object",
+        "required": false
+      },
+      "execution_control.ssh.targets.[].credential_binding_id": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "maxLength": 240,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "execution_control.ssh.targets.[].host": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "maxLength": 255,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "execution_control.ssh.targets.[].host_key_algorithm": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "execution_control.ssh.targets.[].host_key_fingerprint": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "pattern": "^SHA256:[A-Za-z0-9+/]{16,}={0,2}$",
+          "type": "string"
+        }
+      },
+      "execution_control.ssh.targets.[].identity_file": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "maxLength": 2048,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "execution_control.ssh.targets.[].known_hosts_file": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "maxLength": 2048,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "execution_control.ssh.targets.[].port": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "execution_control.ssh.targets.[].remote_persistent_session_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_.-]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "execution_control.ssh.targets.[].target_id": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "pattern": "^[a-z][a-z0-9_.-]{0,119}$",
+          "type": "string"
+        }
+      },
+      "execution_control.ssh.targets.[].username": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "execution_control.ssh.transcript_limit_bytes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "gateway": {
+        "kind": "object",
+        "required": false
+      },
+      "gateway.manager_agent_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "gateway.named_agent_type": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "gateway.request_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "gateway.response_queue_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "gateway.startup_agents": {
+        "kind": "array_of_objects",
+        "required": false
+      },
+      "gateway.startup_agents.[]": {
+        "kind": "object",
+        "required": false
+      },
+      "gateway.startup_agents.[].count": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "gateway.startup_agents.[].enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "gateway.startup_agents.[].named_agent_type": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "gateway.storage": {
+        "kind": "object",
+        "required": false
+      },
+      "gateway.storage.backend": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "gateway.storage.postgres": {
+        "kind": "object",
+        "required": false
+      },
+      "gateway.storage.postgres.dsn": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "gateway.storage.sqlite": {
+        "kind": "object",
+        "required": false
+      },
+      "gateway.storage.sqlite.path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "gateway.storage_warnings": {
+        "kind": "object",
+        "required": false
+      },
+      "gateway.storage_warnings.nearing_limit_percent": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "gateway.storage_warnings.nearly_full_percent": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "gateway.storage_warnings.person_step_gb": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "gateway.team_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "gateway.users": {
+        "kind": "object",
+        "required": false
+      },
+      "gateway.users.allow_newuser_registration": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "gateway.users.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "gateway.users.link_code_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "gateway.users.removed_data_retention_days": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "gateway.users.web_user_invite_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "gateway.users.web_user_token_ttl_days": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "gateway.users.web_user_tokens_enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "heartbeat": {
+        "kind": "object",
+        "required": false
+      },
+      "heartbeat.active_end_hour_local": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "heartbeat.active_hours_enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "heartbeat.active_start_hour_local": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "heartbeat.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "heartbeat.interval_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "heartbeat.schedule_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "heartbeat.session_key": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "heartbeat.source_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "instance_name": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "instance_root": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "interactive_apps.adapter_host": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "interactive_apps.adapter_host.allowed_host_ids": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "interactive_apps.adapter_host.bind_host": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.bind_port": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "interactive_apps.adapter_host.client_state_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.connect_host": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "interactive_apps.adapter_host.host_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.lease_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 86400,
+          "minimum": 5,
+          "type": "integer"
+        }
+      },
+      "interactive_apps.adapter_host.limits": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "interactive_apps.adapter_host.limits.acknowledgement_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 86400.0,
+          "minimum": 1.0,
+          "type": "number"
+        }
+      },
+      "interactive_apps.adapter_host.limits.heartbeat_interval_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 3600.0,
+          "minimum": 1.0,
+          "type": "number"
+        }
+      },
+      "interactive_apps.adapter_host.limits.max_attachment_bytes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 268435456,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "interactive_apps.adapter_host.limits.max_in_flight_events": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 10000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "interactive_apps.adapter_host.limits.max_payload_bytes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 268435456,
+          "minimum": 1024,
+          "type": "integer"
+        }
+      },
+      "interactive_apps.adapter_host.limits.max_pending_events": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 1000000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "interactive_apps.adapter_host.limits.retention_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 31536000,
+          "minimum": 60,
+          "type": "integer"
+        }
+      },
+      "interactive_apps.adapter_host.reconnect_initial_delay_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 60.0,
+          "minimum": 0.05,
+          "type": "number"
+        }
+      },
+      "interactive_apps.adapter_host.reconnect_max_delay_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 600.0,
+          "minimum": 0.1,
+          "type": "number"
+        }
+      },
+      "interactive_apps.adapter_host.tls": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "interactive_apps.adapter_host.tls.client_ca_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.tls.client_certificate_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.tls.client_private_key_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.tls.server_ca_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.tls.server_certificate_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.tls.server_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.tls.server_private_key_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.token_env_var": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.transport": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.unix_socket_mode": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.unix_socket_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.upload_dir": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.adapter_host.upload_ticket_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 86400,
+          "minimum": 10,
+          "type": "integer"
+        }
+      },
+      "interactive_apps.plugins": {
+        "kind": "mapping",
+        "required": false
+      },
+      "interactive_apps.plugins.*": {
+        "kind": "object",
+        "required": false
+      },
+      "interactive_apps.plugins.*.adapter_instance_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "interactive_apps.plugins.*.distribution": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "interactive_apps.plugins.*.execution": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "interactive_apps.plugins.*.settings": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {}
+      },
+      "launch": {
+        "kind": "object",
+        "required": false
+      },
+      "launch.env_file_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "launch.secrets_source": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "enum": [
+            "env_file",
+            "environment"
+          ],
+          "type": "string"
+        }
+      },
+      "llm": {
+        "kind": "object",
+        "required": false
+      },
+      "llm.compaction_model_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.compaction_model_provider": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.context_window_tokens": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.failover": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "llm.litellm_api_base": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.litellm_api_mode": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "llm.max_output_tokens": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.model_call_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "llm.model_capabilities": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "llm.model_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.openai_codex": {
+        "kind": "object",
+        "required": false
+      },
+      "llm.openai_codex.allow_shared_codex_auth_read": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "llm.openai_codex.auth_store_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.openai_codex.base_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "llm.openai_codex.model_discovery": {
+        "kind": "object",
+        "required": false
+      },
+      "llm.openai_codex.model_discovery.cache_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.openai_codex.model_discovery.cache_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "llm.openai_codex.model_discovery.client_version": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "llm.openai_codex.model_discovery.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "llm.openai_codex.refresh_skew_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "llm.openai_codex.refresh_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "llm.openai_codex.shared_codex_home": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.provider": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.reasoning_effort": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.reasoning_summary": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.reasoning_trace_retention_messages": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.request_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "llm.stream": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.stream_idle_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "llm.supports_audio_input": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.supports_file_input": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.supports_image_input": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.temperature": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.xai_oauth": {
+        "kind": "object",
+        "required": false
+      },
+      "llm.xai_oauth.auth_store_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "llm.xai_oauth.base_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "llm.xai_oauth.refresh_skew_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "llm.xai_oauth.refresh_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "mcp": {
+        "kind": "object",
+        "required": false
+      },
+      "mcp.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "mcp.hosting": {
+        "kind": "object",
+        "required": false
+      },
+      "mcp.hosting.bind_host": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "mcp.hosting.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "mcp.hosting.port_range_end": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 65535,
+          "minimum": 1024,
+          "type": "integer"
+        }
+      },
+      "mcp.hosting.port_range_start": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 65535,
+          "minimum": 1024,
+          "type": "integer"
+        }
+      },
+      "mcp.legacy_sse": {
+        "kind": "object",
+        "required": false
+      },
+      "mcp.legacy_sse.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "mcp.legacy_sse.removal_target_date": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "mcp.load_retry_window_minutes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 10080,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "mcp.network_policy": {
+        "kind": "object",
+        "required": false
+      },
+      "mcp.network_policy.allow_loopback": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "mcp.network_policy.allow_private_networks": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "mcp.network_policy.allowed_private_hosts": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "mcp.protocol_adapter": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "mcp.static_reconciliation": {
+        "kind": "object",
+        "required": false
+      },
+      "mcp.static_reconciliation.upgrade_mode": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "mcp_profiles": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "network": {
+        "kind": "object",
+        "required": false
+      },
+      "network.public_origin": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "otel": {
+        "kind": "object",
+        "required": false
+      },
+      "otel.enable_metrics": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "otel.enable_traces": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "otel.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "otel.headers": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "otel.otlp_endpoint": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "otel.service_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "schema_version": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "security_layer": {
+        "kind": "object",
+        "required": false
+      },
+      "security_layer.bitwarden_server_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.broker_bind_host": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.broker_bind_port": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.broker_credentials_dir": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.broker_internal_base_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.broker_public_port": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.code_execution": {
+        "kind": "object",
+        "required": false
+      },
+      "security_layer.code_execution.extra_read_paths": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "security_layer.code_execution.extra_write_paths": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "security_layer.code_execution.sandbox": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.credential_catalog": {
+        "kind": "object",
+        "required": false
+      },
+      "security_layer.credential_catalog.collection_session_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "security_layer.credential_catalog.database_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.credential_catalog.default_write_source": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.credential_catalog.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "security_layer.credential_catalog.openshell_binding_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "security_layer.credential_catalog.secret_cache_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "security_layer.credential_catalog.template_overrides_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.credential_state_backend": {
+        "kind": "object",
+        "required": false
+      },
+      "security_layer.credential_state_backend.fallback_to_files": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "security_layer.credential_state_backend.mode": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.credential_state_backend.namespace": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.credential_state_backend.source": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.mode": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.openshell": {
+        "kind": "object",
+        "required": false
+      },
+      "security_layer.openshell.create_if_missing": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "security_layer.openshell.delete_on_shutdown": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "security_layer.openshell.gateway_binary": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.openshell.gateway_bind_host": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.openshell.gateway_bind_port": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "security_layer.openshell.gateway_db_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.openshell.gateway_driver": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.openshell.gateway_endpoint": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.openshell.gateway_extra_args": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "security_layer.openshell.gateway_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.openshell.gateway_ready_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "security_layer.openshell.gateway_state_dir": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.openshell.manage_gateway": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "security_layer.openshell.no_git_ignore": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "security_layer.openshell.policy_file": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.openshell.provision_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "security_layer.openshell.readiness_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "security_layer.openshell.sandbox_image": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.openshell.sandbox_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.openshell.upload_workspace": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "security_layer.openshell.workspace_mount": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.sealbox": {
+        "kind": "object",
+        "required": false
+      },
+      "security_layer.sealbox.api_version": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.sealbox.auto_initialize": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "security_layer.sealbox.bind_host": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.sealbox.bind_port": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "security_layer.sealbox.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "security_layer.sealbox.manage_service": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "security_layer.sealbox.ready_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "security_layer.sealbox.root_token_file": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.sealbox.service_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "security_layer.sealbox.store_path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.sealbox.tenant_material_dir": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "security_layer.tool_setup_recheck_days": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "state": {
+        "kind": "object",
+        "required": false
+      },
+      "state.storage": {
+        "kind": "object",
+        "required": false
+      },
+      "state.storage.backend": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "state.storage.postgres": {
+        "kind": "object",
+        "required": false
+      },
+      "state.storage.postgres.dsn": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "state.storage.sqlite": {
+        "kind": "object",
+        "required": false
+      },
+      "state.storage.sqlite.path": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "state.storage.sqlite.vector": {
+        "kind": "object",
+        "required": false
+      },
+      "state.storage.sqlite.vector.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "state.storage.sqlite.vector.provider": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "state.storage.sqlite.vector.require_extension": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "tool_policy": {
+        "kind": "object",
+        "required": false
+      },
+      "tool_policy.output_retention_days": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 3650,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "tool_policy.scratch_retention_days": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "transport": {
+        "kind": "object",
+        "required": false
+      },
+      "transport.ack_wait_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "transport.credentials_file": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "transport.duplicate_window_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "transport.jetstream_enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "transport.max_deliver": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "transport.nats_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "transport.nats_password": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "transport.nats_servers": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "transport.nats_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "transport.nats_user": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "transport.presence_max_age_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "transport.process_consumer_inactive_threshold_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        }
+      },
+      "transport.replicas": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "transport.storage": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "transport.subject_prefix": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "transport.type": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "transport.work_max_age_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "ui": {
+        "kind": "object",
+        "required": false
+      },
+      "ui.onboarding": {
+        "kind": "object",
+        "required": false
+      },
+      "ui.onboarding.appearance": {
+        "kind": "object",
+        "required": false
+      },
+      "ui.onboarding.appearance.color_mode": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "enum": [
+            "light",
+            "dark"
+          ],
+          "type": "string"
+        }
+      },
+      "ui.onboarding.appearance.dark": {
+        "kind": "object",
+        "required": false
+      },
+      "ui.onboarding.appearance.dark.accents": {
+        "kind": "object",
+        "required": false
+      },
+      "ui.onboarding.appearance.dark.accents.bronze": {
+        "kind": "object",
+        "required": false
+      },
+      "ui.onboarding.appearance.dark.accents.bronze.color": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ui.onboarding.appearance.dark.accents.bronze.share": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.accents.gold": {
+        "kind": "object",
+        "required": false
+      },
+      "ui.onboarding.appearance.dark.accents.gold.color": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ui.onboarding.appearance.dark.accents.gold.share": {
+        "kind": "leaf",
+        "required": true,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.chrome_faces": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.detail": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "enum": [
+            "full",
+            "basic"
+          ],
+          "type": "string"
+        }
+      },
+      "ui.onboarding.appearance.dark.edge_highlights": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.facet_depth": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.facet_size": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.light_motion": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "ui.onboarding.appearance.dark.light_softness": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.light_speed": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.light_wander": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "ui.onboarding.appearance.dark.light_wander_distance": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.light_x": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.light_y": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.mesh_motion": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "ui.onboarding.appearance.dark.mesh_speed": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.metal_color": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ui.onboarding.appearance.dark.seed": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.shine": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dark.surface_color": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ui.onboarding.appearance.dark.surface_grain": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.dynamic_background": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "ui.onboarding.appearance.interface_animation": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "ui.onboarding.appearance.light_colors": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "ui.onboarding.appearance.light_diffusion": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.polygon_line_color": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ui.onboarding.appearance.polygon_line_opacity": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.polygon_opacity_high": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.polygon_opacity_low": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "ui.onboarding.appearance.polygon_seed": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "user": {
+        "kind": "object",
+        "required": false
+      },
+      "user.canonical_user_id": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "user.default_session_key": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "user.display_name": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "user.initial_context": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "user.role": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "user.timezone": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "voice": {
+        "kind": "object",
+        "required": false
+      },
+      "voice.api_base": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "voice.connect_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "voice.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "voice.input_enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "voice.output_enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "voice.provider": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "voice.request_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "voice.response_mode": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "voice.stt_format_text": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "voice.stt_language": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "voice.tts_bit_rate": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "voice.tts_language": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "voice.tts_output_codec": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "voice.tts_sample_rate": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "voice.tts_voice": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "web_services": {
+        "kind": "object",
+        "required": false
+      },
+      "web_services.crawl4ai": {
+        "kind": "object",
+        "required": false
+      },
+      "web_services.crawl4ai.base_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "web_services.crawl4ai.timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "web_services.searxng": {
+        "kind": "object",
+        "required": false
+      },
+      "web_services.searxng.base_url": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "web_services.searxng.default_num_results": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "web_services.searxng.timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "number"
+        }
+      },
+      "web_services.searxng.verify_tls": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "workspace": {
+        "kind": "object",
+        "required": false
+      },
+      "workspace.external_skill_repositories": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "workspace.objective_execution_enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "workspace.objective_execution_paths": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "workspace.refresh_external_skills_on_start": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "workspace.skill_installation": {
+        "kind": "object",
+        "required": false
+      },
+      "workspace.skill_installation.enabled": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "workspace.skill_installation.max_repository_bytes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "workspace.skill_installation.plan_ttl_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "workspace.skill_installation.safe_max_score": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "workspace.skill_installation.scanner_executable": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "workspace.skill_installation.scanner_timeout_seconds": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "workspace.skill_installation.semantic_review": {
+        "additionalProperties": false,
+        "kind": "object",
+        "required": false
+      },
+      "workspace.skill_installation.semantic_review.max_input_bytes": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "maximum": 1048576,
+          "minimum": 1024,
+          "type": "integer"
+        }
+      },
+      "workspace.skill_installation.semantic_review.mode": {
+        "kind": "leaf",
+        "required": false,
+        "schema": {
+          "enum": [
+            "off",
+            "task_model"
+          ],
+          "type": "string"
+        }
+      }
+    },
+    "record_schema_sha256": "0803be82bba20115d94b644e3d94777a773dad29c54f6184948e5b0a947689e0"
+  }
+}

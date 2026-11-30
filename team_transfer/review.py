@@ -18,8 +18,8 @@ from pydantic import Field
 
 from access_control import safe_open
 from team_transfer.editable_yaml import load_editable_yaml
-from team_transfer.errors import TransferError
-from team_transfer.format import TransferModel
+from transfer_codec.errors import TransferError
+from transfer_codec.format import TransferModel
 from team_transfer.sections import read_section_records
 from team_transfer.selection import keyed_records
 
