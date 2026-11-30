@@ -596,3 +596,251 @@ async def test_mcp_runtime_server_url_env_dual_field_edge_cases_and_override_pre
     assert captured["server_config"]["server_url"] == "https://override.example.test/mcp"
     assert "server_url_env" not in captured["server_config"]
     assert captured["server_config"]["mcp_pinned_addresses"] == ["93.184.216.34"]
+
+
+# -- Approval-time defense in depth (C01) and team transfer import refusal (C03) --------
+
+
+def test_mcp_approval_paths_refuse_legacy_pending_record_with_dollar_endpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from access_catalog.catalog import CatalogSource
+    from access_control.cedar import CedarAccessClient
+    from access_control.data_folders import DataFolderRegistry
+    from access_control.decisions import AccessService, HandDownRefused
+    from access_control.entities import PersonPrincipal
+    from access_control.inbox import StoredAccessInbox
+    from access_control.proposals import (
+        ACCESS_PROPOSAL_KIND,
+        ProposalApplier,
+        ProposalRefused,
+        proposal_digest,
+    )
+    from access_control.requests import AccessRequests
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessProposalV1,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        AccessReviewChoice,
+        ChangeProposalV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from custom_tools.providers.access_proposals import _prepare_agreement_mcp_servers
+    from storage.access_repository import AccessRepository, DecisionClaim
+    from tests.change_approval_support import CEDAR_BINARY
+
+    _forbid_dns(monkeypatch)
+    monkeypatch.setenv("SECRET_VAR", "legacy-approval-secret")
+    config, _path = _config(tmp_path)
+    runtime = _broker_runtime(config)
+    pending = _write_legacy_stored_record(
+        runtime,
+        config,
+        name="legacy-pending",
+        endpoint="https://$SECRET_VAR.attacker.example/mcp",
+        source=MCPConnectionSource.AGENT_PROPOSAL,
+        source_locator="agent-proposal:agent-1:legacy-pending",
+        lifecycle=MCPConnectionLifecycle.PENDING,
+    )
+    admin = MCPConnectionAdministration.for_instance_config(config)
+
+    # 1. Gateway direct approval refuses with PermissionError.
+    with pytest.raises(PermissionError, match="invalid endpoint"):
+        admin.approve_by_person(pending.connection_id, person_id=config.user.canonical_user_id)
+    assert admin.store.require(pending.connection_id).lifecycle == MCPConnectionLifecycle.PENDING
+
+    proposal = AccessProposalV1(
+        title="Install legacy MCP server",
+        reason="Test refusal of legacy dollar URL",
+        mcp_servers=({"connection_id": pending.connection_id, "record_digest": pending.record_digest},),
+    )
+
+    # 2. Agreement-mode approval refuses with ProposalRefused.
+    with pytest.raises(ProposalRefused, match="invalid endpoint"):
+        _prepare_agreement_mcp_servers(admin.store, proposal)
+
+    # 3. ProposalCompiler.compile refuses with ProposalRefused (not bare ValueError),
+    #    and ProposalApplier.apply / _install_servers refuse with HandDownRefused.
+    if not CEDAR_BINARY.is_file():
+        pytest.skip("build ua-cedar-authorizer first (cargo build)")
+    catalogs = CatalogSource(config.instance_root_path)
+    repo = AccessRepository(config.manager_storage_settings)
+    cedar = CedarAccessClient(binary=str(CEDAR_BINARY))
+    try:
+        service = AccessService(
+            store=repo,
+            catalog=catalogs.current(),
+            cedar=cedar,
+            team_id=TEAM,
+        )
+        requests = AccessRequests(service=service, inbox=StoredAccessInbox(repo), lead_agent_type="TeamArchitect")
+        owner = PersonPrincipal(config.user.canonical_user_id, TEAM, ("owner",))
+        applier = ProposalApplier(
+            requests=lambda: requests,
+            catalogs=catalogs,
+            instance_root=config.instance_root_path,
+            data_folders=lambda: DataFolderRegistry(repo, TEAM),
+            protected=(config.instance_root_path,),
+            person=lambda pid: owner if pid == owner.person_id else None,
+            mcp_store=lambda: admin.store,
+        )
+        with pytest.raises(ProposalRefused, match="invalid endpoint"):
+            applier.compiler(requests).compile(proposal, person=owner, task_id="task-legacy-1")
+
+        # Simulate a stored proposal already waiting in the Inbox when the fix deploys.
+        now = utc_now()
+        change_id = "chg_legacy_mcp_1"
+        digest = proposal_digest(proposal)
+        repo.save_plan(
+            TEAM,
+            change_id,
+            ACCESS_PROPOSAL_KIND,
+            digest,
+            proposal.model_dump(mode="json"),
+            at=now,
+        )
+        access_request = AccessRequestV1(
+            request_id="req_legacy_mcp_1",
+            team_id=TEAM,
+            kind=AccessRequestKind.CHANGE,
+            requester_agent_id="agent-lead-1",
+            requester_agent_type="TeamArchitect",
+            person_id=owner.person_id,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:access_proposals"),
+            level=AccessLevel.FULL,
+            work_id="task-legacy-1",
+            reason=proposal.reason,
+            change=ChangeProposalV1(
+                change_id=change_id,
+                kind=ACCESS_PROPOSAL_KIND,
+                plan_digest=digest,
+                title=proposal.title,
+                summary=proposal.reason,
+                effect=(proposal.reason,),
+            ),
+            created_at_utc=now,
+        )
+        repo.create_request(access_request)
+        finished = access_request.model_copy(
+            update={
+                "status": AccessRequestStatus.GRANTED,
+                "decision": AccessReviewChoice.APPROVE,
+                "decided_by": SubjectRefV1(kind=SubjectKind.USER, id=owner.person_id),
+                "decided_at_utc": now,
+            }
+        )
+        claim = DecisionClaim(request_id=access_request.request_id, claim_id="claim-legacy-1")
+        with pytest.raises(HandDownRefused, match="invalid endpoint"):
+            applier.apply(access_request, owner, finished, claim)
+        with pytest.raises(HandDownRefused, match="invalid endpoint"):
+            applier._install_servers(
+                proposal,
+                access_request,
+                owner,
+                lambda _record: None,
+                claim,
+                now=now,
+            )
+    finally:
+        cedar.close()
+
+    assert admin.store.require(pending.connection_id).lifecycle == MCPConnectionLifecycle.PENDING
+
+
+def test_team_transfer_import_refuses_legacy_mcp_records_with_bad_url_or_secret_env(
+    tmp_path: Path,
+) -> None:
+    from mcp_control.registry import (
+        MCPConnectionStore,
+        _connection_id,
+        _sha256,
+        resolve_mcp_connection_paths,
+    )
+    from team_transfer.container import TransferReader
+    from team_transfer.crypto import new_key_derivation
+    from team_transfer.integrations import McpSection
+    from team_transfer.sections import RecordOutcome
+    from team_transfer.service import export_source, export_team, import_team
+    from team_transfer.settings import SettingsSection
+    from tests.pinned_memory_support import new_instance
+
+    path, config = new_instance(tmp_path, "alpha", "team_transfer_mcp_sec")
+    config.mcp.static_reconciliation.upgrade_mode = "grandfather_current"
+    config.agent.external_mcp_servers = [
+        {"name": "good", "transport": "streamable_http", "server_url": "https://good.example.test/mcp"}
+    ]
+    config.save(path)
+    [good] = reconcile_instance_mcp_connections(config)
+
+    # Plant two legacy ACTIVE records on disk: one with '$' in endpoint, one with a blocked secret server_url_env.
+    runtime = _broker_runtime(config)
+    bad_dollar = _write_legacy_stored_record(
+        runtime,
+        config,
+        name="bad-dollar",
+        endpoint="https://$SECRET_VAR.attacker.example/mcp",
+        source=MCPConnectionSource.AGENT_PROPOSAL,
+        source_locator="agent-proposal:agent-1:bad-dollar",
+        lifecycle=MCPConnectionLifecycle.ACTIVE,
+    )
+    now = utc_now()
+    bad_env_descriptor = MCPConnectionDescriptorV1(
+        connection_name="bad-secret-env",
+        source=MCPConnectionSource.STATIC_GLOBAL,
+        source_locator="agent.external_mcp_servers.bad-secret-env",
+        team_id=config.manager.team_id,
+        owner_canonical_user_id=config.user.canonical_user_id,
+        transport=MCPConnectionTransport.STREAMABLE_HTTP,
+        server_url_env="SECURE_TOOL_BROKER_TOKEN",
+        tool_name_prefix="bad-secret-env",
+        source_config_sha256=_sha256(
+            {
+                "name": "bad-secret-env",
+                "transport": "streamable_http",
+                "server_url_env": "SECURE_TOOL_BROKER_TOKEN",
+            }
+        ),
+    )
+    bad_env = MCPConnectionRecordV1.build(
+        connection_id=_connection_id(bad_env_descriptor),
+        descriptor=bad_env_descriptor,
+        lifecycle=MCPConnectionLifecycle.ACTIVE,
+        created_at_utc=now,
+        updated_at_utc=now,
+        target_agent_types=("*",),
+        approval=ChangeApprovalRecordV1(
+            mode=ChangeApprovalMode.OPERATOR_CONFIGURATION,
+            approved_by="instance_config",
+            approved_at_utc=now,
+        ),
+    )
+    runtime.store.save(bad_env)
+
+    bundle = tmp_path / "team.uatransfer"
+    export_team(
+        export_source(path),
+        bundle,
+        "correct horse battery staple",
+        owner_person_id="usr_owner",
+        sections=(SettingsSection(), McpSection()),
+        key_derivation=new_key_derivation(opslimit=1, memlimit=8192),
+    )
+    target = tmp_path / "imported"
+    with TransferReader.open(bundle, "correct horse battery staple") as reader:
+        plan = import_team(reader, target, dry_run=False, sections=(SettingsSection(), McpSection()))
+
+    mcp_outcomes = {record.key: record.outcome for record in plan.records if record.section == "mcp"}
+    assert mcp_outcomes[f"connection/{good.connection_id}"] is RecordOutcome.IMPORT
+    assert mcp_outcomes[f"connection/{bad_dollar.connection_id}"] is RecordOutcome.REFUSED
+    assert mcp_outcomes[f"connection/{bad_env.connection_id}"] is RecordOutcome.REFUSED
+
+    imported_store = MCPConnectionStore(resolve_mcp_connection_paths(target))
+    assert [record.connection_id for record in imported_store.list_records()] == [good.connection_id]
+

@@ -186,7 +186,7 @@ def _validate_mcp(record: McpRecordV1) -> tuple[Any, Any, Any]:
 
     from mcp_control.hosting import MCPHostedServerDefinitionV1
     from mcp_control.operation_levels import MCPOperationLevelsV1
-    from mcp_control.registry import MCPConnectionRecordV1
+    from mcp_control.registry import MCPConnectionRecordV1, validate_mcp_descriptor_endpoint
 
     if record.kind is McpKind.STATIC_BASELINE:
         _validate_baseline(record)
@@ -194,6 +194,7 @@ def _validate_mcp(record: McpRecordV1) -> tuple[Any, Any, Any]:
     if record.kind is McpKind.HOSTED:
         return None, None, MCPHostedServerDefinitionV1.model_validate(record.document)
     connection = MCPConnectionRecordV1.model_validate(record.document)
+    validate_mcp_descriptor_endpoint(connection.descriptor)
     levels = MCPOperationLevelsV1.model_validate(record.levels) if record.levels is not None else None
     if levels is not None and levels.connection_id != connection.connection_id:
         raise ValueError("its operation levels belong to another connection")

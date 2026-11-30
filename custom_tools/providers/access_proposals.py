@@ -375,7 +375,7 @@ def _prepare_agreement_proposal(
 def _prepare_agreement_mcp_servers(store: Any, proposal: AccessProposalV1) -> list[Any]:
     """Validate every proposed MCP server record before activating any of them."""
 
-    from mcp_control.registry import MCPConnectionLifecycle
+    from mcp_control.registry import MCPConnectionLifecycle, validate_mcp_descriptor_endpoint
 
     records: list[Any] = []
     seen: set[str] = set()
@@ -391,6 +391,12 @@ def _prepare_agreement_mcp_servers(store: Any, proposal: AccessProposalV1) -> li
                 f"The MCP server {record.descriptor.connection_name} is not the pending server you proposed; "
                 "propose it again."
             )
+        try:
+            validate_mcp_descriptor_endpoint(record.descriptor)
+        except ValueError as exc:
+            raise ProposalRefused(
+                f"The MCP server {record.descriptor.connection_name} has an invalid endpoint: {exc}"
+            ) from exc
         records.append(record)
     return records
 

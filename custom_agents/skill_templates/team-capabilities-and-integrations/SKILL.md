@@ -146,8 +146,9 @@ service offers.
 - Do not pass non-empty `mcp_profile_names` to `instantiate_agent`; agents use
   an installed MCP server through access to its tool.
 - **External MCP servers**: check `mcp_connections(action="list")`, then call
-  `mcp_connections(action="propose")` once with a secret-free Streamable HTTP
-  endpoint and a short reason grounded in the person's request: it records the
+  `mcp_connections(action="propose")` once with a secret-free literal Streamable
+  HTTP endpoint (no `$NAME`/`${NAME}` environment references) and a short reason
+  grounded in the person's request: it records the
   server and asks an administrator, on one review card, to install it and let
   you (and any `target_agent_types` you name) use all of its tools for this
   person's work; you may hand it on to workers. Your task waits for the
