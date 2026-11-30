@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from aiohttp import ClientSession, UnixConnector
 
 from assistant_gateway.adapter_host.client_state import AdapterHostClientStateStore
 from assistant_gateway.adapter_host.composition import build_adapter_host_policy
@@ -42,6 +43,8 @@ from assistant_gateway.adapter_host.service import (
     canonical_configuration_digest,
 )
 from assistant_gateway.adapter_host.transport import (
+    AUTHORIZATION_HEADER,
+    HOST_ID_HEADER,
     AdapterHostClient,
     AdapterHostServer,
     AdapterHostTransportError,
@@ -51,6 +54,8 @@ from assistant_gateway.contracts.adapter_host_v1 import (
     ACCESS_REVIEW_DECISION_COMMAND,
     ADAPTER_HOST_PROTOCOL_VERSION,
     AdapterCapabilityV1,
+    AdapterHealthStateV1,
+    AdapterHeartbeatV1,
     AdapterProtocolLimitsV1,
     AdapterRegistrationV1,
     AdapterResumePositionV1,
@@ -416,13 +421,15 @@ async def test_http_transport_returns_403_for_cli_and_cross_channel_spoofing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     token_env = "TEST_CHANNEL_BINDING_TOKEN"
-    monkeypatch.setenv(token_env, "t" * 48)
+    token = "t" * 48
+    monkeypatch.setenv(token_env, token)
+    socket_path = f"/tmp/ua-adapter-cb-{new_id_suffix()}.sock"
     settings = AdapterHostSettings(
         enabled=True,
         host_id=HOST_ID,
         allowed_host_ids=[HOST_ID],
         token_env_var=token_env,
-        unix_socket_path=f"/tmp/ua-adapter-cb-{new_id_suffix()}.sock",
+        unix_socket_path=socket_path,
         upload_dir="uploads",
         client_state_path="client.db",
         limits=_limits().model_dump(mode="json"),
@@ -433,30 +440,96 @@ async def test_http_transport_returns_403_for_cli_and_cross_channel_spoofing(
     client = AdapterHostClient(settings, instance_root=tmp_path)
     await server.start()
     await client.start()
+    headers = {
+        HOST_ID_HEADER: HOST_ID,
+        AUTHORIZATION_HEADER: f"Bearer {token}",
+    }
     try:
         registration = await client.register(_registration())
         assert registration.session_epoch
 
-        for bad_channel in ("cli", "CLI", " cli ", "discord"):
-            with pytest.raises(AdapterHostTransportError) as in_err:
-                await client.submit(
-                    _inbound(
-                        registration.session_epoch,
-                        channel_name=bad_channel,
-                        idem=f"in-{bad_channel.strip()}",
-                    )
-                )
-            assert in_err.value.error_code == "channel_not_allowed"
+        # Send raw wire JSON over the Unix socket so literal unstripped whitespace
+        # (" cli ") reaches the server and we assert the exact HTTP 403 status code.
+        async with ClientSession(connector=UnixConnector(path=socket_path)) as raw_http:
+            for index, bad_channel in enumerate(("cli", "CLI", " cli ", "discord"), start=1):
+                inbound_payload = {
+                    "protocol_version": ADAPTER_HOST_PROTOCOL_VERSION,
+                    "message_type": "channel.inbound.v1",
+                    "request_id": f"req-raw-in-{index}",
+                    "idempotency_key": f"raw-in-{index}",
+                    "plugin_id": PLUGIN_ID,
+                    "adapter_instance_id": ADAPTER_ID,
+                    "session_epoch": registration.session_epoch,
+                    "stream_position": index,
+                    "channel_name": bad_channel,
+                    "external_user_id": "100200300",
+                    "chat_id": "chat-1",
+                    "text": "hello from spoofed wire payload",
+                    "received_at_utc": NOW.isoformat(),
+                }
+                async with raw_http.post(
+                    "http://localhost/v1/adapter-host/requests",
+                    headers=headers,
+                    json=inbound_payload,
+                ) as response:
+                    assert response.status == 403
+                    body = await response.json()
+                    assert body["error_code"] == "channel_not_allowed"
 
-            with pytest.raises(AdapterHostTransportError) as cmd_err:
-                await client.submit(
-                    _command(
-                        registration.session_epoch,
-                        channel_name=bad_channel,
-                        idem=f"cmd-{bad_channel.strip()}",
-                    )
-                )
-            assert cmd_err.value.error_code == "channel_not_allowed"
+                command_payload = {
+                    "protocol_version": ADAPTER_HOST_PROTOCOL_VERSION,
+                    "message_type": "channel.command.v1",
+                    "request_id": f"req-raw-cmd-{index}",
+                    "idempotency_key": f"raw-cmd-{index}",
+                    "plugin_id": PLUGIN_ID,
+                    "adapter_instance_id": ADAPTER_ID,
+                    "session_epoch": registration.session_epoch,
+                    "stream_position": index,
+                    "channel_name": bad_channel,
+                    "external_user_id": "100200300",
+                    "chat_id": "chat-1",
+                    "command_name": "interactive.raw",
+                    "arguments": {"raw_text": "/help"},
+                    "received_at_utc": NOW.isoformat(),
+                }
+                async with raw_http.post(
+                    "http://localhost/v1/adapter-host/requests",
+                    headers=headers,
+                    json=command_payload,
+                ) as response:
+                    assert response.status == 403
+                    body = await response.json()
+                    assert body["error_code"] == "channel_not_allowed"
+
+            # Reserved-prefix current_session_key on an allowed channel is also refused with HTTP 403.
+            for index, bad_key in enumerate(("cli:instance-test", " cli:instance-test "), start=1):
+                smuggled_payload = {
+                    "protocol_version": ADAPTER_HOST_PROTOCOL_VERSION,
+                    "message_type": "channel.command.v1",
+                    "request_id": f"req-raw-smuggle-{index}",
+                    "idempotency_key": f"raw-smuggle-{index}",
+                    "plugin_id": PLUGIN_ID,
+                    "adapter_instance_id": ADAPTER_ID,
+                    "session_epoch": registration.session_epoch,
+                    "stream_position": index,
+                    "channel_name": "telegram",
+                    "external_user_id": "100200300",
+                    "chat_id": "chat-1",
+                    "command_name": "interactive.raw",
+                    "arguments": {
+                        "raw_text": "/stop session",
+                        "current_session_key": bad_key,
+                    },
+                    "received_at_utc": NOW.isoformat(),
+                }
+                async with raw_http.post(
+                    "http://localhost/v1/adapter-host/requests",
+                    headers=headers,
+                    json=smuggled_payload,
+                ) as response:
+                    assert response.status == 403
+                    body = await response.json()
+                    assert body["error_code"] == "session_key_not_allowed"
 
         assert repository.list_inbox_for_recovery(limit=10) == []
         assert handler.inbound == []
@@ -1000,15 +1073,21 @@ async def test_handler_refuses_reserved_channels_even_without_service(
         attachments=SimpleNamespace(),  # type: ignore[arg-type]
     )
 
-    with pytest.raises(ValueError):
+    with pytest.raises(AdapterHostServiceError) as in_exc:
         await handler.handle_inbound(
             _inbound("epoch-1", channel_name=channel_name, bypass_pydantic=bypass_pydantic)
         )
-    with pytest.raises(ValueError):
+    assert in_exc.value.http_status == 403
+    assert in_exc.value.error_code == "channel_not_allowed"
+
+    with pytest.raises(AdapterHostServiceError) as cmd_exc:
         await handler.handle_command(
             _command("epoch-1", channel_name=channel_name, bypass_pydantic=bypass_pydantic)
         )
-    with pytest.raises(ValueError):
+    assert cmd_exc.value.http_status == 403
+    assert cmd_exc.value.error_code == "channel_not_allowed"
+
+    with pytest.raises(AdapterHostServiceError) as review_exc:
         await handler.handle_command(
             _command(
                 "epoch-1",
@@ -1018,6 +1097,8 @@ async def test_handler_refuses_reserved_channels_even_without_service(
                 bypass_pydantic=bypass_pydantic,
             )
         )
+    assert review_exc.value.http_status == 403
+    assert review_exc.value.error_code == "channel_not_allowed"
 
     assert app.resolve_calls == []
     assert app.send_calls == []
@@ -1111,7 +1192,7 @@ async def test_handler_rejects_cli_and_cross_channel_current_session_key_smuggli
         attachments=SimpleNamespace(),  # type: ignore[arg-type]
     )
 
-    with pytest.raises(ValueError):
+    with pytest.raises(AdapterHostServiceError) as exc:
         await handler.handle_command(
             _command(
                 accepted.session_epoch,
@@ -1123,6 +1204,8 @@ async def test_handler_rejects_cli_and_cross_channel_current_session_key_smuggli
                 bypass_pydantic=bypass_pydantic,
             )
         )
+    assert exc.value.http_status == 403
+    assert exc.value.error_code == "session_key_not_allowed"
 
     assert app.command_calls == []
 
@@ -1145,7 +1228,7 @@ async def test_handler_requires_exact_channel_match_on_active_session_and_fails_
         lambda: None,
         attachments=SimpleNamespace(),  # type: ignore[arg-type]
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(AdapterHostServiceError) as case_exc:
         await handler.handle_command(
             _command(
                 "epoch-1",
@@ -1156,6 +1239,8 @@ async def test_handler_requires_exact_channel_match_on_active_session_and_fails_
                 },
             )
         )
+    assert case_exc.value.http_status == 403
+    assert case_exc.value.error_code == "session_key_not_allowed"
     assert app.command_calls == []
 
     # Minimal stub without get_active_session fails closed when non-empty key is given.
@@ -1171,7 +1256,7 @@ async def test_handler_requires_exact_channel_match_on_active_session_and_fails_
         lambda: None,
         attachments=SimpleNamespace(),  # type: ignore[arg-type]
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(AdapterHostServiceError) as minimal_exc:
         await minimal_handler.handle_command(
             _command(
                 "epoch-1",
@@ -1182,6 +1267,8 @@ async def test_handler_requires_exact_channel_match_on_active_session_and_fails_
                 },
             )
         )
+    assert minimal_exc.value.http_status == 403
+    assert minimal_exc.value.error_code == "session_key_not_allowed"
     assert minimal_calls == []
 
 
@@ -1283,3 +1370,454 @@ async def test_handler_allows_legitimate_registered_channel_inbound_commands_and
     assert review_deliveries[0].text == "Allowed by Example User."
     assert len(app.review_calls) == 1
     assert app.review_calls[0].channel_name == "telegram"
+
+
+# --- F1: outbox delivery channel/policy validation, active policy checks on session/heartbeat, outbox_corruption ---
+
+
+def _heartbeat(epoch: str, *, idem: str = "hb-1") -> AdapterHeartbeatV1:
+    return AdapterHeartbeatV1(
+        protocol_version=ADAPTER_HOST_PROTOCOL_VERSION,
+        message_type="adapter.heartbeat.v1",
+        heartbeat_id=f"hb-{idem}",
+        idempotency_key=idem,
+        plugin_id=PLUGIN_ID,
+        adapter_instance_id=ADAPTER_ID,
+        session_epoch=epoch,
+        state=AdapterHealthStateV1.READY,
+        observed_at_utc=NOW,
+    )
+
+
+def _delivery_event(
+    epoch: str,
+    *,
+    channel_name: str,
+    plugin_id: str = PLUGIN_ID,
+    adapter_instance_id: str = ADAPTER_ID,
+    event_id: str = "evt-1",
+    idem: str = "evt-idem-1",
+) -> GatewayDeliveryEventV1:
+    return GatewayDeliveryEventV1(
+        protocol_version=ADAPTER_HOST_PROTOCOL_VERSION,
+        message_type="gateway.delivery.v1",
+        event_id=event_id,
+        idempotency_key=idem,
+        plugin_id=plugin_id,
+        adapter_instance_id=adapter_instance_id,
+        session_epoch=epoch,
+        stream_position=1,
+        channel_name=channel_name,
+        session_key="session-1",
+        chat_id="chat-1",
+        text="response text",
+        emitted_at_utc=NOW,
+    )
+
+
+@pytest.mark.parametrize("bad_channel", ("cli", "CLI", "local", "website", "web_chat", "discord"))
+def test_list_events_refuses_pre_upgrade_reserved_and_cross_channel_outbox_rows(
+    tmp_path: Path, bad_channel: str
+) -> None:
+    service, repository, _clock = _service(tmp_path)
+    accepted = service.register(_peer(), _registration())
+    assert accepted.session_epoch
+
+    forged_event = _delivery_event(
+        accepted.session_epoch,
+        channel_name=bad_channel,
+        event_id=f"evt-{bad_channel}",
+        idem=f"idem-{bad_channel}",
+    )
+    repository.enqueue_outbox(
+        event_id=forged_event.event_id,
+        idempotency_key=forged_event.idempotency_key,
+        plugin_id=PLUGIN_ID,
+        adapter_instance_id=ADAPTER_ID,
+        payload_json=json.dumps(encode_adapter_host_message_v1(forged_event), sort_keys=True),
+        max_pending_events=10,
+    )
+
+    with pytest.raises(AdapterHostServiceError) as exc:
+        service.list_events(
+            _peer(),
+            plugin_id=PLUGIN_ID,
+            adapter_instance_id=ADAPTER_ID,
+            session_epoch=accepted.session_epoch,
+            after_position=0,
+            limit=10,
+        )
+    assert exc.value.http_status == 403
+    assert exc.value.error_code == "channel_not_allowed"
+
+
+def test_list_events_refuses_mismatched_plugin_or_corrupt_outbox_rows(
+    tmp_path: Path,
+) -> None:
+    # Mismatched plugin_id / adapter_instance_id in persisted payload -> 403 adapter_instance_not_allowed
+    service_a, repo_a, _ = _service(tmp_path / "mismatch")
+    accepted_a = service_a.register(_peer(), _registration())
+    assert accepted_a.session_epoch
+    mismatched_event = _delivery_event(
+        accepted_a.session_epoch,
+        channel_name="telegram",
+        plugin_id="builtin.other",
+        adapter_instance_id="instance-test:builtin.other",
+    )
+    repo_a.enqueue_outbox(
+        event_id=mismatched_event.event_id,
+        idempotency_key=mismatched_event.idempotency_key,
+        plugin_id=PLUGIN_ID,
+        adapter_instance_id=ADAPTER_ID,
+        payload_json=json.dumps(encode_adapter_host_message_v1(mismatched_event), sort_keys=True),
+        max_pending_events=10,
+    )
+    with pytest.raises(AdapterHostServiceError) as mismatch_exc:
+        service_a.list_events(
+            _peer(),
+            plugin_id=PLUGIN_ID,
+            adapter_instance_id=ADAPTER_ID,
+            session_epoch=accepted_a.session_epoch,
+            after_position=0,
+            limit=10,
+        )
+    assert mismatch_exc.value.http_status == 403
+    assert mismatch_exc.value.error_code == "adapter_instance_not_allowed"
+
+    # Corrupt JSON, invalid contract JSON, and non-delivery contract message -> 500 outbox_corruption
+    bad_payloads = (
+        ("not-json", "corrupt_json"),
+        ("[]", "non_object_json"),
+        (json.dumps({"message_type": "gateway.delivery.v1"}), "invalid_contract"),
+        (
+            json.dumps(
+                encode_adapter_host_message_v1(
+                    _inbound(accepted_a.session_epoch, channel_name="telegram")
+                ),
+                sort_keys=True,
+            ),
+            "non_delivery_message",
+        ),
+    )
+    for payload_json, label in bad_payloads:
+        sub_dir = tmp_path / label
+        service_b, repo_b, _ = _service(sub_dir)
+        accepted_b = service_b.register(_peer(), _registration())
+        assert accepted_b.session_epoch
+        repo_b.enqueue_outbox(
+            event_id=f"evt-{label}",
+            idempotency_key=f"idem-{label}",
+            plugin_id=PLUGIN_ID,
+            adapter_instance_id=ADAPTER_ID,
+            payload_json=payload_json,
+            max_pending_events=10,
+        )
+        with pytest.raises(AdapterHostServiceError) as corrupt_exc:
+            service_b.list_events(
+                _peer(),
+                plugin_id=PLUGIN_ID,
+                adapter_instance_id=ADAPTER_ID,
+                session_epoch=accepted_b.session_epoch,
+                after_position=0,
+                limit=10,
+            )
+        assert corrupt_exc.value.http_status == 500
+        assert corrupt_exc.value.error_code == "outbox_corruption"
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_list_events_and_downloads_fail_closed_when_policy_removed_or_narrowed(
+    tmp_path: Path,
+) -> None:
+    repo = SqliteAdapterHostRepository(str(tmp_path / "adapter_host.db"))
+    first_service, _repo, _clock = _service(
+        tmp_path,
+        policy=_telegram_policy(tmp_path, channel_names=frozenset({"telegram", "signal"})),
+        repository=repo,
+    )
+    accepted = first_service.register(
+        _peer(), _registration(channel_names=("telegram", "signal"))
+    )
+    assert accepted.session_epoch
+
+    staged = first_service.stage_outbound_attachment(
+        plugin_id=PLUGIN_ID,
+        adapter_instance_id=ADAPTER_ID,
+        payload=b"attachment-bytes",
+        filename="note.txt",
+        content_type="text/plain",
+        kind="document",
+    )
+    signal_event = _delivery_event(
+        accepted.session_epoch,
+        channel_name="signal",
+        event_id="evt-signal-1",
+        idem="idem-signal-1",
+    )
+    await first_service.enqueue_event(signal_event)
+
+    # 1. Policy narrows channels from {"telegram", "signal"} to {"telegram"} across restart:
+    # existing registration cannot renew lease, poll events, or read outbound attachments.
+    narrowed_service, _repo, _clock = _service(
+        tmp_path,
+        policy=_telegram_policy(tmp_path, channel_names=frozenset({"telegram"})),
+        repository=repo,
+    )
+    with pytest.raises(AdapterHostServiceError) as hb_narrowed:
+        narrowed_service.heartbeat(_peer(), _heartbeat(accepted.session_epoch, idem="hb-narrowed"))
+    assert hb_narrowed.value.http_status == 403
+    assert hb_narrowed.value.error_code == "channel_not_allowed"
+
+    with pytest.raises(AdapterHostServiceError) as ev_narrowed:
+        narrowed_service.list_events(
+            _peer(),
+            plugin_id=PLUGIN_ID,
+            adapter_instance_id=ADAPTER_ID,
+            session_epoch=accepted.session_epoch,
+            after_position=0,
+            limit=10,
+        )
+    assert ev_narrowed.value.http_status == 403
+    assert ev_narrowed.value.error_code == "channel_not_allowed"
+
+    with pytest.raises(AdapterHostServiceError) as dl_narrowed:
+        narrowed_service.read_outbound_attachment(
+            _peer(),
+            plugin_id=PLUGIN_ID,
+            adapter_instance_id=ADAPTER_ID,
+            session_epoch=accepted.session_epoch,
+            object_id=staged.attachment_id,
+        )
+    assert dl_narrowed.value.http_status == 403
+    assert dl_narrowed.value.error_code == "channel_not_allowed"
+
+    # Even after re-registering under narrowed ("telegram",) policy, the previously queued
+    # "signal" outbox event is still refused on list_events().
+    reregistered = narrowed_service.register(
+        _peer(), _registration(registration_id="reg-narrowed-2", channel_names=("telegram",))
+    )
+    assert reregistered.session_epoch
+    with pytest.raises(AdapterHostServiceError) as ev_post_rereg:
+        narrowed_service.list_events(
+            _peer(),
+            plugin_id=PLUGIN_ID,
+            adapter_instance_id=ADAPTER_ID,
+            session_epoch=reregistered.session_epoch,
+            after_position=0,
+            limit=10,
+        )
+    assert ev_post_rereg.value.http_status == 403
+    assert ev_post_rereg.value.error_code == "channel_not_allowed"
+
+    # 2. Policy removes plugin completely across restart:
+    # heartbeat(), list_events(), and read_outbound_attachment() all fail closed with 403.
+    removed_policy = AdapterHostPolicy(
+        gateway_instance_id="instance-test",
+        plugins={},
+        limits=_limits(),
+        lease_seconds=30,
+        upload_ticket_ttl_seconds=60,
+        upload_dir=tmp_path / "uploads",
+    )
+    removed_service, _repo, _clock = _service(tmp_path, policy=removed_policy, repository=repo)
+    with pytest.raises(AdapterHostServiceError) as hb_removed:
+        removed_service.heartbeat(_peer(), _heartbeat(reregistered.session_epoch, idem="hb-removed"))
+    assert hb_removed.value.http_status == 403
+    assert hb_removed.value.error_code == "plugin_not_allowlisted"
+
+    with pytest.raises(AdapterHostServiceError) as ev_removed:
+        removed_service.list_events(
+            _peer(),
+            plugin_id=PLUGIN_ID,
+            adapter_instance_id=ADAPTER_ID,
+            session_epoch=reregistered.session_epoch,
+            after_position=0,
+            limit=10,
+        )
+    assert ev_removed.value.http_status == 403
+    assert ev_removed.value.error_code == "plugin_not_allowlisted"
+
+    with pytest.raises(AdapterHostServiceError) as dl_removed:
+        removed_service.read_outbound_attachment(
+            _peer(),
+            plugin_id=PLUGIN_ID,
+            adapter_instance_id=ADAPTER_ID,
+            session_epoch=reregistered.session_epoch,
+            object_id=staged.attachment_id,
+        )
+    assert dl_removed.value.http_status == 403
+    assert dl_removed.value.error_code == "plugin_not_allowlisted"
+
+    # 3. Policy changes adapter_instance_id for the plugin: heartbeat fails closed with 403.
+    changed_instance_policy = AdapterHostPolicy(
+        gateway_instance_id="instance-test",
+        plugins={
+            PLUGIN_ID: AdapterPluginPolicy(
+                plugin_id=PLUGIN_ID,
+                adapter_instance_id="instance-test:builtin.telegram:v2",
+                allowed_host_ids=frozenset({HOST_ID}),
+                configuration_digest=canonical_configuration_digest(CONFIGURATION),
+                plugin_api_version="1",
+                channel_names=frozenset({"telegram"}),
+                capabilities=frozenset({AdapterCapabilityV1.INBOUND_TEXT}),
+            )
+        },
+        limits=_limits(),
+        lease_seconds=30,
+        upload_ticket_ttl_seconds=60,
+        upload_dir=tmp_path / "uploads",
+    )
+    changed_service, _repo, _clock = _service(
+        tmp_path, policy=changed_instance_policy, repository=repo
+    )
+    with pytest.raises(AdapterHostServiceError) as hb_changed:
+        changed_service.heartbeat(_peer(), _heartbeat(reregistered.session_epoch, idem="hb-changed"))
+    assert hb_changed.value.http_status == 403
+    assert hb_changed.value.error_code == "adapter_instance_not_allowed"
+
+
+# --- F2: idempotent register() retry validates persisted channel_names_json and configuration_digest ---
+
+
+def test_idempotent_register_retry_fails_closed_on_corrupt_stale_or_mismatched_registration(
+    tmp_path: Path,
+) -> None:
+    service, repository, _clock = _service(tmp_path)
+    request = _registration(registration_id="reg-idempotent-1")
+    accepted = service.register(_peer(), request)
+    assert accepted.session_epoch
+
+    # Matching persisted row still retries idempotently and returns the same epoch.
+    retried = service.register(_peer(), request)
+    assert retried.accepted is True
+    assert retried.session_epoch == accepted.session_epoch
+
+    reg = repository.get_registration(PLUGIN_ID, ADAPTER_ID)
+    assert reg is not None
+
+    for bad_channels_json in ("not-json", '["cli"]', '["telegram", "signal"]'):
+        repository.save_registration(
+            type(reg)(**{**reg.__dict__, "channel_names_json": bad_channels_json})
+        )
+        with pytest.raises(AdapterHostServiceError) as exc:
+            service.register(_peer(), request)
+        assert exc.value.http_status == 403
+        assert exc.value.error_code == "channel_not_allowed"
+
+    # Valid channels but mismatched stored configuration_digest also fails closed.
+    repository.save_registration(
+        type(reg)(
+            **{
+                **reg.__dict__,
+                "channel_names_json": '["telegram"]',
+                "configuration_digest": "0" * 64,
+            }
+        )
+    )
+    with pytest.raises(AdapterHostServiceError) as digest_exc:
+        service.register(_peer(), request)
+    assert digest_exc.value.http_status == 403
+    assert digest_exc.value.error_code == "configuration_digest_mismatch"
+
+
+# --- F3: early session_key validation at accept_request and structured refusal in _process_record ---
+
+
+@pytest.mark.parametrize(
+    ("bad_key", "bypass_pydantic"),
+    [
+        ("cli", False),
+        ("cli:instance-test", False),
+        ("CLI:instance-test", False),
+        ("local:default", False),
+        ("website:web-chat:1", False),
+        ("web_chat:session-1", False),
+        (" session_tg_active ", True),
+        (123, False),
+    ],
+)
+def test_accept_request_refuses_reserved_and_malformed_current_session_key_before_admission(
+    tmp_path: Path, bad_key: Any, bypass_pydantic: bool
+) -> None:
+    service, repository, _clock = _service(tmp_path)
+    accepted = service.register(_peer(), _registration())
+    assert accepted.session_epoch
+
+    with pytest.raises(AdapterHostServiceError) as exc:
+        service.accept_request(
+            _peer(),
+            _command(
+                accepted.session_epoch,
+                channel_name="telegram",
+                arguments={"raw_text": "/stop", "current_session_key": bad_key},
+                bypass_pydantic=bypass_pydantic,
+            ),
+        )
+    assert exc.value.http_status == 403
+    assert exc.value.error_code == "session_key_not_allowed"
+    assert repository.list_inbox_for_recovery(limit=10) == []
+
+
+@pytest.mark.asyncio
+async def test_process_record_persists_session_key_not_allowed_from_gateway_handler(
+    tmp_path: Path,
+) -> None:
+    tg_session = GatewaySession(
+        session_key="session_tg_active",
+        conversation_id="conv_tg_active",
+        channel_name="telegram",
+        user_id="100200300",
+        chat_id="chat-1",
+    )
+    app = _StubGatewayApplication(
+        active_sessions={("telegram", "100200300", "chat-1", None): tg_session}
+    )
+    service_ref: list[AdapterHostApplicationService | None] = [None]
+    handler = GatewayAdapterRequestHandler(
+        app,  # type: ignore[arg-type]
+        lambda: service_ref[0],
+        attachments=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    service, repository, _clock = _service(tmp_path, handler=handler)
+    service_ref[0] = service
+
+    accepted = service.register(_peer(), _registration())
+    assert accepted.session_epoch
+
+    # Cross-channel non-reserved session key passes syntax check at accept_request()
+    # and is refused by GatewayAdapterRequestHandler against the route's active session.
+    cmd = _command(
+        accepted.session_epoch,
+        channel_name="telegram",
+        arguments={
+            "raw_text": "/stop session",
+            "current_session_key": "session_discord_other",
+        },
+        position=1,
+        idem="cross-channel-session-1",
+    )
+    admitted = service.accept_request(_peer(), cmd)
+    assert admitted.status == "accepted"
+
+    record = repository.get_inbox_by_idempotency(
+        authenticated_host_id=HOST_ID,
+        plugin_id=PLUGIN_ID,
+        adapter_instance_id=ADAPTER_ID,
+        registration_epoch=accepted.session_epoch,
+        idempotency_key=cmd.idempotency_key,
+    )
+    assert record is not None
+
+    await service._process_record(record)
+
+    assert app.command_calls == []
+    updated = repository.get_inbox_by_idempotency(
+        authenticated_host_id=HOST_ID,
+        plugin_id=PLUGIN_ID,
+        adapter_instance_id=ADAPTER_ID,
+        registration_epoch=accepted.session_epoch,
+        idempotency_key=cmd.idempotency_key,
+    )
+    assert updated is not None
+    assert updated.status == "failed"
+    assert updated.error_code == "session_key_not_allowed"

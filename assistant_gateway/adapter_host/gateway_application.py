@@ -18,6 +18,7 @@ from assistant_gateway.adapter_host.replied_messages import replied_message_from
 from assistant_gateway.adapter_host.service import (
     AdapterHostApplicationService,
     AdapterHostRequestHandler,
+    AdapterHostServiceError,
 )
 from assistant_gateway.inbound_attachments import AttachmentValidationError
 from assistant_gateway.interactive_apps.host_ports import InteractiveAppAttachmentStore
@@ -73,7 +74,7 @@ class GatewayAdapterRequestHandler(AdapterHostRequestHandler):
             validated_channel = validate_hosted_adapter_channel_name(
                 message.channel_name
             )
-        except ValueError:
+        except ValueError as exc:
             LOGGER.warning(
                 "Hosted adapter handler refused reserved or invalid channel. "
                 "event=adapter_handler_channel_rejected plugin_id=%s "
@@ -82,7 +83,11 @@ class GatewayAdapterRequestHandler(AdapterHostRequestHandler):
                 message.adapter_instance_id,
                 message.channel_name,
             )
-            raise
+            raise AdapterHostServiceError(
+                "channel_not_allowed",
+                str(exc),
+                http_status=403,
+            ) from exc
         service = self._service_resolver()
         if service is not None:
             service.assert_channel_allowed_for_plugin(
@@ -107,7 +112,11 @@ class GatewayAdapterRequestHandler(AdapterHostRequestHandler):
                 message.plugin_id,
                 message.channel_name,
             )
-            raise ValueError("interactive.raw current_session_key must be a string.")
+            raise AdapterHostServiceError(
+                "session_key_not_allowed",
+                "interactive.raw current_session_key must be a string.",
+                http_status=403,
+            )
         stripped = raw_session_key.strip()
         if not stripped:
             return None
@@ -119,8 +128,10 @@ class GatewayAdapterRequestHandler(AdapterHostRequestHandler):
                 message.plugin_id,
                 message.channel_name,
             )
-            raise ValueError(
-                f"Adapter command current_session_key {stripped!r} targets a reserved local channel."
+            raise AdapterHostServiceError(
+                "session_key_not_allowed",
+                f"Adapter command current_session_key {stripped!r} targets a reserved local channel.",
+                http_status=403,
             )
         if raw_session_key != stripped:
             LOGGER.warning(
@@ -130,8 +141,10 @@ class GatewayAdapterRequestHandler(AdapterHostRequestHandler):
                 message.plugin_id,
                 message.channel_name,
             )
-            raise ValueError(
-                "interactive.raw current_session_key must not have surrounding whitespace."
+            raise AdapterHostServiceError(
+                "session_key_not_allowed",
+                "interactive.raw current_session_key must not have surrounding whitespace.",
+                http_status=403,
             )
         get_active_session = getattr(self._application, "get_active_session", None)
         active = (
@@ -156,9 +169,11 @@ class GatewayAdapterRequestHandler(AdapterHostRequestHandler):
                 message.plugin_id,
                 message.channel_name,
             )
-            raise ValueError(
+            raise AdapterHostServiceError(
+                "session_key_not_allowed",
                 f"Adapter command current_session_key {stripped!r} is not the active session "
-                f"for channel {message.channel_name!r}."
+                f"for channel {message.channel_name!r}.",
+                http_status=403,
             )
         return stripped
 
