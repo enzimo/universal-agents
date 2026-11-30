@@ -41,6 +41,7 @@ from assistant_gateway.application.request_context import (
 )
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_coordinator import (
+    MESSAGE_NOT_SENT_RECONNECTING_TEXT,
     GatewayResponseCoordinator,
 )
 from assistant_gateway.application.response_models import GatewayResponse
@@ -63,6 +64,7 @@ from custom_messages.contracts.task_v1 import (
     TaskStatus,
 )
 from custom_messages.enums import MessageMetaType, RequesterType
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
 
 # Shown after a refused answer when the next question is shown in its reply.
@@ -210,6 +212,8 @@ class GatewayClarificationCore:
         if not parent_task_id:
             return False
         manager_id = self._manager.manager_id
+        # Conservatively keep waiting questions open while no team lead is known
+        # or while the gateway is reconnecting to the message server.
         if manager_id is None or not self._manager.connected:
             return True
         session = self._session_repository.get_session(pending_query.session_key)
@@ -519,6 +523,27 @@ class GatewayClarificationApplication:
                     published=published,
                     correlation_id=correlation_id,
                     session_key=session_key,
+                )
+            )
+        except GatewayMessageServerReconnecting:
+            # The transport refused it before sending anything (the message
+            # server is reconnecting), so the question stays open and the
+            # person is told to answer again instead of getting no reply.
+            if published:
+                raise
+            self._questions.release_answer(question)
+            self._logger.warning(
+                "A person's answer was not sent while the message server is reconnecting. "
+                "event=gateway_question_answer_reconnecting task_query_id=%s correlation_id=%s session_key=%s",
+                task_query_id,
+                correlation_id,
+                session_key,
+            )
+            return not_sent(
+                self._local_responses.create(
+                    text=MESSAGE_NOT_SENT_RECONNECTING_TEXT,
+                    message_type=NOTE_MESSAGE_TYPE,
+                    conversation_id=question.conversation_id,
                 )
             )
         except GatewayAuthorityTokenUnavailable:

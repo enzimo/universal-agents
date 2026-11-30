@@ -49,7 +49,7 @@ from access_control.account_sharing import TeamAccountSharing, fixed_sharing, fi
 from access_control.caller_tokens import BrokerCaller
 from access_control.cedar import CedarAccessClient
 from access_control.data_folders import folder_roots_provider
-from access_control.decisions import FILES_TOOL_ID, AccessService
+from access_control.decisions import FILES_TOOL_ID, REASON_ACCESS_DENIED, AccessService
 from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
 from access_control.authority_verifier import (
     AuthorityTokenVerifier,
@@ -91,7 +91,6 @@ logger = logging.getLogger(__name__)
 
 REASON_IDENTITY_REJECTED = "access_identity_rejected"
 REASON_UNLISTED_HOST = "access_unlisted_host"
-REASON_ACCESS_DENIED = "access_denied"
 
 
 @dataclass(frozen=True)
@@ -322,6 +321,8 @@ class BrokerAccessGate:
         *,
         is_file: bool = True,
         level: AccessLevel = AccessLevel.WRITE,
+        consume: bool = True,
+        operation_id: str | None = None,
     ) -> AccessDecisionV1 | None:
         """Decide one file or folder use with the same verified agent and person as ``check``.
 
@@ -362,7 +363,9 @@ class BrokerAccessGate:
             is_file=is_file,
             level=level,
             task_id=work_id,
+            consume=consume,
             hand_on_for_task=True,
+            operation_id=operation_id,
         )
 
     def check(

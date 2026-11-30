@@ -1344,7 +1344,6 @@ def test_c33_register_existing_source_refuses_dropping_sealbox_records_and_allow
         CREDENTIAL_REPLACEMENT_FORM_ONLY,
     )
 
-    monkeypatch.setenv("C28_ENV_SECRET", "env-token-value")
     monkeypatch.setattr(
         credential_catalog,
         "sealbox_tenant_environment",
@@ -1363,21 +1362,23 @@ def test_c33_register_existing_source_refuses_dropping_sealbox_records_and_allow
         lambda source_ref, **_k: "resolved-secret-value",
     )
 
-    # 1. Moving a lasting Sealbox-backed key to an env-var source is refused BEFORE writing or deleting anything.
+    # 1. Moving a lasting Sealbox-backed key to a password-manager item is refused BEFORE writing or deleting anything.
     _save_temp_credential("svc", scope=USER_SCOPE, expires_at=None)
     r1_key = "team-nats-agents:default:svc:api_token"
-    refused_env = register_existing_source(
+    refused_move = register_existing_source(
         {
             "credential_key": "svc",
             "field_name": "api_token",
-            "env_var": "C28_ENV_SECRET",
+            "source": "bitwarden",
+            "item_id": "c33-bw-item",
+            "field_ref": "password",
         },
         scope=USER_SCOPE,
     )
-    assert refused_env.status == "error"
-    assert (refused_env.content or {}).get("error_code") == CREDENTIAL_REPLACEMENT_FORM_ONLY
-    assert (refused_env.content or {}).get("dropped_sealbox_records") == [r1_key]
-    assert (refused_env.content or {}).get("form_creation_action") == "secure_credential_collection_request"
+    assert refused_move.status == "error"
+    assert (refused_move.content or {}).get("error_code") == CREDENTIAL_REPLACEMENT_FORM_ONLY
+    assert (refused_move.content or {}).get("dropped_sealbox_records") == [r1_key]
+    assert (refused_move.content or {}).get("form_creation_action") == "secure_credential_collection_request"
     assert deleted_items == []
     # Catalog entry remains unchanged on its Sealbox record.
     still_there = credential_catalog.load_catalog(scope=USER_SCOPE).credentials["svc"]

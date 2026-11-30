@@ -257,7 +257,10 @@ each. They run in parallel on as many workers as the team allows:
   Deliberate expiry does not create a failed-message report. A receive loop that
   ends anyway is not restarted: it is logged (`event=nats_pull_loop_stopped`) and
   shown as a problem on the Status page, which notifies administrators. Before
-  this change an ended message was gone, with only a log line left.
+  this change an ended message was gone, with only a log line left. A loop
+  that ends because the connection closed for good logs
+  `event=nats_pull_connection_closed` instead, and the process exits (see
+  [NATS connection outages](#nats-connection-outages)).
 - **Claims.** A worker that admits a delegated task sends `DelegatedTaskClaimedV1`
   to the requester, which records the holder (`storage/delegated_task_repository.py`)
   and checks only that worker. Tasks still in a queue are neither probed nor timed
@@ -2086,7 +2089,8 @@ CLI files (`secure_tool_broker/task_files.py`) and the gateway workspace
 browser use `safe_open` too. Sensitive names (env files such as `team.env`, SSH private
 keys, `.pem` files, credential folders such as `.ssh`) come from one list,
 `access_control/sensitive_paths.py`, used by the file tools, the shell tool's
-path arguments, attachments in both directions and the workspace browser, so
+path arguments, attachments in both directions, the workspace browser and the
+broker's staged CLI files, so
 no check refuses a name another one lets through. `notify_user` attachments
 (from the person's folder, `team/`, `agents/`, a data folder, or something
 shared with the person, when the agent-side decision allowed reading it) are
@@ -2360,7 +2364,34 @@ The broker and the runtime share the catalog package, which imports only
 contracts, because the broker never imports agent code. The broker checks
 every `gh`/`gog` command line with one unambiguous parser and runs exactly the
 checked arguments; local files named by a command are copied through a private
-folder and limited to the requesting person's folders.
+folder and limited to the requesting person's folders. Credential names
+(`access_control/sensitive_paths.py`) are refused first, for every input,
+output and file written below an output folder, before any access decision,
+with the file tools' `sensitive_path_denied` code. Each remaining file is
+also decided by the access service (`secure_tool_broker/task_files.py` through
+`BrokerAccessGate.decide_folder_for_context`), with the same verified agent and
+person as the broker's action check, by the same rules as the agent's file
+tools. In a default install every role's standard access already includes
+writing in `team/` and `agents/`, so what usually refuses a file there is a
+block or the person's own access, not a worker's hand-on limit. The broker
+runs outside the code sandbox with the credentials, so this check is the only
+one between an agent's file and, for example, Google Drive. Inputs are decided
+for read and outputs for write before the command runs, without spending
+one-time grants; the inputs' uses are spent right before the process starts,
+after the person's sign-in is ready, so any refusal before that (another file,
+a missing Google sign-in) leaves them for a retry. After the command runs,
+every file it wrote (each file below an output folder, because the CLI picks
+those names) is decided again, all before any is written, so a block added
+while the command ran, or one on a single file name, a credential name or a
+misspelling refuses the whole publish and writes nothing. Files are then
+written one by one, so a failure while writing (for example, a target that is
+now a hard-linked file or a folder) can leave earlier files written; the
+error reply lists them in `local_files_written`. All checks of one broker call
+share one operation id, so a one-time grant counts that call as one use however
+many files it names; uses of different one-time grants are spent one at a
+time, not in one transaction. With authorization off the decision
+returns nothing and only the folder limits apply; a broker without an access
+gate refuses every local file.
 
 Agent-run shell and Python commands execute in a Linux Landlock sandbox outside
 OpenShell mode. Path checks on command text cannot contain code that builds
@@ -2826,8 +2857,8 @@ names with no ASCII letters list the parent directly): `custom_tools/file_access
 runs the check after the access decision (so unauthorized callers get no
 existence or filename oracle), `notify_user` runs the agent-side `file_access`
 decision before gateway attachment validation, `assistant_gateway/attachments.py` and
-`secure_tool_broker/task_files.py` run it on their located paths (note that
-broker-staged CLI task files check location and spelling only), and
+`secure_tool_broker/task_files.py` runs it after the file's access decision,
+like the file tools, and
 `custom_agents/code_access.py` skips stored folder grants whose spelling no
 longer matches disk with a structured warning and sandbox note. Non-existent
 components (new files being created or future block/grant targets) are not
@@ -2870,14 +2901,45 @@ and `ProposalApplier`), naming the containing folder to grant instead (or
 `_prepare_hand_down`, `approve_pending`, `GatewayAccessCommands.grant`, and
 `assistant_cli._access_grant` run disk checks only after authority checks pass,
 and `AccessRequests.submit` refuses `users/…` targets and agent/person blocks
-before any disk check. However, because `request_access` (`AccessRequests.submit`)
-and `propose_access_change` (`ProposalCompiler.compile`) check already-registered
-data folders when asked, an unblocked requester without read access to a
-registered data folder can still learn both the on-disk spelling of an existing
-path (up to its first mismatched component) and whether a path there is an
-existing file (refused immediately) versus missing (waits for review); newly
-proposed data folders are skipped until `ProposalApplier` runs after
-administrator approval.
+before any disk check. `request_access` (`AccessRequests.submit`) and
+`propose_access_change` (`ProposalCompiler.compile`, through its
+`can_read_folder` callback) then run the file-path refusal and the
+exact-spelling check at request time only when the requester can already read
+the folder holding the named path (`access_control.folders.parent_folder_for_read_check`,
+decided by `AccessService.can_read_folder`: the same agent-side and person-side
+Cedar decision as a folder read, including what the team lead may hand on for
+the task, with no decision record and no one-time use consumed; like the real
+read, it checks only that hand-on's own folder on disk, so a folder that has
+become a file is not readable here either). Otherwise no reply depends on the
+disk: the request is stored unchanged and goes to review the same way whether
+or not the path exists. A worker that cannot read the folder holding the path
+gets from the team lead only a hand-down that waits for approval (checked when
+it is approved); one that would be active at once is not made, because it
+would need the disk check, so the request goes to a person instead
+(`HandDownDiskCheck` `"pending_only"`). Automatic hand-down of folder and file
+access is therefore limited to workers that can already read the folder
+holding the path (tools are unaffected). Newly proposed data folders are not
+checked until `ProposalApplier` runs after administrator approval.
+Rationale: the request-time checks only save a review round trip, and checking
+paths the requester cannot read gave it an existence and spelling oracle (PR
+#228 review, CRIT-1/F10). Because more defects now reach the apply step, a
+confirmed target defect found there (`FolderTargetRefused`: a file path, a
+misspelling or a malformed id; `ProposalFolderTargetRefused` from the compiler)
+closes the request as `AccessRequestStatus.REFUSED` with the reason in
+`apply_error` and nothing stored (the applier rolls back first, then
+`AccessRequests._close_refused` records the outcome in a second transaction that
+closes the request only while it still waits, keeping the `grant_ids` of a
+hand-down that waited for the approval, which closing denies), logs
+`event=access_request_closed_refused` (a refusal that leaves the request waiting
+logs `access_decision_folder_target_refused`), and the usual ids-only
+`AccessRequestResolvedV1` resumes the waiting task, which reads the reason from
+the store (`decision_response`, also in the batch restart directive). A target
+that cannot be checked right now (`PathSpellingUnverifiableError`, including a
+data folder root that cannot be opened) keeps the request waiting so a later
+approval can apply it. The Inbox shows a refused approval as **Approved, not
+applied** with the reason, chat buttons close with it, and workflows show it as
+`apply_failed`: it holds its step open until a request made after it in the
+same step succeeds (it granted nothing, so the corrected request replaces it).
 Misspelled existing targets are refused with the disk's exact spelling up to the
 first mismatched component at every grant, block, restriction, request, proposal,
 and share creation site. `AccessService._prepare_hand_down` refuses to hand on a folder when the
@@ -3503,6 +3565,17 @@ server to the person who proposed it), fills credential slots from the calling
 person's own account link, then the team's while the team shares the server, and returns a refusal's reason,
 tool, operation, level and next step as the JSON body of its 403, which the
 agent's MCP client gives to the model (`custom_agents/sdk/strands/mcp.py`).
+Remote MCP server URLs are strictly literal (`mcp_control/registry.py`,
+`mcp_control/transports.py`, `secure_tool_broker/mcp_runtime.py`): `server_url`
+never expands `$NAME` or `${NAME}` environment variables and rejects unencoded
+`$`, operator environment materialization applies only to `headers` and `stdio`
+fields (`command`, `args`, `env`, `cwd`), `server_url_env` is restricted to
+operator-owned static/profile configs and non-secret, non-internal variables
+(never `docker/secret_env_vars.yaml` entries, removed secret variables,
+`SECURE_TOOL_BROKER_*`/`SEALBOX_*` prefixes, or `*_FILE` variables) with no
+re-expansion of the resolved value, and legacy stored records violating these
+rules are refused at approval, team transfer import, and broker connect time
+before DNS resolution.
 Rationale: installing a server is a team decision, like a new web API tool,
 while using it is each person's decision for their own work.
 
@@ -4108,6 +4181,44 @@ still pass the credential-shape check. The broker derives identity from
 the signed task context and chooses the credential from the tool's account link
 on every use.
 
+Catalog credentials never read process environment variables, `team.env`, or
+`*_FILE` pointers (`secure_tool_broker/credential_catalog.py`). The broker's
+environment holds internal secrets such as the gateway signing key and the
+broker token. If an agent could point a catalog key at an environment variable,
+a brokered action could send those secrets out, and an unset name would tell the
+agent which variables exist.
+
+`credential.register_existing_source` therefore:
+
+- accepts only password-manager items an agent can name (`bitwarden`,
+  `onepassword`, `keepass`, `vault`; Sealbox is refused for the reason given
+  under temporary credentials below). A request that names `source: env` or an
+  environment variable is refused before any catalog or source lookup with
+  `credential_env_source_unsupported`; the log names owner, agent and the
+  requested variable (cut to 128 characters), never a value.
+- over an existing key, follows the same exact-layout rule as
+  `credential.collect` (described below): only non-secret details may change,
+  so an agent cannot re-point an existing key's secret at an environment
+  variable or at another item.
+
+Catalog entries saved by older versions with `source: env` are no longer
+resolved. Using one fails with `credential_env_source_removed`, also when a
+later password-manager fallback on the same field fails, because re-entering
+the credential is what fixes it. The broker logs one warning per such entry,
+listing each env field with its variable name but never a value
+(`warn_legacy_env_catalog_entry`), at startup and when a team transfer imports
+the entry (`secure_tool_broker/credential_transfer.py`); neither refuses to
+start or import. The startup scan reads the catalog read-only and decodes rows
+one at a time (`scan_all_credentials_readonly`), so one unreadable row is
+logged with its owner and key and does not hide the others. An entry whose only
+references are env or Sealbox can be removed through the deletion form, inside
+the same per-key lock and compare-and-delete flow as any other deletion; an
+entry that also names an external password-manager item cannot, so the warning
+tells the person to re-enter it through the secure form or `/link`.
+`CatalogSourceRef` keeps its `env_var` and `file_fallback` fields and its
+`source` field description unchanged but unused, so the frozen team-transfer
+formats do not change and the warning can still name the old variable.
+
 ### Temporary credentials and the broker janitor
 
 People can save a Sealbox-backed password, token, or auth file with an expiry
@@ -4180,13 +4291,14 @@ or clear one, and non-Sealbox write sources refuse an expiry
     removed, or reclassified), only existing non-secret metadata values may
     change, and every existing secret field either stays untouched (by omitting
     it from the request or, in `credential.register_existing_source`, naming
-    its exact current stored env or password-manager references) or, in
+    its exact current stored password-manager references) or, in
     `credential.collect` only, rotates to a store-generated value
     (`store_generated_secret`) on its existing stored record; any other change
     is refused before writing with `credential_replacement_form_only`.
     Rotation never touches a field registered from an existing source
     (`value_source="existing_source"`): that value belongs to an environment
-    variable, a password-manager item or a record the broker did not write.
+    variable (in entries saved by older versions), a password-manager item or
+    a record the broker did not write.
     Agents never name a stored record (`credential_record_name_not_allowed`),
     because a name an agent picks can point at a record that belongs to
     something else, such as the person's stored sign-in or model key in the
@@ -4209,7 +4321,7 @@ or clear one, and non-Sealbox write sources refuse an expiry
     write one secret and then fail on the next. `credential.register_existing_source`
     refuses secret-field inline values, and both actions refuse any Sealbox
     record already referenced by another catalog key (`temporary_only=False`),
-    while first registration of a new env or password-manager key keeps
+    while first registration of a new password-manager key keeps
     working. Every agent write (`credential.capture_file`,
     `credential.collect`, `credential.register_existing_source`) records agent
     provenance (agent type, person) rather than person approval, never
@@ -4226,9 +4338,37 @@ or clear one, and non-Sealbox write sources refuse an expiry
     place" note on `capture_file_not_found`), marks `credential.capture_file`
     and `credential.collect` as `outcome_unknown` writes in `secure_cli` on
     transport timeout/error, and sends the person one
-    `AccessNoticeKind.CREDENTIAL_CAPTURED` Inbox notice naming the agent type,
-    display name, and UTC deletion time unless
-    `security_layer.credential_catalog.notify_on_agent_capture` is `false`.
+    `AccessNoticeKind.CREDENTIAL_CAPTURED` Inbox notice. Before writing to
+    Sealbox and again before catalog commit (inside `_make_overwrite_guard`),
+    the broker reads the person's active personal account links for
+    `credential_key` through the shared link helper
+    (`secure_tool_broker.credential_links.active_links_for_credential`, shared
+    with `secure_tool_broker.janitor`), failing closed with
+    `capture_links_check_unavailable` when the access store is missing or raises
+    and refusing pre-write with `capture_linked_field_mismatch` when the
+    captured `field_name` does not cover every injection field read by those
+    active links (Call 1 refuses before any write; Call 2 narrows the
+    concurrent link-creation window during the Sealbox write and rolls back the
+    fresh Sealbox record on refusal or read failure). After the catalog commit
+    succeeds, `capture_file_credential` reads the person's active links once
+    more (`_refresh_notice_plan_after_save`) and builds `linked_tools` and the
+    notice from that read, falling back to the pre-save set with a warning if
+    the post-save read fails (never refusing after commit). Routine unlinked
+    captures send the notice (worded as "saved" or "replaced") unless
+    `security_layer.credential_catalog.notify_on_agent_capture` is `false`;
+    captures onto a key used by any of the person's active account links (on
+    re-capture or first capture) keep the links working with the new value and
+    **always** send a notice naming the credential, the linked tools' catalog
+    display names, the expiry, and `/link <tool>` undo commands even when that
+    setting is `false`, because changing what a linked tool signs in with is not
+    routine. Owed linked notices use a deterministic `notice_id` derived from
+    the capture's fresh Sealbox record id and are persisted atomically with the
+    catalog row in `pending_capture_notices` (`CredentialCatalogStore.put_credential`),
+    cleared on successful immediate delivery, and retried idempotently by the
+    maintenance janitor (`janitor.retry_pending_capture_notices` inside
+    `clean_expired_credentials`) if immediate delivery fails or the broker
+    restarts before delivery. Success results also return `replaced` (bool) and
+    `linked_tools` (sorted catalog tool ids) so the agent can tell the person.
 
 - **Why catalog expiry checks are the primary guard and Sealbox TTL is a second
   guard.** Every Sealbox write for a temporary credential passes `--ttl <seconds
@@ -4832,7 +4972,27 @@ the person's current roles decide what the press may do.
 
 Every web chat route, chat command and Settings view names its signed-in route
 with `GatewayRouteContextV1` (`assistant_gateway/application/route_context.py`);
-`SignedInPerson` turns that route into the person it acts for. People's
+`SignedInPerson` turns that route into the person it acts for.
+
+Hosted chat adapters running in the external adapter host (`execution: adapter_host`)
+are strictly bound to the exact channel names registered under their operator-owned
+allowlist and can never claim or impersonate reserved local or gateway-internal
+channels (`cli`, `local`, `website`, `web_chat`, matched case-insensitively and
+whitespace-stripped; `assistant_gateway/adapter_host/channels.py`). Those
+reserved channels are refused fail-closed when building policy or host specs
+(`adapter_host/composition.py`, `adapter_host/runtime.py`,
+`adapter_host/remote_host.py`), at registration (`AdapterHostApplicationService.register`,
+HTTP 403 `reserved_channel_not_allowed`), before capability checks, duplicate
+lookup, or inbox admission on every inbound message and command
+(`AdapterHostApplicationService.accept_request`, HTTP 403 `channel_not_allowed`),
+on crash-recovery replay (`_process_record`) and outbound queueing
+(`enqueue_event`), and again inside `GatewayAdapterRequestHandler.handle_inbound`
+and `handle_command` (`adapter_host/gateway_application.py`). For `interactive.raw`
+commands, `GatewayAdapterRequestHandler` also rejects any `current_session_key`
+that targets a reserved local channel prefix or does not match the active session
+of the adapter's exact `(channel_name, external_user_id, chat_id, thread_id)` route,
+preventing a hosted adapter from impersonating the local `cli` console owner or
+acting on another channel's session. People's
 controls for MCP connections and hosted servers
 (`assistant_gateway/mcp_controls.py`) and for installed-procedure proposals
 (`assistant_gateway/installed_procedures.py`, listed, added or rejected in
@@ -5107,7 +5267,84 @@ automatically hand on, using `AccessService.may_hand_on_for_task`: it shares
 the actual delegation checks but writes nothing. The call's access decision
 still rechecks and creates the task grant. A default tool grants no access,
 and a successful load reports only functions the agent's definition and
-operator settings offer. TeamLead asks for a
+operator settings offer. A skill may name the groups its procedure uses in its
+`SKILL.md` frontmatter (`metadata: {ua-tools: "..."}`); activating it runs the
+same per-group load (`custom_tools/providers/tool_loading.py`
+`load_skill_tool_groups`), names groups the agent lacks as not available without
+suggesting `request_access` (a declaration says what the skill can use, not what
+one task needs), and never loads an MCP server, whose tools load on their own
+from access. With `agent.tool_presentation` (default `index_and_scripts`; `index` and
+`full_definitions` remain selectable in `runtime_settings/tool_presentation_contract.py`),
+held tools outside the catalog's `always_shown` groups and per-function
+`always_shown` entries (`ua_definitions/access/tools/functions.yaml`, such as
+`memory`, `get_known_agents`, and `get_available_agent_types`—kept in full
+because live runs showed models skipping or mis-calling `memory` when it lived
+only in the index, while `fn:agent_management`'s rarer control functions stay
+indexed) wait in a compact one-line prompt index (`custom_agents/tool_index.py`,
+`custom_agents/tool_signatures.py`). Each index line shows required inputs plus
+catalog-declared optional `key_inputs` (suffix `?`, validated against each
+tool's real JSON schema in `tests/test_access_catalog.py`) so models do not have
+to guess common optional fields like `query` (`knowledge_search`, `searxng`) or
+`objective_id` (`objectives`), and omits functions marked `pauses_task: true` (such as `wait` and `long_wait`) from
+`run_tool_script` because scripts cannot pause on a Strands interrupt. Tool scripts
+(`custom_agents/tool_script_runtime.py`) run inside the Landlock sandbox with no
+folders, TCP closed, and a Linux seccomp-bpf filter (`custom_tools/code_sandbox_exec.py`)
+denying `socket`, `socketpair`, and `io_uring_setup`, every non-native system call
+ABI and, on x86_64, every x32 call (x32 calls share the native ABI tag and would
+otherwise skip the per-call checks), so UDP, TCP, and other sockets
+stay blocked even through `ctypes`; when a host cannot provide Landlock ABI 4 or
+the seccomp socket filter (or the operator turned the sandbox off), tool scripts are
+treated as off with one logged warning (`event=tool_scripts_unavailable`) and
+`run_tool_script` and `[script]` marks are withheld. In `full_definitions`,
+`call_tool`, `describe_tools`, and `run_tool_script` are all withheld. In index
+setups, a non-empty `agent.tool_allowlist` keeps `call_tool` and `describe_tools`
+automatically so indexed tools remain callable (`[]` still allows no tools, and
+`agent.tool_blocklist` still applies).
+
+The always-shown `call_tool(name, inputs)` (`custom_agents/tool_calling.py`)
+reaches any indexed function in one model step without paying a `use_tools`
+round-trip first: its hook decides `call_tool` itself with `decide_call`, then
+rewrites the call to the real function before every other hook so the access
+hook, approvals, the trail, and changes-first ordering act on that function.
+Live runs showed recurring model call shapes that `call_tool` now handles
+directly (each logged with a structured `event=`): a single-function group id
+(`fn:calculator`, or a multi-function group narrowed to one function by the
+agent's tool settings) unwraps to that function through one agent-aware resolver
+(`custom_agents/tool_loading.py::group_target_resolver`) shared by `CallToolHook`,
+`ChangesFirstToolExecutor`, and every stream/history reader; a multi-function group id returns
+that group's index lines and signatures (with a complete `request_access` hint
+when unheld); an active `StructuredOutputTool` turn decision is rewritten in
+place so Strands `extract_result` captures it instead of derailing on a refusal;
+`describe_tools` and `find_tools` forward directly; recursion into `call_tool`
+and `use_tools` stays refused. While streaming tool inputs,
+`StreamingToolUseUnwrapper` (`custom_agents/tool_use_unwrap.py`) caches partial
+target extraction per `toolUseId` in O(1) and parses JSON once at completion so
+large inputs do not stall the event loop and repeated `"name"` keys report only
+the function that runs. Direct calls by name to indexed functions also run
+through `OnRequestToolHook` (`custom_agents/tool_loading.py`) without loading
+their group into `LoadedTools` or consuming a `max_tools_per_request` slot,
+keeping the same authorization-off guard and appending the full signature on
+errors just like `call_tool`; skills then report their catalog groups as
+callable through `call_tool` instead of loading their definitions.
+
+To cut per-call input tokens alongside tool indexing, task-specific guidance
+that only some requests need lives in bundled skills under
+`custom_agents/skill_templates/` attached by `custom_agents/strands_team.py`:
+`STANDARD_RUNTIME_SKILL_DIRS` for all skills-enabled agents (`xurl`, `hf-cli`,
+`secure-credential-workflows`, `runtime-operations-workflows`,
+`shell-execution-workflows`, `convert-documents-to-markdown`, and
+`publishing-and-user-guides`) and `TEAM_ARCHITECT_SKILL_DIRS` for TeamArchitect
+(`long-horizon-plan-execution`, `team-settings-and-channels`,
+`team-capabilities-and-integrations`, and `scheduled-specialist-coverage`). Every-task
+rules—safety, access, approvals, `apply_change`, refusal handling, and never-do
+rules—stay in the always-sent prompts (`custom_agents/agent_instructions.py`,
+`ua_definitions/agent_definitions/prompts/team_architect.md`) with one-line
+pointers telling agents when to open each skill. `ToolIndexHook` replaces only its
+own block in the current system prompt so `AgentSkills`'s `<available_skills>` menu
+stays intact on first invocation and across index updates. `scripts/measure_tool_context.py`
+and `tests/test_tool_presentation_budget.py` measure both system prompt tokens
+and tool definition/index tokens per role so future edits cannot silently erode
+either budget. TeamLead asks for a
 higher cap with the runtime setting `model.max_tools_per_request`
 (`custom_agents/model_tool_limit.py`), for its own model or, with
 `target_agent_type`, a worker type's (workers at their cap report it in their
@@ -6011,8 +6248,9 @@ apart, even with `allow_reconnect=False`, so the report sets
 and records the server's own error from `error_cb`, since nats-py then raises
 only a generic `NoServersError`. The launcher's 30-second limit stays as the
 backstop for a server that accepts connections and stops answering. Long-running
-services keep nats-py's retries, so they wait for a NATS server that is still
-starting.
+services keep the first-connection retries (60, two seconds apart), so they
+wait for a NATS server that is still starting; once connected, they retry
+without limit (see [NATS connection outages](#nats-connection-outages)).
 
 The Docker bundle can supervise NATS, optional PostgreSQL, the manager, startup
 specialists, gateway, website, activity collector, secure broker, and execution
@@ -6025,6 +6263,84 @@ Runtime logs, task history, execution digests, schedule telemetry, agent and hos
 records, and anomaly records support diagnosis. The activity collector consumes curated
 events into a separate read model. It does not route Tasks or treat manager
 tables as its control plane.
+
+### NATS connection outages
+
+Every long-lived process keeps its NATS connection through an outage of any
+length, says truthfully whether it is connected, and stops when the
+connection closes for good, so its supervisor restarts it (in the Docker
+bundle, `docker/launch_headless.py` stops the other processes when one exits
+and the container's restart policy starts it again). Before this
+(audit finding 16, 2026-11), nats-py gave up after 60 reconnect attempts,
+about two minutes; the client then stayed closed while the process ran on and
+`connected` still said True, so a NATS restart longer than that left
+processes that looked healthy but never received work again.
+
+- **Reconnect without limit.** `NatsTransportAdapter.connect()`
+  (`custom_transport/nats_adapter.py`) makes the first connection with 60
+  attempts two seconds apart, so a process started before NATS still fails in
+  about two minutes, and after it succeeds sets `max_reconnect_attempts=-1`.
+  The client callbacks log `event=nats_disconnected`, `event=nats_reconnected`
+  and `event=nats_closed_unexpected` with the server (credentials removed from
+  its address), the attempt and the last error; repeated reconnect errors are
+  thinned. After a reconnect the adapter checks the streams again, because the
+  server it reached may have lost its JetStream state: streams that are missing
+  or changed close the client (`event=nats_reconnect_topology_mismatch`), so
+  the process exits and its restart sets them up again; a check that keeps
+  failing for another reason is retried a few times and then logged
+  (`event=nats_reconnect_topology_check_failed`) with the connection kept.
+- **Real connected state.** `connected` is True only while the client is
+  connected, never while it is reconnecting. A publish during a reconnect
+  waits up to 10 seconds (`PUBLISH_RECONNECT_WAIT_SECONDS`) and then raises
+  `TransportReconnectingError` (`custom_transport/base.py`) without handing the
+  message to nats-py's buffer, so a message reported as not sent is never
+  delivered later (owner's decision, 2026-11-29). One small gap remains: a
+  connection that drops in the moment between that check and the write keeps
+  that one message in nats-py's buffer and sends it when NATS returns, possibly
+  late. The gateway's NATS runtime (`assistant_gateway/nats_manager_runtime.py`)
+  passes the refusal on as `GatewayMessageServerReconnecting`
+  (`assistant_gateway/application/ports.py`), so the application layer does not
+  import the NATS adapter layer (`tests/test_gateway_command_boundaries.py`). Gateway
+  callers answer the person instead of failing
+  quietly: a chat message or command gets "Your message was not sent because
+  the gateway is reconnecting to the message server. Please send it again in
+  a moment." (the request is marked `not_sent`), a task status request says
+  status is temporarily unavailable while the gateway reconnects, an access
+  decision is saved and the agent is told by the next maintenance pass, and a
+  refused delivery receipt is logged and dropped after the delivery is
+  recorded, so deferred digests are not sent twice. Each case is logged
+  (`event=gateway_*_reconnecting`, `event=access_resolution_deferred`,
+  `event=gateway_delivery_receipt_not_sent`).
+- **Credential refusals stop retrying.** Two credential refusals with no
+  successful connection between them end the attempts
+  (`event=nats_connect_aborted` or `event=nats_reconnect_aborted`,
+  `reason=credential_refused`), as the NATS Go client does. Only a successful
+  connection resets the count: nats-py reports the socket drop that follows a
+  refusal as a separate error, and resetting on it delayed or prevented the
+  stop. A future change to issued, rotating credentials for agent adapters
+  should check this rule again.
+- **Exit on a final close.** A close the process did not ask for calls the
+  handler the process gave the adapter (`set_unexpected_close_handler`); a
+  deliberate `close()` never does. The handler is an
+  `UnexpectedCloseSignal` (`custom_transport/unexpected_close.py`): it logs
+  `event=<role>_nats_close`, starts the process's normal stop, and the entry
+  point exits with code 1 after its cleanup (`exit_if_triggered`). The agent
+  process (`strands_main.run_agent_with_signal_handlers`, `agent_nats_close`),
+  the gateway service (`assistant_cli`, `gateway_nats_close`), the
+  installation authority (`installation_authority_nats_close`) and team
+  services (`team_services_nats_close`) use it. If cleanup hangs on the dead
+  connection, a watchdog exits the process after 45 seconds
+  (`event=<role>_nats_close_exit_forced`). A spawned worker thread ends only
+  itself (`worker_nats_close`): its start record shows the crash as a
+  `RuntimeError` naming the NATS error, and a stuck cleanup is cancelled on
+  the worker's own loop (`worker_nats_close_run_cancelled`); when NATS is gone
+  for the whole process, the lead's own handler exits it.
+- **Receivers stop with the connection.** A pull receiver (`PullRunner`,
+  `custom_transport/nats_pull.py`) that sees `ConnectionClosedError` stops
+  asking, logs `event=nats_pull_connection_closed` once and leaves recovery to
+  the process exit, instead of retrying the dead client every 10 seconds. The
+  adapter drops its dead-letter reader subscriptions on close and on a failed
+  fetch, so the next read binds again.
 
 ### Upgrading an instance in place
 
@@ -7523,11 +7839,19 @@ They serve the team's address (`svc.team`) and answer, so far:
   and `.remove` (`team_services.schedules`, the durable `ManagerScheduleCommand` until
   phase 2), on the same schedule store and with the same rules
   (`custom_agents.person_schedule_controls`). A person sees and changes only the
-  schedules they own. A system schedule changes only for people who could approve a
-  `system_schedule` change: the gateway's own rule (`PersonChangeCheck`, wrapped as
-  `team_services.schedules.SystemScheduleCheck`) with the person's current roles from the
-  people copy. A change names the version the person listed (`seen_version`, the
-  listing digest); the store checks it and the change's permit in its write
+  schedules they own. Every schedule change is signed for the person the request's route
+  verifies (`GatewayScheduleApplication._resolve_change_caller`), never for the
+  instance's default person because a route or session key is missing; an unidentified
+  route is refused. Web Chat and chat commands forward the caller's route, while the
+  operator command line's `cron-*` and `heartbeat-*` commands send the console's own route
+  (`GatewayRequestContextService.console_route`) and act as the instance's person. With
+  gateway users off (`gateway.users.enabled: false`), a console route still resolves to
+  the instance's person, while a chat-app route without a canonical id is refused (even
+  for a leftover owned session). A system schedule changes only for people who could
+  approve a `system_schedule` change: the gateway's own rule (`PersonChangeCheck`,
+  wrapped as `team_services.schedules.SystemScheduleCheck`) with the person's current
+  roles from the people copy. A change names the version the person listed
+  (`seen_version`, the listing digest); the store checks it and the change's permit in its write
   transaction, and stores the reply, with the new version, in that same transaction.
   PostgreSQL locks the command's retry key before its schedule, so even concurrent
   reuse of one request id with different schedule ids cannot make two changes.

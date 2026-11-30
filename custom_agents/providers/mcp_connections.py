@@ -41,6 +41,7 @@ from mcp_control.registry import (
     normalize_mcp_transport,
     reconcile_instance_mcp_connections,
     resolve_mcp_connection_paths,
+    validate_mcp_descriptor_endpoint,
 )
 
 # Records that may still become active or are active; a new proposal with the
@@ -344,6 +345,12 @@ class MCPConnectionAdministration:
             raise PermissionError(
                 "Only pending MCP connection definitions can be approved."
             )
+        try:
+            validate_mcp_descriptor_endpoint(record.descriptor)
+        except ValueError as exc:
+            raise PermissionError(
+                f"The MCP server {record.descriptor.connection_name} has an invalid endpoint: {exc}"
+            ) from exc
         updated = self.store.update_lifecycle(
             record.connection_id,
             lifecycle=MCPConnectionLifecycle.ACTIVE,

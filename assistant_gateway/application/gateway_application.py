@@ -269,33 +269,26 @@ class GatewayApplication(Protocol):
         schedule_id: str,
         *,
         paused_until: str,
-        session_key: str | None = None,
     ) -> bool:
-        """Pause one manager-owned scheduled job."""
+        """Pause one scheduled job as the instance's own person (for the operator's command line)."""
 
     async def resume_scheduled_job(
         self,
         schedule_id: str,
-        *,
-        session_key: str | None = None,
     ) -> bool:
-        """Resume one manager-owned scheduled job."""
+        """Resume one scheduled job as the instance's own person (for the operator's command line)."""
 
     async def disable_scheduled_job(
         self,
         schedule_id: str,
-        *,
-        session_key: str | None = None,
     ) -> bool:
-        """Disable one manager-owned scheduled job."""
+        """Disable one scheduled job as the instance's own person (for the operator's command line)."""
 
     async def remove_scheduled_job(
         self,
         schedule_id: str,
-        *,
-        session_key: str | None = None,
     ) -> bool:
-        """Remove one manager-owned scheduled job."""
+        """Remove one scheduled job as the instance's own person (for the operator's command line)."""
 
     def resolve_session(
         self,

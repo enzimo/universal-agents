@@ -599,10 +599,21 @@ grants (`request_access`, `propose_access_change`, `/access grant` and
 existing file, creating or applying the grant is refused at once and names the
 containing folder to grant instead (or `/share` for a person's own file).
 `request_access` refuses blocks and private person folders before checking the
-disk; for already-registered data folders, `request_access` and
-`propose_access_change` still check on-disk spelling (up to the first mismatched
-component) and whether the named path is an existing file when asked, even if
-the requester does not yet have read access to that data folder.
+disk. `request_access` and `propose_access_change` refuse a file path or a
+misspelling at once only when the agent asking can already read the folder that
+holds the path. Otherwise the request goes to a person as usual, whether or not
+the path exists, so an agent cannot use requests to find out which files exist
+in a folder it cannot read. For the same reason, TeamLead hands folder access
+on to a worker without asking only when the worker can already read the folder
+that holds the path; otherwise a person decides, even where TeamLead could
+normally hand it on. The same checks run when an approval is applied: if
+the path turns out to be a file or misspelled, nothing is granted, the request
+closes as refused with the reason, the Inbox shows **Approved, not applied**
+with that reason, and the waiting agent is told so it can ask again with the
+corrected path. In an access workflow, the refused request holds its step open
+until the corrected request succeeds. If the folder cannot be checked at that
+moment (for example, a data folder on a network drive that is offline), the
+request keeps waiting instead.
 
 **Standard access.** Every agent and every person holds `write` on `team/` and
 `agents/` without a grant. An agent may also use the folder of the person its
@@ -933,6 +944,16 @@ administrators hold full access to team tools, members hold the standard tool
 set and sandboxed code, and anything else needs a grant. For a personal login, such as a person's
 own Google or GitHub sign-in, the person counts as its owner, so only the
 agent needs a grant.
+
+Local files a `gog` command reads or writes (`drive upload`, `--attach`,
+`--out` and similar) are decided too, file by file, for the same agent and
+person, by the same rules as the agent's own file tools. A block on a file or
+folder, or a folder the person may not use, refuses the command with
+`access_denied` before it runs. Every agent's standard access already
+includes the shared `team/` and `agents/` folders, so a worker's narrower
+handed-on access does not limit these files there. Credential files (such as `.env`,
+`team.env`, `.ssh` keys or `.pem` files) are always refused, as they are for
+the file tools, so no grant lets a command upload or overwrite one.
 
 Last, if the tool uses a stored credential, the broker picks it through an
 [account link](#account-links).
@@ -1526,6 +1547,15 @@ file with `credential.capture_file`. Captured credentials always expire
 never replace credentials a person entered or team credentials, delete the
 source file after saving, and send the person one Inbox notice unless the
 operator sets `security_layer.credential_catalog.notify_on_agent_capture: false`.
+That switch only quiets routine captures: whenever the captured key is used by
+any of the person's active account links (whether on a re-capture or a first
+capture onto a previously linked key), the links keep working with the new value
+and the broker always sends an Inbox notice naming the credential, the linked
+tools, the expiry, and how to undo it with `/link <tool>` (recorded atomically
+with the saved credential and retried by the maintenance janitor if immediate
+delivery fails), so a person never silently signs in to a linked tool with an
+agent-supplied value. Captures whose `field_name` does not cover every field
+read by those active links are refused before anything is written.
 
 Operators can list links (including each link's `[account]` or `[gate]`
 purpose) and remove them (including gate links):

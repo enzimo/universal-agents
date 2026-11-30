@@ -11,7 +11,7 @@ up first, so it acts on the schedule as named, as before.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import logging
 from typing import Any, Protocol
@@ -114,6 +114,15 @@ class GatewayScheduleListing:
 # The contract's page size for schedule lists; longer lists are read page by page.
 SCHEDULE_PAGE_SIZE = 50
 _LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _ResolvedChangeCaller:
+    """Verified caller for one schedule control change."""
+
+    person: str
+    route: GatewayRequestRoute
+    session: SessionRecord | None
 
 
 class ScheduleControlRefused(RuntimeError):
@@ -267,14 +276,30 @@ class GatewayScheduleApplication:
 
         session = self._resolve_session(session_key, route)
         person = self._person(route, session)
-        body: dict[str, Any] = {}
+        delivery_ref: str | None = None
         if not owner_wide:
             if self._delivery_refs is None:
                 _LOGGER.warning("A chat's schedule list needs the delivery reference key. "
                                 "event=gateway_schedule_delivery_ref_unavailable")
                 return GatewayScheduleListing(False, "This chat's schedules cannot be listed until an administrator "
                                                "restarts the team through the launcher to prepare its chat reference key.")
-            body["delivery_ref"] = self._delivery_refs.ref(session.session_key)
+            delivery_ref = self._delivery_refs.ref(session.session_key)
+        return await self._fetch_schedule_listing(
+            person,
+            delivery_ref=delivery_ref,
+            session_key=None if owner_wide else session.session_key,
+        )
+
+    async def _fetch_schedule_listing(
+        self,
+        person: str,
+        *,
+        delivery_ref: str | None = None,
+        session_key: str | None = None,
+    ) -> GatewayScheduleListing:
+        body: dict[str, Any] = {}
+        if delivery_ref is not None:
+            body["delivery_ref"] = delivery_ref
         listed: list[GatewayScheduleView] = []
         offset = 0
         while True:
@@ -284,7 +309,7 @@ class GatewayScheduleApplication:
             if reply.get("outcome") != "ok":
                 return GatewayScheduleListing(False, str(reply.get("message") or reply.get("outcome")))
             listed.extend(
-                GatewayScheduleView.from_wire(row, session_key=None if owner_wide else session.session_key)
+                GatewayScheduleView.from_wire(row, session_key=session_key)
                 for row in reply["schedules"]
             )
             if "next_offset" not in reply:
@@ -300,17 +325,32 @@ class GatewayScheduleApplication:
         schedule_id: str,
         *,
         paused_until: str,
+        route: GatewayRequestRoute,
         session_key: str | None = None,
         expected_record_digest: str | None = None,
     ) -> bool:
+        caller = self._resolve_change_caller(session_key, route)
+        wire_paused_until = self._pause_timestamp(paused_until, caller)
+        return await self._change(
+            "pause",
+            schedule_id,
+            person=caller.person,
+            expected_record_digest=expected_record_digest,
+            paused_until=wire_paused_until,
+        )
+
+    def _pause_timestamp(self, paused_until: str, caller: _ResolvedChangeCaller) -> str:
+        """Parse a pause time in the verified caller's time zone and format it for the wire."""
+
         try:
             moment = datetime.fromisoformat(str(paused_until).replace("Z", "+00:00"))
             if moment.tzinfo is None:
-                route = GatewayRequestRoute()
-                session = self._resolve_session(session_key, route)
-                zone = self._request_context.requester_presentation_for_session(
-                    session, self._resolved_route(route, session),
-                ).timezone or self._settings.request_timezone
+                presentation = (
+                    self._request_context.requester_presentation_for_session(caller.session, caller.route)
+                    if caller.session is not None
+                    else self._request_context.requester_presentation(caller.route)
+                )
+                zone = presentation.timezone or self._settings.request_timezone
                 moment = _local_moment(moment, zone)
         except (ValueError, KeyError):
             raise ScheduleControlRefused("invalid_request", "Use a pause time such as 2030-01-01T09:30:00, "
@@ -319,38 +359,42 @@ class GatewayScheduleApplication:
         # none of those; load them only when this command sends a wire timestamp.
         from custom_messages.wire.encoding import format_timestamp
 
-        return await self._change("pause", schedule_id, session_key=session_key,
-                                  expected_record_digest=expected_record_digest,
-                                  paused_until=format_timestamp(moment))
+        return format_timestamp(moment)
 
     async def resume(
         self,
         schedule_id: str,
         *,
+        route: GatewayRequestRoute,
         session_key: str | None = None,
         expected_record_digest: str | None = None,
     ) -> bool:
-        return await self._change("resume", schedule_id, session_key=session_key,
+        caller = self._resolve_change_caller(session_key, route)
+        return await self._change("resume", schedule_id, person=caller.person,
                                   expected_record_digest=expected_record_digest)
 
     async def disable(
         self,
         schedule_id: str,
         *,
+        route: GatewayRequestRoute,
         session_key: str | None = None,
         expected_record_digest: str | None = None,
     ) -> bool:
-        return await self._change("disable", schedule_id, session_key=session_key,
+        caller = self._resolve_change_caller(session_key, route)
+        return await self._change("disable", schedule_id, person=caller.person,
                                   expected_record_digest=expected_record_digest)
 
     async def remove(
         self,
         schedule_id: str,
         *,
+        route: GatewayRequestRoute,
         session_key: str | None = None,
         expected_record_digest: str | None = None,
     ) -> bool:
-        removed = await self._change("remove", schedule_id, session_key=session_key,
+        caller = self._resolve_change_caller(session_key, route)
+        removed = await self._change("remove", schedule_id, person=caller.person,
                                      expected_record_digest=expected_record_digest)
         if removed:
             self._delivery.remove_scheduled_target(schedule_id)
@@ -361,19 +405,16 @@ class GatewayScheduleApplication:
         action: str,
         schedule_id: str,
         *,
-        session_key: str | None,
+        person: str,
         expected_record_digest: str | None,
         paused_until: str | None = None,
     ) -> bool:
-        """One change for the signed-in person; a refusal retains its outcome and explanation."""
+        """One change for the verified person; a refusal retains its outcome and explanation."""
 
-        route = GatewayRequestRoute()
-        session = self._resolve_session(session_key, route)
-        person = self._person(route, session)
         seen = expected_record_digest
         if seen is None:
-            # A chat command names the schedule only: act on it as it is now (module docstring).
-            listing = await self.list_with_worker_assignments(session_key=session_key, route=route, owner_wide=True)
+            # A chat or CLI command names the schedule only: act on it as it is now (module docstring).
+            listing = await self._fetch_schedule_listing(person)
             if not listing.success:
                 raise TeamServicesUnavailable(listing.message)
             seen = next((item.seen_version for item in listing.schedules if item.schedule_id == schedule_id), None)
@@ -387,6 +428,37 @@ class GatewayScheduleApplication:
             raise ScheduleControlRefused(str(reply.get("outcome")), str(reply.get("message") or
                                           "The schedule was not changed. Refresh the list and try again."))
         return True
+
+    def _resolve_change_caller(
+        self,
+        session_key: str | None,
+        route: GatewayRequestRoute,
+    ) -> _ResolvedChangeCaller:
+        """Verify the caller for a schedule change; never fall back to the default person."""
+
+        if not _route_identifies_caller(route):
+            raise PermissionError("Schedule changes require a route identifying the caller.")
+        effective_route = route
+        if not self._request_context.users_enabled and not str(route.canonical_user_id or "").strip():
+            # With gateway users off, the interactive console sends channel="cli" without a
+            # canonical_user_id; canonical_user_id() maps console routes to the instance's person
+            # and leaves chat-app routes resolved to None so manager_principal refuses them.
+            inferred_person = self._request_context.canonical_user_id(route)
+            if inferred_person:
+                effective_route = replace(route, canonical_user_id=inferred_person)
+        caller = self._request_context.manager_principal(effective_route)
+        requested_session_key = str(session_key or "").strip() or None
+        if requested_session_key is None:
+            resolved_route = replace(effective_route, canonical_user_id=caller.canonical_user_id)
+            return _ResolvedChangeCaller(person=caller.canonical_user_id, route=resolved_route, session=None)
+        session = self._resolve_session(requested_session_key, effective_route)
+        # _resolve_session enforced session ownership against caller.canonical_user_id when
+        # users are enabled, so caller.canonical_user_id is the verified signing identity.
+        resolved_route = replace(
+            self._resolved_route(effective_route, session),
+            canonical_user_id=caller.canonical_user_id,
+        )
+        return _ResolvedChangeCaller(person=caller.canonical_user_id, route=resolved_route, session=session)
 
     def _person(self, route: GatewayRequestRoute, session: SessionRecord) -> str:
         """The signed-in person; an unregistered route is refused (``PermissionError``)."""
@@ -421,13 +493,12 @@ class GatewayScheduleApplication:
         route: GatewayRequestRoute,
         session: SessionRecord,
     ) -> GatewayRequestRoute:
-        return GatewayRequestRoute(
+        return replace(
+            route,
             channel_name=route.channel_name or session.channel_name,
             user_id=route.user_id or session.user_id,
             chat_id=route.chat_id or session.chat_id,
-            chat_scope=route.chat_scope,
             thread_id=route.thread_id or session.thread_id,
-            original_message_id=route.original_message_id,
             canonical_user_id=(
                 session.owner_canonical_user_id or route.canonical_user_id
             ),
@@ -446,6 +517,12 @@ class GatewayScheduleApplication:
         if manager_id is None:
             raise RuntimeError(self._settings.manager_unavailable_text)
         return manager_id
+
+
+def _route_identifies_caller(route: GatewayRequestRoute) -> bool:
+    """Whether a route names an explicit channel caller (never an empty or partial route)."""
+
+    return bool(str(route.channel_name or "").strip() and str(route.user_id or "").strip())
 
 
 def _local_moment(moment: datetime, zone_name: str) -> datetime:

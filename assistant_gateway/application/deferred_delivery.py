@@ -20,6 +20,7 @@ from assistant_gateway.domain.delivery import DeliveryRecord
 from assistant_gateway.domain.sessions import SessionRecord
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
 
 @dataclass(frozen=True)
@@ -73,12 +74,16 @@ class GatewayDeferredDeliveryApplication:
             session = await asyncio.to_thread(self._sessions.get_session, session_key)
             await self._event_output.emit(self._delivery_event(session_key, digest, session))
             delivered_at = self._clock.now_utc().isoformat()
+            # Mark every emitted item delivered before sending best-effort receipts so
+            # shutdown during a receipt send never leaves later items unmarked and
+            # re-emitted after restart.
             for item in items:
                 await asyncio.to_thread(
                     self._delivery.mark_deferred_delivery_delivered,
                     delivery_id=item.delivery_id,
                     correlation_id=item.correlation_id,
                 )
+            for item in items:
                 envelope = self._restore_envelope(item)
                 if envelope is not None:
                     await self.send_receipt(
@@ -97,7 +102,13 @@ class GatewayDeferredDeliveryApplication:
         delivery_via: str,
         delivered_at: str,
     ) -> None:
-        """Queue a protocol 1 ``delivery.receipt`` to ``work.team`` (parity row 12)."""
+        """Queue a protocol 1 ``delivery.receipt`` to ``work.team`` (parity row 12).
+
+        If the message server is currently disconnected or refuses the publish
+        while reconnecting, this best-effort receipt is logged and dropped instead
+        of stalling other sessions' deliveries or re-emitting a message the person
+        already received.
+        """
 
         del delivered_at
         if not is_receiptable_delivery(envelope):
@@ -114,7 +125,40 @@ class GatewayDeferredDeliveryApplication:
                 f"Gateway protocol 1 work bridge is required to send delivery.receipt "
                 f"(receipt_id={dispatch.receipt_id}, task_id={dispatch.task_id})."
             )
-        await self._protocol1_work.send_delivery_receipt(dispatch)
+        if self._is_outbound_disconnected():
+            self._log_dropped_receipt(envelope, delivery_state=delivery_state, delivery_via=delivery_via)
+            return
+        try:
+            await self._protocol1_work.send_delivery_receipt(dispatch)
+        except GatewayMessageServerReconnecting:
+            self._log_dropped_receipt(envelope, delivery_state=delivery_state, delivery_via=delivery_via)
+
+    def _is_outbound_disconnected(self) -> bool:
+        if hasattr(self._protocol1_work, "connected"):
+            return not bool(getattr(self._protocol1_work, "connected"))
+        manager = self._manager
+        if hasattr(manager, "_runtime") or hasattr(manager, "_outbound_transport"):
+            if getattr(manager, "_runtime", None) is None and getattr(manager, "_outbound_transport", None) is None:
+                return False
+        return not bool(getattr(manager, "outbound_connected", getattr(manager, "connected", True)))
+
+    def _log_dropped_receipt(
+        self,
+        envelope: MessageEnvelope,
+        *,
+        delivery_state: str,
+        delivery_via: str,
+    ) -> None:
+        meta = envelope.msg_meta
+        self._logger.warning(
+            "A delivery receipt was not sent because the message server is reconnecting; it is dropped. "
+            "event=gateway_delivery_receipt_not_sent correlation_id=%s conversation_id=%s "
+            "delivery_state=%s delivery_via=%s",
+            getattr(meta, "msg_correlation_id", None) or "-",
+            getattr(meta, "conversation_id", None) or "-",
+            delivery_state,
+            delivery_via,
+        )
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """Poll deferred state until the gateway lifecycle requests shutdown."""

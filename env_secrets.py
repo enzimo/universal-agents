@@ -324,6 +324,12 @@ def environment_for(
     return {key: value for key, value in env.items() if key not in withheld}
 
 
+def is_listed_variable(name: str, *, listed: Sequence[ListedVariable] = LISTED_VARIABLES) -> bool:
+    """Whether ``name`` is covered by any entry in the shared list (including ``_FILE``)."""
+
+    return any(entry.covers(name) for entry in listed)
+
+
 def is_withheld_from(process: str, name: str, *, listed: Sequence[ListedVariable] = LISTED_VARIABLES) -> bool:
     """Whether the shared list keeps ``name`` away from ``process``."""
 

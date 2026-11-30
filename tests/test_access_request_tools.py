@@ -656,3 +656,113 @@ async def test_two_peoples_overlapping_turns_are_each_decided_for_their_own_pers
 
     assert owner_turn == [True, True, True]
     assert member_turn == [False, False, False]
+
+
+@pytest.mark.asyncio
+async def test_an_approval_refused_when_applied_resumes_the_task_with_the_refusal(
+    storage, tmp_path, monkeypatch
+) -> None:
+    """F9 / R3: a request a person approves but trusted code refuses when applying ends REFUSED.
+
+    The live turn is answered through its interrupt, the resumed request_access
+    call returns the refusal with its reason (nothing granted), and after a
+    restart the task resumes from a directive that carries the reason. The
+    folder check is made to refuse here; the real file-path and spelling
+    refusals are covered in tests/test_access_request_apply_refusal.py.
+    """
+
+    from access_control.decisions import FolderTargetRefused
+    from access_control.requests import REFUSED_WHEN_APPLIED
+    from custom_agents import task_steering_runtime
+
+    reason = "Folder grants only open folders: 'data/reports/q1.csv' is a file."
+
+    def _refuse(self, target, *, for_block=False):
+        raise FolderTargetRefused(reason)
+
+    worker, request_id, task_id = await _waiting_on_request(storage, tmp_path)
+    monkeypatch.setattr(AccessService, "check_folder_target", _refuse)
+    requests = access_runtime.runtime_requests(worker)
+    refused = requests.decide(request_id, OWNER, AccessReviewChoice.APPROVE)
+    assert refused.status is AccessRequestStatus.REFUSED and refused.apply_error == reason
+    assert refused.grant_ids == ()
+
+    # The live turn is answered through its interrupt with the refusal.
+    steered = AsyncMock()
+    monkeypatch.setattr(task_steering_runtime, "handle_task_steering_message", steered)
+    message = AccessRequestResolvedV1(message_id="m-refused", team_id=TEAM, request_id=request_id)
+    await access_request_runtime.handle_access_request_resolved(
+        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
+    )
+    response = steered.await_args.kwargs["steering"].interrupt_responses[0]["response"]
+    assert response["status"] == "refused" and reason.rstrip(".") in response["reason"]
+
+    # The resumed tool call reads the store and returns the refusal; it does not ask again.
+    context = Context()
+    context.responses[tools.ACCESS_REQUEST_INTERRUPT_NAME] = response
+    result = call(tools.request_access, tool_id="fn:schedules", level="write", reason="Track", tool_context=context)
+    assert result["status"] == "refused" and result["reason"] == reason and result["grant_ids"] == []
+    assert result["message"].startswith(f"{REFUSED_WHEN_APPLIED}: {reason}")
+    assert len(requests.service.store.list_requests(TEAM)) == 1
+    assert not decide(worker, "create_scheduled_job", {}).allowed
+
+    # After a restart there is no live turn: the directive carries the reason.
+    worker._interrupted_turn_sessions.clear()
+    await access_request_runtime.handle_access_request_resolved(
+        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
+    )
+    manager = worker.task_manager
+    assert get_human_interaction_blocker(manager, task_id) is None
+    assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
+    directive = manager.read_runtime_resume_directive(task_id) or ""
+    assert '"status": "refused"' in directive and "data/reports/q1.csv" in directive
+    await asyncio.wait_for(worker._pending_work_task, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_batch_resumed_after_a_restart_learns_each_decision_and_the_refusal_reason(
+    storage, tmp_path, monkeypatch
+) -> None:
+    """C13: one pause waits on two requests (as a workflow's batch of approvals leaves it); after a
+    restart the task resumes from a directive, which must name each request's own outcome and the
+    reason of the one refused when applied, so the agent does not ask again for the same target."""
+
+    from access_control.decisions import FolderTargetRefused
+    from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
+    from custom_messages.contracts.task_v1 import ACCESS_REQUEST_IDS_KEY
+
+    reason = "Folder grants only open folders: 'data/reports/q1.csv' is a file."
+    worker, granted_id, task_id = await _waiting_on_request(storage, tmp_path)
+    second = Context("tooluse-2")
+    with pytest.raises(InterruptException):
+        tools.request_access(tool_id="fn:publishing", level="write", reason="Post", tool_context=second)
+    refused_id = second.raised[0]["access_request_id"]
+    manager = worker.task_manager
+    blocker = dict(get_human_interaction_blocker(manager, task_id))
+    blocker[ACCESS_REQUEST_IDS_KEY] = [granted_id, refused_id]
+    record_human_interaction_blocker(manager, task_id, blocker)
+
+    def _refuse_publishing(self, target, *, for_block=False):
+        if target.id == "fn:publishing":
+            raise FolderTargetRefused(reason)
+
+    monkeypatch.setattr(AccessService, "check_folder_target", _refuse_publishing)
+    requests = access_runtime.runtime_requests(worker)
+    assert requests.decide(granted_id, OWNER, AccessReviewChoice.APPROVE).status is AccessRequestStatus.GRANTED
+    assert requests.decide(refused_id, OWNER, AccessReviewChoice.APPROVE).status is AccessRequestStatus.REFUSED
+
+    worker._interrupted_turn_sessions.clear()  # restarted: no live turn
+    message = AccessRequestResolvedV1(message_id="m-batch", team_id=TEAM, request_id=refused_id)
+    await access_request_runtime.handle_access_request_resolved(
+        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
+    )
+
+    assert get_human_interaction_blocker(manager, task_id) is None
+    assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
+    directive = manager.read_runtime_resume_directive(task_id) or ""
+    decisions = json.loads(directive[directive.index("Decisions: ") + len("Decisions: "):])
+    by_id = {item["access_request_id"]: item for item in decisions}
+    assert by_id[granted_id]["status"] == "granted" and "reason" not in by_id[granted_id]
+    assert by_id[refused_id]["status"] == "refused" and "data/reports/q1.csv" in by_id[refused_id]["reason"]
+    assert "refused when applied only with the corrected target" in directive
+    await asyncio.wait_for(worker._pending_work_task, 2)

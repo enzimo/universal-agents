@@ -64,8 +64,9 @@ def trust_reader_transport_config(config: Any, *, reader_id: str) -> NatsTranspo
         credentials_file=transport.credentials_file,
         reply_inbox_runtime=reader_id,
         connect_timeout=2.0,
+        initial_connect_max_reconnect_attempts=1,
         max_reconnect_attempts=1,
-        reconnect_time_wait=0.2,
+        reconnect_time_wait_seconds=0.2,
     )
 
 

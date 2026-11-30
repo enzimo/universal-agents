@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from assistant_gateway.application.ports import GatewayManagerEnvelopeHandler
+from assistant_gateway.application.ports import GatewayManagerEnvelopeHandler, GatewayMessageServerReconnecting
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -16,6 +16,7 @@ from custom_transport.base import (
     DeliveryHandler,
     InboundDelivery,
     SubscriptionDelivery,
+    TransportMessageNotSentError,
     TransportPublishOptions,
 )
 from custom_transport.nats_adapter import (
@@ -26,6 +27,7 @@ from custom_transport.nats_adapter import (
 )
 from custom_transport.nats_pull import UNHANDLED_RETURN_DELAY_SECONDS
 from custom_transport.subjects import NatsSubjectMapper
+from custom_transport.unexpected_close import UnexpectedCloseHandler
 
 if TYPE_CHECKING:
     from assistant_gateway.message_host import GatewayMessageHost
@@ -108,6 +110,7 @@ class NatsGatewayManagerRuntime:
         settings: NatsGatewayManagerRuntimeSettings,
         adapter: NatsTransportAdapter | None = None,
         message_host: "GatewayMessageHost | None" = None,
+        on_unexpected_close: UnexpectedCloseHandler | None = None,
     ) -> None:
         self.settings = settings
         # The gateway service's protocol 1 host; None in every other process that opens a
@@ -118,30 +121,41 @@ class NatsGatewayManagerRuntime:
             subject_prefix=settings.subject_prefix,
             user_queue_name=settings.response_route,
         )
-        self._adapter = adapter or NatsTransportAdapter(
-            config=NatsTransportConfig(
-                servers=list(settings.servers),
-                name=settings.name,
-                subject_prefix=settings.subject_prefix,
-                jetstream_enabled=settings.jetstream_enabled,
-                storage=settings.storage,
-                replicas=settings.replicas,
-                ack_wait_seconds=settings.ack_wait_seconds,
-                max_deliver=settings.max_deliver,
-                duplicate_window_seconds=settings.duplicate_window_seconds,
-                work_max_age_seconds=settings.work_max_age_seconds,
-                process_consumer_inactive_threshold_seconds=(
-                    settings.process_consumer_inactive_threshold_seconds
+        if adapter is not None:
+            self._adapter = adapter
+            if on_unexpected_close is not None:
+                adapter.set_unexpected_close_handler(on_unexpected_close)
+        else:
+            self._adapter = NatsTransportAdapter(
+                config=NatsTransportConfig(
+                    servers=list(settings.servers),
+                    name=settings.name,
+                    subject_prefix=settings.subject_prefix,
+                    jetstream_enabled=settings.jetstream_enabled,
+                    storage=settings.storage,
+                    replicas=settings.replicas,
+                    ack_wait_seconds=settings.ack_wait_seconds,
+                    max_deliver=settings.max_deliver,
+                    duplicate_window_seconds=settings.duplicate_window_seconds,
+                    work_max_age_seconds=settings.work_max_age_seconds,
+                    process_consumer_inactive_threshold_seconds=(
+                        settings.process_consumer_inactive_threshold_seconds
+                    ),
+                    user=settings.user,
+                    password=settings.password,
+                    credentials_file=settings.credentials_file,
+                    # The host's requests take their replies on its own inbox, which its
+                    # credential may be limited to (custom_transport.protocol1.live).
+                    reply_inbox_runtime=(
+                        message_host.runtime if message_host is not None else None
+                    ),
                 ),
-                user=settings.user,
-                password=settings.password,
-                credentials_file=settings.credentials_file,
-                # The host's requests take their replies on its own inbox, which its
-                # credential may be limited to (custom_transport.protocol1.live).
-                reply_inbox_runtime=message_host.runtime if message_host is not None else None,
-            ),
-            mapper=self._mapper,
-        )
+                mapper=self._mapper,
+                on_unexpected_close=on_unexpected_close,
+            )
+        # Lifecycle-started flag: True between connect() and close(). Kept distinct
+        # from live connectivity so a transient reconnect does not re-run connect()
+        # or make jetstream_usage()/team_streams() return None ("JetStream disabled").
         self._connected = False
 
     @classmethod
@@ -151,6 +165,7 @@ class NatsGatewayManagerRuntime:
         *,
         adapter: NatsTransportAdapter | None = None,
         message_host: "GatewayMessageHost | None" = None,
+        on_unexpected_close: UnexpectedCloseHandler | None = None,
     ) -> "NatsGatewayManagerRuntime":
         """Build the runtime from the composition root's resolved config."""
 
@@ -160,10 +175,16 @@ class NatsGatewayManagerRuntime:
             ),
             adapter=adapter,
             message_host=message_host,
+            on_unexpected_close=on_unexpected_close,
         )
 
     @classmethod
-    def for_gateway_service(cls, config: GatewayInstanceConfig) -> "NatsGatewayManagerRuntime":
+    def for_gateway_service(
+        cls,
+        config: GatewayInstanceConfig,
+        *,
+        on_unexpected_close: UnexpectedCloseHandler | None = None,
+    ) -> "NatsGatewayManagerRuntime":
         """The gateway service's runtime, the one process that runs the gateway's protocol 1 host.
 
         Command-line runs build theirs with ``from_gateway_config`` and run no host
@@ -173,12 +194,14 @@ class NatsGatewayManagerRuntime:
         from assistant_gateway.message_host import prepared_gateway_host
 
         return cls.from_gateway_config(
-            config, message_host=prepared_gateway_host(config.layout, config.manager.team_id)
+            config,
+            message_host=prepared_gateway_host(config.layout, config.manager.team_id),
+            on_unexpected_close=on_unexpected_close,
         )
 
     @property
     def connected(self) -> bool:
-        return self._connected
+        return bool(self._connected and self._adapter.connected)
 
     async def prepare_topology(self) -> tuple[str, ...]:
         """Create or update the team's streams with these settings, then disconnect.
@@ -227,7 +250,7 @@ class NatsGatewayManagerRuntime:
                 logical_route=RoutingType.ALL_AGENTS_ROUTE.value,
                 delivery=SubscriptionDelivery.CORE,
             )
-        except Exception:
+        except BaseException:
             await self._adapter.close()
             raise
         self._connected = True
@@ -331,11 +354,14 @@ class NatsGatewayManagerRuntime:
                 "published on the legacy work stream."
             )
         idempotency_key = envelope.msg_header.idempotency_key or envelope.msg_header.message_id
-        ack = await self._adapter.publish(
-            envelope=envelope,
-            routing_key=routing_key,
-            options=TransportPublishOptions(durable=True, idempotency_key=idempotency_key),
-        )
+        try:
+            ack = await self._adapter.publish(
+                envelope=envelope,
+                routing_key=routing_key,
+                options=TransportPublishOptions(durable=True, idempotency_key=idempotency_key),
+            )
+        except TransportMessageNotSentError as exc:
+            raise GatewayMessageServerReconnecting(str(exc)) from exc
         if getattr(ack, "duplicate", False):
             logger.warning(
                 "NATS already held a message with this id, so it did not store this one again. "
@@ -351,15 +377,18 @@ class NatsGatewayManagerRuntime:
         *,
         routing_key: str,
     ) -> None:
-        await self._adapter.publish(
-            envelope=envelope,
-            routing_key=routing_key,
-            options=TransportPublishOptions(
-                durable=False,
-                operational=True,
-                idempotency_key=(
-                    envelope.msg_header.idempotency_key
-                    or envelope.msg_header.message_id
+        try:
+            await self._adapter.publish(
+                envelope=envelope,
+                routing_key=routing_key,
+                options=TransportPublishOptions(
+                    durable=False,
+                    operational=True,
+                    idempotency_key=(
+                        envelope.msg_header.idempotency_key
+                        or envelope.msg_header.message_id
+                    ),
                 ),
-            ),
-        )
+            )
+        except TransportMessageNotSentError as exc:
+            raise GatewayMessageServerReconnecting(str(exc)) from exc

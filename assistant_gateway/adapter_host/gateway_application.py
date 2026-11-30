@@ -9,11 +9,16 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from assistant_gateway.adapter_host.channels import (
+    has_reserved_channel_prefix,
+    validate_hosted_adapter_channel_name,
+)
 from assistant_gateway.adapter_host.domain import AdapterUploadRecord
 from assistant_gateway.adapter_host.replied_messages import replied_message_from_wire
 from assistant_gateway.adapter_host.service import (
     AdapterHostApplicationService,
     AdapterHostRequestHandler,
+    AdapterHostServiceError,
 )
 from assistant_gateway.inbound_attachments import AttachmentValidationError
 from assistant_gateway.interactive_apps.host_ports import InteractiveAppAttachmentStore
@@ -49,7 +54,7 @@ class GatewayAdapterRequestHandler(AdapterHostRequestHandler):
     def __init__(
         self,
         application: GatewayApplication,
-        service_resolver: Callable[[], AdapterHostApplicationService],
+        service_resolver: Callable[[], AdapterHostApplicationService | None],
         *,
         attachments: InteractiveAppAttachmentStore,
     ) -> None:
@@ -60,9 +65,122 @@ class GatewayAdapterRequestHandler(AdapterHostRequestHandler):
         # chat apps save to (gateway_inbound_attachment_policy).
         self._attachments = attachments
 
+    def _validate_message_channel(
+        self, message: ChannelInboundMessageV1 | ChannelCommandV1
+    ) -> str:
+        """Defense in depth: refuse reserved or unregistered channels before application calls."""
+
+        try:
+            validated_channel = validate_hosted_adapter_channel_name(
+                message.channel_name
+            )
+        except ValueError as exc:
+            LOGGER.warning(
+                "Hosted adapter handler refused reserved or invalid channel. "
+                "event=adapter_handler_channel_rejected plugin_id=%s "
+                "adapter_instance_id=%s channel_name=%s",
+                message.plugin_id,
+                message.adapter_instance_id,
+                message.channel_name,
+            )
+            raise AdapterHostServiceError(
+                "channel_not_allowed",
+                str(exc),
+                http_status=403,
+            ) from exc
+        service = self._service_resolver()
+        if service is not None:
+            service.assert_channel_allowed_for_plugin(
+                plugin_id=message.plugin_id,
+                adapter_instance_id=message.adapter_instance_id,
+                channel_name=validated_channel,
+            )
+        return validated_channel
+
+    def _validated_command_session_key(
+        self, message: ChannelCommandV1, raw_session_key: object
+    ) -> str | None:
+        """Validate optional ``current_session_key`` so hosted commands stay on their route."""
+
+        if raw_session_key is None:
+            return None
+        if not isinstance(raw_session_key, str):
+            LOGGER.warning(
+                "Hosted adapter command sent a non-string current_session_key. "
+                "event=adapter_command_session_key_rejected plugin_id=%s "
+                "channel_name=%s reason=non_string",
+                message.plugin_id,
+                message.channel_name,
+            )
+            raise AdapterHostServiceError(
+                "session_key_not_allowed",
+                "interactive.raw current_session_key must be a string.",
+                http_status=403,
+            )
+        stripped = raw_session_key.strip()
+        if not stripped:
+            return None
+        if has_reserved_channel_prefix(stripped):
+            LOGGER.warning(
+                "Hosted adapter command attempted to target a reserved local session key. "
+                "event=adapter_command_session_key_rejected plugin_id=%s "
+                "channel_name=%s reason=reserved_channel_prefix",
+                message.plugin_id,
+                message.channel_name,
+            )
+            raise AdapterHostServiceError(
+                "session_key_not_allowed",
+                f"Adapter command current_session_key {stripped!r} targets a reserved local channel.",
+                http_status=403,
+            )
+        if raw_session_key != stripped:
+            LOGGER.warning(
+                "Hosted adapter command sent a whitespace-padded current_session_key. "
+                "event=adapter_command_session_key_rejected plugin_id=%s "
+                "channel_name=%s reason=surrounding_whitespace",
+                message.plugin_id,
+                message.channel_name,
+            )
+            raise AdapterHostServiceError(
+                "session_key_not_allowed",
+                "interactive.raw current_session_key must not have surrounding whitespace.",
+                http_status=403,
+            )
+        get_active_session = getattr(self._application, "get_active_session", None)
+        active = (
+            get_active_session(
+                channel_name=message.channel_name,
+                user_id=message.external_user_id,
+                chat_id=message.chat_id,
+                thread_id=message.thread_id,
+            )
+            if callable(get_active_session)
+            else None
+        )
+        if (
+            active is None
+            or active.session_key != stripped
+            or active.channel_name != message.channel_name
+        ):
+            LOGGER.warning(
+                "Hosted adapter command current_session_key does not match the route's active session. "
+                "event=adapter_command_session_key_rejected plugin_id=%s "
+                "channel_name=%s reason=session_route_mismatch",
+                message.plugin_id,
+                message.channel_name,
+            )
+            raise AdapterHostServiceError(
+                "session_key_not_allowed",
+                f"Adapter command current_session_key {stripped!r} is not the active session "
+                f"for channel {message.channel_name!r}.",
+                http_status=403,
+            )
+        return stripped
+
     async def handle_inbound(
         self, message: ChannelInboundMessageV1
     ) -> Sequence[GatewayDeliveryEventV1]:
+        self._validate_message_channel(message)
         session = self._application.resolve_session(
             channel_name=message.channel_name,
             user_id=message.external_user_id,
@@ -135,7 +253,13 @@ class GatewayAdapterRequestHandler(AdapterHostRequestHandler):
         saved: nothing reads them again.
         """
 
+        if not message.attachments:
+            return []
         service = self._service_resolver()
+        if service is None:
+            raise RuntimeError(
+                "Adapter host service is unavailable for upload resolution."
+            )
         uploads: list[AdapterUploadRecord] = []
         try:
             for attachment in message.attachments:
@@ -171,6 +295,7 @@ class GatewayAdapterRequestHandler(AdapterHostRequestHandler):
     async def handle_command(
         self, message: ChannelCommandV1
     ) -> Sequence[GatewayDeliveryEventV1]:
+        self._validate_message_channel(message)
         if message.command_name == ACCESS_REVIEW_DECISION_COMMAND:
             return await self._decide_access_review(message)
         if message.command_name != "interactive.raw":
@@ -191,17 +316,16 @@ class GatewayAdapterRequestHandler(AdapterHostRequestHandler):
                 + ", ".join(sorted(unexpected))
             )
         raw_text = str(message.arguments.get("raw_text") or "")
+        current_session_key = self._validated_command_session_key(
+            message, message.arguments.get("current_session_key")
+        )
         result = await self._application.execute_interactive_command(
             raw_text=raw_text,
             channel_name=message.channel_name,
             user_id=message.external_user_id,
             chat_id=message.chat_id,
             thread_id=message.thread_id,
-            current_session_key=(
-                str(message.arguments["current_session_key"])
-                if message.arguments.get("current_session_key")
-                else None
-            ),
+            current_session_key=current_session_key,
             help_text=(
                 str(message.arguments["help_text"])
                 if message.arguments.get("help_text")
@@ -247,10 +371,21 @@ class GatewayAdapterRequestHandler(AdapterHostRequestHandler):
 
         if set(message.arguments) != {"request_id", "choice"}:
             raise ValueError(f"{ACCESS_REVIEW_DECISION_COMMAND} requires exactly request_id and choice.")
+        request_id = message.arguments["request_id"]
+        choice = message.arguments["choice"]
+        if (
+            not isinstance(request_id, str)
+            or not request_id.strip()
+            or not isinstance(choice, str)
+            or not choice.strip()
+        ):
+            raise ValueError(
+                f"{ACCESS_REVIEW_DECISION_COMMAND} request_id and choice must be non-empty strings."
+            )
         result = await self._application.decide_access_review(
             AccessReviewDecisionRequestV1(
-                request_id=str(message.arguments["request_id"]),
-                choice=str(message.arguments["choice"]),
+                request_id=request_id.strip(),
+                choice=choice.strip(),
                 channel_name=message.channel_name,
                 user_id=message.external_user_id,
                 chat_id=message.chat_id,

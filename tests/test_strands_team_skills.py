@@ -17,10 +17,14 @@ from custom_agents.strands_team import (
     XURL_SKILL_DIR,
     HF_CLI_SKILL_DIR,
     CONVERT_DOCUMENTS_TO_MARKDOWN_SKILL_DIR,
+    PUBLISHING_AND_USER_GUIDES_SKILL_DIR,
     RUNTIME_OPERATIONS_WORKFLOWS_SKILL_DIR,
+    SCHEDULED_SPECIALIST_COVERAGE_SKILL_DIR,
     SECURE_CREDENTIAL_WORKFLOWS_SKILL_DIR,
     SHELL_EXECUTION_WORKFLOWS_SKILL_DIR,
     LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR,
+    TEAM_CAPABILITIES_AND_INTEGRATIONS_SKILL_DIR,
+    TEAM_SETTINGS_AND_CHANNELS_SKILL_DIR,
     build_agent_skill_directories,
     build_standard_skill_directories,
 )
@@ -51,11 +55,13 @@ def test_standard_skill_directories_include_secure_credential_workflows_when_ena
         str(RUNTIME_OPERATIONS_WORKFLOWS_SKILL_DIR),
         str(SHELL_EXECUTION_WORKFLOWS_SKILL_DIR),
         str(CONVERT_DOCUMENTS_TO_MARKDOWN_SKILL_DIR),
+        str(PUBLISHING_AND_USER_GUIDES_SKILL_DIR),
     ]
     assert (SECURE_CREDENTIAL_WORKFLOWS_SKILL_DIR / "SKILL.md").is_file()
     assert (RUNTIME_OPERATIONS_WORKFLOWS_SKILL_DIR / "SKILL.md").is_file()
     assert (SHELL_EXECUTION_WORKFLOWS_SKILL_DIR / "SKILL.md").is_file()
     assert (CONVERT_DOCUMENTS_TO_MARKDOWN_SKILL_DIR / "SKILL.md").is_file()
+    assert (PUBLISHING_AND_USER_GUIDES_SKILL_DIR / "SKILL.md").is_file()
 
 
 def test_team_architect_gets_bundled_long_horizon_skill_by_default() -> None:
@@ -65,8 +71,14 @@ def test_team_architect_gets_bundled_long_horizon_skill_by_default() -> None:
         named_agent_type="TeamArchitect",
     )
 
-    assert str(LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR) in directories
-    assert (LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR / "SKILL.md").is_file()
+    for skill_dir in (
+        LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR,
+        TEAM_SETTINGS_AND_CHANNELS_SKILL_DIR,
+        TEAM_CAPABILITIES_AND_INTEGRATIONS_SKILL_DIR,
+        SCHEDULED_SPECIALIST_COVERAGE_SKILL_DIR,
+    ):
+        assert str(skill_dir) in directories
+        assert (skill_dir / "SKILL.md").is_file()
     assert (
         len(list((LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR / "references").glob("*.md")))
         == 6
@@ -87,7 +99,14 @@ def test_team_architect_gets_bundled_long_horizon_skill_by_default() -> None:
         skills_enabled=True,
         named_agent_type="Developer",
     )
-    assert str(LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR) not in specialist_directories
+    assert str(PUBLISHING_AND_USER_GUIDES_SKILL_DIR) in specialist_directories
+    for lead_only_dir in (
+        LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR,
+        TEAM_SETTINGS_AND_CHANNELS_SKILL_DIR,
+        TEAM_CAPABILITIES_AND_INTEGRATIONS_SKILL_DIR,
+        SCHEDULED_SPECIALIST_COVERAGE_SKILL_DIR,
+    ):
+        assert str(lead_only_dir) not in specialist_directories
 
 
 @pytest.mark.asyncio
@@ -178,7 +197,46 @@ async def test_standard_runtime_skills_load_through_strands_deferred_filesystem_
         "secure-credential-workflows",
         "shell-execution-workflows",
         "convert-documents-to-markdown",
+        "publishing-and-user-guides",
     }
+
+
+@pytest.mark.asyncio
+async def test_a4_new_bundled_guidance_skills_activate_through_real_agent_skills_plugin() -> None:
+    directories = build_agent_skill_directories(
+        [],
+        skills_enabled=True,
+        named_agent_type="TeamArchitect",
+    )
+    plugin = PromptBoundedAgentSkills(skills=directories, strict=True)
+    agent = _LocalSkillAgent()
+    await plugin.init_agent(agent)  # type: ignore[arg-type]
+
+    expected = {
+        "publishing-and-user-guides": "## Generated Website Information Shapes",
+        "team-settings-and-channels": "## Channel Configuration Guidance",
+        "team-capabilities-and-integrations": "## External And Hosted MCP Servers",
+        "scheduled-specialist-coverage": "## Authorizing And Configuring Recurring Specialist Jobs",
+    }
+    available = {skill.name for skill in plugin.get_available_skills(agent)}
+    assert set(expected) <= available
+
+    for skill_name, expected_heading in expected.items():
+        context = ToolContext(
+            tool_use={
+                "toolUseId": f"skill-activate-{skill_name}",
+                "name": "skills",
+                "input": {"skill_name": skill_name},
+            },
+            agent=agent,  # type: ignore[arg-type]
+            invocation_state={},
+        )
+        activated = await plugin.skills._tool_func(  # type: ignore[attr-defined]
+            skill_name,
+            context,
+        )
+        assert expected_heading in activated
+        assert "Bundled instructions: complete" in activated
 
 
 @pytest.mark.asyncio

@@ -1837,3 +1837,46 @@ def test_f18_pending_departure_refs_concurrent_record_and_exact_clear_postgres()
     finally:
         with connect_postgres(dsn) as conn:
             conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
+def test_restore_during_nats_reconnect_reports_unconfirmed_and_sweep_restores_held_records(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1: restoring a person while NATS is reconnecting warns the admin and the next sweep restores held records."""
+
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+
+    _give_work(world, MIA)
+    world.remove(ADAM, MIA)
+    assert world.departures.held_row_count(TEAM, MIA) > 0
+
+    async def _refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise GatewayMessageServerReconnecting()
+
+    monkeypatch.setattr(world.manager, "request_person_standing", _refuse)
+    world.clock.now = START + timedelta(days=3)
+
+    reply = world.restore(ADAM, MIA)
+
+    assert reply.startswith("Added Mia (mia) back to the team as a member.")
+    assert "Restored their folder." in reply
+    assert "not back yet" in reply
+    assert "next start or maintenance run" in reply
+    assert world.access.team_person(TEAM, MIA).standing is PersonStanding.ACTIVE
+    hold = world.departures.hold_of(TEAM, MIA)
+    assert hold is not None and hold.restored_at is not None and hold.purged_at is None
+    assert world.departures.held_row_count(TEAM, MIA) > 0
+
+    from custom_agents.person_departure_runtime import settle_departed_people
+
+    sweep = world.run(settle_departed_people(world.agent))
+
+    assert sweep.problems == []
+    assert world.departures.held_row_count(TEAM, MIA) == 0
+    assert _usermem(world, MIA)
+    assert world.conversations.get_thread(f"conv_{MIA}") is not None
+    knowledge = _knowledge(world)
+    assert [hit.page.reference() for hit in knowledge.search(_knowledge_actor(MIA), query="green tea")] == ["personal/tea"]
+    # Repeat sweep is a clean no-op once the held rows are back.
+    second = world.run(settle_departed_people(world.agent))
+    assert second.problems == []

@@ -17,18 +17,30 @@ from custom_transport.base import InboundDelivery
 
 class _CaptureNatsAdapter:
     def __init__(self) -> None:
+        self.connected = False
         self.connect_count = 0
         self.close_count = 0
         self.route_subscription = None
         self.subject_subscriptions: list[dict] = []
         self.publish_calls: list[dict] = []
+        self.usage_calls = 0
+        self.unexpected_close_handler = None
+
+    def set_unexpected_close_handler(self, handler) -> None:
+        self.unexpected_close_handler = handler
 
     async def connect(self, *, reconcile_topology=False) -> None:
         assert reconcile_topology is True
         self.connect_count += 1
+        self.connected = True
 
     async def close(self) -> None:
         self.close_count += 1
+        self.connected = False
+
+    async def jetstream_account_usage(self):
+        self.usage_calls += 1
+        return SimpleNamespace(storage_bytes=128)
 
     async def subscribe_route(self, **kwargs):
         self.route_subscription = dict(kwargs)
@@ -297,3 +309,93 @@ async def test_nats_manager_runtime_refuses_moved_protocol1_kinds(
     assert acked == ["ack"]
     assert "event=gateway_legacy_response_moved_kind_refused" in caplog.text
     await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_nats_manager_runtime_connected_tracks_live_adapter_while_preserving_started_lifecycle(
+    tmp_path,
+) -> None:
+    adapter = _CaptureNatsAdapter()
+    seen: list[object] = []
+    handler = lambda exc: seen.append(exc)  # noqa: E731
+    runtime = NatsGatewayManagerRuntime.from_gateway_config(
+        _config(tmp_path),
+        adapter=adapter,  # type: ignore[arg-type]
+        on_unexpected_close=handler,
+    )
+    assert adapter.unexpected_close_handler is handler
+    assert runtime.connected is False
+
+    await runtime.connect(on_response=_discard_async, on_operational=_discard_async)
+    assert runtime.connected is True
+
+    # Transient NATS reconnect flips live connected False, without pretending
+    # the runtime was never started or that JetStream is disabled.
+    adapter.connected = False
+    assert runtime.connected is False
+    usage = await runtime.jetstream_usage()
+    assert usage is not None and adapter.usage_calls == 1
+    # Calling connect() again while started must stay a no-op.
+    await runtime.connect(on_response=_discard_async, on_operational=_discard_async)
+    assert adapter.connect_count == 1
+    with pytest.raises(RuntimeError, match="before it connects"):
+        await runtime.prepare_topology()
+
+    # After reconnect completes, live connected returns True.
+    adapter.connected = True
+    assert runtime.connected is True
+
+    await runtime.close()
+    assert runtime.connected is False
+    assert await runtime.jetstream_usage() is None
+
+
+def test_nats_manager_runtime_forwards_on_unexpected_close_to_created_adapter(tmp_path) -> None:
+    handler = lambda _exc: None  # noqa: E731
+    runtime = NatsGatewayManagerRuntime.from_gateway_config(
+        _config(tmp_path),
+        on_unexpected_close=handler,
+    )
+    assert runtime._adapter._on_unexpected_close is handler
+
+    service_runtime = NatsGatewayManagerRuntime.for_gateway_service(
+        _config(tmp_path),
+        on_unexpected_close=handler,
+    )
+    assert service_runtime._adapter._on_unexpected_close is handler
+
+
+@pytest.mark.asyncio
+async def test_a_send_refused_while_reconnecting_reaches_the_gateway_as_its_own_error(tmp_path) -> None:
+    """The runtime passes the transport's refusal on as the gateway's error, so the application
+    layer catches it without importing custom_transport; other publish errors pass through unchanged."""
+
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+    from custom_transport.base import TransportReconnectingError
+
+    adapter = _CaptureNatsAdapter()
+    refusal = TransportReconnectingError()
+
+    async def refuse(**_kwargs):
+        raise refusal
+
+    adapter.publish = refuse  # type: ignore[method-assign]
+    runtime = NatsGatewayManagerRuntime.from_gateway_config(
+        _config(tmp_path),
+        adapter=adapter,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(GatewayMessageServerReconnecting, match="reconnecting") as durable:
+        await runtime.publish_durable(_envelope(), routing_key="manager_1")
+    assert durable.value.__cause__ is refusal
+    with pytest.raises(GatewayMessageServerReconnecting, match="reconnecting") as operational:
+        await runtime.publish_operational(_envelope(), routing_key="broadcast")
+    assert operational.value.__cause__ is refusal
+
+    async def fail(**_kwargs):
+        raise RuntimeError("publish failed")
+
+    adapter.publish = fail  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="publish failed") as other:
+        await runtime.publish_durable(_envelope(), routing_key="manager_1")
+    assert not isinstance(other.value, GatewayMessageServerReconnecting)

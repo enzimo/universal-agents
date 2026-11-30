@@ -10,12 +10,14 @@ from assistant_gateway.application.request_context import (
     GatewayAuthorityTokenUnavailable,
     SIGNER_UNAVAILABLE_USER_MESSAGE,
 )
+from assistant_gateway.application.response_coordinator import MESSAGE_NOT_SENT_RECONNECTING_TEXT
 from assistant_gateway.inbound_attachments import attachment_debug_summary
 from assistant_gateway.translation import (
     ChannelInboundMessage,
     ChannelOutboundMessage,
     DeterministicTextTranslator,
 )
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 from time_presentation import format_user_timestamp
 
 ATTACHMENT_ONLY_TASK_TEXT = "User sent attachment(s)."
@@ -35,6 +37,34 @@ class ChannelBridge:
         self.translator = translator or DeterministicTextTranslator()
 
     async def handle_inbound(
+        self, inbound: ChannelInboundMessage
+    ) -> list[ChannelOutboundMessage]:
+        """Route one chat message; a send refused while the message server reconnects gets the not-sent reply.
+
+        New requests and answers already reply this way themselves; this catch
+        covers the bridge's other actions that send to an agent, such as a
+        "remind me every ..." schedule. Nothing was sent, so the person sends
+        the message again.
+        """
+
+        try:
+            return await self._route_inbound(inbound)
+        except GatewayMessageServerReconnecting:
+            logger.warning(
+                "A chat message was not sent because the message server is reconnecting. "
+                "event=gateway_channel_message_not_sent_reconnecting channel=%s session=%s",
+                inbound.channel_name,
+                inbound.session_key or "-",
+            )
+            return [
+                self.translator.render_outbound(
+                    inbound=inbound,
+                    text=MESSAGE_NOT_SENT_RECONNECTING_TEXT,
+                    session_key=inbound.session_key,
+                )
+            ]
+
+    async def _route_inbound(
         self, inbound: ChannelInboundMessage
     ) -> list[ChannelOutboundMessage]:
         inbound_attachments = list(getattr(inbound, "attachments", None) or [])

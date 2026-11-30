@@ -42,7 +42,7 @@ from strands.types.tools import ToolContext
 from access_control.changes import ChangeAdapter, ChangeApproval
 from access_control.decisions import HandDownRefused
 from access_control.identity import IdentityRejected
-from access_control.requests import AccessRequests
+from access_control.requests import AccessRequests, refused_when_applied_text
 from custom_agents.change_followups import after_saved_change
 from custom_messages.contracts.access_v2 import (
     AccessRequestStatus,
@@ -312,6 +312,8 @@ def _apply_approved(
 def _decided(request: AccessRequestV1) -> dict[str, Any]:
     if request.status is AccessRequestStatus.DENIED:
         message = "The person denied this change. Do not apply it; tell them what will not happen."
+    elif request.status is AccessRequestStatus.REFUSED:
+        message = f"{refused_when_applied_text(request)} Nothing was changed."
     elif request.status is AccessRequestStatus.WITHDRAWN:
         message = "The request was withdrawn."
     else:

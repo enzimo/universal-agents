@@ -11,6 +11,7 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_transport.base import TransportPublishOptions
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 from custom_transport.subjects import NatsSubjectMapper
+from custom_transport.unexpected_close import UnexpectedCloseHandler
 from default_values import TRANSPORT_DEFAULTS
 from id_generation import new_id
 
@@ -53,6 +54,8 @@ class TeamComms(BaseModel):
     _protocol1_outbound_dispatcher: Optional[
         Callable[[MessageEnvelope, Optional[str]], Awaitable[bool]]
     ] = PrivateAttr(default=None)
+    # What the process does if the connection closes for good (custom_transport.unexpected_close).
+    _unexpected_close_handler: Optional[UnexpectedCloseHandler] = PrivateAttr(default=None)
 
     def set_protocol1_outbound_dispatcher(
         self,
@@ -61,6 +64,17 @@ class TeamComms(BaseModel):
         """Install the shared protocol 1 outbound boundary for gateway-bound moved kinds (C40)."""
 
         self._protocol1_outbound_dispatcher = dispatcher
+
+    def set_unexpected_close_handler(self, handler: Optional[UnexpectedCloseHandler]) -> None:
+        """Install the callback the adapter calls if NATS closes unexpectedly.
+
+        The adapter is created lazily, so the handler is kept here and given to
+        it on creation, or at once when it already exists.
+        """
+
+        self._unexpected_close_handler = handler
+        if self.nats_adapter is not None:
+            self.nats_adapter.set_unexpected_close_handler(handler)
 
     def configure_transport(
         self,
@@ -142,6 +156,7 @@ class TeamComms(BaseModel):
                 ),
                 mapper=self._nats_mapper(team_id),
                 logger=self._logger,
+                on_unexpected_close=self._unexpected_close_handler,
             )
         return self.nats_adapter
 

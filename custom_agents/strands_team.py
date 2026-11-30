@@ -6,6 +6,7 @@ This module defines the supported agent types and creates configured
 """
 
 import asyncio
+import contextlib
 import logging
 import json
 import os
@@ -63,6 +64,11 @@ from custom_agents.sdk.strands.mcp import (
 from custom_agents.sdk.strands.skills import build_skills_plugin
 from custom_agents.workspace_prompt_context import build_workspace_prompt_context
 from custom_tools.runtime_context import set_agent_ref
+from custom_transport.unexpected_close import (
+    DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS,
+    UnexpectedCloseSignal,
+    format_error_summary,
+)
 from custom_tools.agent_team_port import configure_agent_type_source
 from storage.config import resolve_storage_settings
 
@@ -83,6 +89,18 @@ CONVERT_DOCUMENTS_TO_MARKDOWN_SKILL_DIR = (
 LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR = (
     Path(__file__).resolve().parent / "skill_templates" / "long-horizon-plan-execution"
 )
+PUBLISHING_AND_USER_GUIDES_SKILL_DIR = (
+    Path(__file__).resolve().parent / "skill_templates" / "publishing-and-user-guides"
+)
+TEAM_SETTINGS_AND_CHANNELS_SKILL_DIR = (
+    Path(__file__).resolve().parent / "skill_templates" / "team-settings-and-channels"
+)
+TEAM_CAPABILITIES_AND_INTEGRATIONS_SKILL_DIR = (
+    Path(__file__).resolve().parent / "skill_templates" / "team-capabilities-and-integrations"
+)
+SCHEDULED_SPECIALIST_COVERAGE_SKILL_DIR = (
+    Path(__file__).resolve().parent / "skill_templates" / "scheduled-specialist-coverage"
+)
 XURL_SKILL_DIR = Path(__file__).resolve().parent / "skill_templates" / "xurl"
 HF_CLI_SKILL_DIR = Path(__file__).resolve().parent / "skill_templates" / "hf-cli"
 STANDARD_RUNTIME_SKILL_DIRS = (
@@ -92,6 +110,13 @@ STANDARD_RUNTIME_SKILL_DIRS = (
     RUNTIME_OPERATIONS_WORKFLOWS_SKILL_DIR,
     SHELL_EXECUTION_WORKFLOWS_SKILL_DIR,
     CONVERT_DOCUMENTS_TO_MARKDOWN_SKILL_DIR,
+    PUBLISHING_AND_USER_GUIDES_SKILL_DIR,
+)
+TEAM_ARCHITECT_SKILL_DIRS = (
+    LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR,
+    TEAM_SETTINGS_AND_CHANNELS_SKILL_DIR,
+    TEAM_CAPABILITIES_AND_INTEGRATIONS_SKILL_DIR,
+    SCHEDULED_SPECIALIST_COVERAGE_SKILL_DIR,
 )
 
 
@@ -124,9 +149,10 @@ def build_agent_skill_directories(
         skills_enabled=skills_enabled,
     )
     if skills_enabled and named_agent_type == TEAM_ARCHITECT_AGENT_TYPE:
-        long_horizon_skill_dir = str(LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR)
-        if long_horizon_skill_dir not in directories:
-            directories.append(long_horizon_skill_dir)
+        for skill_dir in TEAM_ARCHITECT_SKILL_DIRS:
+            skill_dir_text = str(skill_dir)
+            if skill_dir_text not in directories:
+                directories.append(skill_dir_text)
     return directories
 
 
@@ -546,13 +572,22 @@ def create_strands_agent(config: dict):
         "skill_installation_enabled": skill_installation_enabled,
         "tool_allowlist": config.get("tool_allowlist"),
         "tool_blocklist": config.get("tool_blocklist"),
+        # How the model is shown its tools (custom_agents.tool_presentation).
+        "tool_presentation": config.get("tool_presentation"),
     }
+    from runtime_settings.tool_presentation_contract import (
+        DEFAULT_TOOL_PRESENTATION,
+        TOOL_PRESENTATION_FULL_DEFINITIONS,
+    )
+
     tools = filter_agent_tools(
         tools,
         authorization_enabled=authorization_on,
         skill_installation_enabled=skill_installation_enabled,
         tool_allowlist=config.get("tool_allowlist"),
         tool_blocklist=config.get("tool_blocklist"),
+        keep_index_tools=(config.get("tool_presentation") or DEFAULT_TOOL_PRESENTATION)
+        != TOOL_PRESENTATION_FULL_DEFINITIONS,
     )
     if not authorization_on:
         omitted_access_tools = sorted(
@@ -1153,20 +1188,66 @@ def instantiate_agent_type(
                 await asyncio.sleep(check_interval)
 
         async def _connect_with_optional_idle_ttl() -> None:
-            agent_handle.runtime_loop = asyncio.get_running_loop()
+            loop = asyncio.get_running_loop()
+            agent_handle.runtime_loop = loop
+            # A worker's own NATS connection closing for good ends this thread,
+            # not the lead's process: the worker stops and its end is recorded
+            # as a crash. A cleanup stuck on the dead connection is cancelled on
+            # this loop after the grace instead of exiting the process. When NATS
+            # is gone for the whole process, the lead's own handler exits it
+            # (strands_main.run_agent_with_signal_handlers).
+            def _cancel_run(_exit_code: int) -> None:
+                # Runs on the watchdog's thread; the loop may have just closed.
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(connect_task.cancel)
+
+            unexpected_close = UnexpectedCloseSignal(
+                force_exit_after_seconds=DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS,
+                force_exit_fn=_cancel_run,
+            )
+            agent.set_transport_closed_handler(
+                unexpected_close.make_handler(
+                    _logger,
+                    event="worker_nats_close",
+                    stop=agent.set_exit_flag,
+                    extra_fields={
+                        "agent_id": lambda: getattr(agent, "id", "unknown"),
+                        "named_agent_type": named_agent_type,
+                    },
+                    forced_exit_event="worker_nats_close_run_cancelled",
+                )
+            )
             connect_task = asyncio.create_task(agent.connect())
             ttl_task = asyncio.create_task(_idle_ttl_monitor())
-            done, _pending = await asyncio.wait(
-                {connect_task, ttl_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if ttl_task in done and not connect_task.done():
-                await ttl_task
-                await connect_task
-                return
-            ttl_task.cancel()
-            await asyncio.gather(ttl_task, return_exceptions=True)
-            await connect_task
+            try:
+                done, _pending = await asyncio.wait(
+                    {connect_task, ttl_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if ttl_task in done and not connect_task.done():
+                    await ttl_task
+                    await connect_task
+                else:
+                    ttl_task.cancel()
+                    await asyncio.gather(ttl_task, return_exceptions=True)
+                    await connect_task
+            except asyncio.CancelledError:
+                # After a close, a cancelled run is the watchdog's doing
+                # (_cancel_run): record the close below, not a bare
+                # cancellation, so failed-start history names the dead
+                # connection. A cancellation of this task itself (cancelling())
+                # still propagates.
+                current = asyncio.current_task()
+                if not unexpected_close.triggered or (current is not None and current.cancelling()):
+                    raise
+            finally:
+                # The watchdog must not reach this loop once it has finished.
+                unexpected_close.cancel_deadline()
+            if unexpected_close.triggered:
+                raise RuntimeError(
+                    "The worker's NATS connection closed and will not reconnect: "
+                    + format_error_summary(unexpected_close.error)
+                ) from unexpected_close.error
 
         crash: BaseException | None = None
         try:

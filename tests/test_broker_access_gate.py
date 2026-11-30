@@ -305,8 +305,17 @@ async def test_broker_runs_gog_with_the_checked_command_only(monkeypatch, tmp_pa
 def test_only_read_commands_run_under_gog_readonly() -> None:
     from secure_tool_broker.cli_passthrough import check_command_line
 
+    def open_decider(_target_id: str, *, is_file: bool, level: AccessLevel, consume: bool = True):
+        return None
+
     def argv(*args: str) -> list[str]:
-        return check_command_line("gog", list(args), instance_root=None, person_id=None).argv
+        return check_command_line(
+            "gog",
+            list(args),
+            instance_root=None,
+            person_id=None,
+            decide_folder=open_decider,
+        ).argv
 
     assert "--readonly" in argv("calendar", "events")
     assert "--readonly" not in argv("gmail", "send", "--to", "a@b.c", "--subject", "s")

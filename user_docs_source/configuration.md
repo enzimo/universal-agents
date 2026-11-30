@@ -197,6 +197,79 @@ must name `memory`. These lists cannot select individual actions; use
 [access blocks](permissions.md) for operation-specific restrictions. MCP server
 tools are not filtered by these lists and their names are refused.
 
+When `agent.tool_presentation` is `index` or `index_and_scripts`, `call_tool`
+and `describe_tools` are kept automatically alongside any non-empty
+`agent.tool_allowlist` so allowed indexed tools remain callable. An empty
+allowlist (`[]`) still allows no tools, and `agent.tool_blocklist` still
+applies.
+
+## How agents' tools are shown
+
+`agent.tool_presentation` decides how the model sees an agent's tools:
+
+- `index_and_scripts` (default): only a small core keeps full tool definitions
+  (messages to the person, files, finding and calling tools, asking for access,
+  the plan, the task queue, and a few frequently needed catalog functions marked
+  `always_shown` in `ua_definitions/access/tools/functions.yaml`, such as
+  `memory`, `get_known_agents`, and `get_available_agent_types`). Every other
+  tool the agent holds is listed in one line in its instructions with its
+  required inputs, key optional inputs marked in the catalog (`key_inputs`), and
+  a count of its remaining optional inputs (`describe_tools` returns the full
+  schema). The agent calls any indexed function in one step through
+  `call_tool(name, inputs)` or directly by name without loading its group first
+  and without counting against `max_tools_per_request`. Agents may also run a
+  short Python script (`run_tool_script`) that chains read-only tool lookups in
+  one step; the script runs in the code sandbox with no files, TCP closed by
+  Landlock, and all socket creation (`socket`, `socketpair`, `io_uring_setup`,
+  covering both UDP and TCP even through `ctypes`, and the same calls made
+  through 32-bit or x32 system call forms) blocked by a Linux seccomp-bpf
+  filter. If the sandbox is off or a host cannot apply Landlock
+  network control (ABI 4+) and the seccomp socket filter, tool scripts are
+  treated as off automatically with one logged warning and agents use the tool
+  index directly. Tools already in the agent's tool list and MCP server tools
+  are still called directly; MCP server tools load on their own before the
+  agent's next model call once it has access, and `use_tools` loads a group's
+  full definitions when the agent wants them.
+- `index`: the same core and one-line tool index as `index_and_scripts`, without
+  `run_tool_script`.
+- `full_definitions`: every tool the agent holds is sent with its full
+  definition, except the catalog's `on_request` groups, which wait for
+  `use_tools` or a skill activation (`call_tool`, `describe_tools`, and
+  `run_tool_script` are withheld).
+
+Measured first-request system prompt size per role
+(`scripts/measure_tool_context.py`, `o200k_base` tokens, including each role's
+bundled skills menu): the **base prompt** is before appending the tool index or
+loadable-tools list, and **as-sent (`index_and_scripts`)** includes the one-line
+tool index appended to the system prompt:
+
+| Role | Representative agent | Base system prompt (vs pre-adoption `release/0.10`) | As-sent system prompt in `index_and_scripts` (vs pre-adoption `release/0.10`) |
+| --- | --- | ---: | ---: |
+| `worker` | `WebResearchAgent` | 4,761 tokens / 22,605 chars (749 skills menu; -47.5% tokens) | 5,735 tokens (4,761 base + 974 index; -36.7% vs 9,060) |
+| `team_lead` | `TeamArchitect` | 9,586 tokens / 46,057 chars (1,213 skills menu; -50.5% tokens) | 12,752 tokens (9,586 base + 3,166 index; -36.1% vs 19,948) |
+| `system` | `InternalImprovementAgent` | 6,092 tokens / 29,292 chars (749 skills menu; -41.4% tokens) | 7,416 tokens (6,092 base + 1,324 index; -28.6% vs 10,391) |
+
+Measured first-request tool definitions, as-sent system prompt, and combined
+first-request total per role (`scripts/measure_tool_context.py`, `o200k_base`
+tokens):
+
+| Role | `full_definitions` | `index` | `index_and_scripts` (default) |
+| --- | ---: | ---: | ---: |
+| `worker` | 11,960 tool tokens (47 shown; 4,761 as-sent prompt; 16,721 total) | 3,734 tool + 868 index tokens (20 shown, 29 indexed; 5,629 as-sent prompt; 9,363 total) | 3,986 tool + 974 index tokens (21 shown, 29 indexed; 5,735 as-sent prompt; 9,721 total) |
+| `team_lead` | 18,936 tool + 585 loadable tokens (77 shown; 10,171 as-sent prompt; 29,107 total) | 5,467 tool + 2,934 index tokens (26 shown, 98 indexed; 12,520 as-sent prompt; 17,987 total) | 5,719 tool + 3,166 index tokens (27 shown, 98 indexed; 12,752 as-sent prompt; 18,471 total) |
+| `system` | 15,430 tool tokens (57 shown; 6,092 as-sent prompt; 21,522 total) | 4,652 tool + 1,189 index tokens (21 shown, 38 indexed; 7,281 as-sent prompt; 11,933 total) | 4,904 tool + 1,324 index tokens (22 shown, 38 indexed; 7,416 as-sent prompt; 12,320 total) |
+
+Skills that name the tool groups they use (`ua-tools`, see [Skills](skills.md))
+work in every setting. With `full_definitions`, activating such a skill loads
+its groups for the task, within the model's tool cap. With `index` and
+`index_and_scripts` the groups are not loaded, because the index already lists
+their functions; the skill result tells the agent to call them through
+`call_tool`.
+
+Access does not change with this setting: every tool call is still checked,
+including calls made through `call_tool`, direct calls to indexed functions, and
+calls made inside `run_tool_script`.
+
 ## Instance Folders
 
 Only the instance root is configurable (`instance_root` in
@@ -993,6 +1066,26 @@ JetStream-backed delivery where configured. Verify:
   lifetime plus the clock tolerance before another host takes the partition.
   This setting belongs to the installation and is not carried by team transfer.
 
+When NATS goes away while the team runs, every process keeps trying to
+reconnect, two seconds apart, for as long as the outage lasts, and picks up
+its work again when NATS returns. Nothing needs restarting. While a process is
+reconnecting it counts as not connected. A chat message or command sent then
+waits up to 10 seconds for the connection; if NATS is still away, it is not
+kept for later, and the person is told it was not sent and to send it again in
+a moment. Only a message sent at the very moment the connection drops can
+still be held and delivered when NATS returns. A process that starts while
+NATS is unreachable waits about two minutes for it and then stops with an
+error.
+
+If a process's NATS connection closes for good, for example because the server
+refuses its login twice in a row, the process logs why
+(`event=nats_closed_unexpected`, then `event=agent_nats_close`,
+`gateway_nats_close`, `installation_authority_nats_close` or
+`team_services_nats_close`), stops and exits with code 1 so its supervisor
+restarts it (in the Docker bundle, the container stops and its restart policy
+starts it again). If its cleanup hangs, it is stopped after 45 seconds. Check the
+NATS login settings above when this repeats.
+
 Process-scoped consumers use this crash-cleanup delay:
 
 ```yaml
@@ -1484,13 +1577,27 @@ MCP registry or hosted settings; use an environment reference or an account
 link, described below.
 
 Static operator configuration may use environment references such as
-`Authorization: "Bearer ${DOCS_SEARCH_TOKEN}"`. The secret-free reference is
+`Authorization: "Bearer ${DOCS_SEARCH_TOKEN}"` in header values and in `stdio`
+`command`, `args`, `env`, and `cwd` fields. The secret-free reference is
 included in the installed definition digest, while its value is materialized
 only from the secure broker process environment immediately before the
 transport is constructed. Missing or empty references fail closed and identify
 the variable name without logging its value. A reference `${NAME}` can also
 be filled from a Docker secret file named by `NAME_FILE`; a missing or
 unreadable file fails closed the same way.
+
+`server_url` is always a strictly literal HTTP(S) or WS(S) URL: it never
+expands `$NAME` or `${NAME}` environment references and rejects any unencoded
+`$` (percent-encode a literal dollar sign in a path or query as `%24`).
+`server_url_env` is supported only in operator-owned static or profile MCP
+configurations (never in agent proposals), cannot reference any secret,
+withheld, broker-internal, or `*_FILE` variable (including every entry in
+`docker/secret_env_vars.yaml`), overrides `server_url` when set, and its
+resolved value is used literally without `$NAME` or `${NAME}` expansion before
+network policy validation. Pre-existing stored records with `$` in `server_url`
+or a disallowed `server_url_env` are refused at approval, team transfer import,
+and broker connect time, while remaining listable and removable by
+administrators.
 
 A connection can instead use a credential from the credential store. Declare
 where each credential field goes with `credential_injections`:
@@ -1712,9 +1819,17 @@ uses a credential, and where the broker puts its values, is an
 [account link](permissions.md#account-links), not part of the saved credential.
 When an agent captures a temporary credential from a task file with
 `credential.capture_file`, the person receives one Inbox notice naming the
-agent type, display name, and UTC deletion time unless
+agent type, display name, and UTC deletion time (worded as replaced when
+updating an earlier agent capture) unless
 `security_layer.credential_catalog.notify_on_agent_capture` is set to `false`
-(default `true`; restart the broker after changing it).
+(default `true`; restart the broker after changing it). That switch only quiets
+routine captures: when the captured key is used by any of the person's active
+account links, changing what a linked tool signs in with is not routine, so the
+broker always sends an Inbox notice naming the credential, the linked tools now
+using the new value, the new expiry, and how to re-link with `/link <tool>`,
+even when `notify_on_agent_capture` is `false` (the owed notice is recorded
+atomically with the saved credential and retried by the maintenance janitor if
+immediate delivery fails, without sending duplicates).
 
 Agent web requests through the broker (`secure_requests` and
 `credential.api_request`) reach only hosts that a
@@ -1732,8 +1847,25 @@ service. Built-in templates live in `ua_definitions/credential_templates/builtin
 approved agent-customized variants default to
 `<instance_root>/credential_template_overrides.yaml`; see
 `ua_definitions/credential_templates/credential_template_overrides.example.yaml` for a
-non-secret override example. Existing bootstrap env or Docker-secret
-credentials are registered by user-named env var, not copied into the catalog.
+non-secret override example.
+
+Workflow credentials in the catalog never read process environment variables,
+`team.env`, or Docker secrets. Agents can register a credential only against an
+existing password-manager item (`bitwarden`, `onepassword`, `keepass` or
+`vault`) that no other key uses. Over an existing key, an agent may change only
+non-secret details such as a username; it cannot point a secret at another item
+or add, remove or reclassify fields. To add or replace a credential, enter it
+through the broker's secure form or `/link`. The form saves the value in the
+instance's configured credential store (Sealbox unless
+`SECURE_TOOL_BROKER_DEFAULT_CREDENTIAL_WRITE_SOURCE` names another).
+
+Catalog entries saved by older versions with an `env` source no longer resolve
+(`credential_env_source_removed`). At startup and when a team transfer imports
+such an entry, the broker logs one warning per entry naming its owner, key, and
+each field's variable name, never a value. Re-enter each one through the
+broker's form or `/link`. An entry whose only sources are environment variables
+or Sealbox can also be removed through the broker's deletion form; one that also
+names an external password-manager item cannot, so re-entering it is the fix.
 
 To store reusable broker auth payloads in Vault or Bitwarden instead of
 long-lived broker files, configure:

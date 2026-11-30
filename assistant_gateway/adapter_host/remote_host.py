@@ -10,6 +10,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from assistant_gateway.adapter_host.channels import (
+    validate_hosted_adapter_channel_name,
+)
 from assistant_gateway.adapter_host.client_state import AdapterHostClientStateStore
 from assistant_gateway.adapter_host.replied_messages import replied_message_to_wire
 from assistant_gateway.adapter_host.runtime import (
@@ -455,6 +458,7 @@ def build_python_adapter_host_runtime(
             raise RuntimeError(
                 "The internal Website is gateway-owned and cannot use execution=adapter_host."
             )
+        validate_hosted_adapter_channel_name(descriptor.channel_name)
         configuration = descriptor.validate_configuration(configured.settings)
         dependency_report = descriptor.dependency_probe(configuration)
         if not dependency_report.available:

@@ -260,6 +260,14 @@ test("stored outcomes name the decision; a waiting request has none", () => {
   assert.equal(storedDecisionOutcome(changeReview({ status: "withdrawn" })).label, "Withdrawn");
   assert.match(storedDecisionOutcome(changeReview({ status: "denied", decided_by_name: "Ana" })).explanation,
     /^Decided by Ana\. No access was given\.$/);
+  // Approved, then refused when applied: a reloaded card keeps the reason.
+  const refused = storedDecisionOutcome(changeReview({
+    status: "refused", decided_by_name: "Ana", apply_error: "'data/reports/q1.csv' is a file",
+  }));
+  assert.equal(refused.label, "Approved, not applied");
+  assert.equal(refused.tone, "denied");
+  assert.equal(refused.explanation,
+    "Decided by Ana. It could not be applied, so no access was given. 'data/reports/q1.csv' is a file.");
 });
 
 test("the decision body is shared with the Inbox: keep for access requests, kept rows for proposals", () => {

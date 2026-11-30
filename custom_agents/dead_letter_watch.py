@@ -224,7 +224,8 @@ async def report_dead_letters(agent: Any) -> None:
             return
         adapter = agent._ensure_nats_transport_adapter()
         if not adapter.connected:
-            # The agent's start connects the transport; the watch never does.
+            # The agent's start connects the transport; skip disconnected or
+            # reconnecting passes until NATS is connected again.
             return
         records = await adapter.fetch_dead_letters(
             consumer_route=WATCH_CONSUMER_ROUTE, batch=WATCH_BATCH

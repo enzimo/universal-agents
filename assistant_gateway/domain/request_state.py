@@ -32,6 +32,11 @@ REQUEST_STATUS_WAITING_FOR_STEERING = "waiting_for_steering"
 # The chat request waits for a credential form or setup page the person is
 # filling in (assistant_gateway.application.secure_results, tool_setup).
 REQUEST_STATUS_WAITING_FOR_CREDENTIAL = "waiting_for_credential"
+# The request was never handed to the message server: the gateway was
+# reconnecting to it for longer than a publish waits
+# (custom_transport.nats_adapter.PUBLISH_RECONNECT_WAIT_SECONDS). The person was
+# told to send it again; nothing runs it.
+REQUEST_STATUS_NOT_SENT = "not_sent"
 
 # Guidance request statuses the gateway sets itself. The lead's answers use
 # TaskSteeringStatus values (accepted, rejected, stale, expired).

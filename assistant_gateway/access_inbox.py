@@ -118,6 +118,7 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import RequesterType
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 from secure_tools.broker_pages import card_view_url
 from access_control.data_folders import DataFolderRegistry, folder_roots_provider, protected_locations
 from access_control.folders import FolderRoots
@@ -714,6 +715,8 @@ class GatewayAccessInbox:
             "decision": request.decision.value if request.decision is not None else None,
             "decided_by_name": self._decided_by_name(request),
             "decided_at_utc": request.decided_at_utc.isoformat() if request.decided_at_utc else None,
+            # Why an approved request was refused when applied (status "refused").
+            "apply_error": request.apply_error or None,
             "can_decide": can_decide,
             "choices": [{"choice": c.value, "label": labels[c.value]} for c in choices] if can_decide else [],
             "follow_up_links": follow_ups.links,
@@ -1034,6 +1037,17 @@ class GatewayAccessInbox:
 
         return await asyncio.to_thread(read)
 
+    async def request_apply_error(self, request_id: str) -> str | None:
+        """Why an approved request was refused when applied, or None (no such request, or none recorded)."""
+
+        def read() -> str | None:
+            request = self.requests().service.store.get_request(request_id)
+            if request is None or request.team_id != self._settings.team_id:
+                return None
+            return request.apply_error or None
+
+        return await asyncio.to_thread(read)
+
     def _mark_notices_read(self, person_id: str, notice_ids: tuple[str, ...] | None) -> dict[str, int]:
         person = self.person(person_id)
         if person is None:
@@ -1105,7 +1119,17 @@ class GatewayAccessInbox:
                 is_response_requested=False,
             ),
         )
-        await self._manager_client.publish_durable(envelope, routing_key=request.requester_agent_id)
+        try:
+            await self._manager_client.publish_durable(envelope, routing_key=request.requester_agent_id)
+        except GatewayMessageServerReconnecting:
+            # Nothing was sent; the decision is saved and maintenance sends it later, as above.
+            self._logger.warning(
+                "Access decision saved while the message server is reconnecting; the agent is told later. "
+                "event=access_resolution_deferred request_id=%s agent_id=%s",
+                request.request_id,
+                request.requester_agent_id,
+            )
+            return False
         await asyncio.to_thread(self.requests().service.store.mark_resolution_sent, request.request_id)
         self._logger.info(
             "Told the agent about its access decision. event=access_resolution_sent request_id=%s agent_id=%s status=%s",

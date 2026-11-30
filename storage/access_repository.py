@@ -2116,9 +2116,15 @@ class AccessRepository:
         p = self.dialect.bind
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND status IN ({p},{p}) "
+                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND status IN ({p},{p},{p}) "
                 f"AND announced<>{p} ORDER BY created_at",
-                (team_id, AccessRequestStatus.GRANTED.value, AccessRequestStatus.DENIED.value, ANNOUNCE_DONE),
+                (
+                    team_id,
+                    AccessRequestStatus.GRANTED.value,
+                    AccessRequestStatus.DENIED.value,
+                    AccessRequestStatus.REFUSED.value,
+                    ANNOUNCE_DONE,
+                ),
             ).fetchall()
         return [AccessRequestV1.model_validate_json(row[0]) for row in rows]
 
@@ -3201,6 +3207,7 @@ class AccessRepository:
         require_record: bool = False,
         skip_live_claim: bool | None = None,
         now: datetime | None = None,
+        release_claim: bool = True,
     ) -> Iterator[tuple[AccessRequestV1 | None, bool, DecisionRecovery | None] | None]:
         """Recheck the outcome and claim while excluding a takeover during local cleanup.
 
@@ -3211,10 +3218,13 @@ class AccessRepository:
         claimant's own failure handler passes ``require_record=True,
         skip_live_claim=False`` so it cleans up its own live failure while
         skipping undo if maintenance already reconciled its row after a stall.
+        Pass ``release_claim=False`` when the caller will immediately record a
+        terminal refusal outcome under the still-held claim.
 
         A failed read is never evidence that a commit failed. The caller must
         preserve its effects when entering this transaction fails. A successful
-        cleanup removes its recovery record and releases only its own claim.
+        cleanup removes its recovery record and releases only its own claim
+        (unless ``release_claim=False``).
         """
 
         p = self.dialect.bind
@@ -3247,7 +3257,8 @@ class AccessRepository:
                 latest = self._decision_recovery_from_row(row) if row is not None else None
                 yield current, held is not None and held[0] != claim.claim_id, latest
                 self.clear_decision_recovery(claim)
-                self.release_decision(claim.request_id, claim.claim_id)
+                if release_claim:
+                    self.release_decision(claim.request_id, claim.claim_id)
             conn.commit()
 
     # -- grants without a granted outcome --------------------------------------------

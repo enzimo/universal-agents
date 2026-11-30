@@ -284,6 +284,29 @@ def test_a_decision_wakes_the_agent_now_or_after_the_transport_returns(harness: 
         asyncio.run(harness.inbox.decide("owner-1", "access_req_x", "maybe"))
 
 
+def test_a_decision_saved_while_the_message_server_reconnects_wakes_the_agent_later(harness: Harness) -> None:
+    """The client still says connected but the send is refused: the decision stands and maintenance sends it."""
+
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+
+    request = ask(harness)
+
+    async def refuse(envelope: Any, *, routing_key: str) -> None:
+        del envelope, routing_key
+        raise GatewayMessageServerReconnecting()
+
+    harness.manager.publish_durable = refuse  # type: ignore[method-assign]
+    decided = asyncio.run(harness.inbox.decide("owner-1", request.request_id, "deny"))
+
+    assert decided["status"] == "denied"
+    store = harness.inbox.requests().service.store
+    assert [r.request_id for r in store.unsent_resolutions(TEAM)] == [request.request_id]
+    del harness.manager.publish_durable  # the message server is back: the class method again
+    asyncio.run(harness.inbox.run_once())
+    assert harness.manager.published[-1][1].msg_content.request_id == request.request_id
+    assert store.unsent_resolutions(TEAM) == []
+
+
 def test_notices_are_listed_silently_marked_read_and_offer_a_revoke(harness: Harness) -> None:
     apply_starter_profile(harness.agents.service, OWNER, "trusted", lead_agent_type=LEAD)
     # Access added to one worker task is not announced.

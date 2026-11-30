@@ -150,6 +150,16 @@ class GatewayRequestContextService:
             return str(route.chat_id or f"cli:{self.settings.instance_name}").strip()
         return ""
 
+    def console_route(self) -> GatewayRequestRoute:
+        """Explicit route for the local operator console (the instance's own person)."""
+
+        return GatewayRequestRoute(
+            channel_name="cli",
+            user_id=self.settings.default_canonical_user_id,
+            chat_id=f"cli:{self.settings.instance_name}",
+            canonical_user_id=self.settings.default_canonical_user_id,
+        )
+
     def resolve_canonical_user(
         self,
         route: GatewayRequestRoute,
@@ -160,9 +170,10 @@ class GatewayRequestContextService:
         external_user_id = str(route.user_id or "").strip()
         chat_scope = self.chat_scope(route)
         if not channel_name and not external_user_id:
-            channel_name = "cli"
-            external_user_id = self.settings.default_canonical_user_id
-            chat_scope = f"cli:{self.settings.instance_name}"
+            console = self.console_route()
+            channel_name = str(console.channel_name or "")
+            external_user_id = str(console.user_id or "")
+            chat_scope = str(console.chat_id or "")
         if not channel_name or not external_user_id:
             return None
         return self._identity.resolve_canonical_user(

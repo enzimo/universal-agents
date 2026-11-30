@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -12,14 +13,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from secure_tool_broker.auth_models import AuthStatus
 from access_catalog.cli_commands import argv_from_params
+from access_control.decisions import REASON_ACCESS_DENIED
+from custom_messages.contracts.access_v2 import AccessDecisionV1, AccessLevel
+from id_generation import new_id
+from secure_tool_broker.auth_models import AuthStatus
 from secure_tool_broker.cli_passthrough import (
+    REASON_LOCAL_FILE_REJECTED,
     CheckedCommand,
     CommandRefused,
     check_command_line,
 )
-from secure_tool_broker.task_files import TaskFileRejected
+from secure_tool_broker.task_files import FolderDecider, TaskFileRejected
 from secure_tool_broker.bitwarden_cli import ensure_bitwarden_server_configured_from_env, login_and_unlock_bitwarden_with_api_key
 from secure_tool_broker.credential_catalog import execute_credential_catalog_action, execute_secure_requests_action
 from secure_tool_broker.credential_state import (
@@ -55,6 +60,8 @@ from secure_tool_broker.x_sign_in import x_auth_status
 from secure_tools.auth_methods import SIGN_IN_TOOLS, X_SIGN_IN_PROVIDER
 from secure_tools.providers import ToolContext, ToolResult, ValidatedAction
 
+
+logger = logging.getLogger(__name__)
 
 CommandBuilder = Callable[[Mapping[str, Any]], list[str]]
 
@@ -1370,7 +1377,7 @@ def _execute_validated_action_for_owner(
         )
     if get_credential_source(action.provider) is not None:
         return _execute_credential_source_action(action, context)
-    return _execute_cli_action(action, context)
+    return _execute_cli_action(action, context, access_gate=access_gate)
 
 
 def _execute_credential_source_action(action: ValidatedAction, context: ToolContext) -> ToolResult:
@@ -1439,8 +1446,58 @@ def _cli_command(action: ValidatedAction) -> tuple[BrokerAction, list[str]] | To
     return spec, [executable_path, *command[1:]]
 
 
+def _folder_decider(access_gate: Any, context: ToolContext) -> FolderDecider:
+    """Folder access decider for one broker CLI call, sharing one operation id across its checks."""
+
+    if access_gate is None:
+
+        def _refuse_missing_gate(
+            target_id: str,
+            *,
+            is_file: bool,
+            level: AccessLevel,
+            consume: bool = True,
+        ) -> AccessDecisionV1 | None:
+            del consume
+            logger.warning(
+                "Broker task file staging refused because no access gate was configured. "
+                "event=broker_task_file_access_gate_missing target_id=%s is_file=%s level=%s",
+                target_id,
+                is_file,
+                level.value,
+            )
+            raise TaskFileRejected(
+                "File access cannot be checked because the broker access gate is not available.",
+                reason_code=REASON_ACCESS_DENIED,
+                folder_id=target_id,
+            )
+
+        return _refuse_missing_gate
+
+    operation_id = new_id("broker-file-op")
+
+    def _decide(
+        target_id: str,
+        *,
+        is_file: bool,
+        level: AccessLevel,
+        consume: bool = True,
+    ) -> AccessDecisionV1 | None:
+        decision: AccessDecisionV1 | None = access_gate.decide_folder_for_context(
+            context,
+            target_id,
+            is_file=is_file,
+            level=level,
+            consume=consume,
+            operation_id=operation_id,
+        )
+        return decision
+
+    return _decide
+
+
 def _checked_command(
-    action: ValidatedAction, command: list[str], context: ToolContext
+    action: ValidatedAction, command: list[str], context: ToolContext, *, access_gate: Any = None
 ) -> tuple[list[str], CheckedCommand | None] | ToolResult:
     """Pass gh/gog command lines through cli_passthrough (other actions are typed)."""
 
@@ -1453,13 +1510,19 @@ def _checked_command(
             command[1:],
             instance_root=os.getenv("TEAM_INSTANCE_ROOT"),
             person_id=context.canonical_user_id,
+            decide_folder=_folder_decider(access_gate, context),
         )
     except CommandRefused as exc:
-        return ToolResult(
-            status="error",
-            error=str(exc),
-            content={"provider": action.provider, "action": action.action, "error_code": exc.reason_code},
-        )
+        content: dict[str, Any] = {
+            "provider": action.provider,
+            "action": action.action,
+            "error_code": exc.reason_code,
+        }
+        if exc.next_step:
+            content["next_step"] = exc.next_step
+        if exc.folder_id:
+            content["folder_id"] = exc.folder_id
+        return ToolResult(status="error", error=str(exc), content=content)
     return [command[0], *checked.argv], checked
 
 
@@ -1471,7 +1534,7 @@ def _cli_stdin(action: ValidatedAction) -> str | None:
     return None
 
 
-def _execute_cli_action(action: ValidatedAction, context: ToolContext) -> ToolResult:
+def _execute_cli_action(action: ValidatedAction, context: ToolContext, *, access_gate: Any = None) -> ToolResult:
     """Run one gh, gog or bw action for the active person."""
 
     prepared = _cli_command(action)
@@ -1482,7 +1545,7 @@ def _execute_cli_action(action: ValidatedAction, context: ToolContext) -> ToolRe
         stdin = _cli_stdin(action)
     except Exception as exc:
         return ToolResult(status="error", error=f"Invalid parameters: {exc}")
-    checked_result = _checked_command(action, command, context)
+    checked_result = _checked_command(action, command, context, access_gate=access_gate)
     if isinstance(checked_result, ToolResult):
         return checked_result
     command, checked = checked_result
@@ -1518,6 +1581,15 @@ class _CliRun:
     stdin: str | None
 
     def execute(self, env: Mapping[str, str]) -> ToolResult:
+        # Spend one-time input grants only now, once the person's sign-in is
+        # ready and the process is about to start, so every refusal before
+        # this point leaves the grant's use for a retry.
+        stage = self.checked.stage if self.checked is not None else None
+        if stage is not None:
+            try:
+                stage.consume_inputs()
+            except TaskFileRejected as exc:
+                return self._file_error(exc, f"The command did not run: {exc}")
         try:
             completed = _run_broker_process(
                 self.command, spec=self.spec, env=env, stdin=self.stdin, private_cwd=self.checked is not None
@@ -1526,15 +1598,31 @@ class _CliRun:
                 return completed
             local_files_written = _publish_staged_files(self.checked, succeeded=completed.returncode == 0)
         except TaskFileRejected as exc:
-            return ToolResult(
-                status="error",
-                error=f"The command ran, but its output files could not be saved: {exc}",
-                content={"provider": self.action.provider, "action": self.action.action, "error_code": "cli_local_file_rejected"},
-            )
+            if exc.files_written:
+                message = f"The command ran, but only some of its output files were saved: {exc}"
+            else:
+                message = f"The command ran, but its output files could not be saved: {exc}"
+            return self._file_error(exc, message)
         content = self._content(completed, local_files_written)
         if completed.returncode != 0:
             return self._failure(completed, content)
         return ToolResult(status="success", content=content)
+
+    def _file_error(self, exc: TaskFileRejected, message: str) -> ToolResult:
+        """An error result for a refused or failed task file, listing any files already written."""
+
+        content: dict[str, Any] = {
+            "provider": self.action.provider,
+            "action": self.action.action,
+            "error_code": exc.reason_code or REASON_LOCAL_FILE_REJECTED,
+        }
+        if exc.next_step:
+            content["next_step"] = exc.next_step
+        if exc.folder_id:
+            content["folder_id"] = exc.folder_id
+        if exc.files_written:
+            content["local_files_written"] = list(exc.files_written)
+        return ToolResult(status="error", error=message, content=content)
 
     def _content(self, completed: subprocess.CompletedProcess[str], local_files_written: list[str]) -> dict[str, Any]:
         parsed_json, redacted_stdout = parse_and_redact_stdout(completed.stdout or "")

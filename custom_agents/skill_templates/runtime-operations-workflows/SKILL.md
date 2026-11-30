@@ -1,6 +1,8 @@
 ---
 name: runtime-operations-workflows
 description: Use for worker pools and delegated work (many tasks in parallel, pool sizes, worker pool reviews), complete visual access workflows, asking for several staged changes together, reviewed GitHub skill installation/removal, inert installed-permission proposals and invocation, deterministic execution jobs/services/SSH, local scheduled workers, default worker startup policies, memory-review upgrades and tool-readiness checks, runtime configuration changes, heartbeat items, proactive notifications, delivery policy, and binary artifact workflows.
+metadata:
+  ua-tools: fn:capabilities
 ---
 
 # Runtime Operations Workflows
@@ -9,15 +11,15 @@ When a person asks how access, approvals, tools, sharing or MCP servers work
 here, read [Access, approvals and tools](references/access-and-approvals.md)
 and answer for their situation.
 
-Several tool groups this skill uses load on request, so they are not in your
-tool list until you load them for the task: worker pools (`fn:worker_pools`),
-access workflows (`fn:access_workflows`), access proposals
-(`fn:access_proposals`), MCP servers and specialists (`fn:capabilities`),
-runtime settings (`fn:runtime_settings`), the heartbeat checklist
-(`fn:heartbeat`) and team skills (`fn:team_skill_plans`). Before a step calls
-one of their functions, load its group, for example
-`use_tools(tool_ids=['fn:access_workflows'])`; it is in your list from your
-next step.
+MCP servers and specialists (`fn:capabilities`) are made available when you activate this skill: with full tool definitions they are loaded, and with a tool index you call their functions through `call_tool`; the activation result says which.
+Other groups this skill uses wait until a step needs them: worker pools
+(`fn:worker_pools`), access workflows (`fn:access_workflows`), access proposals
+(`fn:access_proposals`), runtime settings (`fn:runtime_settings`), the
+heartbeat checklist (`fn:heartbeat`) and team skills (`fn:team_skill_plans`).
+Call their functions through `call_tool` when they are in your tool index;
+otherwise load the group first, for example
+`use_tools(tool_ids=['fn:access_workflows'])`, and it is in your list from
+your next step.
 
 Delegated tasks wait in their worker type's shared queue until a free worker
 takes one, and the runtime starts workers up to each type's pool size. Read
@@ -1035,7 +1037,8 @@ YAML, a reachable URL or team-lead status as authority.
 1. Inspect `mcp_connections(action="list")` before proposing a duplicate semantic name.
    A pending record can be installed; an active one is already a team tool.
 2. To add a remote server, call `mcp_connections(action="propose")` once, with a
-   secret-free Streamable HTTP endpoint, an exact `tool_name_prefix` and
+   secret-free literal Streamable HTTP endpoint (no `$NAME`/`${NAME}`
+   environment references or `server_url_env`), an exact `tool_name_prefix` and
    `include_tools`/`exclude_tools` list, `target_agent_types` when a specialist
    should use it too, and a short `reason` grounded in the person's request.
    Never put a token, header value, command, package, import, executable path,
@@ -1130,6 +1133,11 @@ Branch on the `request_access` result:
 - `granted`: retry the original call. Read `message` first; an approval for
   reading only or for this task only may not cover what you planned next.
 - `denied`: do not retry. Find another way or tell the person.
+- `refused`: nothing was granted, and `reason` says why. Either the request
+  could not be made (for example, a block covers the target: do not ask again)
+  or a person approved it but it could not be applied (it then has a
+  `request_id`; for example, the path is a file or misspelled). Ask again only
+  with the corrected target the reason names.
 - `already_held`: you already hold that access; retry the call.
 - `withdrawn`: the task ended before a person decided.
 

@@ -49,6 +49,10 @@ from assistant_gateway.application.gateway_application import (
 )
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
+from custom_transport.unexpected_close import (
+    DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS,
+    UnexpectedCloseSignal,
+)
 from assistant_gateway.application.interactive_commands import parse_reply_command
 from assistant_gateway.interactive_apps import InteractiveAppManager
 from assistant_gateway.interactive_apps.builtin_registry import (
@@ -4156,12 +4160,23 @@ async def _run_gateway_services(
     async def output_sink(text: str) -> None:
         print(f"\n{text}\n")
 
+    # If the gateway's NATS connection closes for good, the service stops and exits
+    # with code 1 so its supervisor restarts it (custom_transport.unexpected_close).
+    stop_event = asyncio.Event()
+    unexpected_close = UnexpectedCloseSignal(
+        force_exit_after_seconds=DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS
+    )
     # The gateway service is the one process that runs the gateway's protocol 1 host
     # (assistant_gateway.message_host); command-line runs open gateways without one.
     gateway = UserGateway(
         config,
         output_sink=output_sink,
-        manager_runtime=NatsGatewayManagerRuntime.for_gateway_service(config),
+        manager_runtime=NatsGatewayManagerRuntime.for_gateway_service(
+            config,
+            on_unexpected_close=unexpected_close.make_handler(
+                logger, event="gateway_nats_close", stop=stop_event.set
+            ),
+        ),
     )
     app_manager = InteractiveAppManager(
         config,
@@ -4230,7 +4245,7 @@ async def _run_gateway_services(
         for startup_notice in startup_notices:
             await gateway.proactive_delivery.emit_notice(startup_notice)
         try:
-            await asyncio.Event().wait()
+            await stop_event.wait()
         except asyncio.CancelledError:
             logger.info("Gateway services interrupted; shutting down")
     finally:
@@ -4238,6 +4253,7 @@ async def _run_gateway_services(
         if adapter_host is not None:
             await adapter_host.stop()
         await gateway.close()
+    unexpected_close.exit_if_triggered()
 
 
 async def _run_adapter_host_service(

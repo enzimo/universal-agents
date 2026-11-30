@@ -374,19 +374,20 @@ def test_request_access_refuses_existing_file_and_apply_time_rollback(
         (reports_dir / "future_item").write_text("became a file\n", encoding="utf-8")
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="access_control.requests"):
-            with pytest.raises(HandDownRefused) as exc_info:
-                requests.decide(req_id, ADMIN, AccessReviewChoice.APPROVE)
-        assert "Grant the folder 'data/reports' instead." in str(exc_info.value)
+            finished = requests.decide(req_id, ADMIN, AccessReviewChoice.APPROVE)
+        assert finished.status is AccessRequestStatus.REFUSED
+        assert "Grant the folder 'data/reports' instead." in finished.apply_error
         # F8: logged at WARNING with a folder-target event, never at ERROR as access_decision_failed.
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert any("event=access_decision_folder_target_refused" in r.getMessage() and req_id in r.getMessage() for r in warnings)
+        assert any("event=access_request_closed_refused" in r.getMessage() and req_id in r.getMessage() for r in warnings)
         assert errors == []
         assert "event=access_decision_failed" not in caplog.text
-        # Nothing stored; request remains WAITING.
+        # Nothing stored; request closes as REFUSED (F9).
         assert not service.store.list_team(TEAM)
         stored_req = service.store.get_request(req_id)
-        assert stored_req is not None and stored_req.status is AccessRequestStatus.WAITING
+        assert stored_req is not None and stored_req.status is AccessRequestStatus.REFUSED
+        assert "Grant the folder 'data/reports' instead." in stored_req.apply_error
     finally:
         service.cedar.close()
         access_runtime._runtime_access.cache_clear()
@@ -409,6 +410,7 @@ def test_propose_access_change_refuses_existing_file_c04_no_oracle_and_apply_rol
             person=_people_lookup,
         )
         source.appliers[ACCESS_PROPOSAL_KIND] = applier
+        lead = AgentPrincipal("lead-1", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-c04")
         compiler = ProposalCompiler(
             catalog=service.catalog,
             team_id=TEAM,
@@ -418,6 +420,9 @@ def test_propose_access_change_refuses_existing_file_c04_no_oracle_and_apply_rol
             protected=protected_locations(layout.root),
             grant_exists=service.store.get,
             instance_root=layout.root,
+            can_read_folder=lambda folder_id: service.can_read_folder(
+                agent=lead, person=ADMIN, folder_id=folder_id, task_id=lead.work_id
+            ),
         )
 
         # Grant on existing file is refused at submission.
@@ -486,7 +491,6 @@ def test_propose_access_change_refuses_existing_file_c04_no_oracle_and_apply_rol
             compiled_existing.proposal.model_dump(mode="json"),
             at=service.clock(),
         )
-        lead = AgentPrincipal("lead-1", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-c04")
         req = source.requests().submit_change(
             requester=lead,
             person=ADMIN,
@@ -503,9 +507,9 @@ def test_propose_access_change_refuses_existing_file_c04_no_oracle_and_apply_rol
             task_id="task-c04",
         ).request
         assert req is not None
-        with pytest.raises(HandDownRefused) as apply_exc:
-            source.requests().decide(req.request_id, ADMIN, AccessReviewChoice.APPROVE_ALL)
-        assert "Grant the folder 'data/newext' instead." in str(apply_exc.value)
+        finished_ext = source.requests().decide(req.request_id, ADMIN, AccessReviewChoice.APPROVE_ALL)
+        assert finished_ext.status is AccessRequestStatus.REFUSED
+        assert "Grant the folder 'data/newext' instead." in finished_ext.apply_error
         # Neither the data folder nor the grant was stored.
         assert all(rec.name != "newext" for rec in source.data_folders().records())
         assert not service.store.list_team(TEAM)
@@ -550,9 +554,9 @@ def test_propose_access_change_refuses_existing_file_c04_no_oracle_and_apply_rol
         ).request
         assert fut_req is not None
         (reports_dir / "soon_file").write_text("file appeared\n", encoding="utf-8")
-        with pytest.raises(HandDownRefused) as fut_exc:
-            source.requests().decide(fut_req.request_id, ADMIN, AccessReviewChoice.APPROVE_ALL)
-        assert "Grant the folder 'data/reports' instead." in str(fut_exc.value)
+        finished_fut = source.requests().decide(fut_req.request_id, ADMIN, AccessReviewChoice.APPROVE_ALL)
+        assert finished_fut.status is AccessRequestStatus.REFUSED
+        assert "Grant the folder 'data/reports' instead." in finished_fut.apply_error
         assert not service.store.list_team(TEAM)
     finally:
         source.close()
@@ -695,6 +699,9 @@ def test_misspelled_grant_block_and_share_are_refused_with_disk_spelling(
             protected=protected_locations(layout.root),
             grant_exists=requests.service.store.get,
             instance_root=layout.root,
+            can_read_folder=lambda folder_id: requests.service.can_read_folder(
+                agent=lead, person=ADMIN, folder_id=folder_id, task_id=lead.work_id
+            ),
         )
         with pytest.raises(ProposalRefused) as prop_grant_exc:
             compiler.compile(

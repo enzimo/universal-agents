@@ -942,6 +942,7 @@ class AccessRequestStatus(StrEnum):
     WAITING = "waiting"  # an Inbox review card waits for a person
     GRANTED = "granted"
     DENIED = "denied"
+    REFUSED = "refused"  # approved by a person, then refused when applied (e.g. file path or misspelling)
     WITHDRAWN = "withdrawn"  # the waiting task ended first
 
 
@@ -1396,7 +1397,7 @@ class AccessRequestV1(AccessContractModel):
     decision_note: str = Field(default="", max_length=2000)
     created_at_utc: datetime
     decided_at_utc: datetime | None = None
-    # For changes: when trusted code applied the approved change (once), and why it failed.
+    # When trusted code applied an approved change (once), or why an approved request or change was refused when applied.
     applied_at_utc: datetime | None = None
     apply_error: str = Field(default="", max_length=2000)
     # The review rows the reviewer chose to keep for later tasks, and for how

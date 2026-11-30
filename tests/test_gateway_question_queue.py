@@ -114,10 +114,23 @@ class _RecordingLead:
                 problem_statement=str(body.get("instructions") or ""),
                 attachments=decode_protocol1_attachments(body.get("attachments")),
             )
+            corr_id = (
+                next(
+                    (
+                        wait_corr
+                        for (wait_corr, wait_task_id) in self.gateway._manager_client._response_queues
+                        if wait_task_id == task.task_id
+                    ),
+                    None,
+                )
+                if self.gateway is not None
+                else None
+            )
             envelope = MessageEnvelope(
                 msg_content=task,
                 msg_header=MessageHeader(from_agent_id="gateway"),
                 msg_meta=MessageMeta(
+                    msg_correlation_id=corr_id,
                     conversation_id=work.get("conversation_id"),
                     requester_type=RequesterType.USER_REQUESTER,
                 ),

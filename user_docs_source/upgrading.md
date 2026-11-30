@@ -365,7 +365,7 @@ supported, because it may not read what a newer one saved.
     obsolete `lead_<team>` consumer. Messages for non-moved paths (delegation,
     credential forms, tool setup, stops, and steering) stay untouched.
   - Configuration upgrades (`instance_config.yaml` schema 16, `config.yaml`
-    schema 14) and team transfer (settings section v19, schedules v8) drop the
+    schema 14) and team transfer (settings section v20, schedules v8) drop the
     removed `ua_attachments` settings and convert earlier exports cleanly on
     import.
   A second start sees `state/upgrades/gateway-work.json` and changes nothing.

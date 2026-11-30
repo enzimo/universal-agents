@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -51,8 +52,17 @@ class _HostedChat:
     def __init__(self, tmp_path: Path) -> None:
         self.chat = _Chat(tmp_path)
         self.service, _repository, _clock = _service(tmp_path)
+        plugin_policy = self.service._policy.plugins[PLUGIN_ID]
+        self.service._policy = replace(
+            self.service._policy,
+            plugins={
+                PLUGIN_ID: replace(plugin_policy, channel_names=frozenset({"telegram"}))
+            },
+        )
         self.transfer_dir = tmp_path / "uploads"
-        self.epoch = self.service.register(_peer(), _registration()).session_epoch
+        self.epoch = self.service.register(
+            _peer(), _registration().model_copy(update={"channel_names": ("telegram",)})
+        ).session_epoch
         application = self.chat.gateway.application
         # The message comes from the person's own chat session; linking a
         # Telegram account to a person is covered elsewhere (test_gateway_phase1).

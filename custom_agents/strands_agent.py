@@ -279,6 +279,7 @@ from custom_transport.base import (
 )
 from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE, NatsTransportAdapter
 from custom_transport.subjects import NatsSubjectMapper
+from custom_transport.unexpected_close import UnexpectedCloseHandler
 from custom_agents.task_runtime_coordinator import (
     RuntimeBatchInterrupted,
     TaskRuntimeCoordinator,
@@ -2279,8 +2280,12 @@ class UniversalAgent(BaseModel):
     def _collect_recent_strands_tool_transcript(
         self, *, max_blocks: int = 8
     ) -> List[Dict[str, Any]]:
+        from custom_agents.tool_loading import group_target_resolver
+
         return collect_recent_strands_tool_transcript(
-            turn_strands_agent(self), max_blocks=max_blocks
+            turn_strands_agent(self),
+            max_blocks=max_blocks,
+            resolve_name=group_target_resolver(self),
         )
 
     async def _record_tool_call_limit_exceeded(
@@ -4759,6 +4764,14 @@ class UniversalAgent(BaseModel):
         """Signals the agent's main listening loop to exit."""
         self._should_exit.set()
 
+    def set_transport_closed_handler(self, handler: Optional[UnexpectedCloseHandler]) -> None:
+        """Install what this agent's process or thread does if its NATS connection closes for good.
+
+        Set by the entry point that runs the agent: ``strands_main`` exits the
+        process, ``custom_agents.strands_team`` ends a spawned worker's thread.
+        """
+        self.team_comms.set_unexpected_close_handler(handler)
+
     def _extract_team_id_from_routing_value(
         self, routing_value: Optional[Union[str, RoutingType]]
     ) -> Optional[str]:
@@ -5778,12 +5791,15 @@ class UniversalAgent(BaseModel):
     @property
     def turn_executor(self) -> llm_turn_runtime.LLMTurnExecutor:
         if self._llm_turn_executor is None:
+            from custom_agents.tool_loading import group_target_resolver
+
             self._llm_turn_executor = llm_turn_runtime.LLMTurnExecutor(
                 settings=self._turn_runtime_settings,
                 model=partial(turn_strands_agent, self),
                 context=lambda: self._context_engine,
                 debug_dump=lambda: self._context_debug_dump_plugin,
                 logger=self._logger,
+                resolve_tool_name=group_target_resolver(self),
                 tasks=TurnTaskOperations(
                     runtime=self.task_manager.operations_runtime,
                     append_history_entry=self.task_manager.append_history_entry,

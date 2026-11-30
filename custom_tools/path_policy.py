@@ -35,7 +35,7 @@ from typing import Any
 
 
 from access_control.folders import DataFolder
-from access_control.sensitive_paths import sensitive_reason
+from access_control.sensitive_paths import SENSITIVE_PATH_DENIED, sensitive_reason
 from custom_tools.workspace_scope import (
     configured_data_folders,
     current_instance_layout,
@@ -53,7 +53,6 @@ logger = logging.getLogger(__name__)
 WORKSPACE_PATH_DENIED = "workspace_path_denied"
 PERSON_WORKSPACE_DENIED = "person_workspace_denied"
 PROTECTED_RUNTIME_CONTROL_DENIED = "protected_runtime_control_denied"
-SENSITIVE_PATH_DENIED = "sensitive_path_denied"
 TEAM_SKILL_READ_ONLY = "team_skill_read_only"
 DATA_FOLDER_READ_ONLY = "data_folder_read_only"
 
