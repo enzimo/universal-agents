@@ -14,7 +14,20 @@ import pytest
 from assistant_gateway.adapter_host.client_state import AdapterHostClientStateStore
 from assistant_gateway.adapter_host.composition import build_adapter_host_policy
 from assistant_gateway.adapter_host.domain import AdapterInboxRecord
+from assistant_gateway.adapter_host.gateway_application import (
+    GatewayAdapterRequestHandler,
+)
 from assistant_gateway.adapter_host.remote_host import build_python_adapter_host_runtime
+from assistant_gateway.application.access_reviews import (
+    AccessReviewDecisionRequestV1,
+    AccessReviewDecisionResultV1,
+    AccessReviewOutcome,
+)
+from assistant_gateway.application.gateway_application import (
+    GatewayApplicationResponse,
+    GatewayCommandResult,
+    GatewaySession,
+)
 from assistant_gateway.adapter_host.runtime import (
     AdapterDeliveryResult,
     AdapterHostRuntime,
@@ -845,3 +858,428 @@ async def test_client_runtime_submit_rejects_mismatched_channel_before_local_que
         assert exc.value.retryable is False
 
     assert state.pending_inbound(plugin_id=PLUGIN_ID, adapter_instance_id=ADAPTER_ID) == []
+
+
+# --- A3: GatewayAdapterRequestHandler defense in depth & current_session_key smuggling ---
+
+
+class _StubGatewayApplication:
+    """Minimal GatewayApplication test double recording every application call."""
+
+    def __init__(
+        self,
+        *,
+        active_sessions: dict[tuple[str, str, str, str | None], GatewaySession] | None = None,
+    ) -> None:
+        self.active_sessions = active_sessions or {}
+        self.resolve_calls: list[dict[str, Any]] = []
+        self.send_calls: list[dict[str, Any]] = []
+        self.command_calls: list[dict[str, Any]] = []
+        self.review_calls: list[AccessReviewDecisionRequestV1] = []
+
+    def resolve_session(
+        self,
+        *,
+        session_key: str | None = None,
+        channel_name: str | None = None,
+        user_id: str | None = None,
+        chat_id: str | None = None,
+        thread_id: str | None = None,
+        canonical_user_id: str | None = None,
+    ) -> GatewaySession:
+        self.resolve_calls.append(
+            {
+                "session_key": session_key,
+                "channel_name": channel_name,
+                "user_id": user_id,
+                "chat_id": chat_id,
+                "thread_id": thread_id,
+            }
+        )
+        route = (channel_name or "", user_id or "", chat_id or "", thread_id)
+        if route in self.active_sessions:
+            return self.active_sessions[route]
+        return GatewaySession(
+            session_key=session_key or "session_tg_resolved",
+            conversation_id="conv_tg_1",
+            channel_name=channel_name,
+            user_id=user_id,
+            chat_id=chat_id,
+            thread_id=thread_id,
+        )
+
+    def get_active_session(
+        self,
+        *,
+        channel_name: str,
+        user_id: str,
+        chat_id: str,
+        thread_id: str | None = None,
+    ) -> GatewaySession | None:
+        return self.active_sessions.get((channel_name, user_id, chat_id, thread_id))
+
+    def is_task_progress_status_request(
+        self, _text: str, _attachments: Any = None
+    ) -> bool:
+        return False
+
+    async def waiting_question_id(self, _session_key: str) -> str | None:
+        return None
+
+    async def send_user_message(
+        self,
+        text: str,
+        *,
+        session_key: str | None = None,
+        channel_name: str | None = None,
+        user_id: str | None = None,
+        chat_id: str | None = None,
+        thread_id: str | None = None,
+        original_message_id: str | None = None,
+        attachments: Any = None,
+        replied_message: Any = None,
+    ) -> GatewayApplicationResponse:
+        self.send_calls.append(
+            {
+                "text": text,
+                "session_key": session_key,
+                "channel_name": channel_name,
+                "user_id": user_id,
+                "chat_id": chat_id,
+                "thread_id": thread_id,
+                "original_message_id": original_message_id,
+                "attachments": attachments,
+                "replied_message": replied_message,
+            }
+        )
+        return GatewayApplicationResponse(
+            text=f"reply:{text}",
+            conversation_id="conv_tg_1",
+            correlation_id="corr_tg_1",
+        )
+
+    async def execute_interactive_command(self, **kwargs: Any) -> GatewayCommandResult:
+        self.command_calls.append(kwargs)
+        return GatewayCommandResult(
+            handled=True,
+            session_key=kwargs.get("current_session_key") or "session_tg_active",
+            text=f"cmd:{kwargs['raw_text']}",
+        )
+
+    async def decide_access_review(
+        self, request: AccessReviewDecisionRequestV1
+    ) -> AccessReviewDecisionResultV1:
+        self.review_calls.append(request)
+        return AccessReviewDecisionResultV1(
+            outcome=AccessReviewOutcome.DECIDED,
+            text="Allowed by Example User.",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("channel_name", "bypass_pydantic"),
+    [
+        ("cli", False),
+        ("CLI", False),
+        (" cli ", False),
+        (" cli ", True),
+        ("local", False),
+        ("website", False),
+        ("web_chat", False),
+        (" telegram ", True),
+    ],
+)
+async def test_handler_refuses_reserved_channels_even_without_service(
+    channel_name: str, bypass_pydantic: bool
+) -> None:
+    app = _StubGatewayApplication()
+    handler = GatewayAdapterRequestHandler(
+        app,  # type: ignore[arg-type]
+        lambda: None,
+        attachments=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(ValueError):
+        await handler.handle_inbound(
+            _inbound("epoch-1", channel_name=channel_name, bypass_pydantic=bypass_pydantic)
+        )
+    with pytest.raises(ValueError):
+        await handler.handle_command(
+            _command("epoch-1", channel_name=channel_name, bypass_pydantic=bypass_pydantic)
+        )
+    with pytest.raises(ValueError):
+        await handler.handle_command(
+            _command(
+                "epoch-1",
+                channel_name=channel_name,
+                command_name=ACCESS_REVIEW_DECISION_COMMAND,
+                arguments={"request_id": "access_req_1", "choice": "approve"},
+                bypass_pydantic=bypass_pydantic,
+            )
+        )
+
+    assert app.resolve_calls == []
+    assert app.send_calls == []
+    assert app.command_calls == []
+    assert app.review_calls == []
+
+
+@pytest.mark.asyncio
+async def test_handler_enforces_registered_channel_when_service_is_bound(
+    tmp_path: Path,
+) -> None:
+    service, _repository, _clock = _service(tmp_path)
+    accepted = service.register(_peer(), _registration())
+    assert accepted.session_epoch
+    app = _StubGatewayApplication()
+    handler = GatewayAdapterRequestHandler(
+        app,  # type: ignore[arg-type]
+        lambda: service,
+        attachments=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(AdapterHostServiceError) as in_exc:
+        await handler.handle_inbound(
+            _inbound(accepted.session_epoch, channel_name="discord")
+        )
+    assert in_exc.value.error_code == "channel_not_allowed"
+
+    with pytest.raises(AdapterHostServiceError) as cmd_exc:
+        await handler.handle_command(
+            _command(accepted.session_epoch, channel_name="discord")
+        )
+    assert cmd_exc.value.error_code == "channel_not_allowed"
+
+    with pytest.raises(AdapterHostServiceError) as review_exc:
+        await handler.handle_command(
+            _command(
+                accepted.session_epoch,
+                channel_name="discord",
+                command_name=ACCESS_REVIEW_DECISION_COMMAND,
+                arguments={"request_id": "access_req_1", "choice": "approve"},
+            )
+        )
+    assert review_exc.value.error_code == "channel_not_allowed"
+
+    assert app.resolve_calls == []
+    assert app.send_calls == []
+    assert app.command_calls == []
+    assert app.review_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("smuggled_key", "bypass_pydantic"),
+    [
+        ("cli", False),
+        ("cli:instance-test", False),
+        ("CLI:instance-test", False),
+        (" cli:instance-test ", False),
+        (" cli:instance-test ", True),
+        ("local:default", False),
+        ("website:web-chat:browser-1", False),
+        ("web_chat:session-1", False),
+        ("default", False),
+        ("session_discord_other", False),
+        ("session_tg_other_chat", False),
+        (" session_tg_active ", True),
+        (123, False),
+        (["session_tg_active"], False),
+    ],
+)
+async def test_handler_rejects_cli_and_cross_channel_current_session_key_smuggling(
+    tmp_path: Path, smuggled_key: Any, bypass_pydantic: bool
+) -> None:
+    service, _repository, _clock = _service(tmp_path)
+    accepted = service.register(_peer(), _registration())
+    assert accepted.session_epoch
+
+    tg_session = GatewaySession(
+        session_key="session_tg_active",
+        conversation_id="conv_tg_active",
+        channel_name="telegram",
+        user_id="100200300",
+        chat_id="chat-1",
+    )
+    app = _StubGatewayApplication(
+        active_sessions={("telegram", "100200300", "chat-1", None): tg_session}
+    )
+    handler = GatewayAdapterRequestHandler(
+        app,  # type: ignore[arg-type]
+        lambda: service,
+        attachments=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(ValueError):
+        await handler.handle_command(
+            _command(
+                accepted.session_epoch,
+                channel_name="telegram",
+                arguments={
+                    "raw_text": "/stop session",
+                    "current_session_key": smuggled_key,
+                },
+                bypass_pydantic=bypass_pydantic,
+            )
+        )
+
+    assert app.command_calls == []
+
+
+@pytest.mark.asyncio
+async def test_handler_requires_exact_channel_match_on_active_session_and_fails_closed_without_lookup() -> None:
+    # C02: active.channel_name must match message.channel_name exactly (not case-insensitively).
+    mismatched_case_session = GatewaySession(
+        session_key="session_tg_active",
+        conversation_id="conv_tg_active",
+        channel_name="TELEGRAM",
+        user_id="100200300",
+        chat_id="chat-1",
+    )
+    app = _StubGatewayApplication(
+        active_sessions={("telegram", "100200300", "chat-1", None): mismatched_case_session}
+    )
+    handler = GatewayAdapterRequestHandler(
+        app,  # type: ignore[arg-type]
+        lambda: None,
+        attachments=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError):
+        await handler.handle_command(
+            _command(
+                "epoch-1",
+                channel_name="telegram",
+                arguments={
+                    "raw_text": "/stop session",
+                    "current_session_key": "session_tg_active",
+                },
+            )
+        )
+    assert app.command_calls == []
+
+    # Minimal stub without get_active_session fails closed when non-empty key is given.
+    minimal_calls: list[dict[str, Any]] = []
+
+    class _MinimalApp:
+        async def execute_interactive_command(self, **kwargs: Any) -> GatewayCommandResult:
+            minimal_calls.append(kwargs)
+            return GatewayCommandResult(handled=False, session_key=None, text=None)
+
+    minimal_handler = GatewayAdapterRequestHandler(
+        _MinimalApp(),  # type: ignore[arg-type]
+        lambda: None,
+        attachments=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError):
+        await minimal_handler.handle_command(
+            _command(
+                "epoch-1",
+                channel_name="telegram",
+                arguments={
+                    "raw_text": "/stop session",
+                    "current_session_key": "session_tg_active",
+                },
+            )
+        )
+    assert minimal_calls == []
+
+
+@pytest.mark.asyncio
+async def test_handler_rejects_invalid_access_review_argument_values() -> None:
+    app = _StubGatewayApplication()
+    handler = GatewayAdapterRequestHandler(
+        app,  # type: ignore[arg-type]
+        lambda: None,
+        attachments=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    for bad_args in (
+        {"request_id": "", "choice": "approve"},
+        {"request_id": "access_req_1", "choice": "   "},
+        {"request_id": 42, "choice": "approve"},
+        {"request_id": "access_req_1", "choice": None},
+    ):
+        with pytest.raises(ValueError):
+            await handler.handle_command(
+                _command(
+                    "epoch-1",
+                    channel_name="telegram",
+                    command_name=ACCESS_REVIEW_DECISION_COMMAND,
+                    arguments=bad_args,
+                )
+            )
+    assert app.review_calls == []
+
+
+@pytest.mark.asyncio
+async def test_handler_allows_legitimate_registered_channel_inbound_commands_and_reviews(
+    tmp_path: Path,
+) -> None:
+    service, _repository, _clock = _service(tmp_path)
+    accepted = service.register(_peer(), _registration())
+    assert accepted.session_epoch
+
+    tg_session = GatewaySession(
+        session_key="session_tg_active",
+        conversation_id="conv_tg_active",
+        channel_name="telegram",
+        user_id="100200300",
+        chat_id="chat-1",
+    )
+    app = _StubGatewayApplication(
+        active_sessions={("telegram", "100200300", "chat-1", None): tg_session}
+    )
+    handler = GatewayAdapterRequestHandler(
+        app,  # type: ignore[arg-type]
+        lambda: service,
+        attachments=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    # 1. Legitimate inbound message
+    in_deliveries = await handler.handle_inbound(
+        _inbound(accepted.session_epoch, channel_name="telegram", idem="legit-in")
+    )
+    assert len(in_deliveries) == 1
+    assert in_deliveries[0].channel_name == "telegram"
+    assert in_deliveries[0].text == "reply:hello from hosted adapter"
+
+    # 2. Legitimate interactive.raw with empty current_session_key (built-in adapter behavior)
+    cmd_empty = await handler.handle_command(
+        _command(
+            accepted.session_epoch,
+            channel_name="telegram",
+            arguments={"raw_text": "/help", "current_session_key": ""},
+            idem="legit-cmd-empty",
+        )
+    )
+    assert len(cmd_empty) == 1
+    assert cmd_empty[0].channel_name == "telegram"
+    assert app.command_calls[-1]["current_session_key"] is None
+
+    # 3. Legitimate interactive.raw with matching active session key for this route
+    cmd_active = await handler.handle_command(
+        _command(
+            accepted.session_epoch,
+            channel_name="telegram",
+            arguments={"raw_text": "/stop", "current_session_key": "session_tg_active"},
+            idem="legit-cmd-active",
+        )
+    )
+    assert len(cmd_active) == 1
+    assert app.command_calls[-1]["current_session_key"] == "session_tg_active"
+
+    # 4. Legitimate access.review_decision on registered channel
+    review_deliveries = await handler.handle_command(
+        _command(
+            accepted.session_epoch,
+            channel_name="telegram",
+            command_name=ACCESS_REVIEW_DECISION_COMMAND,
+            arguments={"request_id": "access_req_1", "choice": "approve"},
+            idem="legit-review",
+        )
+    )
+    assert len(review_deliveries) == 1
+    assert review_deliveries[0].channel_name == "telegram"
+    assert review_deliveries[0].text == "Allowed by Example User."
+    assert len(app.review_calls) == 1
+    assert app.review_calls[0].channel_name == "telegram"
