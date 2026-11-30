@@ -43,6 +43,7 @@ from assistant_gateway.config import GatewayInstanceConfig
 from custom_messages.wire.frame import Receiver
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 from custom_transport.protocol1.blobs import blob_store_handle
+from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, TRUST_REFRESH_INTERVAL, MessageHost
 from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.live import LiveHost
@@ -434,11 +435,46 @@ def team_operations(
                 )
                 return ()
 
+        def _team_js_provider() -> Any:
+            live = host.live
+            return None if live is None else jetstream_for_host(live)
+
+        def _team_identity_provider() -> Any:
+            live = host.live
+            if live is None:
+                raise RuntimeError(f"Team services LiveHost for {team_id!r} is unavailable.")
+            return live.identity
+
+        def _on_team_outbox_expired(entry: Any) -> None:
+            _LOGGER.error(
+                "Team services protocol 1 durable outbox entry expired unsent. "
+                "event=team_services_protocol1_outbox_expired team=%s kind=%s message_id=%s "
+                "task_id=%s notice_id=%s reason=%s",
+                team_id,
+                entry.kind,
+                entry.message_id,
+                entry.task_id or "-",
+                entry.correlation.get("notice_id", "-"),
+                entry.last_error or "expired",
+            )
+
+        # Share ONE Protocol1DurableOutbox instance between TeamWorkInbox and Protocol1AdminNoticeSender
+        # so _in_flight, _wakeup, and expiry reporting stay coordinated (F14, F17 / CON-3).
+        shared_outbox = Protocol1DurableOutbox(
+            outbox_repo,
+            _team_js_provider,
+            owner_scope=outbox_scope,
+            identity_provider=_team_identity_provider,
+            on_expired=_on_team_outbox_expired,
+            clock=clock,
+            logger=_LOGGER,
+        )
         chat_sender = Protocol1AdminNoticeSender(
             team_id=team_id,
             live_fn=lambda: host.live,
             outbox_repository=outbox_repo,
             edges_fn=_gateway_edges,
+            outbox=shared_outbox,
             owner_scope=outbox_scope,
             clock=clock,
             logger=_LOGGER,
@@ -450,6 +486,9 @@ def team_operations(
             outbox_repository=outbox_repo,
             replay_ledger=replay_ledger,
             blobs=blob_service,
+            outbox=shared_outbox,
+            on_expired=_on_team_outbox_expired,
+            refresh_trust_fn=host.refresh_trust,
             owner_scope=outbox_scope,
             clock=clock,
             logger=_LOGGER,

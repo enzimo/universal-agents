@@ -432,11 +432,42 @@ class Protocol1DurableOutboxRepository:
         assert row is not None
         return _row_to_entry(row)
 
-    def enqueue(self, entry: NewDurableOutboxEntry) -> DurableOutboxEntry:
-        """Persist a newly signed outbox entry before any publish attempt."""
+    def enqueue(
+        self,
+        entry: NewDurableOutboxEntry,
+        *,
+        deduplicate_unsent: bool = False,
+    ) -> DurableOutboxEntry:
+        """Persist a newly signed outbox entry before any publish attempt.
 
+        When ``deduplicate_unsent`` is ``True`` and an unsent entry (``pending`` or
+        ``retry_scheduled``) with the same ``(owner_scope, primary_idempotency_key)`` already
+        exists, return that existing entry unchanged instead of creating a second row with a
+        distinct ``message_id`` (F17 / F26).
+        """
+
+        p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
+            if deduplicate_unsent:
+                existing = conn.execute(
+                    f"""SELECT {_SELECT_COLUMNS}
+                        FROM protocol1_durable_outbox
+                        WHERE owner_scope = {p}
+                          AND primary_idempotency_key = {p}
+                          AND status IN ({p}, {p})
+                        ORDER BY created_at_utc ASC, message_id ASC
+                        LIMIT 1""",
+                    (
+                        entry.owner_scope,
+                        entry.primary_idempotency_key,
+                        _ACTIVE_STATUSES[0],
+                        _ACTIVE_STATUSES[1],
+                    ),
+                ).fetchone()
+                if existing is not None:
+                    conn.commit()
+                    return _row_to_entry(existing)
             stored = self._insert_entry_on_conn(conn, entry)
             conn.commit()
         return stored
@@ -760,6 +791,27 @@ class Protocol1DurableOutboxRepository:
             ).fetchone()
             conn.commit()
         return None if row is None else _row_to_entry(row)
+
+    def list_pending_owner_scopes(self, scope_prefix: str, *, limit: int = 100) -> list[str]:
+        """Return distinct ``owner_scope`` values starting with ``scope_prefix`` that still have unsent or unreported-expired entries."""
+
+        p = self.dialect.bind
+        escaped = scope_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"{escaped}%"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT DISTINCT owner_scope
+                    FROM protocol1_durable_outbox
+                    WHERE owner_scope LIKE {p} ESCAPE '\\'
+                      AND (
+                          status IN ({p}, {p})
+                          OR (status = {p} AND failure_reported_at_utc IS NULL)
+                      )
+                    ORDER BY owner_scope ASC
+                    LIMIT {p}""",
+                (pattern, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1], STATUS_EXPIRED, max(1, int(limit))),
+            ).fetchall()
+        return [str(row["owner_scope"]) for row in rows]
 
     def prune_completed(self, *, older_than_utc: datetime) -> int:
         """Delete published entries and reported expired entries last updated before ``older_than_utc``."""

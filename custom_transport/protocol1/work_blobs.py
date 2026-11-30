@@ -50,6 +50,12 @@ DEFAULT_MEDIA_TYPE = "application/octet-stream"
 MAX_ROOT_REQUEST_BLOB_BYTES = 4 * 1024 * 1024
 MAX_ANSWER_TEXT_BLOB_BYTES = 4 * 1024 * 1024
 MAX_OUTGOING_BLOB_BYTES = 256 * 1024 * 1024
+# Conservative serialized JSON UTF-8 byte budget for inline text + replied_message + attachments
+# so signed frames stay comfortably within MAX_FRAME_BYTES (262,144) even for 4-byte UTF-8 or
+# JSON-escaped characters (F27 / DI-7).
+INLINE_ROOT_REQUEST_MAX_JSON_BYTES = 180_000
+INLINE_ANSWER_MAX_JSON_BYTES = 180_000
+OFFLOADED_PREVIEW_MAX_UTF8_BYTES = 4_096
 
 _HEX_SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 _MEDIA_TYPE_PATTERN = re.compile(
@@ -226,26 +232,76 @@ async def fetch_verified_blob(
     return data
 
 
+def _json_utf8_bytes(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
 def needs_root_request_blob(
     instructions: str,
     replied_message: Optional[RepliedMessage] = None,
+    *,
+    attachments: Sequence[Mapping[str, Any]] = (),
 ) -> bool:
-    """Whether a root request's instructions exceed the inline ``long_text`` limit.
+    """Whether a root request must offload to ``work.root_request`` (char limit or UTF-8 byte budget, F27)."""
 
-    ``RepliedMessage`` and ``common.schema.json#/$defs/replied_message`` already cap
-    ``text`` and ``quoted_text`` at 16,000 characters, so only ``instructions`` can
-    exceed ``INLINE_TEXT_MAX_CHARS`` (32,768).
-    """
+    if len(instructions) > INLINE_TEXT_MAX_CHARS:
+        return True
+    total_bytes = _json_utf8_bytes(instructions)
+    if replied_message is not None:
+        total_bytes += _json_utf8_bytes(_serialize_replied_message_for_blob(replied_message))
+    if attachments:
+        total_bytes += _json_utf8_bytes(list(attachments))
+    return total_bytes > INLINE_ROOT_REQUEST_MAX_JSON_BYTES
 
-    del replied_message
-    return len(instructions) > INLINE_TEXT_MAX_CHARS
+
+def needs_answer_text_blob(
+    text: Optional[str],
+    *,
+    replied_message: Optional[RepliedMessage] = None,
+    attachments: Sequence[Mapping[str, Any]] = (),
+) -> bool:
+    """Whether a ``task.answer`` body text must offload to ``text_file`` (char limit or UTF-8 byte budget, F27)."""
+
+    if not text:
+        return False
+    if len(text) > INLINE_TEXT_MAX_CHARS:
+        return True
+    total_bytes = _json_utf8_bytes(text)
+    if replied_message is not None:
+        total_bytes += _json_utf8_bytes(_serialize_replied_message_for_blob(replied_message))
+    if attachments:
+        total_bytes += _json_utf8_bytes(list(attachments))
+    return total_bytes > INLINE_ANSWER_MAX_JSON_BYTES
 
 
-def _truncate_with_suffix(text: str, *, limit: int, suffix: str) -> str:
-    if len(text) <= limit:
+def _truncate_utf8_with_suffix(
+    text: str,
+    *,
+    max_chars: int,
+    max_bytes: int,
+    suffix: str,
+) -> str:
+    """Truncate ``text`` cleanly on Unicode code points so ``len <= max_chars`` and JSON UTF-8 bytes <= ``max_bytes``."""
+
+    if len(text) <= max_chars and _json_utf8_bytes(text) <= max_bytes:
         return text
-    keep = max(1, limit - len(suffix))
-    return text[:keep] + suffix
+    char_budget = max(1, max_chars - len(suffix))
+    candidate = text[:char_budget]
+    suffix_bytes = _json_utf8_bytes(suffix)
+    byte_budget = max(32, max_bytes - suffix_bytes)
+    if _json_utf8_bytes(candidate) <= byte_budget:
+        return candidate + suffix
+    # Binary search largest character prefix whose JSON-encoded UTF-8 fits in byte_budget.
+    lo, hi = 1, len(candidate)
+    best = 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if _json_utf8_bytes(candidate[:mid]) <= byte_budget:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return candidate[:best] + suffix
 
 
 def _serialize_replied_message_for_blob(replied: RepliedMessage) -> dict[str, Any]:
@@ -269,10 +325,11 @@ async def encode_root_request_text(
     owner: BlobOwner,
     instructions: str,
     replied_message: Optional[RepliedMessage] = None,
+    attachments: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[str, Optional[RepliedMessage], Optional[dict[str, Any]]]:
-    """Keep root request inline when <= 32,768 chars, else store full payload in ``UA1_BLOBS``."""
+    """Keep root request inline when within char & UTF-8 byte budgets, else store full payload in ``UA1_BLOBS`` (F27)."""
 
-    if not needs_root_request_blob(instructions, replied_message):
+    if not needs_root_request_blob(instructions, replied_message, attachments=attachments):
         return instructions, replied_message, None
     if blobs is None:
         raise RuntimeError(
@@ -297,12 +354,15 @@ async def encode_root_request_text(
         owner=owner,
         name="root_request.json",
     )
-    inline_instructions = _truncate_with_suffix(
+    inline_instructions = _truncate_utf8_with_suffix(
         instructions,
-        limit=INLINE_TEXT_MAX_CHARS,
+        max_chars=min(INLINE_TEXT_MAX_CHARS, OFFLOADED_PREVIEW_MAX_UTF8_BYTES),
+        max_bytes=OFFLOADED_PREVIEW_MAX_UTF8_BYTES,
         suffix=_ROOT_REQUEST_PREVIEW_SUFFIX,
     )
-    return inline_instructions, replied_message, dict(ref)
+    # Full replied_message is stored in root_request.json and restored on decode; omit inline copy
+    # so large multi-byte replied_message payloads never push the signed frame past MAX_FRAME_BYTES.
+    return inline_instructions, None, dict(ref)
 
 
 async def decode_root_request_blob(
@@ -519,11 +579,14 @@ def encode_protocol1_notify_attachment(
 __all__ = [
     "APPLICATION_JSON_MEDIA_TYPE",
     "DEFAULT_MEDIA_TYPE",
+    "INLINE_ANSWER_MAX_JSON_BYTES",
+    "INLINE_ROOT_REQUEST_MAX_JSON_BYTES",
     "INLINE_TEXT_MAX_CHARS",
     "MAX_ANSWER_TEXT_BLOB_BYTES",
     "MAX_OUTGOING_BLOB_BYTES",
     "MAX_ROOT_REQUEST_BLOB_BYTES",
     "MAX_TASK_ATTACHMENT_BYTES",
+    "OFFLOADED_PREVIEW_MAX_UTF8_BYTES",
     "TEXT_PLAIN_MEDIA_TYPE",
     "attachment_to_blob_task_attachment",
     "blob_owner_from_authority",
@@ -537,6 +600,7 @@ __all__ = [
     "encode_protocol1_notify_attachment",
     "encode_root_request_text",
     "fetch_verified_blob",
+    "needs_answer_text_blob",
     "needs_root_request_blob",
     "normalize_attachment_kind",
     "normalize_blob_name",

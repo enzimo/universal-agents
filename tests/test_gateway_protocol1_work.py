@@ -3716,3 +3716,196 @@ def test_f13_unowned_legacy_session_refused_for_non_owner_users(tmp_path: Path) 
     )
     assert resolved_owner.session_key == "cli:legacy_owner"
     assert resolved_owner.owner_canonical_user_id == "usr_owner"
+
+
+def test_f14_gateway_outbox_on_expired_fails_request_notifies_person_and_prunes(tmp_path: Path) -> None:
+    """F14 / GEN-2 / FA-5 / DI-8: gateway outbox wires on_expired (failing pending requests and notifying the person) and prune_durable_state() reclaims completed rows."""
+    from datetime import timedelta
+    from nats.js.errors import APIError
+    from assistant_gateway.protocol1_work import create_gateway_protocol1_work_bridge
+    from custom_transport.protocol1.durable_outbox import JS_ERR_STREAM_FULL
+    from storage.protocol1_replay_ledger import ReplayAdmission
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock)
+    requests = env["request_service"]
+    js = env["js"]
+    gw_id = env["gw_id"]
+    delivery_refs = env["delivery_refs"]
+    alice_ref = delivery_refs.ref("web:alice:main")
+
+    # Use create_gateway_protocol1_work_bridge to prove default on_expired wiring!
+    bridge = create_gateway_protocol1_work_bridge(
+        team_id=TEAM,
+        edge_ids=("web",),
+        outbox_repository=env["outbox_repo"],
+        replay_ledger=env["replay_ledger"],
+        js=js,
+        owner_scope=f"gateway:{TEAM}:{gw_id.runtime}",
+        projection=env["projection"],
+        requests=requests,
+        manager_client=env["manager_client"],
+        identity_provider=lambda: gw_id,
+        admin_targets_resolver=lambda: (),
+        partitions=8,
+        clock=clock,
+    )
+    outbox = bridge._outbox
+    replay_ledger = bridge._replay_ledger
+
+    # Seed a gateway request and simulate JetStream stream-full until expiry.
+    requests.record(
+        correlation_id="corr_f14_1",
+        session_key="web:alice:main",
+        request_kind="interactive",
+        request_text="Run report",
+        conversation_id="conv_f14",
+        followup_to_task_id=None,
+        active_task_id="task_f14_1",
+        owner_canonical_user_id="usr_alice",
+    )
+
+    async def _always_full(*_a: Any, **_kw: Any) -> None:
+        raise APIError(code=500, err_code=JS_ERR_STREAM_FULL, description="stream full")
+
+    js.publish = _always_full  # type: ignore[method-assign]
+
+    async def _run_scenario() -> None:
+        res = await bridge.send_task_request(
+            GatewayTaskRequestDispatch(
+                task_id="task_f14_1",
+                correlation_id="corr_f14_1",
+                manager_id="lead",
+                instructions="Run report",
+                delivery_ref=alice_ref,
+                delivery_mode="interactive",
+                origin="person_request",
+                person_ref="p-alice0123456789abcdef0",
+                request_id="req_f14_1",
+                conversation_id="conv_f14",
+            )
+        )
+        assert res.published is False
+
+        # Advance past frame/authority expiry and run drain_once -> on_expired fires automatically!
+        clock.now = clock.now + timedelta(days=10)
+        assert await outbox.drain_once() == 1
+        # Second drain_once does NOT spin (0 handled).
+        assert await outbox.drain_once() == 0
+
+        # Request was marked failed and person was notified via manager_client.handle_response.
+        req_after = requests.get("corr_f14_1")
+        assert req_after is not None and req_after.status == "failed"
+        assert env["unsolicited"], "expected failed Task envelope delivered to person conversation"
+        last_env = env["unsolicited"][-1]
+        assert isinstance(last_env.msg_content, Task)
+        assert last_env.msg_content.task_state[-1][0] == ProgressState.FAILED
+
+        # Record a replay row and verify prune_durable_state reclaims both outbox & replay entries.
+        replay_ledger.record_standalone(
+            ReplayAdmission(
+                receiver_scope=replay_ledger.receiver_scope,
+                installation=INSTALLATION,
+                runtime="lead-host-1",
+                membership_epoch=3,
+                message_id="019a0000-0000-7000-8000-00000000f141",
+                kind="task.result",
+                frame_digest="D" * 43,
+                idempotency_key="task.result:f14",
+                admitted_at_utc=clock.now - timedelta(days=2),
+                keep_until_utc=clock.now - timedelta(hours=1),
+            )
+        )
+        clock.now = clock.now + timedelta(days=2)
+        pruned_outbox, pruned_replay = bridge.prune_durable_state()
+        assert pruned_outbox >= 1
+        assert pruned_replay == 1
+
+    asyncio.run(_run_scenario())
+
+
+def test_f15_gateway_bridge_partial_start_cleans_up_retries_bind_and_message_host_supervises(tmp_path: Path) -> None:
+    """F15 / GEN-3 / CON-5: multi-edge partial start stops already-started edge receivers, retries bind, and GatewayMessageHost supervises work_bridge failures."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from nats.js.errors import NotFoundError
+    from assistant_gateway.message_host import GatewayMessageHost
+    from runtime_settings.instance_layout import InstanceLayout
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path, clock, edge_ids=("edge_a", "edge_b"))
+    bridge = env["bridge"]
+    gw_live = env["gw_live"]
+    gw_id = env["gw_id"]
+
+    bind_calls: list[str] = []
+    unsubscribed: list[str] = []
+    fail_edge_b_once = {"fail": True}
+
+    class _MultiEdgeJs(_BindOnlyFakeJetStream):
+        async def pull_subscribe_bind(self, durable: str, stream: str) -> Any:
+            bind_calls.append(durable)
+            if durable.endswith("~edge_b") and fail_edge_b_once["fail"]:
+                fail_edge_b_once["fail"] = False
+                raise NotFoundError()
+            sub = await super().pull_subscribe_bind(durable=durable, stream=stream)
+            orig_unsub = sub.unsubscribe
+
+            async def _tracked_unsub() -> None:
+                unsubscribed.append(durable)
+                await orig_unsub()
+
+            sub.unsubscribe = _tracked_unsub  # type: ignore[method-assign]
+            return sub
+
+    flaky_js = _MultiEdgeJs()
+    fake_host = SimpleNamespace(
+        live=gw_live,
+        identity=gw_id,
+        nc=SimpleNamespace(jetstream=lambda: flaky_js),
+        refresh_trust=AsyncMock(),
+    )
+
+    async def _run_bridge_check() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(bridge.run(fake_host, stop, bind_retry_seconds=(0.01, 0.01)))
+        for _ in range(100):
+            if bind_calls.count(f"edge~{TEAM}~edge_b") >= 2:
+                break
+            await asyncio.sleep(0.01)
+        # First attempt started edge_a, failed on edge_b, cleaned up edge_a (unsubscribed!), then retried and bound both.
+        assert f"edge~{TEAM}~edge_a" in unsubscribed, "F15: already-started edge_a must be stopped on edge_b bind failure"
+        assert bind_calls.count(f"edge~{TEAM}~edge_b") >= 2
+        stop.set()
+        await asyncio.wait_for(task, timeout=5.0)
+        # No leaked pull tasks left running after stop.
+        leaked = [t.get_name() for t in asyncio.all_tasks() if "p1:edge:" in t.get_name() and not t.done()]
+        assert leaked == []
+
+        # Also verify GatewayMessageHost._supervise_work_bridge restarts a transiently failing bridge without crashing.
+        attempts = {"n": 0}
+        gmh = GatewayMessageHost(InstanceLayout(tmp_path / "gmh"), TEAM)
+        gmh.host = fake_host  # type: ignore[assignment]
+        gmh._stop = asyncio.Event()
+
+        class _FlakyBridge:
+            async def run(self, _host: Any, stop_ev: asyncio.Event) -> None:
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise RuntimeError("transient bridge crash")
+                stop_ev.set()
+
+        orig_wait_for = asyncio.wait_for
+
+        async def _fast_wait_for(coro: Any, timeout: float | None = None) -> Any:
+            return await orig_wait_for(coro, timeout=min(timeout, 0.01) if timeout is not None else None)
+
+        monkeypatch_wait = asyncio.wait_for
+        asyncio.wait_for = _fast_wait_for  # type: ignore[assignment]
+        try:
+            await gmh._supervise_work_bridge(_FlakyBridge())
+        finally:
+            asyncio.wait_for = monkeypatch_wait
+        assert attempts["n"] == 2
+
+    asyncio.run(_run_bridge_check())

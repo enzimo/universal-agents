@@ -40,7 +40,8 @@ import asyncio
 import inspect
 import json
 import logging
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Final, Mapping, Optional
@@ -130,6 +131,16 @@ class PublishAttemptResult:
     published: bool = False
     expired: bool = False
     reason: Optional[str] = None
+
+
+@dataclass
+class _InFlightSlot:
+    """Cross-thread synchronization slot for one in-flight outbox entry (F7 / CON-2)."""
+
+    done: threading.Event = field(default_factory=threading.Event)
+    loop: Optional[asyncio.AbstractEventLoop] = None
+    async_done: Optional[asyncio.Event] = None
+    result: Optional[PublishAttemptResult] = None
 
 
 def nats_header_block_bytes(headers: Mapping[str, str]) -> int:
@@ -336,9 +347,89 @@ class Protocol1DurableOutbox:
         self._periodic_warning_interval_seconds = max(1.0, float(periodic_warning_interval_seconds))
         self._run_on_js_loop = run_on_js_loop
         self._logger = logger
-        self._in_flight: set[str] = set()
+        self._in_flight_lock = threading.Lock()
+        self._in_flight: dict[str, _InFlightSlot] = {}
         self._wakeup = asyncio.Event()
         self._drainer_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    @property
+    def repository(self) -> Protocol1DurableOutboxRepository:
+        """Underlying persistent outbox repository."""
+
+        return self._repo
+
+    def _is_in_flight(self, message_id: str) -> bool:
+        with self._in_flight_lock:
+            return message_id in self._in_flight
+
+    def _claim_in_flight(self, message_id: str) -> tuple[bool, _InFlightSlot]:
+        try:
+            running_loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        with self._in_flight_lock:
+            existing = self._in_flight.get(message_id)
+            if existing is not None:
+                return False, existing
+            slot = _InFlightSlot(
+                loop=running_loop,
+                async_done=asyncio.Event() if running_loop is not None else None,
+            )
+            self._in_flight[message_id] = slot
+            return True, slot
+
+    def _release_in_flight(
+        self,
+        message_id: str,
+        slot: _InFlightSlot,
+        *,
+        result: Optional[PublishAttemptResult] = None,
+    ) -> None:
+        with self._in_flight_lock:
+            if result is not None:
+                slot.result = result
+            if self._in_flight.get(message_id) is slot:
+                self._in_flight.pop(message_id, None)
+            slot.done.set()
+            if slot.async_done is not None and slot.loop is not None and not slot.loop.is_closed():
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if running is slot.loop:
+                    slot.async_done.set()
+                else:
+                    try:
+                        slot.loop.call_soon_threadsafe(slot.async_done.set)
+                    except RuntimeError:
+                        pass
+
+    async def _wait_for_slot(self, slot: _InFlightSlot) -> None:
+        if slot.done.is_set():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None and running is slot.loop and slot.async_done is not None:
+            await slot.async_done.wait()
+            return
+        await asyncio.to_thread(slot.done.wait)
+
+    async def wait_in_flight(self, *, timeout: float = 5.0) -> None:
+        """Wait up to ``timeout`` seconds for currently in-flight publish/expiry attempts to settle (F7)."""
+
+        with self._in_flight_lock:
+            slots = list(self._in_flight.values())
+        if not slots:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(self._wait_for_slot(slot) for slot in slots), return_exceptions=True),
+                timeout=max(0.01, float(timeout)),
+            )
+        except asyncio.TimeoutError:
+            pass
 
     def _signal_wakeup(self) -> None:
         loop = self._drainer_loop
@@ -480,6 +571,41 @@ class Protocol1DurableOutbox:
             copy_idempotency_key=None if copy_frame is None else copy_frame.idempotency_key,
         )
 
+    def _enqueue_entry(
+        self,
+        *,
+        kind: str,
+        team: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        copy_authority: Optional[Mapping[str, Any]] = None,
+        lifetime_seconds: Optional[int] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        traceparent: Optional[str] = None,
+        tracestate: Optional[str] = None,
+        deduplicate_unsent: bool = False,
+        signal_wakeup: bool = True,
+    ) -> DurableOutboxEntry:
+        new_entry = self._prepare_entry(
+            kind=kind,
+            team=team,
+            body=body,
+            audience=audience,
+            agent=agent,
+            authority=authority,
+            copy_authority=copy_authority,
+            lifetime_seconds=lifetime_seconds,
+            correlation=correlation,
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
+        stored = self._repo.enqueue(new_entry, deduplicate_unsent=deduplicate_unsent)
+        if signal_wakeup:
+            self._signal_wakeup()
+        return stored
+
     def enqueue(
         self,
         *,
@@ -494,9 +620,43 @@ class Protocol1DurableOutbox:
         correlation: Optional[Mapping[str, Any]] = None,
         traceparent: Optional[str] = None,
         tracestate: Optional[str] = None,
+        deduplicate_unsent: bool = False,
     ) -> DurableOutboxEntry:
         """Sign primary (and durable copy when ``copy_to`` applies) once and persist before publishing."""
 
+        return self._enqueue_entry(
+            kind=kind,
+            team=team,
+            body=body,
+            audience=audience,
+            agent=agent,
+            authority=authority,
+            copy_authority=copy_authority,
+            lifetime_seconds=lifetime_seconds,
+            correlation=correlation,
+            traceparent=traceparent,
+            tracestate=tracestate,
+            deduplicate_unsent=deduplicate_unsent,
+            signal_wakeup=True,
+        )
+
+    def _enqueue_with_replay_entry(
+        self,
+        *,
+        replay_admission: ReplayAdmission,
+        kind: str,
+        team: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        copy_authority: Optional[Mapping[str, Any]] = None,
+        lifetime_seconds: Optional[int] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        traceparent: Optional[str] = None,
+        tracestate: Optional[str] = None,
+        signal_wakeup: bool = True,
+    ) -> tuple[ReplayStatus, Optional[DurableOutboxEntry]]:
         new_entry = self._prepare_entry(
             kind=kind,
             team=team,
@@ -510,9 +670,10 @@ class Protocol1DurableOutbox:
             traceparent=traceparent,
             tracestate=tracestate,
         )
-        stored = self._repo.enqueue(new_entry)
-        self._signal_wakeup()
-        return stored
+        status, stored = self._repo.enqueue_with_replay(new_entry, replay_admission)
+        if stored is not None and signal_wakeup:
+            self._signal_wakeup()
+        return status, stored
 
     def enqueue_with_replay(
         self,
@@ -532,7 +693,8 @@ class Protocol1DurableOutbox:
     ) -> tuple[ReplayStatus, Optional[DurableOutboxEntry]]:
         """Atomically record ``replay_admission`` and persist a signed outbox entry in one transaction (C24)."""
 
-        new_entry = self._prepare_entry(
+        return self._enqueue_with_replay_entry(
+            replay_admission=replay_admission,
             kind=kind,
             team=team,
             body=body,
@@ -544,11 +706,8 @@ class Protocol1DurableOutbox:
             correlation=correlation,
             traceparent=traceparent,
             tracestate=tracestate,
+            signal_wakeup=True,
         )
-        status, stored = self._repo.enqueue_with_replay(new_entry, replay_admission)
-        if stored is not None:
-            self._signal_wakeup()
-        return status, stored
 
     def _build_copy_frame(
         self,
@@ -604,10 +763,13 @@ class Protocol1DurableOutbox:
         correlation: Optional[Mapping[str, Any]] = None,
         traceparent: Optional[str] = None,
         tracestate: Optional[str] = None,
+        deduplicate_unsent: bool = False,
     ) -> PublishAttemptResult:
         """Persist a signed durable entry and attempt immediate publication (retries scheduled on failure)."""
 
-        entry = self.enqueue(
+        # Defer drainer wakeup until the immediate publish attempt fails/defers (or is interrupted)
+        # so a concurrent drainer on another loop cannot claim the row first (F7 / CON-2).
+        entry = self._enqueue_entry(
             kind=kind,
             team=team,
             body=body,
@@ -619,8 +781,17 @@ class Protocol1DurableOutbox:
             correlation=correlation,
             traceparent=traceparent,
             tracestate=tracestate,
+            deduplicate_unsent=deduplicate_unsent,
+            signal_wakeup=False,
         )
-        return await self.publish_entry(entry.message_id)
+        completed_cleanly = False
+        try:
+            result = await self.publish_entry(entry.message_id)
+            completed_cleanly = result.published or result.expired
+            return result
+        finally:
+            if not completed_cleanly:
+                self._signal_wakeup()
 
     async def enqueue_and_publish_with_replay(
         self,
@@ -640,7 +811,7 @@ class Protocol1DurableOutbox:
     ) -> tuple[ReplayStatus, Optional[PublishAttemptResult]]:
         """Atomically record ``replay_admission`` and enqueue the entry, publishing only when NEW (C24)."""
 
-        status, entry = self.enqueue_with_replay(
+        status, entry = self._enqueue_with_replay_entry(
             replay_admission=replay_admission,
             kind=kind,
             team=team,
@@ -653,36 +824,63 @@ class Protocol1DurableOutbox:
             correlation=correlation,
             traceparent=traceparent,
             tracestate=tracestate,
+            signal_wakeup=False,
         )
         if status is not ReplayStatus.NEW or entry is None:
             return status, None
-        return status, await self.publish_entry(entry.message_id)
+        completed_cleanly = False
+        try:
+            result = await self.publish_entry(entry.message_id)
+            completed_cleanly = result.published or result.expired
+            return status, result
+        finally:
+            if not completed_cleanly:
+                self._signal_wakeup()
 
-    async def publish_entry(self, message_id: str) -> PublishAttemptResult:
+    async def publish_entry(
+        self,
+        message_id: str,
+        *,
+        wait_if_in_flight: bool = True,
+    ) -> PublishAttemptResult:
         """Attempt to publish one persisted outbox entry (copy first, then primary), unchanged."""
 
-        if message_id in self._in_flight:
+        claimed, slot = self._claim_in_flight(message_id)
+        if not claimed:
+            if wait_if_in_flight:
+                await self._wait_for_slot(slot)
+                if slot.result is not None:
+                    return slot.result
             existing = self._repo.get(message_id)
             if existing is None:
                 raise DurableOutboxError(f"Outbox entry {message_id!r} was not found")
-            return PublishAttemptResult(entry=existing, status=existing.status)
+            return PublishAttemptResult(
+                entry=existing,
+                status=existing.status,
+                published=(existing.status == STATUS_PUBLISHED),
+                expired=(existing.status == STATUS_EXPIRED),
+                reason=(REASON_EXPIRED if existing.status == STATUS_EXPIRED else existing.last_error_code),
+            )
 
-        self._in_flight.add(message_id)
+        outcome: Optional[PublishAttemptResult] = None
         try:
             entry = self._repo.get(message_id)
             if entry is None:
                 raise DurableOutboxError(f"Outbox entry {message_id!r} was not found")
             if entry.status == STATUS_PUBLISHED:
-                return PublishAttemptResult(entry=entry, status=STATUS_PUBLISHED, published=True)
+                outcome = PublishAttemptResult(entry=entry, status=STATUS_PUBLISHED, published=True)
+                return outcome
             if entry.status == STATUS_EXPIRED:
                 if entry.failure_reported_at_utc is None and (
                     entry.next_report_at_utc is None or self._clock() >= entry.next_report_at_utc
                 ):
                     entry = await self._report_expired(entry)
-                return PublishAttemptResult(entry=entry, status=STATUS_EXPIRED, expired=True, reason=REASON_EXPIRED)
-            return await self._publish_loaded(entry)
+                outcome = PublishAttemptResult(entry=entry, status=STATUS_EXPIRED, expired=True, reason=REASON_EXPIRED)
+                return outcome
+            outcome = await self._publish_loaded(entry)
+            return outcome
         finally:
-            self._in_flight.discard(message_id)
+            self._release_in_flight(message_id, slot, result=outcome)
 
     async def _publish_loaded(self, entry: DurableOutboxEntry) -> PublishAttemptResult:
         now = self._clock()
@@ -929,8 +1127,13 @@ class Protocol1DurableOutbox:
             )
 
     async def _report_expired(self, entry: DurableOutboxEntry) -> DurableOutboxEntry:
-        if self._on_expired is None or entry.failure_reported_at_utc is not None:
+        if entry.failure_reported_at_utc is not None:
             return entry
+        if self._on_expired is None:
+            # No external expiry callback is registered (e.g., drain-only outbox): mark reported
+            # after event=protocol1_outbox_expired was logged so drain_once() never spins and
+            # prune_completed() can reclaim the row (F14 / GEN-2 / FA-5).
+            return self._repo.mark_failure_reported(entry.message_id, reported_at_utc=self._clock()) or entry
         try:
             outcome = self._on_expired(entry)
             if inspect.isawaitable(outcome):
@@ -953,7 +1156,7 @@ class Protocol1DurableOutbox:
 
     async def _drain_one_entry(self, entry: DurableOutboxEntry) -> None:
         try:
-            await self.publish_entry(entry.message_id)
+            await self.publish_entry(entry.message_id, wait_if_in_flight=False)
         except Exception as exc:
             self._logger.error(
                 "Unexpected error draining protocol 1 durable outbox entry; continuing remaining entries. "
@@ -967,7 +1170,9 @@ class Protocol1DurableOutbox:
             )
 
     async def _drain_one_expired(self, expired: DurableOutboxEntry) -> None:
-        self._in_flight.add(expired.message_id)
+        claimed, slot = self._claim_in_flight(expired.message_id)
+        if not claimed:
+            return
         try:
             current = self._repo.get(expired.message_id)
             if current is None or current.status != STATUS_EXPIRED or current.failure_reported_at_utc is not None:
@@ -985,7 +1190,7 @@ class Protocol1DurableOutbox:
                 exc_info=True,
             )
         finally:
-            self._in_flight.discard(expired.message_id)
+            self._release_in_flight(expired.message_id, slot)
 
     async def drain_once(self, *, limit: int = 100) -> int:
         """Process due unsent entries and due unreported expired entries; returns count handled."""
@@ -994,17 +1199,18 @@ class Protocol1DurableOutbox:
         seen_in_pass: set[str] = set()
         now = self._clock()
         for entry in self._repo.list_due(self.owner_scope, now_utc=now, limit=limit):
-            if entry.message_id in self._in_flight:
+            if self._is_in_flight(entry.message_id):
                 continue
             seen_in_pass.add(entry.message_id)
             await self._drain_one_entry(entry)
             handled += 1
-        for expired in self._repo.list_unreported_expired(self.owner_scope, now_utc=now, limit=limit):
-            if expired.message_id in seen_in_pass or expired.message_id in self._in_flight:
-                continue
-            seen_in_pass.add(expired.message_id)
-            await self._drain_one_expired(expired)
-            handled += 1
+        if self._on_expired is not None:
+            for expired in self._repo.list_unreported_expired(self.owner_scope, now_utc=now, limit=limit):
+                if expired.message_id in seen_in_pass or self._is_in_flight(expired.message_id):
+                    continue
+                seen_in_pass.add(expired.message_id)
+                await self._drain_one_expired(expired)
+                handled += 1
         return handled
 
     async def run_drainer(

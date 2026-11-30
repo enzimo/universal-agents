@@ -1936,3 +1936,87 @@ async def test_c63_transient_blob_read_errors_wrap_as_blob_error_without_crashin
 
     with pytest.raises(BlobError, match="Timed out reading attachment"):
         _run_blob_coro_sync(_hang(), timeout=0.05)
+
+
+@pytest.mark.asyncio
+async def test_f27_multibyte_utf8_request_and_answer_offload_within_max_frame_bytes(tmp_path: Path) -> None:
+    """F27 / DI-7: 4-byte UTF-8 task.request + replied_message + attachments offloads to work.root_request with bounded inline preview and stays under MAX_FRAME_BYTES."""
+    from custom_messages.wire.kinds import MAX_FRAME_BYTES
+    from custom_transport.protocol1.work_blobs import (
+        OFFLOADED_PREVIEW_MAX_UTF8_BYTES,
+        needs_answer_text_blob,
+        needs_root_request_blob,
+    )
+
+    h = _make_harness(tmp_path)
+    emoji_instructions = "😀" * INLINE_TEXT_MAX_CHARS  # 32,768 chars, 131,072 UTF-8 bytes!
+    emoji_replied = RepliedMessage(
+        author="requester",
+        text="🎉" * 16_000,
+        quoted_text="🔥" * 16_000,
+    )
+    assert needs_root_request_blob(emoji_instructions, emoji_replied) is True
+
+    req_result = await h["gw_bridge"].send_task_request(
+        GatewayTaskRequestDispatch(
+            task_id="task_f27_utf8",
+            correlation_id="corr_f27_utf8",
+            manager_id=LEAD_ID,
+            instructions=emoji_instructions,
+            delivery_ref=h["alice_delivery_ref"],
+            delivery_mode="interactive",
+            origin="person_request",
+            person_ref=ALICE_REF,
+            request_id="req_f27_utf8",
+            conversation_id="conv_f27",
+            replied_message=emoji_replied,
+        )
+    )
+    assert req_result.published is True
+    published = h["gw_outbox_js"].published[-1]
+    assert len(published.payload) <= MAX_FRAME_BYTES
+    wire_frame = json.loads(published.payload.decode("utf-8"))
+    assert "root_request" in wire_frame["body"]["work"]
+    assert "replied_message" not in wire_frame["body"]
+    assert len(wire_frame["body"]["instructions"].encode("utf-8")) <= OFFLOADED_PREVIEW_MAX_UTF8_BYTES + 128
+
+    # Agent decodes the offloaded request back to exact full instructions and full replied_message.
+    delivery = _verify_published(
+        published,
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
+        scope=f"lead:{TEAM}",
+        now=h["clock"](),
+    )
+    assert await h["agent_bridge"].handle_inbox_delivery(delivery) is ReplayStatus.NEW
+    admitted = h["admitted_requests"][-1].envelope
+    assert isinstance(admitted.msg_content, Task)
+    assert admitted.msg_content.problem_statement == emoji_instructions
+    assert admitted.msg_content.replied_message is not None
+    assert admitted.msg_content.replied_message.text == emoji_replied.text
+    assert admitted.msg_content.replied_message.quoted_text == emoji_replied.quoted_text
+
+    # Multi-byte UTF-8 task.answer also offloads to text_file when serialized JSON exceeds budget.
+    assert needs_answer_text_blob(emoji_instructions, replied_message=emoji_replied) is True
+    ans_result = await h["gw_bridge"].send_task_answer(
+        GatewayTaskAnswerDispatch(
+            question_id="q_f27",
+            task_id="task_f27_utf8",
+            root_task_id="task_f27_utf8",
+            correlation_id="corr_f27_ans",
+            request_id="req_f27_ans",
+            person_ref=ALICE_REF,
+            asking_agent_role="lead",
+            asking_agent_id=LEAD_ID,
+            text=emoji_instructions,
+            replied_message=emoji_replied,
+        ),
+        current_lead_id=LEAD_ID,
+        is_agent_live=lambda _aid: True,
+    )
+    assert ans_result.published is True
+    ans_pub = h["gw_outbox_js"].published[-1]
+    assert len(ans_pub.payload) <= MAX_FRAME_BYTES
+    ans_wire = json.loads(ans_pub.payload.decode("utf-8"))
+    assert "text_file" in ans_wire["body"]
+    assert "text" not in ans_wire["body"]

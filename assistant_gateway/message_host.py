@@ -296,11 +296,36 @@ class GatewayMessageHost:
         if self.team_view is not None:
             tasks.append(self.team_view.run(self.host, self._stop))
         if self.work_bridge is not None:
-            tasks.append(self.work_bridge.run(self.host, self._stop))
+            tasks.append(self._supervise_work_bridge(self.work_bridge))
         if len(tasks) == 1:
             await tasks[0]
             return
         await asyncio.gather(*tasks)
+
+    async def _supervise_work_bridge(self, bridge: Any) -> None:
+        """Keep the protocol 1 work bridge running across transient startup/runtime errors (F15)."""
+
+        assert self.host is not None
+        backoff = (1.0, 2.0, 5.0, 10.0, 30.0)
+        attempt = 0
+        while not self._stop.is_set():
+            try:
+                await bridge.run(self.host, self._stop)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                delay = backoff[min(attempt, len(backoff) - 1)]
+                attempt += 1
+                self.logger.exception(
+                    "The gateway's protocol 1 work bridge stopped unexpectedly; restarting after backoff. "
+                    "event=gateway_work_bridge_failed runtime=%s attempt=%d retry_in_seconds=%.1f",
+                    self.runtime_id,
+                    attempt,
+                    delay,
+                )
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._stop.wait(), timeout=delay)
 
     def _refuse(self, refused: JoinRefused) -> None:
         self._refusal = _FINAL_REFUSALS.get(

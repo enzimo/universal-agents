@@ -297,6 +297,7 @@ class Protocol1DurableReceiver:
         on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
         is_closing: Callable[[], bool] = lambda: False,
         is_draining: Optional[Callable[[], bool]] = None,
+        refresh_trust_fn: Optional[Callable[[], Any]] = None,
         pause_on_revocations_seconds: float = DEFAULT_REVOCATIONS_PAUSE_SECONDS,
         wpi_interval_seconds: Optional[float] = None,
         logger: logging.Logger = _LOGGER,
@@ -319,6 +320,7 @@ class Protocol1DurableReceiver:
         self._outbox = outbox
         self._on_stopped = on_stopped
         self._is_closing = is_closing
+        self._refresh_trust_fn = refresh_trust_fn
         self._pause_on_revocations_seconds = max(0.1, float(pause_on_revocations_seconds))
         self._wpi_interval_seconds = (
             max(_MIN_WPI_HEARTBEAT_SECONDS, float(wpi_interval_seconds))
@@ -327,6 +329,9 @@ class Protocol1DurableReceiver:
         )
         self._logger = logger
         self._pause_until: float = 0.0
+        self._refresh_task: Optional[asyncio.Task[None]] = None
+        self._last_refresh_trigger: float = 0.0
+        self._verified_in_flight: dict[int, VerifiedFrame] = {}
         self._stop = asyncio.Event()
         self._runner = PullRunner(
             name=spec.name,
@@ -355,8 +360,57 @@ class Protocol1DurableReceiver:
     def _is_stopping_or_closing(self) -> bool:
         return self._stop.is_set() or bool(self._is_closing())
 
+    def _own_revocations_current(self) -> bool:
+        """Whether this host holds a current revocations record for its own installation (F9 / FA-3)."""
+
+        trust_store = getattr(getattr(self._live, "trust", None), "store", None)
+        checker = getattr(trust_store, "revocations_current", None)
+        if not callable(checker):
+            return True
+        return bool(checker(self._receiver.installation, self._live.clock()))
+
+    def _schedule_trust_refresh(self) -> None:
+        """Trigger at most one throttled background trust refresh when own revocations are stale (F9)."""
+
+        refresh = self._refresh_trust_fn
+        if refresh is None:
+            return
+        now_m = time.monotonic()
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return
+        if now_m - self._last_refresh_trigger < self._pause_on_revocations_seconds:
+            return
+        self._last_refresh_trigger = now_m
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run_refresh() -> None:
+            try:
+                outcome = refresh()
+                if inspect.isawaitable(outcome):
+                    await outcome
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._logger.debug(
+                    "Background trust refresh triggered by durable receiver failed; upkeep will retry. "
+                    "event=protocol1_durable_receiver_trust_refresh_failed consumer=%s",
+                    self.spec.consumer,
+                    exc_info=True,
+                )
+
+        self._refresh_task = loop.create_task(
+            _run_refresh(),
+            name=f"p1-trust-refresh:{self.spec.consumer}",
+        )
+
     async def _is_ready(self) -> bool:
         if time.monotonic() < self._pause_until:
+            return False
+        if not self._own_revocations_current():
+            self._schedule_trust_refresh()
             return False
         if self.spec.ready is None:
             return True
@@ -375,6 +429,11 @@ class Protocol1DurableReceiver:
         """Stop pulling; optionally wait for in-flight DLQ holds to settle."""
 
         self._stop.set()
+        if self._refresh_task is not None and not self._refresh_task.done():
+            self._refresh_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._refresh_task
+        self._refresh_task = None
         await self._runner.unsubscribe()
         if drain_holds:
             await self._hold_tracker.drain()
@@ -384,12 +443,13 @@ class Protocol1DurableReceiver:
         stop: asyncio.Event,
         *,
         poll_interval: float = 0.25,
+        quiescence_seconds: float = 0.0,
     ) -> None:
-        """Run as an ordinary pull receiver until the consumer has nothing pending or unacked (C30).
+        """Run as an ordinary pull receiver until the consumer has nothing pending or unacked (C30, F16).
 
         Delegates to ``PullRunner.run_until_empty`` so all JetStream bind/fetch/info calls stay
         inside ``custom_transport.nats_pull`` (ADR-019), and stays active while any DLQ hold is
-        in flight.
+        in flight or until ``quiescence_seconds`` of continuous emptiness passes.
         """
 
         self._stop.clear()
@@ -398,10 +458,46 @@ class Protocol1DurableReceiver:
                 stop,
                 poll_interval=poll_interval,
                 extra_busy=lambda: self._hold_tracker.active_count > 0,
+                quiescence_seconds=quiescence_seconds,
             )
         finally:
             self._stop.set()
+            if self._refresh_task is not None and not self._refresh_task.done():
+                self._refresh_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._refresh_task
+            self._refresh_task = None
             await self._hold_tracker.drain()
+
+    async def _ack_committed_message(
+        self,
+        message: Any,
+        *,
+        kind: str,
+        message_id: str,
+        context: str,
+        run_before_send: bool = True,
+    ) -> None:
+        """Acknowledge an already-committed message without escalating post-commit transport errors to DLQ (F26)."""
+
+        try:
+            if run_before_send:
+                await before_send()
+            await message.ack()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._logger.warning(
+                "Could not acknowledge already-committed protocol 1 durable frame; "
+                "JetStream redelivery will acknowledge via the replay ledger without dead-lettering. "
+                "event=protocol1_durable_receiver_post_commit_ack_failed consumer=%s kind=%s "
+                "message_id=%s context=%s",
+                self.spec.consumer,
+                kind,
+                message_id,
+                context,
+                exc_info=True,
+            )
 
     async def _handle_message(self, message: Any) -> None:
         now = self._live.clock()
@@ -432,7 +528,13 @@ class Protocol1DurableReceiver:
                 verified.frame.kind,
                 verified.frame.message_id,
             )
-            await message.ack()
+            await self._ack_committed_message(
+                message,
+                kind=verified.frame.kind,
+                message_id=verified.frame.message_id,
+                context="duplicate_fast_path",
+                run_before_send=False,
+            )
             return
 
         admission = ReplayAdmission.from_verified(self._receiver_scope, verified, now=now)
@@ -443,7 +545,12 @@ class Protocol1DurableReceiver:
             stored_at=stored_at,
             arrived_on=raw_subject,
         )
-        await self._dispatch_with_wpi(delivery)
+        msg_key = id(message)
+        self._verified_in_flight[msg_key] = verified
+        try:
+            await self._dispatch_with_wpi(delivery)
+        finally:
+            self._verified_in_flight.pop(msg_key, None)
 
     async def _verify_message(
         self,
@@ -485,16 +592,18 @@ class Protocol1DurableReceiver:
             raw_bytes=raw_bytes,
         )
         if action is DurableRefusalAction.PAUSE_PULL:
+            # Contract README ("Revocations"): stop pulling queued work until own-installation
+            # revocations are current, leaving what was already pulled unacknowledged (no nak
+            # loop burning max_deliveries; F9 / FA-3).
             self._pause_until = time.monotonic() + self._pause_on_revocations_seconds
+            self._schedule_trust_refresh()
             self._logger.warning(
-                "Pausing durable receiver briefly because revocations are not current; returning message without set-aside. "
+                "Pausing durable receiver until own-installation revocations are current; leaving pulled message unacknowledged without set-aside. "
                 "event=protocol1_durable_receiver_paused_revocations consumer=%s code=%s pause_seconds=%.1f",
                 self.spec.consumer,
                 refused.code,
                 self._pause_on_revocations_seconds,
             )
-            with contextlib.suppress(Exception):
-                await message.nak(delay=self._pause_on_revocations_seconds)
             return
         if action is DurableRefusalAction.NAK_DELAY:
             self._logger.warning(
@@ -571,10 +680,21 @@ class Protocol1DurableReceiver:
                 delivery.verified.frame.kind,
                 delivery.verified.frame.message_id,
             )
-            await delivery.message.ack()
+            await self._ack_committed_message(
+                delivery.message,
+                kind=delivery.verified.frame.kind,
+                message_id=delivery.verified.frame.message_id,
+                context="transactional_duplicate",
+                run_before_send=False,
+            )
             return
-        await before_send()
-        await delivery.message.ack()
+        await self._ack_committed_message(
+            delivery.message,
+            kind=delivery.verified.frame.kind,
+            message_id=delivery.verified.frame.message_id,
+            context="admitted",
+            run_before_send=True,
+        )
 
     async def _wpi_heartbeat(self, message: Any, stop_wpi: asyncio.Event) -> None:
         while not stop_wpi.is_set() and not self._stop.is_set():
@@ -616,8 +736,13 @@ class Protocol1DurableReceiver:
                 agent=agent,
             )
         else:
-            refusal_status = self._replay_ledger.record_standalone(delivery.admission)
-            if refusal_status is ReplayStatus.NEW and self._outbox is not None:
+            # Non-shared-storage fallback (F26 / FA-7): persist delivery.refused (deduplicated
+            # on refused_message_id) BEFORE committing standalone replay, then publish once
+            # replay commits. A failed enqueue never swallows the refusal on redelivery, and a
+            # failed replay write publishes nothing on the wire until redelivery commits replay.
+            existing_digest = self._replay_lookup(delivery.admission.replay_key)
+            enqueued_refusal = None
+            if existing_digest is None and self._outbox is not None:
                 audience = _delivery_refused_audience(
                     verified,
                     receiver=self._receiver,
@@ -625,13 +750,24 @@ class Protocol1DurableReceiver:
                 )
                 body = _delivery_refused_body(verified, refused)
                 agent = self._signer_agent_id
-                await self._outbox.enqueue_and_publish(
+                enqueued_refusal = self._outbox._enqueue_entry(
                     kind="delivery.refused",
                     team=self._receiver.team,
                     body=body,
                     audience=audience,
                     agent=agent,
+                    deduplicate_unsent=True,
+                    signal_wakeup=False,
                 )
+            refusal_status = self._replay_ledger.record_standalone(delivery.admission)
+            if refusal_status is ReplayStatus.NEW and enqueued_refusal is not None and self._outbox is not None:
+                try:
+                    publish_res = await self._outbox.publish_entry(enqueued_refusal.message_id)
+                    if not publish_res.published and not publish_res.expired:
+                        self._outbox._signal_wakeup()
+                except BaseException:
+                    self._outbox._signal_wakeup()
+                    raise
         if refusal_status is ReplayStatus.CONFLICT:
             conflict = FrameRefused("replayed", "replay digest conflict on delivery refusal", at="/message_id")
             await self._handle_frame_refused(
@@ -640,8 +776,13 @@ class Protocol1DurableReceiver:
                 refused=conflict,
             )
             return
-        await before_send()
-        await delivery.message.ack()
+        await self._ack_committed_message(
+            delivery.message,
+            kind=verified.frame.kind,
+            message_id=verified.frame.message_id,
+            context="delivery_refused",
+            run_before_send=True,
+        )
 
     async def _on_handler_error(self, message: Any, exc: Exception) -> str:
         """Protocol 1 handler-error containment for ``PullRunner`` (delayed nak, DLQ hold on last delivery)."""
@@ -649,6 +790,25 @@ class Protocol1DurableReceiver:
         _ = exc
         if getattr(message, "is_acked", False):
             return ALREADY_SETTLED
+        # Defense-in-depth (F26 / FA-7): if the frame's digest is already committed in the replay
+        # ledger, never dead-letter a succeeded message as handler_failed.
+        verified = self._verified_in_flight.get(id(message))
+        if verified is not None:
+            try:
+                if self._replay_lookup(verified.replay_key) == verified.frame_digest:
+                    self._logger.warning(
+                        "Post-commit error occurred after replay ledger already recorded frame; "
+                        "skipping dead-letter hold and attempting ack. "
+                        "event=protocol1_durable_receiver_post_commit_error consumer=%s kind=%s message_id=%s",
+                        self.spec.consumer,
+                        verified.frame.kind,
+                        verified.frame.message_id,
+                    )
+                    with contextlib.suppress(Exception):
+                        await message.ack()
+                    return ALREADY_SETTLED
+            except Exception:  # noqa: BLE001 - fall through to standard handler-error containment
+                pass
         delivered = delivery_count(message)
         if self.spec.max_deliver > 0 and delivered is not None and delivered >= self.spec.max_deliver:
             self._hold_tracker.hold(

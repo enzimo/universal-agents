@@ -32,6 +32,7 @@ from storage.adapter_host_repository import create_adapter_host_repository
 from storage.after_action_report_repository import create_after_action_report_repository
 from storage.agent_launch_repository import AgentLaunchRepository
 from storage.agent_state_repository import create_agent_state_repository
+from storage.blob_index_repository import BlobIndexRepository
 from storage.change_ledger import ChangeRequestStore
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.conversation_repository import create_conversation_repository
@@ -49,6 +50,8 @@ from storage.person_storage_usage_repository import PersonStorageUsageRepository
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from storage.plan_repository import create_plan_repository
 from storage.postgres_connection import connect_postgres
+from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ensure_replay_ledger_table
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.schedule_repository import create_schedule_repository
 from storage.schedule_worker_repository import ScheduleWorkerRepository
@@ -75,6 +78,7 @@ STORES: dict[str, Callable[[StorageSettings, Path], object]] = {
     "after_action_report": lambda settings, _tmp: create_after_action_report_repository(settings),
     "agent_launch": lambda settings, _tmp: AgentLaunchRepository(settings),
     "agent_state": lambda settings, _tmp: create_agent_state_repository(settings),
+    "blob_index": lambda settings, _tmp: BlobIndexRepository(settings),
     "change_ledger": lambda settings, _tmp: ChangeRequestStore(settings),
     "conversation": lambda settings, tmp: create_conversation_repository(settings, artifacts_dir=tmp / "artifacts"),
     "delegated_task": lambda settings, _tmp: DelegatedTaskRepository(settings),
@@ -90,6 +94,8 @@ STORES: dict[str, Callable[[StorageSettings, Path], object]] = {
     "person_storage_usage": lambda settings, _tmp: PersonStorageUsageRepository(settings),
     "pinned_memory": lambda settings, _tmp: create_pinned_memory_repository(settings),
     "plan": lambda settings, _tmp: create_plan_repository(settings),
+    "protocol1_durable_outbox": lambda settings, _tmp: Protocol1DurableOutboxRepository(settings),
+    "protocol1_replay_ledger": lambda settings, _tmp: Protocol1ReplayLedger(settings, receiver_scope="test:schema"),
     "runtime_state": lambda settings, _tmp: create_runtime_state_repository(settings),
     "schedule": lambda settings, _tmp: create_schedule_repository(settings),
     "schedule_worker": lambda settings, _tmp: ScheduleWorkerRepository(settings),
@@ -255,6 +261,58 @@ def test_processes_upgrading_older_memory_graph_tables_at_once_all_start_and_log
     with _connect(postgres_settings) as conn:
         for table in older:
             assert "embedding_profile_id" in table_column_names(conn, table)
+
+
+def test_f10_ensure_replay_ledger_table_acquires_module_advisory_lock_on_postgres() -> None:
+    """F10 / CON-1: ensure_replay_ledger_table acquires schema_setup:storage.protocol1_replay_ledger before DDL."""
+    from storage.sql_dialect import POSTGRES
+
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    class _FakePostgresConn:
+        dialect = POSTGRES
+
+        def execute(self, sql: str, params: tuple[object, ...] = ()) -> object:
+            calls.append((sql, params))
+            return object()
+
+    ensure_replay_ledger_table(_FakePostgresConn(), POSTGRES)
+    assert calls, "expected advisory lock + DDL calls"
+    assert "pg_advisory_xact_lock" in calls[0][0]
+    assert calls[0][1] == ("schema_setup:storage.protocol1_replay_ledger",)
+    assert any("CREATE TABLE IF NOT EXISTS protocol1_replay_ledger" in sql for sql, _ in calls[1:])
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+def test_f10_cross_store_concurrent_startup_sharing_replay_ledger(postgres_settings, tmp_path) -> None:
+    """F10 / CON-1: all five stores sharing protocol1_replay_ledger start concurrently on PostgreSQL without UniqueViolation."""
+
+    shared_stores = (
+        "protocol1_replay_ledger",
+        "protocol1_durable_outbox",
+        "blob_index",
+        "runtime_state",
+        "conversation",
+    )
+    for _round in range(2):
+        start = threading.Barrier(len(shared_stores))
+        errors: list[str] = []
+
+        def _open(store_name: str) -> None:
+            start.wait(timeout=30)
+            try:
+                STORES[store_name](postgres_settings, tmp_path)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{store_name}: {type(exc).__name__}: {exc}")
+
+        threads = [threading.Thread(target=_open, args=(name,)) for name in shared_stores]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=120)
+        assert errors == []
+        _make_older(postgres_settings, {})
 
 
 def _open_at_once(store: str, settings: StorageSettings, tmp_path: Path) -> list[str]:

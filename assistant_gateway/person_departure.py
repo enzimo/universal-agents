@@ -137,10 +137,22 @@ class GatewayPersonDeparture:
         self._clock = clock
         self._delivery_refs = delivery_refs
 
+    def _ensure_delivery_refs(self) -> DeliveryRefs | None:
+        if self._delivery_refs is not None:
+            return self._delivery_refs
+        try:
+            from custom_transport.protocol1.delivery_refs import DeliveryRefs as _DeliveryRefs
+
+            self._delivery_refs = _DeliveryRefs.load(self._layout, self._team_id)
+        except Exception:  # noqa: BLE001 - caller decides whether missing key blocks deletion
+            return None
+        return self._delivery_refs
+
     def _compute_delivery_refs(self, session_keys: Iterable[str]) -> tuple[str, ...]:
-        if self._delivery_refs is None:
+        refs_key = self._ensure_delivery_refs()
+        if refs_key is None:
             return ()
-        return tuple(sorted({self._delivery_refs.ref(sk) for sk in session_keys if sk}))
+        return tuple(sorted({refs_key.ref(sk) for sk in session_keys if sk}))
 
     def record_pending_delivery_refs(self, person_id: str, *, actor_id: str) -> tuple[str, ...]:
         """Compute and persist unconfirmed delivery references in the gateway's own store (F9, C01, C08).
@@ -166,10 +178,17 @@ class GatewayPersonDeparture:
 
         return self._state_store.list_pending_departure_refs(self._team_id)
 
-    def confirm_delivery_refs_deleted(self, person_id: str) -> None:
-        """Clear persisted unconfirmed delivery references once team services confirm deletion or the person returns."""
+    def confirm_delivery_refs_deleted(
+        self,
+        person_id: str,
+        *,
+        deleted_refs: Sequence[str] | None = None,
+    ) -> tuple[str, ...]:
+        """Remove confirmed unconfirmed delivery references (or all when ``deleted_refs is None``, F18)."""
 
-        self._state_store.clear_pending_departure_refs(self._team_id, person_id)
+        return self._state_store.clear_pending_departure_refs(
+            self._team_id, person_id, deleted_refs=deleted_refs
+        )
 
     # -- requests ---------------------------------------------------------------------
 
@@ -194,9 +213,17 @@ class GatewayPersonDeparture:
     # -- removal ----------------------------------------------------------------------
 
     def forget(self, person_id: str, *, actor_id: str) -> ForgottenRecords:
-        # C01 / C08: Compute and persist delivery_refs in the gateway-owned store BEFORE deleting
-        # sessions so even a crash mid-forget or a failed hold never loses them for retries.
-        pre_refs = self._compute_delivery_refs(self._state_store.list_person_session_keys(person_id))
+        # C01 / C08 / F19: Compute and persist delivery_refs in the gateway-owned store BEFORE
+        # deleting sessions. If delivery-ref.key.json is unavailable while the person still has
+        # session keys, refuse deletion so those session keys are never lost before their
+        # dr_-only DLQ copies can be purged.
+        session_keys = self._state_store.list_person_session_keys(person_id)
+        if session_keys and self._ensure_delivery_refs() is None:
+            raise RuntimeError(
+                f"Cannot forget gateway records for {person_id}: delivery-ref.key.json is unavailable, "
+                f"so {len(session_keys)} session key(s) cannot be converted to delivery references yet."
+            )
+        pre_refs = self._compute_delivery_refs(session_keys)
         persisted_refs = self._state_store.record_pending_departure_refs(
             self._team_id, person_id, pre_refs, actor_person_id=actor_id
         )

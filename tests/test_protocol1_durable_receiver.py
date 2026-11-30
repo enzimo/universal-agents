@@ -509,14 +509,19 @@ def test_c04_bind_only_pull_ready_gating_partition_suffix_and_rebind_never_creat
 
 
 def test_revocations_not_current_pauses_or_naks_without_set_aside(tmp_path: Path) -> None:
-    """revocations_not_current pauses pull (own installation) or nak-delays (peer) and NEVER sets aside in DLQ."""
+    """F9 / FA-3: own-installation revocations_not_current gates _is_ready() until revocations are current, leaves pulled message unacknowledged (no nak loop), triggers refresh, and never sets aside; peer revocations nak with delay."""
 
     clock = _FakeClock()
-    _trust, gw_id, _lead_id, nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, revocations_fresh=False)
+    trust_store, gw_id, _lead_id, nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, revocations_fresh=False)
     settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "rev.db")))
     ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
     js = _BindOnlyFakeJetStream()
     setter = DeadLetterSetter(lead_live)
+
+    refresh_calls: list[int] = []
+
+    async def _refresh_trust() -> None:
+        refresh_calls.append(1)
 
     control_qc = next(qc for qc in agent_consumers(contract_transport(), TEAM, "lead", 8) if qc.name == "control~lead")
     receiver = Protocol1DurableReceiver(
@@ -527,6 +532,7 @@ def test_revocations_not_current_pauses_or_naks_without_set_aside(tmp_path: Path
         handler=lambda _d: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
         replay_ledger=ledger,
         dead_letter_setter=setter,
+        refresh_trust_fn=_refresh_trust,
         pause_on_revocations_seconds=3.5,
     )
 
@@ -546,11 +552,24 @@ def test_revocations_not_current_pauses_or_naks_without_set_aside(tmp_path: Path
         timestamp=clock.now,
     )
 
-    asyncio.run(receiver._handle_message(own_msg))
-    assert own_msg.nak_calls == [3.5]
-    assert own_msg.ack_calls == 0
-    assert asyncio.run(receiver._is_ready()) is False, "own installation revocations_not_current must pause pulls"
-    assert nc.dlq_publishes == []
+    async def _check_own_pause() -> None:
+        await receiver._handle_message(own_msg)
+        await asyncio.sleep(0.02)
+        assert own_msg.nak_calls == [], "F9: PAUSE_PULL must leave already-pulled message unacknowledged (no nak loop)"
+        assert own_msg.ack_calls == 0
+        assert await receiver._is_ready() is False, "own installation revocations_not_current must pause pulls"
+        # Even after _pause_until expires, _is_ready() stays False until own revocations are current again!
+        receiver._pause_until = 0.0
+        assert await receiver._is_ready() is False
+        assert len(refresh_calls) >= 1
+        assert nc.dlq_publishes == []
+
+        # Restore fresh own revocations: _is_ready() immediately becomes True again.
+        fresh_store = fixtures.trust_store()
+        trust_store._revocations.update(fresh_store._revocations)  # noqa: SLF001
+        assert await receiver._is_ready() is True
+
+    asyncio.run(_check_own_pause())
 
     # Peer installation revocations_not_current -> nak with PEER_REVOCATIONS_NAK_DELAY_SECONDS, no pause, no DLQ.
     receiver._pause_until = 0.0
@@ -1550,7 +1569,7 @@ def test_c24_delivery_refused_atomic_with_replay_and_no_duplicate_on_retry(
     assert msg3.ack_calls == 1
     assert len(js.published) == 1
 
-    # --- Case 2: separate stores (replay recorded first; failed replay write emits zero refusals) ---
+    # --- Case 2: separate stores (F26: enqueue idempotently before standalone replay, publish after replay commits) ---
     sep_outbox_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c24_outbox.db")))
     sep_ledger_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c24_ledger.db")))
     sep_repo = Protocol1DurableOutboxRepository(sep_outbox_settings)
@@ -1565,6 +1584,19 @@ def test_c24_delivery_refused_atomic_with_replay_and_no_duplicate_on_retry(
     )
     assert sep_outbox.shares_storage(sep_ledger.settings) is False
 
+    # 2a. Outbox enqueue fails first -> replay is NOT recorded so redelivery still emits delivery.refused.
+    real_enqueue = sep_repo.enqueue
+    fail_enqueue = {"fail": True}
+
+    def flaky_enqueue(entry: Any, **kwargs: Any) -> Any:
+        if fail_enqueue["fail"]:
+            fail_enqueue["fail"] = False
+            raise RuntimeError("simulated outbox store outage")
+        return real_enqueue(entry, **kwargs)
+
+    monkeypatch.setattr(sep_repo, "enqueue", flaky_enqueue)
+
+    # 2b. Standalone replay write fails next -> nothing published on wire yet; retry reuses the single deduplicated outbox row.
     real_standalone = sep_ledger.record_standalone
     fail_ledger = {"fail": True}
 
@@ -1586,7 +1618,7 @@ def test_c24_delivery_refused_atomic_with_replay_and_no_duplicate_on_retry(
         dead_letter_setter=DeadLetterSetter(lead_live),
         outbox=sep_outbox,
     )
-    sep_msg1 = _FakeJetStreamMsg(
+    sep_msg0 = _FakeJetStreamMsg(
         subject=arrival_subject(signed.subject, count=8),
         data=signed.frame_bytes,
         headers=signed.headers,
@@ -1594,12 +1626,12 @@ def test_c24_delivery_refused_atomic_with_replay_and_no_duplicate_on_retry(
         seq=2,
         timestamp=clock.now,
     )
-    with pytest.raises(RuntimeError, match="simulated replay store outage"):
-        asyncio.run(sep_receiver._handle_message(sep_msg1))
+    with pytest.raises(RuntimeError, match="simulated outbox store outage"):
+        asyncio.run(sep_receiver._handle_message(sep_msg0))
     assert sep_js.published == []
     assert sep_repo.pending_backlog(sep_outbox.owner_scope).pending_count == 0
 
-    sep_msg2 = _FakeJetStreamMsg(
+    sep_msg1 = _FakeJetStreamMsg(
         subject=arrival_subject(signed.subject, count=8),
         data=signed.frame_bytes,
         headers=signed.headers,
@@ -1608,9 +1640,97 @@ def test_c24_delivery_refused_atomic_with_replay_and_no_duplicate_on_retry(
         timestamp=clock.now,
         num_delivered=2,
     )
+    with pytest.raises(RuntimeError, match="simulated replay store outage"):
+        asyncio.run(sep_receiver._handle_message(sep_msg1))
+    assert sep_js.published == []
+    assert sep_repo.pending_backlog(sep_outbox.owner_scope).pending_count == 1
+
+    sep_msg2 = _FakeJetStreamMsg(
+        subject=arrival_subject(signed.subject, count=8),
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=f"UA1_PART_{TEAM}~{part}",
+        seq=2,
+        timestamp=clock.now,
+        num_delivered=3,
+    )
     asyncio.run(sep_receiver._handle_message(sep_msg2))
     assert sep_msg2.ack_calls == 1
     assert len(sep_js.published) == 1
+    assert sep_repo.pending_backlog(sep_outbox.owner_scope).pending_count == 0
+
+
+def test_f26_post_commit_ack_failure_on_final_delivery_never_dead_letters(tmp_path: Path) -> None:
+    """F26 / FA-7: ack() / before_send() failure after handler commit on max_deliver never sets aside as handler_failed."""
+
+    clock = _FakeClock()
+    _trust, gw_id, _lead_id, nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock)
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f26.db")))
+    ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+    js = _BindOnlyFakeJetStream()
+
+    inbox_qc = next(qc for qc in agent_consumers(contract_transport(), TEAM, "lead", 8) if qc.name == "agent~lead")
+    spec = DurableConsumerSpec.from_queue_consumer(inbox_qc, name=f"p1:inbox:{TEAM}:lead")
+
+    async def committing_handler(delivery: DurableDelivery) -> ReplayStatus:
+        return ledger.record_standalone(delivery.admission)
+
+    receiver = Protocol1DurableReceiver(
+        spec=spec,
+        js=js,
+        live=lead_live,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead"),
+        handler=committing_handler,
+        replay_ledger=ledger,
+        dead_letter_setter=DeadLetterSetter(lead_live),
+    )
+
+    body = _load_example_body("task.request", "for-person.json")
+    authority = _signed_root_authority(gw_id, root_task_id=body["work"]["root_task_id"], issued_at=clock.now)
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"}
+    signed = sign_durable_frame(
+        identity=gw_id, kind="task.request", team=TEAM, body=body, audience=audience, issued_at=clock.now, authority=authority
+    )
+    part = agent_partition(TEAM, "lead", 8)
+
+    class _AckFailingMsg(_FakeJetStreamMsg):
+        async def ack(self) -> None:
+            raise ConnectionError("nats transient disconnect on ack")
+
+    final_msg = _AckFailingMsg(
+        subject=arrival_subject(signed.subject, count=8),
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=f"UA1_PART_{TEAM}~{part}",
+        seq=50,
+        timestamp=clock.now,
+        num_delivered=spec.max_deliver,
+    )
+    # _handle_message swallows the post-commit ack error cleanly instead of propagating to _on_handler_error / DLQ.
+    asyncio.run(receiver._handle_message(final_msg))
+    assert receiver.hold_tracker.active_count == 0
+    assert nc.dlq_publishes == []
+
+    # Defense-in-depth: even if _on_handler_error is invoked for a message whose replay is already committed, it returns ALREADY_SETTLED.
+    verified = asyncio.run(
+        lead_live.verify(
+            signed.frame_bytes,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead"),
+            arrived_on=signed.subject,
+            now=clock.now,
+            stored_at=clock.now,
+            replay=lambda _k: None,
+            headers=signed.headers,
+        )
+    )
+    receiver._verified_in_flight[id(final_msg)] = verified
+    try:
+        outcome = asyncio.run(receiver._on_handler_error(final_msg, RuntimeError("post-commit boom")))
+    finally:
+        receiver._verified_in_flight.pop(id(final_msg), None)
+    assert outcome == "already_settled"
+    assert receiver.hold_tracker.active_count == 0
+    assert nc.dlq_publishes == []
 
 
 @pytest.mark.postgres

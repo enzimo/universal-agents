@@ -27,10 +27,11 @@ scheduled targets, and ``GatewayManagerClient``) and protocol 1 durable frames:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import logging
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, get_args
 
 from assistant_gateway.application.delivery_projection import (
@@ -47,7 +48,7 @@ from assistant_gateway.domain.protocol1_ports import (
     GatewayTaskRequestDispatch,
     TargetWorkerEndedError,
 )
-from assistant_gateway.application.request_service import GatewayRequestService
+from assistant_gateway.application.request_service import GatewayRequestService, request_task_ended
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -87,6 +88,8 @@ from custom_transport.protocol1.blobs import (
 )
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.durable_outbox import (
+    ExpiredCallback,
+    OUTBOX_BACKOFF_SECONDS,
     Protocol1DurableOutbox,
     PublishAttemptResult,
     jetstream_for_host,
@@ -103,7 +106,6 @@ from custom_transport.protocol1.knowledge_blobs import BlobStore
 from custom_transport.protocol1.live import utc_now
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.work_blobs import (
-    INLINE_TEXT_MAX_CHARS,
     MAX_OUTGOING_BLOB_BYTES,
     canonical_sha256_b64url,
     decode_long_text_blob,
@@ -111,11 +113,12 @@ from custom_transport.protocol1.work_blobs import (
     encode_protocol1_attachment,
     encode_root_request_text,
     fetch_verified_blob,
+    needs_answer_text_blob,
     needs_root_request_blob,
     normalize_blob_name,
     validate_protocol1_media_type,
 )
-from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+from storage.protocol1_durable_repository import DurableOutboxEntry, Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -954,21 +957,24 @@ class GatewayProtocol1WorkBridge:
                 f"reply_edge {reply_edge!r} is not owned by this gateway's edges {self.edge_ids!r}"
             )
         owner = BlobOwner(request_id=dispatch.request_id, person_ref=dispatch.person_ref)
-        instructions = dispatch.instructions
-        replied_message = dispatch.replied_message
-        root_request_blob = dispatch.root_request_blob
-        if root_request_blob is None and needs_root_request_blob(instructions, replied_message):
-            instructions, replied_message, root_request_blob = await encode_root_request_text(
-                self._blob_store,
-                owner=owner,
-                instructions=instructions,
-                replied_message=replied_message,
-            )
         wire_attachments: Sequence[Mapping[str, Any]] = dispatch.attachments
         if not wire_attachments and dispatch.source_attachments:
             wire_attachments = await self._upload_source_attachments(
                 dispatch.source_attachments,
                 owner=owner,
+            )
+        instructions = dispatch.instructions
+        replied_message = dispatch.replied_message
+        root_request_blob = dispatch.root_request_blob
+        if root_request_blob is None and needs_root_request_blob(
+            instructions, replied_message, attachments=wire_attachments
+        ):
+            instructions, replied_message, root_request_blob = await encode_root_request_text(
+                self._blob_store,
+                owner=owner,
+                instructions=instructions,
+                replied_message=replied_message,
+                attachments=wire_attachments,
             )
         body = build_task_request_body(
             task_id=dispatch.task_id,
@@ -1087,9 +1093,20 @@ class GatewayProtocol1WorkBridge:
 
         identity = self._identity_provider()
         owner = BlobOwner(request_id=dispatch.request_id, person_ref=dispatch.person_ref)
+        wire_attachments: Sequence[Mapping[str, Any]] = dispatch.attachments
+        if not wire_attachments and dispatch.source_attachments:
+            wire_attachments = await self._upload_source_attachments(
+                dispatch.source_attachments,
+                owner=owner,
+            )
         answer_text = dispatch.text
         text_file = dispatch.text_file
-        if text_file is None and answer_text and len(answer_text) > INLINE_TEXT_MAX_CHARS:
+        if text_file is None and needs_answer_text_blob(
+            answer_text,
+            replied_message=dispatch.replied_message,
+            attachments=wire_attachments,
+        ):
+            assert answer_text is not None
             text_file = await encode_long_text_blob(
                 self._blob_store,
                 answer_text,
@@ -1097,12 +1114,6 @@ class GatewayProtocol1WorkBridge:
                 name="answer.txt",
             )
             answer_text = None
-        wire_attachments: Sequence[Mapping[str, Any]] = dispatch.attachments
-        if not wire_attachments and dispatch.source_attachments:
-            wire_attachments = await self._upload_source_attachments(
-                dispatch.source_attachments,
-                owner=owner,
-            )
         body = build_task_answer_body(
             question_id=dispatch.question_id,
             task_id=dispatch.task_id,
@@ -1678,6 +1689,7 @@ class GatewayProtocol1WorkBridge:
         dead_letter_setter: DeadLetterSetter,
         installation: str,
         runtime_id: str,
+        refresh_trust_fn: Optional[Callable[[], Any]] = None,
     ) -> tuple[Protocol1DurableReceiver, ...]:
         """Build one ``Protocol1DurableReceiver`` per configured gateway edge on ``UA1_EDGE_WORK_<team>``."""
 
@@ -1699,36 +1711,204 @@ class GatewayProtocol1WorkBridge:
                     replay_ledger=self._replay_ledger,
                     dead_letter_setter=dead_letter_setter,
                     outbox=self._outbox,
+                    refresh_trust_fn=refresh_trust_fn,
                     logger=self._logger,
                 )
             )
         return tuple(receivers)
 
-    async def run(self, host: Any, stop: asyncio.Event) -> None:
-        """Start all configured edge receivers and the outbox drainer until ``stop`` is set."""
+    async def handle_outbox_expired(self, entry: DurableOutboxEntry) -> None:
+        """Fail pending gateway requests and tell the person when an outbound frame expires unsent (F14)."""
+
+        now = self._clock()
+        self._logger.error(
+            "Gateway protocol 1 durable outbox entry expired unsent. "
+            "event=gateway_protocol1_outbox_expired team=%s kind=%s message_id=%s task_id=%s reason=%s",
+            self.team_id,
+            entry.kind,
+            entry.message_id,
+            entry.task_id or "-",
+            entry.last_error or "expired",
+        )
+        if entry.kind == "task.request":
+            corr_id = str(entry.correlation.get("correlation_id") or "")
+            req = self._requests.get(corr_id) if corr_id else None
+            if req is None and entry.task_id:
+                req = self._requests.get_by_task_id(entry.task_id)
+            if req is None or request_task_ended(req):
+                return
+            self._requests.update_status(req.correlation_id, "failed")
+            task_id = req.active_task_id or entry.task_id or req.correlation_id
+            error_text = (
+                "Your request could not be delivered to the team before it expired. "
+                "Please try sending it again."
+            )
+            envelope = MessageEnvelope(
+                msg_header=MessageHeader(
+                    from_agent_id="gateway",
+                    to_routing_path=req.session_key,
+                    team_id=self.team_id,
+                ),
+                msg_content=Task(
+                    task_id=task_id,
+                    task_type=MessageMetaType.RESPONSE,
+                    problem_statement="",
+                    task_state=[(ProgressState.FAILED, format_timestamp(now))],
+                    errors=[error_text],
+                ),
+                msg_meta=MessageMeta(
+                    correlation_id=req.correlation_id,
+                    conversation_id=req.conversation_id,
+                    requester_type=RequesterType.USER_REQUESTER,
+                    gateway_context=GatewayContext(
+                        session_key=req.session_key,
+                        canonical_user_id=req.owner_canonical_user_id,
+                        delivery_mode=DELIVERY_MODE_INTERACTIVE,
+                    ),
+                ),
+            )
+            await self._manager_client.handle_response(envelope)
+            return
+
+        if entry.kind == "task.answer":
+            req = None
+            if entry.root_task_id:
+                req = self._requests.get_by_task_id(entry.root_task_id)
+            if req is None and entry.task_id:
+                req = self._requests.get_by_task_id(entry.task_id)
+            if req is None:
+                return
+            envelope = MessageEnvelope(
+                msg_header=MessageHeader(
+                    from_agent_id="gateway",
+                    to_routing_path=req.session_key,
+                    team_id=self.team_id,
+                ),
+                msg_content=UserNotification(
+                    notification_id=f"outbox_expired:{entry.message_id}",
+                    title="Reply could not be delivered",
+                    text=(
+                        "Your answer could not be delivered to the team before it expired. "
+                        "Please try sending it again."
+                    ),
+                    source_task_id=entry.task_id or req.active_task_id,
+                ),
+                msg_meta=MessageMeta(
+                    correlation_id=req.correlation_id,
+                    conversation_id=req.conversation_id,
+                    requester_type=RequesterType.USER_REQUESTER,
+                    gateway_context=GatewayContext(
+                        session_key=req.session_key,
+                        canonical_user_id=req.owner_canonical_user_id,
+                        delivery_mode=DELIVERY_MODE_INTERACTIVE,
+                    ),
+                ),
+            )
+            await self._manager_client.handle_response(envelope)
+
+    def prune_durable_state(
+        self,
+        *,
+        outbox_retention: timedelta = timedelta(days=1),
+    ) -> tuple[int, int]:
+        """Prune completed outbox rows and expired replay-ledger entries (F14 / DI-8)."""
+
+        now = self._clock()
+        pruned_outbox = self._outbox.repository.prune_completed(older_than_utc=now - outbox_retention)
+        pruned_replay = self._replay_ledger.prune(now_utc=now)
+        return pruned_outbox, pruned_replay
+
+    async def _run_prune_loop(
+        self,
+        stop: asyncio.Event,
+        *,
+        interval_seconds: float = 3600.0,
+    ) -> None:
+        while not stop.is_set():
+            try:
+                await asyncio.to_thread(self.prune_durable_state)
+            except Exception:
+                self._logger.exception(
+                    "Gateway protocol 1 durable state pruning failed; trying again later. "
+                    "event=gateway_protocol1_prune_failed team=%s",
+                    self.team_id,
+                )
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=max(1.0, float(interval_seconds)))
+
+    async def run(
+        self,
+        host: Any,
+        stop: asyncio.Event,
+        *,
+        bind_retry_seconds: Sequence[float] = OUTBOX_BACKOFF_SECONDS,
+        prune_interval_seconds: float = 3600.0,
+    ) -> None:
+        """Start all configured edge receivers (with cleanup and bind retry, F15), outbox drainer, and pruning until ``stop``."""
 
         assert host.live is not None
         js = jetstream_for_host(host)
+        refresh_trust = getattr(host, "refresh_trust", None)
         receivers = self.build_edge_receivers(
             js=js,
             live=host.live,
             dead_letter_setter=DeadLetterSetter(host.live),
             installation=host.identity.installation,
             runtime_id=host.identity.runtime,
+            refresh_trust_fn=refresh_trust if callable(refresh_trust) else None,
         )
-        for receiver in receivers:
-            await receiver.start()
         drain_task = asyncio.create_task(
             self._outbox.run_drainer(stop),
             name=f"gateway_p1_outbox_drain_{self.team_id}",
         )
+        prune_task = asyncio.create_task(
+            self._run_prune_loop(stop, interval_seconds=prune_interval_seconds),
+            name=f"gateway_p1_prune_{self.team_id}",
+        )
+        started_receivers: list[Protocol1DurableReceiver] = []
+        retries = tuple(bind_retry_seconds) or (1.0,)
         try:
-            await stop.wait()
+            attempt = 0
+            while not stop.is_set():
+                try:
+                    for receiver in receivers:
+                        if receiver in started_receivers:
+                            continue
+                        await receiver.start()
+                        started_receivers.append(receiver)
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    for started in reversed(started_receivers):
+                        with contextlib.suppress(Exception):
+                            await started.stop()
+                    started_receivers.clear()
+                    if stop.is_set():
+                        break
+                    delay = retries[min(attempt, len(retries) - 1)]
+                    attempt += 1
+                    self._logger.warning(
+                        "Gateway protocol 1 edge consumer bind failed; retrying after backoff. "
+                        "event=gateway_protocol1_edge_bind_failed team=%s attempt=%d retry_in_seconds=%.1f error=%s",
+                        self.team_id,
+                        attempt,
+                        delay,
+                        exc,
+                    )
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(stop.wait(), timeout=delay)
+            if not stop.is_set():
+                await stop.wait()
         finally:
+            for started in reversed(started_receivers):
+                with contextlib.suppress(Exception):
+                    await started.stop()
+            prune_task.cancel()
+            await asyncio.gather(prune_task, return_exceptions=True)
+            await self._outbox.wait_in_flight(timeout=5.0)
             drain_task.cancel()
             await asyncio.gather(drain_task, return_exceptions=True)
-            for receiver in receivers:
-                await receiver.stop()
 
 
 def publish_owner_default_delivery_ref(
@@ -1800,22 +1980,30 @@ def create_gateway_protocol1_work_bridge(
     blob_store: Optional[BlobStore] = None,
     attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
     outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
+    on_expired: Optional[ExpiredCallback] = None,
     partitions: Optional[int] = None,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
 ) -> GatewayProtocol1WorkBridge:
     """Convenience constructor wiring a ``Protocol1DurableOutbox`` into ``GatewayProtocol1WorkBridge``."""
 
+    bridge_holder: list[GatewayProtocol1WorkBridge] = []
+
+    async def _default_on_expired(entry: DurableOutboxEntry) -> None:
+        if bridge_holder:
+            await bridge_holder[0].handle_outbox_expired(entry)
+
     outbox = Protocol1DurableOutbox(
         outbox_repository,
         js,
         owner_scope=owner_scope,
         identity_provider=identity_provider,
+        on_expired=on_expired if on_expired is not None else _default_on_expired,
         clock=clock,
         partitions=partitions,
         logger=logger,
     )
-    return GatewayProtocol1WorkBridge(
+    bridge = GatewayProtocol1WorkBridge(
         team_id=team_id,
         edge_ids=edge_ids,
         outbox=outbox,
@@ -1832,6 +2020,8 @@ def create_gateway_protocol1_work_bridge(
         clock=clock,
         logger=logger,
     )
+    bridge_holder.append(bridge)
+    return bridge
 
 
 __all__ = [

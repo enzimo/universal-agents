@@ -370,6 +370,10 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     manager = _ManagerInProcess(agent, access)
     departures = PersonDepartureRepository(storage)
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
+
+    ensure_delivery_ref_key(layout)
+    delivery_refs = DeliveryRefs.load(layout, TEAM)
     records = GatewayPersonDeparture(
         state_store=gateway,
         access=lambda: access,
@@ -378,6 +382,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         layout=layout,
         team_id=TEAM,
         clock=clock,
+        delivery_refs=delivery_refs,
     )
     broker = _Broker()
     person_schedules = _PersonSchedules()
@@ -1668,3 +1673,167 @@ def test_c13_gateway_team_data_maps_permanent_refusals_and_transient_errors(
         assert expected_event in caplog.text, (label, caplog.text)
         matching = [rec for rec in caplog.records if expected_event in rec.getMessage()]
         assert matching and matching[0].levelno == expected_level, (label, matching)
+
+
+def test_f18_pending_departure_refs_concurrent_record_and_exact_ref_clear(tmp_path: Path) -> None:
+    """F18 / CON-4: concurrent record_pending_departure_refs loses zero refs, and confirming old refs keeps concurrently recorded new refs."""
+    import threading
+    from assistant_gateway.store import GatewayStateStore
+
+    store = GatewayStateStore(str(tmp_path / "f18_refs.db"))
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def _writer(ref_prefix: str) -> None:
+        barrier.wait(timeout=10)
+        try:
+            for i in range(15):
+                store.record_pending_departure_refs(
+                    TEAM,
+                    MIA,
+                    (f"{ref_prefix}_{i}",),
+                    actor_person_id=ADAM,
+                )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_writer, args=("dr_t1",))
+    t2 = threading.Thread(target=_writer, args=("dr_t2",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=30)
+    t2.join(timeout=30)
+    assert errors == []
+    stored = set(store.get_pending_departure_refs(TEAM, MIA))
+    expected = {f"dr_t1_{i}" for i in range(15)} | {f"dr_t2_{i}" for i in range(15)}
+    assert stored == expected
+
+    # Confirming only the t1 batch must preserve all concurrently added t2 refs.
+    remaining = store.clear_pending_departure_refs(
+        TEAM,
+        MIA,
+        deleted_refs=tuple(f"dr_t1_{i}" for i in range(15)),
+    )
+    assert set(remaining) == {f"dr_t2_{i}" for i in range(15)}
+    assert set(store.get_pending_departure_refs(TEAM, MIA)) == {f"dr_t2_{i}" for i in range(15)}
+
+    # Confirming the remaining t2 batch deletes the row cleanly.
+    assert store.clear_pending_departure_refs(
+        TEAM,
+        MIA,
+        deleted_refs=tuple(f"dr_t2_{i}" for i in range(15)),
+    ) == ()
+    assert store.get_pending_departure_refs(TEAM, MIA) == ()
+
+
+def test_f19_departure_collects_request_question_session_keys_and_refuses_forget_without_key(
+    world: World, tmp_path: Path
+) -> None:
+    """F19 / DI-6: list_person_session_keys includes gateway_requests & gateway_questions, and forget() refuses to delete sessions when delivery-ref.key.json is unavailable."""
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
+    from runtime_settings.instance_layout import InstanceLayout
+
+    _give_work(world, MIA)
+    # Record a request and a question under distinct historical session keys whose gateway_sessions rows no longer exist.
+    world.gateway.record_request(
+        correlation_id="corr_f19_req",
+        session_key="web:mia:hist_req",
+        request_kind="interactive",
+        request_text="historical request",
+        conversation_id="conv_f19_req",
+        followup_to_task_id=None,
+        owner_canonical_user_id=MIA,
+    )
+    world.gateway.add_pending_query(
+        session_key="web:mia:hist_q",
+        correlation_id="corr_f19_q",
+        task_query_id="q_f19_1",
+        parent_task_id="task_f19_1",
+        conversation_id="conv_f19_q",
+        query_text="historical question",
+        owner_canonical_user_id=MIA,
+    )
+    keys = set(world.gateway.list_person_session_keys(MIA))
+    assert "web:mia:hist_req" in keys
+    assert "web:mia:hist_q" in keys
+
+    # Construct GatewayPersonDeparture pointing at a layout with NO delivery-ref.key.json.
+    missing_key_layout = InstanceLayout(tmp_path / "missing_key_inst")
+    records_no_key = GatewayPersonDeparture(
+        state_store=world.gateway,
+        access=lambda: world.access,
+        requests=lambda: None,  # type: ignore[arg-type,return-value]
+        departures=lambda: world.departures,
+        layout=missing_key_layout,
+        team_id=TEAM,
+        clock=world.clock,
+        delivery_refs=None,
+    )
+    with pytest.raises(RuntimeError, match="delivery-ref.key.json is unavailable"):
+        records_no_key.forget(MIA, actor_id=ADAM)
+    # Sessions must still be intact!
+    assert "web:mia:hist_req" in set(world.gateway.list_person_session_keys(MIA))
+    assert "web:mia:hist_q" in set(world.gateway.list_person_session_keys(MIA))
+
+    # Once delivery-ref.key.json is restored on disk, forget() lazily loads it, persists all delivery_refs, and deletes sessions.
+    ensure_delivery_ref_key(missing_key_layout)
+    restored_key = DeliveryRefs.load(missing_key_layout, TEAM)
+    expected_refs = {restored_key.ref(sk) for sk in keys}
+    forgotten = records_no_key.forget(MIA, actor_id=ADAM)
+    assert expected_refs.issubset(set(forgotten.delivery_refs))
+    assert expected_refs.issubset(set(world.gateway.get_pending_departure_refs(TEAM, MIA)))
+    assert world.gateway.list_person_session_keys(MIA) == ()
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+def test_f18_pending_departure_refs_concurrent_record_and_exact_clear_postgres() -> None:
+    """F18 / CON-4 on real PostgreSQL: concurrent record_pending_departure_refs loses zero refs and exact-ref clear keeps concurrent additions."""
+    import os
+    import threading
+    from uuid import uuid4
+    from psycopg.conninfo import make_conninfo
+    from storage.config import resolve_storage_settings
+    from storage.gateway_state_repository import create_gateway_state_repository
+    from storage.postgres_connection import connect_postgres
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN required")
+    schema = f"f18_refs_{uuid4().hex[:12]}"
+    with connect_postgres(dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+    try:
+        settings = resolve_storage_settings(
+            {"backend": "postgres", "postgres": {"dsn": make_conninfo(dsn, options=f"-csearch_path={schema}")}}
+        )
+        repo = create_gateway_state_repository(settings)
+        barrier = threading.Barrier(2)
+        errors: list[Exception] = []
+
+        def _writer(prefix: str) -> None:
+            barrier.wait(timeout=15)
+            try:
+                for i in range(10):
+                    repo.record_pending_departure_refs(TEAM, MIA, (f"{prefix}_{i}",), actor_person_id=ADAM)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_writer, args=("dr_pg_a",))
+        t2 = threading.Thread(target=_writer, args=("dr_pg_b",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=30)
+        t2.join(timeout=30)
+        assert errors == []
+        expected_a = {f"dr_pg_a_{i}" for i in range(10)}
+        expected_b = {f"dr_pg_b_{i}" for i in range(10)}
+        assert set(repo.get_pending_departure_refs(TEAM, MIA)) == expected_a | expected_b
+        remaining = repo.clear_pending_departure_refs(TEAM, MIA, deleted_refs=tuple(expected_a))
+        assert set(remaining) == expected_b
+        assert set(repo.get_pending_departure_refs(TEAM, MIA)) == expected_b
+        assert repo.clear_pending_departure_refs(TEAM, MIA, deleted_refs=tuple(expected_b)) == ()
+        assert repo.get_pending_departure_refs(TEAM, MIA) == ()
+    finally:
+        with connect_postgres(dsn) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")

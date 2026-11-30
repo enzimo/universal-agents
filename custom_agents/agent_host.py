@@ -366,6 +366,14 @@ class AgentProcessHost:
     _last_reported_rejected: frozenset[int] = frozenset()
     _draws_lock: threading.Lock = field(default_factory=threading.Lock)
     _recent_draws: dict[str, int] = field(default_factory=dict)
+    # Stable host-scoped protocol 1 durable outbox shared by all agents on this process (F7 / F14).
+    _work_outbox_lock: threading.Lock = field(default_factory=threading.Lock)
+    _work_outbox: Optional[Any] = None
+    _work_outbox_storage: Optional[Any] = None
+    _work_outbox_on_expired: Optional[Callable[[Any], Awaitable[None]]] = None
+    _work_outbox_task: Optional[asyncio.Task[Any]] = None
+    _work_upkeep_task: Optional[asyncio.Task[Any]] = None
+    work_upkeep_interval_seconds: float = 3600.0
 
     # -- the agent's side (called on the agent's own loop) --------------------------------
 
@@ -436,6 +444,180 @@ class AgentProcessHost:
         ):
             return False
         return bool(hosted.accepting_work) or hosted.state == "paused"
+
+    def work_outbox_scope(self) -> str:
+        """Stable host-scoped protocol 1 durable outbox ``owner_scope`` surviving agent restarts (F7)."""
+
+        return f"host:{self.team}:{self.profile.runtime}"
+
+    def ensure_work_outbox(
+        self,
+        storage_settings: Any,
+        *,
+        on_expired: Optional[Callable[[Any], Awaitable[None]]] = None,
+    ) -> Any:
+        """Return this host's single shared ``Protocol1DurableOutbox`` (thread-safe, F7 / F14)."""
+
+        from custom_agents.agent_requests import host_loop_runner
+        from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+        from custom_transport.protocol1.identity import HostIdentity
+        from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+
+        with self._work_outbox_lock:
+            if on_expired is not None and self._work_outbox_on_expired is None:
+                self._work_outbox_on_expired = on_expired
+            if self._work_outbox is not None:
+                return self._work_outbox
+
+            def _identity_provider() -> HostIdentity:
+                msg_host = self.host
+                identity = getattr(msg_host, "identity", None)
+                if not isinstance(identity, HostIdentity):
+                    raise RuntimeError(f"Agent process host {self.profile.runtime!r} has not joined yet.")
+                return identity
+
+            def _js_provider() -> Any:
+                msg_host = self.host
+                if msg_host is None or getattr(msg_host, "nc", None) is None:
+                    return None
+                return jetstream_for_host(msg_host)
+
+            async def _dispatch_on_expired(entry: Any) -> None:
+                callback = self._work_outbox_on_expired
+                if callback is not None:
+                    await callback(entry)
+                else:
+                    self.logger.error(
+                        "Agent host protocol 1 durable outbox entry expired unsent. "
+                        "event=agent_host_protocol1_outbox_expired runtime=%s team=%s kind=%s "
+                        "message_id=%s task_id=%s",
+                        self.profile.runtime,
+                        self.team,
+                        entry.kind,
+                        entry.message_id,
+                        entry.task_id or "-",
+                    )
+
+            outbox = Protocol1DurableOutbox(
+                Protocol1DurableOutboxRepository(storage_settings),
+                _js_provider,
+                owner_scope=self.work_outbox_scope(),
+                identity_provider=_identity_provider,
+                on_expired=_dispatch_on_expired,
+                run_on_js_loop=host_loop_runner(self),
+                logger=self.logger,
+            )
+            self._work_outbox = outbox
+            self._work_outbox_storage = storage_settings
+            if self.loop is not None and not self.loop.is_closed():
+                try:
+                    self.loop.call_soon_threadsafe(self._start_work_outbox_tasks)
+                except RuntimeError:
+                    pass
+            return outbox
+
+    def _start_work_outbox_tasks(self) -> None:
+        if (
+            self._work_outbox is None
+            or self._stop is None
+            or self._stop.is_set()
+            or self._joined is None
+            or not self._joined.is_set()
+        ):
+            return
+        stop = self._stop
+        outbox = self._work_outbox
+        if self._work_outbox_task is None or self._work_outbox_task.done():
+            self._work_outbox_task = self._spawn(
+                lambda: outbox.run_drainer(stop),
+                "work_outbox_drainer",
+            )
+        if self._work_upkeep_task is None or self._work_upkeep_task.done():
+            self._work_upkeep_task = self._spawn(
+                lambda: self._run_work_upkeep(stop),
+                "work_outbox_upkeep",
+            )
+
+    async def _run_work_upkeep(self, stop: asyncio.Event) -> None:
+        """Drain legacy ephemeral ``agent:<team>:*`` scopes (F7) and prune completed outbox/replay rows (F14)."""
+
+        from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+        from custom_transport.protocol1.live import utc_now
+        from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+
+        while not stop.is_set():
+            outbox = self._work_outbox
+            storage = self._work_outbox_storage
+            if outbox is not None:
+                # 1. Drain any unsent entries left under legacy ephemeral agent:<team>:* scopes.
+                if (
+                    "lead_host" in self.profile.roles
+                    and self.host is not None
+                    and getattr(self.host, "nc", None) is not None
+                ):
+                    try:
+                        legacy_scopes = await asyncio.to_thread(
+                            outbox.repository.list_pending_owner_scopes,
+                            f"agent:{self.team}:",
+                        )
+                        js = jetstream_for_host(self.host)
+                        for legacy_scope in legacy_scopes:
+                            if stop.is_set():
+                                break
+                            drainer = Protocol1DurableOutbox.for_draining(
+                                outbox.repository,
+                                js,
+                                owner_scope=legacy_scope,
+                                on_expired=self._work_outbox_on_expired,
+                                logger=self.logger,
+                            )
+                            await drainer.drain_once()
+                    except Exception:
+                        self.logger.exception(
+                            "Could not drain legacy per-agent protocol 1 outbox scopes; retrying next pass. "
+                            "event=agent_host_legacy_outbox_drain_failed runtime=%s team=%s",
+                            self.profile.runtime,
+                            self.team,
+                        )
+                # 2. Prune completed outbox entries and expired replay-ledger rows.
+                now = utc_now()
+                try:
+                    await asyncio.to_thread(
+                        outbox.repository.prune_completed,
+                        older_than_utc=now - timedelta(days=1),
+                    )
+                except Exception:
+                    self.logger.exception(
+                        "Could not prune completed protocol 1 outbox entries; retrying next pass. "
+                        "event=agent_host_outbox_prune_failed runtime=%s team=%s",
+                        self.profile.runtime,
+                        self.team,
+                    )
+                if storage is not None:
+                    scopes: set[str] = set()
+                    if "lead_host" in self.profile.roles:
+                        scopes.add(f"lead:{self.team}")
+                    for hosted in list(self.agents.values()):
+                        bridge = hosted.work_bridge
+                        ledger = getattr(bridge, "_replay_ledger", None)
+                        scope_name = getattr(ledger, "receiver_scope", None)
+                        if isinstance(scope_name, str) and scope_name:
+                            scopes.add(scope_name)
+                    for scope_name in sorted(scopes):
+                        try:
+                            ledger = Protocol1ReplayLedger(storage, receiver_scope=scope_name)
+                            await asyncio.to_thread(ledger.prune, now_utc=now)
+                        except Exception:
+                            self.logger.exception(
+                                "Could not prune expired protocol 1 replay-ledger entries; retrying next pass. "
+                                "event=agent_host_replay_prune_failed runtime=%s scope=%s",
+                                self.profile.runtime,
+                                scope_name,
+                            )
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=max(1.0, float(self.work_upkeep_interval_seconds)))
+            except asyncio.TimeoutError:
+                pass
 
     def _start_work_bridge(self, hosted: _HostedAgent) -> None:
         if (
@@ -580,6 +762,8 @@ class AgentProcessHost:
         try:
             for agent_id in list(self.agents):
                 await self._close(agent_id, "exited")
+            if self._work_outbox is not None:
+                await self._work_outbox.wait_in_flight(timeout=5.0)
         finally:
             if self._stop is not None:
                 self._stop.set()
@@ -651,6 +835,7 @@ class AgentProcessHost:
         self._joined.set()
         self.logger.info("This process joined as a protocol 1 host. event=agent_host_joined runtime=%s",
                          self.profile.runtime)
+        self._start_work_outbox_tasks()
         renewals = self._spawn(self._renew_sessions, "renew_sessions")
         following = self._spawn(self.host.follow_contract, "follow_contract")
         cleanup = self._spawn(self._session_cleanup, "session_cleanup")

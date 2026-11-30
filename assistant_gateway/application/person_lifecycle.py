@@ -501,13 +501,24 @@ class GatewayPersonLifecycle:
             )
             return []
 
-    def _confirm_delivery_refs_deleted(self, person_id: str) -> None:
+    def _confirm_delivery_refs_deleted(
+        self,
+        person_id: str,
+        *,
+        deleted_refs: Sequence[str] | None = None,
+    ) -> None:
         self._departure_retry_backoff.pop(person_id, None)
         confirmer = getattr(self._records, "confirm_delivery_refs_deleted", None)
         if confirmer is None:
             return
         try:
-            confirmer(person_id)
+            if deleted_refs is None:
+                confirmer(person_id)
+            else:
+                try:
+                    confirmer(person_id, deleted_refs=deleted_refs)
+                except TypeError:
+                    confirmer(person_id)
         except Exception:  # noqa: BLE001 - logged; harmless on next retry
             self._logger.exception(
                 "Could not clear persisted departing-person delivery references after confirmation. "
@@ -569,7 +580,7 @@ class GatewayPersonLifecycle:
             delivery_refs=refs,
         )
         if result.problem is None:
-            self._confirm_delivery_refs_deleted(row.person_id)
+            self._confirm_delivery_refs_deleted(row.person_id, deleted_refs=refs)
             self._departure_retry_backoff.pop(row.person_id, None)
             self._logger.info(
                 "Confirmed pending departed-person delivery references with team services on retry. "
@@ -720,7 +731,7 @@ class GatewayPersonLifecycle:
         if result.problem:
             reply.problems.append(result.problem)
         else:
-            self._confirm_delivery_refs_deleted(person_id)
+            self._confirm_delivery_refs_deleted(person_id, deleted_refs=delivery_refs)
         return result
 
     async def _delete_credentials(

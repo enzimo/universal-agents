@@ -506,6 +506,7 @@ class Protocol1AdminNoticeSender:
         live_fn: Callable[[], Optional[LiveHost]],
         outbox_repository: Protocol1DurableOutboxRepository,
         edges_fn: Callable[[], Sequence[str]],
+        outbox: Optional[Protocol1DurableOutbox] = None,
         owner_scope: Optional[str] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
@@ -514,9 +515,47 @@ class Protocol1AdminNoticeSender:
         self._live_fn = live_fn
         self._outbox_repository = outbox_repository
         self._edges_fn = edges_fn
+        self._outbox = outbox
         self._owner_scope = owner_scope or f"team_services:{team_id}"
         self._clock = clock
         self._logger = logger
+
+    def _get_outbox(self) -> Protocol1DurableOutbox:
+        """Return the shared team-services ``Protocol1DurableOutbox`` (F17 / CON-3)."""
+
+        if self._outbox is not None:
+            return self._outbox
+
+        def _js_provider() -> Any:
+            live = self._live_fn()
+            return None if live is None else jetstream_for_host(live)
+
+        def _identity_provider() -> Any:
+            live = self._live_fn()
+            if live is None:
+                raise RuntimeError(f"Team services LiveHost for {self._team_id!r} is unavailable.")
+            return live.identity
+
+        def _on_expired(entry: Any) -> None:
+            self._logger.error(
+                "Team services dead-letter administrator notice expired unsent in durable outbox. "
+                "event=team_services_protocol1_outbox_expired team=%s kind=%s message_id=%s notice_id=%s",
+                self._team_id,
+                entry.kind,
+                entry.message_id,
+                entry.correlation.get("notice_id", "-"),
+            )
+
+        self._outbox = Protocol1DurableOutbox(
+            self._outbox_repository,
+            _js_provider,
+            owner_scope=self._owner_scope,
+            identity_provider=_identity_provider,
+            on_expired=_on_expired,
+            clock=self._clock,
+            logger=self._logger,
+        )
+        return self._outbox
 
     @staticmethod
     def build_body(
@@ -563,17 +602,9 @@ class Protocol1AdminNoticeSender:
                     notice_id,
                 )
                 return False
-            js = jetstream_for_host(live)
-            outbox = Protocol1DurableOutbox(
-                self._outbox_repository,
-                js,
-                owner_scope=self._owner_scope,
-                identity_provider=lambda: live.identity,
-                clock=self._clock,
-                logger=self._logger,
-            )
+            outbox = self._get_outbox()
             multi_edge = len(edges) > 1
-            any_published = False
+            any_accepted = False
             for edge_id in edges:
                 per_edge_id = _edge_notice_id(notice_id, edge_id, multi_edge=multi_edge)
                 body = self.build_body(title=title, text=text, notice_id=per_edge_id, reason=reason)
@@ -589,10 +620,15 @@ class Protocol1AdminNoticeSender:
                     body=body,
                     audience=audience,
                     correlation={"notice_id": per_edge_id, "edge_id": edge_id},
+                    deduplicate_unsent=True,
                 )
                 if result.published:
-                    any_published = True
-                else:
+                    any_accepted = True
+                elif not result.expired:
+                    # Durable enqueue succeeded (pending / retry_scheduled); treat as accepted so
+                    # DeadLetterService remembers the send and does not insert duplicate rows on
+                    # +WPI retries while the shared outbox drainer retries the saved frame (F17).
+                    any_accepted = True
                     self._logger.error(
                         "Could not publish the dead-letter administrator notice immediately; kept in durable outbox. "
                         "event=protocol1_dlq_chat_failed team=%s notice_id=%s edge_id=%s status=%s",
@@ -601,7 +637,16 @@ class Protocol1AdminNoticeSender:
                         edge_id,
                         result.status,
                     )
-            return any_published
+                else:
+                    self._logger.error(
+                        "Dead-letter administrator notice expired before publication. "
+                        "event=protocol1_dlq_chat_failed team=%s notice_id=%s edge_id=%s status=%s",
+                        self._team_id,
+                        per_edge_id,
+                        edge_id,
+                        result.status,
+                    )
+            return any_accepted
         except Exception:
             self._logger.error(
                 "Could not send the dead-letter administrator notice to gateway edges. "

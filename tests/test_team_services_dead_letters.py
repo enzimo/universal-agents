@@ -924,17 +924,25 @@ async def test_c05_protocol1_admin_notice_sender_reaches_gateway_manager_client_
     }
     assert added[0][2]["Nats-Msg-Id"] != added[1][2]["Nats-Msg-Id"]
 
-    # Publish failure logs event=protocol1_dlq_chat_failed and returns False (while keeping durable outbox row).
+    # F17: Deferred publish logs event=protocol1_dlq_chat_failed, keeps durable outbox row, returns True
+    # (durably accepted so DeadLetterService remembers it), and repeated retries deduplicate onto 1 row.
+    nc.jetstream().fail_on.append((subject, RuntimeError("nats publish refused")))
     nc.jetstream().fail_on.append((subject, RuntimeError("nats publish refused")))
     with caplog.at_level(logging.ERROR):
-        failed = await sender.send_notice(
+        first = await sender.send_notice(
             title="t", text="x", notice_id="p1_dlq:fail456", reason=DEAD_LETTER_NOTICE_REASON
         )
-    assert failed is False
+        second = await sender.send_notice(
+            title="t", text="x", notice_id="p1_dlq:fail456", reason=DEAD_LETTER_NOTICE_REASON
+        )
+    assert first is True and second is True
     assert any(
         "event=protocol1_dlq_chat_failed" in r.getMessage() and "p1_dlq:fail456" in r.getMessage()
         for r in caplog.records
     )
+    due_rows = outbox_repo.list_due(f"team_services:{TEAM}", now_utc=NOW + timedelta(hours=1))
+    matching_fail456 = [row for row in due_rows if row.correlation.get("notice_id") == "p1_dlq:fail456"]
+    assert len(matching_fail456) == 1, "F17: retries for the same notice_id must reuse the single unsent outbox row"
 
     # No configured gateway edges returns False and logs event=protocol1_dlq_chat_failed.
     caplog.clear()

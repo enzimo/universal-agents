@@ -885,6 +885,153 @@ def test_c16_periodic_warning_continues_past_sixth_attempt_and_backlog_reports_o
     assert "age_seconds=" in caplog.text
 
 
+def test_f7_cross_thread_in_flight_coordination_no_premature_false_and_single_on_expired(tmp_path: Path) -> None:
+    """F7 / CON-2: cross-thread worker enqueue_and_publish + drainer never returns premature published=False or double-runs on_expired."""
+    import threading
+    import time
+
+    repo = _sqlite_repo(tmp_path)
+    clock = FakeClock()
+    gateway = _gateway_identity()
+
+    publish_started = threading.Event()
+    release_publish = threading.Event()
+    publish_calls: list[str] = []
+
+    class _SlowJs:
+        async def publish(self, subject: str, payload: bytes, headers: dict[str, str], timeout: float = 5.0) -> None:
+            _ = (payload, headers, timeout)
+            publish_calls.append(subject)
+            publish_started.set()
+            await asyncio.to_thread(release_publish.wait, 5.0)
+
+    host_loop = asyncio.new_event_loop()
+    host_thread = threading.Thread(target=host_loop.run_forever, daemon=True)
+    host_thread.start()
+
+    async def _run_on_host_loop(coro: Any) -> Any:
+        fut = asyncio.run_coroutine_threadsafe(coro, host_loop)
+        return await asyncio.wrap_future(fut)
+
+    try:
+        outbox = Protocol1DurableOutbox(
+            repo,
+            _SlowJs(),
+            owner_scope=f"host:{TEAM}:lead",
+            identity_provider=lambda: gateway,
+            clock=clock,
+            run_on_js_loop=_run_on_host_loop,
+        )
+        body = _load_example_body("person.notify", "code.json")
+        audience = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"}
+
+        worker_result: dict[str, Any] = {}
+
+        def _worker() -> None:
+            worker_result["res"] = asyncio.run(
+                outbox.enqueue_and_publish(kind="person.notify", team=TEAM, body=body, audience=audience)
+            )
+
+        t_worker = threading.Thread(target=_worker)
+        t_worker.start()
+        assert publish_started.wait(timeout=3.0)
+
+        # Concurrently run drain_once on host loop while worker publish is in flight: drainer must skip it.
+        drained = asyncio.run_coroutine_threadsafe(outbox.drain_once(), host_loop).result(timeout=3.0)
+        assert drained == 0
+
+        # Also a second concurrent publish_entry on another thread waits for the real outcome rather than returning published=False.
+        entry_id = repo.list_due(f"host:{TEAM}:lead", now_utc=clock.now)[0].message_id
+        waiter_result: dict[str, Any] = {}
+
+        def _waiter() -> None:
+            waiter_result["res"] = asyncio.run(outbox.publish_entry(entry_id))
+
+        t_waiter = threading.Thread(target=_waiter)
+        t_waiter.start()
+        time.sleep(0.05)
+        release_publish.set()
+        t_worker.join(timeout=5.0)
+        t_waiter.join(timeout=5.0)
+
+        assert worker_result["res"].published is True
+        assert waiter_result["res"].published is True
+        assert len(publish_calls) == 1
+
+        # Part B: Concurrent publish_entry across two threads on an expired entry invokes on_expired ONCE.
+        expired_calls: list[str] = []
+        exp_started = threading.Event()
+        exp_release = threading.Event()
+
+        async def _slow_on_expired(entry: Any) -> None:
+            expired_calls.append(entry.message_id)
+            exp_started.set()
+            await asyncio.to_thread(exp_release.wait, 5.0)
+
+        outbox_exp = Protocol1DurableOutbox(
+            repo,
+            _SlowJs(),
+            owner_scope=f"host:{TEAM}:lead",
+            identity_provider=lambda: gateway,
+            on_expired=_slow_on_expired,
+            clock=clock,
+        )
+        exp_entry = outbox_exp.enqueue(kind="person.notify", team=TEAM, body=body, audience=audience)
+        clock.advance(10 * 86400)
+
+        t1 = threading.Thread(target=lambda: asyncio.run(outbox_exp.publish_entry(exp_entry.message_id)))
+        t2 = threading.Thread(target=lambda: asyncio.run(outbox_exp.publish_entry(exp_entry.message_id)))
+        t1.start()
+        assert exp_started.wait(timeout=3.0)
+        t2.start()
+        time.sleep(0.05)
+        exp_release.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert expired_calls == [exp_entry.message_id]
+    finally:
+        host_loop.call_soon_threadsafe(host_loop.stop)
+        host_thread.join(timeout=3.0)
+        host_loop.close()
+
+
+def test_f14_and_f17_on_expired_none_avoids_hot_loop_prunes_and_deduplicates_unsent(tmp_path: Path) -> None:
+    """F14 / F17: on_expired=None marks reported so drain_once does not spin and prune_completed deletes it; deduplicate_unsent reuses row; list_pending_owner_scopes finds legacy scopes."""
+
+    repo = _sqlite_repo(tmp_path)
+    clock = FakeClock()
+    js = FaultyJetStream()
+    gateway = _gateway_identity()
+    outbox = Protocol1DurableOutbox(
+        repo,
+        js,
+        owner_scope=f"agent:{TEAM}:old_worker",
+        identity_provider=lambda: gateway,
+        on_expired=None,
+        clock=clock,
+    )
+    body = _load_example_body("person.notify", "code.json")
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"}
+
+    # F17: deduplicate_unsent=True reuses existing unsent entry instead of creating duplicate message_ids.
+    e1 = outbox.enqueue(kind="person.notify", team=TEAM, body=body, audience=audience, deduplicate_unsent=True)
+    e2 = outbox.enqueue(kind="person.notify", team=TEAM, body=body, audience=audience, deduplicate_unsent=True)
+    assert e1.message_id == e2.message_id
+    assert repo.list_pending_owner_scopes(f"agent:{TEAM}:") == [f"agent:{TEAM}:old_worker"]
+
+    # F14: Advance past expiry with on_expired=None -> marks failure_reported_at_utc, next drain_once returns 0, prune_completed deletes it.
+    clock.advance(10 * 86400)
+    assert asyncio.run(outbox.drain_once()) == 1
+    assert asyncio.run(outbox.drain_once()) == 0
+    assert asyncio.run(outbox.drain_once()) == 0
+    stored = repo.get(e1.message_id)
+    assert stored is not None
+    assert stored.status == STATUS_EXPIRED
+    assert stored.failure_reported_at_utc is not None
+    assert repo.list_pending_owner_scopes(f"agent:{TEAM}:") == []
+    assert repo.prune_completed(older_than_utc=clock.now + timedelta(seconds=1)) == 1
+
+
 @pytest.mark.postgres
 def test_protocol1_durable_outbox_repository_postgres() -> None:
     """Verify Protocol1DurableOutboxRepository full lifecycle on a real PostgreSQL server."""

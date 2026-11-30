@@ -969,8 +969,14 @@ class GatewayStateStore:
     def list_pending_departure_refs(self, team_id: str) -> list[PendingDepartureRefsRecord]:
         return self._repository.list_pending_departure_refs(team_id)
 
-    def clear_pending_departure_refs(self, team_id: str, person_id: str) -> None:
-        self._repository.clear_pending_departure_refs(team_id, person_id)
+    def clear_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        *,
+        deleted_refs: Optional[Sequence[str]] = None,
+    ) -> tuple[str, ...]:
+        return self._repository.clear_pending_departure_refs(team_id, person_id, deleted_refs=deleted_refs)
 
     def forget_person_records(self, canonical_user_id: str) -> GatewayPersonRecordsDeleted:
         return self._repository.forget_person_records(canonical_user_id)

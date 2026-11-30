@@ -22,9 +22,10 @@ Owns the single lock-holding ``team_services`` receiver for ``work.team``:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
-from datetime import datetime
-from typing import Any, Callable, Mapping, Optional
+from datetime import datetime, timedelta
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from custom_agents.conversation_store import ConversationStore
 from custom_messages.wire.encoding import format_timestamp
@@ -34,6 +35,8 @@ from custom_transport.base import FetchPolicy
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.durable_outbox import (
+    ExpiredCallback,
+    OUTBOX_BACKOFF_SECONDS,
     Protocol1DurableOutbox,
     jetstream_for_host,
 )
@@ -46,7 +49,7 @@ from custom_transport.protocol1.durable_receiver import (
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from custom_transport.protocol1.live import LiveHost, utc_now
 from storage.blob_index_repository import AllowedRequestHolderRole
-from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+from storage.protocol1_durable_repository import DurableOutboxEntry, Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from team_services.blobs import BlobService
 from team_services.service import OperationFamily
@@ -106,7 +109,11 @@ class TeamWorkInbox:
         outbox_repository: Protocol1DurableOutboxRepository,
         replay_ledger: Protocol1ReplayLedger,
         blobs: Optional[BlobService] = None,
+        outbox: Optional[Protocol1DurableOutbox] = None,
+        on_expired: Optional[ExpiredCallback] = None,
+        refresh_trust_fn: Optional[Callable[[], Any]] = None,
         owner_scope: Optional[str] = None,
+        bind_retry_seconds: Sequence[float] = OUTBOX_BACKOFF_SECONDS,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -116,14 +123,41 @@ class TeamWorkInbox:
         self._outbox_repository = outbox_repository
         self._replay_ledger = replay_ledger
         self._blobs = blobs
+        self._outbox = outbox
+        self._on_expired = on_expired
+        self._refresh_trust_fn = refresh_trust_fn
         self._owner_scope = owner_scope or f"team_services:{team_id}"
+        self._bind_retry_seconds = tuple(bind_retry_seconds) or (1.0,)
         self._clock = clock
         self._logger = logger
 
     def family(self) -> OperationFamily:
-        """Expose this durable work inbox as a background runner for ``team_services.process``."""
+        """Expose this durable work inbox as a background runner + upkeep for ``team_services.process``."""
 
-        return OperationFamily(handlers={}, run=self.run)
+        return OperationFamily(handlers={}, run=self.run, upkeep=self.maintain)
+
+    async def maintain(self, *, outbox_retention: timedelta = timedelta(days=1)) -> None:
+        """Prune completed outbox entries and expired replay-ledger rows (F14 / DI-8)."""
+
+        now = self._clock()
+        await asyncio.to_thread(
+            self._outbox_repository.prune_completed,
+            older_than_utc=now - outbox_retention,
+        )
+        await asyncio.to_thread(self._replay_ledger.prune, now_utc=now)
+
+    def _log_outbox_expired(self, entry: DurableOutboxEntry) -> None:
+        self._logger.error(
+            "Team services protocol 1 durable outbox entry expired unsent. "
+            "event=team_services_protocol1_outbox_expired team=%s kind=%s message_id=%s "
+            "task_id=%s notice_id=%s reason=%s",
+            self.team_id,
+            entry.kind,
+            entry.message_id,
+            entry.task_id or "-",
+            entry.correlation.get("notice_id", "-"),
+            entry.last_error or "expired",
+        )
 
     async def handle_delivery(self, delivery: DurableDelivery) -> ReplayStatus:
         """Admit one verified protocol 1 durable frame from ``UA1_TEAM_WORK_<team>``."""
@@ -297,11 +331,12 @@ class TeamWorkInbox:
             replay_ledger=self._replay_ledger,
             dead_letter_setter=dead_letter_setter or DeadLetterSetter(live),
             outbox=outbox,
+            refresh_trust_fn=self._refresh_trust_fn,
             logger=self._logger,
         )
 
     async def run(self, stop: asyncio.Event) -> None:
-        """Bind ``team~<team>`` and run the inbox receiver and outbox drainer until ``stop``."""
+        """Bind ``team~<team>`` (with bounded retry on transient bind failures, F15) and run the shared outbox drainer until ``stop``."""
 
         live = self._live_fn()
         if live is None:
@@ -312,26 +347,55 @@ class TeamWorkInbox:
             )
             return
         js = jetstream_for_host(live)
-        outbox = Protocol1DurableOutbox(
-            self._outbox_repository,
-            js,
-            owner_scope=self._owner_scope,
-            identity_provider=lambda: live.identity,
-            clock=self._clock,
-            logger=self._logger,
-        )
+        outbox = self._outbox
+        if outbox is None:
+            outbox = Protocol1DurableOutbox(
+                self._outbox_repository,
+                js,
+                owner_scope=self._owner_scope,
+                identity_provider=lambda: live.identity,
+                on_expired=self._on_expired if self._on_expired is not None else self._log_outbox_expired,
+                clock=self._clock,
+                logger=self._logger,
+            )
+            self._outbox = outbox
         receiver = self.build_receiver(live=live, js=js, outbox=outbox)
-        await receiver.start()
         drain_task = asyncio.create_task(
             outbox.run_drainer(stop),
             name=f"team_services_p1_outbox_drain_{self.team_id}",
         )
+        started = False
         try:
-            await stop.wait()
+            attempt = 0
+            while not stop.is_set():
+                try:
+                    await receiver.start()
+                    started = True
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    delay = self._bind_retry_seconds[min(attempt, len(self._bind_retry_seconds) - 1)]
+                    attempt += 1
+                    self._logger.warning(
+                        "Team services work inbox consumer bind failed; retrying after backoff. "
+                        "event=team_work_inbox_bind_failed team=%s attempt=%d retry_in_seconds=%.1f error=%s",
+                        self.team_id,
+                        attempt,
+                        delay,
+                        exc,
+                    )
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(stop.wait(), timeout=delay)
+            if not stop.is_set():
+                await stop.wait()
         finally:
+            if started:
+                with contextlib.suppress(Exception):
+                    await receiver.stop()
+            await outbox.wait_in_flight(timeout=5.0)
             drain_task.cancel()
             await asyncio.gather(drain_task, return_exceptions=True)
-            await receiver.stop()
 
 
 __all__ = [

@@ -122,6 +122,9 @@ def ensure_replay_ledger_table(conn: Any, dialect: SqlDialect) -> None:
     """Create ``protocol1_replay_ledger`` and its pruning index on ``conn`` without committing."""
 
     _ = dialect  # DDL is identical on SQLite and PostgreSQL.
+    # Shared table created by multiple stores: take the module-scoped advisory lock (after the
+    # caller's own setup lock) so concurrent PostgreSQL startups serialize DDL (CON-1 / F10).
+    begin_schema_setup(conn, __name__)
     conn.execute(
         """CREATE TABLE IF NOT EXISTS protocol1_replay_ledger (
             receiver_scope TEXT NOT NULL,

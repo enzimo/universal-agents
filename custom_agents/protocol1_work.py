@@ -23,7 +23,9 @@ This module implements the agent side of protocol 1 durable work for step 6a:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -63,6 +65,8 @@ from custom_transport.protocol1.blobs import (
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.durable_outbox import (
+    ExpiredCallback,
+    OUTBOX_BACKOFF_SECONDS,
     Protocol1DurableOutbox,
     PublishAttemptResult,
     jetstream_for_host,
@@ -86,7 +90,7 @@ from custom_transport.protocol1.work_blobs import (
     normalize_blob_name,
     validate_protocol1_media_type,
 )
-from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+from storage.protocol1_durable_repository import DurableOutboxEntry, Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import (
     Protocol1ReplayLedger,
     ReplayAdmission,
@@ -99,6 +103,9 @@ _LOGGER = logging.getLogger(__name__)
 _SHORT_TEXT_MAX = 500
 _NOTE_TEXT_MAX = 2000
 _LONG_TEXT_MAX = 32768
+# Quiescence grace window for taken-over gone-lead consumer drains so late gateway outbox
+# retries addressed to the replaced lead still arrive and drain cleanly (F16 / CON-6).
+DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS = 65.0
 
 _EDGE_ROUTE_PREFIX = "edge:"
 _VALID_CANCEL_REASONS = frozenset(
@@ -838,7 +845,10 @@ class AgentProtocol1WorkBridge:
         outgoing_attachment_loader: Optional[
             Callable[[UserNotificationAttachment, Optional[str]], tuple[bytes, str, str, str]]
         ] = None,
+        owns_outbox_drainer: bool = True,
         drain_poll_interval: float = 0.25,
+        drain_quiescence_seconds: float = DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS,
+        drain_retry_backoff_seconds: Sequence[float] = OUTBOX_BACKOFF_SECONDS,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -857,15 +867,25 @@ class AgentProtocol1WorkBridge:
             aid for aid in dict.fromkeys(gone_agent_ids) if aid and aid != agent_id
         )
         self._started_gone_drains: set[str] = set()
+        self._active_gone_drains: set[str] = set()
+        self._completed_gone_drains: set[str] = set()
         self._active_drain_ctx: Optional[dict[str, Any]] = None
         self._partition_count_provider = partition_count_provider
         self._run_on_agent_loop = run_on_agent_loop
         self._host_accepting_work = host_accepting_work
         self._blob_store = blob_store
         self._outgoing_attachment_loader = outgoing_attachment_loader
+        self._owns_outbox_drainer = bool(owns_outbox_drainer)
         self._drain_poll_interval = max(0.01, float(drain_poll_interval))
+        self._drain_quiescence_seconds = max(0.0, float(drain_quiescence_seconds))
+        self._drain_retry_backoff = tuple(drain_retry_backoff_seconds) or (1.0,)
         self._clock = clock
         self._logger = logger
+
+    def active_gone_agent_drains(self) -> frozenset[str]:
+        """Prior lead IDs whose gone-agent consumer drains are still pending or in progress (F16)."""
+
+        return frozenset((set(self._gone_agent_ids) | self._active_gone_drains) - self._completed_gone_drains)
 
     def _partition_count_for(self, host: Any) -> int:
         if self._partition_count_provider is not None:
@@ -1428,6 +1448,27 @@ class AgentProtocol1WorkBridge:
             },
         )
 
+    def _replay_ledger_for_target(
+        self,
+        *,
+        target_agent_id: str,
+        taken_over: bool,
+    ) -> Protocol1ReplayLedger:
+        """Select the replay ledger scope for own vs taken-over consumers (F8 / FA-2 / DI-3).
+
+        Team leads use the durable role scope ``lead:<team>`` so replacement chains share one
+        ledger automatically. When a caller explicitly supplied a per-agent scope
+        ``agent:<team>:<agent_id>``, taken-over drains bind to ``agent:<team>:<target_agent_id>``
+        so redeliveries from the dead agent still hit its prior replay entries.
+        """
+
+        if taken_over and self._replay_ledger.receiver_scope == f"agent:{self.team_id}:{self.agent_id}":
+            return Protocol1ReplayLedger(
+                self._replay_ledger.settings,
+                receiver_scope=f"agent:{self.team_id}:{target_agent_id}",
+            )
+        return self._replay_ledger
+
     def _build_pair(
         self,
         *,
@@ -1439,6 +1480,7 @@ class AgentProtocol1WorkBridge:
         runtime_id: str,
         partition_count: int,
         taken_over: bool,
+        refresh_trust_fn: Optional[Callable[[], Any]] = None,
     ) -> tuple[Protocol1DurableReceiver, Protocol1DurableReceiver]:
         transport = contract_transport()
         control_qc, inbox_qc = _split_agent_consumers(
@@ -1446,6 +1488,10 @@ class AgentProtocol1WorkBridge:
         )
         receiver = Receiver(installation, self.team_id, "agent", target_agent_id, runtime_id)
         taken_over_from = target_agent_id if taken_over else None
+        pair_replay_ledger = self._replay_ledger_for_target(
+            target_agent_id=target_agent_id,
+            taken_over=taken_over,
+        )
 
         async def _control_handler(delivery: DurableDelivery) -> ReplayStatus:
             return await self.handle_control_delivery(
@@ -1479,10 +1525,11 @@ class AgentProtocol1WorkBridge:
             live=live,
             receiver=receiver,
             handler=_control_handler,
-            replay_ledger=self._replay_ledger,
+            replay_ledger=pair_replay_ledger,
             dead_letter_setter=dead_letter_setter,
             outbox=self._outbox,
             signer_agent_id=self.agent_id,
+            refresh_trust_fn=refresh_trust_fn,
             logger=self._logger,
         )
         inbox_rx = Protocol1DurableReceiver(
@@ -1491,11 +1538,12 @@ class AgentProtocol1WorkBridge:
             live=live,
             receiver=receiver,
             handler=_inbox_handler,
-            replay_ledger=self._replay_ledger,
+            replay_ledger=pair_replay_ledger,
             dead_letter_setter=dead_letter_setter,
             outbox=self._outbox,
             signer_agent_id=self.agent_id,
             is_draining=self._is_host_draining,
+            refresh_trust_fn=refresh_trust_fn,
             logger=self._logger,
         )
         return control_rx, inbox_rx
@@ -1509,6 +1557,7 @@ class AgentProtocol1WorkBridge:
         installation: str,
         runtime_id: str,
         partition_count: int = DEFAULT_PARTITION_COUNT,
+        refresh_trust_fn: Optional[Callable[[], Any]] = None,
     ) -> tuple[Protocol1DurableReceiver, Protocol1DurableReceiver]:
         """Build ``(control_receiver, inbox_receiver)`` for this agent (decision 54)."""
 
@@ -1521,6 +1570,7 @@ class AgentProtocol1WorkBridge:
             runtime_id=runtime_id,
             partition_count=partition_count,
             taken_over=False,
+            refresh_trust_fn=refresh_trust_fn,
         )
 
     async def drain_gone_agent_consumers(
@@ -1535,13 +1585,18 @@ class AgentProtocol1WorkBridge:
         stop: Optional[asyncio.Event] = None,
         partition_count: int = DEFAULT_PARTITION_COUNT,
         poll_interval: Optional[float] = None,
+        quiescence_seconds: Optional[float] = None,
+        refresh_trust_fn: Optional[Callable[[], Any]] = None,
     ) -> None:
-        """Run a gone lead's ``control~<old>`` and ``agent~<old>`` as ordinary receivers until empty (decision 92, C30)."""
+        """Run a gone lead's ``control~<old>`` and ``agent~<old>`` as ordinary receivers until empty past quiescence (decision 92, C30, F16)."""
 
         if not old_agent_id or old_agent_id == self.agent_id:
             return
         drain_stop = stop if stop is not None else asyncio.Event()
         interval = self._drain_poll_interval if poll_interval is None else max(0.01, float(poll_interval))
+        quiescence = (
+            self._drain_quiescence_seconds if quiescence_seconds is None else max(0.0, float(quiescence_seconds))
+        )
         control_rx, inbox_rx = self._build_pair(
             target_agent_id=old_agent_id,
             js=js,
@@ -1551,10 +1606,11 @@ class AgentProtocol1WorkBridge:
             runtime_id=runtime_id,
             partition_count=partition_count,
             taken_over=True,
+            refresh_trust_fn=refresh_trust_fn,
         )
         await asyncio.gather(
-            control_rx.run_until_empty(drain_stop, poll_interval=interval),
-            inbox_rx.run_until_empty(drain_stop, poll_interval=interval),
+            control_rx.run_until_empty(drain_stop, poll_interval=interval, quiescence_seconds=quiescence),
+            inbox_rx.run_until_empty(drain_stop, poll_interval=interval, quiescence_seconds=quiescence),
         )
         self._logger.info(
             "Finished draining taken-over gone-agent protocol 1 consumers. "
@@ -1575,32 +1631,51 @@ class AgentProtocol1WorkBridge:
         runtime_id: str,
         stop: asyncio.Event,
         partition_count: int,
+        refresh_trust_fn: Optional[Callable[[], Any]] = None,
     ) -> None:
-        """Run one gone-agent drain, logging unexpected failures and allowing retry (C47)."""
+        """Run one gone-agent drain with bounded backoff retry until drained/gone or ``stop`` (C47, F16)."""
 
+        self._active_gone_drains.add(old_agent_id)
+        attempt = 0
         try:
-            await self.drain_gone_agent_consumers(
-                old_agent_id,
-                js=js,
-                live=live,
-                dead_letter_setter=dead_letter_setter,
-                installation=installation,
-                runtime_id=runtime_id,
-                stop=stop,
-                partition_count=partition_count,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 - log drain failure immediately and permit retry (C47)
-            self._started_gone_drains.discard(old_agent_id)
-            self._logger.warning(
-                "Taken-over gone-agent protocol 1 drain failed; discarded from active drains so a later trigger may retry. "
-                "event=agent_gone_lead_drain_failed team_id=%s old_agent_id=%s new_agent_id=%s",
-                self.team_id,
-                old_agent_id,
-                self.agent_id,
-                exc_info=True,
-            )
+            while not stop.is_set():
+                try:
+                    await self.drain_gone_agent_consumers(
+                        old_agent_id,
+                        js=js,
+                        live=live,
+                        dead_letter_setter=dead_letter_setter,
+                        installation=installation,
+                        runtime_id=runtime_id,
+                        stop=stop,
+                        partition_count=partition_count,
+                        refresh_trust_fn=refresh_trust_fn,
+                    )
+                    if not stop.is_set():
+                        self._completed_gone_drains.add(old_agent_id)
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - retry transient drain failures with bounded backoff (F16)
+                    delay = self._drain_retry_backoff[min(attempt, len(self._drain_retry_backoff) - 1)]
+                    attempt += 1
+                    self._logger.warning(
+                        "Taken-over gone-agent protocol 1 drain failed; retrying after backoff. "
+                        "event=agent_gone_lead_drain_failed team_id=%s old_agent_id=%s new_agent_id=%s "
+                        "attempt=%d retry_in_seconds=%.1f",
+                        self.team_id,
+                        old_agent_id,
+                        self.agent_id,
+                        attempt,
+                        delay,
+                        exc_info=True,
+                    )
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(stop.wait(), timeout=delay)
+        finally:
+            self._active_gone_drains.discard(old_agent_id)
+            if old_agent_id not in self._completed_gone_drains:
+                self._started_gone_drains.discard(old_agent_id)
 
     def _spawn_gone_agent_drains(
         self,
@@ -1613,6 +1688,7 @@ class AgentProtocol1WorkBridge:
         partition_count: int,
         stop: asyncio.Event,
         agent_ids: Optional[Sequence[str]] = None,
+        refresh_trust_fn: Optional[Callable[[], Any]] = None,
     ) -> list[asyncio.Task[None]]:
         targets = self._gone_agent_ids if agent_ids is None else agent_ids
         tasks: list[asyncio.Task[None]] = []
@@ -1631,6 +1707,7 @@ class AgentProtocol1WorkBridge:
                         runtime_id=runtime_id,
                         stop=stop,
                         partition_count=partition_count,
+                        refresh_trust_fn=refresh_trust_fn,
                     ),
                     name=f"agent_p1_gone_drain_{self.team_id}_{old_agent_id}",
                 )
@@ -1673,6 +1750,7 @@ class AgentProtocol1WorkBridge:
                 partition_count=live_ctx["partition_count"],
                 stop=live_ctx["stop"],
                 agent_ids=pending,
+                refresh_trust_fn=live_ctx.get("refresh_trust_fn"),
             )
             live_ctx["gone_tasks"].extend(spawned)
 
@@ -1703,6 +1781,8 @@ class AgentProtocol1WorkBridge:
         partition_count = self._partition_count_for(host)
         installation = host.identity.installation
         runtime_id = host.identity.runtime
+        refresh_trust = getattr(host, "refresh_trust", None)
+        refresh_trust_fn = refresh_trust if callable(refresh_trust) else None
 
         previous_loop_runner = self._run_on_agent_loop
         previous_host_accepting = self._host_accepting_work
@@ -1711,10 +1791,12 @@ class AgentProtocol1WorkBridge:
         if host_accepting_work is not None:
             self._host_accepting_work = host_accepting_work
 
-        drain_task = asyncio.create_task(
-            self._outbox.run_drainer(stop),
-            name=f"agent_p1_outbox_drain_{self.team_id}_{self.agent_id}",
-        )
+        drain_task: Optional[asyncio.Task[None]] = None
+        if self._owns_outbox_drainer:
+            drain_task = asyncio.create_task(
+                self._outbox.run_drainer(stop),
+                name=f"agent_p1_outbox_drain_{self.team_id}_{self.agent_id}",
+            )
         control_rx, inbox_rx = self.build_receivers(
             js=js,
             live=host.live,
@@ -1722,6 +1804,7 @@ class AgentProtocol1WorkBridge:
             installation=installation,
             runtime_id=runtime_id,
             partition_count=partition_count,
+            refresh_trust_fn=refresh_trust_fn,
         )
         started_control = False
         started_inbox = False
@@ -1744,6 +1827,7 @@ class AgentProtocol1WorkBridge:
                     "partition_count": partition_count,
                     "stop": stop,
                     "gone_tasks": gone_tasks,
+                    "refresh_trust_fn": refresh_trust_fn,
                 }
                 gone_tasks.extend(
                     self._spawn_gone_agent_drains(
@@ -1754,6 +1838,7 @@ class AgentProtocol1WorkBridge:
                         runtime_id=runtime_id,
                         partition_count=partition_count,
                         stop=stop,
+                        refresh_trust_fn=refresh_trust_fn,
                     )
                 )
                 await stop.wait()
@@ -1767,10 +1852,159 @@ class AgentProtocol1WorkBridge:
                 await inbox_rx.stop()
             if started_control:
                 await control_rx.stop()
-            drain_task.cancel()
-            await asyncio.gather(drain_task, return_exceptions=True)
+            if drain_task is not None:
+                # Wait briefly for in-flight publishes to finish cleanly instead of aborting them (F7).
+                await self._outbox.wait_in_flight(timeout=5.0)
+                drain_task.cancel()
+                await asyncio.gather(drain_task, return_exceptions=True)
             self._run_on_agent_loop = previous_loop_runner
             self._host_accepting_work = previous_host_accepting
+
+
+async def handle_agent_outbox_expired(
+    entry: DurableOutboxEntry,
+    *,
+    team_id: str,
+    outbox_provider: Callable[[], Optional[Protocol1DurableOutbox]],
+    agent_lookup: Callable[[Optional[str]], Any],
+    logger: logging.Logger = _LOGGER,
+) -> None:
+    """Record failed delivery on task state, close unsent waiting questions, and enqueue ``person.notify`` (F14)."""
+
+    logger.error(
+        "Agent protocol 1 durable outbox entry expired unsent. "
+        "event=agent_protocol1_outbox_expired team_id=%s kind=%s message_id=%s task_id=%s reason=%s",
+        team_id,
+        entry.kind,
+        entry.message_id,
+        entry.task_id or "-",
+        entry.last_error or "expired",
+    )
+    if entry.kind not in {"task.result", "task.question"}:
+        return
+
+    try:
+        parsed_frame = json.loads(entry.primary_frame_text)
+    except Exception:  # noqa: BLE001 - malformed saved frame cannot be parsed further
+        return
+    if not isinstance(parsed_frame, Mapping):
+        return
+    body = parsed_frame.get("body")
+    if not isinstance(body, Mapping):
+        return
+    task_id = str(entry.task_id or body.get("task_id") or "").strip()
+    question_id = str(body.get("question_id") or entry.correlation.get("question_id") or "").strip()
+    source_agent_id = str(entry.correlation.get("agent_id") or "").strip() or None
+    reply_edge = str(entry.correlation.get("reply_edge") or "").strip()
+    if not reply_edge and entry.primary_subject.startswith(f"ua.v1.{team_id}."):
+        parts = entry.primary_subject.split(".")
+        if len(parts) >= 7 and parts[4] == "work" and parts[5] == "edge":
+            reply_edge = parts[6]
+
+    owner_agent = agent_lookup(source_agent_id)
+    task_manager = getattr(owner_agent, "task_manager", None) if owner_agent is not None else None
+    if task_manager is not None and task_id:
+        try:
+            note = (
+                f"Protocol 1 {entry.kind} (message_id={entry.message_id}) expired before reaching the gateway."
+            )
+            if entry.kind == "task.question" and question_id:
+                pending_q = task_manager.get_latest_pending_task_query(task_id)
+                if pending_q is not None and pending_q.task_query_id == question_id:
+                    task_manager.add_task_query(
+                        task_id,
+                        TaskQuery(
+                            task_query_id=question_id,
+                            parent_task_id=task_id,
+                            query_type=MessageMetaType.RESPONSE,
+                            message="This question could not be delivered before it expired.",
+                        ),
+                    )
+            if task_manager.get_task_info(task_id) is not None:
+                task_manager.log_agent_note(
+                    task_id,
+                    note,
+                    details={
+                        "event": "agent_protocol1_outbox_expired",
+                        "kind": entry.kind,
+                        "message_id": entry.message_id,
+                    },
+                )
+        except Exception:  # noqa: BLE001 - best-effort local task state update
+            logger.debug(
+                "Could not update local task state for expired protocol 1 outbox entry. "
+                "event=agent_protocol1_outbox_expired_task_update_failed task_id=%s message_id=%s",
+                task_id,
+                entry.message_id,
+                exc_info=True,
+            )
+
+    recipient = body.get("recipient")
+    raw_dref = body.get("delivery_ref")
+    if not (isinstance(raw_dref, str) and raw_dref.strip()) and isinstance(recipient, Mapping):
+        raw_dref = recipient.get("delivery_ref")
+    delivery_ref = str(raw_dref or "").strip()
+    conversation_id = str(body.get("conversation_id") or "").strip() or None
+    authority = parsed_frame.get("authority")
+    outbox = outbox_provider()
+    if (
+        outbox is None
+        or getattr(outbox, "_identity_provider", None) is None
+        or not delivery_ref
+        or not reply_edge
+    ):
+        return
+    try:
+        identity = outbox._require_identity()
+        notice_id = f"outbox_expired:{entry.message_id}"
+        text = (
+            "The final answer for your task could not be delivered before it expired."
+            if entry.kind == "task.result"
+            else "A question for your task could not be delivered before it expired."
+        )
+        notify_body = build_person_notify_body(
+            notification=UserNotification(
+                notification_id=notice_id,
+                title="Delivery expired",
+                text=text,
+                source_task_id=task_id or None,
+                reason_code="task_failed",
+            ),
+            delivery_ref=delivery_ref,
+            for_administrators=False,
+            conversation_id=conversation_id,
+        )
+        signer_agent = source_agent_id or (str(getattr(owner_agent, "id", "")) if owner_agent is not None else None)
+        outbox.enqueue(
+            kind="person.notify",
+            team=team_id,
+            body=notify_body,
+            audience={
+                "installation": identity.installation,
+                "team": team_id,
+                "target": "edge",
+                "id": reply_edge,
+            },
+            agent=signer_agent or None,
+            authority=authority if isinstance(authority, Mapping) else None,
+            correlation={
+                "notice_id": notice_id,
+                "task_id": task_id or None,
+                "agent_id": signer_agent or None,
+                "reply_edge": reply_edge,
+                "expired_message_id": entry.message_id,
+            },
+            deduplicate_unsent=True,
+        )
+    except Exception:  # noqa: BLE001 - log and avoid breaking expiry reporting when identity is absent
+        logger.warning(
+            "Could not enqueue person.notify for expired protocol 1 outbox entry. "
+            "event=agent_protocol1_outbox_expired_notify_failed team_id=%s message_id=%s kind=%s",
+            team_id,
+            entry.message_id,
+            entry.kind,
+            exc_info=True,
+        )
 
 
 def create_agent_protocol1_work_bridge(
@@ -1797,26 +2031,46 @@ def create_agent_protocol1_work_bridge(
     outgoing_attachment_loader: Optional[
         Callable[[UserNotificationAttachment, Optional[str]], tuple[bytes, str, str, str]]
     ] = None,
+    outbox: Optional[Protocol1DurableOutbox] = None,
+    on_expired: Optional[ExpiredCallback] = None,
+    owns_outbox_drainer: bool = True,
     drain_poll_interval: float = 0.25,
+    drain_quiescence_seconds: float = DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS,
+    drain_retry_backoff_seconds: Sequence[float] = OUTBOX_BACKOFF_SECONDS,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
 ) -> AgentProtocol1WorkBridge:
     """Convenience constructor wiring a ``Protocol1DurableOutbox`` into ``AgentProtocol1WorkBridge``."""
 
-    outbox = Protocol1DurableOutbox(
-        outbox_repository,
-        js,
-        owner_scope=owner_scope,
-        identity_provider=identity_provider,
-        clock=clock,
-        partitions=partitions,
-        run_on_js_loop=run_on_js_loop,
-        logger=logger,
-    )
+    resolved_outbox = outbox
+    if resolved_outbox is None:
+        outbox_holder: list[Protocol1DurableOutbox] = []
+
+        async def _default_on_expired(entry: DurableOutboxEntry) -> None:
+            await handle_agent_outbox_expired(
+                entry,
+                team_id=team_id,
+                outbox_provider=lambda: outbox_holder[0] if outbox_holder else None,
+                agent_lookup=lambda _aid: None,
+                logger=logger,
+            )
+
+        resolved_outbox = Protocol1DurableOutbox(
+            outbox_repository,
+            js,
+            owner_scope=owner_scope,
+            identity_provider=identity_provider,
+            on_expired=on_expired if on_expired is not None else _default_on_expired,
+            clock=clock,
+            partitions=partitions,
+            run_on_js_loop=run_on_js_loop,
+            logger=logger,
+        )
+        outbox_holder.append(resolved_outbox)
     return AgentProtocol1WorkBridge(
         team_id=team_id,
         agent_id=agent_id,
-        outbox=outbox,
+        outbox=resolved_outbox,
         replay_ledger=replay_ledger,
         identity_provider=identity_provider,
         on_task_request=on_task_request,
@@ -1831,7 +2085,10 @@ def create_agent_protocol1_work_bridge(
         host_accepting_work=host_accepting_work,
         blob_store=blob_store,
         outgoing_attachment_loader=outgoing_attachment_loader,
+        owns_outbox_drainer=owns_outbox_drainer,
         drain_poll_interval=drain_poll_interval,
+        drain_quiescence_seconds=drain_quiescence_seconds,
+        drain_retry_backoff_seconds=drain_retry_backoff_seconds,
         clock=clock,
         logger=logger,
     )
@@ -2090,8 +2347,12 @@ def build_agent_protocol1_work_bridge(
     agent_id = str(agent.id)
     storage_settings = agent.task_manager.storage_settings
     access_repo = AccessRepository(storage_settings)
-    scope = f"agent:{team_id}:{agent_id}"
-    replay_ledger = Protocol1ReplayLedger(storage_settings, receiver_scope=scope)
+    # F8 (FA-2 / DI-3): Team leads use the durable role scope lead:<team> so replacement leads
+    # share one replay ledger across arbitrary restarts and gone-lead drains.
+    replay_scope = f"lead:{team_id}" if bool(getattr(agent, "is_team_lead", False)) else f"agent:{team_id}:{agent_id}"
+    replay_ledger = Protocol1ReplayLedger(storage_settings, receiver_scope=replay_scope)
+    runtime_name = str(getattr(getattr(host, "profile", None), "runtime", "") or "").strip() or agent_id
+    outbox_scope = f"host:{team_id}:{runtime_name}"
 
     def _load_outgoing_attachment(
         item: UserNotificationAttachment,
@@ -2138,6 +2399,11 @@ def build_agent_protocol1_work_bridge(
         assert isinstance(task_request, Task)
         msg_meta = envelope.msg_meta or MessageMeta()
         source_queue = f"protocol1:{decoded.reply_edge or 'inbox'}"
+        admit_ledger = (
+            replay_ledger
+            if replay_admission.receiver_scope == replay_ledger.receiver_scope
+            else Protocol1ReplayLedger(storage_settings, receiver_scope=replay_admission.receiver_scope)
+        )
         status = await agent._handle_task_request(
             task_request=task_request,
             msg_header=envelope.msg_header,
@@ -2146,7 +2412,7 @@ def build_agent_protocol1_work_bridge(
             source_queue_name=source_queue,
             message_stored_at=decoded.stored_at,
             replay_admission=replay_admission,
-            replay_ledger=replay_ledger,
+            replay_ledger=admit_ledger,
         )
         refresh = getattr(agent, "_refresh_self_agent_state", None)
         if callable(refresh):
@@ -2290,13 +2556,45 @@ def build_agent_protocol1_work_bridge(
     if resolved_blob_store is None:
         resolved_blob_store = agent_blob_store(agent)
 
-    return create_agent_protocol1_work_bridge(
+    agent_logger = getattr(agent, "_logger", _LOGGER)
+    outbox_holder: list[Protocol1DurableOutbox] = []
+
+    def _lookup_live_agent(target_id: Optional[str]) -> Any:
+        hosted_map = getattr(host, "agents", None)
+        if isinstance(hosted_map, Mapping):
+            if target_id and target_id in hosted_map:
+                return getattr(hosted_map[target_id], "agent", None)
+            for item in hosted_map.values():
+                candidate = getattr(item, "agent", None)
+                if getattr(candidate, "is_team_lead", False):
+                    return candidate
+        return agent
+
+    async def _on_expired(entry: DurableOutboxEntry) -> None:
+        await handle_agent_outbox_expired(
+            entry,
+            team_id=team_id,
+            outbox_provider=lambda: outbox_holder[0] if outbox_holder else None,
+            agent_lookup=_lookup_live_agent,
+            logger=agent_logger,
+        )
+
+    shared_host_outbox: Optional[Protocol1DurableOutbox] = None
+    owns_drainer = True
+    ensure_work_outbox = getattr(host, "ensure_work_outbox", None)
+    if callable(ensure_work_outbox):
+        shared_host_outbox = ensure_work_outbox(storage_settings, on_expired=_on_expired)
+        owns_drainer = False
+        if shared_host_outbox is not None:
+            outbox_holder.append(shared_host_outbox)
+
+    bridge = create_agent_protocol1_work_bridge(
         team_id=team_id,
         agent_id=agent_id,
         outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
         replay_ledger=replay_ledger,
         js=_js_provider,
-        owner_scope=scope,
+        owner_scope=outbox_scope,
         identity_provider=_identity_provider,
         on_task_request=_admit_request,
         on_task_answer=_admit_answer,
@@ -2307,14 +2605,21 @@ def build_agent_protocol1_work_bridge(
         run_on_js_loop=host_loop_runner(host),
         blob_store=resolved_blob_store,
         outgoing_attachment_loader=_load_outgoing_attachment,
-        logger=getattr(agent, "_logger", _LOGGER),
+        outbox=shared_host_outbox,
+        on_expired=_on_expired,
+        owns_outbox_drainer=owns_drainer,
+        logger=agent_logger,
     )
+    if not outbox_holder:
+        outbox_holder.append(bridge._outbox)
+    return bridge
 
 
 __all__ = [
     "AgentLoopRunner",
     "AgentProtocol1WorkBridge",
     "ControlDeliveryHandler",
+    "DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS",
     "DecodedProtocol1TaskAnswer",
     "DecodedProtocol1TaskRequest",
     "PROTOCOL1_NOTIFY_REASON_CODES",
@@ -2330,5 +2635,6 @@ __all__ = [
     "decode_task_request_envelope",
     "default_reply_edge_for_team",
     "dispatch_gateway_protocol1_outbound",
+    "handle_agent_outbox_expired",
     "send_agent_outbound",
 ]

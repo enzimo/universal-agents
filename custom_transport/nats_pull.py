@@ -188,6 +188,25 @@ async def ensure_pull_consumer(
     await jetstream.add_consumer(stream_name, config=config)
 
 
+async def consumer_drain_state(
+    jetstream: Any,
+    *,
+    stream_name: str,
+    durable_name: str,
+) -> str:
+    """Inspect ``durable_name`` on ``stream_name``: ``'missing'``, ``'empty'``, or ``'busy'``."""
+
+    from nats.js.errors import NotFoundError
+
+    try:
+        info = await jetstream.consumer_info(stream_name, durable_name)
+    except NotFoundError:
+        return "missing"
+    pending = int(getattr(info, "num_pending", 0) or 0)
+    ack_pending = int(getattr(info, "num_ack_pending", 0) or 0)
+    return "empty" if (pending == 0 and ack_pending == 0) else "busy"
+
+
 async def consumer_is_empty(
     jetstream: Any,
     *,
@@ -199,15 +218,7 @@ async def consumer_is_empty(
     Returns ``True`` when the consumer no longer exists (``NotFoundError``).
     """
 
-    from nats.js.errors import NotFoundError
-
-    try:
-        info = await jetstream.consumer_info(stream_name, durable_name)
-    except NotFoundError:
-        return True
-    pending = int(getattr(info, "num_pending", 0) or 0)
-    ack_pending = int(getattr(info, "num_ack_pending", 0) or 0)
-    return pending == 0 and ack_pending == 0
+    return await consumer_drain_state(jetstream, stream_name=stream_name, durable_name=durable_name) != "busy"
 
 
 class PullRunner:
@@ -265,13 +276,11 @@ class PullRunner:
     def durable_name(self) -> str:
         return str(self._config.durable_name)
 
-    async def is_empty(self) -> bool:
-        """Whether this runner is idle and its JetStream consumer has zero pending/ack-pending messages."""
-
+    async def _drain_state(self) -> str:
         if self._handling:
-            return False
+            return "busy"
         try:
-            return await consumer_is_empty(
+            return await consumer_drain_state(
                 self._js,
                 stream_name=self._stream_name,
                 durable_name=self.durable_name,
@@ -285,7 +294,12 @@ class PullRunner:
                 self.durable_name,
                 exc_info=True,
             )
-            return False
+            return "busy"
+
+    async def is_empty(self) -> bool:
+        """Whether this runner is idle and its JetStream consumer has zero pending/ack-pending messages."""
+
+        return await self._drain_state() != "busy"
 
     async def run_until_empty(
         self,
@@ -293,12 +307,14 @@ class PullRunner:
         *,
         poll_interval: float = NOT_READY_POLL_SECONDS,
         extra_busy: Optional[Callable[[], bool]] = None,
+        quiescence_seconds: float = 0.0,
     ) -> None:
-        """Run as an ordinary pull receiver until the consumer has nothing pending or unacked (C30).
+        """Run as an ordinary pull receiver until the consumer has nothing pending or unacked (C30, F16).
 
         Respects ``ready`` (capacity gate) and keeps running across retries, delayed ``nak``s,
-        and late arrivals until ``consumer_info`` reports ``num_pending == 0`` and
-        ``num_ack_pending == 0`` (or ``NotFoundError`` / ``stop``).
+        and late arrivals until either the consumer no longer exists (``NotFoundError``),
+        ``stop`` is set, or ``consumer_info`` reports ``num_pending == 0`` and
+        ``num_ack_pending == 0`` continuously for at least ``quiescence_seconds``.
         """
 
         from nats.js.errors import NotFoundError
@@ -309,6 +325,8 @@ class PullRunner:
             return
 
         interval = max(0.01, float(poll_interval))
+        grace = max(0.0, float(quiescence_seconds))
+        empty_since: Optional[float] = None
         try:
             while not stop.is_set() and not self._is_closing():
                 try:
@@ -321,8 +339,20 @@ class PullRunner:
                 if self._task is None or self._task.done():
                     break
                 if extra_busy is not None and extra_busy():
+                    empty_since = None
                     continue
-                if await self.is_empty():
+                state = await self._drain_state()
+                if state == "missing":
+                    break
+                if state != "empty":
+                    empty_since = None
+                    continue
+                if grace <= 0.0:
+                    break
+                now_m = time.monotonic()
+                if empty_since is None:
+                    empty_since = now_m
+                elif now_m - empty_since >= grace:
                     break
         finally:
             await self.unsubscribe()

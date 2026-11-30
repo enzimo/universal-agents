@@ -750,3 +750,121 @@ def test_c38_scheduler_request_copy_records_no_mapping_and_refuses_any_agent_rol
             recorded_at_utc=datetime(2026, 11, 29, 4, 0, tzinfo=timezone.utc),
         )
     assert not repo.has_request_task(TEAM, "task_sched_1")
+
+
+def test_f14_f15_f17_team_work_inbox_retries_bind_shares_outbox_and_prunes(tmp_path: Path) -> None:
+    """F14/F15/F17: TeamWorkInbox retries transient bind errors, shares one outbox with Protocol1AdminNoticeSender, and prunes completed outbox/replay rows in maintain()."""
+    from nats.js.errors import NotFoundError
+    from storage.protocol1_replay_ledger import ReplayAdmission
+    from team_services.dead_letters import DEAD_LETTER_NOTICE_REASON, Protocol1AdminNoticeSender
+
+    clock = _FakeClock()
+    trust, _gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    ts_db = str(tmp_path / "team_services_f15.db")
+    ts_storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=ts_db))
+    conversations = ConversationStore(
+        db_path=ts_db,
+        artifacts_dir=tmp_path / "conv_f15",
+        storage_settings=ts_storage,
+    )
+    ts_nc = _FakeDlqNatsConnection()
+    ts_id, ts_live = _make_team_services_live(trust, ts_nc, clock)
+    outbox_repo = Protocol1DurableOutboxRepository(ts_storage)
+    replay_ledger = Protocol1ReplayLedger(ts_storage, receiver_scope=f"team~{TEAM}")
+
+    bind_attempts = {"count": 0}
+
+    class _FlakyBindJs(_BindOnlyFakeJetStream):
+        async def pull_subscribe_bind(self, durable: str, stream: str) -> Any:
+            bind_attempts["count"] += 1
+            if bind_attempts["count"] < 3:
+                raise NotFoundError()
+            return await super().pull_subscribe_bind(durable=durable, stream=stream)
+
+    flaky_js = _FlakyBindJs()
+    ts_nc.jetstream = lambda: flaky_js  # type: ignore[method-assign]
+
+    expired_seen: list[str] = []
+    shared_outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        lambda: flaky_js,
+        owner_scope=f"team_services:{TEAM}",
+        identity_provider=lambda: ts_id,
+        on_expired=lambda entry: expired_seen.append(entry.message_id),
+        clock=clock,
+    )
+    sender = Protocol1AdminNoticeSender(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        outbox_repository=outbox_repo,
+        edges_fn=lambda: ("web",),
+        outbox=shared_outbox,
+        owner_scope=f"team_services:{TEAM}",
+        clock=clock,
+    )
+    inbox = TeamWorkInbox(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        conversations=conversations,
+        outbox_repository=outbox_repo,
+        replay_ledger=replay_ledger,
+        outbox=shared_outbox,
+        owner_scope=f"team_services:{TEAM}",
+        bind_retry_seconds=(0.01, 0.01),
+        clock=clock,
+    )
+    assert inbox.family().upkeep is not None
+
+    async def _scenario() -> None:
+        stop = asyncio.Event()
+        runner = asyncio.create_task(inbox.run(stop))
+        # Wait until flaky bind succeeds on attempt 3.
+        for _ in range(100):
+            if bind_attempts["count"] >= 3:
+                break
+            await asyncio.sleep(0.01)
+        assert bind_attempts["count"] >= 3
+
+        # Shared outbox publishes an admin notice through the exact same outbox instance.
+        assert await sender.send_notice(
+            title="Notice", text="Details", notice_id="p1_dlq:shared_1", reason=DEAD_LETTER_NOTICE_REASON
+        ) is True
+        assert sender._get_outbox() is inbox._outbox
+
+        # Record an expired replay entry and advance clock past outbox retention, then run maintain().
+        replay_ledger.record_standalone(
+            ReplayAdmission(
+                receiver_scope=f"team~{TEAM}",
+                installation=INSTALLATION,
+                runtime="gw-1",
+                membership_epoch=1,
+                message_id="019a0000-0000-7000-8000-00000000f140",
+                kind="delivery.receipt",
+                frame_digest="R" * 43,
+                idempotency_key="delivery.receipt:f14",
+                admitted_at_utc=clock.now,
+                keep_until_utc=clock.now + timedelta(hours=1),
+            )
+        )
+        clock.now = clock.now + timedelta(days=2)
+        await inbox.maintain()
+        assert replay_ledger.lookup(
+            ReplayAdmission(
+                receiver_scope=f"team~{TEAM}",
+                installation=INSTALLATION,
+                runtime="gw-1",
+                membership_epoch=1,
+                message_id="019a0000-0000-7000-8000-00000000f140",
+                kind="delivery.receipt",
+                frame_digest="R" * 43,
+                idempotency_key="delivery.receipt:f14",
+                admitted_at_utc=clock.now,
+                keep_until_utc=clock.now,
+            ).replay_key
+        ) is None
+        assert outbox_repo.count_pending(f"team_services:{TEAM}") == 0
+
+        stop.set()
+        await asyncio.wait_for(runner, timeout=5.0)
+
+    asyncio.run(_scenario())

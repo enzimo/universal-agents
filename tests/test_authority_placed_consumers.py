@@ -122,7 +122,13 @@ async def eventually(check: Callable[[], bool], timeout: float = 5) -> None:
 
 
 async def following(records: StandInRecords, consumers: StandInConsumers, scenario: Any, **options: Any) -> PlacedConsumers:
-    placed = PlacedConsumers(records, consumers, verify=verify, teams=[TEAM], **{"recheck_seconds": 3600, **options})
+    placed = PlacedConsumers(
+        records,
+        consumers,
+        verify=verify,
+        teams=[TEAM],
+        **{"recheck_seconds": 3600, "unplaced_grace_seconds": 0.0, **options},
+    )
     stop = asyncio.Event()
     running = asyncio.create_task(placed.run(stop))
     try:
@@ -278,7 +284,9 @@ def test_a_failed_sweep_is_tried_again_at_the_next_check(caplog) -> None:
     consumers = FailingOnce("ended-1")
 
     async def run() -> None:
-        placed = PlacedConsumers(records, consumers, verify=verify, teams=[TEAM], recheck_seconds=3600)
+        placed = PlacedConsumers(
+            records, consumers, verify=verify, teams=[TEAM], recheck_seconds=3600, unplaced_grace_seconds=0.0
+        )
         stop = asyncio.Event()
         running = asyncio.create_task(placed.run(stop))
         await settle()
@@ -528,3 +536,63 @@ def test_cr1_newer_replacement_revision_after_delete_is_not_treated_as_stale() -
         assert (TEAM, "a1") not in placed._failed
 
     asyncio.run(following(records, consumers, scenario, retry_seconds=0.01, recheck_seconds=3600))  # type: ignore[arg-type]
+
+
+def test_f16_unplaced_consumers_wait_out_grace_window_and_reset_on_late_backlog(caplog) -> None:
+    """F16 / CON-6: unplaced empty consumers stay alive for UNPLACED_GRACE_SECONDS, reset if late work arrives, and delete only after continuous emptiness."""
+    from installation_authority.placements import UNPLACED_GRACE_SECONDS
+
+    assert UNPLACED_GRACE_SECONDS >= 60.0
+    now = {"t": 100.0}
+    records = StandInRecords(lead_old=placement("lead_old"))
+    consumers = StandInConsumers()
+
+    async def scenario(placed: PlacedConsumers) -> None:
+        records.change("lead_old", None)
+        await settle()
+        # First empty check after placement removal keeps consumers inside the grace window.
+        assert "lead_old" in consumers.agents
+        assert (TEAM, "lead_old") in placed._kept
+        assert ("delete", "lead_old") not in consumers.calls
+
+        # Halfway through grace window, still kept.
+        now["t"] += 30.0
+        await placed.recheck()
+        assert "lead_old" in consumers.agents
+
+        # Late gateway outbox retry arrives during grace window -> resets idle_since timer.
+        consumers.backlogs["lead_old"] = AgentBacklog(pending=1, ack_pending=0, stored=1)
+        await placed.recheck()
+        assert (TEAM, "lead_old") not in placed._idle_since
+
+        # Late retry drains empty -> starts a fresh grace window.
+        consumers.backlogs.clear()
+        now["t"] += 5.0
+        await placed.recheck()
+        assert "lead_old" in consumers.agents
+        assert (TEAM, "lead_old") in placed._idle_since
+
+        # 50 seconds later (< 65s) -> still kept!
+        now["t"] += 50.0
+        await placed.recheck()
+        assert "lead_old" in consumers.agents
+
+        # Past continuous 65s grace window -> consumers are deleted cleanly.
+        now["t"] += 20.0
+        await placed.recheck()
+        assert "lead_old" not in consumers.agents
+        assert (TEAM, "lead_old") not in placed._kept
+        assert (TEAM, "lead_old") not in placed._idle_since
+
+    with caplog.at_level("INFO"):
+        asyncio.run(
+            following(
+                records,
+                consumers,
+                scenario,
+                unplaced_grace_seconds=UNPLACED_GRACE_SECONDS,
+                clock=lambda: now["t"],
+            )
+        )
+    assert f"event=agent_consumers_grace_wait team={TEAM} agent=lead_old" in caplog.text
+    assert f"event=agent_consumers_removed team={TEAM} agent=lead_old" in caplog.text

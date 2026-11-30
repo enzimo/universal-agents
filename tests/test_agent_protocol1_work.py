@@ -779,6 +779,7 @@ def test_gone_lead_consumer_drain_order_and_live_signer_decision_92(tmp_path: Pa
         on_task_request=on_task,
         on_control_delivery=on_control,
         person_resolver={PERSON_REF_ALICE: "alice"}.get,
+        drain_quiescence_seconds=0.0,
         clock=clock,
     )
 
@@ -1251,6 +1252,7 @@ def test_c30_gone_lead_drain_retries_failed_message_gates_inbox_and_admits_late_
         gone_agent_ids=(old_lead_id,),
         partition_count_provider=lambda: 8,
         drain_poll_interval=0.02,
+        drain_quiescence_seconds=0.0,
         clock=clock,
     )
     fake_host = SimpleNamespace(
@@ -2531,6 +2533,7 @@ async def test_c42_replacement_lead_drains_gone_lead_protocol1_inbox_after_start
         gone_agent_ids=(),
         partition_count_provider=lambda: 8,
         drain_poll_interval=0.02,
+        drain_quiescence_seconds=0.0,
         clock=clock,
     )
     fake_host = SimpleNamespace(
@@ -2745,6 +2748,7 @@ async def test_c47_spawned_gone_lead_drain_logs_failure_and_allows_retry(
         replay_ledger=SimpleNamespace(),
         identity_provider=lambda: None,
         on_task_request=AsyncMock(),
+        drain_retry_backoff_seconds=(0.01, 0.01),
         logger=logging.getLogger("test.c47"),
     )
     attempts = {"count": 0}
@@ -2772,22 +2776,10 @@ async def test_c47_spawned_gone_lead_drain_logs_failure_and_allows_retry(
     assert "event=agent_gone_lead_drain_failed" in caplog.text
     assert "old_agent_id=lead_old" in caplog.text
     assert "new_agent_id=lead_new" in caplog.text
-    assert "lead_old" not in bridge._started_gone_drains
-
-    # A subsequent trigger retries lead_old cleanly and succeeds.
-    retry_tasks = bridge._spawn_gone_agent_drains(
-        js=SimpleNamespace(),
-        live=SimpleNamespace(),
-        dead_letter_setter=SimpleNamespace(),  # type: ignore[arg-type]
-        installation=INSTALLATION,
-        runtime_id="lead-host-1",
-        partition_count=8,
-        stop=stop,
-        agent_ids=("lead_old",),
-    )
-    assert len(retry_tasks) == 1
-    await asyncio.gather(*retry_tasks)
+    # F16: _run_gone_agent_drain retried automatically with backoff until it succeeded on attempt 2.
     assert attempts["count"] == 2
+    assert "lead_old" in bridge._completed_gone_drains
+    assert "lead_old" not in bridge.active_gone_agent_drains()
     assert "lead_old" in bridge._started_gone_drains
 
 
@@ -3163,3 +3155,380 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         incoming_msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
     assert len(task_manager.get_task_queries("task_owner_root_1")) == before_queries
+
+
+@pytest.mark.asyncio
+async def test_f7_f8_host_outbox_scope_survives_restart_and_lead_replay_scope_dedupes_gone_lead(
+    tmp_path: Path,
+) -> None:
+    """F7 & F8: build_agent_protocol1_work_bridge uses stable host:<team>:<runtime> outbox scope and durable lead:<team> replay scope across lead restarts and gone-lead drains."""
+    from custom_agents.agent_host import AgentProcessHost, lead_host_profile
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+    from custom_messages.wire.partitions import agent_partition
+    from custom_transport.protocol1.durable_outbox import JS_ERR_STREAM_FULL
+    from custom_transport.protocol1.live import LiveHost
+    from nats.js.errors import APIError
+    from runtime_settings.instance_layout import InstanceLayout
+    from tests.test_protocol1_trust_kernel import example_identity
+    from tests.test_turn_action_outbox import _make_agent
+
+    clock = _FakeClock()
+    trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    lead2_id = example_identity("lead-host-1", "test-lead-key-1", 3, sessions={"lead-2": "s-lead-2"})
+    lead2_live = LiveHost(nc=_nc, identity=lead2_id, trust=lead_live.trust, clock=clock)
+
+    db_dir = tmp_path / "f7_f8_rt"
+    agent1 = _make_agent(db_dir)
+    agent1.id = "lead"
+    agent1.team_id = TEAM
+    agent1.is_team_lead = True
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+    from storage.access_repository import AccessRepository
+
+    AccessRepository(agent1.task_manager.storage_settings).record_person(
+        TeamPersonV1(
+            team_id=TEAM,
+            person_id="usr_alice",
+            person_ref=PERSON_REF_ALICE,
+            roles=("member",),
+            standing=PersonStanding.ACTIVE,
+            changed_at_utc=clock.now,
+        )
+    )
+
+    js = _OrderedBindJetStream(batches_by_consumer={"control~lead": [], "agent~lead": []})
+    layout = InstanceLayout(tmp_path / "inst_f7_f8")
+    host1 = AgentProcessHost(
+        layout=layout,
+        profile=lead_host_profile(TEAM, ("TeamArchitect",), 4),
+        team=TEAM,
+    )
+    host1.host = SimpleNamespace(identity=lead_id, live=lead_live, nc=SimpleNamespace(jetstream=lambda: js))  # type: ignore[assignment]
+
+    bridge1 = build_agent_protocol1_work_bridge(
+        agent1,
+        host1,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: None,
+    )
+    # F7: stable host outbox scope; F8: durable lead:<team> replay scope.
+    assert bridge1._outbox.owner_scope == f"host:{TEAM}:lead"
+    assert bridge1._owns_outbox_drainer is False
+    assert bridge1._replay_ledger.receiver_scope == f"lead:{TEAM}"
+
+    # Simulate lead-1 sending a task.result while JetStream rejects with stream_full (10077).
+    orig_pub = js.publish
+    fail_pub = {"fail": True}
+
+    async def _flaky_publish(subject: str, payload: bytes, headers: Optional[dict[str, str]] = None, timeout: float = 5.0) -> None:
+        if fail_pub["fail"]:
+            raise APIError(code=500, err_code=JS_ERR_STREAM_FULL, description="stream full")
+        await orig_pub(subject, payload, headers=headers, timeout=timeout)
+
+    js.publish = _flaky_publish  # type: ignore[method-assign]
+    result_task = Task(
+        task_id="task_f7_1",
+        task_type=MessageMetaType.RESPONSE,
+        problem_statement="",
+        task_state=[(ProgressState.COMPLETED, clock.now.isoformat())],
+        answer=TaskAnswer(answer="Saved before restart"),
+    )
+    send_res = await bridge1.send_task_result(
+        task=result_task,
+        reply_edge="web",
+        delivery_ref="dr_f7_alice_0123456789abcdef",
+        conversation_id="conv_f7",
+    )
+    assert send_res.published is False
+
+    # Lead-1 also admits a task.answer under lead:<team> replay ledger, then "crashes" before JetStream ACK.
+    ans_body = {"question_id": "q_f8_1", "task_id": "task_f8_1", "text": "Yes, proceed"}
+    ans_authority = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ALICE,
+        root_task_id="task_f8_1",
+        request_id="req_f8_1",
+        issued=clock.now,
+    )
+    ans_signed = sign_durable_frame(
+        identity=gw_id,
+        kind="task.answer",
+        team=TEAM,
+        body=ans_body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        authority=ans_authority,
+        issued_at=clock.now,
+    )
+    part = agent_partition(TEAM, "lead", 8)
+    ans_msg1 = _FakeJetStreamMsg(
+        subject=arrival_subject(ans_signed.subject, count=8),
+        data=ans_signed.frame_bytes,
+        headers=ans_signed.headers,
+        stream=f"UA1_PART_{TEAM}~{part}",
+        seq=1,
+        timestamp=clock.now,
+    )
+    _, inbox_rx1 = bridge1.build_receivers(
+        js=js,
+        live=lead_live,
+        dead_letter_setter=DeadLetterSetter(lead_live),
+        installation=INSTALLATION,
+        runtime_id=lead_id.runtime,
+        partition_count=8,
+    )
+    await inbox_rx1._handle_message(ans_msg1)
+    assert len(agent1.deferred_inbox.messages) == 1
+
+    # Lead-2 restarts with a NEW agent_id ("lead-2") on the SAME stable host runtime ("lead") and database!
+    agent2 = _make_agent(db_dir)
+    agent2.id = "lead-2"
+    agent2.team_id = TEAM
+    agent2.is_team_lead = True
+    host2 = AgentProcessHost(
+        layout=layout,
+        profile=lead_host_profile(TEAM, ("TeamArchitect",), 4),
+        team=TEAM,
+    )
+    host2.host = SimpleNamespace(identity=lead2_id, live=lead2_live, nc=SimpleNamespace(jetstream=lambda: js))  # type: ignore[assignment]
+    bridge2 = build_agent_protocol1_work_bridge(
+        agent2,
+        host2,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: None,
+        gone_agent_ids=("lead",),
+    )
+    assert bridge2._outbox.owner_scope == f"host:{TEAM}:lead"
+    assert bridge2._replay_ledger.receiver_scope == f"lead:{TEAM}"
+
+    # F7: NATS recovers -> lead-2's outbox drains lead-1's unsent frame!
+    fail_pub["fail"] = False
+    bridge2._outbox._clock = lambda: datetime.now(timezone.utc) + timedelta(seconds=5)
+    assert await bridge2._outbox.drain_once() == 1
+    assert any(p[2].get(HEADER_KIND) == "task.result" for p in js.published)
+
+    # F8: Lead-2 drains agent~lead with the unacked duplicate task.answer -> fast-path DUPLICATE, NOT re-admitted!
+    before_deferred = len(agent2.deferred_inbox.messages)
+    ans_msg2 = _FakeJetStreamMsg(
+        subject=arrival_subject(ans_signed.subject, count=8),
+        data=ans_signed.frame_bytes,
+        headers=ans_signed.headers,
+        stream=f"UA1_PART_{TEAM}~{part}",
+        seq=1,
+        timestamp=clock.now,
+    )
+    js.enqueue("agent~lead", ans_msg2)
+    await bridge2.drain_gone_agent_consumers(
+        "lead",
+        js=js,
+        live=lead2_live,
+        dead_letter_setter=DeadLetterSetter(lead2_live),
+        installation=INSTALLATION,
+        runtime_id=lead2_id.runtime,
+        partition_count=8,
+        poll_interval=0.01,
+        quiescence_seconds=0.0,
+    )
+    assert ans_msg2.is_acked
+    assert len(agent2.deferred_inbox.messages) == before_deferred
+
+
+@pytest.mark.asyncio
+async def test_f14_agent_outbox_on_expired_closes_waiting_question_and_enqueues_person_notify(
+    tmp_path: Path,
+) -> None:
+    """F14 / GEN-2: expiring an unsent task.question closes the waiting TaskQuery, logs a task note, and enqueues a fresh person.notify without recursing on person.notify expiry."""
+    from unittest.mock import AsyncMock
+    from custom_agents.protocol1_work import handle_agent_outbox_expired
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_transport.protocol1.durable_outbox import JS_ERR_STREAM_FULL
+    from nats.js.errors import APIError
+    from tests.test_turn_action_outbox import _make_agent
+
+    clock = _FakeClock()
+    _trust, _gw_id, lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    agent = _make_agent(tmp_path / "f14_agent")
+    agent.id = "lead"
+    agent.team_id = TEAM
+    agent.task_manager.add_task(
+        Task(task_id="task_f14_q", task_type=MessageMetaType.REQUEST, problem_statement="Need clarification"),
+        MessageHeader(from_agent_id="gateway", to_routing_path="lead"),
+        MessageMeta(conversation_id="conv_f14_q", requester_type=RequesterType.USER_REQUESTER),
+        owner_person_id="usr_alice",
+    )
+    pending_q = TaskQuery(
+        task_query_id="q_f14_1",
+        parent_task_id="task_f14_q",
+        query_type=MessageMetaType.REQUEST,
+        message="Which region?",
+    )
+    agent.task_manager.add_task_query("task_f14_q", pending_q)
+    assert agent.task_manager.is_waiting_on_task_query("task_f14_q") is True
+
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f14_outbox.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+    js = _BindOnlyFakeJetStream()
+
+    async def _always_full(*_a: Any, **_kw: Any) -> None:
+        raise APIError(code=500, err_code=JS_ERR_STREAM_FULL, description="stream full")
+
+    js.publish = _always_full  # type: ignore[method-assign]
+
+    holder: list[Protocol1DurableOutbox] = []
+
+    async def _on_expired(entry: Any) -> None:
+        await handle_agent_outbox_expired(
+            entry,
+            team_id=TEAM,
+            outbox_provider=lambda: holder[0],
+            agent_lookup=lambda _aid: agent,
+        )
+
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"host:{TEAM}:lead",
+        identity_provider=lambda: lead_id,
+        on_expired=_on_expired,
+        clock=clock,
+    )
+    holder.append(outbox)
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead",
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: lead_id,
+        on_task_request=AsyncMock(),
+        clock=clock,
+    )
+    res = await bridge.send_task_question(
+        query=pending_q,
+        reply_edge="web",
+        delivery_ref="dr_f14_alice_0123456789abcdef",
+        task_id="task_f14_q",
+        conversation_id="conv_f14_q",
+    )
+    assert res.published is False
+
+    # Advance past expiry and drain -> waiting question is closed and a fresh person.notify is enqueued.
+    clock.now = clock.now + timedelta(days=10)
+    assert await outbox.drain_once() == 1
+    assert agent.task_manager.is_waiting_on_task_query("task_f14_q") is False
+    pending_after = outbox_repo.list_due(f"host:{TEAM}:lead", now_utc=clock.now + timedelta(seconds=1))
+    assert len(pending_after) == 1
+    assert pending_after[0].kind == "person.notify"
+
+    # If that person.notify itself later expires, it does NOT enqueue another person.notify (no recursion).
+    clock.now = clock.now + timedelta(days=10)
+    assert await outbox.drain_once() == 1
+    assert outbox_repo.count_pending(f"host:{TEAM}:lead") == 0
+
+
+@pytest.mark.asyncio
+async def test_f16_gone_lead_drain_quiescence_catches_late_retry_and_protects_status_row(
+    tmp_path: Path,
+) -> None:
+    """F16 / FA-4 / CON-6: quiescence grace window catches late arrivals before exiting, and prune_departed_agent_rows skips status rows of active gone-lead drains."""
+    from custom_agents.agent_liveness import prune_departed_agent_rows
+    from custom_agents.agent_state_store import AgentStateStore
+    from custom_messages.contracts.control_v1 import AgentStatus
+    from custom_messages.wire.partitions import agent_partition
+    from tests.test_turn_action_outbox import _make_agent
+
+    clock = _FakeClock()
+    _trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f16.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+    js = _OrderedBindJetStream(batches_by_consumer={"control~lead_old": [], "agent~lead_old": []})
+    outbox = Protocol1DurableOutbox(
+        outbox_repo, js, owner_scope=f"host:{TEAM}:lead", identity_provider=lambda: lead_id, clock=clock
+    )
+    admitted: list[str] = []
+
+    async def on_task(decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
+        admitted.append(decoded.task_id)
+        return replay_ledger.record_standalone(admission)
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead",
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: lead_id,
+        on_task_request=on_task,
+        person_resolver={PERSON_REF_ALICE: "alice"}.get,
+        gone_agent_ids=("lead_old",),
+        drain_poll_interval=0.02,
+        drain_quiescence_seconds=0.15,
+        clock=clock,
+    )
+
+    # Status-row prune protection while lead_old drain is pending/active.
+    lead_agent = _make_agent(tmp_path / "f16_lead")
+    lead_agent.id = "lead"
+    lead_agent.team_id = TEAM
+    lead_agent.is_team_lead = True
+    lead_agent._protocol1_work_bridge = bridge
+    state_store = AgentStateStore(
+        db_path=lead_agent.task_manager._db_path,
+        storage_settings=lead_agent.task_manager.storage_settings,
+    )
+    stale_ts = (clock.now - timedelta(hours=2)).isoformat()
+    state_store.upsert(
+        AgentStatus(
+            self_id="lead_old",
+            team_id=TEAM,
+            name="Old Lead",
+            agent_role="Manager",
+            named_agent_type="TeamArchitect",
+            status_type=MessageMetaType.RESPONSE,
+            is_paused=False,
+            last_seen_at=stale_ts,
+        )
+    )
+    lead_agent._agent_state_store = state_store
+    assert "lead_old" in bridge.active_gone_agent_drains()
+    assert prune_departed_agent_rows(lead_agent, now=clock.now) == 0
+    assert any(s.self_id == "lead_old" for s in state_store.query({"team_id": TEAM}))
+
+    # Start draining lead_old (currently EMPTY). A late gateway outbox retry arrives at 60ms (inside 150ms quiescence).
+    signed = _sign_gateway_task_request(
+        gw_id=gw_id,
+        target_agent_id="lead_old",
+        clock=clock,
+        task_id="task_f16_late",
+        delivery_ref="dr_f16_alice_0123456789abcdef",
+        person_ref=PERSON_REF_ALICE,
+    )
+    part = agent_partition(TEAM, "lead_old", 8)
+    late_msg = _FakeJetStreamMsg(
+        subject=arrival_subject(signed.subject, count=8),
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=f"UA1_PART_{TEAM}~{part}",
+        seq=99,
+        timestamp=clock.now,
+    )
+
+    drain_task = asyncio.create_task(
+        bridge.drain_gone_agent_consumers(
+            "lead_old",
+            js=js,
+            live=lead_live,
+            dead_letter_setter=DeadLetterSetter(lead_live),
+            installation=INSTALLATION,
+            runtime_id=lead_id.runtime,
+            partition_count=8,
+            poll_interval=0.02,
+            quiescence_seconds=0.15,
+        )
+    )
+    await asyncio.sleep(0.06)
+    assert not drain_task.done(), "F16: drain must NOT exit on first empty poll inside quiescence window"
+    js.enqueue("agent~lead_old", late_msg)
+    await asyncio.wait_for(drain_task, timeout=3.0)
+    assert admitted == ["task_f16_late"]
+    assert late_msg.is_acked
