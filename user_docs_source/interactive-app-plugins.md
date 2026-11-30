@@ -98,6 +98,17 @@ an externally hosted adapter applies its configured platform user/chat
 allowlists exactly; it cannot treat a linked gateway user as an implicit edge
 allowlist entry.
 
+Hosted adapters are strictly bound to the exact channel names registered under
+their operator-owned allowlist. Reserved local and gateway-internal channel
+names (`cli`, `local`, `website`, and `web_chat`, matched case-insensitively
+after stripping whitespace) can never be configured, registered, submitted on,
+or delivered to through the adapter host. Every inbound message and command
+whose `channel_name` is reserved or absent from the plugin's active policy and
+registered allowlist is refused fail-closed with HTTP 403 before duplicate
+lookup or inbox admission. Interactive commands sent from a hosted adapter also
+cannot pass a `current_session_key` for a reserved local channel or a session
+outside that chat route's active session.
+
 One plugin's discovery, dependency, construction, or startup failure is
 reported independently. Unrelated enabled adapters continue by default; an
 explicit `run-app` selection remains strict so operator tests fail immediately.
