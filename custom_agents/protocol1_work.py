@@ -2807,14 +2807,14 @@ def register_expired_tool_setup_handler(handler: Optional[ExpiredToolSetupHandle
 
 
 def _resolve_expired_tool_setup_handler() -> ExpiredToolSetupHandler:
-    """Return the setup-run expiry handler, lazily importing ``tool_setup_run_runtime`` if not yet registered (F7 / GEN-4)."""
+    """Return the registered setup-run expiry handler, raising a retryable error if unregistered (F7)."""
 
-    global _EXPIRED_TOOL_SETUP_HANDLER
-    if _EXPIRED_TOOL_SETUP_HANDLER is None:
-        from custom_agents.tool_setup_run_runtime import _advance_expired_tool_setup_run
-
-        _EXPIRED_TOOL_SETUP_HANDLER = _advance_expired_tool_setup_run
-    return _EXPIRED_TOOL_SETUP_HANDLER
+    handler = _EXPIRED_TOOL_SETUP_HANDLER
+    if handler is None:
+        raise RuntimeError(
+            "Expired tool.setup.request handler is not registered yet; deferring expiry recovery for retry."
+        )
+    return handler
 
 
 async def _run_task_manager_op(

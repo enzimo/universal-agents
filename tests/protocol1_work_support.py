@@ -386,6 +386,7 @@ def attach_gateway_protocol1_work(
         identity_provider=lambda: resolved_identity,
         admin_targets_resolver=lambda: (),
         person_id_resolver=_person_id_resolver,
+        tool_setup_repository=gateway.state_store.tool_setup_repository,
         blob_store=blob_store,
         attachment_bytes_loader=_load_attachment_bytes,
         partitions=partitions,

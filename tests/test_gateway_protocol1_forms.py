@@ -128,6 +128,7 @@ def _add_session_and_request(
 def _configure_bridge_resolvers(stack: dict[str, Any], *, blob_store: Any = None) -> None:
     people = {PERSON_REF_ALICE: USER_ALICE, PERSON_REF_BOB: USER_BOB}
     stack["bridge"]._person_id_resolver = people.get
+    stack["bridge"]._tool_setup_repository = stack["state_repo"]
     if blob_store is not None:
         stack["bridge"]._blob_store = blob_store
 
@@ -759,6 +760,58 @@ async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_g
         assert queued.msg_content.setup_request_id == "setup_del_clarif"
         assert queued.msg_meta is not None
         assert queued.msg_meta.msg_correlation_id == "corr_root_1"
+
+    # 2c. Once task_worker_clarif already opened a ToolSetupRecord bound to corr_root_1,
+    #     a later setup page after the clarification wait closes reuses corr_root_1 so one
+    #     task's setup pages never split across two correlations (and ToolSetupHandoffs
+    #     rejects the late page under root_record's lineage instead of opening a new wait).
+    from assistant_gateway.domain.request_state import ToolSetupRecord
+
+    stack["state_repo"].record_tool_setup(
+        ToolSetupRecord(
+            setup_request_id="setup_del_clarif",
+            parent_task_id="task_worker_clarif",
+            person_id=USER_ALICE,
+            tool_id="http:gitea",
+            kind="external_step",
+            owner_kind="person",
+            session_key="website:web-chat:alice",
+            conversation_id="conv_alice",
+            correlation_id="corr_root_1",
+            status="waiting",
+            created_at=clock.now.isoformat(),
+            step_id="create_token",
+        )
+    )
+    req_clarif_late = req_delegated.model_copy(
+        update={"setup_request_id": "setup_del_clarif_late", "parent_task_id": "task_worker_clarif"}
+    )
+    frame_clarif_late = sign_durable_frame(
+        identity=stack["lead_id"],
+        kind="tool.setup.request",
+        team=TEAM,
+        body=build_tool_setup_request_body(
+            request=req_clarif_late,
+            root_task_id="task_root_1",
+            delivery_ref=delivery_ref,
+        ),
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        agent="lead",
+        authority=authority,
+        issued_at=clock.now,
+    )
+    msg_clarif_late = _FakeJetStreamMsg(
+        subject=frame_clarif_late.subject,
+        data=frame_clarif_late.frame_bytes,
+        headers=frame_clarif_late.headers,
+    )
+    await receiver._handle_message(msg_clarif_late)
+    assert msg_clarif_late.ack_calls == 1
+    env_clarif_late = stack["unsolicited"][-1]
+    assert isinstance(env_clarif_late.msg_content, ToolSetupRequestV1)
+    assert env_clarif_late.msg_content.setup_request_id == "setup_del_clarif_late"
+    assert env_clarif_late.msg_meta is not None
+    assert env_clarif_late.msg_meta.msg_correlation_id == "corr_root_1"
 
     # 3. Once root request has ended, delegated tool.setup.request is refused immediately with task_closed (F4 / SEC-2).
     assert stack["request_service"].finish("corr_root_1") is True

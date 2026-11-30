@@ -1552,12 +1552,37 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
             correlation={"setup_request_id": setup_id, "task_id": "task_f7_1", "agent_id": "lead", "reply_edge": "web"},
         )
 
-    # 1. Lazy handler resolution when _EXPIRED_TOOL_SETUP_HANDLER is None (GEN-4).
+    # 1. Unregistered handler raises retryable RuntimeError (so outbox retries instead of silently dropping)
+    #    and register_outbox_expiry_hook() (called by AgentProcessHost.ensure_work_outbox / attach_agent)
+    #    registers _advance_expired_tool_setup_run cleanly without a back-import cycle (F7 / GEN-4).
     orig_handler = agent_p1_work._EXPIRED_TOOL_SETUP_HANDLER
-    agent_p1_work.register_expired_tool_setup_handler(None)
-    resolved = agent_p1_work._resolve_expired_tool_setup_handler()
-    assert resolved is setup_rt._advance_expired_tool_setup_run
-    agent_p1_work.register_expired_tool_setup_handler(orig_handler)
+    try:
+        agent_p1_work.register_expired_tool_setup_handler(None)
+        with pytest.raises(RuntimeError, match="not registered"):
+            agent_p1_work._resolve_expired_tool_setup_handler()
+        unreg_agent = SimpleNamespace(id="lead", _runtime_loop=asyncio.get_running_loop(), task_manager=None)
+        outbox_unreg = Protocol1DurableOutbox(
+            outbox_repo,
+            js=env["js"],
+            owner_scope=f"host:{TEAM}:f7_unreg",
+            identity_provider=lambda: env["lead_id"],
+            on_expired=lambda e: handle_agent_outbox_expired(
+                e, team_id=TEAM, outbox_provider=lambda: outbox_unreg, agent_lookup=lambda _aid: unreg_agent
+            ),
+            clock=clock,
+        )
+        entry_unreg = _enqueue_setup(outbox_unreg, "setup_f7_unreg")
+        clock.advance(4000)
+        res_unreg = await outbox_unreg.publish_entry(entry_unreg.message_id)
+        assert res_unreg.expired is True
+        assert res_unreg.entry.failure_reported_at_utc is None
+        assert res_unreg.entry.report_attempt_count == 1
+
+        setup_rt.register_outbox_expiry_hook()
+        resolved = agent_p1_work._resolve_expired_tool_setup_handler()
+        assert resolved is setup_rt._advance_expired_tool_setup_run
+    finally:
+        agent_p1_work.register_expired_tool_setup_handler(orig_handler)
 
     # 2. _runtime_loop is None never runs on host.loop and causes _report_expired to schedule retry (FA-2 / CON-2).
     ran_on_host: list[bool] = []

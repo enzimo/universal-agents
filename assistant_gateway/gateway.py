@@ -218,6 +218,7 @@ from assistant_gateway.ports.repositories import (
     IdentityRepository,
     RequestRepository,
     SessionRepository,
+    ToolSetupRepository,
     TranscriptRepository,
 )
 from assistant_gateway.runtime_ports import (
@@ -924,6 +925,7 @@ def _gateway_protocol1_work_bridge(
     manager_client: GatewayManagerClient,
     session_repository: SessionRepository,
     identity_repository: IdentityRepository,
+    tool_setup_repository: Optional[ToolSetupRepository] = None,
     delivery_service: Optional[GatewayDeliveryService] = None,
 ) -> Any:
     """Build and attach ``GatewayProtocol1WorkBridge`` when this gateway runs a protocol 1 message host."""
@@ -1017,6 +1019,7 @@ def _gateway_protocol1_work_bridge(
             delivery_refs=getattr(projection, "_delivery_refs", None),
         ),
         person_id_resolver=_person_references(config).person_id,
+        tool_setup_repository=tool_setup_repository,
         blob_store=gateway_blob_store(
             message_host,
             timeout_seconds=30.0,
@@ -1161,6 +1164,9 @@ class UserGateway:
         )
         self.delivery_repository: DeliveryRepository = (
             resolved_state_store.delivery_repository
+        )
+        self.tool_setup_repository: ToolSetupRepository = (
+            resolved_state_store.tool_setup_repository
         )
         (
             self.transcript_repository,
@@ -1358,6 +1364,7 @@ class UserGateway:
                 manager_client=self._manager_client,
                 session_repository=self.session_repository,
                 identity_repository=self.identity_repository,
+                tool_setup_repository=self.tool_setup_repository,
                 delivery_service=self._delivery_service,
             )
         )

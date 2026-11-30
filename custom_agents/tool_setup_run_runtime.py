@@ -1053,13 +1053,15 @@ async def _advance_expired_tool_setup_run(
         await continue_after_page_result(owner_agent, expired_result, applied, header, meta)
 
 
-def _register_outbox_expiry_hook() -> None:
+def register_outbox_expiry_hook() -> None:
+    """Register the expired ``tool.setup.request`` outbox handler (one-way import into ``protocol1_work``)."""
+
     from custom_agents.protocol1_work import register_expired_tool_setup_handler
 
     register_expired_tool_setup_handler(_advance_expired_tool_setup_run)
 
 
-_register_outbox_expiry_hook()
+register_outbox_expiry_hook()
 
 
 __all__ = [
@@ -1072,6 +1074,7 @@ __all__ = [
     "mark_page_result_handled",
     "on_access_decided",
     "outcome_for",
+    "register_outbox_expiry_hook",
     "resume_ended_setup_runs",
     "resume_without_paused_turn",
     "run_repository",

@@ -75,6 +75,7 @@ from assistant_gateway.domain.protocol1_ports import (
 from assistant_gateway.domain.request_state import RequestRecord
 from assistant_gateway.application.request_service import GatewayRequestService, request_task_ended
 from assistant_gateway.message_host import GatewayHostUnavailable
+from assistant_gateway.ports.repositories import ToolSetupRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.credentials_v1 import (
     CREDENTIAL_DELETION_FLOWS,
@@ -1394,6 +1395,7 @@ class GatewayProtocol1WorkBridge:
         identity_provider: Callable[[], HostIdentity],
         admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
         person_id_resolver: Optional[Callable[[str], Optional[str]]] = None,
+        tool_setup_repository: Optional[ToolSetupRepository] = None,
         blob_store: Optional[BlobStore] = None,
         attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
         outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
@@ -1414,6 +1416,7 @@ class GatewayProtocol1WorkBridge:
         self._identity_provider = identity_provider
         self._admin_targets_resolver = admin_targets_resolver
         self._person_id_resolver = person_id_resolver
+        self._tool_setup_repository = tool_setup_repository
         self._blob_store = blob_store
         self._attachment_bytes_loader = attachment_bytes_loader
         self._outbound_attachment_stager = outbound_attachment_stager
@@ -2712,6 +2715,33 @@ class GatewayProtocol1WorkBridge:
         await self._manager_client.handle_response(envelope)
         return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
+    def _existing_tool_setup_correlation(
+        self,
+        *,
+        task_id: str,
+        session_key: Optional[str],
+        person_id: Optional[str],
+    ) -> Optional[str]:
+        """Return the correlation id already recorded on a prior ``ToolSetupRecord`` for ``task_id`` in the same session/person."""
+
+        repo = self._tool_setup_repository
+        if repo is None or not task_id:
+            return None
+        try:
+            records = repo.list_tool_setups(parent_task_id=task_id)
+        except Exception:  # noqa: BLE001 - optional lookup; fall back cleanly on transient storage errors
+            return None
+        for rec in reversed(records):
+            corr = str(getattr(rec, "correlation_id", "") or "").strip()
+            if not corr:
+                continue
+            if session_key and getattr(rec, "session_key", None) != session_key:
+                continue
+            if person_id and getattr(rec, "person_id", None) != person_id:
+                continue
+            return corr
+        return None
+
     def _correlation_for_tool_setup_request(
         self,
         *,
@@ -2719,12 +2749,16 @@ class GatewayProtocol1WorkBridge:
         root_task_id: str,
         root_record: Optional[RequestRecord],
         resolved: ResolvedProtocol1Delivery,
+        person_id: Optional[str] = None,
     ) -> Optional[str]:
         """Choose correlation id for ``tool.setup.request`` while keeping root-request lineage (C05, C13, F2).
 
         For a delegated/escalated subtask (``task_id != root_task_id``):
-        - If ``task_id`` already has a matching gateway record (same as ``root_record`` or an
+        - If ``task_id`` already has a matching gateway request record (same as ``root_record`` or an
           existing ``p1_setup:<task_id>`` delegated wait for a sibling page), reuse its correlation id.
+        - Else if ``task_id`` already opened a ``ToolSetupRecord`` in this session/person (for example,
+          during an earlier clarification-answer turn on ``root_record.correlation_id``), reuse that
+          recorded correlation id so one task's setup pages never split across two correlations.
         - Else if ``root_record`` is active and has an open reply wait for ``(root_record.correlation_id, task_id)``
           (such as an active clarification answer turn), route to ``root_record.correlation_id``.
         - Otherwise use ``p1_setup:<task_id>`` so ``ToolSetupHandoffs._admit_delegated_request``
@@ -2736,6 +2770,13 @@ class GatewayProtocol1WorkBridge:
             task_record = self._requests.get_by_task_id(task_id)
             if task_record is not None:
                 return task_record.correlation_id
+            existing_setup_corr = self._existing_tool_setup_correlation(
+                task_id=task_id,
+                session_key=resolved.session_key,
+                person_id=person_id,
+            )
+            if existing_setup_corr is not None:
+                return existing_setup_corr
             if root_record is not None:
                 has_wait = getattr(self._manager_client, "has_reply_wait", None)
                 if callable(has_wait) and has_wait(root_record.correlation_id, task_id=task_id):
@@ -2794,6 +2835,7 @@ class GatewayProtocol1WorkBridge:
             root_task_id=root_task_id,
             root_record=root_record,
             resolved=resolved,
+            person_id=person_id,
         )
         try:
             envelope = decode_tool_setup_request_envelope(
@@ -3119,6 +3161,7 @@ def create_gateway_protocol1_work_bridge(
     identity_provider: Callable[[], HostIdentity],
     admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
     person_id_resolver: Optional[Callable[[str], Optional[str]]] = None,
+    tool_setup_repository: Optional[ToolSetupRepository] = None,
     blob_store: Optional[BlobStore] = None,
     attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
     outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
@@ -3156,6 +3199,7 @@ def create_gateway_protocol1_work_bridge(
         identity_provider=identity_provider,
         admin_targets_resolver=admin_targets_resolver,
         person_id_resolver=person_id_resolver,
+        tool_setup_repository=tool_setup_repository,
         blob_store=blob_store,
         attachment_bytes_loader=attachment_bytes_loader,
         outbound_attachment_stager=outbound_attachment_stager,
