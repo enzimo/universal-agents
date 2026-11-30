@@ -1984,10 +1984,9 @@ async def test_pre_upgrade_waiting_external_step_keeps_step_id_from_workflow_lin
     assert sending.sent == 1
     stored = _setups(gateway).get_tool_setup("tool_setup_req_pre_upgrade")
     assert stored is not None and stored.result_state == "sent"
-    sent = _setup_results(transport)
-    assert len(sent) == 1
-    assert sent[0].kind == "external_step"
-    assert sent[0].step_id == "create_token"
+    [(sent_result, _route, _msg_id)] = _setup_results(transport)
+    assert sent_result.kind == "external_step"
+    assert sent_result.step_id == "create_token"
 
 
 @pytest.mark.asyncio
