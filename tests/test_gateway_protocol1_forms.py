@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -803,3 +804,129 @@ async def test_gateway_refuses_worker_host_forged_form_and_setup_requests(tmp_pa
             )
         )
     assert exc_info.value.reason == "not_holder"
+
+
+def test_credential_form_result_normalizes_broker_internal_sources_kinds_and_fallback_flows(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C08: broker-emitted value_source values, legacy field kinds, and manual_signup fallback flows encode cleanly."""
+
+    caplog.set_level(logging.WARNING)
+    result = SecureCredentialCollectionResult(
+        credential_request_id="form_preserved_1",
+        status="credential_stored",
+        credential_key="service.creds",
+        service_name="Acme",
+        parent_task_id="task_preserved_1",
+        broker_session_id="broker_session_preserved_1234",
+        metadata={
+            "flow": "signup_manual_fallback",
+            "purpose": "Updated existing credential.",
+            "fields": {
+                "preserved_secret": {
+                    "kind": "password",
+                    "visibility": "secret",
+                    "value_source": "existing_source",
+                    "secret": True,
+                },
+                "captured_token": {
+                    "kind": "api_key",
+                    "visibility": "secret",
+                    "value_source": "agent_file_capture",
+                    "secret": True,
+                },
+                "fallback_secret": {
+                    "kind": "legacy_secret_kind",
+                    "visibility": "secret",
+                    "value_source": "store_generated_or_user_submitted_secret",
+                    "secret": True,
+                },
+                "preserved_username": {
+                    "kind": "legacy_visible_kind",
+                    "visibility": "metadata_visible",
+                    "value_source": "existing_source",
+                    "secret": False,
+                    "value": "alice@example.com",
+                },
+            },
+        },
+        continue_task=True,
+    )
+    body = build_credential_form_result_body(result)
+    assert body["flow"] == "manual_signup"
+    fields_by_name = {f["name"]: f for f in body["credential"]["fields"]}
+    assert fields_by_name["preserved_secret"] == {
+        "name": "preserved_secret",
+        "kind": "password",
+        "visibility": "secret",
+        "value_source": "user_input",
+    }
+    assert fields_by_name["captured_token"] == {
+        "name": "captured_token",
+        "kind": "api_key",
+        "visibility": "secret",
+        "value_source": "user_input",
+    }
+    assert fields_by_name["fallback_secret"] == {
+        "name": "fallback_secret",
+        "kind": "secret",
+        "visibility": "secret",
+        "value_source": "user_input",
+    }
+    assert fields_by_name["preserved_username"] == {
+        "name": "preserved_username",
+        "kind": "custom",
+        "visibility": "metadata_visible",
+        "value_source": "user_or_agent_supplied_metadata",
+        "value": "alice@example.com",
+    }
+    assert "event=gateway_protocol1_credential_result_source_normalized" in caplog.text
+    assert "event=gateway_protocol1_credential_result_kind_normalized" in caplog.text
+
+    # Also verify manual_signup_fallback maps to manual_signup and the whole frame validates against the v1 schema.
+    result_fallback = result.model_copy(
+        update={"metadata": {**result.metadata, "flow": "manual_signup_fallback"}}
+    )
+    body_fallback = build_credential_form_result_body(result_fallback)
+    assert body_fallback["flow"] == "manual_signup"
+    clock = _FakeClock()
+    stack = _setup_gateway_stack(tmp_path, clock)
+    signed = sign_durable_frame(
+        identity=stack["gw_id"],
+        kind="credential.form.result",
+        team=TEAM,
+        body=body_fallback,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead_1"},
+        issued_at=clock.now,
+    )
+    verified = verify_frame(
+        signed.frame_bytes,
+        arrived_on=signed.subject,
+        headers=signed.headers,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "lead_1", stack["lead_id"].runtime),
+        trust=stack["trust"],
+        now=clock.now,
+        replay=lambda _k: None,
+    )
+    assert verified.frame.kind == "credential.form.result"
+
+    # Strict fail-closed rejection of secret field carrying a value still holds with normalized source/kind.
+    leaked = result.model_copy(
+        update={
+            "metadata": {
+                "flow": "credential_collection",
+                "fields": {
+                    "preserved_secret": {
+                        "kind": "legacy_secret_kind",
+                        "visibility": "secret",
+                        "value_source": "existing_source",
+                        "secret": True,
+                        "value": "never-on-wire",
+                    }
+                },
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="must not carry a value"):
+        build_credential_form_result_body(leaked)

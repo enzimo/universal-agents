@@ -2769,13 +2769,35 @@ async def _fail_expired_tool_setup_run_piece(
             message="The tool setup request expired before reaching the gateway.",
             step_id=_optional_str(setup, "step_id"),
         )
-        applied = await apply_page_result(owner_agent, expired_result)
-        if applied.outcome is PageResultOutcome.APPLIED:
-            task_manager = getattr(owner_agent, "task_manager", None)
-            task_info = task_manager.get_task_info(task_id) if task_manager is not None else None
-            header = getattr(task_info, "header", None)
-            meta = getattr(task_info, "meta", None)
-            await continue_after_page_result(owner_agent, expired_result, applied, header, meta)
+        async def _advance_setup_run() -> None:
+            applied = await apply_page_result(owner_agent, expired_result)
+            if applied.outcome is PageResultOutcome.APPLIED:
+                task_manager = getattr(owner_agent, "task_manager", None)
+                if task_manager is None:
+                    task_info = None
+                else:
+                    ops_runtime = getattr(task_manager, "operations_runtime", None)
+                    if ops_runtime is not None and callable(getattr(ops_runtime, "run", None)):
+                        task_info = await ops_runtime.run(task_manager.get_task_info, task_id)
+                    else:
+                        task_info = task_manager.get_task_info(task_id)
+                header = getattr(task_info, "header", None)
+                meta = getattr(task_info, "meta", None)
+                await continue_after_page_result(owner_agent, expired_result, applied, header, meta)
+
+        agent_loop = getattr(owner_agent, "_runtime_loop", None)
+        current_loop = asyncio.get_running_loop()
+        if agent_loop is None or agent_loop is current_loop:
+            await _advance_setup_run()
+        elif agent_loop.is_closed() or not agent_loop.is_running():
+            logger.warning(
+                "Skipped advancing ToolSetupRunV1 after expired tool.setup.request because the agent's event loop is not running. "
+                "event=agent_protocol1_outbox_expired_setup_loop_stopped task_id=%s setup_request_id=%s",
+                task_id,
+                setup_request_id,
+            )
+        else:
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_advance_setup_run(), agent_loop))
     except Exception:  # noqa: BLE001 - best-effort setup run recovery on outbox expiry
         logger.warning(
             "Could not advance ToolSetupRunV1 after expired tool.setup.request outbox entry. "

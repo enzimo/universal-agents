@@ -965,6 +965,9 @@ def _gateway(tmp_path, monkeypatch, reader: Reader, *, saved: Optional[str] = "m
     delivered: list = []
     gateway = UserGateway(config, output_sink=None, event_sink=delivered.append,
                           state_store=GatewayStateStore(str(tmp_path / "state.db")), manager_runtime=HostedRuntime())
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
+
+    attach_gateway_protocol1_work(gateway)
     seen: list[tuple] = []
     hooks: list[str] = []
     confirmed: list[str] = []
@@ -1211,17 +1214,25 @@ def _keep_setup_results(gateway, *page_ids: str) -> None:
 
 
 def _sent_setup_results(gateway) -> list[tuple[str, str, str]]:
-    """Each setup result published: its page, the lead's queue and the NATS message id (which names the lead)."""
+    """Each protocol 1 tool.setup.result published: its page, target lead, and Nats-Msg-Id."""
 
-    from custom_messages.contracts.credentials_v1 import ToolSetupResultV1
+    from tests.protocol1_work_support import decode_captured_tool_setup_result, gateway_protocol1_harness
 
-    return [(envelope.msg_content.setup_request_id, routing_key, envelope.msg_header.idempotency_key)
-            for envelope, routing_key in gateway._manager_client._runtime.durable
-            if isinstance(envelope.msg_content, ToolSetupResultV1)]
+    assert gateway._manager_client._runtime.durable == []
+    return [
+        (
+            decode_captured_tool_setup_result(frame).setup_request_id,
+            str(frame.frame["audience"]["id"]),
+            str(frame.idempotency_key or ""),
+        )
+        for frame in gateway_protocol1_harness(gateway).js.tool_setup_results()
+    ]
 
 
 def _sent_once_to(lead: str, *page_ids: str) -> list[tuple[str, str, str]]:
-    return [(page_id, lead, f"secure_result:tool_setup_result:{page_id}:{lead}") for page_id in page_ids]
+    from custom_messages.wire.frame import idempotency_key as wire_idempotency_key
+
+    return [(page_id, lead, wire_idempotency_key("tool.setup.result", page_id, lead)) for page_id in page_ids]
 
 
 def _quick_checks(gateway) -> None:

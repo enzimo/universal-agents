@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -646,3 +648,120 @@ async def test_handle_agent_outbox_expired_covers_form_and_setup_requests(
         "A secure credential form request for your task could not be delivered before it expired.",
         "A tool setup request for your task could not be delivered before it expired.",
     ]
+
+
+@pytest.mark.asyncio
+async def test_handle_agent_outbox_expired_marshals_setup_run_onto_agent_runtime_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C09: _fail_expired_tool_setup_run_piece runs apply/get_task_info/continue on owner_agent._runtime_loop."""
+
+    import threading
+
+    caplog.set_level(logging.WARNING)
+    clock = _FakeClock()
+    env = _build_agent_bridge(tmp_path, clock)
+    outbox = env["outbox"]
+    authority = root_task_token(
+        env["gw_id"],
+        team=TEAM,
+        person_ref=PERSON_REF_ALICE,
+        root_task_id="task_loop_1",
+        request_id="req_loop_1",
+        issued=clock.now,
+    )
+
+    agent_loop = asyncio.new_event_loop()
+    loop_ready = threading.Event()
+
+    def _run_agent_loop() -> None:
+        asyncio.set_event_loop(agent_loop)
+        loop_ready.set()
+        agent_loop.run_forever()
+
+    worker_thread = threading.Thread(target=_run_agent_loop, daemon=True)
+    worker_thread.start()
+    assert loop_ready.wait(timeout=5.0)
+    caller_loop = asyncio.get_running_loop()
+    assert agent_loop is not caller_loop
+
+    observed_loops: dict[str, asyncio.AbstractEventLoop] = {}
+
+    class _FakeOpsRuntime:
+        async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+            observed_loops["ops_run"] = asyncio.get_running_loop()
+            return fn(*args, **kwargs)
+
+    class _FakeTaskManager:
+        operations_runtime = _FakeOpsRuntime()
+
+        def get_task_info(self, task_id: str) -> Any:
+            return SimpleNamespace(task=SimpleNamespace(task_id=task_id), header="hdr", meta="meta")
+
+        def log_agent_note(self, _task_id: str, _note: str, *, details: dict[str, Any]) -> None:
+            del details
+
+    fake_agent = SimpleNamespace(id="lead", _runtime_loop=agent_loop, task_manager=_FakeTaskManager())
+
+    import custom_agents.tool_setup_run_runtime as setup_rt
+
+    async def _fake_apply(_agent: Any, result: ToolSetupResultV1) -> Any:
+        observed_loops["apply"] = asyncio.get_running_loop()
+        assert result.setup_request_id == "setup_loop_1"
+        return setup_rt.AppliedPageResult(setup_rt.PageResultOutcome.APPLIED, None)
+
+    async def _fake_continue(_agent: Any, _result: Any, _applied: Any, header: Any, meta: Any) -> None:
+        observed_loops["continue"] = asyncio.get_running_loop()
+        assert (header, meta) == ("hdr", "meta")
+
+    monkeypatch.setattr(setup_rt, "apply_page_result", _fake_apply)
+    monkeypatch.setattr(setup_rt, "continue_after_page_result", _fake_continue)
+
+    setup_entry = outbox.enqueue(
+        kind="tool.setup.request",
+        team=TEAM,
+        body=build_tool_setup_request_body(
+            request=ToolSetupRequestV1(
+                setup_request_id="setup_loop_1",
+                parent_task_id="task_loop_1",
+                tool_id="http:gitea",
+                kind="external_step",
+                owner="person",
+                reason="Create a Gitea token.",
+                step_id="create_token",
+            ),
+            root_task_id="task_loop_1",
+            delivery_ref=DELIVERY_REF,
+        ),
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        agent="lead",
+        authority=authority,
+        correlation={"setup_request_id": "setup_loop_1", "task_id": "task_loop_1", "agent_id": "lead", "reply_edge": "web"},
+    )
+    try:
+        await handle_agent_outbox_expired(
+            setup_entry,
+            team_id=TEAM,
+            outbox_provider=lambda: outbox,
+            agent_lookup=lambda _aid: fake_agent,
+        )
+        assert observed_loops == {
+            "apply": agent_loop,
+            "ops_run": agent_loop,
+            "continue": agent_loop,
+        }
+    finally:
+        agent_loop.call_soon_threadsafe(agent_loop.stop)
+        worker_thread.join(timeout=5.0)
+        agent_loop.close()
+
+    # Stopped/closed agent loop skips cleanly with a warning rather than running on the wrong loop.
+    observed_loops.clear()
+    await handle_agent_outbox_expired(
+        setup_entry,
+        team_id=TEAM,
+        outbox_provider=lambda: outbox,
+        agent_lookup=lambda _aid: fake_agent,
+    )
+    assert observed_loops == {}
+    assert "event=agent_protocol1_outbox_expired_setup_loop_stopped" in caplog.text

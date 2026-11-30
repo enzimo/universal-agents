@@ -43,10 +43,8 @@ from assistant_gateway.domain.request_state import (
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.control_v1 import AgentStatus, SystemStatusMessage
 from custom_messages.contracts.credentials_v1 import (
-    ToolSetupRequestV1,
     SecureCredentialCollectionRequest,
-    SecureCredentialFieldSpec,
-    SignupAutomationRequest,
+    ToolSetupRequestV1,
 )
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -297,24 +295,6 @@ class GatewayResponseCoordinator:
                     session_key=session_key,
                 )
 
-            if (
-                isinstance(content, SignupAutomationRequest)
-                and content.request_type == MessageMetaType.REQUEST
-            ):
-                await self._credential_workflow.execute_approved_signup_probe(
-                    content,
-                    session_key=session_key,
-                    conversation_id=conversation_id,
-                )
-                collection_request = self._manual_signup_collection_request(content)
-                return await self._credential_workflow.start_collection(
-                    request_content=collection_request,
-                    request_envelope=envelope,
-                    correlation_id=correlation_id,
-                    conversation_id=conversation_id,
-                    session_key=session_key,
-                )
-
             if isinstance(content, UserNotification):
                 return self._response(
                     correlation_id=correlation_id,
@@ -377,7 +357,7 @@ class GatewayResponseCoordinator:
         await self.fail_credential_request_closed(envelope)
 
     async def fail_credential_request_closed(self, envelope: MessageEnvelope) -> bool:
-        """Tell the task its setup, form or signup request cannot be shown; False for any other message."""
+        """Tell the task its setup or credential form request cannot be shown; False for any other message."""
 
         content = envelope.msg_content
         if not isinstance(
@@ -385,7 +365,6 @@ class GatewayResponseCoordinator:
             (
                 SecureCredentialCollectionRequest,
                 ToolSetupRequestV1,
-                SignupAutomationRequest,
             ),
         ):
             return False
@@ -423,16 +402,7 @@ class GatewayResponseCoordinator:
             session_key,
             type(content).__name__,
         )
-        if isinstance(content, SignupAutomationRequest):
-            collection_request = self._manual_signup_collection_request(content)
-            await self._credential_workflow.fail_unmatched_collection_request(
-                request_content=collection_request,
-                request_envelope=envelope,
-                correlation_id=correlation_id,
-                conversation_id=conversation_id,
-                session_key=session_key,
-            )
-        elif isinstance(content, SecureCredentialCollectionRequest):
+        if isinstance(content, SecureCredentialCollectionRequest):
             await self._credential_workflow.fail_unmatched_collection_request(
                 request_content=content,
                 request_envelope=envelope,
@@ -449,39 +419,6 @@ class GatewayResponseCoordinator:
                 session_key=session_key,
             )
         return True
-
-    @staticmethod
-    def _manual_signup_collection_request(
-        content: SignupAutomationRequest,
-    ) -> SecureCredentialCollectionRequest:
-        return SecureCredentialCollectionRequest(
-            credential_request_id=content.signup_request_id,
-            parent_task_id=content.parent_task_id,
-            service_name=content.service_name,
-            signup_url=content.signup_url,
-            credential_key=content.credential_key,
-            display_name=f"{content.service_name} Login",
-            purpose="Account created for approved agent signup workflow.",
-            store_target=content.store_target,
-            flow="manual_signup",
-            fields=[
-                SecureCredentialFieldSpec(
-                    name="username",
-                    kind="username",
-                    visibility="metadata_visible",
-                    value_source="user_or_agent_supplied_metadata",
-                    value=content.desired_username,
-                ),
-                SecureCredentialFieldSpec(
-                    name=content.password_field_name,
-                    kind="password",
-                    visibility="secret",
-                    value_source="user_input",
-                ),
-            ],
-            automation_steps=content.automation_steps,
-            user_approved=content.user_approved,
-        )
 
     async def queue_manager_unavailable(
         self, correlation_id: str, *, message: str | None = None

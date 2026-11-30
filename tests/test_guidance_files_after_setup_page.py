@@ -82,7 +82,11 @@ from custom_messages.enums import MessageMetaType, RequesterType, TaskSteeringSt
 from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from runtime_settings.instance_layout import InstanceLayout
-from tests.protocol1_work_support import attach_agent_protocol1_work
+from tests.protocol1_work_support import (
+    attach_agent_protocol1_work,
+    decode_captured_tool_setup_result,
+    gateway_protocol1_harness,
+)
 from tests.task_work_support import use_agent
 from tests.test_conversation_attachments_regression import _answer, _lead
 from tests.test_escalation_answer_files import (  # noqa: F401  (autouse fixtures)
@@ -303,7 +307,11 @@ async def scenario(
             rows = {PAGE: team.row()}
             # 3. A later page of the escalation, when no chat waits for it.
             await team.open_page(LATE_PAGE)
-            await _settle(lambda: bool(team.setup_results))
+            p1_gw = gateway_protocol1_harness(gateway)
+            await _settle(lambda: bool(p1_gw.js.tool_setup_results()))
+            team.setup_results = [
+                decode_captured_tool_setup_result(frame) for frame in p1_gw.js.tool_setup_results()
+            ]
             rows[LATE_PAGE] = team.row()
             # 4. The person's next message, with a file, while the request runs.
             guided = await _send(client, thread, GUIDANCE_TEXT, request_id="guidance", with_file=True)

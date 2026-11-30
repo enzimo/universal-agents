@@ -1599,6 +1599,7 @@ class UserGateway:
             event_output=self._event_output,
             # With a team view the route is the lead follower's (TeamLeadFollower); without one, the saved route.
             kept_results_wait_for_records=self._team_view is not None,
+            protocol1_work=self.protocol1_work_bridge,
             logger=logger,
         )
         # An approved access proposal opens its account link forms for the
@@ -1690,6 +1691,7 @@ class UserGateway:
             maintenance=self._maintenance_schedules,
             # Sent on every team-lead-available transition (tool_setup.resend_kept_results).
             kept_results=self._credential_workflow.tool_setups,
+            wake_credential_results=self._credential_workflow.wake_kept_results,
             manager=self._manager_client,
             responses=self._response_coordinator,
             event_output=self._event_output,

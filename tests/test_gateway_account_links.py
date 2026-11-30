@@ -236,6 +236,9 @@ async def linked_gateway(tmp_path: Path, fake_broker):
         manager_transport=transport,
         secure_broker=client,
     )
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
+
+    transport._p1_test_harness = attach_gateway_protocol1_work(gateway)
     # Poll the fake broker quickly instead of every two seconds.
     gateway._credential_workflow._settings = replace(
         gateway._credential_workflow._settings, poll_interval_seconds=0.01

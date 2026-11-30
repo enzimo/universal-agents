@@ -4151,10 +4151,10 @@ def test_person_notify_uses_notice_id_not_active_request_correlation_id() -> Non
     assert env.msg_meta.conversation_id == "conv_active_1"
 
 
-def test_manager_client_matches_step6b_credential_form_by_parent_task_id() -> None:
-    """Non-moved step-6b forms (SecureCredentialCollectionRequest) emitted during a protocol 1
-    task carry parent_task_id instead of the gateway-local correlation_id and must wake the
-    waiting request queue."""
+def test_manager_client_does_not_remap_mismatched_correlation_id_by_parent_task_id() -> None:
+    """Step 6b deletes the temporary step-6a parent_task_id correlation shim: protocol 1
+    credential.form.request frames resolve their own gateway correlation_id from delivery_ref
+    and task records, so an unrelated correlation_id never hijacks a waiting reply channel."""
 
     from assistant_gateway.application.manager_client import (
         GatewayManagerClient,
@@ -4214,9 +4214,8 @@ def test_manager_client_matches_step6b_credential_form_by_parent_task_id() -> No
         )
         await client.handle_response(env)
 
-        assert unsolicited == []
-        delivered = queue.get_nowait()
-        assert delivered.msg_content == cred_req
+        assert queue.empty()
+        assert unsolicited == [env]
 
     asyncio.run(_run())
 

@@ -14,8 +14,10 @@ The gateway-level tests here wait for that background work by polling for its
 last effect, and the file imports nothing the fix added at module level, so on
 code without the fix they fail on the missing page or card, not on an import.
 
-The messaging project will move these tests to the gateway's new receiver when
-it replaces this reply path on release/0.10.
+The gateway-level tests here exercise the real protocol 1 edge receiver
+(``GatewayProtocol1WorkBridge.handle_edge_delivery``) for inbound signed
+``tool.setup.request`` and ``person.notify`` frames and verify signed
+``tool.setup.result`` frames on the protocol 1 publisher.
 """
 
 from __future__ import annotations
@@ -24,20 +26,31 @@ import asyncio
 import dataclasses
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 
 import pytest
 
+from custom_agents.protocol1_work import build_person_notify_body, build_tool_setup_request_body
 from custom_messages.contracts.control_v1 import AgentStatus, SystemStatusMessage
 from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import ControlType, MessageMetaType, TaskSteeringType
+from custom_transport.protocol1.authority_tokens import root_task_token
+from tests.broker_access_support import broker_people_store
+from tests.protocol1_work_support import (
+    CapturedProtocol1Frame,
+    attach_gateway_protocol1_work,
+    decode_captured_tool_setup_result,
+    deliver_gateway_protocol1_edge_frame,
+    gateway_protocol1_harness,
+    test_agent_identity as _test_agent_identity,
+)
 from tests.test_gateway_credential_handoff import (  # noqa: F401 - pytest fixture
     CHAT_REQUEST,
     _listed,
-    _page,
     handoff,
 )
 from tests.test_gateway_manager_client import _FakeManagerRuntime, _client, _settings
@@ -51,6 +64,98 @@ def chat(handoff):  # noqa: F811 - the imported pytest fixture
     """A gateway whose Web Chat request waits on its task (``tests/test_gateway_credential_handoff.handoff``)."""
 
     return handoff
+
+
+def _protocol1_lead_and_authority(
+    gateway,
+    *,
+    task_id: str,
+    request_id: str,
+    authority: dict | None = None,
+):
+    team_id = str(gateway.config.manager.team_id)
+    lead_id = str(gateway.config.manager.manager_agent_id)
+    owner = str(gateway.config.user.canonical_user_id)
+    p1 = gateway_protocol1_harness(gateway)
+    lead_identity = _test_agent_identity(team_id, lead_id, is_lead=True)
+    if authority is None:
+        person_ref = broker_people_store().register(team_id, owner, roles=("owner", "admin")).person_ref
+        authority = root_task_token(
+            p1.identity,
+            team=team_id,
+            person_ref=person_ref,
+            root_task_id=task_id,
+            request_id=request_id,
+            issued=datetime.now(timezone.utc),
+        )
+    return p1, lead_id, lead_identity, authority
+
+
+async def _deliver_setup_page_p1(
+    gateway,
+    setup_request_id: str,
+    *,
+    tool_id: str,
+    task_id: str = TASK,
+    session_key: str = SESSION,
+    request_id: str = CHAT_REQUEST,
+    authority: dict | None = None,
+) -> str:
+    """Sign and deliver one protocol 1 ``tool.setup.request`` through the real gateway edge receiver."""
+
+    p1, lead_id, lead_identity, resolved_authority = _protocol1_lead_and_authority(
+        gateway, task_id=task_id, request_id=request_id, authority=authority
+    )
+    req = ToolSetupRequestV1(
+        setup_request_id=setup_request_id,
+        parent_task_id=task_id,
+        tool_id=tool_id,
+        kind="account_link",
+        owner="person",
+        reason=f"Set up {tool_id} so I can compare the two accounts.",
+    )
+    body = build_tool_setup_request_body(
+        request=req,
+        root_task_id=task_id,
+        delivery_ref=p1.delivery_refs.ref(session_key),
+    )
+    msg_id, _status = await deliver_gateway_protocol1_edge_frame(
+        p1,
+        kind="tool.setup.request",
+        body=body,
+        sender_identity=lead_identity,
+        agent_id=lead_id,
+        authority=resolved_authority,
+    )
+    return msg_id
+
+
+async def _deliver_person_notify_p1(
+    gateway,
+    notification: UserNotification,
+    *,
+    task_id: str = TASK,
+    session_key: str = SESSION,
+    request_id: str = CHAT_REQUEST,
+    conversation_id: str = "conversation_binding",
+) -> str:
+    p1, lead_id, lead_identity, resolved_authority = _protocol1_lead_and_authority(
+        gateway, task_id=task_id, request_id=request_id
+    )
+    body = build_person_notify_body(
+        notification=notification,
+        delivery_ref=p1.delivery_refs.ref(session_key),
+        conversation_id=conversation_id,
+    )
+    msg_id, _status = await deliver_gateway_protocol1_edge_frame(
+        p1,
+        kind="person.notify",
+        body=body,
+        sender_identity=lead_identity,
+        agent_id=lead_id,
+        authority=resolved_authority,
+    )
+    return msg_id
 
 
 async def _until(check: Callable[[], bool], *, what: str, seconds: float = 5.0) -> None:
@@ -70,27 +175,30 @@ async def _until(check: Callable[[], bool], *, what: str, seconds: float = 5.0) 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("arrival", ["before_the_wait", "during_the_first_pages_broker_call"])
 async def test_a_second_setup_page_queued_on_the_live_reply_opens_with_its_card(chat, caplog, arrival):
-    gateway, envelope, create, transport = chat
+    gateway, _envelope, create, transport = chat
     caplog.set_level(logging.INFO)
     client = gateway._manager_client
-    first = _page(envelope, "tool_setup_req_first", tool_id="cli:huggingface")
-    second = _page(envelope, "tool_setup_req_second", tool_id="http:registrar_two")
     opened = create.return_value
+    second_message_id: list[str] = []
 
     async def broker_call(request):
         # The second page reaches the live reply's wait while the gateway waits
         # on the broker to open the first.
         if arrival == "during_the_first_pages_broker_call" and request.request_id == "tool_setup_req_first":
-            await client.handle_response(second)
+            second_message_id.append(
+                await _deliver_setup_page_p1(gateway, "tool_setup_req_second", tool_id="http:registrar_two")
+            )
         return opened
 
     create.side_effect = broker_call
 
     # What a Web Chat send waits on (interactive_submission._submit_new_task).
     async with client.response_channel(CHAT_REQUEST, task_id=TASK):
-        await client.handle_response(first)
+        await _deliver_setup_page_p1(gateway, "tool_setup_req_first", tool_id="cli:huggingface")
         if arrival == "before_the_wait":
-            await client.handle_response(second)
+            second_message_id.append(
+                await _deliver_setup_page_p1(gateway, "tool_setup_req_second", tool_id="http:registrar_two")
+            )
         response = await gateway._response_coordinator.await_terminal_response(
             correlation_id=CHAT_REQUEST, session_key=SESSION, query_handler=None, response_task_id=TASK
         )
@@ -109,37 +217,36 @@ async def test_a_second_setup_page_queued_on_the_live_reply_opens_with_its_card(
         "tool_setup_req_second",
     ]
     # Opened, not refused: the task was sent no result for either page.
-    assert not [e for e, _ in transport.durable if isinstance(e.msg_content, ToolSetupResultV1)]
+    assert transport.durable == []
+    assert gateway_protocol1_harness(gateway).js.tool_setup_results() == []
     assert (
         f"event=gateway_reply_leftover_passed_on correlation_id={CHAT_REQUEST} task_id={TASK} "
-        f"message_id={second.msg_header.message_id} content_type=ToolSetupRequestV1 "
+        f"message_id={second_message_id[0]} content_type=ToolSetupRequestV1 "
         "content_id=tool_setup_req_second route=response"
     ) in caplog.text
 
 
-async def _live_reply_with_two_pages(gateway, envelope) -> tuple[MessageEnvelope, MessageEnvelope]:
+async def _live_reply_with_two_pages(gateway) -> tuple[str, str]:
     """The first page ends the live reply's wait; the second is still queued on it when it closes."""
 
     client = gateway._manager_client
-    first = _page(envelope, "tool_setup_req_first", tool_id="cli:huggingface")
-    second = _page(envelope, "tool_setup_req_second", tool_id="http:registrar_two")
     async with client.response_channel(CHAT_REQUEST, task_id=TASK):
-        await client.handle_response(first)
-        await client.handle_response(second)
+        first_msg_id = await _deliver_setup_page_p1(gateway, "tool_setup_req_first", tool_id="cli:huggingface")
+        second_msg_id = await _deliver_setup_page_p1(gateway, "tool_setup_req_second", tool_id="http:registrar_two")
         await gateway._response_coordinator.await_terminal_response(
             correlation_id=CHAT_REQUEST, session_key=SESSION, query_handler=None, response_task_id=TASK
         )
-    return first, second
+    return first_msg_id, second_msg_id
 
 
-def _results(transport) -> list[tuple[str, str, str | None]]:
-    """The setup results sent to the task: (page, status, reason)."""
+def _results(gateway) -> list[tuple[str, str, str | None]]:
+    """The protocol 1 setup results sent to the task: (page, status, reason)."""
 
-    return [
-        (e.msg_content.setup_request_id, e.msg_content.status, e.msg_content.reason_code)
-        for e, _ in transport.durable
-        if isinstance(e.msg_content, ToolSetupResultV1)
-    ]
+    out: list[tuple[str, str, str | None]] = []
+    for frame in gateway_protocol1_harness(gateway).js.tool_setup_results():
+        decoded = decode_captured_tool_setup_result(frame)
+        out.append((decoded.setup_request_id, decoded.status, decoded.reason_code))
+    return out
 
 
 @pytest.mark.asyncio
@@ -147,7 +254,7 @@ def _results(transport) -> list[tuple[str, str, str | None]]:
 async def test_a_leftover_setup_page_that_fails_to_open_is_tried_again_or_refused_to_its_task(
     chat, monkeypatch, opening
 ):
-    gateway, envelope, _create, transport = chat
+    gateway, _envelope, _create, transport = chat
     leftovers = gateway._manager_client._leftovers
     # The response receiver waits 10 s between tries; the same number of tries, quickly.
     leftovers._retry_seconds = 0.01
@@ -163,21 +270,22 @@ async def test_a_leftover_setup_page_that_fails_to_open_is_tried_again_or_refuse
 
     monkeypatch.setattr(handoffs, "try_present", flaky_present)
 
-    await _live_reply_with_two_pages(gateway, envelope)
+    await _live_reply_with_two_pages(gateway)
     await _passed_on(gateway._manager_client, CHAT_REQUEST)
 
     setups = gateway.state_store.tool_setup_repository
+    assert transport.durable == []
     if opening == "fails_once":
         assert tries == ["tool_setup_req_second"] * 2
         assert _listed(gateway) == ["tool_setup_req_second"]
         assert setups.get_tool_setup("tool_setup_req_second").status == "waiting"
-        assert _results(transport) == []
+        assert _results(gateway) == []
     else:
         # Every try the response receiver would have made, then the task is told rather than left waiting.
         assert leftovers._attempts > 1
         assert tries == ["tool_setup_req_second"] * leftovers._attempts
         assert setups.get_tool_setup("tool_setup_req_second") is None
-        assert _results(transport) == [("tool_setup_req_second", "unavailable", "tool_setup_chat_not_waiting")]
+        assert _results(gateway) == [("tool_setup_req_second", "unavailable", "tool_setup_chat_not_waiting")]
 
 
 # Shutdown --------------------------------------------------------------------------------
@@ -187,7 +295,7 @@ async def test_a_leftover_setup_page_that_fails_to_open_is_tried_again_or_refuse
 async def test_a_leftover_setup_page_cut_off_by_shutdown_is_refused_to_its_task(chat, caplog):
     """A planned restart while the second page of a set_up_tools wave is being opened."""
 
-    gateway, envelope, create, transport = chat
+    gateway, _envelope, create, transport = chat
     caplog.set_level(logging.WARNING)
     opened = create.return_value
     second_opening = asyncio.Event()
@@ -199,16 +307,17 @@ async def test_a_leftover_setup_page_cut_off_by_shutdown_is_refused_to_its_task(
         return opened
 
     create.side_effect = broker_call
-    _first, second = await _live_reply_with_two_pages(gateway, envelope)
+    _first_msg_id, second_msg_id = await _live_reply_with_two_pages(gateway)
     await asyncio.wait_for(second_opening.wait(), timeout=5)
 
     await gateway.close()
 
     assert gateway.state_store.tool_setup_repository.get_tool_setup("tool_setup_req_second") is None
-    assert _results(transport) == [("tool_setup_req_second", "unavailable", "tool_setup_chat_not_waiting")]
+    assert transport.durable == []
+    assert _results(gateway) == [("tool_setup_req_second", "unavailable", "tool_setup_chat_not_waiting")]
     assert (
         f"event=gateway_reply_leftover_not_passed_on reason=gateway_stopping correlation_id={CHAT_REQUEST} "
-        f"task_id={TASK} message_id={second.msg_header.message_id} content_type=ToolSetupRequestV1 "
+        f"task_id={TASK} message_id={second_msg_id} content_type=ToolSetupRequestV1 "
         "content_id=tool_setup_req_second route=response"
     ) in caplog.text
 
@@ -236,59 +345,54 @@ async def test_two_setup_pages_through_a_web_chat_send_keep_their_order(chat, mo
         chat_id="web-chat",
         owner_canonical_user_id=owner,
     )
-    client = gateway._manager_client
     opened = create.return_value
-    pages: dict[str, MessageEnvelope] = {}
-
-    from tests.protocol1_work_support import CapturedProtocol1Frame, attach_gateway_protocol1_work
-
-    def page_for_request(task_id: str, corr_id: str | None, conv_id: str | None, setup_request_id: str, tool_id: str) -> MessageEnvelope:
-        return MessageEnvelope(
-            msg_content=ToolSetupRequestV1(
-                setup_request_id=setup_request_id,
-                parent_task_id=task_id,
-                tool_id=tool_id,
-                kind="account_link",
-                owner="person",
-                reason=f"Set up {tool_id} so I can compare the two accounts.",
-            ),
-            msg_meta=MessageMeta(
-                msg_correlation_id=corr_id,
-                conversation_id=conv_id,
-                gateway_context=GatewayContext(
-                    delivery_ref=p1.delivery_refs.ref("session_send"),
-                    canonical_user_id=owner,
-                ),
-            ),
-            msg_header=MessageHeader(
-                from_agent_id=gateway.config.manager.manager_agent_id,
-                to_routing_path=gateway.config.manager.response_queue_name,
-                agent_signature="",
-            ),
-        )
+    captured_context: dict[str, object] = {}
 
     async def broker_call(request):
         if arrival == "during_the_first_pages_broker_call" and request.request_id == "send_first":
-            await client.handle_response(pages["second"])
+            await _deliver_setup_page_p1(
+                gateway,
+                "send_second",
+                tool_id="http:registrar_two",
+                task_id=str(captured_context["task_id"]),
+                session_key="session_send",
+                request_id=str(captured_context["request_id"]),
+                authority=captured_context["authority"],  # type: ignore[arg-type]
+            )
         return dict(opened, tool_display_name=f"Tool for {request.request_id}")
 
     create.side_effect = broker_call
 
     async def on_p1_publish(captured: CapturedProtocol1Frame) -> None:
-        if captured.kind != "task.request" or pages:
+        if captured.kind != "task.request" or captured_context:
             return
         task_id = str(captured.body["task_id"])
-        work = captured.body.get("work") or {}
         req_record = gateway.state_store.get_request_by_task_id(task_id)
-        corr_id = req_record.correlation_id if req_record is not None else None
-        conv_id = work.get("conversation_id")
-        pages["first"] = page_for_request(task_id, corr_id, conv_id, "send_first", "cli:huggingface")
-        pages["second"] = page_for_request(task_id, corr_id, conv_id, "send_second", "http:registrar_two")
-        await client.handle_response(pages["first"])
+        request_id = req_record.correlation_id if req_record is not None else task_id
+        captured_context["task_id"] = task_id
+        captured_context["request_id"] = request_id
+        captured_context["authority"] = captured.authority
+        await _deliver_setup_page_p1(
+            gateway,
+            "send_first",
+            tool_id="cli:huggingface",
+            task_id=task_id,
+            session_key="session_send",
+            request_id=request_id,
+            authority=captured.authority,
+        )
         if arrival == "before_the_wait":
-            await client.handle_response(pages["second"])
+            await _deliver_setup_page_p1(
+                gateway,
+                "send_second",
+                tool_id="http:registrar_two",
+                task_id=task_id,
+                session_key="session_send",
+                request_id=request_id,
+                authority=captured.authority,
+            )
 
-    p1 = attach_gateway_protocol1_work(gateway, on_publish=on_p1_publish)
+    attach_gateway_protocol1_work(gateway, on_publish=on_p1_publish)
 
     response = await gateway.application.send_user_message(
         "compare the two registrar accounts",
@@ -318,17 +422,19 @@ async def test_two_setup_pages_through_a_web_chat_send_keep_their_order(chat, mo
 
 @pytest.mark.asyncio
 async def test_a_notification_left_on_the_live_reply_reaches_the_chat(chat):
-    gateway, envelope, _create, _transport = chat
+    gateway, _envelope, _create, _transport = chat
     # Quiet hours would hold a non-urgent notice for the digest; this test is about it not being lost.
     gateway.config.delivery.quiet_hours.enabled = False
     client = gateway._manager_client
     owner = gateway.config.user.canonical_user_id
-    notice = envelope.model_copy(deep=True)
-    notice.msg_content = UserNotification(text="Both setup pages are open; I will continue once they are done.", source_task_id=TASK)
+    notice_content = UserNotification(
+        text="Both setup pages are open; I will continue once they are done.",
+        source_task_id=TASK,
+    )
 
     async with client.response_channel(CHAT_REQUEST, task_id=TASK):
-        await client.handle_response(_page(envelope, "tool_setup_req_first", tool_id="cli:huggingface"))
-        await client.handle_response(notice)
+        await _deliver_setup_page_p1(gateway, "tool_setup_req_first", tool_id="cli:huggingface")
+        await _deliver_person_notify_p1(gateway, notice_content)
         await gateway._response_coordinator.await_terminal_response(
             correlation_id=CHAT_REQUEST, session_key=SESSION, query_handler=None, response_task_id=TASK
         )
@@ -340,13 +446,13 @@ async def test_a_notification_left_on_the_live_reply_reaches_the_chat(chat):
         return [message.content for message in history.messages if message.message_type == "user_notification"]
 
     await _until(lambda: bool(shown()), what="the notification is in the chat history")
-    assert shown() == [notice.msg_content.text]
+    assert shown() == [notice_content.text]
 
 
 # A3: a timed-out wait ---------------------------------------------------------------------
 
 
-def _chat_that_cannot_show_late_pages(gateway, envelope) -> MessageEnvelope:
+def _chat_that_cannot_show_late_pages(gateway) -> tuple[str, str, str, str]:
     """A Telegram request waiting on its task: late setup pages are shown only in Web Chat."""
 
     owner = gateway.config.user.canonical_user_id
@@ -371,16 +477,7 @@ def _chat_that_cannot_show_late_pages(gateway, envelope) -> MessageEnvelope:
         owner_canonical_user_id=owner,
     )
     store.update_request_coordination("correlation_telegram", status="running", active_task_id="task_telegram")
-    page = _page(envelope, "tool_setup_req_telegram", tool_id="http:registrar_two")
-    page.msg_content.parent_task_id = "task_telegram"
-    page.msg_meta = MessageMeta(
-        msg_correlation_id="correlation_telegram",
-        conversation_id="conversation_telegram",
-        gateway_context=GatewayContext(
-            session_key="session_telegram", canonical_user_id=owner, channel_name="telegram", chat_id="telegram-chat"
-        ),
-    )
-    return page
+    return "correlation_telegram", "task_telegram", "session_telegram", "tool_setup_req_telegram"
 
 
 @pytest.mark.asyncio
@@ -388,16 +485,14 @@ def _chat_that_cannot_show_late_pages(gateway, envelope) -> MessageEnvelope:
 async def test_a_setup_page_left_on_a_timed_out_wait_ends_in_a_result_the_task_receives(chat, chat_kind):
     """Opened where the chat shows late pages, otherwise refused with a result to the task; never lost."""
 
-    gateway, envelope, _create, transport = chat
+    gateway, _envelope, _create, transport = chat
     client = gateway._manager_client
     coordinator = gateway._response_coordinator
     coordinator._settings = dataclasses.replace(coordinator._settings, request_timeout_seconds=0.05)
     if chat_kind == "web_chat":
-        correlation_id, task_id, session_key = CHAT_REQUEST, TASK, SESSION
-        page = _page(envelope, "tool_setup_req_late", tool_id="http:registrar_two")
+        correlation_id, task_id, session_key, page_id = CHAT_REQUEST, TASK, SESSION, "tool_setup_req_late"
     else:
-        correlation_id, task_id, session_key = "correlation_telegram", "task_telegram", "session_telegram"
-        page = _chat_that_cannot_show_late_pages(gateway, envelope)
+        correlation_id, task_id, session_key, page_id = _chat_that_cannot_show_late_pages(gateway)
 
     async def submission():
         # Like interactive_submission._submit_new_task: the wait ends with a timeout.
@@ -408,16 +503,25 @@ async def test_a_setup_page_left_on_a_timed_out_wait_ends_in_a_result_the_task_r
                 )
             finally:
                 # The page arrives as the wait gives up, before the wait has closed.
-                await client.handle_response(page)
+                await _deliver_setup_page_p1(
+                    gateway,
+                    page_id,
+                    tool_id="http:registrar_two",
+                    task_id=task_id,
+                    session_key=session_key,
+                    request_id=correlation_id,
+                )
 
     with pytest.raises(TimeoutError):
         await submission()
     assert gateway.state_store.get_request(correlation_id).status == "timed_out"
 
     def results() -> list[ToolSetupResultV1]:
-        return [e.msg_content for e, _ in transport.durable if isinstance(e.msg_content, ToolSetupResultV1)]
+        return [
+            decode_captured_tool_setup_result(frame)
+            for frame in gateway_protocol1_harness(gateway).js.tool_setup_results()
+        ]
 
-    page_id = page.msg_content.setup_request_id
     if chat_kind == "web_chat":
         # A timed-out request still runs, so its late page opens; the task gets the page's own result later.
         await _until(lambda: _listed(gateway) == [page_id], what="the late page's card is listed")
@@ -432,6 +536,7 @@ async def test_a_setup_page_left_on_a_timed_out_wait_ends_in_a_result_the_task_r
             "tool_setup_chat_not_waiting",
         )
         assert _listed(gateway) == []
+    assert transport.durable == []
 
 
 # How each leftover is handled: by the way it came in (manager client) -------------------

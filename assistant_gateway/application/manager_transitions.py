@@ -91,6 +91,7 @@ class GatewayManagerTransitionApplication:
         manager: GatewayManagerClient,
         responses: GatewayResponseCoordinator,
         event_output: GatewayEventOutput,
+        wake_credential_results: Callable[[], Awaitable[object] | object] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -99,6 +100,7 @@ class GatewayManagerTransitionApplication:
         self._proactive_sessions = proactive_sessions
         self._maintenance = maintenance
         self._kept_results = kept_results
+        self._wake_credential_results = wake_credential_results
         self._manager = manager
         self._responses = responses
         self._event_output = event_output
@@ -159,19 +161,31 @@ class GatewayManagerTransitionApplication:
         # reaches this through GatewayManagerClient.set_lead (assistant_gateway.team_view.TeamLeadFollower). A
         # failed send is logged by _step; the next transition, page end or gateway start sends the results.
         await self._step("resend_kept_results", transition, self._kept_results.resend_kept_results)
+        if self._wake_credential_results is not None:
+            await self._step("wake_credential_results", transition, self._wake_kept_credential_results)
 
     async def handle_lead_confirmed(self, transition: GatewayManagerTransition) -> None:
         """The team's records name the lead chats already go to (``GatewayManagerClient.confirm_lead``).
 
-        Nothing changed, so there is no schedule check, notice or hook; only the setup results kept for the team
-        lead are sent, so they never wait for a lead change when the route saved by the previous run is the live
-        lead. Before ``start`` (the gateway's start decision) and after ``stop`` it does nothing; the lead
-        follower never confirms its start decision (``TeamLeadFollower``).
+        Nothing changed, so there is no schedule check, notice or hook; only the setup and credential form
+        results kept for the team lead are sent/woken, so they never wait for a lead change when the route saved
+        by the previous run is the live lead. Before ``start`` (the gateway's start decision) and after ``stop``
+        it does nothing; the lead follower never confirms its start decision (``TeamLeadFollower``).
         """
 
         if not self._active:
             return
         await self._step("resend_kept_results", transition, self._kept_results.resend_kept_results)
+        if self._wake_credential_results is not None:
+            await self._step("wake_credential_results", transition, self._wake_kept_credential_results)
+
+    async def _wake_kept_credential_results(self) -> object:
+        if self._wake_credential_results is None:
+            return None
+        result = self._wake_credential_results()
+        if inspect.isawaitable(result):
+            return await result
+        return result
 
     async def handle_unavailable(self, transition: GatewayManagerTransition) -> None:
         """The notice, the hook (pausing Telegram polling) and failing people's waiting replies, each on its own:

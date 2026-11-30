@@ -3,33 +3,33 @@
 Credential forms (``credential_workflow``) and tool setup pages
 (``tool_setup``) finish in the person's browser. When one ends, the gateway
 records that the chat request now waits for the resumed task's reply and
-wakes the team lead with a durable envelope that carries the secret-free
-result. Both workflows use this one publisher, so the envelope, the request
-record and the handling of a result that cannot be sent stay the same.
+wakes the team lead with a signed protocol 1 frame (``credential.form.result``
+or ``tool.setup.result``) carrying the secret-free result. Both workflows use
+this one publisher, so the request record and the handling of a result that
+cannot be sent stay the same.
 
 A result is addressed when it is sent, to the team lead known at that
-moment, and its NATS message id names that lead
-(``secure_result:<kind>:<result id>:<lead id>``): NATS drops a repeated id
-for its duplicate window (600 seconds), so a result sent again to a
-replacement lead must not reuse the id of the copy sent to the old one, while
-a retry to the same lead still counts as a repeat. When no lead is known the
-chat request is left as it was; when a lead is known the request is recorded
-as waiting for the result before the publish (so a fast reply is never
-overwritten), and a publish that then fails (NATS disconnected) leaves it
-waiting for a result that is still kept. Either way the caller keeps the
-result, and the chat request never gets a finished status from it: a
-credential form's watcher retries it, and a setup page's record keeps it
-until a lead is back (``tool_setup.GatewayToolSetups.resend_kept_results``).
-Before, the publisher wrote ``manager_unavailable`` onto the chat request,
-which counts as finished although its task still ran, so the other setup
-pages' cards disappeared and later pages were refused (incident 2026-11-14
-follow-up).
+moment, and its protocol 1 idempotency key includes ``/audience/id`` so the
+``Nats-Msg-Id`` names that lead: NATS drops a repeated id for its duplicate
+window (600 seconds), so a result sent again to a replacement lead never
+reuses the id of the copy sent to the old one, while a retry to the same
+lead still counts as a repeat. When no lead is known the chat request is
+left as it was; when a lead is known the request is recorded as waiting for
+the result before the publish (so a fast reply is never overwritten), and a
+publish that then fails (NATS disconnected) leaves it waiting for a result
+that is still kept. Either way the caller keeps the result, and the chat
+request never gets a finished status from it: a credential form's watcher
+retries it, and a setup page's record keeps it until a lead is back
+(``tool_setup.GatewayToolSetups.resend_kept_results``). Before, the
+publisher wrote ``manager_unavailable`` onto the chat request, which counts
+as finished although its task still ran, so the other setup pages' cards
+disappeared and later pages were refused (incident 2026-11-14 follow-up).
 
-"Sent" means the result was accepted into the queue of the lead known then.
-A lead that stops before the gateway sees it leave the team's records
-(``assistant_gateway.team_view.TeamLeadFollower``) can still lose it, as it
-can lose any message the gateway sends it; README_ARCHITECTURE.md lists the
-other such cases.
+"Sent" means the signed protocol 1 frame was accepted into JetStream for the
+lead known then. A lead that stops before the gateway sees it leave the
+team's records (``assistant_gateway.team_view.TeamLeadFollower``) can still
+lose it, as it can lose any message the gateway sends it;
+README_ARCHITECTURE.md lists the other such cases.
 """
 
 from __future__ import annotations
@@ -41,12 +41,18 @@ from typing import Any
 
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.request_service import GatewayRequestService
+from assistant_gateway.domain.protocol1_ports import (
+    GatewayCredentialFormResultDispatch,
+    GatewayProtocol1WorkPort,
+    GatewayToolSetupResultDispatch,
+)
 # The chat request waits for a page the person is filling in.
 from assistant_gateway.domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
 from assistant_gateway.domain.sessions import SessionRecord
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, GatewayContext, MessageHeader, MessageMeta
-from custom_messages.enums import RequesterType
+from custom_messages.contracts.credentials_v1 import (
+    SecureCredentialCollectionResult,
+    ToolSetupResultV1,
+)
 
 # The page ended; the chat request waits for the resumed task's reply.
 REQUEST_STATUS_WAITING_FOR_CREDENTIAL_RESULT = "waiting_for_credential_result"
@@ -64,10 +70,10 @@ class SendOutcome(StrEnum):
     NO_ROUTE = "no_route"
     # A lead is known but the publish failed (for example NATS is disconnected).
     PUBLISH_FAILED = "publish_failed"
-    # Kept setup page results only, on a gateway with a team view: a lead is routed (a route saved by the previous
+    # Kept results on a gateway with a team view: a lead is routed (a route saved by the previous
     # run), but no team record the lead follower read names it yet, so nothing is published
-    # (tool_setup.GatewayToolSetups). With no route at all the result gets NO_ROUTE as before. The publisher never
-    # returns it.
+    # (tool_setup.GatewayToolSetups and credential_workflow.GatewayCredentialWorkflow). With no
+    # route at all the result gets NO_ROUTE as before. The publisher never returns it.
     LEAD_NOT_FROM_RECORDS = "lead_not_from_records"
 
 
@@ -85,7 +91,7 @@ class GatewayCredentialWorkflowSettings:
 
 
 class SecureResultPublisher:
-    """Wake the manager with one page result for the task that waits on it."""
+    """Wake the manager with one protocol 1 page result for the task that waits on it."""
 
     def __init__(
         self,
@@ -93,11 +99,13 @@ class SecureResultPublisher:
         settings: GatewayCredentialWorkflowSettings,
         manager_client: GatewayManagerClient,
         request_service: GatewayRequestService,
+        protocol1_work: GatewayProtocol1WorkPort | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
         self._manager_client = manager_client
         self._request_service = request_service
+        self._protocol1_work = protocol1_work
         self._logger = logger or logging.getLogger(__name__)
 
     @property
@@ -124,23 +132,24 @@ class SecureResultPublisher:
         as waiting for the resumed task's reply before the publish, so a fast
         reply cannot be overwritten by it; a failed publish leaves that waiting
         status (never a finished one) while the caller keeps the result. An
-        error recording that wait (a database error) is raised: every caller
-        keeps the result and logs it (the setup pages' send pass, the
-        credential form watcher, the refusal path).
+        error recording that wait (a database error) or a missing protocol 1
+        bridge is raised: every caller keeps the result and logs it.
         """
 
         manager_id = self._manager_client.manager_id
         if manager_id is None:
             self._log_not_sent(SendOutcome.NO_ROUTE, result, session, correlation_id, request_kind)
             return SendOutcome.NO_ROUTE
-        envelope = self._envelope(
-            result,
-            session=session,
-            correlation_id=correlation_id,
-            conversation_id=conversation_id,
-            request_kind=request_kind,
-            manager_id=manager_id,
-        )
+        if not isinstance(result, (SecureCredentialCollectionResult, ToolSetupResultV1)):
+            raise TypeError(
+                "SecureResultPublisher only sends SecureCredentialCollectionResult or "
+                f"ToolSetupResultV1, got {type(result).__name__}."
+            )
+        if self._protocol1_work is None:
+            raise RuntimeError(
+                f"Gateway protocol 1 work bridge is required to send {request_kind} "
+                f"(result_id={result.get_id()})."
+            )
         self._request_service.record(
             correlation_id=correlation_id,
             session_key=session.session_key,
@@ -151,51 +160,41 @@ class SecureResultPublisher:
             status=REQUEST_STATUS_WAITING_FOR_CREDENTIAL_RESULT,
         )
         try:
-            await self._manager_client.publish_durable(envelope, routing_key=manager_id)
+            if isinstance(result, SecureCredentialCollectionResult):
+                dispatch_result = await self._protocol1_work.send_credential_form_result(
+                    GatewayCredentialFormResultDispatch(
+                        result=result,
+                        manager_id=manager_id,
+                        correlation_id=correlation_id,
+                    )
+                )
+            else:
+                dispatch_result = await self._protocol1_work.send_tool_setup_result(
+                    GatewayToolSetupResultDispatch(
+                        result=result,
+                        manager_id=manager_id,
+                        correlation_id=correlation_id,
+                    )
+                )
         except Exception as error:  # noqa: BLE001 - the caller keeps the result and sends it again
             self._log_not_sent(
                 SendOutcome.PUBLISH_FAILED, result, session, correlation_id, request_kind,
                 manager_id=manager_id, error=error,
             )
             return SendOutcome.PUBLISH_FAILED
+        if not bool(getattr(dispatch_result, "published", False)):
+            reason = getattr(dispatch_result, "reason", None)
+            self._log_not_sent(
+                SendOutcome.PUBLISH_FAILED,
+                result,
+                session,
+                correlation_id,
+                request_kind,
+                manager_id=manager_id,
+                error_type=str(reason) if reason else None,
+            )
+            return SendOutcome.PUBLISH_FAILED
         return SendOutcome.SENT
-
-    def _envelope(
-        self,
-        result: Any,
-        *,
-        session: SessionRecord,
-        correlation_id: str,
-        conversation_id: str | None,
-        request_kind: str,
-        manager_id: str,
-    ) -> MessageEnvelope:
-        """The durable envelope for one send, addressed to ``manager_id`` under a message id naming it."""
-
-        return MessageEnvelope(
-            msg_content=result,
-            msg_meta=MessageMeta(
-                from_agent_name=self._settings.user_display_name,
-                msg_correlation_id=correlation_id,
-                conversation_id=conversation_id,
-                request_timezone=self._settings.request_timezone,
-                requester_type=RequesterType.USER_REQUESTER,
-                is_response_requested=True,
-                gateway_context=GatewayContext(
-                    gateway_instance_name=self._settings.gateway_instance_name,
-                    canonical_user_id=session.owner_canonical_user_id,
-                    delivery_mode=DELIVERY_MODE_INTERACTIVE,
-                    schedule_owner_agent_id=manager_id,
-                ),
-            ),
-            msg_header=MessageHeader(
-                idempotency_key=f"secure_result:{request_kind}:{result.get_id()}:{manager_id}",
-                from_agent_id=self._settings.response_route,
-                to_routing_path=manager_id,
-                response_routing_key=self._settings.response_route,
-                agent_signature="",
-            ),
-        )
 
     def _log_not_sent(
         self,
@@ -207,7 +206,9 @@ class SecureResultPublisher:
         *,
         manager_id: str | None = None,
         error: Exception | None = None,
+        error_type: str | None = None,
     ) -> None:
+        resolved_error_type = error_type or (type(error).__name__ if error is not None else None)
         self._logger.warning(
             "A secure page result was not sent to the team lead; its owner keeps it and sends it again. "
             "event=gateway_secure_result_not_sent reason=%s correlation_id=%s session_key=%s request_kind=%s "
@@ -218,7 +219,7 @@ class SecureResultPublisher:
             request_kind,
             result.get_id(),
             manager_id or "-",
-            type(error).__name__ if error is not None else "-",
+            resolved_error_type or "-",
         )
 
 

@@ -48,6 +48,11 @@ from assistant_gateway.gateway import UserGateway
 from custom_messages.contracts.credentials_v1 import ToolSetupKind, ToolSetupRequestV1, ToolSetupResultV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.wire.frame import idempotency_key as wire_idempotency_key
+from tests.protocol1_work_support import (
+    attach_gateway_protocol1_work,
+    decode_captured_tool_setup_result,
+)
 from tests.test_gateway_account_links import (  # noqa: F401 - pytest fixtures
     BROKER_TOKEN,
     PUBLIC_BROKER_BASE,
@@ -115,10 +120,13 @@ async def _request_setup(gateway: UserGateway, **fields):
 
 
 async def _results(transport, count: int = 1, *, timeout: float = 5.0) -> list[ToolSetupResultV1]:
+    harness = transport._p1_test_harness
+
     async def wait() -> list[ToolSetupResultV1]:
-        while len([e for e, _ in transport.durable if isinstance(e.msg_content, ToolSetupResultV1)]) < count:
+        while len(harness.js.tool_setup_results()) < count:
             await asyncio.sleep(0.01)
-        return [e.msg_content for e, _ in transport.durable if isinstance(e.msg_content, ToolSetupResultV1)]
+        assert transport.durable == []
+        return [decode_captured_tool_setup_result(frame) for frame in harness.js.tool_setup_results()]
 
     return await asyncio.wait_for(wait(), timeout=timeout)
 
@@ -181,10 +189,12 @@ async def test_account_link_page_opens_for_the_task_person_and_reports_the_link(
     assert (result.tool_id, result.kind, result.owner) == ("http:portainer", "account_link", "person")
     assert result.link_id == "account_link_portainer"
     assert result.message == "The account link for Portainer is done."
-    envelope, routing_key = transport.durable[-1]
-    assert routing_key == gateway.config.manager.manager_agent_id
-    assert envelope.msg_meta.msg_correlation_id == CHAT_REQUEST
-    assert envelope.msg_meta.gateway_context.canonical_user_id == owner
+    assert transport.durable == []
+    captured = transport._p1_test_harness.js.tool_setup_results()[-1]
+    assert captured.frame["audience"]["id"] == gateway.config.manager.manager_agent_id
+    assert captured.idempotency_key == wire_idempotency_key(
+        "tool.setup.result", "tool_setup_req_test", gateway.config.manager.manager_agent_id
+    )
     record = gateway.state_store.get_request(CHAT_REQUEST)
     assert (record.request_kind, record.followup_to_task_id) == ("tool_setup_result", TASK)
     assert _setups(gateway).get_tool_setup("tool_setup_req_test").status == "completed"
@@ -992,6 +1002,7 @@ async def chat_setup_gateway(tmp_path, fake_broker):  # noqa: F811 - the importe
         manager_transport=transport,
         secure_broker=client,
     )
+    transport._p1_test_harness = attach_gateway_protocol1_work(gateway)
     gateway._credential_workflow._settings = replace(gateway._credential_workflow._settings, poll_interval_seconds=0.01)
     gateway._credential_workflow.link_results._poll_interval_seconds = 0.01
     _waiting_task(gateway, owner=gateway.config.user.canonical_user_id)
@@ -1484,6 +1495,26 @@ async def flaky_gateway(tmp_path, fake_broker):  # noqa: F811 - the imported pyt
         manager_transport=transport,
         secure_broker=client,
     )
+    harness = attach_gateway_protocol1_work(gateway)
+    real_publish = harness.js.publish
+
+    async def flaky_p1_publish(subject: str, payload: bytes, *, headers=None, timeout=None):
+        import json
+
+        parsed = json.loads(bytes(payload).decode("utf-8"))
+        hdrs = {str(k): str(v) for k, v in (headers or {}).items()}
+        if parsed.get("kind") == "tool.setup.result":
+            transport.entered.set()
+            transport.attempts.append((str(parsed["audience"]["id"]), hdrs.get("Nats-Msg-Id")))
+            if transport.release is not None:
+                await transport.release.wait()
+            if transport.failures:
+                transport.failures -= 1
+                raise ConnectionError("nats: connection closed")
+        return await real_publish(subject, payload, headers=headers, timeout=timeout)
+
+    harness.js.publish = flaky_p1_publish  # type: ignore[method-assign]
+    transport._p1_test_harness = harness
     gateway._credential_workflow._settings = replace(gateway._credential_workflow._settings, poll_interval_seconds=0.01)
     original_retry = tool_setup_module.SECURE_RESULT_RETRY_MIN_SECONDS
     tool_setup_module.SECURE_RESULT_RETRY_MIN_SECONDS = 0.01
@@ -1494,12 +1525,16 @@ async def flaky_gateway(tmp_path, fake_broker):  # noqa: F811 - the imported pyt
 
 
 def _setup_results(transport) -> list[tuple[ToolSetupResultV1, str, str]]:
-    """Each setup result sent: the result, the lead's queue it went to and its NATS message id."""
+    """Each protocol 1 tool.setup.result sent: the result, target lead, and Nats-Msg-Id."""
 
+    assert getattr(transport, "durable", []) == []
     return [
-        (envelope.msg_content, routing_key, envelope.msg_header.idempotency_key)
-        for envelope, routing_key in transport.durable
-        if isinstance(envelope.msg_content, ToolSetupResultV1)
+        (
+            decode_captured_tool_setup_result(frame),
+            str(frame.frame["audience"]["id"]),
+            str(frame.idempotency_key or ""),
+        )
+        for frame in transport._p1_test_harness.js.tool_setup_results()
     ]
 
 
@@ -1548,6 +1583,7 @@ async def test_a_page_ending_without_a_team_lead_keeps_its_result_for_the_next_s
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
         manager_transport=after_restart,
     )
+    after_restart._p1_test_harness = attach_gateway_protocol1_work(restarted)
     # This gateway has no team view, so it uses its saved route as it is and sends the kept results at start
     # (resend_kept_results_at_start); with a team view the lead follower sends them once the records name the
     # lead (tests/test_gateway_team_view.py).
@@ -1579,7 +1615,7 @@ async def test_a_page_ending_without_a_team_lead_keeps_its_result_for_the_next_s
 
     [(result, queue, message_id)] = _setup_results(after_restart)
     assert (result.setup_request_id, result.reason_code) == ("tool_setup_req_old", "tool_setup_page_not_watched")
-    assert (queue, message_id) == (lead, f"secure_result:tool_setup_result:tool_setup_req_old:{lead}")
+    assert (queue, message_id) == (lead, wire_idempotency_key("tool.setup.result", "tool_setup_req_old", lead))
     assert result.broker_session_id is None
     sent = restarted.state_store.tool_setup_repository.get_tool_setup("tool_setup_req_old")
     assert (sent.result_state, sent.result_json) == ("sent", None), "the kept copy goes once it is sent"
@@ -1605,6 +1641,7 @@ async def test_a_gateway_without_a_team_view_sends_kept_results_at_its_full_star
     gateway = UserGateway(
         config, output_sink=None, state_store=GatewayStateStore(str(tmp_path / "gateway.db")), manager_runtime=runtime
     )
+    runtime._p1_test_harness = attach_gateway_protocol1_work(gateway)
     assert gateway._team_view is None
     _waiting_task(gateway, owner=gateway.config.user.canonical_user_id)
     _kept_result_row(gateway, "tool_setup_req_kept")
@@ -1616,7 +1653,9 @@ async def test_a_gateway_without_a_team_view_sends_kept_results_at_its_full_star
         await asyncio.sleep(0.1)
         [(result, queue, message_id)] = _setup_results(runtime)
         assert (result.setup_request_id, queue, message_id) == (
-            "tool_setup_req_kept", "lead_saved", "secure_result:tool_setup_result:tool_setup_req_kept:lead_saved"
+            "tool_setup_req_kept",
+            "lead_saved",
+            wire_idempotency_key("tool.setup.result", "tool_setup_req_kept", "lead_saved"),
         )
         assert _setups(gateway).get_tool_setup("tool_setup_req_kept").result_state == "sent"
     finally:
@@ -1668,9 +1707,10 @@ async def test_a_result_kept_under_one_lead_is_sent_to_the_next_under_its_own_me
     [(result, queue, message_id)] = _setup_results(transport)
     assert result.setup_request_id == "tool_setup_req_old"
     assert transport.attempts == [
-        (first_lead, f"secure_result:tool_setup_result:tool_setup_req_old:{first_lead}"),
-        ("manager_replacement", "secure_result:tool_setup_result:tool_setup_req_old:manager_replacement"),
+        (first_lead, wire_idempotency_key("tool.setup.result", "tool_setup_req_old", first_lead)),
+        ("manager_replacement", wire_idempotency_key("tool.setup.result", "tool_setup_req_old", "manager_replacement")),
     ], "each lead gets its own message id, so NATS does not drop the copy for the new lead as a repeat"
+    assert transport.attempts[0][1] != transport.attempts[1][1]
     assert (queue, message_id) == transport.attempts[-1]
 
 

@@ -871,16 +871,26 @@ def _optional_nonempty_str(mapping: Mapping[str, Any], key: str) -> Optional[str
     return stripped or None
 
 
+_MANUAL_SIGNUP_RESULT_FLOWS = frozenset(
+    {"manual_signup", "signup_manual_fallback", "manual_signup_fallback", "approved_signup"}
+)
+
+
 def _wire_flow_for_credential_result(result: SecureCredentialCollectionResult) -> str:
     raw_flow = str((result.metadata or {}).get("flow") or "").strip().lower()
     if raw_flow:
         if raw_flow in CREDENTIAL_DELETION_FLOWS or raw_flow == "delete":
             return "delete"
-        if raw_flow == "manual_signup":
+        if raw_flow in _MANUAL_SIGNUP_RESULT_FLOWS:
             return "manual_signup"
         if raw_flow in {"credential_collection", "collect", "signup"}:
             return "collect"
-        raise ValueError(f"Unsupported credential.form.result flow {raw_flow!r}")
+        _LOGGER.warning(
+            "Normalized unrecognized credential.form.result flow using status fallback. "
+            "event=gateway_protocol1_credential_result_flow_normalized raw_flow=%s status=%s",
+            raw_flow,
+            result.status,
+        )
     if result.status == "credential_deleted":
         return "delete"
     if result.status in {"manual_signup_required", "manual_signup_collected", "signup_completed", "signup_failed"}:
@@ -909,33 +919,58 @@ def _encode_result_credential_field(name: str, spec: Mapping[str, Any]) -> dict[
     clean_name = name.strip()
     if not clean_name or len(clean_name) > 120:
         raise ValueError(f"Invalid credential.form.result field name {name!r}")
-    raw_kind = str(spec.get("kind") or "custom").strip()
-    if raw_kind not in PROTOCOL1_CREDENTIAL_FIELD_KINDS:
-        raise ValueError(f"Unsupported credential.form.result field kind {raw_kind!r}")
-    raw_source = str(spec.get("value_source") or "user_input").strip()
-    if raw_source not in PROTOCOL1_CREDENTIAL_VALUE_SOURCES:
-        raise ValueError(f"Unsupported credential.form.result field value_source {raw_source!r}")
     raw_visibility = str(spec.get("visibility") or "").strip()
-    is_secret = (
-        raw_visibility == "secret"
-        or bool(spec.get("secret"))
-        or raw_kind not in PROTOCOL1_CREDENTIAL_VISIBLE_KINDS
-    )
+    raw_kind = str(spec.get("kind") or "custom").strip()
+    if raw_kind in PROTOCOL1_CREDENTIAL_FIELD_KINDS:
+        is_secret = (
+            raw_visibility == "secret"
+            or bool(spec.get("secret"))
+            or raw_kind not in PROTOCOL1_CREDENTIAL_VISIBLE_KINDS
+        )
+        kind = raw_kind
+    else:
+        is_secret = (
+            raw_visibility == "secret"
+            or bool(spec.get("secret"))
+            or raw_visibility != "metadata_visible"
+        )
+        kind = "secret" if is_secret else "custom"
+        _LOGGER.warning(
+            "Normalized unrecognized credential.form.result field kind for wire encoding. "
+            "event=gateway_protocol1_credential_result_kind_normalized field_name=%s raw_kind=%s normalized_kind=%s",
+            clean_name,
+            raw_kind,
+            kind,
+        )
+    raw_source = str(spec.get("value_source") or "").strip()
+    if raw_source in PROTOCOL1_CREDENTIAL_VALUE_SOURCES:
+        value_source = raw_source
+    else:
+        value_source = "user_input" if is_secret else "user_or_agent_supplied_metadata"
+        if raw_source:
+            _LOGGER.warning(
+                "Normalized broker-internal credential.form.result value_source for wire encoding. "
+                "event=gateway_protocol1_credential_result_source_normalized "
+                "field_name=%s raw_value_source=%s normalized_value_source=%s",
+                clean_name,
+                raw_source,
+                value_source,
+            )
     if is_secret:
         leaked = spec.get("value")
         if leaked is not None and str(leaked) != "":
             raise ValueError(f"Secret credential field {clean_name!r} must not carry a value on the wire.")
         return {
             "name": clean_name,
-            "kind": raw_kind,
+            "kind": kind,
             "visibility": "secret",
-            "value_source": raw_source,
+            "value_source": value_source,
         }
     encoded: dict[str, Any] = {
         "name": clean_name,
-        "kind": raw_kind,
+        "kind": kind,
         "visibility": "metadata_visible",
-        "value_source": raw_source,
+        "value_source": value_source,
     }
     raw_val = spec.get("value")
     if raw_val is not None:

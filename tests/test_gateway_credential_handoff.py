@@ -23,7 +23,7 @@ from assistant_gateway.application.request_service import request_task_ended
 from assistant_gateway.application.tool_setup import PageEnding
 from assistant_gateway.domain.request_state import RequestRecord
 from assistant_gateway.interactive_apps.website_handlers.workflows import WebsiteWorkflowHandlers
-from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
+from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import TaskSteering, TaskSteeringInterruptRecord
 from custom_messages.contracts.tool_setup_spec_v1 import ExternalSetupStepV1
@@ -32,6 +32,10 @@ from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
     GatewayContext,
+)
+from tests.protocol1_work_support import (
+    decode_captured_tool_setup_result,
+    gateway_protocol1_harness,
 )
 from tests.test_gateway_phase1 import (
     _build_test_config,
@@ -261,8 +265,9 @@ async def test_delegated_setup_without_chat_request_gets_its_own_form(handoff):
         source="task_request",
     )
     assert finished
-    result = transport.durable[-1][0].msg_content
-    assert transport.durable[-1][0].msg_meta.msg_correlation_id == "delegated_correlation"
+    assert transport.durable == []
+    frames = gateway_protocol1_harness(gateway).js.tool_setup_results()
+    result = decode_captured_tool_setup_result(frames[-1])
     assert result.parent_task_id == "delegated_task"
     assert result.status == "declined"
     assert result.message == "The form was closed without linking anything."
@@ -352,8 +357,10 @@ async def test_broker_refusal_publishes_unavailable_and_tells_the_person_why(han
     )
     await gateway.inbound_messages.handle(envelope)
     create.assert_awaited_once()
-    assert len(transport.durable) == 1
-    result = transport.durable[0][0].msg_content
+    assert transport.durable == []
+    frames = gateway_protocol1_harness(gateway).js.tool_setup_results()
+    assert len(frames) == 1
+    result = decode_captured_tool_setup_result(frames[0])
     assert (result.status, result.owner, result.needs_administrator) == ("unavailable", "team", True)
     assert result.message == (
         "Only a team administrator or owner can link the team's account. A team administrator or "
@@ -573,7 +580,9 @@ async def test_one_page_ending_leaves_the_other_pages_card_until_its_own_page_en
 
     await _end(gateway, first_id, first_ending)
 
-    result = transport.durable[-1][0].msg_content
+    assert transport.durable == []
+    frames = gateway_protocol1_harness(gateway).js.tool_setup_results()
+    result = decode_captured_tool_setup_result(frames[-1])
     expected_status = "completed" if first_ending == "marked_done" else first_ending
     assert (result.setup_request_id, result.status) == (first_id, expected_status)
     assert gateway.state_store.get_request(CHAT_REQUEST).status == "waiting_for_credential_result"
@@ -750,13 +759,16 @@ async def _lead_announces(gateway: UserGateway, lead_id: str) -> None:
     await gateway._manager_client.set_lead(lead_id, source=team_view.SOURCE)
 
 
-def _setup_results(transport) -> list[tuple[str, str, str | None]]:
-    """Each setup result sent: its page, the lead's queue and the NATS message id."""
+def _setup_results(gateway: UserGateway) -> list[tuple[str, str, str | None]]:
+    """Each protocol 1 tool.setup.result sent: its page, target lead, and Nats-Msg-Id."""
 
     return [
-        (envelope.msg_content.setup_request_id, routing_key, envelope.msg_header.idempotency_key)
-        for envelope, routing_key in transport.durable
-        if isinstance(envelope.msg_content, ToolSetupResultV1)
+        (
+            decode_captured_tool_setup_result(frame).setup_request_id,
+            str(frame.frame["audience"]["id"]),
+            frame.idempotency_key,
+        )
+        for frame in gateway_protocol1_harness(gateway).js.tool_setup_results()
     ]
 
 
@@ -764,6 +776,8 @@ def _setup_results(transport) -> list[tuple[str, str, str | None]]:
 async def test_a_page_ending_while_the_team_lead_is_away_reaches_the_next_lead_and_keeps_the_other_cards(
     handoff, caplog
 ):
+    from custom_messages.wire.frame import idempotency_key as wire_idempotency_key
+
     gateway, envelope, _create, transport = handoff
     caplog.set_level(logging.INFO)
     _thread_request(gateway)
@@ -787,7 +801,7 @@ async def test_a_page_ending_while_the_team_lead_is_away_reaches_the_next_lead_a
         "tool_setup_req_first", person_id=gateway.config.user.canonical_user_id, step_title="Create a key"
     )
 
-    assert _setup_results(transport) == []
+    assert _setup_results(gateway) == []
     assert gateway.state_store.tool_setup_repository.get_tool_setup("tool_setup_req_first").result_state == "unsent"
     assert gateway.state_store.get_request(CHAT_REQUEST).run_state == "running"
     assert _listed(gateway) == ["tool_setup_req_sibling"] == _on_workflow_page(gateway), "the task still runs"
@@ -795,11 +809,12 @@ async def test_a_page_ending_while_the_team_lead_is_away_reaches_the_next_lead_a
 
     await _lead_announces(gateway, "manager_replacement")
 
-    assert _setup_results(transport) == [
+    assert transport.durable == []
+    assert _setup_results(gateway) == [
         (
             "tool_setup_req_first",
             "manager_replacement",
-            "secure_result:tool_setup_result:tool_setup_req_first:manager_replacement",
+            wire_idempotency_key("tool.setup.result", "tool_setup_req_first", "manager_replacement"),
         )
     ]
     assert gateway.state_store.tool_setup_repository.get_tool_setup("tool_setup_req_first").result_state == "sent"
