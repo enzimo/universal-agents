@@ -989,3 +989,208 @@ def test_only_a_schema_change_is_retried_and_only_a_bounded_number_of_times():
     with pytest.raises(sqlite3.OperationalError, match="locked"):
         sqlite_connection._execute_with_schema_retry(always("database is locked"), "x", (), db_path="x.db")
     assert len(calls) == 1, "a lock keeps its own single bounded wait"
+
+
+# --- auto_vacuum=INCREMENTAL, startup migration, incremental vacuum, and CLI compact ---
+
+
+def test_new_sqlite_database_starts_in_incremental_auto_vacuum_mode(tmp_path):
+    via_connect = str(tmp_path / "via_connect.db")
+    with connect_sqlite(via_connect) as conn:
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
+        conn.execute("INSERT INTO items VALUES (1, 'hello')")
+        conn.commit()
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+
+    via_prepare = str(tmp_path / "via_prepare.db")
+    assert prepare_sqlite_database(via_prepare) is True
+    with connect_sqlite(via_prepare) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+
+
+def test_prepare_migrates_existing_auto_vacuum_none_db_and_shrinks_file(tmp_path, caplog):
+    path = str(tmp_path / "legacy.db")
+    raw = sqlite3.connect(path)
+    try:
+        raw.execute("PRAGMA auto_vacuum = NONE")
+        raw.execute("CREATE TABLE payload (id INTEGER PRIMARY KEY, body BLOB)")
+        raw.executemany("INSERT INTO payload VALUES (?, ?)", [(i, b"x" * 4096) for i in range(400)])
+        raw.commit()
+        raw.execute("DELETE FROM payload WHERE id > 5")
+        raw.commit()
+        raw.execute("PRAGMA journal_mode=WAL")
+        assert raw.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+    finally:
+        raw.close()
+
+    size_before = os.path.getsize(path)
+    with caplog.at_level(logging.INFO, logger="storage.sqlite_connection"):
+        assert prepare_sqlite_database(path) is True
+
+    assert "event=sqlite_auto_vacuum_migration_started" in caplog.text
+    assert "event=sqlite_auto_vacuum_migration_completed" in caplog.text
+    # WAL checkpoint(TRUNCATE) + VACUUM actually shrank the .db file on disk.
+    assert os.path.getsize(path) < size_before // 2
+    # And the WAL was re-primed after TRUNCATE.
+    assert os.path.getsize(path + "-wal") > 0
+    with connect_sqlite(path) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM payload").fetchone()[0] == 6
+
+
+def test_prepare_skips_auto_vacuum_migration_without_failing_when_disk_headroom_is_tight(
+    tmp_path, monkeypatch, caplog
+):
+    path = str(tmp_path / "tight.db")
+    raw = sqlite3.connect(path)
+    try:
+        raw.execute("PRAGMA auto_vacuum = NONE")
+        raw.execute("PRAGMA journal_mode = WAL")
+        raw.execute("CREATE TABLE work (id INTEGER PRIMARY KEY, body BLOB)")
+        # Write enough frames into the WAL (NO_CKPT_ON_CLOSE keeps WAL populated).
+        raw.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        raw.executemany("INSERT INTO work VALUES (?, ?)", [(i, b"w" * 4096) for i in range(150)])
+        raw.commit()
+    finally:
+        raw.close()
+
+    db_bytes = os.path.getsize(path)
+    wal_bytes = os.path.getsize(path + "-wal")
+    assert wal_bytes > 0
+    # Provide enough space for 2 * db_bytes + 50 MiB, but NOT enough when wal_bytes is included.
+    tight_free = 2 * db_bytes + sqlite_connection.VACUUM_HEADROOM_MIN_BUFFER_BYTES + wal_bytes
+    Usage = type("Usage", (), {"free": tight_free})
+    monkeypatch.setattr(sqlite_connection.shutil, "disk_usage", lambda _p: Usage())
+
+    with caplog.at_level(logging.WARNING, logger="storage.sqlite_connection"):
+        assert prepare_sqlite_database(path) is True
+
+    assert "event=sqlite_auto_vacuum_migration_skipped" in caplog.text
+    assert "reason=insufficient_disk_headroom" in caplog.text
+    with connect_sqlite(path) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM work").fetchone()[0] == 150
+
+
+def test_incremental_vacuum_consumes_cursor_and_shrinks_file_on_disk(tmp_path, caplog):
+    path = str(tmp_path / "shrink.db")
+    with connect_sqlite(path) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+        conn.execute("CREATE TABLE rows_t (id INTEGER PRIMARY KEY, body BLOB)")
+        conn.executemany("INSERT INTO rows_t VALUES (?, ?)", [(i, b"z" * 4096) for i in range(300)])
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    size_full = os.path.getsize(path)
+
+    with connect_sqlite(path) as conn:
+        conn.execute("DELETE FROM rows_t WHERE id >= 5")
+        conn.commit()
+        freelist_before = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    assert freelist_before > 100
+
+    with caplog.at_level(logging.INFO, logger="storage.sqlite_connection"):
+        reclaimed = sqlite_connection.incremental_vacuum_sqlite(path, max_pages=500)
+    assert reclaimed > 100, "incremental_vacuum must consume its cursor to free all eligible pages"
+    assert "event=sqlite_incremental_vacuum" in caplog.text
+    assert os.path.getsize(path) < size_full // 2
+
+
+def test_prepare_instance_databases_deduplicates_and_gates_existing_single_owner_dbs(tmp_path):
+    from assistant_gateway.config import GatewayInstanceConfig
+    from docker.launch_headless import prepare_instance_databases, resolve_instance_sqlite_database_paths
+
+    config = GatewayInstanceConfig.create(
+        instance_name="db-prep-test",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_test",
+        timezone="UTC",
+    )
+    manager_path = Path(config.manager_storage_settings.sqlite_path).resolve()
+    gateway_path = Path(config.state_storage_settings.sqlite_path).resolve()
+    collector_path = Path(config.activity_collector_storage_settings.sqlite_path).resolve()
+
+    # On a fresh instance only the shared manager DB is prepared; unused single-owner DB files are not created.
+    paths = resolve_instance_sqlite_database_paths(config)
+    assert paths == (manager_path,)
+    prepare_instance_databases(config)
+    assert manager_path.exists()
+    assert not gateway_path.exists()
+    assert not collector_path.exists()
+
+    # Pre-existing auto_vacuum=0 gateway and activity collector DBs are migrated at startup too.
+    for legacy_path in (gateway_path, collector_path):
+        legacy_path.parent.mkdir(parents=True, exist_ok=True)
+        raw = sqlite3.connect(str(legacy_path))
+        try:
+            raw.execute("PRAGMA auto_vacuum = NONE")
+            raw.execute("CREATE TABLE legacy_t (id INTEGER PRIMARY KEY)")
+            raw.execute("INSERT INTO legacy_t VALUES (1)")
+            raw.commit()
+        finally:
+            raw.close()
+
+    prepared = prepare_instance_databases(config)
+    assert prepared == (manager_path, gateway_path, collector_path)
+    for db_path in prepared:
+        with connect_sqlite(str(db_path)) as conn:
+            assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+
+    # Shared paths are deduplicated cleanly.
+    config.gateway.storage.sqlite.path = str(manager_path)
+    deduped = resolve_instance_sqlite_database_paths(config)
+    assert deduped == (manager_path, collector_path)
+
+
+def test_storage_compact_cli_compacts_legacy_db_and_respects_process_run_lock(tmp_path, capsys):
+    import assistant_cli
+    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_hosting.process_run import acquire_process_run
+
+    config = GatewayInstanceConfig.create(
+        instance_name="compact-cli-test",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_test",
+        timezone="UTC",
+    )
+    config.save(config.layout.instance_config_path)
+    manager_db = Path(config.manager_storage_settings.sqlite_path).resolve()
+    manager_db.parent.mkdir(parents=True, exist_ok=True)
+    raw = sqlite3.connect(str(manager_db))
+    try:
+        raw.execute("PRAGMA auto_vacuum = NONE")
+        raw.execute("CREATE TABLE blob_t (id INTEGER PRIMARY KEY, body BLOB)")
+        raw.executemany("INSERT INTO blob_t VALUES (?, ?)", [(i, b"a" * 4096) for i in range(250)])
+        raw.commit()
+        raw.execute("DELETE FROM blob_t WHERE id >= 2")
+        raw.commit()
+    finally:
+        raw.close()
+    before_size = os.path.getsize(manager_db)
+
+    parser = assistant_cli.build_parser()
+    # While services hold the process_run lock, full compaction is refused cleanly.
+    held_lock = acquire_process_run(config.layout.process_run_lock_path)
+    try:
+        full_args = parser.parse_args(
+            ["storage", "compact", "--config", str(config.layout.instance_config_path), "--db", "manager", "--full"]
+        )
+        with pytest.raises(SystemExit):
+            assistant_cli._storage_compact(full_args)
+    finally:
+        if held_lock.fd is not None:
+            os.close(held_lock.fd)
+
+    # Once services are stopped, storage compact migrates auto_vacuum=0 -> 2 and shrinks the file.
+    args = parser.parse_args(
+        ["storage", "compact", "--config", str(config.layout.instance_config_path), "--db", "manager"]
+    )
+    assistant_cli._storage_compact(args)
+    output = capsys.readouterr().out
+    assert "vacuum" in output
+    assert "auto_vacuum=0->2" in output
+    assert os.path.getsize(manager_db) < before_size // 2
+    with connect_sqlite(str(manager_db)) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM blob_t").fetchone()[0] == 2
