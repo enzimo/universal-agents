@@ -134,7 +134,8 @@
         "coalesced",
         "blocked",
         "finished",
-        "superseded"
+        "superseded",
+        "expired"
       ],
       "title": "State",
       "type": "string"

@@ -8,7 +8,11 @@ only that commit can establish executable custody.
 from __future__ import annotations
 
 from storage.read_only import repositories_are_read_only
-from storage.schedule_occurrences import ensure_occurrence_schema
+from storage.schedule_occurrences import (
+    canonical_utc_iso,
+    ensure_occurrence_schema,
+    occurrence_index_columns,
+)
 
 import json
 import logging
@@ -16,6 +20,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from pydantic import ValidationError
 
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.schedule_worker_v1 import (
@@ -41,6 +47,9 @@ _OLD_AUTHORITY_MODES = {"authorized": "held_access"}
 # Fields of saved definition records from before default tools (access plan
 # Phase 7); such a record is reported and not used (get_definition_record).
 _REMOVED_DEFINITION_RECORD_FIELDS = frozenset({"tool_groups", "registry_ids"})
+DEFAULT_BACKFILL_BATCH_SIZE = 500
+DEFAULT_BACKFILL_MAX_BATCHES = 20
+_UNREADABLE_OCCURRENCE_STATE = "unreadable"
 
 
 class ScheduleWorkerConflict(RuntimeError):
@@ -245,25 +254,38 @@ class ScheduleWorkerRepository:
         task_ids: tuple[str, ...],
     ) -> None:
         """Move occurrence evidence with the runtime recovery commit."""
-        if not task_ids or not team_id:
+        if not task_ids or not team_id or not sources:
             return
         p = dialect.bind
         rows = conn.execute(
-            f"SELECT payload_json FROM schedule_occurrences WHERE team_id={p} AND agent_id IN ({','.join([p] * len(sources))})",
-            (team_id, *sources),
+            f"SELECT payload_json FROM schedule_occurrences "
+            f"WHERE agent_id IN ({','.join([p] * len(sources))}) "
+            f"AND team_id={p} AND finished_at IS NULL",
+            (*sources, team_id),
         ).fetchall()
         for row in rows:
             record = ScheduleOccurrenceV1.model_validate_json(row[0])
-            if (record.coalesced_into_task_id or record.task_id) in task_ids:
-                record = record.model_copy(update={"agent_id": replacement_agent_id})
-                conn.execute(
-                    f"UPDATE schedule_occurrences SET agent_id={p},payload_json={p} WHERE occurrence_id={p}",
-                    (
-                        replacement_agent_id,
-                        record.model_dump_json(),
-                        record.occurrence_id,
-                    ),
-                )
+            if (
+                record.finished_at_utc is not None
+                or (record.coalesced_into_task_id or record.task_id) not in task_ids
+            ):
+                continue
+            record = record.model_copy(update={"agent_id": replacement_agent_id})
+            state, due_at, admitted_at, finished_at = occurrence_index_columns(record)
+            conn.execute(
+                f"UPDATE schedule_occurrences "
+                f"SET agent_id={p},state={p},due_at={p},admitted_at={p},finished_at={p},payload_json={p} "
+                f"WHERE occurrence_id={p} AND finished_at IS NULL",
+                (
+                    replacement_agent_id,
+                    state,
+                    due_at,
+                    admitted_at,
+                    finished_at,
+                    record.model_dump_json(),
+                    record.occurrence_id,
+                ),
+            )
 
     def get_binding(
         self,
@@ -464,11 +486,25 @@ class ScheduleWorkerRepository:
     ) -> ScheduleOccurrenceV1 | None:
         p = self.dialect.bind
         with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT payload_json FROM schedule_occurrences WHERE schedule_id={p} AND team_id={p}",
-                (schedule_id, team_id),
+            indexed = conn.execute(
+                f"SELECT payload_json FROM schedule_occurrences "
+                f"WHERE team_id={p} AND schedule_id={p} AND admitted_at IS NOT NULL "
+                f"ORDER BY admitted_at DESC LIMIT 1",
+                (team_id, schedule_id),
+            ).fetchone()
+            legacy = conn.execute(
+                f"SELECT payload_json FROM schedule_occurrences "
+                f"WHERE team_id={p} AND schedule_id={p} AND admitted_at IS NULL",
+                (team_id, schedule_id),
             ).fetchall()
-        records = [ScheduleOccurrenceV1.model_validate_json(row[0]) for row in rows]
+        records = [
+            *(
+                [ScheduleOccurrenceV1.model_validate_json(indexed[0])]
+                if indexed is not None
+                else []
+            ),
+            *(ScheduleOccurrenceV1.model_validate_json(row[0]) for row in legacy),
+        ]
         return (
             max(
                 records,
@@ -572,8 +608,12 @@ class ScheduleWorkerRepository:
                 "admitted_at_utc": database_now(conn),
             }
         )
+        state, due_at, admitted_at, finished_at = occurrence_index_columns(record)
         inserted = conn.execute(
-            f"INSERT INTO schedule_occurrences(occurrence_id,schedule_id,task_id,team_id,owner_id,agent_id,payload_json) VALUES ({','.join([p] * 7)}) ON CONFLICT(occurrence_id) DO NOTHING",
+            f"INSERT INTO schedule_occurrences("
+            f"occurrence_id,schedule_id,task_id,team_id,owner_id,agent_id,"
+            f"state,due_at,admitted_at,finished_at,payload_json"
+            f") VALUES ({','.join([p] * 11)}) ON CONFLICT(occurrence_id) DO NOTHING",
             (
                 record.occurrence_id,
                 record.schedule_id,
@@ -581,6 +621,10 @@ class ScheduleWorkerRepository:
                 record.team_id,
                 record.owner_canonical_user_id,
                 record.agent_id,
+                state,
+                due_at,
+                admitted_at,
+                finished_at,
                 record.model_dump_json(),
             ),
         )
@@ -747,7 +791,8 @@ class ScheduleWorkerRepository:
         """Close a run's receipts in its terminal snapshot or supersession transaction."""
         p = dialect.bind
         rows = conn.execute(
-            f"SELECT payload_json FROM schedule_occurrences WHERE agent_id={p}",
+            f"SELECT payload_json FROM schedule_occurrences "
+            f"WHERE agent_id={p} AND finished_at IS NULL",
             (agent_id,),
         ).fetchall()
         terminal_state = "superseded" if outcome == "superseded" else "finished"
@@ -765,9 +810,19 @@ class ScheduleWorkerRepository:
             record = record.model_copy(update={
                 **update, "state": "coalesced" if record.coalesced_into_task_id else terminal_state,
             })
+            state, due_at, admitted_at, finished_at = occurrence_index_columns(record)
             conn.execute(
-                f"UPDATE schedule_occurrences SET payload_json={p} WHERE occurrence_id={p}",
-                (record.model_dump_json(), record.occurrence_id),
+                f"UPDATE schedule_occurrences "
+                f"SET state={p},due_at={p},admitted_at={p},finished_at={p},payload_json={p} "
+                f"WHERE occurrence_id={p} AND finished_at IS NULL",
+                (
+                    state,
+                    due_at,
+                    admitted_at,
+                    finished_at,
+                    record.model_dump_json(),
+                    record.occurrence_id,
+                ),
             )
 
     def unfinished_occurrences(
@@ -777,7 +832,8 @@ class ScheduleWorkerRepository:
         p = self.dialect.bind
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT payload_json FROM schedule_occurrences WHERE schedule_id={p} AND team_id={p}",
+                f"SELECT payload_json FROM schedule_occurrences "
+                f"WHERE schedule_id={p} AND finished_at IS NULL AND team_id={p}",
                 (schedule_id, team_id),
             ).fetchall()
         records = (ScheduleOccurrenceV1.model_validate_json(row[0]) for row in rows)
@@ -793,8 +849,9 @@ class ScheduleWorkerRepository:
         p = self.dialect.bind
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT payload_json FROM schedule_occurrences WHERE schedule_id={p} AND team_id={p}",
-                (schedule_id, team_id),
+                f"SELECT payload_json FROM schedule_occurrences "
+                f"WHERE team_id={p} AND schedule_id={p}",
+                (team_id, schedule_id),
             ).fetchall()
         return tuple(ScheduleOccurrenceV1.model_validate_json(row[0]) for row in rows)
 
@@ -805,20 +862,27 @@ class ScheduleWorkerRepository:
         they do not count: they rely on that earlier run.
         """
         cutoff = _occurrence_time(due_at)
+        cutoff_iso = canonical_utc_iso(cutoff)
         p = self.dialect.bind
         with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT payload_json FROM schedule_occurrences WHERE schedule_id={p} AND team_id={p}",
-                (schedule_id, team_id),
-            ).fetchall()
-        for row in rows:
-            record = ScheduleOccurrenceV1.model_validate_json(row[0])
-            if (
-                record.coalesced_into_task_id is None
-                and record.state in {"admitted", "finished"}
-                and _occurrence_time(record.due_at) > cutoff
-            ):
-                return True
+            cursor = conn.execute(
+                f"SELECT payload_json FROM schedule_occurrences "
+                f"WHERE team_id={p} AND schedule_id={p} AND due_at > {p} "
+                f"AND state IN ('admitted', 'finished') "
+                f"ORDER BY due_at DESC",
+                (team_id, schedule_id, cutoff_iso),
+            )
+            while (row := cursor.fetchone()) is not None:
+                if _is_later_own_run(row[0], cutoff):
+                    return True
+            legacy = conn.execute(
+                f"SELECT payload_json FROM schedule_occurrences "
+                f"WHERE team_id={p} AND schedule_id={p} AND due_at IS NULL",
+                (team_id, schedule_id),
+            )
+            while (row := legacy.fetchone()) is not None:
+                if _is_later_own_run(row[0], cutoff):
+                    return True
         return False
 
     def reassign_run(
@@ -839,9 +903,11 @@ class ScheduleWorkerRepository:
         p = self.dialect.bind
         moved = 0
         with self._connect() as conn:
+            conn.begin_write()
             rows = conn.execute(
-                f"SELECT payload_json FROM schedule_occurrences WHERE team_id={p} AND agent_id={p}",
-                (team_id, from_agent_id),
+                f"SELECT payload_json FROM schedule_occurrences "
+                f"WHERE agent_id={p} AND team_id={p} AND finished_at IS NULL",
+                (from_agent_id, team_id),
             ).fetchall()
             for row in rows:
                 record = ScheduleOccurrenceV1.model_validate_json(row[0])
@@ -852,14 +918,91 @@ class ScheduleWorkerRepository:
                 record = record.model_copy(
                     update={"agent_id": to_agent_id, "launch_id": launch_id}
                 )
-                conn.execute(
-                    f"UPDATE schedule_occurrences SET agent_id={p},payload_json={p} "
-                    f"WHERE occurrence_id={p} AND agent_id={p}",
-                    (to_agent_id, record.model_dump_json(), record.occurrence_id, from_agent_id),
+                state, due_at, admitted_at, finished_at = occurrence_index_columns(record)
+                cursor = conn.execute(
+                    f"UPDATE schedule_occurrences "
+                    f"SET agent_id={p},state={p},due_at={p},admitted_at={p},finished_at={p},payload_json={p} "
+                    f"WHERE occurrence_id={p} AND agent_id={p} AND finished_at IS NULL",
+                    (
+                        to_agent_id,
+                        state,
+                        due_at,
+                        admitted_at,
+                        finished_at,
+                        record.model_dump_json(),
+                        record.occurrence_id,
+                        from_agent_id,
+                    ),
                 )
-                moved += 1
+                moved += int(cursor.rowcount == 1)
             conn.commit()
         return moved
+
+    def backfill_occurrences(
+        self,
+        *,
+        batch_size: int = DEFAULT_BACKFILL_BATCH_SIZE,
+        max_batches: int = DEFAULT_BACKFILL_MAX_BATCHES,
+    ) -> tuple[int, bool]:
+        """Populate indexed columns on legacy rows created before this schema upgrade.
+
+        Runs in short bounded write transactions so large pre-upgrade databases
+        drain incrementally without holding the SQLite write lock for long.
+        Returns ``(rows_updated, has_more)``.
+        """
+        if batch_size < 1 or max_batches < 1:
+            raise ValueError("batch_size and max_batches must be at least 1.")
+        total = 0
+        for _ in range(max_batches):
+            fetched, updated = self._backfill_batch(batch_size)
+            total += updated
+            if fetched < batch_size:
+                return total, False
+        with self._connect() as conn:
+            remaining = conn.execute(
+                "SELECT 1 FROM schedule_occurrences WHERE state IS NULL LIMIT 1"
+            ).fetchone()
+        return total, remaining is not None
+
+    def _backfill_batch(self, batch_size: int) -> tuple[int, int]:
+        p = self.dialect.bind
+        lock_suffix = " FOR UPDATE SKIP LOCKED" if self.dialect == POSTGRES else ""
+        updated = 0
+        with self._connect() as conn:
+            conn.begin_write()
+            rows = conn.execute(
+                f"SELECT occurrence_id, payload_json FROM schedule_occurrences "
+                f"WHERE state IS NULL ORDER BY occurrence_id LIMIT {p}{lock_suffix}",
+                (batch_size,),
+            ).fetchall()
+            for row in rows:
+                occurrence_id, payload_json = row[0], row[1]
+                try:
+                    record = ScheduleOccurrenceV1.model_validate_json(payload_json)
+                except ValidationError:
+                    logger.warning(
+                        "A legacy run receipt cannot be read during column backfill; "
+                        "marking it unreadable so cleanup can proceed. "
+                        "event=schedule_occurrence_backfill_unreadable occurrence_id=%s",
+                        occurrence_id,
+                    )
+                    cursor = conn.execute(
+                        f"UPDATE schedule_occurrences SET state={p} "
+                        f"WHERE occurrence_id={p} AND state IS NULL",
+                        (_UNREADABLE_OCCURRENCE_STATE, occurrence_id),
+                    )
+                    updated += int(cursor.rowcount == 1)
+                    continue
+                state, due_at, admitted_at, finished_at = occurrence_index_columns(record)
+                cursor = conn.execute(
+                    f"UPDATE schedule_occurrences "
+                    f"SET state={p},due_at={p},admitted_at={p},finished_at={p} "
+                    f"WHERE occurrence_id={p} AND state IS NULL",
+                    (state, due_at, admitted_at, finished_at, occurrence_id),
+                )
+                updated += int(cursor.rowcount == 1)
+            conn.commit()
+        return len(rows), updated
 
     def supersede_run(self, task_id: str, team_id: str, *, reason: str) -> bool:
         """Close an interrupted run and the occurrences merged into it together."""
@@ -928,5 +1071,14 @@ def _require_record_for(
 
 
 def _occurrence_time(value: str) -> datetime:
-    parsed = datetime.fromisoformat(value)
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _is_later_own_run(payload_json: str, cutoff: datetime) -> bool:
+    record = ScheduleOccurrenceV1.model_validate_json(payload_json)
+    return (
+        record.coalesced_into_task_id is None
+        and record.state in {"admitted", "finished"}
+        and _occurrence_time(record.due_at) > cutoff
+    )
