@@ -1873,18 +1873,20 @@ class _RelationalKnowledgeRepository:
             if _is_missing_table_error(exc):
                 return []
             raise
-        return [
-            HighRevisionPage(
-                page_id=str(row[0]),
-                team_id=str(row[1]),
-                space=KnowledgeSpace(str(row[2])),
-                slug=str(row[3]),
-                title=str(row[4]),
-                revision=int(row[5]),
-                status=PageStatus(str(row[6])),
-            )
-            for row in rows
-        ]
+        return [self._high_revision_row(row) for row in rows]
+
+    @staticmethod
+    def _high_revision_row(row: Any) -> HighRevisionPage:
+        space = KnowledgeSpace(str(row[2]))
+        return HighRevisionPage(
+            page_id=str(row[0]),
+            team_id=str(row[1]),
+            space=space,
+            slug="" if space is KnowledgeSpace.PERSONAL else str(row[3]),
+            title="" if space is KnowledgeSpace.PERSONAL else str(row[4]),
+            revision=int(row[5]),
+            status=PageStatus(str(row[6])),
+        )
 
     def knowledge_base_stats(
         self, *, team_id: str, min_revision: int = LOWEST_REVISION_MILESTONE, high_revision_limit: int = 50
@@ -1897,8 +1899,13 @@ class _RelationalKnowledgeRepository:
         try:
             with self._connect() as conn:
                 page_row = conn.execute(
-                    f"SELECT COUNT(*), COALESCE(SUM({page_expr}), 0) FROM knowledge_pages WHERE team_id = {p}",
-                    (team_id,),
+                    f"""
+                    SELECT COUNT(*), COALESCE(SUM({page_expr}), 0),
+                           COALESCE(SUM(CASE WHEN revision >= {p} THEN 1 ELSE 0 END), 0)
+                    FROM knowledge_pages
+                    WHERE team_id = {p}
+                    """,
+                    (int(min_revision), team_id),
                 ).fetchone()
                 rev_row = conn.execute(
                     f"SELECT COALESCE(SUM({rev_expr}), 0) FROM knowledge_revisions WHERE team_id = {p}",
@@ -1915,27 +1922,20 @@ class _RelationalKnowledgeRepository:
                 ).fetchall()
         except Exception as exc:
             if _is_missing_table_error(exc):
-                return KnowledgeBaseStats(page_count=0, text_bytes=0, high_revision_pages=())
+                return KnowledgeBaseStats(
+                    page_count=0, text_bytes=0, high_revision_pages=(), high_revision_count=0
+                )
             raise
         page_count = int(page_row[0] or 0) if page_row else 0
         page_bytes = int(page_row[1] or 0) if page_row else 0
+        high_revision_count = int(page_row[2] or 0) if page_row else 0
         rev_bytes = int(rev_row[0] or 0) if rev_row else 0
-        high_pages = tuple(
-            HighRevisionPage(
-                page_id=str(row[0]),
-                team_id=str(row[1]),
-                space=KnowledgeSpace(str(row[2])),
-                slug=str(row[3]),
-                title=str(row[4]),
-                revision=int(row[5]),
-                status=PageStatus(str(row[6])),
-            )
-            for row in high_rows
-        )
+        high_pages = tuple(self._high_revision_row(row) for row in high_rows)
         return KnowledgeBaseStats(
             page_count=page_count,
             text_bytes=page_bytes + rev_bytes,
             high_revision_pages=high_pages,
+            high_revision_count=high_revision_count,
         )
 
     def team_knowledge_text_bytes(self, *, team_id: str) -> int:

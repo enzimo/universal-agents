@@ -228,6 +228,11 @@ class KnowledgeBaseStats:
     page_count: int
     text_bytes: int
     high_revision_pages: tuple[HighRevisionPage, ...] = ()
+    high_revision_count: int | None = None
+
+    @property
+    def total_high_revision_pages(self) -> int:
+        return len(self.high_revision_pages) if self.high_revision_count is None else self.high_revision_count
 
 
 @dataclass(frozen=True)

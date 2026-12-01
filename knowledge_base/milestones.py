@@ -116,12 +116,18 @@ def revision_milestone_notice(
         reference = f"{KnowledgeSpace.TEAM.value}/{slug}"
         headline = f"Knowledge page {reference} reached {milestone} revisions"
         detail = f"{label} now has {revision} revisions (crossed the {milestone}-revision milestone)."
+    if space is KnowledgeSpace.PERSONAL or status is PageStatus.ARCHIVED:
+        visibility = "High-revision pages also appear on the Status page (/webchat?view=status)."
+    else:
+        visibility = (
+            "High-revision pages also appear on the Status page (/webchat?view=status) and in "
+            "the Knowledge Curator's report."
+        )
     summary = (
         f"{detail}\n\n"
         "Every knowledge page revision is kept forever, so frequently edited pages grow the database over time. "
         "Review whether this page is being edited repeatedly by agents, or whether it should be stabilized or split "
-        "into smaller linked pages. High-revision pages also appear on the Status page (/webchat?view=status) and in "
-        "the Knowledge Curator's report."
+        f"into smaller linked pages. {visibility}"
     )
     return AccessNoticeV1(
         notice_id=revision_milestone_notice_id(page_id, milestone),

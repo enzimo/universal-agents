@@ -9,7 +9,8 @@
  * gateway's next cleanup, within six hours; the manager reads scratch and
  * saved tool output retention when it starts, so those numbers apply after
  * the next restart. Storage warnings apply from their next check: each
- * person's storage notice (`person_step_gb`, measured daily; 0 is off) and
+ * person's storage notice (`person_step_gb`, measured daily; 0 is off),
+ * team-owned storage notices (`team_step_gb`, measured daily; 0 is off), and
  * the Status page's warning and problem levels (`nearing_limit_percent`
  * below `nearly_full_percent`).
  *

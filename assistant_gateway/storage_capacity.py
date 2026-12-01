@@ -788,7 +788,7 @@ class StorageCapacity:
             findings.append(no_message_limit_finding(message_storage, bundled=self.message_store is not None))
         findings.extend(self._room_findings(messages, unavailable))
         if self.growth is not None:
-            findings.extend(self.growth.findings(self.levels, now=now))
+            findings.extend(self.growth.findings(self.levels, now=now, unavailable=unavailable))
         return findings
 
     def _message_storage(self, messages: JetStreamAccountUsage | None) -> MessageStorage | None:

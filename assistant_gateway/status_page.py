@@ -99,6 +99,7 @@ from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.model_key_endpoints import configured_model_endpoints
 from assistant_gateway.queue_capacity import QueueCapacity
 from assistant_gateway.storage_capacity import StorageCapacity, tells_administrators
+from assistant_gateway.storage_growth import is_lower_db_size_tier_of_previous
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
     AccessNoticeV1,
@@ -309,8 +310,13 @@ class StatusPage:
         problems = [item for item in report.findings if _tells_administrators(item)]
         current = frozenset(item.finding_id for item in problems)
         previous = await asyncio.to_thread(self._previous_problems.load)
-        if current - previous:
-            await self._send_problems_notice(problems, new=current - previous)
+        new = frozenset(
+            finding_id
+            for finding_id in (current - previous)
+            if not is_lower_db_size_tier_of_previous(finding_id, previous)
+        )
+        if new:
+            await self._send_problems_notice(problems, new=new)
         # A source that could not be asked hides its problems for this check only: keep them, so
         # they are not announced again when it answers.
         remembered = current | previous if report.unavailable_sources else current

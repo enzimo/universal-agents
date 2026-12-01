@@ -7,6 +7,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -20,8 +21,12 @@ from assistant_gateway.storage_usage import (
     StorageUsageNotices,
     team_usage_notice_id,
 )
-from custom_agents.storage_usage_runtime import measure_team_manager_side, record_manager_usage
-from custom_messages.contracts.access_v2 import AccessNoticeKind
+from custom_agents.storage_usage_runtime import (
+    _memory_graph_text_bytes,
+    measure_team_manager_side,
+    record_manager_usage,
+)
+from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding, TeamPersonV1
 from custom_messages.contracts.status_v1 import StatusSeverity
 from knowledge_base.records import KnowledgeActor
 from knowledge_base.service import DraftInput, KnowledgeService
@@ -29,17 +34,23 @@ from knowledge_base.vocabulary import ActorKind
 from runtime_settings.instance_layout import InstanceLayout
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.access_repository import AccessRepository
-from storage.config import SqliteStorageSettings, StorageSettings
+from storage.backends import STORAGE_BACKEND_POSTGRES
+from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
 from storage.memory_graph_repository import create_memory_graph_repository
 from storage.person_storage_usage_repository import (
     AGENTS_WORKSPACE,
+    FOLDER,
     MEMORY_GRAPH,
     TEAM_KNOWLEDGE,
     TEAM_WORKSPACE,
     Announcement,
     PersonStorageUsageRepository,
+    StorageSide,
 )
+from storage.postgres_connection import DatabaseRow
+from storage.read_only import repositories_are_read_only
+from tests.knowledge_support import BACKENDS, knowledge_storage
 
 TEAM = "team_alpha"
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -50,37 +61,39 @@ def _storage(tmp_path: Path, name: str = "task_history.db") -> StorageSettings:
     return StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / name)))
 
 
-def test_team_storage_usage_repository_persists_bigint_and_preserves_watermark(tmp_path: Path) -> None:
-    store = PersonStorageUsageRepository(_storage(tmp_path))
-    assert store.team_usage(TEAM) is None
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_team_storage_usage_repository_persists_bigint_and_preserves_watermark(backend: str, tmp_path: Path) -> None:
+    with knowledge_storage(backend, tmp_path) as storage:
+        store = PersonStorageUsageRepository(storage)
+        assert store.team_usage(TEAM) is None
 
-    big = 6 * GIGABYTE
-    store.record_team_usage(
-        TEAM,
-        {TEAM_KNOWLEDGE: big, MEMORY_GRAPH: 500, TEAM_WORKSPACE: 100, AGENTS_WORKSPACE: 400},
-        measured_at=NOW,
-    )
-    row = store.team_usage(TEAM)
-    assert row is not None
-    assert row.total == big + 1000
-    assert row.announcement == Announcement(0, 0)
+        big = 6 * GIGABYTE
+        store.record_team_usage(
+            TEAM,
+            {TEAM_KNOWLEDGE: big, MEMORY_GRAPH: 500, TEAM_WORKSPACE: 100, AGENTS_WORKSPACE: 400},
+            measured_at=NOW,
+        )
+        row = store.team_usage(TEAM)
+        assert row is not None
+        assert row.total == big + 1000
+        assert row.announcement == Announcement(0, 0)
 
-    assert store.record_team_announcement(TEAM, Announcement(5 * GIGABYTE, 1)) is True
-    # Re-recording team usage updates bytes and measured_at while preserving announcement watermark.
-    store.record_team_usage(
-        TEAM,
-        {TEAM_KNOWLEDGE: big + 200, MEMORY_GRAPH: 500, TEAM_WORKSPACE: 100, AGENTS_WORKSPACE: 400},
-        measured_at=NOW + timedelta(days=1),
-    )
-    refreshed = store.team_usage(TEAM)
-    assert refreshed is not None
-    assert refreshed.total == big + 1200
-    assert refreshed.announcement == Announcement(5 * GIGABYTE, 1)
+        assert store.record_team_announcement(TEAM, Announcement(5 * GIGABYTE, 1)) is True
+        # Re-recording team usage updates bytes and measured_at while preserving announcement watermark.
+        store.record_team_usage(
+            TEAM,
+            {TEAM_KNOWLEDGE: big + 200, MEMORY_GRAPH: 500, TEAM_WORKSPACE: 100, AGENTS_WORKSPACE: 400},
+            measured_at=NOW + timedelta(days=1),
+        )
+        refreshed = store.team_usage(TEAM)
+        assert refreshed is not None
+        assert refreshed.total == big + 1200
+        assert refreshed.announcement == Announcement(5 * GIGABYTE, 1)
 
-    with pytest.raises(ValueError, match="does not measure"):
-        store.record_team_usage(TEAM, {"unknown": 1}, measured_at=NOW)
-    with pytest.raises(ValueError, match="negative"):
-        store.record_team_usage(TEAM, {TEAM_KNOWLEDGE: -5}, measured_at=NOW)
+        with pytest.raises(ValueError, match="does not measure"):
+            store.record_team_usage(TEAM, {"unknown": 1}, measured_at=NOW)
+        with pytest.raises(ValueError, match="negative"):
+            store.record_team_usage(TEAM, {TEAM_KNOWLEDGE: -5}, measured_at=NOW)
 
 
 def test_measure_team_manager_side_counts_all_four_categories_without_following_symlinks(
@@ -369,3 +382,110 @@ def test_status_page_displays_team_storage_breakdown(tmp_path: Path) -> None:
     assert "Memory graph (memory_* tables): 800 MB" in summary_finding.details
     assert "Team workspace (workspaces/team): 500 MB" in summary_finding.details
     assert "Agents workspace (workspaces/agents): 100 MB" in summary_finding.details
+
+
+def test_memory_graph_text_bytes_postgres_read_only_and_42p01_rollback() -> None:
+    """F6: Postgres memory_* scan enforces read_only_repositories, uses octet_length, and rolls back 42P01."""
+
+    class _MissingTableError(Exception):
+        sqlstate = "42P01"
+
+    class _FakeCursor:
+        def __init__(self, row: DatabaseRow) -> None:
+            self._row = row
+
+        def fetchone(self) -> DatabaseRow:
+            return self._row
+
+    executed_sql: list[str] = []
+    rollbacks = {"count": 0}
+    closed = {"done": False}
+    aborted = {"state": False}
+    read_only_seen: list[bool] = []
+
+    class _FakePgConn:
+        def execute(self, sql: str):
+            if aborted["state"]:
+                raise RuntimeError("25P02: current transaction is aborted")
+            executed_sql.append(sql)
+            if "FROM memory_entities" in sql:
+                aborted["state"] = True
+                raise _MissingTableError('relation "memory_entities" does not exist')
+            return _FakeCursor(DatabaseRow(["total"], (100,)))
+
+        def rollback(self) -> None:
+            rollbacks["count"] += 1
+            aborted["state"] = False
+
+        def close(self) -> None:
+            closed["done"] = True
+
+    def fake_connect(dsn: str):
+        read_only_seen.append(repositories_are_read_only())
+        return _FakePgConn()
+
+    pg_settings = StorageSettings(
+        backend=STORAGE_BACKEND_POSTGRES,
+        postgres=PostgresStorageSettings(dsn="postgresql://user:pass@localhost/ua"),
+    )
+    with patch("custom_agents.storage_usage_runtime.connect_postgres", side_effect=fake_connect):
+        total = _memory_graph_text_bytes(pg_settings)
+
+    assert read_only_seen == [True]
+    assert rollbacks["count"] == 1
+    assert closed["done"] is True
+    assert all("octet_length(" in sql for sql in executed_sql)
+    # 7 memory_* tables minus 1 missing table = 6 tables * 100 bytes each.
+    assert total == 600
+
+
+def test_team_step_gb_zero_independent_of_person_step_gb_positive(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F7: person_step_gb > 0 with team_step_gb == 0 sends person notice, suppresses team notices/stale warning, and notes off."""
+
+    storage = _storage(tmp_path)
+    usage_repo = PersonStorageUsageRepository(storage)
+    access = AccessRepository(storage)
+    alice = TeamPersonV1(
+        person_id="usr_alice",
+        person_ref="p-" + "a" * 22,
+        team_id=TEAM,
+        display_name="Alice",
+        roles=("member",),
+        standing=PersonStanding.ACTIVE,
+        changed_at_utc=NOW - timedelta(days=10),
+    )
+    # Alice has 6 GB on manager side (fresh); team has 20 GB and is stale (> STALE_AFTER).
+    usage_repo.record_side(TEAM, StorageSide.MANAGER, {"usr_alice": {FOLDER: 6 * GIGABYTE}}, measured_at=NOW)
+    usage_repo.record_team_usage(
+        TEAM,
+        {TEAM_KNOWLEDGE: 20 * GIGABYTE, MEMORY_GRAPH: 0, TEAM_WORKSPACE: 0, AGENTS_WORKSPACE: 0},
+        measured_at=NOW - STALE_AFTER - timedelta(days=1),
+    )
+
+    loop = StorageUsageNotices(
+        team_id=TEAM,
+        step_gb=5,
+        team_step_gb=0,
+        people=lambda: [alice],
+        measure=lambda _ids: {"usr_alice": {}},
+        store=lambda: usage_repo,
+        send_notice_once=access.create_notice_if_absent,
+        now=lambda: NOW,
+    )
+
+    with caplog.at_level("INFO", logger="assistant_gateway.storage_usage"):
+        sent = loop.check()
+
+    assert sent == 1
+    assert "event=team_storage_usage_disabled" in caplog.text
+    alice_notices = [n for n, _read in access.notices_for(TEAM, person_id="usr_alice", roles=("member",))]
+    admin_notices = [n for n, _read in access.notices_for(TEAM, person_id="usr_admin", roles=("admin",))]
+    assert len(alice_notices) == 1
+    assert alice_notices[0].recipient_person_id == "usr_alice"
+    assert admin_notices == []
+    assert loop.team_stale_finding() is None
+    summary_finding = loop.team_storage_finding()
+    assert summary_finding is not None
+    assert "turned off (gateway.storage_warnings.team_step_gb = 0)" in summary_finding.summary

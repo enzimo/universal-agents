@@ -52,13 +52,14 @@ from runtime_settings.instance_layout import EXPORTS_DIRNAME, IMPORT_DIRNAME, In
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
-from storage.postgres_connection import connect_postgres
+from storage.postgres_connection import connect_postgres, redact_postgres_dsn
 from storage.read_only import read_only_repositories
 from storage.sqlite_connection import connect_sqlite
 
 logger = logging.getLogger(__name__)
 
 SOURCE: Final = "gateway"
+STORAGE_GROWTH_SOURCE: Final = "storage growth checks"
 GROWTH_FINDING_PREFIX: Final = "storage_growth:"
 HIGH_REVISION_FINDING_ID: Final = "knowledge_high_revision_pages"
 
@@ -126,7 +127,7 @@ class DatabaseGrowthTarget:
     key: str
     label: str
     backend: str
-    size_bytes: int
+    size_bytes: int | None
     location: str
     top_tables: Callable[[], TableSizeReport]
     sqlite_free_pages: Callable[[], SqliteFreePageStats | None] | None = None
@@ -214,7 +215,7 @@ def sqlite_top_tables(path: Path, *, limit: int = TOP_TABLES_LIMIT) -> TableSize
                 """
                 SELECT COALESCE(m.tbl_name, d.name) AS table_name, SUM(d.pgsize) AS bytes
                 FROM dbstat d
-                LEFT JOIN sqlite_master m ON m.name = d.name
+                LEFT JOIN sqlite_master m ON m.name = d.name AND m.type IN ('table', 'index')
                 WHERE COALESCE(m.tbl_name, d.name) NOT LIKE 'sqlite_%'
                 GROUP BY table_name
                 ORDER BY bytes DESC, table_name ASC
@@ -328,7 +329,7 @@ def measure_knowledge_base_stats(team_id: str, storage_settings: StorageSettings
 
     if not storage_settings.postgres_dsn:
         if not storage_settings.sqlite_path or not Path(storage_settings.sqlite_path).is_file():
-            return KnowledgeBaseStats(page_count=0, text_bytes=0, high_revision_pages=())
+            return KnowledgeBaseStats(page_count=0, text_bytes=0, high_revision_pages=(), high_revision_count=0)
     with read_only_repositories():
         repo = create_knowledge_repository(storage_settings)
         return repo.knowledge_base_stats(team_id=team_id, min_revision=LOWEST_REVISION_MILESTONE, high_revision_limit=50)
@@ -362,18 +363,35 @@ def _sqlite_key(name: str) -> str:
     return name.lower().replace(" ", "_")
 
 
-def _postgres_key(names: list[str], dsn: str) -> str:
-    digest = hashlib.sha256(dsn.encode("utf-8")).hexdigest()[:10]
+def _postgres_identity(dsn: str) -> str:
+    """Canonical non-secret identity (host/hostaddr, port, dbname) so credential or option changes keep keys stable."""
+
+    from psycopg import Error as PsycopgError
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        params = conninfo_to_dict(dsn)
+    except PsycopgError:
+        return redact_postgres_dsn(dsn)
+    host = str(params.get("host") or "").strip().lower()
+    hostaddr = str(params.get("hostaddr") or "").strip().lower()
+    port = str(params.get("port") or "5432").strip()
+    dbname = str(params.get("dbname") or "").strip()
+    return f"host={host}|hostaddr={hostaddr}|port={port}|dbname={dbname}"
+
+
+def _postgres_key(names: list[str], identity: str) -> str:
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:10]
     return f"postgres_{'_'.join(_sqlite_key(n) for n in names[:2])}_{digest}"
 
 
 def discover_database_growth_targets(
     stores: Iterable[tuple[str, StorageSettings]],
 ) -> list[DatabaseGrowthTarget]:
-    """Build deduplicated database growth targets (by resolved SQLite path or Postgres DSN, C03)."""
+    """Build deduplicated database growth targets (by resolved SQLite path or canonical Postgres identity)."""
 
     sqlite_groups: dict[Path, list[str]] = {}
-    postgres_groups: dict[str, list[str]] = {}
+    postgres_groups: dict[str, tuple[str, list[str]]] = {}
     for name, settings in stores:
         if settings.backend == STORAGE_BACKEND_SQLITE and settings.sqlite_path:
             raw_path = Path(settings.sqlite_path).expanduser()
@@ -382,7 +400,12 @@ def discover_database_growth_targets(
             resolved = raw_path.resolve()
             sqlite_groups.setdefault(resolved, []).append(name)
         elif settings.backend == STORAGE_BACKEND_POSTGRES and settings.postgres_dsn:
-            postgres_groups.setdefault(settings.postgres_dsn, []).append(name)
+            identity = _postgres_identity(settings.postgres_dsn)
+            group = postgres_groups.get(identity)
+            if group is None:
+                postgres_groups[identity] = (settings.postgres_dsn, [name])
+            else:
+                group[1].append(name)
 
     targets: list[DatabaseGrowthTarget] = []
     for path, names in sqlite_groups.items():
@@ -402,13 +425,13 @@ def discover_database_growth_targets(
                 sqlite_free_pages=lambda p=path: inspect_sqlite_free_pages(p),  # type: ignore[misc]
             )
         )
-    for dsn, names in postgres_groups.items():
+    for identity, (dsn, names) in postgres_groups.items():
         measured = _postgres_database_size(dsn, names)
-        if measured is None or measured <= 0:
+        if measured is not None and measured <= 0:
             continue
         targets.append(
             DatabaseGrowthTarget(
-                key=_postgres_key(names, dsn),
+                key=_postgres_key(names, identity),
                 label=" and ".join(names),
                 backend=STORAGE_BACKEND_POSTGRES,
                 size_bytes=measured,
@@ -459,6 +482,49 @@ def _doubling_tiers_gb(size_bytes: int, *, base_gb: int = 10) -> list[int]:
     return [base_gb * (2**k) for k in range(max_k + 1)]
 
 
+def _parse_db_size_finding_id(finding_id: str) -> tuple[str, int, datetime] | None:
+    """Parse ``storage_growth:db_size:<key>:<tier>gb:<YYYYMMDDTHHMMSSZ>`` into ``(key, tier_gb, since)``."""
+
+    prefix = f"{GROWTH_FINDING_PREFIX}{_DB_SIZE_KEY_PREFIX}"
+    if not finding_id.startswith(prefix):
+        return None
+    parts = finding_id.removeprefix(prefix).rsplit(":", 2)
+    if len(parts) != 3:
+        return None
+    key, tier_token, stamp_text = parts
+    if not key or not tier_token.endswith("gb"):
+        return None
+    try:
+        tier_gb = int(tier_token[:-2])
+        since = datetime.strptime(stamp_text, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return (key, tier_gb, since) if tier_gb > 0 else None
+
+
+def is_lower_db_size_tier_of_previous(finding_id: str, previous: frozenset[str]) -> bool:
+    """True when ``finding_id`` is a lower (or equal) DB-size doubling tier of a previously active finding.
+
+    Prevents shrinking a database from e.g. 25 GB to 15 GB from sending a spurious
+    "passed 10 GB" Inbox notice while keeping Status showing the current 10 GB finding.
+    """
+
+    parsed = _parse_db_size_finding_id(finding_id)
+    if parsed is None:
+        return False
+    key, tier_gb, since = parsed
+    for prev_id in previous:
+        prev = _parse_db_size_finding_id(prev_id)
+        if prev is not None and prev[0] == key and prev[1] >= tier_gb and since <= prev[2]:
+            return True
+    return False
+
+
+def _mark_unavailable(unavailable: list[str] | None) -> None:
+    if unavailable is not None and STORAGE_GROWTH_SOURCE not in unavailable:
+        unavailable.append(STORAGE_GROWTH_SOURCE)
+
+
 class StorageGrowth:
     """Evaluates the four storage growth/bloat findings and high-revision KB listing for Status."""
 
@@ -481,7 +547,13 @@ class StorageGrowth:
             ttl_seconds=expensive_scan_ttl_seconds, monotonic=monotonic
         )
 
-    def findings(self, levels: LevelsTracker, *, now: datetime) -> list[StatusFindingV1]:
+    def findings(
+        self,
+        levels: LevelsTracker,
+        *,
+        now: datetime,
+        unavailable: list[str] | None = None,
+    ) -> list[StatusFindingV1]:
         """Run each configured growth check independently, preserving levels on transient failures."""
 
         results: list[StatusFindingV1] = []
@@ -489,23 +561,35 @@ class StorageGrowth:
             try:
                 targets = list(self._database_targets())
             except Exception:  # noqa: BLE001 - isolate failure; other growth checks still run
-                logger.exception("Discovering databases for growth checks failed. event=storage_growth_check_failed check=databases")
+                logger.exception(
+                    "Discovering databases for growth checks failed. event=storage_growth_check_failed check=databases"
+                )
+                _mark_unavailable(unavailable)
                 targets = []
             for target in targets:
-                self._check_database_size(target, levels, now, results)
-                self._check_sqlite_free_pages(target, levels, now, results)
+                self._check_database_size(target, levels, now, results, unavailable)
+                self._check_sqlite_free_pages(target, levels, now, results, unavailable)
 
         if self._knowledge_stats is not None:
-            self._check_knowledge_base(levels, now, results)
+            self._check_knowledge_base(levels, now, results, unavailable)
 
         if self._exports_import is not None:
-            self._check_exports_import(levels, now, results)
+            self._check_exports_import(levels, now, results, unavailable)
 
         return results
 
     def _check_database_size(
-        self, target: DatabaseGrowthTarget, levels: LevelsTracker, now: datetime, out: list[StatusFindingV1]
+        self,
+        target: DatabaseGrowthTarget,
+        levels: LevelsTracker,
+        now: datetime,
+        out: list[StatusFindingV1],
+        unavailable: list[str] | None = None,
     ) -> None:
+        size_bytes = target.size_bytes
+        if size_bytes is None:
+            _mark_unavailable(unavailable)
+            return
         try:
             prefix = f"{_DB_SIZE_KEY_PREFIX}{target.key}:"
             tracked_tiers = {
@@ -513,14 +597,14 @@ class StorageGrowth:
                 for key in levels.keys_with_prefix(prefix)
                 if (tier := _tier_gb_from_key(key, prefix)) is not None
             }
-            crossed_tiers = set(_doubling_tiers_gb(target.size_bytes))
+            crossed_tiers = set(_doubling_tiers_gb(size_bytes))
             # Include all tiers up to the highest crossed/tracked tier so jumping directly to e.g. 25 GB
             # enters both 10 GB and 20 GB at the same timestamp (C06), and shrinking releases all higher tiers.
             tiers = sorted(tracked_tiers | crossed_tiers)
             if not tiers:
                 return
             readings = [
-                (f"{prefix}{tier_gb}gb", 100.0 * target.size_bytes / (tier_gb * GIGABYTE))
+                (f"{prefix}{tier_gb}gb", 100.0 * size_bytes / (tier_gb * GIGABYTE))
                 for tier_gb in tiers
             ]
             active = levels.track_one(readings, threshold=100, now=now)
@@ -530,15 +614,16 @@ class StorageGrowth:
                 tier for key in active if (tier := _tier_gb_from_key(key, prefix)) is not None
             )
             since = active[f"{prefix}{highest_tier_gb}gb"]
-            cache_key = f"{target.key}:{target.location}"
+            cache_key = f"{target.key}:{target.location}:{highest_tier_gb}"
             try:
                 table_report = self._table_cache.get_or_compute(cache_key, target.top_tables)
             except Exception as exc:  # noqa: BLE001 - still emit the DB size finding if top-tables fails
+                error_detail = type(exc).__name__ if target.backend == STORAGE_BACKEND_POSTGRES else str(exc)
                 logger.warning(
                     "Could not inspect largest tables for database growth finding. "
                     "event=storage_growth_top_tables_failed db=%s error=%s",
                     target.key,
-                    exc,
+                    error_detail,
                 )
                 table_report = TableSizeReport(tables=())
             out.append(
@@ -554,9 +639,15 @@ class StorageGrowth:
                 "Checking database size threshold failed. event=storage_growth_check_failed check=db_size db=%s",
                 target.key,
             )
+            _mark_unavailable(unavailable)
 
     def _check_sqlite_free_pages(
-        self, target: DatabaseGrowthTarget, levels: LevelsTracker, now: datetime, out: list[StatusFindingV1]
+        self,
+        target: DatabaseGrowthTarget,
+        levels: LevelsTracker,
+        now: datetime,
+        out: list[StatusFindingV1],
+        unavailable: list[str] | None = None,
     ) -> None:
         if target.sqlite_free_pages is None:
             return
@@ -586,9 +677,14 @@ class StorageGrowth:
                 "Checking SQLite free pages failed. event=storage_growth_check_failed check=sqlite_free_pages db=%s",
                 target.key,
             )
+            _mark_unavailable(unavailable)
 
     def _check_knowledge_base(
-        self, levels: LevelsTracker, now: datetime, out: list[StatusFindingV1]
+        self,
+        levels: LevelsTracker,
+        now: datetime,
+        out: list[StatusFindingV1],
+        unavailable: list[str] | None = None,
     ) -> None:
         assert self._knowledge_stats is not None
         try:
@@ -601,13 +697,18 @@ class StorageGrowth:
             since = active.get(_KB_SIZE_KEY)
             if since is not None:
                 out.append(knowledge_base_size_finding(stats=stats, since=since))
-            if stats.high_revision_pages:
+            if stats.total_high_revision_pages > 0:
                 out.append(high_revision_pages_finding(stats=stats))
         except Exception:  # noqa: BLE001 - isolate failure; preserve stored levels
             logger.exception("Checking knowledge base growth failed. event=storage_growth_check_failed check=kb_size")
+            _mark_unavailable(unavailable)
 
     def _check_exports_import(
-        self, levels: LevelsTracker, now: datetime, out: list[StatusFindingV1]
+        self,
+        levels: LevelsTracker,
+        now: datetime,
+        out: list[StatusFindingV1],
+        unavailable: list[str] | None = None,
     ) -> None:
         assert self._exports_import is not None
         try:
@@ -622,6 +723,7 @@ class StorageGrowth:
                 "Checking exports/ and import/ folder sizes failed. "
                 "event=storage_growth_check_failed check=exports_import_size"
             )
+            _mark_unavailable(unavailable)
 
 
 # -- Finding builders ---------------------------------------------------------------------------
@@ -636,11 +738,12 @@ def database_size_finding(
 ) -> StatusFindingV1:
     """WARNING finding when a database reaches 10 GB (or a doubling: 20, 40, 80 GB...), listing top-10 tables."""
 
+    current_bytes = target.size_bytes if target.size_bytes is not None else 0
     tier_bytes = tier_gb * GIGABYTE
     next_tier_bytes = tier_bytes * 2
     detail_lines = [
         f"Database: {target.label} ({target.location})",
-        f"Current size: {readable_bytes(target.size_bytes)} (crossed {readable_bytes(tier_bytes)} threshold; next alert at {readable_bytes(next_tier_bytes)})",
+        f"Current size: {readable_bytes(current_bytes)} (crossed {readable_bytes(tier_bytes)} threshold; next alert at {readable_bytes(next_tier_bytes)})",
     ]
     if table_report.tables:
         header = (
@@ -658,7 +761,7 @@ def database_size_finding(
         severity=StatusSeverity.WARNING,
         title=f"{target.label} passed {readable_bytes(tier_bytes)}",
         summary=(
-            f"{target.label} is currently {readable_bytes(target.size_bytes)} (crossed the "
+            f"{target.label} is currently {readable_bytes(current_bytes)} (crossed the "
             f"{readable_bytes(tier_bytes)} growth milestone). Technical Details lists the largest tables (up to "
             f"{TOP_TABLES_LIMIT}) so administrators can see what is driving database growth."
         ),
@@ -687,7 +790,7 @@ def knowledge_base_size_finding(*, stats: KnowledgeBaseStats, since: datetime) -
     details = [
         f"Total pages (active and archived): {stats.page_count:,}",
         f"Total page + revision text: {readable_bytes(stats.text_bytes)}",
-        f"Pages with {LOWEST_REVISION_MILESTONE}+ revisions: {len(stats.high_revision_pages)}",
+        f"Pages with {LOWEST_REVISION_MILESTONE}+ revisions: {stats.total_high_revision_pages:,}",
     ]
     return StatusFindingV1(
         finding_id=f"{GROWTH_FINDING_PREFIX}kb_size:{since.astimezone(timezone.utc):%Y%m%dT%H%M%SZ}",
@@ -710,20 +813,22 @@ def knowledge_base_size_finding(*, stats: KnowledgeBaseStats, since: datetime) -
 def high_revision_pages_finding(*, stats: KnowledgeBaseStats) -> StatusFindingV1:
     """NOTE finding listing knowledge pages at or above 20 revisions (personal pages anonymized)."""
 
-    pages = stats.high_revision_pages
+    total = stats.total_high_revision_pages
+    displayed = stats.high_revision_pages[:HIGH_REVISION_DETAILS_LIMIT]
     lines = [
         f"- {public_page_label(space=p.space, page_id=p.page_id, slug=p.slug, title=p.title, status=p.status)}: "
         f"{p.revision} revisions"
-        for p in pages[:HIGH_REVISION_DETAILS_LIMIT]
+        for p in displayed
     ]
-    if len(pages) > HIGH_REVISION_DETAILS_LIMIT:
-        lines.append(f"... and {len(pages) - HIGH_REVISION_DETAILS_LIMIT} more page(s)")
+    remaining = max(0, total - len(displayed))
+    if remaining > 0:
+        lines.append(f"... and {remaining:,} more page(s)")
     return StatusFindingV1(
         finding_id=HIGH_REVISION_FINDING_ID,
         severity=StatusSeverity.NOTE,
-        title=f"{len(pages)} knowledge page(s) have {LOWEST_REVISION_MILESTONE} or more revisions",
+        title=f"{total:,} knowledge page(s) have {LOWEST_REVISION_MILESTONE} or more revisions",
         summary=(
-            f"{len(pages)} knowledge page(s) have reached at least {LOWEST_REVISION_MILESTONE} revisions. "
+            f"{total:,} knowledge page(s) have reached at least {LOWEST_REVISION_MILESTONE} revisions. "
             "Every revision is kept forever; administrators also receive silent Inbox notices at 20, 50, and 100 "
             "revisions per page."
         ),
@@ -813,7 +918,7 @@ def build_storage_growth(
                 "event=storage_growth_kb_skipped error=%s",
                 exc,
             )
-            return KnowledgeBaseStats(page_count=0, text_bytes=0, high_revision_pages=())
+            return KnowledgeBaseStats(page_count=0, text_bytes=0, high_revision_pages=(), high_revision_count=0)
         return measure_knowledge_base_stats(team_id, storage_settings)
 
     return StorageGrowth(
@@ -835,6 +940,7 @@ __all__ = [
     "SQLITE_BLOAT_MIN_BYTES",
     "SQLITE_FREE_PAGE_PERCENT_THRESHOLD",
     "SQLITE_FREE_PAGE_RATIO_THRESHOLD",
+    "STORAGE_GROWTH_SOURCE",
     "TOP_TABLES_LIMIT",
     "DatabaseGrowthTarget",
     "ExportsImportSizes",
@@ -848,6 +954,7 @@ __all__ = [
     "exports_import_size_finding",
     "high_revision_pages_finding",
     "inspect_sqlite_free_pages",
+    "is_lower_db_size_tier_of_previous",
     "knowledge_base_size_finding",
     "measure_exports_and_import_sizes",
     "measure_knowledge_base_stats",

@@ -8,12 +8,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from custom_agents.knowledge_curation_runtime import prepare_knowledge_curation_schedule
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import ScheduleManagementClass, SystemScheduleKind
 from custom_tools.providers.knowledge_curation import knowledge_problems
+from tests.knowledge_support import BACKENDS, knowledge_storage
 from tests.task_work_support import set_agent_ref
 from knowledge_base.milestones import (
     KNOWLEDGE_REVISION_MILESTONES,
@@ -140,61 +143,68 @@ def test_write_path_emits_silent_admin_notices_at_20_50_100_and_keeps_all_revisi
     assert fresh_access.notices_for(TEAM_ID, person_id="usr_admin", roles=("admin",)) == []
 
 
-def test_preexisting_120_revision_page_reconciles_with_single_highest_milestone_notice(tmp_path: Path) -> None:
-    storage = _storage(tmp_path)
-    repo = create_knowledge_repository(storage)
-    access = AccessRepository(storage)
-    # Create 120 revisions without send_notice_once to simulate a pre-existing upgraded page.
-    service = KnowledgeService(repo, settings=KnowledgeSettings(), clock=lambda: NOW)
-    page_id = _write_n_revisions(service, _person(), "team/legacy-runbook", 120, title="Legacy Runbook")
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_preexisting_120_revision_page_reconciles_with_single_highest_milestone_notice(
+    backend: str, tmp_path: Path
+) -> None:
+    with knowledge_storage(backend, tmp_path) as storage:
+        repo = create_knowledge_repository(storage)
+        access = AccessRepository(storage)
+        # Create 120 revisions without send_notice_once to simulate a pre-existing upgraded page.
+        service = KnowledgeService(repo, settings=KnowledgeSettings(), clock=lambda: NOW)
+        page_id = _write_n_revisions(service, _person(), "team/legacy-runbook", 120, title="Legacy Runbook")
 
-    emitted = reconcile_revision_milestones(
-        repo, team_id=TEAM_ID, send_notice_once=access.create_notice_if_absent, now=NOW
-    )
-    assert emitted == 1
-    notices = [n for n, _read in access.notices_for(TEAM_ID, person_id="usr_admin", roles=("admin",))]
-    assert len(notices) == 1
-    assert notices[0].notice_id == revision_milestone_notice_id(page_id, 100)
-    assert "120 revisions" in notices[0].summary
-    assert "100-revision milestone" in notices[0].summary
-
-    # Second reconciliation emits nothing.
-    assert (
-        reconcile_revision_milestones(
+        emitted = reconcile_revision_milestones(
             repo, team_id=TEAM_ID, send_notice_once=access.create_notice_if_absent, now=NOW
         )
-        == 0
-    )
+        assert emitted == 1
+        notices = [n for n, _read in access.notices_for(TEAM_ID, person_id="usr_admin", roles=("admin",))]
+        assert len(notices) == 1
+        assert notices[0].notice_id == revision_milestone_notice_id(page_id, 100)
+        assert "120 revisions" in notices[0].summary
+        assert "100-revision milestone" in notices[0].summary
+        assert "Knowledge Curator's report" in notices[0].summary
 
-
-def test_write_failure_in_notice_delivery_does_not_fail_write_and_reconciliation_recovers(tmp_path: Path) -> None:
-    storage = _storage(tmp_path)
-    repo = create_knowledge_repository(storage)
-    access = AccessRepository(storage)
-
-    def flaky_sender(notice: AccessNoticeV1) -> bool:
-        raise RuntimeError("transient access store failure")
-
-    service = KnowledgeService(
-        repo,
-        settings=KnowledgeSettings(),
-        send_notice_once=flaky_sender,
-        clock=lambda: NOW,
-    )
-    page_id = _write_n_revisions(service, _person(), "team/flaky-write", 20)
-    assert repo.get_page_by_id(page_id) is not None
-    assert repo.get_page_by_id(page_id).revision == 20  # type: ignore[union-attr]
-    # Marker was NOT recorded because sending failed.
-    assert repo.max_announced_revision_milestone(team_id=TEAM_ID, page_id=page_id) == 0
-
-    # Reconciliation recovers and emits once.
-    assert (
-        reconcile_revision_milestones(
-            repo, team_id=TEAM_ID, send_notice_once=access.create_notice_if_absent, now=NOW
+        # Second reconciliation emits nothing.
+        assert (
+            reconcile_revision_milestones(
+                repo, team_id=TEAM_ID, send_notice_once=access.create_notice_if_absent, now=NOW
+            )
+            == 0
         )
-        == 1
-    )
-    assert repo.max_announced_revision_milestone(team_id=TEAM_ID, page_id=page_id) == 20
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_write_failure_in_notice_delivery_does_not_fail_write_and_reconciliation_recovers(
+    backend: str, tmp_path: Path
+) -> None:
+    with knowledge_storage(backend, tmp_path) as storage:
+        repo = create_knowledge_repository(storage)
+        access = AccessRepository(storage)
+
+        def flaky_sender(notice: AccessNoticeV1) -> bool:
+            raise RuntimeError("transient access store failure")
+
+        service = KnowledgeService(
+            repo,
+            settings=KnowledgeSettings(),
+            send_notice_once=flaky_sender,
+            clock=lambda: NOW,
+        )
+        page_id = _write_n_revisions(service, _person(), "team/flaky-write", 20)
+        assert repo.get_page_by_id(page_id) is not None
+        assert repo.get_page_by_id(page_id).revision == 20  # type: ignore[union-attr]
+        # Marker was NOT recorded because sending failed.
+        assert repo.max_announced_revision_milestone(team_id=TEAM_ID, page_id=page_id) == 0
+
+        # Reconciliation recovers and emits once.
+        assert (
+            reconcile_revision_milestones(
+                repo, team_id=TEAM_ID, send_notice_once=access.create_notice_if_absent, now=NOW
+            )
+            == 1
+        )
+        assert repo.max_announced_revision_milestone(team_id=TEAM_ID, page_id=page_id) == 20
 
 
 def test_crash_between_notice_store_and_marker_deduplicates_without_duplicate_notice(tmp_path: Path) -> None:
@@ -252,6 +262,17 @@ def test_personal_page_milestone_notice_hides_private_slug_and_title(tmp_path: P
     assert "secret-salary-notes" not in notice.summary
     assert "Private Salary Negotiation" not in notice.title
     assert "Private Salary Negotiation" not in notice.summary
+    assert "Knowledge Curator's report" not in notice.summary
+
+    # F9: HighRevisionPage rows for PERSONAL pages clear slug and title at the repository boundary.
+    high_rows = repo.high_revision_pages(team_id=TEAM_ID, min_revision=20, limit=50)
+    assert len(high_rows) == 1
+    assert high_rows[0].slug == ""
+    assert high_rows[0].title == ""
+    stats = repo.knowledge_base_stats(team_id=TEAM_ID)
+    assert stats.high_revision_count == 1
+    assert stats.high_revision_pages[0].slug == ""
+    assert stats.high_revision_pages[0].title == ""
 
 
 def test_archive_and_merge_trigger_milestone_and_status_filtering_is_explicit(tmp_path: Path) -> None:
@@ -271,6 +292,7 @@ def test_archive_and_merge_trigger_milestone_and_status_filtering_is_explicit(tm
     notices = [n for n, _read in access.notices_for(TEAM_ID, person_id="usr_admin", roles=("admin",))]
     assert len(notices) == 1
     assert notices[0].notice_id == revision_milestone_notice_id(archived_id, 20)
+    assert "Knowledge Curator's report" not in notices[0].summary
 
     # Merge: two 19-revision pages merged together bump BOTH source and target to revision 20
     # and emit milestone-20 notices for both pages (C07).

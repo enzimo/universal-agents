@@ -26,14 +26,18 @@ from assistant_gateway.storage_growth import (
     KB_PAGE_COUNT_THRESHOLD,
     KB_TEXT_BYTES_THRESHOLD,
     SQLITE_BLOAT_MIN_BYTES,
+    STORAGE_GROWTH_SOURCE,
     DatabaseGrowthTarget,
     ExportsImportSizes,
     SqliteFreePageStats,
     StorageGrowth,
     TableSizeReport,
+    _postgres_identity,
     discover_database_growth_targets,
     high_revision_pages_finding,
     inspect_sqlite_free_pages,
+    is_lower_db_size_tier_of_previous,
+    knowledge_base_size_finding,
     measure_exports_and_import_sizes,
     measure_knowledge_base_stats,
     postgres_top_tables,
@@ -41,13 +45,18 @@ from assistant_gateway.storage_growth import (
 )
 from assistant_gateway.storage_usage import GIGABYTE
 from custom_messages.contracts.access_v2 import AccessNoticeKind
-from custom_messages.contracts.status_v1 import StatusSeverity
-from knowledge_base.records import HighRevisionPage, KnowledgeBaseStats
-from knowledge_base.vocabulary import KnowledgeSpace, PageStatus
+from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
+from knowledge_base.records import HighRevisionPage, KnowledgeActor, KnowledgeBaseStats
+from knowledge_base.service import DraftInput, KnowledgeService
+from knowledge_base.vocabulary import ActorKind, KnowledgeSpace, PageStatus
 from runtime_settings.instance_layout import InstanceLayout
+from runtime_settings.knowledge import KnowledgeSettings
 from storage.access_repository import AccessRepository
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
+from storage.knowledge_repository import create_knowledge_repository
+from storage.postgres_connection import DatabaseRow, UNREADABLE_POSTGRES_DSN
+from storage.read_only import repositories_are_read_only
 
 START = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
 
@@ -330,21 +339,25 @@ def test_discover_database_growth_targets_deduplicates_sqlite_paths_by_resolved_
     assert targets[0].size_bytes == db_path.stat().st_size + 2048
 
 
-def test_postgres_top_tables_and_size_query() -> None:
-    """PostgreSQL top-10 uses pg_total_relation_size and discover deduplicates by DSN."""
+def test_postgres_top_tables_size_identity_and_error_handling(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F1/F2/F6/F10: DatabaseRow decoding, read-only enforcement, non-secret DSN identity, and safe error handling."""
 
     class _FakeCursor:
-        def __init__(self, rows) -> None:
+        def __init__(self, rows: list[DatabaseRow]) -> None:
             self._rows = rows
 
-        def fetchall(self):
+        def fetchall(self) -> list[DatabaseRow]:
             return self._rows
 
-        def fetchone(self):
+        def fetchone(self) -> DatabaseRow | None:
             return self._rows[0] if self._rows else None
 
+    read_only_states: list[bool] = []
+
     class _FakeConn:
-        def __init__(self, rows) -> None:
+        def __init__(self, rows: list[DatabaseRow]) -> None:
             self._rows = rows
 
         def __enter__(self):
@@ -355,48 +368,102 @@ def test_postgres_top_tables_and_size_query() -> None:
 
         def execute(self, sql: str, params=()):
             if "pg_database_size" in sql:
-                return _FakeCursor([(12 * GIGABYTE,)])
+                return _FakeCursor([DatabaseRow(["pg_database_size"], (12 * GIGABYTE,))])
             assert "pg_total_relation_size" in sql
             return _FakeCursor(self._rows)
 
-    dsn = "postgresql://user:pass@localhost/ua"
-    with patch(
-        "assistant_gateway.storage_growth.connect_postgres",
-        return_value=_FakeConn([("activity_events", 8 * GIGABYTE), ("tasks", 4 * GIGABYTE)]),
-    ):
-        report = postgres_top_tables(dsn, limit=10)
+    def fake_connect(dsn: str):
+        read_only_states.append(repositories_are_read_only())
+        return _FakeConn(
+            [
+                DatabaseRow(["table_name", "bytes"], ("activity_events", 8 * GIGABYTE)),
+                DatabaseRow(["table_name", "bytes"], ("tasks", 4 * GIGABYTE)),
+            ]
+        )
+
+    # F1: DSNs differing only in password or sslmode hash to the exact same canonical identity and deduplicate.
+    dsn_a = "postgresql://user:secret_v1@db.example:5432/ua?sslmode=disable"
+    dsn_b = "postgresql://other_user:rotated_secret_v2@DB.EXAMPLE/ua?sslmode=require&connect_timeout=5"
+    assert _postgres_identity(dsn_a) == _postgres_identity(dsn_b)
+    assert "secret_v1" not in _postgres_identity(dsn_a)
+    assert _postgres_identity("not a valid :::// dsn") == UNREADABLE_POSTGRES_DSN
+
+    with patch("assistant_gateway.storage_growth.connect_postgres", side_effect=fake_connect):
+        report = postgres_top_tables(dsn_a, limit=10)
         assert report == TableSizeReport(
             tables=(("activity_events", 8 * GIGABYTE), ("tasks", 4 * GIGABYTE)),
             approximate=False,
         )
         targets = discover_database_growth_targets(
             [
-                ("Task database", _postgres_settings(dsn)),
-                ("Gateway database", _postgres_settings(dsn)),
+                ("Task database", _postgres_settings(dsn_a)),
+                ("Gateway database", _postgres_settings(dsn_b)),
             ]
         )
         assert len(targets) == 1
         assert targets[0].label == "Task database and Gateway database"
         assert targets[0].size_bytes == 12 * GIGABYTE
         assert targets[0].sqlite_free_pages is None
+        targets_rotated = discover_database_growth_targets(
+            [
+                ("Task database", _postgres_settings(dsn_b)),
+                ("Gateway database", _postgres_settings(dsn_b)),
+            ]
+        )
+        assert targets_rotated[0].key == targets[0].key
+        assert read_only_states and all(read_only_states)
+
+    # F2 + F6: When pg_database_size fails, target carries size_bytes=None and marks STORAGE_GROWTH_SOURCE unavailable.
+    with patch("assistant_gateway.storage_growth.connect_postgres", side_effect=RuntimeError("connection refused")):
+        failed_targets = discover_database_growth_targets([("Task database", _postgres_settings(dsn_a))])
+    assert len(failed_targets) == 1
+    assert failed_targets[0].size_bytes is None
+    unavailable: list[str] = []
+    levels = StorageLevels(tmp_path / "pg-levels.json")
+    growth = StorageGrowth(database_targets=lambda: failed_targets, expensive_scan_ttl_seconds=0.0)
+    assert growth.findings(levels, now=START, unavailable=unavailable) == []
+    assert unavailable == [STORAGE_GROWTH_SOURCE]
+
+    # F10: Postgres top_tables failure logs only exception class name (never raw driver/DSN message).
+    def failing_pg_top_tables() -> TableSizeReport:
+        raise RuntimeError("FATAL: password authentication failed for super_secret_token")
+
+    pg_target = DatabaseGrowthTarget(
+        key="postgres_task_123",
+        label="Task database",
+        backend=STORAGE_BACKEND_POSTGRES,
+        size_bytes=12 * GIGABYTE,
+        location="PostgreSQL",
+        top_tables=failing_pg_top_tables,
+    )
+    with caplog.at_level("WARNING", logger="assistant_gateway.storage_growth"):
+        findings = StorageGrowth(database_targets=lambda: [pg_target], expensive_scan_ttl_seconds=0.0).findings(
+            levels, now=START
+        )
+    assert len(findings) == 1
+    assert "Top tables: unavailable" in findings[0].details
+    assert "error=RuntimeError" in caplog.text
+    assert "super_secret_token" not in caplog.text
 
 
-# -- TTL cache & single-flight lock (C01) ------------------------------------------------------
+# -- TTL cache & single-flight lock (C01, F5, F13) ---------------------------------------------
 
 
 def test_expensive_scan_ttl_cache_reuses_result_and_single_flights_concurrent_calls_c01(tmp_path: Path) -> None:
-    """C01: concurrent refreshes serialize through the per-key lock and reuse results within the TTL."""
+    """C01/F13: concurrent refreshes genuinely contend on the per-key lock and reuse results within the TTL."""
 
     levels = StorageLevels(tmp_path / "storage-levels.json")
     now_mono = [100.0]
-    entered = threading.Event()
+    in_loader = threading.Event()
+    t2_entering = threading.Event()
     release = threading.Event()
     table_calls = {"count": 0}
     kb_calls = {"count": 0}
 
     def slow_top_tables() -> TableSizeReport:
         table_calls["count"] += 1
-        entered.set()
+        in_loader.set()
+        assert t2_entering.wait(timeout=5.0)
         release.wait(timeout=5.0)
         return _table_report(("tasks", 12 * GIGABYTE))
 
@@ -413,14 +480,21 @@ def test_expensive_scan_ttl_cache_reuses_result_and_single_flights_concurrent_ca
 
     results: list[list] = []
 
-    def worker() -> None:
+    def worker_1() -> None:
         results.append(growth.findings(levels, now=START))
 
-    t1 = threading.Thread(target=worker)
-    t2 = threading.Thread(target=worker)
+    def worker_2() -> None:
+        assert in_loader.wait(timeout=5.0)
+        t2_entering.set()
+        results.append(growth.findings(levels, now=START))
+
+    t1 = threading.Thread(target=worker_1)
+    t2 = threading.Thread(target=worker_2)
     t1.start()
-    assert entered.wait(timeout=5.0)
     t2.start()
+    assert t2_entering.wait(timeout=5.0)
+    # Give worker_2 a moment to block on the per-key lock before releasing worker_1.
+    threading.Event().wait(0.05)
     release.set()
     t1.join(timeout=5.0)
     t2.join(timeout=5.0)
@@ -440,6 +514,45 @@ def test_expensive_scan_ttl_cache_reuses_result_and_single_flights_concurrent_ca
     growth.findings(levels, now=START + timedelta(hours=1, minutes=5))
     assert table_calls["count"] == 2
     assert kb_calls["count"] == 2
+
+
+def test_top_tables_cache_invalidates_when_crossing_new_doubling_tier_f5(tmp_path: Path) -> None:
+    """F5: repeated checks within 10 GB reuse cache, while crossing 20 GB within TTL runs a fresh top-tables scan."""
+
+    levels = StorageLevels(tmp_path / "storage-levels.json")
+    now_mono = [100.0]
+    size = [12 * GIGABYTE]
+    calls = {"count": 0}
+
+    def dynamic_top_tables() -> TableSizeReport:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return _table_report(("tasks", 12 * GIGABYTE))
+        return _table_report(("runaway_table", 11 * GIGABYTE), ("tasks", 10 * GIGABYTE))
+
+    growth = StorageGrowth(
+        database_targets=lambda: [_db_target(size_bytes=size[0], top_tables_fn=dynamic_top_tables)],
+        expensive_scan_ttl_seconds=3600.0,
+        monotonic=lambda: now_mono[0],
+    )
+
+    first = growth.findings(levels, now=START)
+    assert calls["count"] == 1
+    assert "1. tasks:" in first[0].details
+
+    # Still within 10 GB tier and within TTL -> cached
+    now_mono[0] += 300.0
+    size[0] = 15 * GIGABYTE
+    second = growth.findings(levels, now=START + timedelta(minutes=5))
+    assert calls["count"] == 1
+    assert "1. tasks:" in second[0].details
+
+    # Cross 20 GB within TTL -> cache key includes tier (20), so top_tables refreshes immediately
+    now_mono[0] += 300.0
+    size[0] = 21 * GIGABYTE
+    third = growth.findings(levels, now=START + timedelta(minutes=10))
+    assert calls["count"] == 2
+    assert "1. runaway_table:" in third[0].details
 
 
 # -- (b) Knowledge base size threshold, high-revision NOTE & read-only safety (C02) -----------
@@ -524,18 +637,66 @@ def test_high_revision_pages_note_anonymizes_personal_and_labels_archived() -> N
     assert "Secret Personal Notes" not in finding.details
 
 
+def test_high_revision_count_exact_beyond_50_limit_f4(tmp_path: Path) -> None:
+    """F4: exact count of >=20-revision pages is reported even when total exceeds the display/query limit."""
+
+    sample = tuple(
+        HighRevisionPage(
+            team_id="team-1",
+            page_id=f"page-{i:03d}",
+            space=KnowledgeSpace.TEAM,
+            slug=f"ops/page-{i:03d}",
+            title=f"Page {i}",
+            revision=100 - i,
+            status=PageStatus.ACTIVE,
+        )
+        for i in range(50)
+    )
+    stats = KnowledgeBaseStats(
+        page_count=12_000,
+        text_bytes=500_000_000,
+        high_revision_pages=sample,
+        high_revision_count=80,
+    )
+    kb_finding = knowledge_base_size_finding(stats=stats, since=START)
+    hi_finding = high_revision_pages_finding(stats=stats)
+    assert "Pages with 20+ revisions: 80" in kb_finding.details
+    assert hi_finding.title == "80 knowledge page(s) have 20 or more revisions"
+    assert "... and 60 more page(s)" in hi_finding.details
+
+    # Real repository aggregate returns exact high_revision_count even with high_revision_limit < total.
+    db_path = tmp_path / "kb_count.db"
+    repo = create_knowledge_repository(_sqlite_settings(db_path))
+    svc = KnowledgeService(repo, settings=KnowledgeSettings(), clock=lambda: START)
+    actor = KnowledgeActor(kind=ActorKind.PERSON, actor_id="usr_alice", team_id="team-1", work_person_id="usr_alice")
+    for idx in range(4):
+        page = svc.write(actor, f"team/p-{idx}", DraftInput(title=f"P{idx}", body="v1"), base_revision=0).page
+        assert page is not None
+        for rev in range(2, 21):
+            page = svc.write(actor, f"team/p-{idx}", DraftInput(body=f"v{rev}"), base_revision=rev - 1).page
+            assert page is not None
+    # Plus one low-revision page that must NOT be counted as high-revision.
+    svc.write(actor, "team/low", DraftInput(title="Low", body="v1"), base_revision=0)
+
+    measured = repo.knowledge_base_stats(team_id="team-1", min_revision=20, high_revision_limit=2)
+    assert measured.page_count == 5
+    assert len(measured.high_revision_pages) == 2
+    assert measured.high_revision_count == 4
+    assert measured.total_high_revision_pages == 4
+
+
 def test_measure_knowledge_base_stats_is_read_only_and_creates_no_tables_c02(tmp_path: Path) -> None:
     """C02: measuring KB stats never creates a missing SQLite file or missing tables."""
 
     missing = tmp_path / "missing.db"
     stats_missing = measure_knowledge_base_stats("team-1", _sqlite_settings(missing))
-    assert stats_missing == KnowledgeBaseStats(page_count=0, text_bytes=0, high_revision_pages=())
+    assert stats_missing == KnowledgeBaseStats(page_count=0, text_bytes=0, high_revision_pages=(), high_revision_count=0)
     assert not missing.exists()
 
     empty_db = tmp_path / "empty.db"
     sqlite3.connect(empty_db).close()
     stats_empty = measure_knowledge_base_stats("team-1", _sqlite_settings(empty_db))
-    assert stats_empty == KnowledgeBaseStats(page_count=0, text_bytes=0, high_revision_pages=())
+    assert stats_empty == KnowledgeBaseStats(page_count=0, text_bytes=0, high_revision_pages=(), high_revision_count=0)
     conn = sqlite3.connect(empty_db)
     try:
         tables = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
@@ -547,8 +708,10 @@ def test_measure_knowledge_base_stats_is_read_only_and_creates_no_tables_c02(tmp
 # -- (c) exports/ + import/ combined >= 5 GB (symlink-safe, never deleting) -------------------
 
 
-def test_exports_and_import_size_measurement_is_symlink_safe_and_non_destructive(tmp_path: Path) -> None:
-    """Symlinks in exports/ or import/ are ignored and no archive files are ever deleted."""
+def test_exports_and_import_size_measurement_is_symlink_safe_and_non_destructive(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Symlinks in or replacing exports/ or import/ are ignored and no archive files are ever deleted (F13)."""
 
     layout = InstanceLayout(tmp_path)
     exports_dir = layout.exports_dir
@@ -570,6 +733,19 @@ def test_exports_and_import_size_measurement_is_symlink_safe_and_non_destructive
     assert sizes.total == 2000
     assert export_file.is_file()
     assert import_file.is_file()
+
+    # Replacing exports/ itself with a symlink to an external directory counts 0 and logs a warning.
+    symlink_root = tmp_path / "symlink_instance"
+    symlink_root.mkdir()
+    outside_dir = tmp_path / "outside_archives"
+    outside_dir.mkdir()
+    (outside_dir / "huge.tar.gz").write_bytes(b"y" * 20_000)
+    symlink_layout = InstanceLayout(symlink_root)
+    symlink_layout.exports_dir.symlink_to(outside_dir)
+    with caplog.at_level("WARNING", logger="assistant_gateway.storage_growth"):
+        symlink_sizes = measure_exports_and_import_sizes(symlink_layout)
+    assert symlink_sizes == ExportsImportSizes(exports_bytes=0, import_bytes=0)
+    assert "event=storage_growth_folder_unmeasured" in caplog.text
 
 
 def test_exports_import_threshold_5gb_triggers_warning_and_never_deletes(tmp_path: Path) -> None:
@@ -853,3 +1029,187 @@ async def test_high_revision_note_alone_does_not_emit_status_problems_notice(tmp
     await page.notify_new_problems()
     notices = repo.notices_for(team_id, person_id="admin-1", roles=("admin",))
     assert [notice for notice, _read in notices if notice.kind is AccessNoticeKind.STATUS_PROBLEMS] == []
+
+
+@pytest.mark.asyncio
+async def test_transient_growth_failure_marks_unavailable_and_avoids_duplicate_notice_on_recovery_f2(
+    tmp_path: Path,
+) -> None:
+    """F2: transient growth check failure populates unavailable_sources, keeps PreviousProblems, and skips duplicate notice."""
+
+    config = _gateway_config(tmp_path)
+    repo = AccessRepository(config.state_storage_settings)
+    team_id = config.manager.team_id
+    now = [START]
+    fail_kb = [False]
+    extra_findings: list[StatusFindingV1] = []
+
+    def kb_loader() -> KnowledgeBaseStats:
+        if fail_kb[0]:
+            raise sqlite3.OperationalError("database is locked")
+        return KnowledgeBaseStats(page_count=10_500, text_bytes=100_000, high_revision_pages=(), high_revision_count=0)
+
+    levels = StorageLevels(config.layout.storage_levels_path)
+    growth = StorageGrowth(knowledge_stats=kb_loader, expensive_scan_ttl_seconds=0.0)
+    capacity = StorageCapacity(
+        disks=lambda: [SpaceUse(key="disk:instance", label="Instance disk", used=10 * GIGABYTE, capacity=100 * GIGABYTE)],
+        databases=lambda: [],
+        levels=levels,
+        nearing_limit_percent=80,
+        nearly_full_percent=95,
+        message_storage_kind="file",
+        growth=growth,
+        now=lambda: now[0],
+    )
+
+    async def healthy_keys() -> dict:
+        return {"endpoints": [{"address": "https://openrouter.ai", "state": "stored"}]}
+
+    page = StatusPage(
+        config=config,
+        model_key_status=healthy_keys,
+        send_notice_once=repo.create_notice_if_absent,
+        open_access_store=lambda: repo,
+        storage=capacity,
+        team_findings=lambda: list(extra_findings),
+        now=lambda: now[0],
+    )
+
+    def admin_status_notices() -> list:
+        return [
+            notice
+            for notice, _read in repo.notices_for(team_id, person_id="admin-1", roles=("admin",))
+            if notice.kind is AccessNoticeKind.STATUS_PROBLEMS
+        ]
+
+    # 1. Initial check crosses KB threshold -> 1 silent admin Inbox notice.
+    await page.notify_new_problems()
+    assert len(admin_status_notices()) == 1
+
+    # 2. Transient SQLite lock during KB check -> marks STORAGE_GROWTH_SOURCE unavailable, keeps PreviousProblems.
+    now[0] += timedelta(minutes=5)
+    fail_kb[0] = True
+    failed_report = await page.report()
+    assert STORAGE_GROWTH_SOURCE in failed_report.unavailable_sources
+    await page.notify_new_problems()
+    assert len(admin_status_notices()) == 1
+
+    # 3. Even if another finding existed before recovery (changing any new digest), recovery does NOT duplicate.
+    now[0] += timedelta(minutes=5)
+    fail_kb[0] = False
+    # Delete stored notices to simulate 180-day pruning so PreviousProblems retention is truly proved.
+    with sqlite3.connect(str(config.state_storage_settings.sqlite_path)) as conn:
+        conn.execute("DELETE FROM access_notices")
+        conn.commit()
+    await page.notify_new_problems()
+    assert admin_status_notices() == []
+
+
+@pytest.mark.asyncio
+async def test_database_shrink_from_higher_doubling_tier_suppresses_spurious_lower_tier_notice_f3(
+    tmp_path: Path,
+) -> None:
+    """F3: shrinking from 25->15 GB (or 10->20->15 GB) keeps 10 GB on Status without sending a spurious notice."""
+
+    assert is_lower_db_size_tier_of_previous(
+        "storage_growth:db_size:task_database:10gb:20261201T100000Z",
+        frozenset({"storage_growth:db_size:task_database:20gb:20261201T100000Z"}),
+    )
+    assert not is_lower_db_size_tier_of_previous(
+        "storage_growth:db_size:task_database:20gb:20261201T101000Z",
+        frozenset({"storage_growth:db_size:task_database:10gb:20261201T100000Z"}),
+    )
+
+    config = _gateway_config(tmp_path)
+    repo = AccessRepository(config.state_storage_settings)
+    team_id = config.manager.team_id
+    now = [START]
+    db_size = [25 * GIGABYTE]
+    extra_findings: list[StatusFindingV1] = []
+
+    levels = StorageLevels(config.layout.storage_levels_path)
+    growth = StorageGrowth(
+        database_targets=lambda: [_db_target(size_bytes=db_size[0])],
+        expensive_scan_ttl_seconds=0.0,
+    )
+    capacity = StorageCapacity(
+        disks=lambda: [SpaceUse(key="disk:instance", label="Instance disk", used=10 * GIGABYTE, capacity=100 * GIGABYTE)],
+        databases=lambda: [],
+        levels=levels,
+        nearing_limit_percent=80,
+        nearly_full_percent=95,
+        message_storage_kind="file",
+        growth=growth,
+        now=lambda: now[0],
+    )
+
+    async def healthy_keys() -> dict:
+        return {"endpoints": [{"address": "https://openrouter.ai", "state": "stored"}]}
+
+    page = StatusPage(
+        config=config,
+        model_key_status=healthy_keys,
+        send_notice_once=repo.create_notice_if_absent,
+        open_access_store=lambda: repo,
+        storage=capacity,
+        team_findings=lambda: list(extra_findings),
+        now=lambda: now[0],
+    )
+
+    def admin_status_notices() -> list:
+        return [
+            notice
+            for notice, _read in repo.notices_for(team_id, person_id="admin-1", roles=("admin",))
+            if notice.kind is AccessNoticeKind.STATUS_PROBLEMS
+        ]
+
+    # Jump straight to 25 GB at t0 -> 1 notice for 20 GB.
+    await page.notify_new_problems()
+    assert len(admin_status_notices()) == 1
+    assert "passed 20 GB" in admin_status_notices()[0].summary
+
+    # Shrink to 15 GB at t1 -> Status accurately displays 10 GB, but 0 new notices are sent!
+    now[0] += timedelta(minutes=5)
+    db_size[0] = 15 * GIGABYTE
+    shrink_report = await page.report()
+    assert any(f.finding_id.startswith("storage_growth:db_size:task_database:10gb:") for f in shrink_report.findings)
+    await page.notify_new_problems()
+    assert len(admin_status_notices()) == 1
+
+    # Re-grow to 22 GB at t2 -> enters 20 GB at a new timestamp -> 1 new 20 GB notice!
+    now[0] += timedelta(minutes=5)
+    db_size[0] = 22 * GIGABYTE
+    await page.notify_new_problems()
+    assert len(admin_status_notices()) == 2
+
+    # Drop to 8 GB at t3 -> clears all tiers (0 new notices).
+    now[0] += timedelta(minutes=5)
+    db_size[0] = 8 * GIGABYTE
+    await page.notify_new_problems()
+    assert len(admin_status_notices()) == 2
+
+    # Re-grow to 12 GB at t4 -> fresh 10 GB crossing -> 1 new 10 GB notice!
+    now[0] += timedelta(minutes=5)
+    db_size[0] = 12 * GIGABYTE
+    await page.notify_new_problems()
+    assert len(admin_status_notices()) == 3
+
+    # Gradual 10 -> 20 -> 15 GB with another finding changing in between -> still 0 spurious lower-tier notice!
+    now[0] += timedelta(minutes=5)
+    db_size[0] = 22 * GIGABYTE
+    extra_findings.append(
+        StatusFindingV1(
+            finding_id="unrelated_problem_1",
+            severity=StatusSeverity.PROBLEM,
+            title="Unrelated issue",
+            source="gateway",
+        )
+    )
+    await page.notify_new_problems()
+    assert len(admin_status_notices()) == 4
+
+    now[0] += timedelta(minutes=5)
+    extra_findings.clear()
+    db_size[0] = 15 * GIGABYTE
+    await page.notify_new_problems()
+    assert len(admin_status_notices()) == 4
