@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final
 
-from default_values import MAX_STORAGE_WARNING_STEP_GB
+from default_values import AGENT_DEFAULTS, MAX_STORAGE_WARNING_STEP_GB, RETENTION_DEFAULTS
 from runtime_settings.governance import MAX_RETENTION_DAYS
 
 # A save that sends no number of days for saved tool outputs keeps the saved
@@ -40,11 +40,16 @@ class FileRetentionConflict(Exception):
 
 @dataclass(frozen=True)
 class FileRetention:
-    """Days chat uploads, scratch files and saved tool outputs are kept; 0 keeps them forever."""
+    """Days files and database record groups are kept; 0 keeps a group forever."""
 
     upload_days: int
     scratch_days: int
     output_days: int
+    quiet_scheduled_runs_days: int = RETENTION_DEFAULTS.quiet_scheduled_runs_days.value
+    audit_history_days: int = RETENTION_DEFAULTS.audit_history_days.value
+    activity_events_days: int = RETENTION_DEFAULTS.activity_events_days.value
+    schedule_receipts_days: int = int(AGENT_DEFAULTS.schedule_workers.value["retention_days"])
+    execution_records_days: int = RETENTION_DEFAULTS.execution_records_days.value
 
 
 @dataclass(frozen=True)

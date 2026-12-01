@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from runtime_settings.telemetry import ActivityCollectorSettings, OTelSettings
 from runtime_settings.agents import AgentRuntimeDefaultsSettings
-from runtime_settings.governance import AuthorizationSettings
+from runtime_settings.governance import AuthorizationSettings, RowRetentionSettings
 from assistant_gateway.config import DeliverySettings, GatewayUsersSettings, LaunchSettings, StorageWarningSettings
 from runtime_settings.models import InstanceEmbeddingSettings, InstanceLLMSettings
 from runtime_settings.interactive_apps import InteractiveAppsSettings
@@ -264,6 +264,7 @@ def test_config_models_match_example_defaults_except_approved_exceptions() -> No
         "agent": AgentRuntimeDefaultsSettings(),
         "workspace": WorkspaceSettings(),
         "authorization": AuthorizationSettings(),
+        "retention": RowRetentionSettings(),
         "security_layer": SecurityLayerSettings(),
         "delivery": DeliverySettings(),
         "interactive_apps": InteractiveAppsSettings(),

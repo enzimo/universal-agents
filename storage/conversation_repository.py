@@ -32,6 +32,7 @@ from storage.protocol1_replay_ledger import (
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
+    CONVERSATION_TAG_WRITE_LOCK_KEY,
     PostgresConnection,
     connect_postgres,
     ensure_storage_parent_dir,
@@ -53,9 +54,6 @@ from .turn_attachments import (
     merge_unique,
     relocate_turn_attachment,
 )
-
-# A stable signed-bigint PostgreSQL advisory lock, shared by every tag writer.
-CONVERSATION_TAG_WRITE_LOCK_KEY = int.from_bytes(b"uatopics", "big")
 
 # Maximum number of context epochs retained per conversation (newest kept).
 MAX_CONTEXT_EPOCHS_PER_CONVERSATION = 20
@@ -809,6 +807,12 @@ class _RelationalConversationRepository:
                 """
                 CREATE INDEX IF NOT EXISTS idx_conversation_task_links_task_id
                 ON conversation_task_links(task_id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_conversation_task_links_timer_quiet
+                ON conversation_task_links(requester_type, delivery_state, task_status, updated_at)
                 """
             )
             conn.execute(

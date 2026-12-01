@@ -206,6 +206,9 @@ class ScheduleWorkerController:
         effective_limits = (
             limits if limits is not None else current_worker_limits(self.agent)
         )
+        if int(effective_limits.retention_days) <= 0:
+            self._record_prune_state(effective_now, has_more=False)
+            return ScheduleOccurrencePruneResult(has_more=False)
         cutoff = effective_now - timedelta(days=effective_limits.retention_days)
         await self.runtime.run(
             partial(self.launcher.repository.prune, self.agent.team_id, before=cutoff)

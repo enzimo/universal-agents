@@ -1407,7 +1407,13 @@ outputs written longer ago than `tool_policy.output_retention_days` (tool
 results, long tool output saved from conversations, research results and
 execution run folders; the run records the counts and bytes per kind; for the
 first 7 days after retention becomes active it only counts them, and
-administrators get an Inbox notice and a Status page note with the date), and
+administrators get an Inbox notice and a Status page note with the date), runs
+batched manager database row retention and fail-closed execution artifact
+mark-and-sweep (configured under `retention.*` in **Settings → Team → File
+Retention**, with a 3-day count-only dry run and one silent administrator Inbox
+notice on first activation or re-activation after 0; Status warns when any
+process goes more than 2 days without a successful pass; report any failed rule
+logged as `event=store_retention_failed` to TeamArchitect), and
 checks every schedule (`agent.schedule_maintenance.stale_schedules`): it deletes the own schedules of
 people removed from the team, and sends Inbox notices to owners about schedules
 that look unused (turned off for 30 days, paused more than 90 days ahead, for

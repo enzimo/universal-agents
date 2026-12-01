@@ -138,7 +138,10 @@ class SettingsSection:
     # 20: retired ua_attachments settings (nats_object_bucket, nats_object_ttl_seconds,
     #     nats_object_max_bytes, remote_copy_enabled) left it (replaced by UA1_BLOBS).
     # 21: agent.schedule_workers.retention_days default changed from 30 to 14 and its description was added.
-    schema_version: ClassVar[int] = 21
+    # 22: retention.* grouped database row retention settings joined (quiet_scheduled_runs_days=14,
+    #     audit_history_days=90, activity_events_days=45, execution_records_days=60) and
+    #     agent.schedule_workers.retention_days now allows 0..3650 (0 keeps forever).
+    schema_version: ClassVar[int] = 22
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -844,10 +847,14 @@ __all__ = [
 # V21 lowered agent.schedule_workers.retention_days default from 30 to 14 (and added its field
 # description); an older export without an override takes the new 14-day default, while an explicit
 # value travels unchanged.
+# V22 added retention.* grouped database row retention periods (quiet_scheduled_runs_days=14,
+# audit_history_days=90, activity_events_days=45, execution_records_days=60) and widened
+# agent.schedule_workers.retention_days to allow 0..3650 (0 keeps forever); older exports take the
+# new defaults while explicit choices travel unchanged.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 21 reads them: retired settings dropped, a replica count as a whole number."""
+    """An older export's records as version 22 reads them: retired settings dropped, a replica count as a whole number."""
 
     retired = {
         RETIRED_PRESENCE_SETTING,
@@ -865,6 +872,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20):
+for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

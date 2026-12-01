@@ -723,6 +723,13 @@ class UniversalAgent(BaseModel):
             "output was deleted under this period (custom_agents.output_retention); 0 keeps them."
         ),
     )
+    row_retention: Dict[str, int] = Field(
+        default_factory=dict,
+        description=(
+            "``retention`` settings (quiet_scheduled_runs_days, audit_history_days, "
+            "activity_events_days, execution_records_days); 0 keeps a group forever."
+        ),
+    )
     llm_override_path: Optional[str] = Field(
         default=None,
         description="Optional explicit path to the persistent LLM override YAML file.",

@@ -470,6 +470,41 @@ def resolve_manager_db_path(config: GatewayInstanceConfig) -> Path:
     return Path(settings.sqlite_path).expanduser().resolve()
 
 
+def resolve_instance_sqlite_database_paths(config: GatewayInstanceConfig) -> tuple[Path, ...]:
+    """Return deduplicated SQLite database paths to prepare before services start.
+
+    The manager database is always prepared (even when brand new) because every
+    service opens it concurrently at first start. The single-owner gateway and
+    activity collector databases are included when their SQLite files already
+    exist on disk so pre-existing ``auto_vacuum=0`` databases migrate cleanly at
+    startup without creating unused files for services that have not run.
+    """
+
+    sqlite_backend = STORAGE_DEFAULTS.backend.value
+    candidates: list[Path] = []
+    if config.state.storage.backend == sqlite_backend:
+        candidates.append(resolve_manager_db_path(config))
+    if config.gateway.storage.backend == sqlite_backend:
+        gateway_settings = config.state_storage_settings
+        if gateway_settings.sqlite_path:
+            gateway_path = Path(gateway_settings.sqlite_path).expanduser().resolve()
+            if gateway_path.exists():
+                candidates.append(gateway_path)
+    if config.activity_collector.storage.backend == sqlite_backend:
+        collector_settings = config.activity_collector_storage_settings
+        if collector_settings.sqlite_path:
+            collector_path = Path(collector_settings.sqlite_path).expanduser().resolve()
+            if collector_path.exists():
+                candidates.append(collector_path)
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in candidates:
+        if path not in seen:
+            seen.add(path)
+            unique.append(path)
+    return tuple(unique)
+
+
 def prepare_manager_database(config: GatewayInstanceConfig) -> Path | None:
     """Prime the manager database before any service opens it on each launch.
 
@@ -488,6 +523,24 @@ def prepare_manager_database(config: GatewayInstanceConfig) -> Path | None:
     path = resolve_manager_db_path(config)
     prepare_sqlite_database(str(path), logger=LOGGER)
     return path
+
+
+def prepare_instance_databases(config: GatewayInstanceConfig) -> tuple[Path, ...]:
+    """Prime all enabled/existing SQLite databases before any service starts."""
+
+    paths = resolve_instance_sqlite_database_paths(config)
+    for path in paths:
+        try:
+            prepare_sqlite_database(str(path), logger=LOGGER)
+        except (sqlite3.Error, OSError) as exc:
+            LOGGER.error(
+                "Headless launch refused: a SQLite instance database could not be set up before the services start. "
+                "event=manager_database_prepare_failed database=%s error=%s",
+                path,
+                exc,
+            )
+            raise
+    return paths
 
 
 class MessageStreamConfigurationError(ValueError):
@@ -3172,12 +3225,11 @@ def main() -> int:
         LOGGER.error("Headless launch refused. %s", exc)
         return 2
     try:
-        prepare_manager_database(config)
+        prepare_instance_databases(config)
     except (sqlite3.Error, OSError) as exc:
         LOGGER.error(
-            "Headless launch refused: the manager database could not be set up before the services start. "
-            "event=manager_database_prepare_failed database=%s error=%s",
-            resolve_manager_db_path(config),
+            "Headless launch refused: an instance database could not be set up before the services start. "
+            "event=manager_database_prepare_failed error=%s",
             exc,
         )
         return 2

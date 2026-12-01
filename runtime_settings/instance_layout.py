@@ -189,6 +189,18 @@ HELD_PEOPLE_DIRNAME = "held_people"
 ONBOARDING_ACCOUNT_KEYS_FILENAME = "onboarding_account_keys.json"
 # What the latest saved tool output cleanup did (custom_agents.output_retention).
 OUTPUT_RETENTION_RECORD_FILENAME = "output_retention.json"
+# Per-process database row retention run records (storage.retention_runner).
+ROW_RETENTION_RECORD_PREFIX = "retention_run_"
+_ROW_RETENTION_PROCESSES = frozenset({"manager", "gateway", "activity_collector"})
+
+
+def row_retention_record_filename(process: str) -> str:
+    """Return the canonical filename under ``state/`` for one process's row-retention record."""
+
+    normalized = str(process or "").strip().lower()
+    if normalized not in _ROW_RETENTION_PROCESSES:
+        raise ValueError(f"Unsupported row retention process name: {process!r}")
+    return f"{ROW_RETENTION_RECORD_PREFIX}{normalized}.json"
 
 PERSON_UPLOADS_DIRNAME = "uploads"
 PERSON_RESEARCH_DIRNAME = "research"
@@ -721,6 +733,15 @@ class InstanceLayout:
         """
 
         return self.state_dir / OUTPUT_RETENTION_RECORD_FILENAME
+
+    def row_retention_record_path(self, process: str) -> Path:
+        """One process's database row retention run record under ``state/``.
+
+        Each process (``manager``, ``gateway``, ``activity_collector``) writes
+        only its own file atomically so concurrent passes never race on one file.
+        """
+
+        return self.state_dir / row_retention_record_filename(process)
 
     @property
     def execution_artifacts_dir(self) -> Path:

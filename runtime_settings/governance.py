@@ -23,7 +23,7 @@ from custom_messages.contracts.authorization_presentation_mode import (
     AuthorizationPresentationMode,
     normalize_authorization_presentation_mode,
 )
-from default_values import AUTHORIZATION_DEFAULTS, TOOL_POLICY_DEFAULTS
+from default_values import AUTHORIZATION_DEFAULTS, RETENTION_DEFAULTS, TOOL_POLICY_DEFAULTS
 from runtime_settings.access_workflows import MOVED_WORKFLOW_KEYS
 from runtime_settings.common import _normalized_optional_string
 
@@ -44,6 +44,31 @@ class ToolPolicySettings(BaseModel):
     # this (custom_agents.output_retention); 0 turns the cleanup off.
     output_retention_days: int = Field(
         default=TOOL_POLICY_DEFAULTS.output_retention_days.value, ge=0, le=MAX_RETENTION_DAYS
+    )
+
+
+class RowRetentionSettings(BaseModel):
+    """Grouped database row retention periods in days; 0 keeps a group forever."""
+
+    quiet_scheduled_runs_days: int = Field(
+        default=RETENTION_DEFAULTS.quiet_scheduled_runs_days.value,
+        ge=0,
+        le=MAX_RETENTION_DAYS,
+    )
+    audit_history_days: int = Field(
+        default=RETENTION_DEFAULTS.audit_history_days.value,
+        ge=0,
+        le=MAX_RETENTION_DAYS,
+    )
+    activity_events_days: int = Field(
+        default=RETENTION_DEFAULTS.activity_events_days.value,
+        ge=0,
+        le=MAX_RETENTION_DAYS,
+    )
+    execution_records_days: int = Field(
+        default=RETENTION_DEFAULTS.execution_records_days.value,
+        ge=0,
+        le=MAX_RETENTION_DAYS,
     )
 
 

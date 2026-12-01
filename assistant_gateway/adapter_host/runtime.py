@@ -131,6 +131,7 @@ class AdapterHostRuntime:
         if len(self._adapters) != len(adapters):
             raise ValueError("Hosted adapter plugin ids must be unique.")
         self._stopping = asyncio.Event()
+        self._retention_task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         self._stopping.clear()
@@ -144,12 +145,35 @@ class AdapterHostRuntime:
                 "event=adapter_host_external_outcome_unknown count=%d",
                 recovered,
             )
+        await self._prune_client_ledger()
+        self._retention_task = asyncio.create_task(
+            self._run_daily_ledger_retention(),
+            name="adapter_host_client_ledger_retention",
+        )
         for adapter in self._adapters.values():
             self._ensure_local_registration_state(adapter)
             adapter.task = asyncio.create_task(
                 self._run_adapter(adapter),
                 name=f"adapter_host_{adapter.spec.plugin_id}",
             )
+
+    async def _prune_client_ledger(self) -> None:
+        try:
+            await asyncio.to_thread(self._state.prune_completed)
+        except Exception:
+            LOGGER.warning(
+                "Adapter client ledger retention failed; will retry later. "
+                "event=store_retention_failed owner=adapter_client",
+                exc_info=True,
+            )
+
+    async def _run_daily_ledger_retention(self, *, interval_seconds: float = 86_400.0) -> None:
+        while not self._stopping.is_set():
+            try:
+                await asyncio.wait_for(self._stopping.wait(), timeout=interval_seconds)
+                return
+            except TimeoutError:
+                await self._prune_client_ledger()
 
     def _ensure_local_registration_state(self, adapter: _RunningAdapter) -> None:
         spec = adapter.spec
@@ -167,7 +191,10 @@ class AdapterHostRuntime:
 
     async def stop(self) -> None:
         self._stopping.set()
-        tasks = [adapter.task for adapter in self._adapters.values() if adapter.task]
+        tasks: list[asyncio.Task[None]] = [adapter.task for adapter in self._adapters.values() if adapter.task]
+        if self._retention_task is not None:
+            tasks.append(self._retention_task)
+            self._retention_task = None
         for task in tasks:
             task.cancel()
         if tasks:

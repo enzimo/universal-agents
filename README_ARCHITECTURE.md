@@ -2329,12 +2329,91 @@ exist only with the maintenance schedule: with its interval at 0 it is never
 installed, which the manager logs at start (`event=retention_cleanup_off`). The manager
 does this because the outputs sit in `state/`, `dbs/` and people's folders,
 which the maintenance run cannot open; it is the side that writes all four.
-Conversations (transcripts, task links, turn and context summaries) and
-completed tasks are never deleted by it. The content-addressed execution
-artifacts in `state/execution_artifacts/` are left alone: one stored object can
-serve many owners' execution records, which are kept, and deleting one a
-record still names breaks every later read of it. Deleting them needs a
-retention period for those records and a record of which objects they name.
+Conversations (transcripts, human task links, turn and context summaries) and
+completed human tasks are never deleted by saved-output retention.
+
+**Shared database row retention and execution artifact sweep:** All four database
+owners (`manager`, `gateway`, `activity_collector`, and `adapter_client`) prune
+expired operational and audit rows through one shared declarative catalog
+(`storage/retention_rules.py`) and batched, time-budgeted executor
+(`storage/retention_runner.py`, SQLite and PostgreSQL compatible, acquiring each
+owning repository's PostgreSQL advisory write-lock key). Each monitored process
+writes only its own atomic run record (`state/retention_run_manager.json`,
+`state/retention_run_gateway.json`,
+`state/retention_run_activity_collector.json`) so processes never race; the
+Status page (`assistant_gateway/status_page.py`) warns when any active process
+goes more than two days without a successful pass (`row_retention_overdue:*`,
+skipping `activity_collector` when `retention.activity_events_days` is 0). On
+first activation (or re-activation after 0), row retention runs a 3-day
+count-only dry run (`ROW_RETENTION_GRACE_DAYS = 3`): the manager emits one
+silent administrator Inbox notice (`AccessNoticeKind.DATABASE_ROW_RETENTION`),
+persisting `active_since` only after notice storage succeeds, while gateway and
+activity collector read the manager's record read-only and stay in dry run until
+three full days elapse. Status displays a grace-period note
+(`row_retention_grace_period`) with dry-run counts until deletions start.
+
+- **Manager** (`storage/manager_retention.py`, `storage/execution_retention.py`,
+  run inside `trusted_cleanups_for_occurrence` every 6 hours): prunes finished
+  quiet scheduled runs (`requester_type='timer_req'`, `delivery_state`
+  `suppressed`/`not_applicable`, finished `task_status`, default 14d) together
+  with their `completed_tasks`, `conversation_turn_tags`, `task_turn_deltas`,
+  `task_state_snapshots`, and emptied timer-only `conversation_threads` (never
+  touching human chats or delivered/visible/pending scheduled runs); caps
+  remaining `task_state_snapshots` to the newest 1 per task ordered by
+  `(through_turn_index, created_at, snapshot_id)`; stops writing `ALLOWED`
+  decisions to `access_events` in `access_control/decisions.py` while keeping
+  structured `event=access_decision` logs, prunes historical `ALLOWED` rows plus
+  remaining `access_events`, decided `access_requests` (guarding unresolved
+  `access_decision_recoveries`, cascading `access_change_plans` and
+  `access_request_claims`), and closed `after_action_report_reviews`/`_batches`
+  after 90d; prunes terminal unleased `execution_run_attempts` after 60d and
+  performs a fail-closed mark-and-sweep of `state/execution_artifacts/` across
+  all 8 execution tables (`execution_code_artifacts`,
+  `execution_build_attestations`, `execution_revisions`,
+  `execution_ssh_interactions`, `execution_automation_jobs`,
+  `execution_run_attempts`, `execution_managed_services`,
+  `execution_interactive_sessions`), refreshing artifact mtime before
+  verification on dedup reuse in `FilesystemArtifactStore.put_bytes()`, sweeping
+  only unreferenced regular files older than `mark_started_at - 24h` via
+  `access_control.safe_open` (no symlinks, TOCTOU identity check, atomic empty
+  shard cleanup); and prunes internal bookkeeping tables (`delegated_tasks`/waits
+  7d, finished/redispatched `worker_task_handbacks` 30d,
+  `runtime_task_cancellations` 30d, ended task-bound `access_grants`/uses 90d
+  while keeping all lasting grants, read-by-all `access_notices`/reads 180d with
+  owner-to-admin effective roles and disabled direct-recipient guards, finished
+  `access_workflows_v2` and `tool_setup_runs` 180d, `knowledge_write_events` 90d,
+  decided `knowledge_contributions` and resolved `knowledge_notes` 180d while
+  always keeping `knowledge_pages` and `knowledge_revisions`, completed
+  `memory_review_jobs` and cleanup events 90d, and excess legacy
+  `conversation_context_epochs` beyond newest 20).
+- **Gateway** (`storage/gateway_retention.py`, run inside
+  `assistant_gateway/upload_retention.py`'s 6-hourly loop): prunes
+  `gateway_user_events` (90d), delivered `gateway_deliveries` (30d), closed
+  `gateway_questions` (90d), stale `gateway_held_guidance` whose target request
+  is no longer active (90d), finished sent `gateway_tool_setups` (90d), expired
+  `gateway_credential_collections` (90d), expired/used link codes and web
+  invites (30d), and revoked/expired `gateway_user_web_tokens` (90d), while
+  never touching `gateway_transcript_messages`, `gateway_requests`, or active
+  unexpired tokens.
+- **Activity collector** (`storage/activity_collector_repository.py`,
+  `activity_collector/service.py`): stops writing duplicate `full_event_json`
+  (storing `""` while reconstructing from scalar columns + `details_json` and
+  reading legacy `full_event_json` rows seamlessly), and prunes `activity_events`
+  older than `retention.activity_events_days` (default 45d) on a 6-hourly
+  background task.
+- **Adapter client ledger** (`assistant_gateway/adapter_host/client_state.py`,
+  `runtime.py`): prunes accepted inbox rows and completed, acknowledged delivery
+  rows older than 7 days on startup and once daily.
+- **SQLite incremental auto-vacuum & compaction** (`storage/sqlite_connection.py`,
+  `docker/launch_headless.py`, `assistant_cli.py storage compact`): new SQLite
+  databases enable `PRAGMA auto_vacuum = INCREMENTAL` before their first write.
+  At startup, `prepare_sqlite_database()` converts existing `auto_vacuum = 0`
+  databases once via `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` when free disk
+  headroom is at least `2 * (db + wal) + 50 MiB` (logging a warning and skipping
+  safely without failing startup if disk space is tight). After retention passes
+  delete rows, `incremental_vacuum_sqlite()` reclaims up to 500 freelist pages
+  outside write transactions; operators can also compact manually while stopped
+  with `assistant_cli.py storage compact`.
 
 The maintenance run itself is system work for no person and cannot open
 people's folders, which is why trusted code does the clean-ups. The run may use the shared `team/` and `agents/`
@@ -5184,22 +5263,27 @@ it deletes every file in `state/uploads` older than the cutoff, which also
 removes files left without a record, and the folders left empty. It shares the
 link-safe folder walk with the scratch cleanup (`old_file_cleanup.py`). The
 gateway is the only writer of `state/uploads`; agents work on their own copies.
-Administrators change the three retention numbers (chat uploads, scratch
-files, saved tool outputs), and the storage warnings
-(`gateway.storage_warnings`, below and in the Status page section), in
-Settings → Team → File Retention (`assistant_gateway/file_retention.py`). That
-is a `runtime_settings` change in the gateway's own controls, so
-`PersonChangeCheck` decides who may. The save changes only those fields of
-`instance_config.yaml`, keeps a backup as the configuration editor does, and
-is refused when the file changed meanwhile. Upload retention and the storage
-warnings apply from the next cleanup or check, because the gateway hands the
-new numbers to its running loops; scratch and saved output retention apply
-after a restart, because the manager reads its settings when it starts. The
-team transfer's settings section is version 7 for
-`tool_policy.output_retention_days`. The storage warnings share the page
-because both decide how the team's stored data stays in bounds: retention
-deletes what may go, and the warnings tell people and administrators about
-what stays.
+Administrators change file retention (chat uploads, scratch files, saved tool
+outputs), database record retention (`retention.quiet_scheduled_runs_days`,
+`retention.audit_history_days`, `retention.activity_events_days`,
+`agent.schedule_workers.retention_days`, `retention.execution_records_days`),
+and the storage warnings (`gateway.storage_warnings`, below and in the Status
+page section), in Settings → Team → File Retention
+(`assistant_gateway/file_retention.py`). That is a `runtime_settings` change in
+the gateway's own controls, so `PersonChangeCheck` decides who may. The save
+changes only those fields of `instance_config.yaml`, keeps a backup as the
+configuration editor does, and is refused when the file changed meanwhile.
+Upload retention and the storage warnings apply from the next cleanup or check,
+because the gateway hands the new numbers to its running loops, and schedule
+receipt retention (`agent.schedule_workers.retention_days`) applies at the next
+hourly check without a restart or 3-day dry run because the schedule worker
+controller reads `instance_config.yaml` live; scratch, saved output, and the
+four `retention.*` database record retention groups apply after a restart,
+because each process reads those retention settings when it starts. The team transfer's
+settings section is version 22 for `retention.*`. The storage warnings share the
+page because both decide how the team's stored data stays in bounds: retention
+deletes what may go, and the warnings tell people and administrators about what
+stays.
 
 Additional runtime logs, leftover staging folders, and gateway memory bounds
 keep long-running instances from accumulating uncleaned files or unbounded
