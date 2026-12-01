@@ -210,9 +210,12 @@ def test_a_rust_build_starts_over_when_the_cleanup_deleted_its_folder_while_it_w
 
     def lock_after_the_cleanup_deleted_the_folder(descriptor, operation):
         real_flock(descriptor, operation)
-        locks.append(operation)
-        if len(locks) == 1:
-            shutil.rmtree(build_root)  # what the cleanup did while this build waited
+        # Only track the exclusive build-folder locks; FilesystemArtifactStore.put_bytes
+        # also uses LOCK_SH/LOCK_UN on .artifact_sweep.lock when storing the built output.
+        if operation == fcntl.LOCK_EX:
+            locks.append(operation)
+            if len(locks) == 1:
+                shutil.rmtree(build_root)  # what the cleanup did while this build waited
 
     def fake_run(argv, **kwargs):
         build_dir = next(build_root.iterdir())
