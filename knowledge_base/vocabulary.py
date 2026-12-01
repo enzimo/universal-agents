@@ -111,6 +111,11 @@ PAGE_STATE_ACTIONS = (WriteAction.FREEZE, WriteAction.UNFREEZE)
 # The edit-log reason of a freeze the store set itself after an edit war.
 FREEZE_REASON_EDIT_WAR = "edit_war"
 
+# Revision counts at which administrators receive a silent Inbox notice (owner decision 2026-12-01).
+# Every revision in ``knowledge_revisions`` is kept forever; these are reporting milestones only.
+KNOWLEDGE_REVISION_MILESTONES: tuple[int, ...] = (20, 50, 100)
+LOWEST_REVISION_MILESTONE: int = KNOWLEDGE_REVISION_MILESTONES[0]
+
 
 class WriteOutcome(StrEnum):
     """``applied`` changed a page; ``pending`` proposed a team change; ``refused`` changed nothing.
