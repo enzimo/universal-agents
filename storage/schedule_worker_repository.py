@@ -1195,6 +1195,21 @@ class ScheduleWorkerRepository:
             record = ScheduleOccurrenceV1.model_validate_json(payload_json)
             admitted = _as_utc(record.admitted_at_utc or record.created_at_utc)
             if record.finished_at_utc is not None or admitted >= expiry_cutoff:
+                state, due_at, admitted_at, finished_at = occurrence_index_columns(record)
+                logger.warning(
+                    "Reconciled out-of-sync indexed columns on an occurrence receipt "
+                    "during expiry scan. event=schedule_occurrence_index_reconciled "
+                    "occurrence_id=%s state=%s finished=%s",
+                    occurrence_id,
+                    state,
+                    finished_at is not None,
+                )
+                conn.execute(
+                    f"UPDATE schedule_occurrences "
+                    f"SET state={p},due_at={p},admitted_at={p},finished_at={p} "
+                    f"WHERE occurrence_id={p} AND finished_at IS NULL",
+                    (state, due_at, admitted_at, finished_at, occurrence_id),
+                )
                 return 0
             expired_record = record.model_copy(
                 update={

@@ -44,6 +44,7 @@ from storage.schedule_worker_repository import (
     EXPIRED_OCCURRENCE_REASON,
     EXPIRED_OCCURRENCE_STATE,
     ScheduleOccurrencePruneResult,
+    ScheduleWorkerConflict,
     ScheduleWorkerRepository,
 )
 from storage.sql_dialect import SQLITE
@@ -668,9 +669,29 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
     assert first.deleted + second.deleted == 11  # a_old(1) + b_old(1) + c_old_finished(6) + d_old(1) + deleted_receipts(2)
     assert "event=schedule_occurrence_prune_invalid_next_fire_at" in caplog.text
 
-    # R1(a): replay of current next_fire_at is STILL refused even though >14d old.
+    # R1(a): replay of current next_fire_at is STILL refused even though >14d old,
+    # both via lookup and end-to-end through commit_admission.
     replay_id = occurrence_identity("sched_replay", replay_raw)
     assert repo.get_occurrence(replay_id, TEAM) is not None
+    replay_claim = store.claim_next_due(
+        claimer_agent_id="worker_replay",
+        claimer_named_agent_type="WebResearchAgent",
+        claimer_team_id=TEAM,
+        exclude_schedule_ids=("sched_naive",),
+    )
+    assert replay_claim is not None and replay_claim["schedule_id"] == "sched_replay"
+    replay_attempt = _occurrence(
+        schedule_id="sched_replay",
+        due=replay_due,
+        due_raw=replay_raw,
+        agent_id="worker_replay",
+        state="reserved",
+    ).model_copy(update={"claim_token": replay_claim["claim_token"]})
+    with repo._connect() as conn:
+        conn.begin_write()
+        with pytest.raises(ScheduleWorkerConflict, match="schedule_occurrence_already_admitted"):
+            ScheduleWorkerRepository.commit_admission(conn, SQLITE, replay_attempt)
+        conn.rollback()
     assert repo.get_occurrence(a_newest.occurrence_id, TEAM) is not None
     assert repo.get_occurrence(a_old.occurrence_id, TEAM) is None
 
@@ -818,6 +839,192 @@ def test_prune_keyset_cursor_advances_past_all_protected_batch(tmp_path) -> None
     for idx in range(3):
         assert len(repo.occurrences_for_schedule(f"sched_live_{idx}", TEAM)) == 1
     assert repo.occurrences_for_schedule("sched_gone", TEAM) == ()
+
+
+def test_expire_scan_reconciles_desynced_indexed_columns(tmp_path, caplog) -> None:
+    """C09: a row with finished_at IS NULL in SQL but finished_at_utc in JSON is healed without looping."""
+    store = ScheduleStore(storage_settings=_settings(tmp_path, "desynced.db"))
+    repo = store.worker_records
+    already_finished = _occurrence(
+        schedule_id="sched_desync",
+        due=BASE_NOW - timedelta(days=10),
+        state="finished",
+        admitted_at=BASE_NOW - timedelta(days=10),
+        finished_at=BASE_NOW - timedelta(days=10) + timedelta(minutes=1),
+        outcome="completed",
+    )
+    with repo._connect() as conn:
+        _insert_indexed(conn, already_finished)
+        # Simulate an out-of-sync index where finished_at was left NULL while payload_json is finished.
+        conn.execute(
+            "UPDATE schedule_occurrences SET state='admitted', finished_at=NULL WHERE occurrence_id=?",
+            (already_finished.occurrence_id,),
+        )
+        conn.commit()
+
+    caplog.set_level(logging.WARNING)
+    result = repo.prune(
+        TEAM,
+        before=BASE_NOW - timedelta(days=14),
+        now=BASE_NOW,
+        batch_size=1,
+        max_batches=1,
+    )
+    assert result.expired == 0
+    assert result.has_more is False
+    assert "event=schedule_occurrence_index_reconciled" in caplog.text
+    with repo._connect() as conn:
+        row = conn.execute(
+            "SELECT state, finished_at FROM schedule_occurrences WHERE occurrence_id=?",
+            (already_finished.occurrence_id,),
+        ).fetchone()
+    assert tuple(row) == (
+        "finished",
+        canonical_utc_iso(BASE_NOW - timedelta(days=10) + timedelta(minutes=1)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_controller_prunes_hourly_across_5_second_ticks(tmp_path, monkeypatch) -> None:
+    """R3: ScheduleWorkerController runs prune at most once per hour, not on every 5-second tick."""
+    from custom_agents import schedule_worker_controller
+    from custom_agents.task_operation_runtime import TaskOperationRuntime
+
+    store = ScheduleStore(storage_settings=_settings(tmp_path, "controller_hourly.db"))
+    clock = {"now": BASE_NOW}
+    monkeypatch.setattr(schedule_worker_controller, "utc_now", lambda: clock["now"])
+    monkeypatch.setattr(
+        schedule_worker_controller,
+        "current_worker_limits",
+        lambda _agent: ScheduleWorkersConfig(),
+    )
+
+    launch_prunes: list[datetime] = []
+    occurrence_prunes: list[tuple[datetime, datetime | None]] = []
+
+    class _FakeLauncher:
+        def __init__(self, _agent) -> None:
+            self.repository = SimpleNamespace(
+                list=lambda _team_id: (),
+                prune=lambda _team_id, *, before: launch_prunes.append(before) or 0,
+            )
+
+    monkeypatch.setattr(schedule_worker_controller, "AgentInstantiationService", _FakeLauncher)
+
+    def fake_worker_prune(_team_id: str, *, before: datetime, now: datetime | None = None):
+        occurrence_prunes.append((before, now))
+        return ScheduleOccurrencePruneResult(deleted=0, has_more=False)
+
+    monkeypatch.setattr(store.worker_records, "prune", fake_worker_prune)
+
+    lead = SimpleNamespace(
+        team_id=TEAM,
+        is_team_lead=True,
+        _local_team_runtime=object(),
+        _schedule_store=store,
+        task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()),
+        _logger=logging.getLogger("test.controller"),
+    )
+
+    # Tick 1 (t=0): runs prune once with 14-day cutoff.
+    await schedule_worker_controller.reconcile_schedule_workers(lead)
+    assert len(occurrence_prunes) == 1
+    assert len(launch_prunes) == 1
+    assert occurrence_prunes[0] == (BASE_NOW - timedelta(days=14), BASE_NOW)
+
+    # Subsequent 5-second ticks across the next 59m55s do NOT run prune.
+    for delta in (
+        timedelta(seconds=5),
+        timedelta(seconds=10),
+        timedelta(minutes=30),
+        timedelta(minutes=59, seconds=59),
+    ):
+        clock["now"] = BASE_NOW + delta
+        await schedule_worker_controller.reconcile_schedule_workers(lead)
+    assert len(occurrence_prunes) == 1
+    assert len(launch_prunes) == 1
+
+    # At +1 hour: runs prune a second time.
+    clock["now"] = BASE_NOW + timedelta(hours=1)
+    await schedule_worker_controller.reconcile_schedule_workers(lead)
+    assert len(occurrence_prunes) == 2
+    assert len(launch_prunes) == 2
+
+
+@pytest.mark.asyncio
+async def test_controller_catchup_cadence_and_error_retry(tmp_path, monkeypatch) -> None:
+    """C04: has_more=True uses 60s catch-up cooldown until drained; errors do not suppress retry."""
+    from custom_agents import schedule_worker_controller
+    from custom_agents.task_operation_runtime import TaskOperationRuntime
+
+    store = ScheduleStore(storage_settings=_settings(tmp_path, "controller_catchup.db"))
+    monkeypatch.setattr(
+        schedule_worker_controller,
+        "current_worker_limits",
+        lambda _agent: ScheduleWorkersConfig(),
+    )
+
+    class _FakeLauncher:
+        def __init__(self, _agent) -> None:
+            self.repository = SimpleNamespace(
+                list=lambda _team_id: (),
+                prune=lambda _team_id, *, before: 0,
+            )
+
+    monkeypatch.setattr(schedule_worker_controller, "AgentInstantiationService", _FakeLauncher)
+
+    outcomes: list[ScheduleOccurrencePruneResult | Exception] = [
+        RuntimeError("transient db busy"),
+        ScheduleOccurrencePruneResult(backfilled=500, has_more=True),
+        ScheduleOccurrencePruneResult(deleted=100, has_more=False),
+        ScheduleOccurrencePruneResult(deleted=0, has_more=False),
+    ]
+    calls: list[datetime] = []
+
+    def fake_worker_prune(_team_id: str, *, before: datetime, now: datetime | None = None):
+        assert now is not None
+        calls.append(now)
+        item = outcomes.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(store.worker_records, "prune", fake_worker_prune)
+    lead = SimpleNamespace(
+        team_id=TEAM,
+        is_team_lead=True,
+        _local_team_runtime=object(),
+        _schedule_store=store,
+        task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()),
+        _logger=logging.getLogger("test.controller"),
+    )
+    controller = schedule_worker_controller.ScheduleWorkerController(lead)
+
+    # First attempt fails -> last_prune_at is NOT updated, so the next tick retries cleanly.
+    with pytest.raises(RuntimeError, match="transient db busy"):
+        await controller.prune_if_due(now=BASE_NOW)
+    assert len(calls) == 1
+
+    # Retry succeeds with has_more=True -> enters 60s catch-up interval.
+    res1 = await controller.prune_if_due(now=BASE_NOW + timedelta(seconds=5))
+    assert res1 is not None and res1.has_more is True
+    assert len(calls) == 2
+
+    # +35s (30s since last prune) is still inside the 60s catch-up cooldown.
+    assert await controller.prune_if_due(now=BASE_NOW + timedelta(seconds=35)) is None
+    assert len(calls) == 2
+
+    # +65s (60s since last prune) runs again and finishes backlog (has_more=False).
+    res2 = await controller.prune_if_due(now=BASE_NOW + timedelta(seconds=65))
+    assert res2 is not None and res2.has_more is False
+    assert len(calls) == 3
+
+    # Back to 1-hour steady-state interval: +5 minutes skips, direct prune_records runs on demand.
+    assert await controller.prune_if_due(now=BASE_NOW + timedelta(minutes=5)) is None
+    assert len(calls) == 3
+    res3 = await controller.prune_records(now=BASE_NOW + timedelta(minutes=6))
+    assert res3.has_more is False
+    assert len(calls) == 4
 
 
 def test_repository_queries_use_indexes_on_filled_store(tmp_path, monkeypatch) -> None:
