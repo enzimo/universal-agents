@@ -1413,7 +1413,15 @@ mark-and-sweep (configured under `retention.*` in **Settings → Team → File
 Retention**, with a 3-day count-only dry run and one silent administrator Inbox
 notice on first activation or re-activation after 0; Status warns when any
 process goes more than 2 days without a successful pass; report any failed rule
-logged as `event=store_retention_failed` to TeamArchitect), and
+logged as `event=store_retention_failed` to TeamArchitect; knowledge page
+revisions are kept forever, and the daily storage-usage pass reconciles silent
+administrator Inbox notices at 20, 50, and 100 revisions per page alongside
+team-owned data step notices configured by `gateway.storage_warnings.team_step_gb`
+in **Settings → Team → File Retention**, while Status reports databases over
+10 GB and doublings with their top-10 largest tables, knowledge bases over
+10,000 pages or 1 GB plus pages with 20+ revisions, `exports/` + `import/`
+combined over 5 GB without deleting archive files, and SQLite `auto_vacuum=NONE`
+databases over 10 MB with >30% free pages needing `assistant_cli.py storage compact`), and
 checks every schedule (`agent.schedule_maintenance.stale_schedules`): it deletes the own schedules of
 people removed from the team, and sends Inbox notices to owners about schedules
 that look unused (turned off for 30 days, paused more than 90 days ahead, for

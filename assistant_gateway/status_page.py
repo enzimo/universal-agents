@@ -36,14 +36,20 @@ Sources, each producing ``StatusFindingV1`` items:
   room against what its streams set aside: a warning that administrators are
   told about when its next start would leave it refusing new streams, and a
   problem when it refuses them already, read from its monitoring endpoint,
-  which the storage check lists as unavailable when it does not answer;
+  which the storage check lists as unavailable when it does not answer.
+  It also runs four long-term growth and bloat checks
+  (``assistant_gateway.storage_growth``): databases crossing 10 GB and doublings
+  (with top-10 largest tables), knowledge base crossing 10,000 pages or 1 GB
+  (plus a note listing pages with 20+ revisions), ``exports/`` + ``import/``
+  combined crossing 5 GB (never auto-deleting), and SQLite databases still in
+  ``auto_vacuum=NONE`` (>10 MB, >30% free pages) with compaction instructions;
 - the team's protocol 1 work and dead-letter streams that are filling up
   (``assistant_gateway.queue_capacity``), each against its own limit: a problem
   at ``transport.queues.warn_at_percent``. A stream list that fails marks the
   message server unavailable;
-- people's stored-data totals that the manager stopped measuring
-  (``assistant_gateway.storage_usage``), a warning: those people get no
-  storage notices meanwhile;
+- people's and team-owned stored-data totals
+  (``assistant_gateway.storage_usage``): warnings when measurements are out of
+  date and a note showing the team-owned data breakdown;
 - hosted MCP servers set to run whose sidecar the broker could not start
   (``mcp_control.hosting``, the failure the broker keeps beside each server's
   running state), a problem: agents cannot use their tools;

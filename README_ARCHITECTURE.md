@@ -2383,7 +2383,13 @@ three full days elapse. Status displays a grace-period note
   owner-to-admin effective roles and disabled direct-recipient guards, finished
   `access_workflows_v2` and `tool_setup_runs` 180d, `knowledge_write_events` 90d,
   decided `knowledge_contributions` and resolved `knowledge_notes` 180d while
-  always keeping `knowledge_pages` and `knowledge_revisions`, completed
+  always keeping `knowledge_pages` and `knowledge_revisions` forever (emitting
+  one silent administrator Inbox notice per `(page_id, milestone)` at 20, 50,
+  and 100 revisions via `knowledge_base/milestones.py` and the durable
+  `knowledge_revision_milestone_notices` marker table on write and during daily
+  manager reconciliation, anonymizing personal pages, and listing >=20-revision
+  pages on the Status page and in the Knowledge Curator's `knowledge_problems`
+  report), completed
   `memory_review_jobs` and cleanup events 90d, and excess legacy
   `conversation_context_epochs` beyond newest 20).
 - **Gateway** (`storage/gateway_retention.py`, run inside
@@ -5280,7 +5286,7 @@ hourly check without a restart or 3-day dry run because the schedule worker
 controller reads `instance_config.yaml` live; scratch, saved output, and the
 four `retention.*` database record retention groups apply after a restart,
 because each process reads those retention settings when it starts. The team transfer's
-settings section is version 22 for `retention.*`. The storage warnings share the
+settings section is version 23 (adding `gateway.storage_warnings.team_step_gb`; version 22 added `retention.*`). The storage warnings share the
 page because both decide how the team's stored data stays in bounds: retention
 deletes what may go, and the warnings tell people and administrators about what
 stays.
@@ -5377,8 +5383,23 @@ both processes' snapshots and identifies which one stopped measuring. A
 missing gateway snapshot waits for the initial 15-minute check before it can
 be reported; an already stale snapshot remains visible after a restart. The notices
 stay in the Inbox like all notices (decision D3); only stuck work is also sent
-to a chat, by a separate owner's decision. The team transfer's settings
-section is version 8 for `gateway.storage_warnings`.
+to a chat, by a separate owner's decision.
+
+Team-owned data (team knowledge pages and revisions, `memory_*` graph tables,
+`workspaces/team`, and `workspaces/agents`, walked without following links via
+`safe_open.folder_bytes`) follows the same daily split in a sibling
+`team_storage_usage` table (`storage/person_storage_usage_repository.py`): the
+manager measures those team totals once a day alongside per-person usage (and
+reconciles knowledge revision milestones in the same pass), while the gateway's
+`StorageUsageNotices` compares the team total against
+`gateway.storage_warnings.team_step_gb` (5 GB by default, 0 off). Each step
+crossed emits one silent administrator Inbox notice (`team_storage_usage:<team
+token>:<step>:<announcement>`), lowering the announced step when team data
+shrinks and skipping notices when the manager snapshot is missing or older than
+three days (`event=team_storage_usage_totals_stale`); the Status page shows
+both the team-owned data breakdown (note) and stale-measurement warnings. The
+team transfer's settings section is version 23 for
+`gateway.storage_warnings.team_step_gb`.
 
 A person can answer one earlier chat message with the channel's reply feature.
 That message often belongs to another conversation than the one the chat
@@ -6179,9 +6200,32 @@ team's protocol 1 work and dead-letter streams about 2.1 GiB at the default
 `transport.queues.max_bytes`, the installation's `OBJ_UA1_BLOBS` blob store
 stream 512 MiB (`transport.queues.max_bytes.blobs`), and the 0.9 dead-letter stream 64 MB, and the
 server refuses a new or changed stream in an account allowed less (the
-authority checks before it creates any, `installation_authority/queues.py`). People's
-stored-data totals that the manager stopped measuring are a warning on the
-page too (`StorageUsageNotices.stale_finding`).
+authority checks before it creates any, `installation_authority/queues.py`). People's and team-owned
+stored-data totals that stopped being measured are warnings on the page too,
+alongside a note showing the team-owned data breakdown
+(`StorageUsageNotices.status_findings`).
+
+`StorageCapacity` also runs four long-term growth and bloat checks
+(`assistant_gateway/storage_growth.py`) tracked in `StorageLevels` under
+`GROWTH_FINDING_PREFIX` (`storage_growth:`), each emitting one silent
+administrator Inbox notice on threshold entry via `tells_administrators` and
+never repeating across restarts or rechecks while the condition holds:
+(1) any SQLite (file + `-wal`, deduplicated by resolved path) or PostgreSQL
+database crossing 10 GB and each doubling (20, 40, 80 GB...), listing the top
+10 largest tables by bytes (SQLite `dbstat` joined with `sqlite_master` so
+table and index bytes sum together, with a safe non-virtual-table fallback if
+`dbstat` is absent; PostgreSQL `pg_total_relation_size`);
+(2) the knowledge base crossing 10,000 pages or 1 GB of page + revision text,
+paired with a Status `NOTE` listing pages with >=20 revisions (personal pages
+anonymized by opaque `page_id`);
+(3) `exports/` + `import/` combined crossing 5 GB (measured via
+`safe_open.folder_bytes` without ever deleting archive files); and
+(4) any SQLite database still in `auto_vacuum=NONE` with `freelist_count /
+page_count > 0.30` and file size > 10 MB, with `assistant_cli.py storage
+compact` instructions. Expensive table and KB text scans use a 1-hour
+single-flight TTL cache and open SQLite read-only (`?mode=ro`, `PRAGMA
+query_only = ON`, bounded busy timeout) under `read_only_repositories()` so
+disabled features never create tables.
 
 The bundled server's room has two findings of its own, because the
 percentages miss it (FA-2 of pull request 152's review). The server takes
