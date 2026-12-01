@@ -232,7 +232,7 @@ class StatusPage:
         jetstream_usage: Callable[[], Awaitable[Any]] = _no_message_storage,
         queues: QueueCapacity | None = None,
         team_streams: Callable[[], Awaitable[Any]] = _no_team_streams,
-        person_storage_totals: Callable[[], StatusFindingV1 | None] = lambda: None,
+        person_storage_totals: Callable[[], StatusFindingV1 | Sequence[StatusFindingV1] | None] = lambda: None,
         team_findings: Callable[[], Sequence[StatusFindingV1]] = lambda: (),
         agent_findings: Callable[[], Awaitable[Sequence[StatusFindingV1]]] = _no_agent_findings,
         admin_notify_no_target_events: Callable[[], Sequence[Any]] = lambda: (),
@@ -607,16 +607,20 @@ class StatusPage:
 
     def _person_storage_findings(self, unavailable: list[str]) -> list[StatusFindingV1]:
         try:
-            finding = self._person_storage_totals()
+            result = self._person_storage_totals()
         except Exception as exc:  # noqa: BLE001 - listed as unavailable, never shown as current
             LOGGER.warning(
-                "The Status page could not read people's stored-data totals. event=status_person_storage_unreadable "
+                "The Status page could not read stored-data totals. event=status_person_storage_unreadable "
                 "error=%s",
                 exc,
             )
             unavailable.append(PERSON_STORAGE_SOURCE)
             return []
-        return [finding] if finding is not None else []
+        if result is None:
+            return []
+        if isinstance(result, StatusFindingV1):
+            return [result]
+        return list(result)
 
     def _configuration_findings(self) -> list[StatusFindingV1]:
         findings = [] if self._config.authorization.enabled else [_AUTHORIZATION_OFF]

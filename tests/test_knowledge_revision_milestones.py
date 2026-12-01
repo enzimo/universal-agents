@@ -272,27 +272,64 @@ def test_archive_and_merge_trigger_milestone_and_status_filtering_is_explicit(tm
     assert len(notices) == 1
     assert notices[0].notice_id == revision_milestone_notice_id(archived_id, 20)
 
+    # Merge: two 19-revision pages merged together bump BOTH source and target to revision 20
+    # and emit milestone-20 notices for both pages (C07).
+    merge_src_id = _write_n_revisions(service, _person(), "team/merge-source", 19, title="Merge Source")
+    merge_tgt_id = _write_n_revisions(service, _person(), "team/merge-target", 19, title="Merge Target")
+    service.merge(
+        _person(),
+        "team/merge-source",
+        "team/merge-target",
+        DraftInput(body="Combined content from source and target"),
+        base_revision=19,
+        source_revision=19,
+    )
+    notice_ids = {n.notice_id for n, _read in access.notices_for(TEAM_ID, person_id="usr_admin", roles=("admin",))}
+    assert revision_milestone_notice_id(merge_src_id, 20) in notice_ids
+    assert revision_milestone_notice_id(merge_tgt_id, 20) in notice_ids
+
     # Active team page with 22 revisions + personal page with 21 revisions.
-    active_id = _write_n_revisions(service, _person(), "team/active-topic", 22, title="Active Topic", body_prefix="Grüße 日本語")
+    wide_prefix = "Grüße 日本語 ✓"  # 11 chars, 26 UTF-8 bytes
+    active_id = _write_n_revisions(
+        service, _person(), "team/active-topic", 22, title="Active Topic", body_prefix=wide_prefix
+    )
     personal_id = _write_n_revisions(service, _person(), "personal/my-notes", 21, title="My Notes")
 
-    # Curator page_problems includes ONLY active team pages >= 20 revisions.
+    # Curator page_problems includes ONLY active team pages >= 20 revisions (merge-target + active-topic;
+    # archived-topic and merge-source are archived; personal/my-notes is personal).
     problems = repo.page_problems(team_id=TEAM_ID, stale_before=NOW - timedelta(days=180), limit=50)
-    assert problems.high_revision_pages == [("team/active-topic", 22)]
+    assert problems.high_revision_pages == [("team/active-topic", 22), ("team/merge-target", 20)]
 
     # high_revision_pages() and knowledge_base_stats() include all pages (active + archived, team + personal).
     all_high = repo.high_revision_pages(team_id=TEAM_ID, min_revision=LOWEST_REVISION_MILESTONE, limit=50)
     by_id = {p.page_id: p for p in all_high}
-    assert set(by_id) == {active_id, archived_id, personal_id}
+    assert set(by_id) == {active_id, archived_id, merge_src_id, merge_tgt_id, personal_id}
     assert by_id[archived_id].status is PageStatus.ARCHIVED
+    assert by_id[merge_src_id].status is PageStatus.ARCHIVED
+    assert by_id[merge_tgt_id].status is PageStatus.ACTIVE
     assert by_id[active_id].status is PageStatus.ACTIVE
     assert by_id[personal_id].space is KnowledgeSpace.PERSONAL
 
     stats = repo.knowledge_base_stats(team_id=TEAM_ID)
-    assert stats.page_count == 3
-    assert stats.text_bytes > 0
-    assert repo.team_knowledge_text_bytes(team_id=TEAM_ID) > 0
-    assert repo.team_knowledge_text_bytes(team_id=TEAM_ID) < stats.text_bytes
+    assert stats.page_count == 5
+    team_bytes = repo.team_knowledge_text_bytes(team_id=TEAM_ID)
+    # Multi-byte UTF-8 check: verify SqlDialect.text_bytes counts UTF-8 bytes, not SQLite char LENGTH (C07).
+    # For the 22 revisions of team/active-topic + current page row, wide_prefix appears 23 times:
+    # 23 * (26 - 11) = 345 extra bytes over character count alone.
+    with sqlite3.connect(str(tmp_path / "task_history.db")) as conn:
+        char_len_pages = conn.execute(
+            "SELECT COALESCE(SUM(LENGTH(title)+LENGTH(summary)+LENGTH(tags_json)+LENGTH(body)), 0) "
+            "FROM knowledge_pages WHERE team_id=? AND space='team'",
+            (TEAM_ID,),
+        ).fetchone()[0]
+        char_len_revs = conn.execute(
+            "SELECT COALESCE(SUM(LENGTH(title)+LENGTH(summary)+LENGTH(tags_json)+LENGTH(body)+LENGTH(change_summary)), 0) "
+            "FROM knowledge_revisions WHERE team_id=? AND space='team'",
+            (TEAM_ID,),
+        ).fetchone()[0]
+    expected_extra_utf8 = 23 * (len(wide_prefix.encode("utf-8")) - len(wide_prefix))
+    assert team_bytes == char_len_pages + char_len_revs + expected_extra_utf8
+    assert stats.text_bytes > team_bytes
 
 
 def test_curator_tool_and_schedule_prompt_report_high_revision_pages_without_waking_quiet_kb(tmp_path: Path) -> None:
