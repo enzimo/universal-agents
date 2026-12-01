@@ -606,6 +606,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.schedule_workers.eligible_agent_types": "TeamLead-managed automatic-start candidates; registered custom specialists may be added through runtime settings. Operator denies still win.",
     "agent.schedule_workers.default_startup_policy_enabled": "Give schedules for specialist types that ship with Universal Agents a default startup policy. Team-written types need eligible_agent_types. Grants no tool or credential access.",
     "agent.schedule_workers.defaults": "TeamLead-editable launch rules within the current operator ceilings.",
+    "agent.schedule_workers.retention_days": "Days finished schedule run receipts (for both live and deleted schedules) and ended worker start records are kept before hourly pruning removes them (14 by default). Unfinished receipts, each live schedule's current next_fire_at replay receipt, and each live schedule's newest finished receipt are always kept.",
     "agent.worker_pools": "Worker pools: trusted code starts workers while delegated tasks wait and no worker is free, up to each type's pool size; one limit covers delegated and scheduled work.",
     "agent.worker_pools.enabled": "Start workers automatically for waiting delegated tasks.",
     "agent.worker_pools.default_max_workers_per_type": "Pool size of each worker type until TeamArchitect sets another (inside the ceiling).",

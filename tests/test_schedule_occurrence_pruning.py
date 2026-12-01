@@ -3,13 +3,36 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from uuid import uuid4
 
+import pytest
+
+from custom_agents.schedule_store import ScheduleStore
+from custom_agents.worker_interruption_escalation import interruption_streak
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.schedule_worker_v1 import (
     ScheduleOccurrenceV1,
+    ScheduleWorkerBindingV1,
+    ScheduleWorkerPolicySpecV1,
+    WorkerDefinitionRecordV1,
     occurrence_identity,
 )
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.contracts.worker_handback_v1 import (
+    HANDBACK_INTERRUPTED,
+    HandedBackTaskV1,
+    WIND_DOWN_LEASE_LOST,
+    WorkerLeaseLossEvidenceV1,
+    WorkerTaskHandbackV1,
+)
+from custom_messages.enums import MessageMetaType, ScheduleManagementClass
+from default_values import AGENT_DEFAULTS
+from runtime_settings.schedule_workers import ScheduleWorkersConfig
 from storage.config import resolve_storage_settings
 from storage.schedule_occurrences import (
     canonical_utc_iso,
@@ -17,8 +40,14 @@ from storage.schedule_occurrences import (
     has_unfinished_runs,
     occurrence_index_columns,
 )
-from storage.schedule_worker_repository import ScheduleWorkerRepository
+from storage.schedule_worker_repository import (
+    EXPIRED_OCCURRENCE_REASON,
+    EXPIRED_OCCURRENCE_STATE,
+    ScheduleOccurrencePruneResult,
+    ScheduleWorkerRepository,
+)
 from storage.sql_dialect import SQLITE
+from storage.worker_handback_repository import WorkerHandbackRepository
 
 TEAM = "team_alpha"
 OWNER = "alice"
@@ -28,6 +57,27 @@ BASE_NOW = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
 def _settings(tmp_path, name: str = "occurrences.db"):
     return resolve_storage_settings(
         {"backend": "sqlite", "sqlite": {"path": str(tmp_path / name)}}
+    )
+
+
+def _schedule(
+    schedule_id: str,
+    *,
+    next_fire_at: str,
+    claim_team_id: str | None = TEAM,
+) -> ScheduledMessage:
+    return ScheduledMessage(
+        schedule_id=schedule_id,
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Run check"),
+        payload_meta=MessageMeta(
+            gateway_context=GatewayContext(canonical_user_id=OWNER)
+        ),
+        claim_team_id=claim_team_id,
+        claim_named_agent_type="WebResearchAgent",
+        interval_ms=300_000,
+        repeat_count=None,
+        next_fire_at=next_fire_at,
     )
 
 
@@ -66,13 +116,13 @@ def _occurrence(
     )
 
 
-def _insert_indexed(conn: sqlite3.Connection, record: ScheduleOccurrenceV1) -> None:
+def _insert_indexed(conn, record: ScheduleOccurrenceV1, bind: str = "?") -> None:
     state, due_at, admitted_at, finished_at = occurrence_index_columns(record)
     conn.execute(
-        "INSERT INTO schedule_occurrences("
-        "occurrence_id,schedule_id,task_id,team_id,owner_id,agent_id,"
-        "state,due_at,admitted_at,finished_at,payload_json"
-        ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        f"INSERT INTO schedule_occurrences("
+        f"occurrence_id,schedule_id,task_id,team_id,owner_id,agent_id,"
+        f"state,due_at,admitted_at,finished_at,payload_json"
+        f") VALUES ({','.join([bind] * 11)})",
         (
             record.occurrence_id,
             record.schedule_id,
@@ -109,11 +159,11 @@ def _create_legacy_db(db_path) -> None:
         conn.commit()
 
 
-def _insert_legacy(conn: sqlite3.Connection, record: ScheduleOccurrenceV1) -> None:
+def _insert_legacy(conn, record: ScheduleOccurrenceV1, bind: str = "?") -> None:
     conn.execute(
-        "INSERT INTO schedule_occurrences("
-        "occurrence_id,schedule_id,task_id,team_id,owner_id,agent_id,payload_json"
-        ") VALUES (?,?,?,?,?,?,?)",
+        f"INSERT INTO schedule_occurrences("
+        f"occurrence_id,schedule_id,task_id,team_id,owner_id,agent_id,payload_json"
+        f") VALUES ({','.join([bind] * 7)})",
         (
             record.occurrence_id,
             record.schedule_id,
@@ -130,18 +180,58 @@ def _explain(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[str
     return [str(row[3]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()]
 
 
-def test_legacy_pre_upgrade_rows_are_readable_before_backfill_and_backfilled_in_batches(
+class _RecordingConnection:
+    """Thin wrapper that records executed SQL + params on a real SQLite connection."""
+
+    def __init__(self, inner, recorded: list[tuple[str, tuple]]) -> None:
+        self._inner = inner
+        self._recorded = recorded
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return self._inner.__exit__(exc_type, exc, tb)
+
+    def execute(self, sql: str, params=()):
+        if isinstance(params, (list, tuple)):
+            bound = tuple(params)
+        else:
+            bound = (params,)
+        self._recorded.append((sql, bound))
+        return self._inner.execute(sql, params)
+
+
+def test_retention_days_default_is_14() -> None:
+    assert AGENT_DEFAULTS.schedule_workers.value["retention_days"] == 14
+    assert ScheduleWorkersConfig().retention_days == 14
+
+
+def test_legacy_pre_upgrade_rows_are_readable_backfilled_and_pruned(
     tmp_path, caplog
 ) -> None:
-    """R2: pre-upgrade rows with NULL indexed columns work across every reader and backfill cleanly."""
+    """R2: pre-upgrade rows with NULL indexed columns work across every reader, backfill, and prune."""
     db_path = tmp_path / "legacy.db"
     _create_legacy_db(db_path)
 
     tz_plus_two = timezone(timedelta(hours=2))
-    old_finished = _occurrence(
+    old_finished_1 = _occurrence(
+        schedule_id="sched_1",
+        due=BASE_NOW - timedelta(days=25),
+        due_raw=(BASE_NOW - timedelta(days=25)).astimezone(tz_plus_two).replace(microsecond=0).isoformat(),
+        agent_id="worker_old",
+        state="finished",
+        admitted_at=BASE_NOW - timedelta(days=25),
+        finished_at=BASE_NOW - timedelta(days=25) + timedelta(minutes=2),
+        outcome="completed",
+    )
+    old_finished_2 = _occurrence(
         schedule_id="sched_1",
         due=BASE_NOW - timedelta(days=20),
-        due_raw=(BASE_NOW - timedelta(days=20)).astimezone(tz_plus_two).replace(microsecond=0).isoformat(),
         agent_id="worker_old",
         state="finished",
         admitted_at=BASE_NOW - timedelta(days=20),
@@ -170,9 +260,27 @@ def test_legacy_pre_upgrade_rows_are_readable_before_backfill_and_backfilled_in_
         state="admitted",
         admitted_at=BASE_NOW - timedelta(minutes=30),
     )
+    malformed_due = _occurrence(
+        schedule_id="sched_bad_due",
+        due=BASE_NOW - timedelta(days=3),
+        due_raw="not-a-timestamp",
+        occurrence_id="occ_bad_due",
+        agent_id="worker_bad",
+        state="finished",
+        admitted_at=BASE_NOW - timedelta(days=3),
+        finished_at=BASE_NOW - timedelta(days=3),
+        outcome="completed",
+    )
 
     with sqlite3.connect(db_path) as conn:
-        for record in (old_finished, active_run, coalesced_run, other_active):
+        for record in (
+            old_finished_1,
+            old_finished_2,
+            active_run,
+            coalesced_run,
+            other_active,
+            malformed_due,
+        ):
             _insert_legacy(conn, record)
         conn.execute(
             "INSERT INTO schedule_occurrences("
@@ -182,12 +290,14 @@ def test_legacy_pre_upgrade_rows_are_readable_before_backfill_and_backfilled_in_
         )
         conn.commit()
 
-    # Opening the repository adds state/due_at/admitted_at/finished_at in place without losing rows.
-    repo = ScheduleWorkerRepository(_settings(tmp_path, "legacy.db"))
+    # Opening the store upgrades schedule_occurrences in place without losing legacy rows.
+    store = ScheduleStore(storage_settings=_settings(tmp_path, "legacy.db"))
+    store.add(_schedule("sched_1", next_fire_at=(BASE_NOW + timedelta(hours=1)).isoformat()))
+    repo = store.worker_records
 
     # Before backfill, every reader still finds legacy rows accurately.
     assert repo.latest_occurrence("sched_1", TEAM).occurrence_id == coalesced_run.occurrence_id
-    assert repo.ran_again_since("sched_1", TEAM, (BASE_NOW - timedelta(days=25)).isoformat()) is True
+    assert repo.ran_again_since("sched_1", TEAM, (BASE_NOW - timedelta(days=30)).isoformat()) is True
     assert repo.ran_again_since("sched_1", TEAM, (BASE_NOW - timedelta(hours=1, minutes=30)).isoformat()) is False
     assert [r.occurrence_id for r in repo.unfinished_occurrences("sched_1", TEAM)] == [active_run.occurrence_id]
     with repo._connect() as conn:
@@ -241,30 +351,32 @@ def test_legacy_pre_upgrade_rows_are_readable_before_backfill_and_backfilled_in_
         launch_id="launch_3",
     ) == 0
 
-    # Remaining unbackfilled legacy rows (old_finished + occ_corrupt) backfill cleanly in batches.
+    # Remaining legacy rows (including malformed due_at + corrupt JSON) backfill in bounded batches.
     caplog.set_level(logging.WARNING)
-    updated_1, has_more_1 = repo.backfill_occurrences(batch_size=1, max_batches=1)
-    assert (updated_1, has_more_1) == (1, True)
+    updated_1, has_more_1 = repo.backfill_occurrences(batch_size=2, max_batches=1)
+    assert (updated_1, has_more_1) == (2, True)
     updated_2, has_more_2 = repo.backfill_occurrences(batch_size=10, max_batches=5)
-    assert (updated_2, has_more_2) == (1, False)
+    assert (updated_2, has_more_2) == (2, False)
     assert "event=schedule_occurrence_backfill_unreadable occurrence_id=occ_corrupt" in caplog.text
+    assert "event=schedule_occurrence_backfill_unreadable occurrence_id=occ_bad_due" in caplog.text
 
     # Verify canonical UTC indexed columns on backfilled row, and corrupt row still warns in has_unfinished_runs.
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
             "SELECT state, due_at, admitted_at, finished_at FROM schedule_occurrences WHERE occurrence_id=?",
-            (old_finished.occurrence_id,),
+            (old_finished_1.occurrence_id,),
         ).fetchone()
         assert row == (
             "finished",
-            canonical_utc_iso(BASE_NOW - timedelta(days=20)),
-            canonical_utc_iso(BASE_NOW - timedelta(days=20)),
-            canonical_utc_iso(BASE_NOW - timedelta(days=20) + timedelta(minutes=2)),
+            canonical_utc_iso(BASE_NOW - timedelta(days=25)),
+            canonical_utc_iso(BASE_NOW - timedelta(days=25)),
+            canonical_utc_iso(BASE_NOW - timedelta(days=25) + timedelta(minutes=2)),
         )
-        corrupt_row = conn.execute(
-            "SELECT state, finished_at FROM schedule_occurrences WHERE occurrence_id='occ_corrupt'"
-        ).fetchone()
-        assert corrupt_row == ("unreadable", None)
+        for bad_id in ("occ_corrupt", "occ_bad_due"):
+            assert conn.execute(
+                "SELECT state, finished_at FROM schedule_occurrences WHERE occurrence_id=?",
+                (bad_id,),
+            ).fetchone() == ("unreadable", None)
 
     caplog.clear()
     with repo._connect() as conn:
@@ -273,13 +385,450 @@ def test_legacy_pre_upgrade_rows_are_readable_before_backfill_and_backfilled_in_
         ) is False
     assert "event=schedule_receipt_unreadable schedule_id=sched_corrupt occurrence_id=occ_corrupt" in caplog.text
 
+    # Once backfilled, old finished legacy rows are pruned cleanly by prune().
+    result = repo.prune(TEAM, before=BASE_NOW - timedelta(days=14), now=BASE_NOW)
+    assert result.deleted == 2
+    assert repo.get_occurrence(old_finished_1.occurrence_id, TEAM) is None
+    assert repo.get_occurrence(old_finished_2.occurrence_id, TEAM) is None
+    assert repo.get_occurrence(active_run.occurrence_id, TEAM) is not None
 
-def test_reader_queries_use_indexes_on_filled_store(tmp_path) -> None:
-    """R3 (readers): SQLite EXPLAIN QUERY PLAN uses targeted indexes with ANALYZE on 5,000 rows."""
+
+def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
+    tmp_path, caplog
+) -> None:
+    """R1: verify replay keep-rule, newest finished keep-rule, <7d survival, >7d expiry, and batch deletion."""
+    store = ScheduleStore(storage_settings=_settings(tmp_path, "keep_rules.db"))
+    repo = store.worker_records
+    tz_plus_two = timezone(timedelta(hours=2))
+
+    # Schedule A: paused at a 20-day-old next_fire_at with non-UTC offset and no microseconds.
+    replay_due = (BASE_NOW - timedelta(days=20)).replace(microsecond=0)
+    replay_raw = replay_due.astimezone(tz_plus_two).isoformat()
+    store.add(_schedule("sched_replay", next_fire_at=replay_raw))
+
+    # Schedule B: quiet schedule whose newest finished receipt is >14d old, followed by a newer superseded receipt >14d old.
+    store.add(_schedule("sched_quiet", next_fire_at=(BASE_NOW + timedelta(days=1)).isoformat()))
+
+    # Schedule C: active schedule with unfinished runs (<7d, >7d overdue-but-freshly-admitted, >7d stuck admitted & coalesced).
+    store.add(_schedule("sched_active", next_fire_at=(BASE_NOW + timedelta(hours=1)).isoformat()))
+
+    # Schedule D: live schedule with NULL claim_team_id (permitted by ScheduleRepository).
+    store.add(
+        _schedule(
+            "sched_null_team",
+            next_fire_at=(BASE_NOW + timedelta(hours=2)).isoformat(),
+            claim_team_id=None,
+        )
+    )
+
+    # Schedule E: live schedule with an invalid naive next_fire_at (must warn & keep batch candidates, not abort).
+    store.add(_schedule("sched_naive", next_fire_at=(BASE_NOW + timedelta(hours=3)).isoformat()))
+    with repo._connect() as conn:
+        conn.execute(
+            "UPDATE scheduled_messages SET next_fire_at=? WHERE schedule_id=?",
+            ("2026-11-01T10:00:00", "sched_naive"),
+        )
+        conn.commit()
+
+    # Schedule A receipts: older deleted, replay receipt (>14d) MUST survive, newest finished (>14d) MUST survive.
+    a_old = _occurrence(
+        schedule_id="sched_replay",
+        due=BASE_NOW - timedelta(days=30),
+        state="finished",
+        admitted_at=BASE_NOW - timedelta(days=30),
+        finished_at=BASE_NOW - timedelta(days=30) + timedelta(minutes=1),
+        outcome="completed",
+    )
+    a_replay = _occurrence(
+        schedule_id="sched_replay",
+        due=replay_due,
+        due_raw=replay_raw,
+        state="finished",
+        admitted_at=replay_due,
+        finished_at=replay_due + timedelta(minutes=1),
+        outcome="completed",
+    )
+    a_newest = _occurrence(
+        schedule_id="sched_replay",
+        due=BASE_NOW - timedelta(days=16),
+        state="finished",
+        admitted_at=BASE_NOW - timedelta(days=16),
+        finished_at=BASE_NOW - timedelta(days=16) + timedelta(minutes=1),
+        outcome="completed",
+    )
+
+    # Schedule B receipts: very old finished (deleted), newest finished >14d (kept for streak reset), newest superseded >14d (kept for latest_occurrence).
+    b_old = _occurrence(
+        schedule_id="sched_quiet",
+        due=BASE_NOW - timedelta(days=25),
+        state="finished",
+        admitted_at=BASE_NOW - timedelta(days=25),
+        finished_at=BASE_NOW - timedelta(days=25) + timedelta(minutes=1),
+        outcome="completed",
+    )
+    b_newest_finished = _occurrence(
+        schedule_id="sched_quiet",
+        due=BASE_NOW - timedelta(days=19),
+        state="finished",
+        admitted_at=BASE_NOW - timedelta(days=19),
+        finished_at=BASE_NOW - timedelta(days=19) + timedelta(minutes=1),
+        outcome="completed",
+    )
+    b_newest_superseded = _occurrence(
+        schedule_id="sched_quiet",
+        due=BASE_NOW - timedelta(days=17),
+        state="superseded",
+        admitted_at=BASE_NOW - timedelta(days=17),
+        finished_at=BASE_NOW - timedelta(days=17) + timedelta(minutes=1),
+        outcome="superseded",
+    )
+
+    # Schedule C receipts:
+    c_old_finished = [
+        _occurrence(
+            schedule_id="sched_active",
+            due=BASE_NOW - timedelta(days=20) + timedelta(hours=i),
+            state="finished",
+            admitted_at=BASE_NOW - timedelta(days=20) + timedelta(hours=i),
+            finished_at=BASE_NOW - timedelta(days=20) + timedelta(hours=i, minutes=1),
+            outcome="completed",
+        )
+        for i in range(6)
+    ]
+    c_recent_finished = _occurrence(
+        schedule_id="sched_active",
+        due=BASE_NOW - timedelta(days=5),
+        state="finished",
+        admitted_at=BASE_NOW - timedelta(days=5),
+        finished_at=BASE_NOW - timedelta(days=5) + timedelta(minutes=1),
+        outcome="completed",
+    )
+    c_unfinished_young = _occurrence(
+        schedule_id="sched_active",
+        due=BASE_NOW - timedelta(days=6),
+        state="admitted",
+        admitted_at=BASE_NOW - timedelta(days=6),
+    )
+    # Overdue schedule admitted 1 hour ago: due_at is 10 days old, admitted_at is fresh -> MUST NOT expire!
+    c_overdue_freshly_admitted = _occurrence(
+        schedule_id="sched_active",
+        due=BASE_NOW - timedelta(days=10),
+        state="admitted",
+        admitted_at=BASE_NOW - timedelta(hours=1),
+    )
+    c_stuck_admitted = _occurrence(
+        schedule_id="sched_active",
+        due=BASE_NOW - timedelta(days=8),
+        state="admitted",
+        admitted_at=BASE_NOW - timedelta(days=8),
+    )
+    c_stuck_coalesced = _occurrence(
+        schedule_id="sched_active",
+        due=BASE_NOW - timedelta(days=9),
+        state="coalesced",
+        admitted_at=BASE_NOW - timedelta(days=9),
+        coalesced_into_task_id=c_stuck_admitted.task_id,
+    )
+
+    # Schedule D (NULL claim_team_id): newest finished >14d MUST survive.
+    d_old = _occurrence(
+        schedule_id="sched_null_team",
+        due=BASE_NOW - timedelta(days=25),
+        state="finished",
+        admitted_at=BASE_NOW - timedelta(days=25),
+        finished_at=BASE_NOW - timedelta(days=25) + timedelta(minutes=1),
+        outcome="completed",
+    )
+    d_newest = _occurrence(
+        schedule_id="sched_null_team",
+        due=BASE_NOW - timedelta(days=18),
+        state="finished",
+        admitted_at=BASE_NOW - timedelta(days=18),
+        finished_at=BASE_NOW - timedelta(days=18) + timedelta(minutes=1),
+        outcome="completed",
+    )
+
+    # Schedule E (invalid naive next_fire_at): both old rows kept safely with warning.
+    e_old = _occurrence(
+        schedule_id="sched_naive",
+        due=BASE_NOW - timedelta(days=22),
+        state="finished",
+        admitted_at=BASE_NOW - timedelta(days=22),
+        finished_at=BASE_NOW - timedelta(days=22) + timedelta(minutes=1),
+        outcome="completed",
+    )
+
+    # Deleted schedule receipts + binding + definition record + attempts.
+    deleted_receipts = [
+        _occurrence(
+            schedule_id="sched_deleted",
+            due=BASE_NOW - timedelta(days=24) + timedelta(hours=i),
+            state="finished",
+            admitted_at=BASE_NOW - timedelta(days=24) + timedelta(hours=i),
+            finished_at=BASE_NOW - timedelta(days=24) + timedelta(hours=i, minutes=1),
+            outcome="completed",
+        )
+        for i in range(2)
+    ]
+
+    with repo._connect() as conn:
+        for rec in (
+            a_old,
+            a_replay,
+            a_newest,
+            b_old,
+            b_newest_finished,
+            b_newest_superseded,
+            *c_old_finished,
+            c_recent_finished,
+            c_unfinished_young,
+            c_overdue_freshly_admitted,
+            c_stuck_admitted,
+            c_stuck_coalesced,
+            d_old,
+            d_newest,
+            e_old,
+            *deleted_receipts,
+        ):
+            _insert_indexed(conn, rec)
+        # Deleted schedule binding + definition record.
+        deleted_binding = ScheduleWorkerBindingV1(
+            schedule_id="sched_deleted",
+            team_id=TEAM,
+            owner_canonical_user_id=OWNER,
+            target_agent_type="WebResearchAgent",
+            definition_digest="b" * 64,
+            execution_digest="c" * 64,
+            revision=1,
+            policy=ScheduleWorkerPolicySpecV1(),
+            actor_principal_id=OWNER,
+            authority_mode="agreement",
+        )
+        deleted_def = WorkerDefinitionRecordV1(
+            schedule_id="sched_deleted",
+            team_id=TEAM,
+            policy_revision=1,
+            agent_type="WebResearchAgent",
+            source="release",
+            source_path="ua_definitions/agents/web_research.yaml",
+            authored_digest="b" * 64,
+            launch_digest="b" * 64,
+            role="Researcher",
+            own_prompt=None,
+            own_prompt_digest="d" * 64,
+            prompt_digest="d" * 64,
+            include_shared_prompt=True,
+            backstory="Research",
+            skills_enabled=True,
+        )
+        conn.execute(
+            "INSERT INTO schedule_worker_bindings(schedule_id,team_id,owner_id,revision,payload_json) VALUES (?,?,?,?,?)",
+            ("sched_deleted", TEAM, OWNER, 1, deleted_binding.model_dump_json()),
+        )
+        conn.execute(
+            "INSERT INTO schedule_worker_definition_records(schedule_id,team_id,payload_json) VALUES (?,?,?)",
+            ("sched_deleted", TEAM, deleted_def.model_dump_json()),
+        )
+        conn.commit()
+
+    # Record attempts: one for a deleted-schedule occurrence, one for an unadmitted live occurrence.
+    repo.record_attempt(
+        occurrence_id=deleted_receipts[0].occurrence_id,
+        schedule_id="sched_deleted",
+        team_id=TEAM,
+        launch_id="launch_del",
+        next_attempt_at=BASE_NOW - timedelta(days=24),
+        reason="failed",
+        increment=True,
+    )
+    repo.record_attempt(
+        occurrence_id="occ_unadmitted_live",
+        schedule_id="sched_active",
+        team_id=TEAM,
+        launch_id="launch_live",
+        next_attempt_at=BASE_NOW - timedelta(days=20),
+        reason="worker_launch_unavailable",
+        increment=True,
+    )
+
+    caplog.set_level(logging.INFO)
+    cutoff = BASE_NOW - timedelta(days=14)
+    # Run bounded batches (batch_size=3, max_batches=2) first to prove batching + has_more + C03 keyset cursor.
+    first = repo.prune(TEAM, before=cutoff, now=BASE_NOW, batch_size=3, max_batches=2)
+    assert isinstance(first, ScheduleOccurrencePruneResult)
+    assert first.expired == 2
+    assert first.has_more is True
+    assert "event=schedule_occurrences_pruned" in caplog.text
+    assert f"retention_cutoff={canonical_utc_iso(cutoff)}" in caplog.text
+
+    # Drain remaining batches.
+    second = repo.prune(TEAM, before=cutoff, now=BASE_NOW, batch_size=3, max_batches=20)
+    assert second.expired == 0
+    assert second.has_more is False
+    assert first.deleted + second.deleted == 11  # a_old(1) + b_old(1) + c_old_finished(6) + d_old(1) + deleted_receipts(2)
+    assert "event=schedule_occurrence_prune_invalid_next_fire_at" in caplog.text
+
+    # R1(a): replay of current next_fire_at is STILL refused even though >14d old.
+    replay_id = occurrence_identity("sched_replay", replay_raw)
+    assert repo.get_occurrence(replay_id, TEAM) is not None
+    assert repo.get_occurrence(a_newest.occurrence_id, TEAM) is not None
+    assert repo.get_occurrence(a_old.occurrence_id, TEAM) is None
+
+    # R1(b): newest finished AND newest superseded of live schedule survive (>14d old);
+    # both latest_occurrence AND interruption_streak reset still work!
+    assert repo.get_occurrence(b_old.occurrence_id, TEAM) is None
+    assert repo.get_occurrence(b_newest_finished.occurrence_id, TEAM) is not None
+    assert repo.get_occurrence(b_newest_superseded.occurrence_id, TEAM) is not None
+    assert repo.latest_occurrence("sched_quiet", TEAM).occurrence_id == b_newest_superseded.occurrence_id
+    assert repo.get_occurrence(d_newest.occurrence_id, TEAM) is not None
+    assert repo.get_occurrence(d_old.occurrence_id, TEAM) is None
+    assert repo.get_occurrence(e_old.occurrence_id, TEAM) is not None
+
+    # Verify interruption_streak still sees b_newest_finished as its reset anchor.
+    handback_repo = WorkerHandbackRepository(repo.settings)
+    b_new_interrupted = _occurrence(
+        schedule_id="sched_quiet",
+        due=BASE_NOW - timedelta(minutes=10),
+        state="admitted",
+        admitted_at=BASE_NOW - timedelta(minutes=10),
+    )
+    with repo._connect() as conn:
+        _insert_indexed(conn, b_new_interrupted)
+        conn.commit()
+    handback_old = WorkerTaskHandbackV1(
+        handback_id="hb_old",
+        team_id=TEAM,
+        worker_agent_id="worker_1",
+        worker_named_agent_type="WebResearchAgent",
+        handed_back=HandedBackTaskV1(
+            task_id=b_newest_finished.task_id,
+            disposition=HANDBACK_INTERRUPTED,
+            prior_state="in_progress",
+            task=Task(task_id=b_newest_finished.task_id, task_type=MessageMetaType.REQUEST, problem_statement="Run"),
+            header=MessageHeader(),
+            meta=MessageMeta(),
+            schedule_id="sched_quiet",
+        ),
+        evidence=WorkerLeaseLossEvidenceV1(
+            cause=WIND_DOWN_LEASE_LOST,
+            launch_id="l1",
+            lease_expires_at_utc=BASE_NOW - timedelta(days=19),
+            lease_lost_at_utc=BASE_NOW - timedelta(days=19),
+            reason="lease_lost",
+        ),
+    )
+    handback_new = handback_old.model_copy(
+        update={
+            "handback_id": "hb_new",
+            "handed_back": handback_old.handed_back.model_copy(
+                update={
+                    "task_id": b_new_interrupted.task_id,
+                    "task": Task(task_id=b_new_interrupted.task_id, task_type=MessageMetaType.REQUEST, problem_statement="Run"),
+                }
+            ),
+        }
+    )
+    handback_repo.record(handback_old)
+    handback_repo.record(handback_new)
+    streak = interruption_streak(
+        SimpleNamespace(team_id=TEAM, _schedule_store=store),
+        handback_repo,
+        handback_new,
+        limit=3,
+    )
+    assert streak.count == 1  # b_newest_finished reset the streak; only b_new_interrupted counts
+
+    # R1(c): unfinished receipts younger than 7 days (and overdue freshly admitted) survive.
+    for kept in (c_recent_finished, c_unfinished_young, c_overdue_freshly_admitted):
+        rec = repo.get_occurrence(kept.occurrence_id, TEAM)
+        assert rec is not None
+        if kept is not c_recent_finished:
+            assert rec.state == "admitted" and rec.finished_at_utc is None
+
+    # R1(d): stuck unfinished receipts older than 7 days are closed as expired (not deleted immediately).
+    for expired_rec in (c_stuck_admitted, c_stuck_coalesced):
+        rec = repo.get_occurrence(expired_rec.occurrence_id, TEAM)
+        assert rec is not None
+        assert rec.state == EXPIRED_OCCURRENCE_STATE
+        assert rec.outcome == EXPIRED_OCCURRENCE_STATE
+        assert rec.reason == EXPIRED_OCCURRENCE_REASON
+        assert rec.finished_at_utc == BASE_NOW
+
+    # R1(e): old finished receipts of live and deleted schedules were deleted.
+    for gone in (*c_old_finished, *deleted_receipts):
+        assert repo.get_occurrence(gone.occurrence_id, TEAM) is None
+
+    # Deleted-schedule cleanup removed bindings/definition records/attempts; unadmitted live attempt stayed.
+    assert repo.get_binding("sched_deleted", team_id=TEAM) is None
+    assert repo.get_definition_record("sched_deleted", TEAM) is None
+    assert repo.attempt(deleted_receipts[0].occurrence_id, TEAM) is None
+    assert repo.attempt("occ_unadmitted_live", TEAM) is not None
+
+
+def test_prune_keyset_cursor_advances_past_all_protected_batch(tmp_path) -> None:
+    """C03: a batch containing only protected rows must advance cursor and delete later eligible rows."""
+    store = ScheduleStore(storage_settings=_settings(tmp_path, "protected_batch.db"))
+    repo = store.worker_records
+    # Three live schedules whose ONLY (newest finished) receipts are the oldest rows (days 30, 29, 28).
+    # Plus one deleted schedule with 3 deletable rows at days 20, 19, 18.
+    for idx in range(3):
+        store.add(
+            _schedule(f"sched_live_{idx}", next_fire_at=(BASE_NOW + timedelta(days=1)).isoformat())
+        )
+    with repo._connect() as conn:
+        for idx in range(3):
+            sid = f"sched_live_{idx}"
+            ts = BASE_NOW - timedelta(days=30 - idx)
+            _insert_indexed(
+                conn,
+                _occurrence(
+                    schedule_id=sid,
+                    due=ts,
+                    state="finished",
+                    admitted_at=ts,
+                    finished_at=ts,
+                    outcome="completed",
+                ),
+            )
+        for idx in range(3):
+            ts = BASE_NOW - timedelta(days=20 - idx)
+            _insert_indexed(
+                conn,
+                _occurrence(
+                    schedule_id="sched_gone",
+                    due=ts,
+                    state="finished",
+                    admitted_at=ts,
+                    finished_at=ts,
+                    outcome="completed",
+                ),
+            )
+        conn.commit()
+
+    # Batch size 2: batch 1 fetches 2 protected rows (deletes 0), batch 2 fetches 1 protected + 1 deletable, batch 3 deletes remaining 2.
+    result = repo.prune(
+        TEAM,
+        before=BASE_NOW - timedelta(days=14),
+        now=BASE_NOW,
+        batch_size=2,
+        max_batches=10,
+    )
+    assert result.deleted == 3
+    assert result.has_more is False
+    for idx in range(3):
+        assert len(repo.occurrences_for_schedule(f"sched_live_{idx}", TEAM)) == 1
+    assert repo.occurrences_for_schedule("sched_gone", TEAM) == ()
+
+
+def test_repository_queries_use_indexes_on_filled_store(tmp_path, monkeypatch) -> None:
+    """R3 & C08: capture real SQL issued by every repository method and verify SQLite EXPLAIN QUERY PLAN."""
     db_path = tmp_path / "filled.db"
-    repo = ScheduleWorkerRepository(_settings(tmp_path, "filled.db"))
-    start = BASE_NOW - timedelta(days=20)
+    store = ScheduleStore(storage_settings=_settings(tmp_path, "filled.db"))
+    repo = store.worker_records
+    store.add(_schedule("sched_hot", next_fire_at=(BASE_NOW + timedelta(hours=1)).isoformat()))
+    store.add(_schedule("sched_other", next_fire_at=(BASE_NOW + timedelta(hours=2)).isoformat()))
 
+    start = BASE_NOW - timedelta(days=25)
     with sqlite3.connect(db_path) as conn:
         ensure_occurrence_schema(conn)
         for index in range(5_000):
@@ -294,73 +843,181 @@ def test_reader_queries_use_indexes_on_filled_store(tmp_path) -> None:
                 outcome="completed",
             )
             _insert_indexed(conn, record)
-        # Add one active unfinished row so ANALYZE sees realistic partial-index selectivity.
-        _insert_indexed(
-            conn,
-            _occurrence(
-                schedule_id="sched_hot",
-                due=BASE_NOW,
-                agent_id="worker_0",
-                state="admitted",
-                admitted_at=BASE_NOW,
-            ),
+        active = _occurrence(
+            schedule_id="sched_hot",
+            due=BASE_NOW,
+            agent_id="worker_0",
+            state="admitted",
+            admitted_at=BASE_NOW,
         )
+        _insert_indexed(conn, active)
         conn.execute("ANALYZE")
         conn.commit()
 
-        checks = {
-            "record_terminal_task": (
-                "SELECT payload_json FROM schedule_occurrences WHERE agent_id=? AND finished_at IS NULL",
-                ("worker_0",),
-                "idx_schedule_occurrences_agent_unfinished",
-            ),
-            "reassign_run": (
-                "SELECT payload_json FROM schedule_occurrences WHERE agent_id=? AND team_id=? AND finished_at IS NULL",
-                ("worker_0", TEAM),
-                "idx_schedule_occurrences_agent_unfinished",
-            ),
-            "transfer_custody": (
-                "SELECT payload_json FROM schedule_occurrences WHERE agent_id IN (?,?) AND team_id=? AND finished_at IS NULL",
-                ("worker_0", "worker_1", TEAM),
-                "idx_schedule_occurrences_agent_unfinished",
-            ),
-            "has_unfinished_runs": (
-                "SELECT occurrence_id, payload_json FROM schedule_occurrences WHERE schedule_id=? AND finished_at IS NULL",
-                ("sched_hot",),
-                "idx_schedule_occurrences_schedule_unfinished",
-            ),
-            "unfinished_occurrences": (
-                "SELECT payload_json FROM schedule_occurrences WHERE schedule_id=? AND finished_at IS NULL AND team_id=?",
-                ("sched_hot", TEAM),
-                "idx_schedule_occurrences_schedule_unfinished",
-            ),
-            "latest_occurrence": (
-                "SELECT payload_json FROM schedule_occurrences WHERE team_id=? AND schedule_id=? AND admitted_at IS NOT NULL ORDER BY admitted_at DESC LIMIT 1",
-                (TEAM, "sched_hot"),
-                "idx_schedule_occurrences_team_schedule_admitted",
-            ),
-            "ran_again_since": (
-                "SELECT payload_json FROM schedule_occurrences WHERE team_id=? AND schedule_id=? AND due_at > ? AND state IN ('admitted', 'finished') ORDER BY due_at DESC",
-                (TEAM, "sched_hot", canonical_utc_iso(BASE_NOW - timedelta(days=1))),
-                "idx_schedule_occurrences_team_schedule_due",
-            ),
-            "backfill_occurrences": (
-                "SELECT occurrence_id, payload_json FROM schedule_occurrences WHERE state IS NULL ORDER BY occurrence_id LIMIT ?",
-                (500,),
-                "idx_schedule_occurrences_unbackfilled",
-            ),
-        }
+    recorded: list[tuple[str, tuple]] = []
+    real_connect = repo._connect
 
-        for label, (sql, params, expected_index) in checks.items():
-            plan = _explain(conn, sql, params)
-            joined = " | ".join(plan)
-            assert expected_index in joined, f"{label} expected {expected_index}, got: {joined}"
-            assert "USE TEMP B-TREE" not in joined, f"{label} unexpectedly sorted with temp B-tree: {joined}"
-            if label != "backfill_occurrences":
-                assert "SCAN schedule_occurrences" not in joined, f"{label} scanned full table: {joined}"
+    def traced_connect():
+        return _RecordingConnection(real_connect(), recorded)
 
-    # Verify functional results on the 5,001-row store too.
-    assert repo.latest_occurrence("sched_hot", TEAM).state == "admitted"
+    monkeypatch.setattr(repo, "_connect", traced_connect)
+
+    # Call every real repository method so we capture their exact SQL statements.
+    assert repo.latest_occurrence("sched_hot", TEAM) is not None
     assert repo.ran_again_since("sched_hot", TEAM, (BASE_NOW - timedelta(days=1)).isoformat()) is True
     assert repo.ran_again_since("sched_hot", TEAM, (BASE_NOW + timedelta(minutes=1)).isoformat()) is False
     assert len(repo.unfinished_occurrences("sched_hot", TEAM)) == 1
+    assert repo.reassign_run(
+        "nonexistent_task", TEAM, from_agent_id="worker_0", to_agent_id="worker_9", launch_id="l9"
+    ) == 0
+    with repo._connect() as conn:
+        assert has_unfinished_runs(
+            conn, SQLITE, "sched_hot", now=BASE_NOW, logger=logging.getLogger("test")
+        ) is True
+        conn.begin_write()
+        ScheduleWorkerRepository.transfer_custody(
+            conn,
+            SQLITE,
+            sources=("worker_0", "worker_1"),
+            replacement_agent_id="worker_9",
+            team_id=TEAM,
+            task_ids=("nonexistent_task",),
+        )
+        ScheduleWorkerRepository.record_terminal_task(
+            conn,
+            SQLITE,
+            agent_id="worker_0",
+            task_id="nonexistent_task",
+            outcome="completed",
+        )
+        conn.commit()
+    repo.backfill_occurrences(batch_size=10, max_batches=1)
+    # Run multi-batch prune so BOTH first-batch and row-value keyset-cursor queries are captured!
+    prune_result = repo.prune(
+        TEAM, before=BASE_NOW - timedelta(days=14), now=BASE_NOW, batch_size=50, max_batches=2
+    )
+    assert prune_result.deleted == 100
+    assert prune_result.has_more is True
+
+    # Explain every captured statement touching schedule_occurrences!
+    occ_queries = [
+        (sql, params)
+        for sql, params in recorded
+        if "schedule_occurrences" in sql and sql.lstrip().upper().startswith(("SELECT", "DELETE"))
+    ]
+    assert len(occ_queries) >= 12
+    saw_keyset_cursor = False
+    saw_has_unfinished = False
+    saw_terminal = False
+    saw_ran_again = False
+    saw_latest = False
+
+    with sqlite3.connect(db_path) as conn:
+        for sql, params in occ_queries:
+            plan = _explain(conn, sql, params)
+            joined = " | ".join(plan)
+            assert "USE TEMP B-TREE" not in joined, f"Unexpected temp B-tree for {sql!r}: {joined}"
+            if "WHERE state IS NULL" in sql:
+                assert "idx_schedule_occurrences_unbackfilled" in joined, f"{sql!r}: {joined}"
+                continue
+            assert "SCAN schedule_occurrences" not in joined, f"Full table scan for {sql!r}: {joined}"
+            if "(finished_at, occurrence_id) >" in sql:
+                saw_keyset_cursor = True
+                assert "idx_schedule_occurrences_team_finished" in joined, joined
+            if "WHERE schedule_id=? AND finished_at IS NULL" in sql and "team_id" not in sql:
+                saw_has_unfinished = True
+                assert "idx_schedule_occurrences_schedule_unfinished" in joined, joined
+            if "WHERE agent_id=? AND finished_at IS NULL" in sql:
+                saw_terminal = True
+                assert "idx_schedule_occurrences_agent_unfinished" in joined, joined
+            if "due_at > ?" in sql:
+                saw_ran_again = True
+                assert "idx_schedule_occurrences_team_schedule_due" in joined, joined
+            if "ORDER BY admitted_at DESC LIMIT 1" in sql:
+                saw_latest = True
+                assert "idx_schedule_occurrences_team_schedule_admitted" in joined, joined
+
+    assert saw_keyset_cursor
+    assert saw_has_unfinished
+    assert saw_terminal
+    assert saw_ran_again
+    assert saw_latest
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+def test_postgres_upgrade_backfill_and_live_schedule_prune() -> None:
+    """PostgreSQL parity: in-place column upgrade, backfill, indexed reads, 7d expiry, and 14d prune."""
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN required")
+    from psycopg.conninfo import make_conninfo
+    from storage.postgres_connection import connect_postgres
+
+    schema = "sched_occ_prune_" + uuid4().hex
+    with connect_postgres(dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+        conn.commit()
+    scoped_dsn = make_conninfo(dsn, options=f"-csearch_path={schema}")
+    settings = resolve_storage_settings(
+        {"backend": "postgres", "postgres": {"dsn": scoped_dsn}}
+    )
+    try:
+        # Seed a legacy 0.9/0.10 schedule_occurrences table before opening ScheduleStore.
+        with connect_postgres(scoped_dsn) as conn:
+            conn.execute(
+                """CREATE TABLE schedule_occurrences (
+                    occurrence_id TEXT PRIMARY KEY,
+                    schedule_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL UNIQUE,
+                    team_id TEXT NOT NULL,
+                    owner_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                )"""
+            )
+            legacy_old = _occurrence(
+                schedule_id="sched_pg",
+                due=BASE_NOW - timedelta(days=25),
+                state="finished",
+                admitted_at=BASE_NOW - timedelta(days=25),
+                finished_at=BASE_NOW - timedelta(days=25) + timedelta(minutes=1),
+                outcome="completed",
+            )
+            legacy_newest = _occurrence(
+                schedule_id="sched_pg",
+                due=BASE_NOW - timedelta(days=18),
+                state="finished",
+                admitted_at=BASE_NOW - timedelta(days=18),
+                finished_at=BASE_NOW - timedelta(days=18) + timedelta(minutes=1),
+                outcome="completed",
+            )
+            legacy_stuck = _occurrence(
+                schedule_id="sched_pg",
+                due=BASE_NOW - timedelta(days=9),
+                state="admitted",
+                admitted_at=BASE_NOW - timedelta(days=9),
+            )
+            for rec in (legacy_old, legacy_newest, legacy_stuck):
+                _insert_legacy(conn, rec, bind="%s")
+            conn.commit()
+
+        store = ScheduleStore(storage_settings=settings)
+        store.add(_schedule("sched_pg", next_fire_at=(BASE_NOW + timedelta(hours=1)).isoformat()))
+        repo = store.worker_records
+
+        assert repo.latest_occurrence("sched_pg", TEAM).occurrence_id == legacy_stuck.occurrence_id
+        assert repo.ran_again_since("sched_pg", TEAM, (BASE_NOW - timedelta(days=20)).isoformat()) is True
+
+        result = repo.prune(
+            TEAM, before=BASE_NOW - timedelta(days=14), now=BASE_NOW, batch_size=2, max_batches=10
+        )
+        assert (result.backfilled, result.expired, result.deleted, result.has_more) == (3, 1, 1, False)
+        assert repo.get_occurrence(legacy_old.occurrence_id, TEAM) is None
+        assert repo.get_occurrence(legacy_newest.occurrence_id, TEAM) is not None
+        expired = repo.get_occurrence(legacy_stuck.occurrence_id, TEAM)
+        assert expired is not None and expired.state == EXPIRED_OCCURRENCE_STATE
+    finally:
+        with connect_postgres(dsn) as conn:
+            conn.execute(f"DROP SCHEMA {schema} CASCADE")
+            conn.commit()

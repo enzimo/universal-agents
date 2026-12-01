@@ -17,18 +17,21 @@ from storage.schedule_occurrences import (
 import json
 import logging
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
+from access_control.identity import DEFAULT_CONTEXT_LIFETIME
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.schedule_worker_v1 import (
     SCHEDULE_WORKER_BINDING_SCHEMA_VERSION,
     ScheduleOccurrenceV1,
     ScheduleWorkerBindingV1,
     WorkerDefinitionRecordV1,
+    occurrence_identity,
 )
 from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
@@ -49,7 +52,22 @@ _OLD_AUTHORITY_MODES = {"authorized": "held_access"}
 _REMOVED_DEFINITION_RECORD_FIELDS = frozenset({"tool_groups", "registry_ids"})
 DEFAULT_BACKFILL_BATCH_SIZE = 500
 DEFAULT_BACKFILL_MAX_BATCHES = 20
+DEFAULT_PRUNE_BATCH_SIZE = 500
+DEFAULT_PRUNE_MAX_BATCHES = 20
+_SQL_IN_CHUNK_SIZE = 500
 _UNREADABLE_OCCURRENCE_STATE = "unreadable"
+EXPIRED_OCCURRENCE_STATE = "expired"
+EXPIRED_OCCURRENCE_REASON = "identity_expired"
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleOccurrencePruneResult:
+    """Counts and backlog status returned by ``ScheduleWorkerRepository.prune``."""
+
+    backfilled: int = 0
+    expired: int = 0
+    deleted: int = 0
+    has_more: bool = False
 
 
 class ScheduleWorkerConflict(RuntimeError):
@@ -979,7 +997,8 @@ class ScheduleWorkerRepository:
                 occurrence_id, payload_json = row[0], row[1]
                 try:
                     record = ScheduleOccurrenceV1.model_validate_json(payload_json)
-                except ValidationError:
+                    state, due_at, admitted_at, finished_at = occurrence_index_columns(record)
+                except (ValidationError, ValueError):
                     logger.warning(
                         "A legacy run receipt cannot be read during column backfill; "
                         "marking it unreadable so cleanup can proceed. "
@@ -993,7 +1012,6 @@ class ScheduleWorkerRepository:
                     )
                     updated += int(cursor.rowcount == 1)
                     continue
-                state, due_at, admitted_at, finished_at = occurrence_index_columns(record)
                 cursor = conn.execute(
                     f"UPDATE schedule_occurrences "
                     f"SET state={p},due_at={p},admitted_at={p},finished_at={p} "
@@ -1028,32 +1046,400 @@ class ScheduleWorkerRepository:
             conn.commit()
         return True
 
-    def prune(self, team_id: str, *, before: datetime) -> None:
-        """Retain replay identities while a schedule exists or task custody is live."""
+    def prune(
+        self,
+        team_id: str,
+        *,
+        before: datetime,
+        now: datetime | None = None,
+        batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+        max_batches: int = DEFAULT_PRUNE_MAX_BATCHES,
+    ) -> ScheduleOccurrencePruneResult:
+        """Backfill legacy rows, expire >7d stuck receipts, and batch-prune old finished receipts.
+
+        Deletes finished receipts older than ``before`` for both live and deleted
+        schedules in bounded write transactions while strictly preserving:
+        (i) any unfinished receipt, (ii) the receipt for a live schedule's current
+        ``next_fire_at`` (replay protection), and (iii) the newest closed and newest
+        ``state='finished'`` receipt of each live schedule (inspection and
+        interruption-streak reset).
+        """
+        if batch_size < 1 or max_batches < 1:
+            raise ValueError("batch_size and max_batches must be at least 1.")
+        before_utc = _as_utc(before)
+        before_iso = canonical_utc_iso(before_utc)
+        assert before_iso is not None
+        effective_now = self._resolve_now(now)
+        backfilled, backfill_has_more = self.backfill_occurrences(
+            batch_size=batch_size, max_batches=max_batches
+        )
+        expired, expire_has_more = self._expire_unfinished_occurrences(
+            team_id,
+            effective_now=effective_now,
+            batch_size=batch_size,
+            max_batches=max_batches,
+        )
+        deleted, delete_has_more = self._delete_old_finished_occurrences(
+            team_id,
+            before_iso=before_iso,
+            attempts_before_iso=before_utc.isoformat(),
+            batch_size=batch_size,
+            max_batches=max_batches,
+        )
+        self._prune_deleted_schedule_records(
+            team_id, attempts_before_iso=before_utc.isoformat()
+        )
+        has_more = backfill_has_more or expire_has_more or delete_has_more
+        logger.info(
+            "Pruned schedule occurrence receipts. event=schedule_occurrences_pruned "
+            "team_id=%s deleted=%d expired=%d backfilled=%d has_more=%s retention_cutoff=%s",
+            team_id,
+            deleted,
+            expired,
+            backfilled,
+            has_more,
+            before_iso,
+        )
+        return ScheduleOccurrencePruneResult(
+            backfilled=backfilled,
+            expired=expired,
+            deleted=deleted,
+            has_more=has_more,
+        )
+
+    def _resolve_now(self, now: datetime | None) -> datetime:
+        if now is not None:
+            return _as_utc(now)
+        with self._connect() as conn:
+            return _as_utc(database_now(conn))
+
+    def _expire_unfinished_occurrences(
+        self,
+        team_id: str,
+        *,
+        effective_now: datetime,
+        batch_size: int,
+        max_batches: int,
+    ) -> tuple[int, bool]:
+        expiry_cutoff = effective_now - DEFAULT_CONTEXT_LIFETIME
+        expiry_cutoff_iso = canonical_utc_iso(expiry_cutoff)
+        now_iso = canonical_utc_iso(effective_now)
+        assert expiry_cutoff_iso is not None and now_iso is not None
+        total = 0
+        for _ in range(max_batches):
+            fetched, updated = self._expire_unfinished_batch(
+                team_id,
+                effective_now=effective_now,
+                now_iso=now_iso,
+                expiry_cutoff=expiry_cutoff,
+                expiry_cutoff_iso=expiry_cutoff_iso,
+                batch_size=batch_size,
+            )
+            total += updated
+            if fetched < batch_size:
+                return total, False
+        p = self.dialect.bind
+        with self._connect() as conn:
+            remaining = conn.execute(
+                f"SELECT 1 FROM schedule_occurrences "
+                f"WHERE team_id={p} AND finished_at IS NULL AND admitted_at < {p} LIMIT 1",
+                (team_id, expiry_cutoff_iso),
+            ).fetchone()
+        return total, remaining is not None
+
+    def _expire_unfinished_batch(
+        self,
+        team_id: str,
+        *,
+        effective_now: datetime,
+        now_iso: str,
+        expiry_cutoff: datetime,
+        expiry_cutoff_iso: str,
+        batch_size: int,
+    ) -> tuple[int, int]:
+        p = self.dialect.bind
+        lock_suffix = " FOR UPDATE SKIP LOCKED" if self.dialect == POSTGRES else ""
+        updated = 0
+        with self._connect() as conn:
+            conn.begin_write()
+            rows = conn.execute(
+                f"SELECT occurrence_id, payload_json FROM schedule_occurrences "
+                f"WHERE team_id={p} AND finished_at IS NULL AND admitted_at < {p} "
+                f"ORDER BY admitted_at ASC LIMIT {p}{lock_suffix}",
+                (team_id, expiry_cutoff_iso, batch_size),
+            ).fetchall()
+            for row in rows:
+                updated += self._expire_one_occurrence(
+                    conn,
+                    occurrence_id=str(row[0]),
+                    payload_json=str(row[1]),
+                    effective_now=effective_now,
+                    now_iso=now_iso,
+                    expiry_cutoff=expiry_cutoff,
+                )
+            conn.commit()
+        return len(rows), updated
+
+    def _expire_one_occurrence(
+        self,
+        conn: Any,
+        *,
+        occurrence_id: str,
+        payload_json: str,
+        effective_now: datetime,
+        now_iso: str,
+        expiry_cutoff: datetime,
+    ) -> int:
+        p = self.dialect.bind
+        try:
+            record = ScheduleOccurrenceV1.model_validate_json(payload_json)
+            admitted = _as_utc(record.admitted_at_utc or record.created_at_utc)
+            if record.finished_at_utc is not None or admitted >= expiry_cutoff:
+                return 0
+            expired_record = record.model_copy(
+                update={
+                    "state": EXPIRED_OCCURRENCE_STATE,
+                    "finished_at_utc": effective_now,
+                    "outcome": EXPIRED_OCCURRENCE_STATE,
+                    "reason": EXPIRED_OCCURRENCE_REASON,
+                }
+            )
+            state, due_at, admitted_at, finished_at = occurrence_index_columns(
+                expired_record
+            )
+        except (ValidationError, ValueError):
+            logger.warning(
+                "A stuck run receipt cannot be read while expiring it; closing its "
+                "indexed columns as expired. event=schedule_receipt_unreadable "
+                "occurrence_id=%s",
+                occurrence_id,
+            )
+            cursor = conn.execute(
+                f"UPDATE schedule_occurrences SET state={p},finished_at={p} "
+                f"WHERE occurrence_id={p} AND finished_at IS NULL",
+                (EXPIRED_OCCURRENCE_STATE, now_iso, occurrence_id),
+            )
+            return int(cursor.rowcount == 1)
+        cursor = conn.execute(
+            f"UPDATE schedule_occurrences "
+            f"SET state={p},due_at={p},admitted_at={p},finished_at={p},payload_json={p} "
+            f"WHERE occurrence_id={p} AND finished_at IS NULL",
+            (
+                state,
+                due_at,
+                admitted_at,
+                finished_at,
+                expired_record.model_dump_json(),
+                occurrence_id,
+            ),
+        )
+        return int(cursor.rowcount == 1)
+
+    def _delete_old_finished_occurrences(
+        self,
+        team_id: str,
+        *,
+        before_iso: str,
+        attempts_before_iso: str,
+        batch_size: int,
+        max_batches: int,
+    ) -> tuple[int, bool]:
+        total_deleted = 0
+        cursor_pos: tuple[str, str] | None = None
+        for _ in range(max_batches):
+            fetched, deleted, cursor_pos = self._delete_finished_batch(
+                team_id,
+                before_iso=before_iso,
+                attempts_before_iso=attempts_before_iso,
+                batch_size=batch_size,
+                cursor_pos=cursor_pos,
+            )
+            total_deleted += deleted
+            if fetched < batch_size:
+                return total_deleted, False
+        assert cursor_pos is not None
+        p = self.dialect.bind
+        with self._connect() as conn:
+            remaining = conn.execute(
+                f"SELECT 1 FROM schedule_occurrences "
+                f"WHERE team_id={p} AND finished_at IS NOT NULL AND finished_at < {p} "
+                f"AND (finished_at, occurrence_id) > ({p}, {p}) LIMIT 1",
+                (team_id, before_iso, cursor_pos[0], cursor_pos[1]),
+            ).fetchone()
+        return total_deleted, remaining is not None
+
+    def _delete_finished_batch(
+        self,
+        team_id: str,
+        *,
+        before_iso: str,
+        attempts_before_iso: str,
+        batch_size: int,
+        cursor_pos: tuple[str, str] | None,
+    ) -> tuple[int, int, tuple[str, str] | None]:
+        p = self.dialect.bind
+        deleted = 0
+        with self._connect() as conn:
+            conn.begin_write()
+            if cursor_pos is None:
+                rows = conn.execute(
+                    f"SELECT occurrence_id, finished_at, schedule_id "
+                    f"FROM schedule_occurrences "
+                    f"WHERE team_id={p} AND finished_at IS NOT NULL AND finished_at < {p} "
+                    f"ORDER BY finished_at ASC, occurrence_id ASC LIMIT {p}",
+                    (team_id, before_iso, batch_size),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT occurrence_id, finished_at, schedule_id "
+                    f"FROM schedule_occurrences "
+                    f"WHERE team_id={p} AND finished_at IS NOT NULL AND finished_at < {p} "
+                    f"AND (finished_at, occurrence_id) > ({p}, {p}) "
+                    f"ORDER BY finished_at ASC, occurrence_id ASC LIMIT {p}",
+                    (team_id, before_iso, cursor_pos[0], cursor_pos[1], batch_size),
+                ).fetchall()
+            if not rows:
+                conn.commit()
+                return 0, 0, cursor_pos
+            next_cursor = (str(rows[-1][1]), str(rows[-1][0]))
+            protected = self._protected_occurrence_ids(
+                conn, team_id=team_id, batch_rows=rows
+            )
+            deletable = [str(row[0]) for row in rows if str(row[0]) not in protected]
+            for start in range(0, len(deletable), _SQL_IN_CHUNK_SIZE):
+                chunk = deletable[start : start + _SQL_IN_CHUNK_SIZE]
+                placeholders = ",".join([p] * len(chunk))
+                conn.execute(
+                    f"DELETE FROM schedule_worker_attempts "
+                    f"WHERE team_id={p} AND next_attempt_at < {p} "
+                    f"AND occurrence_id IN ({placeholders})",
+                    (team_id, attempts_before_iso, *chunk),
+                )
+                cursor = conn.execute(
+                    f"DELETE FROM schedule_occurrences "
+                    f"WHERE occurrence_id IN ({placeholders}) AND finished_at IS NOT NULL",
+                    tuple(chunk),
+                )
+                deleted += int(cursor.rowcount)
+            conn.commit()
+        return len(rows), deleted, next_cursor
+
+    def _protected_occurrence_ids(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        batch_rows: list[Any],
+    ) -> set[str]:
+        """IDs in ``batch_rows`` that Keep-Rules (ii) and (iii) require keeping."""
+        p = self.dialect.bind
+        schedule_ids = sorted({str(row[2]) for row in batch_rows})
+        live_schedules: list[tuple[str, str | None]] = []
+        for start in range(0, len(schedule_ids), _SQL_IN_CHUNK_SIZE):
+            chunk = schedule_ids[start : start + _SQL_IN_CHUNK_SIZE]
+            placeholders = ",".join([p] * len(chunk))
+            live_rows = conn.execute(
+                f"SELECT schedule_id, next_fire_at FROM scheduled_messages "
+                f"WHERE schedule_id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            live_schedules.extend((str(r[0]), r[1]) for r in live_rows)
+        protected: set[str] = set()
+        for schedule_id, next_fire_at in live_schedules:
+            self._protect_live_schedule(
+                conn,
+                team_id=team_id,
+                schedule_id=schedule_id,
+                next_fire_at=next_fire_at,
+                batch_rows=batch_rows,
+                protected=protected,
+            )
+        return protected
+
+    def _protect_live_schedule(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        schedule_id: str,
+        next_fire_at: str | None,
+        batch_rows: list[Any],
+        protected: set[str],
+    ) -> None:
+        p = self.dialect.bind
+        # Keep-Rule (ii): protect the replay receipt for the schedule's current next_fire_at.
+        if next_fire_at:
+            try:
+                protected.add(occurrence_identity(schedule_id, next_fire_at))
+                due_iso = canonical_utc_iso(next_fire_at)
+            except ValueError:
+                logger.warning(
+                    "Live schedule has an invalid next_fire_at timestamp; keeping all "
+                    "candidate receipts for that schedule in this prune batch. "
+                    "event=schedule_occurrence_prune_invalid_next_fire_at "
+                    "team_id=%s schedule_id=%s next_fire_at=%r",
+                    team_id,
+                    schedule_id,
+                    next_fire_at,
+                )
+                protected.update(
+                    str(row[0]) for row in batch_rows if str(row[2]) == schedule_id
+                )
+                return
+            for match in conn.execute(
+                f"SELECT occurrence_id FROM schedule_occurrences "
+                f"WHERE team_id={p} AND schedule_id={p} AND due_at={p}",
+                (team_id, schedule_id, due_iso),
+            ).fetchall():
+                protected.add(str(match[0]))
+        # Keep-Rule (iii): protect both the newest closed receipt (for inspection)
+        # and the newest state='finished' receipt (for interruption-streak reset).
+        newest_closed = conn.execute(
+            f"SELECT occurrence_id FROM schedule_occurrences "
+            f"WHERE team_id={p} AND schedule_id={p} "
+            f"AND admitted_at IS NOT NULL AND finished_at IS NOT NULL "
+            f"ORDER BY admitted_at DESC LIMIT 1",
+            (team_id, schedule_id),
+        ).fetchone()
+        if newest_closed is not None:
+            protected.add(str(newest_closed[0]))
+        newest_finished = conn.execute(
+            f"SELECT occurrence_id FROM schedule_occurrences "
+            f"WHERE team_id={p} AND schedule_id={p} "
+            f"AND due_at IS NOT NULL AND state='finished' AND finished_at IS NOT NULL "
+            f"ORDER BY due_at DESC LIMIT 1",
+            (team_id, schedule_id),
+        ).fetchone()
+        if newest_finished is not None:
+            protected.add(str(newest_finished[0]))
+
+    def _prune_deleted_schedule_records(
+        self, team_id: str, *, attempts_before_iso: str
+    ) -> None:
+        """Keep existing deleted-schedule cleanup without scanning schedule_occurrences."""
         p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
             conn.execute(
-                f"DELETE FROM schedule_worker_attempts WHERE team_id={p} AND next_attempt_at < {p} AND occurrence_id IN (SELECT occurrence_id FROM schedule_occurrences WHERE team_id={p})",
-                (team_id, before.isoformat(), team_id),
+                f"DELETE FROM schedule_worker_attempts "
+                f"WHERE team_id={p} AND next_attempt_at < {p} "
+                f"AND ("
+                f"  NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.schedule_id = schedule_worker_attempts.schedule_id) "
+                f"  OR EXISTS (SELECT 1 FROM schedule_occurrences o WHERE o.occurrence_id = schedule_worker_attempts.occurrence_id AND o.team_id={p})"
+                f")",
+                (team_id, attempts_before_iso, team_id),
             )
-            rows = conn.execute(
-                f"SELECT payload_json FROM schedule_occurrences WHERE team_id={p} AND schedule_id NOT IN (SELECT schedule_id FROM scheduled_messages)",
-                (team_id,),
-            ).fetchall()
-            for row in rows:
-                occurrence = ScheduleOccurrenceV1.model_validate_json(row[0])
-                if occurrence.finished_at_utc and occurrence.finished_at_utc < before:
-                    conn.execute(
-                        f"DELETE FROM schedule_occurrences WHERE occurrence_id={p}",
-                        (occurrence.occurrence_id,),
-                    )
             conn.execute(
-                f"DELETE FROM schedule_worker_bindings WHERE team_id={p} AND schedule_id NOT IN (SELECT schedule_id FROM scheduled_messages) AND schedule_id NOT IN (SELECT schedule_id FROM schedule_occurrences)",
+                f"DELETE FROM schedule_worker_bindings "
+                f"WHERE team_id={p} "
+                f"AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.schedule_id = schedule_worker_bindings.schedule_id) "
+                f"AND NOT EXISTS (SELECT 1 FROM schedule_occurrences o WHERE o.schedule_id = schedule_worker_bindings.schedule_id)",
                 (team_id,),
             )
             conn.execute(
-                f"DELETE FROM schedule_worker_definition_records WHERE team_id={p} AND schedule_id NOT IN (SELECT schedule_id FROM schedule_worker_bindings)",
+                f"DELETE FROM schedule_worker_definition_records "
+                f"WHERE team_id={p} "
+                f"AND NOT EXISTS (SELECT 1 FROM schedule_worker_bindings b WHERE b.schedule_id = schedule_worker_definition_records.schedule_id)",
                 (team_id,),
             )
             conn.commit()
@@ -1070,9 +1456,13 @@ def _require_record_for(
         raise ScheduleWorkerConflict("definition_record_does_not_match_policy")
 
 
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
 def _occurrence_time(value: str) -> datetime:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    return _as_utc(parsed)
 
 
 def _is_later_own_run(payload_json: str, cutoff: datetime) -> bool:

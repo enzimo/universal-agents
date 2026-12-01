@@ -87,7 +87,18 @@ class ScheduleWorkersConfig(BaseModel):
         le=604800,
         description="A schedule's last run (a one-time reminder, or the last of a counted series) this late is turned off and its owner told it was missed, so it never arrives late.",
     )
-    retention_days: int = Field(default=_DEFAULTS["retention_days"], ge=1, le=365)
+    retention_days: int = Field(
+        default=_DEFAULTS["retention_days"],
+        ge=1,
+        le=365,
+        description=(
+            "Days finished schedule run receipts (for both live and deleted schedules) "
+            "and terminal worker launch records are kept before hourly pruning removes "
+            "them. Unfinished receipts, each live schedule's current next_fire_at replay "
+            "receipt, and each live schedule's newest finished receipt are always kept; "
+            "unfinished receipts older than 7 days are closed as expired."
+        ),
+    )
     defaults: ScheduleWorkerRulesV1 = Field(default_factory=ScheduleWorkerRulesV1)
 
     @model_validator(mode="after")
