@@ -743,3 +743,51 @@ def test_prune_expired_skill_staging_removes_expired_and_orphans_preserves_activ
     assert link_q.is_symlink() and link_plan.exists()
     assert outside_file.read_text(encoding="utf-8") == "untouched"
     assert "event=skill_staging_pruned" in caplog.text
+
+
+def test_prune_expired_skill_staging_skips_dependent_passes_when_reference_dir_is_symlinked(
+    tmp_path: Path,
+) -> None:
+    import os
+    from datetime import datetime, timedelta, timezone
+
+    from custom_agents.skill_installation import prune_expired_skill_staging
+
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    old_ts = (now - timedelta(days=10)).timestamp()
+    root = tmp_path / "runtime" / "skill-installation"
+    for name in ("plans", "quarantine", "reports", "uninstallation-plans"):
+        (root / name).mkdir(parents=True)
+
+    # Replace receipts/ with a symlink so opening it fails with ELOOP; dependent passes must
+    # not treat applied plans or reports as unreferenced and delete them.
+    real_receipts = tmp_path / "external_receipts"
+    real_receipts.mkdir()
+    (root / "receipts").symlink_to(real_receipts)
+
+    applied_id = "skill_install_999999999999"
+    applied_plan = root / "plans" / f"{applied_id}.json"
+    applied_plan.write_text(
+        json.dumps({"change_id": applied_id, "expires_at_utc": (now - timedelta(days=20)).isoformat()}),
+        encoding="utf-8",
+    )
+    applied_report = root / "reports" / f"{applied_id}.json"
+    applied_report.write_text("{}", encoding="utf-8")
+    os.utime(applied_report, (old_ts, old_ts))
+
+    # Also symlink uninstallation-receipts/ and verify old uninstall plans are preserved.
+    (root / "uninstallation-receipts").symlink_to(real_receipts)
+    uninst_id = "skill_uninstall_999999999999"
+    uninst_plan = root / "uninstallation-plans" / f"{uninst_id}.json"
+    uninst_plan.write_text(
+        json.dumps({"change_id": uninst_id, "expires_at_utc": (now - timedelta(days=20)).isoformat()}),
+        encoding="utf-8",
+    )
+
+    result = prune_expired_skill_staging(root, now=now.timestamp())
+    assert result.plans_removed == 0
+    assert result.files_removed == 0
+    assert result.skipped >= 2
+    assert applied_plan.exists()
+    assert applied_report.exists()
+    assert uninst_plan.exists()

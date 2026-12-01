@@ -1371,14 +1371,21 @@ def _open_skill_staging_root(
 
 def _open_staging_subdir(
     root_fd: int, name: str, shown: Path, result: SkillStagingPruneResult
-) -> int | None:
+) -> tuple[int | None, bool]:
+    """Open ``name`` below ``root_fd`` without following links; returns ``(fd, ok)``.
+
+    A genuinely absent directory (``FileNotFoundError``) returns ``(None, True)``; a symlink,
+    permission error, or non-directory returns ``(None, False)`` so callers never mistake an
+    unreadable reference directory (``receipts/``, ``plans/``) for an empty one.
+    """
+
     try:
-        return os.open(name, FOLDER_FLAGS, dir_fd=root_fd)
+        return os.open(name, FOLDER_FLAGS, dir_fd=root_fd), True
     except FileNotFoundError:
-        return None
+        return None, True
     except OSError as exc:
         note_open_failure(result, shown, exc)
-        return None
+        return None, False
 
 
 def _entry_exists_no_follow(dir_fd: int | None, name: str) -> bool:
@@ -1674,13 +1681,21 @@ def prune_expired_skill_staging(
         "uninstallation-receipts",
     )
     subdirs: dict[str, int | None] = {}
+    failed_subdirs: set[str] = set()
     try:
         for name in subdir_names:
-            subdirs[name] = _open_staging_subdir(root_fd, name, root / name, result)
-        _prune_expired_install_plans(subdirs, root, cutoff_dt, result)
-        _prune_orphan_quarantine(subdirs, root, cutoff, result)
-        _prune_orphan_reports(subdirs, root, cutoff, result)
-        _prune_expired_uninstall_plans(subdirs, root, cutoff_dt, result)
+            fd, ok = _open_staging_subdir(root_fd, name, root / name, result)
+            subdirs[name] = fd
+            if not ok:
+                failed_subdirs.add(name)
+        if "receipts" not in failed_subdirs:
+            _prune_expired_install_plans(subdirs, root, cutoff_dt, result)
+        if "plans" not in failed_subdirs:
+            _prune_orphan_quarantine(subdirs, root, cutoff, result)
+        if "plans" not in failed_subdirs and "receipts" not in failed_subdirs:
+            _prune_orphan_reports(subdirs, root, cutoff, result)
+        if "uninstallation-receipts" not in failed_subdirs:
+            _prune_expired_uninstall_plans(subdirs, root, cutoff_dt, result)
     finally:
         for fd in subdirs.values():
             if fd is not None:

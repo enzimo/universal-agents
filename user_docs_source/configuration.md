@@ -333,6 +333,15 @@ pages agents publish for a person are written into `sites/` of that folder
 ([Generated Sites](generated-sites.md)). Old files in every `scratch/` folder
 are deleted automatically ([Scratch retention](#scratch-retention)), and so
 are old saved tool outputs ([Saved tool output retention](#saved-tool-output-retention)).
+The gateway also sweeps crashed temporary copies in `state/attachment_copies/`
+older than 1 day at startup and every six hours, and manager maintenance
+automatically removes old `state/diagnostics/context_dumps/` (14 days by
+default, even when context dumping is turned off), expired never-applied
+`runtime/skill-installation/` staging artifacts (7 days), and finished
+`runtime/team-import/review/` folders (30 days after the import receipt).
+Hosted MCP server logs under `runtime/mcp-hosting/state/logs/` rotate at 10 MiB
+(keeping 3 backups), and optional `state/diagnostics/context_lifecycle.jsonl`
+logs rotate at 50 MiB (keeping 3 backups).
 
 ### Scratch retention
 
