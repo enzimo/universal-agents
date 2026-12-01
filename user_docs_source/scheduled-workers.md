@@ -861,7 +861,12 @@ Both `config.yaml` and `instance_config.yaml` use `agent.schedule_workers` for
 lead-managed eligibility and timing defaults, plus the operator-owned
 `default_startup_policy_enabled` switch (true by default), kill switch, explicit
 denies, capacity/rate limits, timing ceilings,
-review interval, and evidence retention. Type overrides live under
+review interval, and evidence retention (`agent.schedule_workers.retention_days`,
+14 days by default: hourly batched pruning removes finished run receipts for
+both live and deleted schedules and ended launch records older than this while
+keeping unfinished runs, each live schedule's current `next_fire_at` replay
+receipt, and each live schedule's newest finished receipt, and closes stuck
+unfinished receipts older than 7 days as `expired`). Type overrides live under
 `agent_types.<Type>.agent.schedule_worker_rules`. The lead cannot change the
 operator controls. These settings are read from the saved
 `<instance_root>/instance_config.yaml` on every check, so a saved change applies
