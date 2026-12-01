@@ -287,6 +287,7 @@ def run_batched_sql_delete(
     order_clause = order_by_sql or f"{rule.timestamp_column} ASC, {', '.join(f'{c} ASC' for c in pk_cols)}"
     related_totals: dict[str, int] = {}
 
+    oldest_kept: str | None = None
     if ctx.dry_run:
         with connect_for_retention(settings) as conn:
             if not table_exists(conn, dialect, table):
@@ -355,7 +356,6 @@ def run_batched_sql_delete(
         if len(rows) < ctx.batch_size:
             break
 
-    oldest_kept: str | None = None
     with connect_for_retention(settings) as conn:
         if table_exists(conn, dialect, table):
             oldest_kept = _query_oldest_kept(
@@ -468,14 +468,37 @@ def ensure_row_retention_run_record(
     record = read_row_retention_run_record(path)
     moment = (now or datetime.now(timezone.utc)).isoformat()
     changed = not record
-    existing_groups = dict(record.get("group_active_since") or {}) if isinstance(record.get("group_active_since"), dict) else {}
+    existing_groups = (
+        dict(record.get("group_active_since") or {})
+        if isinstance(record.get("group_active_since"), dict)
+        else {}
+    )
+    existing_deletes = (
+        dict(record.get("group_deletes_from") or {})
+        if isinstance(record.get("group_deletes_from"), dict)
+        else {}
+    )
+    disabled_cleared = False
     if owner is RetentionProcess.MANAGER and group_days is not None:
         for group_name, days in group_days.items():
-            if int(days) <= 0 and group_name in existing_groups:
-                existing_groups.pop(group_name, None)
-                changed = True
+            if int(days) <= 0:
+                if group_name in existing_groups:
+                    existing_groups.pop(group_name, None)
+                    changed = True
+                    disabled_cleared = True
+                if group_name in existing_deletes:
+                    existing_deletes.pop(group_name, None)
+                    changed = True
+                    disabled_cleared = True
     if not changed:
         return record
+    remaining_deletes = [t for v in existing_deletes.values() if (t := _time_of(v)) is not None]
+    dry_run_flag = bool(remaining_deletes) if disabled_cleared else bool(record.get("dry_run", False))
+    deletes_from_val = (
+        _iso(min(remaining_deletes))
+        if remaining_deletes
+        else (None if disabled_cleared else record.get("deletes_from"))
+    )
     updated: dict[str, Any] = {
         "record_version": RUN_RECORD_VERSION,
         "owner": owner.value,
@@ -483,10 +506,10 @@ def ensure_row_retention_run_record(
         "last_run_at": record.get("last_run_at"),
         "last_success_at": record.get("last_success_at"),
         "active_since": record.get("active_since"),
-        "dry_run": bool(record.get("dry_run", False)),
-        "deletes_from": record.get("deletes_from"),
+        "dry_run": dry_run_flag,
+        "deletes_from": deletes_from_val,
         "group_active_since": existing_groups,
-        "group_deletes_from": dict(record.get("group_deletes_from") or {}),
+        "group_deletes_from": existing_deletes,
         "group_days": dict(group_days) if group_days is not None else dict(record.get("group_days") or {}),
         "rules": dict(record.get("rules") or {}),
     }
@@ -887,12 +910,12 @@ def _resolve_grace_state(
     manager_record = read_row_retention_run_record(grace_state_path) if grace_state_path is not None else {}
     groups_used = sorted({rule.setting_group.value for rule in rules})
     for group in groups_used:
-        in_grace, recorded, deletes_from = grace_window_for_group(manager_record, group, now=moment)
+        in_grace, mgr_recorded, mgr_deletes_from = grace_window_for_group(manager_record, group, now=moment)
         group_in_grace[group] = in_grace
-        if recorded is not None:
-            group_active_since[group] = recorded
-        if in_grace and deletes_from is not None:
-            group_deletes_from[group] = deletes_from
+        if mgr_recorded is not None:
+            group_active_since[group] = mgr_recorded
+        if in_grace and mgr_deletes_from is not None:
+            group_deletes_from[group] = mgr_deletes_from
     top_active = min(group_active_since.values()) if group_active_since else None
     top_deletes = min(group_deletes_from.values()) if group_deletes_from else None
     return group_active_since, group_deletes_from, group_in_grace, newly_activated, top_active, top_deletes

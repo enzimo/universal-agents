@@ -97,6 +97,11 @@ class GatewayFileRetention:
         upload_days: object,
         scratch_days: object,
         output_days: object,
+        quiet_scheduled_runs_days: object = KEEP_SAVED_DAYS,
+        audit_history_days: object = KEEP_SAVED_DAYS,
+        activity_events_days: object = KEEP_SAVED_DAYS,
+        schedule_receipts_days: object = KEEP_SAVED_DAYS,
+        execution_records_days: object = KEEP_SAVED_DAYS,
         person_step_gb: object = KEEP_SAVED_WARNING,
         nearing_limit_percent: object = KEEP_SAVED_WARNING,
         nearly_full_percent: object = KEEP_SAVED_WARNING,
@@ -112,8 +117,36 @@ class GatewayFileRetention:
                 retention=FileRetention(
                     upload_days=checked_days(upload_days, what="chat uploads"),
                     scratch_days=checked_days(scratch_days, what="scratch files"),
-                    output_days=config.tool_policy.output_retention_days if output_days is KEEP_SAVED_DAYS
-                    else checked_days(output_days, what="saved tool outputs"),
+                    output_days=(
+                        config.tool_policy.output_retention_days
+                        if output_days is KEEP_SAVED_DAYS
+                        else checked_days(output_days, what="saved tool outputs")
+                    ),
+                    quiet_scheduled_runs_days=(
+                        config.retention.quiet_scheduled_runs_days
+                        if quiet_scheduled_runs_days is KEEP_SAVED_DAYS
+                        else checked_days(quiet_scheduled_runs_days, what="quiet scheduled runs")
+                    ),
+                    audit_history_days=(
+                        config.retention.audit_history_days
+                        if audit_history_days is KEEP_SAVED_DAYS
+                        else checked_days(audit_history_days, what="audit and access history")
+                    ),
+                    activity_events_days=(
+                        config.retention.activity_events_days
+                        if activity_events_days is KEEP_SAVED_DAYS
+                        else checked_days(activity_events_days, what="activity events")
+                    ),
+                    schedule_receipts_days=(
+                        config.agent.schedule_workers.retention_days
+                        if schedule_receipts_days is KEEP_SAVED_DAYS
+                        else checked_days(schedule_receipts_days, what="schedule receipts")
+                    ),
+                    execution_records_days=(
+                        config.retention.execution_records_days
+                        if execution_records_days is KEEP_SAVED_DAYS
+                        else checked_days(execution_records_days, what="execution records and artifacts")
+                    ),
                 ),
                 warnings=checked_warnings(
                     person_step_gb=saved_warnings.person_step_gb if person_step_gb is KEEP_SAVED_WARNING else person_step_gb,
@@ -130,6 +163,11 @@ class GatewayFileRetention:
         config.interactive_apps.internal_website.attachments.retention_days = wanted.retention.upload_days
         config.tool_policy.scratch_retention_days = wanted.retention.scratch_days
         config.tool_policy.output_retention_days = wanted.retention.output_days
+        config.retention.quiet_scheduled_runs_days = wanted.retention.quiet_scheduled_runs_days
+        config.retention.audit_history_days = wanted.retention.audit_history_days
+        config.retention.activity_events_days = wanted.retention.activity_events_days
+        config.agent.schedule_workers.retention_days = wanted.retention.schedule_receipts_days
+        config.retention.execution_records_days = wanted.retention.execution_records_days
         # Through the settings model, so the saved file holds only what it accepts.
         config.gateway.storage_warnings = StorageWarningSettings.model_validate(
             {
@@ -150,8 +188,10 @@ class GatewayFileRetention:
         self._storage_capacity.nearly_full_percent = wanted.warnings.nearly_full_percent
         logger.info(
             "File retention and storage warnings were changed. event=file_retention_changed person_id=%s "
-            "upload_days=%s->%s scratch_days=%s->%s output_days=%s->%s person_step_gb=%s->%s nearing_limit_percent=%s->%s "
-            "nearly_full_percent=%s->%s backup=%s",
+            "upload_days=%s->%s scratch_days=%s->%s output_days=%s->%s "
+            "quiet_scheduled_runs_days=%s->%s audit_history_days=%s->%s activity_events_days=%s->%s "
+            "schedule_receipts_days=%s->%s execution_records_days=%s->%s "
+            "person_step_gb=%s->%s nearing_limit_percent=%s->%s nearly_full_percent=%s->%s backup=%s",
             person_id,
             before[0].upload_days,
             wanted.retention.upload_days,
@@ -159,6 +199,16 @@ class GatewayFileRetention:
             wanted.retention.scratch_days,
             before[0].output_days,
             wanted.retention.output_days,
+            before[0].quiet_scheduled_runs_days,
+            wanted.retention.quiet_scheduled_runs_days,
+            before[0].audit_history_days,
+            wanted.retention.audit_history_days,
+            before[0].activity_events_days,
+            wanted.retention.activity_events_days,
+            before[0].schedule_receipts_days,
+            wanted.retention.schedule_receipts_days,
+            before[0].execution_records_days,
+            wanted.retention.execution_records_days,
             before[1].person_step_gb,
             wanted.warnings.person_step_gb,
             before[1].nearing_limit_percent,
@@ -175,6 +225,11 @@ def _retention(config: GatewayInstanceConfig) -> FileRetention:
         upload_days=config.interactive_apps.internal_website.attachments.retention_days,
         scratch_days=config.tool_policy.scratch_retention_days,
         output_days=config.tool_policy.output_retention_days,
+        quiet_scheduled_runs_days=config.retention.quiet_scheduled_runs_days,
+        audit_history_days=config.retention.audit_history_days,
+        activity_events_days=config.retention.activity_events_days,
+        schedule_receipts_days=config.agent.schedule_workers.retention_days,
+        execution_records_days=config.retention.execution_records_days,
     )
 
 

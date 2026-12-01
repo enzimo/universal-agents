@@ -12,6 +12,7 @@ from runtime_settings.code_sandbox_contract import (
 )
 from default_values import (
     EXECUTION_CONTROL_DEFAULTS,
+    RETENTION_DEFAULTS,
     TOOL_POLICY_DEFAULTS,
     TRANSPORT_DEFAULTS,
     WEB_SERVICES_DEFAULTS,
@@ -133,6 +134,15 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
             "output_retention_days": TOOL_POLICY_DEFAULTS.output_retention_days.value,
         },
         _mapping_or_empty(config.get("tool_policy")),
+    )
+    config["retention"] = deep_merge_dicts(
+        {
+            "quiet_scheduled_runs_days": RETENTION_DEFAULTS.quiet_scheduled_runs_days.value,
+            "audit_history_days": RETENTION_DEFAULTS.audit_history_days.value,
+            "activity_events_days": RETENTION_DEFAULTS.activity_events_days.value,
+            "execution_records_days": RETENTION_DEFAULTS.execution_records_days.value,
+        },
+        _mapping_or_empty(config.get("retention")),
     )
     config["authorization"] = deep_merge_dicts(
         DEFAULT_AUTHORIZATION_CONFIG,

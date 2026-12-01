@@ -420,5 +420,65 @@ async def test_status_page_reports_per_process_staleness_disabled_collector_skip
     assert "15 database rows" in grace_findings[0].summary
 
 
+def test_ensure_row_retention_run_record_clears_stale_grace_when_group_disabled_mid_grace(tmp_path):
+    """C11: setting a group back to 0 during an active grace window clears stale countdown fields."""
+    db_path = tmp_path / "c11.db"
+    settings = _make_sample_db(db_path, rows=8, days_old=120)
+    rule = _sample_rule()
+    record_path = tmp_path / "state" / "retention_run_manager.json"
+    t0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    all_disabled = {
+        RetentionSettingGroup.QUIET_SCHEDULED_RUNS.value: 0,
+        RetentionSettingGroup.AUDIT_AND_ACCESS.value: 0,
+        RetentionSettingGroup.ACTIVITY_EVENTS.value: 0,
+        RetentionSettingGroup.EXECUTION_RECORDS.value: 0,
+    }
+
+    # Initial pass at t0 with configurable groups disabled (internal_bookkeeping anchors at t0).
+    run_retention_pass(
+        owner=RetentionProcess.MANAGER,
+        rules=(rule,),
+        handlers={rule.rule_id: _sample_handler(settings)},
+        group_days=all_disabled,
+        record_path=record_path,
+        notify_grace=lambda _res: None,
+        now=t0,
+    )
+
+    # Day 4: internal_bookkeeping is past grace; operator turns audit_and_access on, starting a 3-day grace.
+    t4 = t0 + timedelta(days=4)
+    reactivated = run_retention_pass(
+        owner=RetentionProcess.MANAGER,
+        rules=(rule,),
+        handlers={rule.rule_id: _sample_handler(settings)},
+        group_days={**all_disabled, RetentionSettingGroup.AUDIT_AND_ACCESS.value: 90},
+        record_path=record_path,
+        notify_grace=lambda _res: None,
+        now=t4,
+    )
+    assert reactivated.dry_run is True
+    after_reactivate = read_row_retention_run_record(record_path)
+    assert after_reactivate["dry_run"] is True
+    assert list(after_reactivate["group_deletes_from"]) == [RetentionSettingGroup.AUDIT_AND_ACCESS.value]
+
+    # Operator sets audit_and_access back to 0 mid-grace and restarts before the next pass.
+    updated = ensure_row_retention_run_record(
+        record_path,
+        owner=RetentionProcess.MANAGER,
+        group_days=all_disabled,
+        now=t4 + timedelta(hours=2),
+    )
+    assert RetentionSettingGroup.AUDIT_AND_ACCESS.value not in updated["group_active_since"]
+    assert updated["group_deletes_from"] == {}
+    assert updated["deletes_from"] is None
+    assert updated["dry_run"] is False
+    # Status page must not display a stale grace-period note.
+    findings = row_retention_findings_from_records(
+        {"manager": updated},
+        now=(t4 + timedelta(hours=3)).timestamp(),
+    )
+    assert findings == []
+
+
 async def _async_return(value):
     return value

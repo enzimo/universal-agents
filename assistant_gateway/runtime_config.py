@@ -163,6 +163,7 @@ def build_runtime_config_from_instance_config(
             "ingest_token_env_var": instance_config.activity_collector.ingest_token_env_var,
         },
         "tool_policy": instance_config.tool_policy.model_dump(mode="json"),
+        "retention": instance_config.retention.model_dump(mode="json"),
         "authorization": instance_config.authorization.model_dump(mode="json"),
         "access_workflows": instance_config.access_workflows.model_dump(mode="json"),
         "execution_control": instance_config.execution_control.model_dump(mode="json"),
@@ -196,6 +197,8 @@ def build_collector_runtime_settings(config: GatewayInstanceConfig):
         activity_collector=config.activity_collector,
         storage=config.activity_collector_storage_settings,
         team_id=config.manager.team_id,
+        state_dir=config.layout.state_dir,
+        activity_events_days=config.retention.activity_events_days,
     )
 
 

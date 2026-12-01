@@ -875,3 +875,54 @@ def test_version_20_export_upgrades_with_14_day_schedule_receipt_retention_and_v
     assert not plan2.by_outcome(RecordOutcome.REFUSED)
     imported_v21 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
     assert imported_v21.agent.schedule_workers.retention_days == 30
+
+
+def test_version_21_export_upgrades_with_row_retention_defaults_and_v22_carries_choices(
+    tmp_path: Path,
+) -> None:
+    """Settings v22 adds top-level retention.* settings; v21 exports upgrade cleanly to defaults."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    class ExportedAsV21(SettingsSection):
+        schema_version = 21
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("heartbeat", "enabled"), value=False)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path, _config = _old_instance(tmp_path / "src-v21")
+    target = tmp_path / "from-v21"
+    plan = _import(_export(tmp_path / "src-v21", path, ExportedAsV21()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported_v21 = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported_v21.retention.quiet_scheduled_runs_days == 14
+    assert imported_v21.retention.audit_history_days == 90
+    assert imported_v21.retention.activity_events_days == 45
+    assert imported_v21.retention.execution_records_days == 60
+
+    def set_row_retention(config: Any) -> None:
+        config.retention.quiet_scheduled_runs_days = 0
+        config.retention.audit_history_days = 180
+        config.retention.activity_events_days = 30
+        config.retention.execution_records_days = 120
+        config.agent.schedule_workers.retention_days = 0
+
+    path2, _config2 = _old_instance(tmp_path / "src-v22", set_row_retention)
+    out2 = _export(tmp_path / "src-v22", path2)
+    assert {record.dotted: record.value for record in _records(out2)} == {
+        "retention.quiet_scheduled_runs_days": 0,
+        "retention.audit_history_days": 180,
+        "retention.activity_events_days": 30,
+        "retention.execution_records_days": 120,
+        "agent.schedule_workers.retention_days": 0,
+    }
+    target2 = tmp_path / "to-v22"
+    plan2 = _import(out2, target2, dry_run=False)
+    assert not plan2.by_outcome(RecordOutcome.REFUSED)
+    imported_v22 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
+    assert imported_v22.retention.quiet_scheduled_runs_days == 0
+    assert imported_v22.retention.audit_history_days == 180
+    assert imported_v22.retention.activity_events_days == 30
+    assert imported_v22.retention.execution_records_days == 120
+    assert imported_v22.agent.schedule_workers.retention_days == 0

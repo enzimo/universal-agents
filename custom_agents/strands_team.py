@@ -755,6 +755,7 @@ def create_strands_agent(config: dict):
                 TOOL_POLICY_DEFAULTS.output_retention_days.value,
             )
         ),
+        "row_retention": dict(config.get("row_retention") or {}),
         "mcp_config": dict(config.get("mcp_config", config.get("mcp", {})) or {}),
         CONFIGURED_CONNECTION_IDS: list(config.get(CONFIGURED_CONNECTION_IDS) or []),
         "llm_override_path": llm_override_path,

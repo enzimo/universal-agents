@@ -210,6 +210,7 @@ class _RecordingConnection:
 def test_retention_days_default_is_14() -> None:
     assert AGENT_DEFAULTS.schedule_workers.value["retention_days"] == 14
     assert ScheduleWorkersConfig().retention_days == 14
+    assert ScheduleWorkersConfig(retention_days=0).retention_days == 0
 
 
 def test_legacy_pre_upgrade_rows_are_readable_backfilled_and_pruned(
