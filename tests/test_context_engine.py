@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from pathlib import Path
 
 import pytest
 
@@ -1020,3 +1022,68 @@ def test_default_context_engine_runs_plugin_lifecycle_hooks():
     assert ("after_turn", "completed") in plugin.events
     assert ("post_invocation", "ok") in plugin.events
     assert {"warning": "plugin_seen"} in assembly.warnings
+
+
+def test_context_lifecycle_recorder_rotates_and_refuses_symlinks(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from custom_agents.context_engine.plugins import (
+        ContextLifecycleRecorderPlugin,
+        DEFAULT_LIFECYCLE_LOG_BACKUP_COUNT,
+        DEFAULT_LIFECYCLE_LOG_MAX_BYTES,
+    )
+
+    assert DEFAULT_LIFECYCLE_LOG_MAX_BYTES == 50 * 1024 * 1024
+    assert DEFAULT_LIFECYCLE_LOG_BACKUP_COUNT == 3
+
+    diag_dir = tmp_path / "state" / "diagnostics"
+    plugin = ContextLifecycleRecorderPlugin(
+        output_path="context_lifecycle.jsonl",
+        diagnostics_dir=diag_dir,
+        max_bytes=220,
+        backup_count=3,
+    )
+    for index in range(15):
+        plugin._append("assemble", {"task_id": f"task_{index:02d}", "warning_count": index})
+
+    active = diag_dir / "context_lifecycle.jsonl"
+    backups = [diag_dir / f"context_lifecycle.jsonl.{i}" for i in range(1, 4)]
+    assert active.is_file()
+    assert all(path.is_file() for path in backups)
+    assert not (diag_dir / "context_lifecycle.jsonl.4").exists()
+    for path in [active, *backups]:
+        assert path.stat().st_size <= 220
+        assert path.stat().st_mode & 0o077 == 0
+    assert "task_14" in active.read_text(encoding="utf-8")
+
+    # Symlink at context_lifecycle.jsonl is refused without modifying its target.
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep-me", encoding="utf-8")
+    symlink_diag = tmp_path / "case_file" / "diagnostics"
+    symlink_diag.mkdir(parents=True)
+    (symlink_diag / "context_lifecycle.jsonl").symlink_to(outside)
+    symlink_plugin = ContextLifecycleRecorderPlugin(
+        output_path="context_lifecycle.jsonl",
+        diagnostics_dir=symlink_diag,
+        max_bytes=220,
+        backup_count=3,
+    )
+    with caplog.at_level(logging.WARNING):
+        symlink_plugin._append("ingest", {"task_id": "task_blocked"})
+    assert outside.read_text(encoding="utf-8") == "keep-me"
+    assert "Failed to record context lifecycle event" in caplog.text
+
+    # Symlink at diagnostics/ directory itself is also refused.
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    case_dir = tmp_path / "case_dir"
+    case_dir.mkdir()
+    (case_dir / "diagnostics").symlink_to(outside_dir)
+    dir_plugin = ContextLifecycleRecorderPlugin(
+        output_path="context_lifecycle.jsonl",
+        diagnostics_dir=case_dir / "diagnostics",
+        max_bytes=220,
+        backup_count=3,
+    )
+    dir_plugin._append("ingest", {"task_id": "task_blocked_dir"})
+    assert not list(outside_dir.iterdir())

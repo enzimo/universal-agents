@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -19,6 +20,9 @@ from assistant_gateway.ports.repositories import SessionRepository
 
 ResolveNoticeSession = Callable[[dict[str, Any]], SessionRecord]
 EmitNotice = Callable[..., Awaitable[None]]
+
+# Bound in-memory notice deduplication to the newest 10,000 IDs (FIFO eviction).
+MAX_SEEN_EVENT_IDS = 10_000
 
 
 class GatewayActivityNoticeRoutingApplication:
@@ -76,13 +80,15 @@ class GatewayActivityNoticeCoordinator:
         emit_notice: EmitNotice,
         poll_interval_seconds: float,
         logger: logging.Logger | None = None,
+        max_seen_event_ids: int = MAX_SEEN_EVENT_IDS,
     ) -> None:
         self._source = source
         self._resolve_session = resolve_session
         self._emit_notice = emit_notice
         self._poll_interval_seconds = max(0.1, float(poll_interval_seconds))
         self._logger = logger or logging.getLogger(__name__)
-        self._seen_event_ids: set[str] = set()
+        self._max_seen_event_ids = max(1, int(max_seen_event_ids))
+        self._seen_event_ids: OrderedDict[str, None] = OrderedDict()
 
     @property
     def enabled(self) -> bool:
@@ -98,7 +104,9 @@ class GatewayActivityNoticeCoordinator:
                 event_id = f"{item.get('created_at') or ''}:{item.get('summary') or ''}"
             if event_id in self._seen_event_ids:
                 continue
-            self._seen_event_ids.add(event_id)
+            self._seen_event_ids[event_id] = None
+            while len(self._seen_event_ids) > self._max_seen_event_ids:
+                self._seen_event_ids.popitem(last=False)
             text = str(item.get("summary") or item.get("detail") or "").strip()
             if not text:
                 continue

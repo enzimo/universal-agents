@@ -462,3 +462,122 @@ def test_model_call_observer_registration_is_opt_in(
         "reason": "capture_model_calls_disabled",
     }
     assert "continuing without it" not in caplog.text
+
+
+def test_prune_context_dumps_removes_old_preserves_recent_handles_disabled_and_refuses_symlinks(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import os
+    from datetime import datetime, timedelta, timezone
+
+    from custom_agents.context_debug_dump import (
+        DEFAULT_CONTEXT_DUMP_RETENTION_DAYS,
+        prune_context_dumps,
+    )
+
+    assert DEFAULT_CONTEXT_DUMP_RETENTION_DAYS == 14
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    old_ts = (now - timedelta(days=15)).timestamp()
+    recent_ts = (now - timedelta(days=3)).timestamp()
+
+    dumps_root = _dump_dir(tmp_path)
+    old_dump = dumps_root / "task_old" / "20261110T000000Z_post_corr1"
+    old_dump.mkdir(parents=True)
+    (old_dump / "post_metadata.json").write_text("{}", encoding="utf-8")
+    os.utime(old_dump / "post_metadata.json", (old_ts, old_ts))
+    os.utime(old_dump, (old_ts, old_ts))
+
+    recent_dump = dumps_root / "task_recent" / "20261128T000000Z_post_corr2"
+    recent_dump.mkdir(parents=True)
+    (recent_dump / "post_metadata.json").write_text("{}", encoding="utf-8")
+    os.utime(recent_dump, (recent_ts, recent_ts))
+
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "keep.txt"
+    outside_file.write_text("keep", encoding="utf-8")
+    os.utime(outside_file, (old_ts, old_ts))
+    symlink_dump = dumps_root / "task_recent" / "20261101T000000Z_link"
+    symlink_dump.symlink_to(outside_dir)
+    os.utime(symlink_dump, (old_ts, old_ts), follow_symlinks=False)
+
+    # retention_days <= 0 keeps everything.
+    disabled = prune_context_dumps(dumps_root, retention_days=0, now=now.timestamp())
+    assert disabled.enabled is False
+    assert disabled.dumps_removed == 0
+    assert old_dump.exists()
+
+    with caplog.at_level(logging.INFO):
+        result = prune_context_dumps(dumps_root, retention_days=14, now=now.timestamp())
+
+    assert result.dumps_removed == 1
+    assert result.files_removed == 1
+    assert result.skipped == 1
+    assert not old_dump.exists()
+    assert not (dumps_root / "task_old").exists()
+    assert recent_dump.exists()
+    assert symlink_dump.is_symlink()
+    assert outside_file.read_text(encoding="utf-8") == "keep"
+    assert "event=context_dumps_pruned" in caplog.text
+
+    # A symlinked context_dumps directory itself must be refused.
+    linked_diag = tmp_path / "linked_diag"
+    linked_diag.mkdir()
+    linked_dumps = linked_diag / "context_dumps"
+    linked_dumps.symlink_to(outside_dir)
+    linked_result = prune_context_dumps(linked_dumps, retention_days=14, now=now.timestamp())
+    assert linked_result.dumps_removed == 0
+    assert linked_result.skipped == 1
+    assert outside_file.exists()
+
+
+def test_prune_context_dumps_preserves_fresh_empty_task_dir_and_continues_past_unreadable_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+    import os
+    from datetime import datetime, timedelta, timezone
+
+    from custom_agents.context_debug_dump import prune_context_dumps
+
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    old_ts = (now - timedelta(days=20)).timestamp()
+    recent_ts = (now - timedelta(minutes=5)).timestamp()
+
+    dumps_root = _dump_dir(tmp_path)
+    fresh_empty = dumps_root / "task_fresh_empty"
+    fresh_empty.mkdir(parents=True)
+    os.utime(fresh_empty, (recent_ts, recent_ts))
+
+    old_empty = dumps_root / "task_old_empty"
+    old_empty.mkdir(parents=True)
+    os.utime(old_empty, (old_ts, old_ts))
+
+    valid_old_dump = dumps_root / "task_valid" / "20261101T000000Z_post"
+    valid_old_dump.mkdir(parents=True)
+    (valid_old_dump / "post_metadata.json").write_text("{}", encoding="utf-8")
+    os.utime(valid_old_dump / "post_metadata.json", (old_ts, old_ts))
+    os.utime(valid_old_dump, (old_ts, old_ts))
+
+    unreadable_task = dumps_root / "task_unreadable"
+    unreadable_task.mkdir(parents=True)
+
+    real_stat = os.stat
+
+    def failing_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if path == "task_unreadable":
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "stat", failing_stat)
+    result = prune_context_dumps(dumps_root, retention_days=14, now=now.timestamp())
+
+    assert fresh_empty.exists(), "fresh empty task dir must be preserved against cross-process creation race"
+    assert not old_empty.exists(), "old empty task dir past retention should be removed"
+    assert not valid_old_dump.exists(), "sweep must continue past unreadable entry"
+    assert not (dumps_root / "task_valid").exists()
+    assert result.dumps_removed == 1
+    assert result.failures >= 1

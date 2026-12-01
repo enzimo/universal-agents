@@ -38,6 +38,11 @@ services:
       - searxng
       - crawl4ai
     command: ["run"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
     restart: unless-stopped
 
   searxng:
@@ -51,6 +56,11 @@ services:
       - SEARXNG_SECRET=${SEARXNG_SECRET:-AABBCCDD}
     depends_on:
       - valkey-searxng
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
     restart: unless-stopped
 
   valkey-searxng:
@@ -63,6 +73,11 @@ services:
       - "no"
     volumes:
       - ${HOST_ROOT}/valkey:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
     restart: unless-stopped
 
   crawl4ai:
@@ -78,4 +93,9 @@ services:
       PYTHONUNBUFFERED: "1"
       CRAWL4AI_HOOKS_ENABLED: ${CRAWL4AI_HOOKS_ENABLED:-true}
       CRAWL4AI_EXECUTE_JS_ENABLED: ${CRAWL4AI_EXECUTE_JS_ENABLED:-false}
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
     restart: unless-stopped

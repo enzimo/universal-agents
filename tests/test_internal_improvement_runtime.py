@@ -391,3 +391,84 @@ async def test_without_a_scheduler_key_the_run_is_unsigned_and_the_log_says_why(
     assert "event=system_work_run_unsigned" in caplog.text
     assert schedule.schedule_id in caplog.text
     forget_task_context_keys()
+
+
+@pytest.mark.asyncio
+async def test_maintenance_cleans_disabled_context_dumps_expired_skill_staging_and_finished_import_reviews(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    import json
+    import os
+    from datetime import datetime, timedelta, timezone
+
+    from runtime_settings.instance_layout import InstanceLayout
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    layout.ensure_directories()
+    now = datetime.now(timezone.utc)
+    old_dump_ts = (now - timedelta(days=20)).timestamp()
+    old_import_ts = (now - timedelta(days=45)).timestamp()
+
+    # 1. Context dumps older than 14 days while agent.debug.context_dump.enabled is False.
+    old_dump = layout.diagnostics_dir / "context_dumps" / "task_old" / "20261101T000000Z_post_c1"
+    old_dump.mkdir(parents=True)
+    (old_dump / "post_metadata.json").write_text("{}", encoding="utf-8")
+    os.utime(old_dump / "post_metadata.json", (old_dump_ts, old_dump_ts))
+    os.utime(old_dump, (old_dump_ts, old_dump_ts))
+    recent_dump = layout.diagnostics_dir / "context_dumps" / "task_new" / "20261130T000000Z_post_c2"
+    recent_dump.mkdir(parents=True)
+    (recent_dump / "post_metadata.json").write_text("{}", encoding="utf-8")
+
+    # 2. Expired never-applied skill staging (>7 days) vs active plan.
+    skill_root = layout.skill_installation_dir
+    for sub in ("plans", "quarantine", "reports", "receipts"):
+        (skill_root / sub).mkdir(parents=True)
+    expired_id = "skill_install_123456789abc"
+    (skill_root / "plans" / f"{expired_id}.json").write_text(
+        json.dumps({"change_id": expired_id, "expires_at_utc": (now - timedelta(days=10)).isoformat()}),
+        encoding="utf-8",
+    )
+    (skill_root / "quarantine" / expired_id).mkdir()
+    (skill_root / "quarantine" / expired_id / "SKILL.md").write_text("stale", encoding="utf-8")
+    active_id = "skill_install_abcdef123456"
+    (skill_root / "plans" / f"{active_id}.json").write_text(
+        json.dumps({"change_id": active_id, "expires_at_utc": (now + timedelta(hours=12)).isoformat()}),
+        encoding="utf-8",
+    )
+
+    # 3. Finished team-import review (>30 days after receipt).
+    layout.team_import_dir.mkdir(parents=True, exist_ok=True)
+    layout.team_import_receipt_path.write_text('{"source_mac": "abc"}', encoding="utf-8")
+    os.utime(layout.team_import_receipt_path, (old_import_ts, old_import_ts))
+    old_review = layout.team_import_review_dir / "mac_done_1"
+    old_review.mkdir(parents=True)
+    (old_review / "review.json").write_text('{"schema_version": 1}', encoding="utf-8")
+    os.utime(old_review / "review.json", (old_import_ts, old_import_ts))
+    os.utime(old_review, (old_import_ts, old_import_ts))
+
+    manager = _Manager(layout.dbs_dir / "schedules.db")
+    manager.instance_root = str(layout.root)
+    manager.workspace_dir = str(layout.workspaces_dir)
+    manager.debug = {"context_dump": {"enabled": False, "retention_days": 14}}
+    schedule = _due_maintenance_schedule(manager)
+    manager._schedule_store.add(schedule)
+    sched = bind_test_scheduler(monkeypatch, store=manager._schedule_store, team_id=manager.team_id)
+    sched.scheduler.renew_permits()
+
+    with caplog.at_level(logging.INFO):
+        assert await enqueue_internal_improvement_job(manager, schedule.schedule_id, schedule) is True
+
+    assert not old_dump.exists()
+    assert recent_dump.exists()
+    assert not (skill_root / "plans" / f"{expired_id}.json").exists()
+    assert not (skill_root / "quarantine" / expired_id).exists()
+    assert (skill_root / "plans" / f"{active_id}.json").exists()
+    assert not old_review.exists()
+    assert "event=context_dumps_pruned" in caplog.text
+    assert "event=skill_staging_pruned" in caplog.text
+    assert "event=team_import_reviews_pruned" in caplog.text
+
+    problem = manager.team_comms.sent[0][0].msg_content.problem_statement
+    assert "removed 1 context debug dumps" in problem
+    assert "removed 1 expired never-applied skill plans and 1 quarantine folders" in problem
+    assert "removed 1 finished team-import review folders" in problem

@@ -5154,6 +5154,44 @@ because both decide how the team's stored data stays in bounds: retention
 deletes what may go, and the warnings tell people and administrators about
 what stays.
 
+Additional runtime logs, leftover staging folders, and gateway memory bounds
+keep long-running instances from accumulating uncleaned files or unbounded
+process memory:
+
+- **Container and sidecar logs:** `docker-compose.yml` caps local Docker logs
+  for `ua`, `searxng`, `valkey-searxng`, and `crawl4ai` at 5 files of 50 MB
+  (250 MB per service, `json-file`). Hosted MCP server sidecar logs
+  (`runtime/mcp-hosting/state/logs/<server>.log`,
+  `secure_tool_broker/mcp_hosting_runtime.py`) rotate at 10 MiB keeping 3
+  backups (`0o600`) through a non-blocking broker pipe drainer, and the optional
+  context lifecycle recorder (`state/diagnostics/context_lifecycle.jsonl`,
+  `custom_agents/context_engine/plugins.py`) rotates at 50 MiB keeping 3
+  backups (`0o600`). Both use the shared link-safe, `flock`-serialized
+  `rotating_log.py` helper (`O_NOFOLLOW`, `O_NONBLOCK`, single-link regular-file
+  checks).
+- **Crashed attachment copies:** The gateway's upload-retention loop
+  (`assistant_gateway/upload_retention.py`) also sweeps orphaned private copies
+  in `state/attachment_copies` older than 1 day at startup and every six hours
+  (`assistant_gateway/attachments.py:sweep_orphaned_attachment_copies`),
+  independently of chat upload `retention_days` and without following symlinks.
+- **Manager trusted maintenance leftovers:** Each six-hour occurrence of
+  `trusted_cleanups_for_occurrence` (`custom_agents/internal_improvement_runtime.py`)
+  runs three link-safe sweeps before dispatching `InternalImprovementAgent` and
+  reports counts in logs and run instructions: `state/diagnostics/context_dumps`
+  older than `agent.debug.context_dump.retention_days` (14 days by default,
+  running even when `agent.debug.context_dump.enabled` is false,
+  `custom_agents/context_debug_dump.py:prune_context_dumps`), expired
+  never-applied `runtime/skill-installation` staging plans, quarantine folders,
+  and orphaned scan reports older than 7 days
+  (`custom_agents/skill_installation.py:prune_expired_skill_staging`), and
+  finished `runtime/team-import/review` folders older than 30 days after
+  `receipt.json` when no import is in progress and no file in the review folder
+  was modified within 30 days
+  (`team_transfer/review_cleanup.py:prune_finished_team_import_reviews`).
+- **Gateway seen-notice deduplication:** `GatewayActivityNoticeCoordinator`
+  (`assistant_gateway/application/activity_notices.py`) caps `_seen_event_ids`
+  at 10,000 IDs using an `OrderedDict` with O(1) FIFO eviction.
+
 Chat transcripts and completed tasks are kept indefinitely (owner's decision
 of 2026-10-27), so each person's stored data only grows, and each person hears
 as it does (`assistant_gateway/storage_usage.py`). That data is split between
