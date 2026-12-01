@@ -141,6 +141,11 @@ from typing import TYPE_CHECKING, Any, Callable, Final, Iterable, Literal, Mappi
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from assistant_gateway.storage_growth import (
+    GROWTH_FINDING_PREFIX,
+    StorageGrowth,
+    build_storage_growth,
+)
 from assistant_gateway.storage_usage import readable_bytes
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
 from custom_transport.jetstream_account import BUNDLED_STORAGE_SHARE
@@ -623,6 +628,13 @@ class StorageLevels:
 
         return {key: since for key, (_, since) in self._track(readings, ((NEARING_LIMIT, threshold),), now).items()}
 
+    def keys_with_prefix(self, prefix: str) -> list[str]:
+        """Tracked level keys currently stored under ``prefix`` (for multi-tier checks)."""
+
+        with self._lock:
+            entries = self._load()
+            return [key for key in entries if key.startswith(prefix)]
+
     def _track(
         self, readings: Iterable[tuple[str, float]], thresholds: Sequence[tuple[Level, int]], now: datetime
     ) -> dict[str, tuple[Level, datetime]]:
@@ -712,6 +724,7 @@ class StorageCapacity:
         message_store: BundledMessageStore | None = None,
         measure_store: Callable[[Path], StoreDisk | UnmeasuredDisk] | None = None,
         read_running_room: Callable[[], RunningRoom] | None = None,
+        growth: StorageGrowth | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
         self._disks = disks
@@ -724,6 +737,7 @@ class StorageCapacity:
         self.message_store = message_store
         self._measure_store = measure_store or store_disk
         self._read_running_room = read_running_room or _bundled_running_room
+        self.growth = growth
         self._now = now
         # Set without a lock: two checks at the same moment may both log it, which is harmless.
         self._reserved_unknown_logged = False
@@ -753,8 +767,9 @@ class StorageCapacity:
                 )
             )
         nearing, nearly_full = self.nearing_limit_percent, self.nearly_full_percent
+        now = self._now()
         levels = self.levels.track(
-            ((space.key, space.percent) for space in spaces), nearing=nearing, nearly_full=nearly_full, now=self._now()
+            ((space.key, space.percent) for space in spaces), nearing=nearing, nearly_full=nearly_full, now=now
         )
         sizes = list(self._databases())
         if message_storage is not None:
@@ -772,6 +787,8 @@ class StorageCapacity:
         if message_storage is not None and not message_storage.limit:
             findings.append(no_message_limit_finding(message_storage, bundled=self.message_store is not None))
         findings.extend(self._room_findings(messages, unavailable))
+        if self.growth is not None:
+            findings.extend(self.growth.findings(self.levels, now=now))
         return findings
 
     def _message_storage(self, messages: JetStreamAccountUsage | None) -> MessageStorage | None:
@@ -1408,12 +1425,15 @@ def _rounded_up(size: int) -> int:
 def tells_administrators(finding: StatusFindingV1) -> bool:
     """Whether a storage finding is one administrators are told about although it is only a warning.
 
-    Storage nearing its limit, and the bundled server's room warning: both come while there is
-    still time to act, which is when administrators must hear (one Inbox notice when the level
-    is entered, as its id stays the same while the level lasts).
+    Storage nearing its limit, the bundled server's room warning, and the
+    storage growth/bloat warnings (``GROWTH_FINDING_PREFIX``): all come while
+    there is still time to act, emitting one silent Inbox notice when the level
+    is entered because each finding's id stays stable while the level lasts.
     """
 
-    return finding.finding_id.startswith((NEARING_LIMIT_FINDING_PREFIX, MESSAGE_ROOM_FINDING_PREFIX))
+    return finding.finding_id.startswith(
+        (NEARING_LIMIT_FINDING_PREFIX, MESSAGE_ROOM_FINDING_PREFIX, GROWTH_FINDING_PREFIX)
+    )
 
 
 def build_storage_capacity(config: Any, env: Mapping[str, str] | None = None) -> StorageCapacity:
@@ -1454,6 +1474,7 @@ def build_storage_capacity(config: Any, env: Mapping[str, str] | None = None) ->
         nearly_full_percent=warnings.nearly_full_percent,
         message_storage_kind=str(config.transport.storage).lower(),
         message_store=_bundled_message_store(config, os.environ if env is None else env),
+        growth=build_storage_growth(config, stores),
     )
 
 
@@ -1501,6 +1522,7 @@ def _bundled_message_store(config: Any, env: Mapping[str, str]) -> BundledMessag
 
 
 __all__ = [
+    "GROWTH_FINDING_PREFIX",
     "MESSAGE_ROOM_FINDING_PREFIX",
     "MESSAGE_ROOM_KEY",
     "MESSAGE_ROOM_LINE",
