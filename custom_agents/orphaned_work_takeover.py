@@ -27,7 +27,7 @@ comes from the highest-numbered attempt record present.
 
 A give-up is not lasting. The lead starts no further replacement for that work
 until the attempt records are pruned (``agent.schedule_workers.retention_days``
-after the last attempt ended, 30 days by default), and then begins a new series
+after the last attempt ended, 14 days by default), and then begins a new series
 of five. An agent of the same type that starts before then for another reason
 still adopts the work at its start.
 

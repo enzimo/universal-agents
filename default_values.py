@@ -691,7 +691,7 @@ class AgentDefaultValues:
             "max_consecutive_interruptions": 3,
             "review_interval_seconds": 3600.0,
             "missed_one_time_after_seconds": 3600.0,
-            "retention_days": 30,
+            "retention_days": 14,
             "defaults": {
                 "claim_wait_seconds": 30.0,
                 "startup_timeout_seconds": 120.0,

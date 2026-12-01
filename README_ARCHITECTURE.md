@@ -757,6 +757,30 @@ at admission. Removing or turning off a schedule still ends a running last
 run's access at once. Moving a finishing one-time reminder, or making it
 repeat, gives it its runs back; any other edit leaves it finishing.
 
+Occurrence receipts (`schedule_occurrences`, `storage.schedule_occurrences`,
+`storage.schedule_worker_repository`) store indexed `state`, `due_at`,
+`admitted_at` and `finished_at` columns alongside `payload_json` (fixed-width
+UTC ISO-8601 strings, added in place via `ensure_column` on SQLite and
+PostgreSQL with batched `backfill_occurrences` for pre-upgrade rows). Partial
+indexes (`WHERE finished_at IS NULL` and `WHERE state IS NULL`) keep task-close
+lookups (`record_terminal_task`), custody transfers, unfinished-run checks and
+backfill independent of table history, while composite indexes on
+`(team_id, schedule_id, due_at)`, `(team_id, schedule_id, admitted_at)` and a
+covering partial index `(team_id, finished_at, occurrence_id, schedule_id)
+WHERE finished_at IS NOT NULL` serve schedule inspection, rerun guardrails and
+batched pruning. `ScheduleWorkerRepository.prune` runs at most once per hour
+from `ScheduleWorkerController.prune_if_due` (with a 60-second catch-up cadence
+while an upgrade backlog remains), never on every 5-second supervision tick:
+it backfills legacy rows in bounded batches, closes unfinished receipts older
+than 7 days (`access_control.identity.DEFAULT_CONTEXT_LIFETIME`) as
+`state="expired"`, deletes finished receipts older than
+`agent.schedule_workers.retention_days` (14 days by default) for both live and
+deleted schedules in bounded 500-row transactions while strictly keeping
+unfinished receipts, each live schedule's current `next_fire_at` replay receipt
+and each live schedule's newest closed and newest `state="finished"` receipts,
+cleans up deleted schedules' attempts, bindings and definition records via
+indexed `EXISTS`/`NOT EXISTS`, and logs `event=schedule_occurrences_pruned`.
+
 A schedule whose runs fail is reported once per problem
 (`custom_agents.scheduled_run_failures`). A top-level scheduled run's outcome
 is saved in its terminal snapshot transaction, because the task is archived
@@ -938,7 +962,7 @@ Five repairs keep work from getting stuck in the first place:
   fifth the lead gives up and logs `event=orphaned_work_takeover_gave_up` with
   the task ids. The give-up is not lasting: the lead starts no further
   replacement for that work until the attempt records are pruned
-  (`agent.schedule_workers.retention_days` after the last attempt ended, 30
+  (`agent.schedule_workers.retention_days` after the last attempt ended, 14
   days by default) and then begins a new series of five; an agent of the type
   that starts before then for another reason still adopts the work. A dead
   owner whose person is not known is logged once

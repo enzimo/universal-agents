@@ -476,6 +476,32 @@ A person's folder is named after their user id: generated ids such as
 `usr_3f9a1b2c4d5e` are used as they are, and other ids become a readable name
 plus a short hash.
 
+### Schedule run receipt retention
+
+When a scheduled worker admits a run, the manager saves a receipt in the
+`schedule_occurrences` table so the same run time is never admitted twice and
+inspection can report the latest run. The scheduled-worker controller prunes
+finished receipts (for both live and deleted schedules) and ended worker launch
+records once per hour, deleting records older than
+`agent.schedule_workers.retention_days` days in small batches (14 days by
+default, range 1 to 365):
+
+```yaml
+agent:
+  schedule_workers:
+    retention_days: 14
+```
+
+Pruning always keeps:
+
+- unfinished receipts for active runs (any unfinished receipt older than 7 days
+  — past a run's signed identity lifetime — is first closed as `expired` so
+  stuck records do not accumulate forever),
+- the receipt matching a live schedule's current `next_fire_at` (so replay
+  protection still holds even if a schedule was paused for more than 14 days),
+- each live schedule's newest finished receipt (used for inspection and
+  interruption-streak reset).
+
 ### Storage notices
 
 Chat transcripts and completed tasks are kept; nothing deletes them. So that

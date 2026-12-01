@@ -3924,7 +3924,8 @@
           "type": "number"
         },
         "retention_days": {
-          "default": 30,
+          "default": 14,
+          "description": "Days finished schedule run receipts (for both live and deleted schedules) and terminal worker launch records are kept before hourly pruning removes them. Unfinished receipts, each live schedule's current next_fire_at replay receipt, and each live schedule's newest finished receipt are always kept; unfinished receipts older than 7 days are closed as expired.",
           "maximum": 365,
           "minimum": 1,
           "title": "Retention Days",

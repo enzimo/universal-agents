@@ -370,8 +370,16 @@ class ScheduleOccurrenceV1(WorkerContract):
     claim_token: str
     # "superseded": an interrupted run that was not rerun because the schedule
     # already ran again or its next run was due soon (worker_handback_runtime).
+    # "expired": a never-finished receipt whose run identity expired after
+    # DEFAULT_CONTEXT_LIFETIME (7 days) and was closed by receipt pruning.
     state: Literal[
-        "reserved", "admitted", "coalesced", "blocked", "finished", "superseded"
+        "reserved",
+        "admitted",
+        "coalesced",
+        "blocked",
+        "finished",
+        "superseded",
+        "expired",
     ] = "reserved"
     created_at_utc: datetime = Field(default_factory=utc_now)
     admitted_at_utc: datetime | None = None
