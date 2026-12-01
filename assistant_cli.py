@@ -5761,29 +5761,33 @@ def _storage_compact(args: argparse.Namespace) -> None:
     full = bool(getattr(args, "full", False))
     max_pages = max(1, int(getattr(args, "max_pages", 500) or 500))
 
-    raw_targets: list[tuple[str, str, str | None]] = []
+    raw_targets: list[tuple[str, str, Callable[[], str | None]]] = []
     if selected in {"all", "manager"}:
         raw_targets.append(
-            ("manager", config.state.storage.backend, config.manager_storage_settings.sqlite_path)
+            ("manager", config.state.storage.backend, lambda: config.manager_storage_settings.sqlite_path)
         )
     if selected in {"all", "gateway"}:
         raw_targets.append(
-            ("gateway", config.gateway.storage.backend, config.state_storage_settings.sqlite_path)
+            ("gateway", config.gateway.storage.backend, lambda: config.state_storage_settings.sqlite_path)
         )
     if selected in {"all", "activity"}:
         raw_targets.append(
             (
                 "activity",
                 config.activity_collector.storage.backend,
-                config.activity_collector_storage_settings.sqlite_path,
+                lambda: config.activity_collector_storage_settings.sqlite_path,
             )
         )
 
     targets: list[tuple[str, Path]] = []
     seen: set[Path] = set()
-    for label, backend, sqlite_path in raw_targets:
-        if backend != STORAGE_BACKEND_SQLITE or not sqlite_path:
+    for label, backend, resolve_sqlite_path in raw_targets:
+        if backend != STORAGE_BACKEND_SQLITE:
             print(f"{label}: skipped (backend is {backend}, not SQLite)")
+            continue
+        sqlite_path = resolve_sqlite_path()
+        if not sqlite_path:
+            print(f"{label}: skipped (no SQLite path configured)")
             continue
         resolved = Path(sqlite_path).expanduser().resolve()
         if resolved in seen:

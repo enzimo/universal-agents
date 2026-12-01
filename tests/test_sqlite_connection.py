@@ -1194,3 +1194,63 @@ def test_storage_compact_cli_compacts_legacy_db_and_respects_process_run_lock(tm
     with connect_sqlite(str(manager_db)) as conn:
         assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
         assert conn.execute("SELECT count(*) FROM blob_t").fetchone()[0] == 2
+
+
+def test_storage_compact_skips_postgres_stores_without_postgres_dsn_in_env(tmp_path, monkeypatch, capsys):
+    import assistant_cli
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    monkeypatch.delenv("POSTGRES_DSN", raising=False)
+    monkeypatch.delenv("UA_POSTGRES_DSN", raising=False)
+    config = GatewayInstanceConfig.create(
+        instance_name="mixed-compact-test",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_test",
+        timezone="UTC",
+    )
+    config.state.storage.backend = "postgres"
+    config.gateway.storage.backend = "sqlite"
+    config.activity_collector.storage.backend = "postgres"
+    config.save(config.layout.instance_config_path)
+
+    gateway_db = Path(config.state_storage_settings.sqlite_path).resolve()
+    gateway_db.parent.mkdir(parents=True, exist_ok=True)
+    with connect_sqlite(str(gateway_db)) as conn:
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        conn.commit()
+
+    parser = assistant_cli.build_parser()
+    args = parser.parse_args(
+        ["storage", "compact", "--config", str(config.layout.instance_config_path), "--db", "all"]
+    )
+    assistant_cli._storage_compact(args)
+    output = capsys.readouterr().out
+    assert "manager: skipped (backend is postgres, not SQLite)" in output
+    assert "activity: skipped (backend is postgres, not SQLite)" in output
+    assert "gateway (" in output
+
+
+def test_prepare_instance_databases_logs_the_actual_failing_sqlite_path(tmp_path, monkeypatch, caplog):
+    from assistant_gateway.config import GatewayInstanceConfig
+    from docker import launch_headless
+
+    config = GatewayInstanceConfig.create(
+        instance_name="fail-path-test",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_test",
+        timezone="UTC",
+    )
+    gateway_path = Path(config.state_storage_settings.sqlite_path).resolve()
+    gateway_path.parent.mkdir(parents=True, exist_ok=True)
+    gateway_path.write_bytes(b"")
+
+    def fail_on_gateway(db_path: str, *, logger=None) -> bool:
+        if Path(db_path).resolve() == gateway_path:
+            raise sqlite3.OperationalError("simulated gateway failure")
+        return True
+
+    monkeypatch.setattr(launch_headless, "prepare_sqlite_database", fail_on_gateway)
+    with caplog.at_level(logging.ERROR, logger="docker.launch_headless"):
+        with pytest.raises(sqlite3.OperationalError, match="simulated gateway failure"):
+            launch_headless.prepare_instance_databases(config)
+    assert f"database={gateway_path}" in caplog.text

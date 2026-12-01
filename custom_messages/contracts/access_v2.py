@@ -1483,6 +1483,7 @@ class AccessNoticeKind(StrEnum):
     KNOWLEDGE_NEEDS_ATTENTION = "knowledge_needs_attention"  # pages frozen or agents refused many knowledge writes (custom_agents.knowledge_curation_runtime)
     HISTORY_CLEANED_UP = "history_cleaned_up"  # TeamLead deleted some of your chat history or finished tasks (assistant_gateway.history_cleanup)
     SAVED_OUTPUT_RETENTION = "saved_output_retention"  # saved tool outputs will start being deleted after the grace period (custom_agents.output_retention)
+    DATABASE_ROW_RETENTION = "database_row_retention"  # expired database rows will start being pruned after the 3-day grace period (storage.retention_runner)
     STORAGE_USAGE = "storage_usage"  # the data the team stores for you passed another step (assistant_gateway.storage_usage)
     AUTHORITY_TOKEN_UPGRADE = "authority_token_upgrade"  # stored contexts or permits that could not be converted at the 0.10 first start (instance_upgrades.authority_tokens)
     GATEWAY_WORK_UPGRADE = "gateway_work_upgrade"  # stored chat fields, legacy attachments, or old queued gateway work handled at the step 6a first start (instance_upgrades.gateway_work)

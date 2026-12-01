@@ -530,7 +530,16 @@ def prepare_instance_databases(config: GatewayInstanceConfig) -> tuple[Path, ...
 
     paths = resolve_instance_sqlite_database_paths(config)
     for path in paths:
-        prepare_sqlite_database(str(path), logger=LOGGER)
+        try:
+            prepare_sqlite_database(str(path), logger=LOGGER)
+        except (sqlite3.Error, OSError) as exc:
+            LOGGER.error(
+                "Headless launch refused: a SQLite instance database could not be set up before the services start. "
+                "event=manager_database_prepare_failed database=%s error=%s",
+                path,
+                exc,
+            )
+            raise
     return paths
 
 
@@ -3217,13 +3226,7 @@ def main() -> int:
         return 2
     try:
         prepare_instance_databases(config)
-    except (sqlite3.Error, OSError) as exc:
-        LOGGER.error(
-            "Headless launch refused: a SQLite instance database could not be set up before the services start. "
-            "event=manager_database_prepare_failed database=%s error=%s",
-            resolve_manager_db_path(config),
-            exc,
-        )
+    except (sqlite3.Error, OSError):
         return 2
     manifest_paths = write_runtime_manifests(
         config,
