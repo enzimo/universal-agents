@@ -14,6 +14,7 @@ from custom_agents.after_action_report_knowledge import (
     save_review_lesson,
 )
 from custom_agents.conversation_attachments import INVENTORY_LIMIT
+from custom_agents.conversation_compaction.synopsis import build_manual_epoch_summary_json
 from custom_agents.output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
@@ -684,23 +685,28 @@ def compact_conversation_context(
             thread = (
                 agent._conversation_store.get_thread(resolved_conversation_id) or {}
             )
+            summarized_through = int(thread.get("summarized_through_turn_index") or 0)
             turns = agent._conversation_store.get_recent_turns(
                 resolved_conversation_id,
                 include_pending_delivery=False,
+                after_turn_index=summarized_through,
             )
             latest_turn = max(
-                [int(turn.get("turn_index") or 0) for turn in turns] or [0]
+                [int(turn.get("turn_index") or 0) for turn in turns]
+                or [summarized_through]
             )
             if latest_turn > 0:
+                through_turn = summarized_through or latest_turn
                 epoch = agent._conversation_store.create_context_epoch(
                     conversation_id=resolved_conversation_id,
                     trigger="manual",
-                    through_turn_index=int(
-                        thread.get("summarized_through_turn_index") or latest_turn
-                    ),
+                    through_turn_index=through_turn,
                     preserved_suffix_start_turn=latest_turn + 1,
                     latest_task_id=thread.get("latest_task_id"),
-                    summary_json=thread.get("synopsis_json") or {},
+                    summary_json=build_manual_epoch_summary_json(
+                        thread.get("synopsis_json") or {},
+                        through_turn_index=through_turn,
+                    ),
                     summary_markdown=thread.get("synopsis_markdown") or "",
                     rehydration_manifest={
                         "source_turn_range": [1, latest_turn],

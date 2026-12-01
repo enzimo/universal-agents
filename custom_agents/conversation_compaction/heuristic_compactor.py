@@ -9,6 +9,13 @@ from custom_agents.conversation_compaction.base import (
     ConversationCompactionConfig,
     ConversationCompactor,
 )
+from custom_agents.conversation_compaction.synopsis import (
+    MAX_SYNOPSIS_LIST_ENTRIES,
+    build_context_epoch_delta,
+    cap_synopsis_list,
+    dedupe_newest_wins,
+    render_synopsis_markdown,
+)
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.output_retention import with_deleted_outputs_marked
 from custom_agents.conversation_summary import strip_redundant_answer_from_context_summary
@@ -19,15 +26,7 @@ def _utc_now() -> str:
 
 
 def _dedupe_strings(values: List[str]) -> List[str]:
-    seen = set()
-    deduped = []
-    for value in values:
-        normalized = re.sub(r"\s+", " ", (value or "").strip().lower())
-        if not normalized or normalized in seen:
-            continue
-        seen.add(normalized)
-        deduped.append(value.strip())
-    return deduped
+    return dedupe_newest_wins(values)
 
 
 def _extract_bullets(summary_text: str, header: str) -> List[str]:
@@ -82,6 +81,14 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
         return text[: limit - 3].rstrip() + "..."
 
     def _merge_synopsis(self, existing: Dict[str, Any], turns: List[Dict[str, Any]]) -> Dict[str, Any]:
+        synopsis, _ = self._merge_synopsis_with_stats(existing, turns)
+        return synopsis
+
+    def _merge_synopsis_with_stats(
+        self,
+        existing: Dict[str, Any],
+        turns: List[Dict[str, Any]],
+    ) -> tuple[Dict[str, Any], set[str]]:
         synopsis = dict(ConversationStore.default_synopsis())
         synopsis.update(existing or {})
 
@@ -149,17 +156,25 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
                 if storage_path:
                     artifacts.append(f"{artifact_type or 'artifact'}: {storage_path}")
 
-        goals = _dedupe_strings(goals)
-        decisions = _dedupe_strings(decisions)
-        rationales = _dedupe_strings(rationales)
-        constraints = _dedupe_strings(constraints)
-        active_assumptions = _dedupe_strings(active_assumptions)
-        important_facts = _dedupe_strings(important_facts)
-        tool_results = _dedupe_strings(tool_results)
-        artifacts = _dedupe_strings(artifacts)
-        rejected_approaches = _dedupe_strings(rejected_approaches)
-        open_risks = _dedupe_strings(open_risks)
-        open_questions = _dedupe_strings(open_questions)
+        raw_lists = {
+            "goals": goals,
+            "decisions": decisions,
+            "rationales": rationales,
+            "constraints": constraints,
+            "active_assumptions": active_assumptions,
+            "important_facts": important_facts,
+            "tool_results": tool_results,
+            "artifacts": artifacts,
+            "rejected_approaches": rejected_approaches,
+            "open_risks": open_risks,
+            "open_questions": open_questions,
+        }
+        trimmed_fields: set[str] = set()
+        for field_name, values in raw_lists.items():
+            capped, trimmed = cap_synopsis_list(values, max_entries=MAX_SYNOPSIS_LIST_ENTRIES)
+            synopsis[field_name] = capped
+            if trimmed:
+                trimmed_fields.add(field_name)
 
         current_state = ""
         if turns:
@@ -169,53 +184,10 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
                 280,
             )
 
-        markdown_sections = []
-        if goals:
-            markdown_sections.append("### Goals\n" + "\n".join([f"- {item}" for item in goals[:8]]))
-        if decisions:
-            markdown_sections.append("### Decisions\n" + "\n".join([f"- {item}" for item in decisions[:8]]))
-        if rationales:
-            markdown_sections.append("### Decision Rationales\n" + "\n".join([f"- {item}" for item in rationales[:8]]))
-        if constraints:
-            markdown_sections.append("### Constraints\n" + "\n".join([f"- {item}" for item in constraints[:8]]))
-        if active_assumptions:
-            markdown_sections.append("### Active Assumptions\n" + "\n".join([f"- {item}" for item in active_assumptions[:8]]))
-        if important_facts:
-            markdown_sections.append("### Important Facts\n" + "\n".join([f"- {item}" for item in important_facts[:12]]))
-        if tool_results:
-            markdown_sections.append("### Tool Results\n" + "\n".join([f"- {item}" for item in tool_results[:8]]))
-        if artifacts:
-            markdown_sections.append("### Artifacts\n" + "\n".join([f"- {item}" for item in artifacts[:8]]))
-        if rejected_approaches:
-            markdown_sections.append("### Rejected Approaches\n" + "\n".join([f"- {item}" for item in rejected_approaches[:8]]))
-        if open_risks:
-            markdown_sections.append("### Open Risks\n" + "\n".join([f"- {item}" for item in open_risks[:8]]))
-        if open_questions:
-            markdown_sections.append("### Open Questions\n" + "\n".join([f"- {item}" for item in open_questions[:8]]))
-        if current_state:
-            markdown_sections.append(f"### Current State\n- {current_state}")
-        if next_step_intent:
-            markdown_sections.append(f"### Next Step Intent\n- {next_step_intent}")
-
-        synopsis.update(
-            {
-                "goals": goals,
-                "decisions": decisions,
-                "rationales": rationales,
-                "constraints": constraints,
-                "active_assumptions": active_assumptions,
-                "important_facts": important_facts,
-                "tool_results": tool_results,
-                "artifacts": artifacts,
-                "rejected_approaches": rejected_approaches,
-                "open_risks": open_risks,
-                "open_questions": open_questions,
-                "current_state": current_state,
-                "next_step_intent": next_step_intent,
-                "summary_markdown": "\n\n".join(markdown_sections),
-            }
-        )
-        return synopsis
+        synopsis["current_state"] = current_state
+        synopsis["next_step_intent"] = next_step_intent
+        synopsis["summary_markdown"] = render_synopsis_markdown(synopsis)
+        return synopsis, trimmed_fields
 
     def _render_synopsis_section(self, thread: Dict[str, Any]) -> str:
         synopsis_markdown = (thread or {}).get("synopsis_markdown") or ""
@@ -299,6 +271,8 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
         pre_compact_estimated_tokens: int,
         post_compact_estimated_tokens: Optional[int] = None,
         trigger: str = "post_turn",
+        previous_synopsis: Optional[Dict[str, Any]] = None,
+        trimmed_fields: Optional[set[str]] = None,
     ) -> Optional[Dict[str, Any]]:
         creator = getattr(store, "create_context_epoch", None)
         if not callable(creator):
@@ -330,6 +304,12 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
             "preserved_suffix_start_turn": preserved_suffix_start,
             "summary_layering": "epoch_rollup; lower-level turn summaries and prior epochs are not overwritten",
         }
+        epoch_summary_json = build_context_epoch_delta(
+            previous_synopsis or {},
+            merged_synopsis,
+            compacted_turns=compacted_turns,
+            trimmed_fields=trimmed_fields or (),
+        )
         try:
             return creator(
                 conversation_id=conversation_id,
@@ -337,7 +317,7 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
                 through_turn_index=int(new_summarized_through),
                 preserved_suffix_start_turn=preserved_suffix_start,
                 latest_task_id=thread.get("latest_task_id"),
-                summary_json=merged_synopsis,
+                summary_json=epoch_summary_json,
                 summary_markdown=merged_synopsis.get("summary_markdown", ""),
                 rehydration_manifest=rehydration_manifest,
                 source_lengths_before=[
@@ -390,14 +370,19 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
             return CompactionResult(compacted=False, token_estimate=0, prompt_context="")
 
         compacted = False
+        any_trimmed = False
         last_epoch: Optional[Dict[str, Any]] = None
         last_through_turn_index: Optional[int] = None
         while True:
-            turns = store.get_recent_turns(conversation_id, include_pending_delivery=False)
+            summarized_through = int(thread.get("summarized_through_turn_index", 0) or 0)
+            turns = store.get_recent_turns(
+                conversation_id,
+                include_pending_delivery=False,
+                after_turn_index=summarized_through,
+            )
             if exclude_task_id:
                 turns = [turn for turn in turns if turn["task_id"] != exclude_task_id]
-            summarized_through = thread.get("summarized_through_turn_index", 0)
-            raw_turns = [turn for turn in turns if int(turn["turn_index"]) > int(summarized_through)]
+            raw_turns = [turn for turn in turns if int(turn["turn_index"]) > summarized_through]
             candidate = self._candidate_prompt_context(
                 thread=thread,
                 turns=raw_turns,
@@ -427,6 +412,8 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
                     context_epoch_id=(last_epoch or {}).get("context_epoch_id"),
                     through_turn_index=last_through_turn_index,
                     preserved_suffix_start_turn=(last_epoch or {}).get("preserved_suffix_start_turn"),
+                    summary_trimmed=any_trimmed,
+                    summary_trim_already_warned=bool(thread.get("summary_trim_warned_at")),
                 )
 
             if len(raw_turns) <= max(1, self.config.min_recent_turns):
@@ -446,10 +433,18 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
                     context_epoch_id=(last_epoch or {}).get("context_epoch_id"),
                     through_turn_index=last_through_turn_index,
                     preserved_suffix_start_turn=(last_epoch or {}).get("preserved_suffix_start_turn"),
+                    summary_trimmed=any_trimmed,
+                    summary_trim_already_warned=bool(thread.get("summary_trim_warned_at")),
                 )
 
             turns_to_compact = [raw_turns[0]]
-            merged_synopsis = self._merge_synopsis(thread.get("synopsis_json") or {}, turns_to_compact)
+            previous_synopsis = thread.get("synopsis_json") or {}
+            merged_synopsis, trimmed_fields = self._merge_synopsis_with_stats(
+                previous_synopsis,
+                turns_to_compact,
+            )
+            if trimmed_fields:
+                any_trimmed = True
             new_summarized_through = turns_to_compact[-1]["turn_index"]
             now_ts = _utc_now()
             store.update_thread_compaction(
@@ -468,12 +463,17 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
             compacted = True
             thread = store.get_thread(conversation_id) or thread
 
-            refreshed_turns = store.get_recent_turns(conversation_id, include_pending_delivery=False)
+            refreshed_through = int(thread.get("summarized_through_turn_index", 0) or 0)
+            refreshed_turns = store.get_recent_turns(
+                conversation_id,
+                include_pending_delivery=False,
+                after_turn_index=refreshed_through,
+            )
             if exclude_task_id:
                 refreshed_turns = [turn for turn in refreshed_turns if turn["task_id"] != exclude_task_id]
             refreshed_raw_turns = [
                 turn for turn in refreshed_turns
-                if int(turn["turn_index"]) > int(thread.get("summarized_through_turn_index", 0))
+                if int(turn["turn_index"]) > refreshed_through
             ]
             refreshed_candidate = self._candidate_prompt_context(
                 thread=thread,
@@ -491,6 +491,8 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
                 new_summarized_through=int(new_summarized_through),
                 pre_compact_estimated_tokens=token_estimate,
                 post_compact_estimated_tokens=refreshed_tokens,
+                previous_synopsis=previous_synopsis,
+                trimmed_fields=trimmed_fields,
             )
             if epoch:
                 last_epoch = epoch
@@ -515,6 +517,8 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
                     context_epoch_id=(epoch or {}).get("context_epoch_id"),
                     through_turn_index=int(new_summarized_through),
                     preserved_suffix_start_turn=(epoch or {}).get("preserved_suffix_start_turn"),
+                    summary_trimmed=any_trimmed,
+                    summary_trim_already_warned=bool(thread.get("summary_trim_warned_at")),
                 )
 
     def build_prompt_context(

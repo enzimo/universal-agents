@@ -41,6 +41,8 @@ class CompactionResult:
     context_epoch_id: Optional[str] = None
     through_turn_index: Optional[int] = None
     preserved_suffix_start_turn: Optional[int] = None
+    summary_trimmed: bool = False
+    summary_trim_already_warned: bool = False
 
 
 class ConversationCompactor(ABC):
