@@ -36,14 +36,20 @@ Sources, each producing ``StatusFindingV1`` items:
   room against what its streams set aside: a warning that administrators are
   told about when its next start would leave it refusing new streams, and a
   problem when it refuses them already, read from its monitoring endpoint,
-  which the storage check lists as unavailable when it does not answer;
+  which the storage check lists as unavailable when it does not answer.
+  It also runs four long-term growth and bloat checks
+  (``assistant_gateway.storage_growth``): databases crossing 10 GB and doublings
+  (with top-10 largest tables), knowledge base crossing 10,000 pages or 1 GB
+  (plus a note listing pages with 20+ revisions), ``exports/`` + ``import/``
+  combined crossing 5 GB (never auto-deleting), and SQLite databases still in
+  ``auto_vacuum=NONE`` (>10 MB, >30% free pages) with compaction instructions;
 - the team's protocol 1 work and dead-letter streams that are filling up
   (``assistant_gateway.queue_capacity``), each against its own limit: a problem
   at ``transport.queues.warn_at_percent``. A stream list that fails marks the
   message server unavailable;
-- people's stored-data totals that the manager stopped measuring
-  (``assistant_gateway.storage_usage``), a warning: those people get no
-  storage notices meanwhile;
+- people's and team-owned stored-data totals
+  (``assistant_gateway.storage_usage``): warnings when measurements are out of
+  date and a note showing the team-owned data breakdown;
 - hosted MCP servers set to run whose sidecar the broker could not start
   (``mcp_control.hosting``, the failure the broker keeps beside each server's
   running state), a problem: agents cannot use their tools;
@@ -93,6 +99,7 @@ from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.model_key_endpoints import configured_model_endpoints
 from assistant_gateway.queue_capacity import QueueCapacity
 from assistant_gateway.storage_capacity import StorageCapacity, tells_administrators
+from assistant_gateway.storage_growth import is_lower_db_size_tier_of_previous
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
     AccessNoticeV1,
@@ -232,7 +239,7 @@ class StatusPage:
         jetstream_usage: Callable[[], Awaitable[Any]] = _no_message_storage,
         queues: QueueCapacity | None = None,
         team_streams: Callable[[], Awaitable[Any]] = _no_team_streams,
-        person_storage_totals: Callable[[], StatusFindingV1 | None] = lambda: None,
+        person_storage_totals: Callable[[], StatusFindingV1 | Sequence[StatusFindingV1] | None] = lambda: None,
         team_findings: Callable[[], Sequence[StatusFindingV1]] = lambda: (),
         agent_findings: Callable[[], Awaitable[Sequence[StatusFindingV1]]] = _no_agent_findings,
         admin_notify_no_target_events: Callable[[], Sequence[Any]] = lambda: (),
@@ -303,8 +310,13 @@ class StatusPage:
         problems = [item for item in report.findings if _tells_administrators(item)]
         current = frozenset(item.finding_id for item in problems)
         previous = await asyncio.to_thread(self._previous_problems.load)
-        if current - previous:
-            await self._send_problems_notice(problems, new=current - previous)
+        new = frozenset(
+            finding_id
+            for finding_id in (current - previous)
+            if not is_lower_db_size_tier_of_previous(finding_id, previous)
+        )
+        if new:
+            await self._send_problems_notice(problems, new=new)
         # A source that could not be asked hides its problems for this check only: keep them, so
         # they are not announced again when it answers.
         remembered = current | previous if report.unavailable_sources else current
@@ -607,16 +619,20 @@ class StatusPage:
 
     def _person_storage_findings(self, unavailable: list[str]) -> list[StatusFindingV1]:
         try:
-            finding = self._person_storage_totals()
+            result = self._person_storage_totals()
         except Exception as exc:  # noqa: BLE001 - listed as unavailable, never shown as current
             LOGGER.warning(
-                "The Status page could not read people's stored-data totals. event=status_person_storage_unreadable "
+                "The Status page could not read stored-data totals. event=status_person_storage_unreadable "
                 "error=%s",
                 exc,
             )
             unavailable.append(PERSON_STORAGE_SOURCE)
             return []
-        return [finding] if finding is not None else []
+        if result is None:
+            return []
+        if isinstance(result, StatusFindingV1):
+            return [result]
+        return list(result)
 
     def _configuration_findings(self) -> list[StatusFindingV1]:
         findings = [] if self._config.authorization.enabled else [_AUTHORIZATION_OFF]

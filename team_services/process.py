@@ -370,6 +370,7 @@ def team_operations(
         blobs=blob_service,
         access_service=merge_access,
         request_conflict_checks=config.agent.request_conflict_checks,
+        send_notice_once=access_repo.create_notice_if_absent,
     )
     conversations = ConversationStore(db_path=storage.sqlite_path or "", storage_settings=storage, logger=_LOGGER,
                                       artifacts_dir=config.layout.conversation_artifacts_dir)

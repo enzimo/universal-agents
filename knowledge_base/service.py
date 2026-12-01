@@ -68,6 +68,7 @@ from knowledge_base.records import (
     PageMerge,
     SearchHit,
 )
+from knowledge_base.milestones import NoticeSender, notify_revision_milestone_if_needed
 from knowledge_base.sensitive_content import SensitiveContentRules
 from knowledge_base.text import link_targets, overlaps, query_terms, slugify, text_fingerprint, written_links
 from storage.operation_outcomes import CommandOutcome
@@ -181,6 +182,7 @@ class KnowledgeService:
         *,
         settings: KnowledgeSettings,
         personal_texts: Optional[PersonalTexts] = None,
+        send_notice_once: Optional[NoticeSender] = None,
         logger: Optional[logging.Logger] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -191,6 +193,7 @@ class KnowledgeService:
             (pattern.name, pattern.pattern) for pattern in settings.sensitive_content.blocked_patterns
         )
         self._personal_texts = personal_texts
+        self._send_notice_once = send_notice_once
         self._logger = logger or logging.getLogger(__name__)
         self._clock = clock
 
@@ -483,6 +486,7 @@ class KnowledgeService:
             write_key=write_key,
             command_outcome=_confirming(command_outcome, review),
         )
+        self._maybe_notify_revision_milestone(page)
         receipt = self._write_receipt(actor, write_key)
         return WriteResult(page=page, review_kinds=review, receipt=receipt)
 
@@ -563,6 +567,7 @@ class KnowledgeService:
             now=self._clock(),
             command_outcome=command_outcome,
         )
+        self._maybe_notify_revision_milestone(changed)
         return WriteResult(page=changed)
 
     # -- contributions -----------------------------------------------------------------
@@ -741,6 +746,7 @@ class KnowledgeService:
             now=self._clock(),
             command_outcome=command_outcome,
         )
+        self._maybe_notify_revision_milestone(published)
         return WriteResult(page=published)
 
     def reject_contribution(self, actor: KnowledgeActor, contribution_id: str, *, reason: str) -> KnowledgeContribution:
@@ -811,6 +817,7 @@ class KnowledgeService:
             now=self._clock(),
             command_outcome=command_outcome,
         )
+        self._maybe_notify_revision_milestone(changed)
         return WriteResult(page=changed)
 
     def merge(
@@ -879,6 +886,8 @@ class KnowledgeService:
             now=self._clock(),
             command_outcome=command_outcome,
         )
+        self._maybe_notify_revision_milestone(stored_source)
+        self._maybe_notify_revision_milestone(stored_target)
         return MergeResult(source=stored_source, target=stored_target, review_kinds=review)
 
     def _require_mergeable(self, actor: KnowledgeActor, source: KnowledgePage, target: KnowledgePage) -> None:
@@ -978,6 +987,17 @@ class KnowledgeService:
         return self._repository.page_problems(team_id=actor.team_id, stale_before=stale_before, limit=50)
 
     # -- rules -------------------------------------------------------------------------
+
+    def _maybe_notify_revision_milestone(self, page: KnowledgePage) -> None:
+        if self._send_notice_once is None:
+            return
+        notify_revision_milestone_if_needed(
+            self._repository,
+            page,
+            send_notice_once=self._send_notice_once,
+            now=self._clock(),
+            event_logger=self._logger,
+        )
 
     def _require_enabled(self) -> None:
         if not self._settings.enabled:
@@ -1259,6 +1279,7 @@ def knowledge_service_for(
     *,
     settings: KnowledgeSettings,
     personal_memory: Any = None,
+    send_notice_once: Optional[NoticeSender] = None,
     logger: Optional[logging.Logger] = None,
 ) -> KnowledgeService:
     """The knowledge service on a store, with a person's memories for the overlap check.
@@ -1273,5 +1294,11 @@ def knowledge_service_for(
             return []
         return [fact.fact_text for fact in personal_memory.list_usermem(canonical_user_id=person_id)]
 
-    return KnowledgeService(repository, settings=settings, personal_texts=personal_texts, logger=logger)
+    return KnowledgeService(
+        repository,
+        settings=settings,
+        personal_texts=personal_texts,
+        send_notice_once=send_notice_once,
+        logger=logger,
+    )
 

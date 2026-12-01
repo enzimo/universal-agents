@@ -540,7 +540,12 @@ successful retention pass, the **Status** page displays a warning.
   human conversations and completed human tasks, scheduled runs that notified
   someone or are still pending/running, unread Inbox notices, all lasting access
   grants, active unexpired web tokens, and all knowledge pages and revision
-  history (`knowledge_pages` and `knowledge_revisions`).
+  history (`knowledge_pages` and `knowledge_revisions`). Because every
+  knowledge page revision is kept forever, administrators receive one silent
+  Inbox notice when any page reaches 20, 50, or 100 revisions (personal pages
+  are identified only by their opaque page ID, never by title or slug), and
+  pages with 20 or more revisions appear on the **Status** page and in the
+  Knowledge Curator's report.
 - **Quiet scheduled runs (14 days):** Finished scheduled runs whose delivery was
   suppressed or not applicable (did not notify anyone), together with their
   paired archive/tag/delta/snapshot rows and emptied timer-only threads.
@@ -582,7 +587,9 @@ truncates the WAL. If disk headroom is too tight, startup logs a warning and
 continues normally without failing. After retention passes delete rows, SQLite
 reclaims up to 500 freelist pages incrementally (`PRAGMA incremental_vacuum`).
 
-If startup skipped migration due to tight disk space, you can reclaim space
+If startup skipped migration due to tight disk space, the **Status** page flags
+any `auto_vacuum=NONE` SQLite database over 10 MB whose free pages exceed 30%
+(with one silent Inbox notice to administrators). You can reclaim space
 manually while the instance is stopped:
 
 ```bash
@@ -603,10 +610,20 @@ and chat uploads still kept.
 ```yaml
 gateway:
   storage_warnings:
-    person_step_gb: 5   # 0 turns these notices off
+    person_step_gb: 5   # 0 turns personal storage notices off
+    team_step_gb: 5     # 0 turns team-owned storage notices off
 ```
 
-Administrators can also change the step, and the levels below, in
+Team-owned data — team knowledge pages and all their revisions, the team memory
+graph (`memory_*` tables), `workspaces/team/`, and `workspaces/agents/`
+(measured without following symbolic links) — is also measured once a day.
+Each time the team total passes another multiple of `team_step_gb` (5 GB by
+default, 0 off), administrators receive one silent Inbox notice with the
+category breakdown, and the **Status** page shows the latest breakdown as a
+note (and warns if measurement falls behind). Lowering team storage below an
+announced step resets the watermark so growing past it again announces anew.
+
+Administrators can also change both steps, and the levels below, in
 **Settings → Team → File Retention**; the next check uses them, without a
 restart.
 
@@ -644,6 +661,25 @@ gateway:
 If a disk cannot be measured, Status reports that its free space is unknown
 and asks administrators to check the folder's availability and permissions.
 Other disks and the message server still show their results.
+
+Status also watches four long-term growth and bloat thresholds, sending one
+silent administrator Inbox notice when each threshold is entered (never
+repeating across restarts or rechecks while the condition holds, and never
+sending chat messages):
+
+- **Large databases (10 GB and doublings):** when any SQLite database (file
+  plus `-wal`) or PostgreSQL database reaches 10 GB, 20 GB, 40 GB, 80 GB, and
+  so on, Status lists the 10 largest tables by bytes in **Technical Details**.
+- **Large knowledge base:** when the knowledge base reaches 10,000 pages or
+  1 GB of page and revision text (alongside a Status note listing pages with
+  20 or more revisions).
+- **Large transfer archives (`exports/` and `import/`):** when finished export
+  and import folders combined reach 5 GB. Universal Agents never auto-deletes
+  archive files in `exports/` or `import/`; the notice reminds administrators to
+  delete finished backups they no longer need.
+- **Uncompacted SQLite free pages:** when a SQLite database is still in
+  `auto_vacuum=NONE`, exceeds 10 MB, and has more than 30% unused free pages,
+  Status shows `assistant_cli.py storage compact` instructions.
 
 The bundled NATS server sets no limit for stored messages, so the page notes
 how much they take instead of a percentage; they are on the instance's disk.

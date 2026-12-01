@@ -451,6 +451,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "gateway.users.removed_data_retention_days": "Days a removed person's folder, personal memory, own knowledge pages and conversations are held for /user restore before a maintenance run deletes them. 0 deletes them at the next maintenance run.",
     "gateway.storage_warnings": "When people hear that the data the team stores for them has grown, and when administrators hear that storage is filling up. Administrators can also change these in Settings > Team.",
     "gateway.storage_warnings.person_step_gb": "Each person gets one Inbox notice when their stored data (chats, completed tasks, their files and folder) passes each multiple of this many GB (1 GB = 1,000,000,000 bytes); the gateway and the manager measure it daily. 0 turns these notices off.",
+    "gateway.storage_warnings.team_step_gb": "Administrators get one silent Inbox notice when team-owned stored data (team knowledge pages and revisions, memory graph, workspaces/team, and workspaces/agents) passes each multiple of this many GB (1 GB = 1,000,000,000 bytes); the manager measures it daily. 0 turns these notices off.",
     "gateway.storage_warnings.nearing_limit_percent": "The Status page warns, and administrators get one Inbox notice, when a disk the instance uses or the message server's storage reaches this percent of its limit.",
     "gateway.storage_warnings.nearly_full_percent": "At this percent of its limit the Status page reports a problem and administrators get another notice. Must be above nearing_limit_percent.",
     "state": "Manager, task-history, schedule, and heartbeat state settings.",
@@ -1791,16 +1792,17 @@ class GatewayUsersSettings(BaseModel):
 
 
 class StorageWarningSettings(BaseModel):
-    """When people hear that the data the team stores for them has grown (``assistant_gateway.storage_usage``)."""
+    """When people and administrators hear that stored data has grown (``assistant_gateway.storage_usage``)."""
 
     person_step_gb: int = GATEWAY_DEFAULTS.storage_warnings_person_step_gb.value
+    team_step_gb: int = GATEWAY_DEFAULTS.storage_warnings_team_step_gb.value
     nearing_limit_percent: int = GATEWAY_DEFAULTS.storage_warnings_nearing_limit_percent.value
     nearly_full_percent: int = GATEWAY_DEFAULTS.storage_warnings_nearly_full_percent.value
 
-    @field_validator("person_step_gb", mode="before")
+    @field_validator("person_step_gb", "team_step_gb", mode="before")
     @classmethod
-    def _step_in_range(cls, value: Any) -> int:
-        name = "gateway.storage_warnings.person_step_gb"
+    def _step_in_range(cls, value: Any, info: Any) -> int:
+        name = f"gateway.storage_warnings.{info.field_name}"
         parsed = whole_number(value, name=name)
         if not 0 <= parsed <= MAX_STORAGE_WARNING_STEP_GB:
             raise ValueError(f"{name} must be from 0 (no notices) to {MAX_STORAGE_WARNING_STEP_GB}.")

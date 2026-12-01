@@ -21,10 +21,12 @@ from custom_agents.change_writers import verified_work
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.runtime_context import active_task_context, get_agent_ref
 from custom_tools.tool_results import failed
+from knowledge_base.milestones import NoticeSender
 from knowledge_base.records import CODE_DISABLED, KnowledgeActor, KnowledgeError, KnowledgePage, SearchHit
 from knowledge_base.service import DraftInput, KnowledgeService, PageView, WriteResult, knowledge_service_for
 from knowledge_base.vocabulary import ActorKind
 from runtime_settings.knowledge import knowledge_settings
+from storage.access_repository import AccessRepository
 
 _PENDING_MESSAGE = (
     "Team pages change only after review, because this work is for one person: the knowledge curator "
@@ -39,6 +41,13 @@ def _error_payload(code: str, message: str) -> dict[str, Any]:
 
 def _error(code: str, message: str) -> str:
     return json.dumps(_error_payload(code, message))
+
+
+def _notice_sender(agent: Any) -> Optional[NoticeSender]:
+    storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
+    if storage is None:
+        return None
+    return lambda notice: AccessRepository(storage).create_notice_if_absent(notice)
 
 
 def knowledge_service(agent: Any) -> KnowledgeService:
@@ -58,6 +67,7 @@ def knowledge_service(agent: Any) -> KnowledgeService:
         repository,
         settings=settings,
         personal_memory=getattr(agent, "_pinned_memory_repository", None),
+        send_notice_once=_notice_sender(agent),
         logger=getattr(agent, "_logger", None),
     )
 

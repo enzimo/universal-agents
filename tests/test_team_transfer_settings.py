@@ -215,6 +215,7 @@ def test_a_previous_export_keeps_its_values_and_the_new_settings_keep_their_defa
     assert imported.tool_policy.output_retention_days == (0 if exported_version >= 7 else 90)
     assert imported.gateway.storage_warnings.model_dump() == {
         "person_step_gb": 7 if exported_version >= 8 else 5,
+        "team_step_gb": 5,
         "nearing_limit_percent": 80,
         "nearly_full_percent": 95,
     }
@@ -926,3 +927,40 @@ def test_version_21_export_upgrades_with_row_retention_defaults_and_v22_carries_
     assert imported_v22.retention.activity_events_days == 30
     assert imported_v22.retention.execution_records_days == 120
     assert imported_v22.agent.schedule_workers.retention_days == 0
+
+
+def test_version_22_export_upgrades_with_team_step_gb_default_and_v23_carries_choice(
+    tmp_path: Path,
+) -> None:
+    """Settings v23 adds gateway.storage_warnings.team_step_gb (default 5 GB, 0 off)."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    class ExportedAsV22(SettingsSection):
+        schema_version = 22
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("gateway", "storage_warnings", "person_step_gb"), value=9)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path, _config = _old_instance(tmp_path / "src-v22")
+    target = tmp_path / "from-v22"
+    plan = _import(_export(tmp_path / "src-v22", path, ExportedAsV22()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported_v22 = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported_v22.gateway.storage_warnings.person_step_gb == 9
+    assert imported_v22.gateway.storage_warnings.team_step_gb == 5
+
+    def set_team_step(config: Any) -> None:
+        config.gateway.storage_warnings.team_step_gb = 12
+
+    path2, _config2 = _old_instance(tmp_path / "src-v23", set_team_step)
+    out2 = _export(tmp_path / "src-v23", path2)
+    assert {record.dotted: record.value for record in _records(out2)} == {
+        "gateway.storage_warnings.team_step_gb": 12,
+    }
+    target2 = tmp_path / "to-v23"
+    plan2 = _import(out2, target2, dry_run=False)
+    assert not plan2.by_outcome(RecordOutcome.REFUSED)
+    imported_v23 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
+    assert imported_v23.gateway.storage_warnings.team_step_gb == 12

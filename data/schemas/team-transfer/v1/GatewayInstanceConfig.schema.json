@@ -4302,7 +4302,7 @@
       "type": "object"
     },
     "StorageWarningSettings": {
-      "description": "When people hear that the data the team stores for them has grown (``assistant_gateway.storage_usage``).",
+      "description": "When people and administrators hear that stored data has grown (``assistant_gateway.storage_usage``).",
       "properties": {
         "nearing_limit_percent": {
           "default": 80,
@@ -4317,6 +4317,11 @@
         "person_step_gb": {
           "default": 5,
           "title": "Person Step Gb",
+          "type": "integer"
+        },
+        "team_step_gb": {
+          "default": 5,
+          "title": "Team Step Gb",
           "type": "integer"
         }
       },

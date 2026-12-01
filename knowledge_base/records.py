@@ -204,6 +204,38 @@ class ActivityReport:
 
 
 @dataclass(frozen=True)
+class HighRevisionPage:
+    """One knowledge page at or above ``LOWEST_REVISION_MILESTONE`` revisions.
+
+    ``slug`` and ``title`` are stored for team pages; callers reporting to
+    administrators or on the Status page must never expose them when
+    ``space is KnowledgeSpace.PERSONAL``.
+    """
+
+    page_id: str
+    team_id: str
+    space: KnowledgeSpace
+    slug: str
+    title: str
+    revision: int
+    status: PageStatus
+
+
+@dataclass(frozen=True)
+class KnowledgeBaseStats:
+    """Aggregate knowledge base size across all pages (active and archived) and revisions."""
+
+    page_count: int
+    text_bytes: int
+    high_revision_pages: tuple[HighRevisionPage, ...] = ()
+    high_revision_count: int | None = None
+
+    @property
+    def total_high_revision_pages(self) -> int:
+        return len(self.high_revision_pages) if self.high_revision_count is None else self.high_revision_count
+
+
+@dataclass(frozen=True)
 class PageProblems:
     """Deterministic checks of the team space (llm-wiki style lint)."""
 
@@ -211,6 +243,7 @@ class PageProblems:
     stale_pages: list[tuple[str, str]]  # (page, last updated)
     pages_with_open_notes: list[tuple[str, int]]
     duplicate_pages: list[tuple[str, str]]  # (canonical page, exact duplicate)
+    high_revision_pages: list[tuple[str, int]] = field(default_factory=list)  # (page, revision count)
 
 
 @dataclass(frozen=True)

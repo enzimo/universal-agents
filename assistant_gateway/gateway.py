@@ -1904,7 +1904,7 @@ class UserGateway:
                 send_notice_once=self.access_inbox.send_notice_once,
                 stopped_receivers=resolved_manager_runtime.stopped_receivers,
                 storage=self.stored_data.capacity,
-                person_storage_totals=self.stored_data.usage.stale_finding,
+                person_storage_totals=self.stored_data.usage.status_findings,
                 jetstream_usage=resolved_manager_runtime.jetstream_usage,
                 queues=build_queue_capacity(config, storage=self.stored_data.capacity),
                 team_streams=lambda: resolved_manager_runtime.team_streams(config.manager.team_id),

@@ -141,7 +141,8 @@ class SettingsSection:
     # 22: retention.* grouped database row retention settings joined (quiet_scheduled_runs_days=14,
     #     audit_history_days=90, activity_events_days=45, execution_records_days=60) and
     #     agent.schedule_workers.retention_days now allows 0..3650 (0 keeps forever).
-    schema_version: ClassVar[int] = 22
+    # 23: gateway.storage_warnings.team_step_gb (default 5 GB, 0 turns off) joined it.
+    schema_version: ClassVar[int] = 23
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -851,10 +852,12 @@ __all__ = [
 # audit_history_days=90, activity_events_days=45, execution_records_days=60) and widened
 # agent.schedule_workers.retention_days to allow 0..3650 (0 keeps forever); older exports take the
 # new defaults while explicit choices travel unchanged.
+# V23 added gateway.storage_warnings.team_step_gb (default 5 GB, 0 off); older exports omit it and
+# take the 5 GB default while explicit choices travel unchanged.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 22 reads them: retired settings dropped, a replica count as a whole number."""
+    """An older export's records as version 23 reads them: retired settings dropped, a replica count as a whole number."""
 
     retired = {
         RETIRED_PRESENCE_SETTING,
@@ -872,6 +875,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21):
+for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

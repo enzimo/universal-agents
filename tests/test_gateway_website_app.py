@@ -1896,6 +1896,7 @@ async def test_file_retention_is_shown_to_members_and_saved_only_by_those_who_ma
         "schedule_receipts_days": 0,
         "execution_records_days": 90,
         "person_step_gb": 10,
+        "team_step_gb": 15,
         "nearing_limit_percent": 75,
         "nearly_full_percent": 90,
     }
@@ -1948,6 +1949,7 @@ async def test_file_retention_is_shown_to_members_and_saved_only_by_those_who_ma
         "execution_records_days": 60,
         "max_days": 3650,
         "person_step_gb": 5,
+        "team_step_gb": 5,
         "nearing_limit_percent": 80,
         "nearly_full_percent": 95,
         "max_step_gb": 10_000,
@@ -1982,9 +1984,16 @@ async def test_file_retention_is_shown_to_members_and_saved_only_by_those_who_ma
     assert without_outputs_payload["audit_history_days"] == 120
     assert without_outputs_payload["schedule_receipts_days"] == 0
     assert uploads.retention_days == 30
-    assert (saved_payload["person_step_gb"], saved_payload["nearly_full_percent"]) == (10, 90)
-    assert (reloaded.gateway.storage_warnings.person_step_gb, reloaded.gateway.storage_warnings.nearing_limit_percent) == (10, 75)
-    assert usage.step_gb == 10 and capacity.nearing_limit_percent == 75
+    assert (saved_payload["person_step_gb"], saved_payload["team_step_gb"], saved_payload["nearly_full_percent"]) == (
+        10, 15, 90
+    )
+    assert without_outputs_payload["team_step_gb"] == 15
+    assert (
+        reloaded.gateway.storage_warnings.person_step_gb,
+        reloaded.gateway.storage_warnings.team_step_gb,
+        reloaded.gateway.storage_warnings.nearing_limit_percent,
+    ) == (10, 15, 75)
+    assert usage.step_gb == 10 and usage.team_step_gb == 15 and capacity.nearing_limit_percent == 75
 
 
 @pytest.mark.asyncio

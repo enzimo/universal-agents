@@ -1424,6 +1424,18 @@ run. Each notice is sent once per list. The run only gets the counts. When a
 person asks about such a notice, explain it; they remove a schedule with
 `/delete schedule <id>` or keep it with `/resume schedule <id>`.
 
+Knowledge page revisions are kept forever (never pruned). The manager's daily
+storage-usage pass reconciles silent administrator Inbox notices when any page
+reaches 20, 50, or 100 revisions and measures team-owned data for step notices
+configured by `gateway.storage_warnings.team_step_gb` in **Settings → Team →
+File Retention**. On the Status page, administrators also see warnings (with
+one silent Inbox notice per threshold entry) for databases over 10 GB and each
+doubling (listing the top 10 largest tables), knowledge bases over 10,000 pages
+or 1 GB (plus a note for pages with 20+ revisions), `exports/` + `import/`
+combined over 5 GB (archive files are never auto-deleted), and SQLite
+`auto_vacuum=NONE` databases over 10 MB with >30% free pages needing
+`assistant_cli.py storage compact`.
+
 When `inspect_tool_result_artifact` or `web_artifact_inspect` answers
 `deleted_by_retention`, or a conversation's artifact list says an output was
 deleted under the retention policy, the output is gone and only its summary
