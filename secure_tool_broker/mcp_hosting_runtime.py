@@ -183,11 +183,23 @@ async def _drain_sidecar_output(
 
 
 async def _await_drainer_eof(drainer: asyncio.Task[None] | None) -> None:
-    """Wait briefly for an exited sidecar's drainer to flush remaining buffered output."""
+    """Wait briefly for an exited sidecar's drainer to flush remaining buffered output.
 
-    if drainer is not None and not drainer.done():
-        with suppress(TimeoutError, asyncio.CancelledError):
-            await asyncio.wait_for(asyncio.shield(drainer), timeout=_DRAIN_EOF_GRACE_SECONDS)
+    Caller cancellation always propagates so a cancelled start is never recorded as a
+    sidecar start failure; only a timeout or an independently cancelled drainer ends
+    the wait quietly.
+    """
+
+    if drainer is None or drainer.done():
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(drainer), timeout=_DRAIN_EOF_GRACE_SECONDS)
+    except TimeoutError:
+        return
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if (current is not None and current.cancelling() > 0) or not drainer.cancelled():
+            raise
 
 
 async def _finish_drainer(drainer: asyncio.Task[None] | None) -> None:

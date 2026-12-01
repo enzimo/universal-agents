@@ -531,3 +531,53 @@ def test_prune_context_dumps_removes_old_preserves_recent_handles_disabled_and_r
     assert linked_result.dumps_removed == 0
     assert linked_result.skipped == 1
     assert outside_file.exists()
+
+
+def test_prune_context_dumps_preserves_fresh_empty_task_dir_and_continues_past_unreadable_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+    import os
+    from datetime import datetime, timedelta, timezone
+
+    from custom_agents.context_debug_dump import prune_context_dumps
+
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    old_ts = (now - timedelta(days=20)).timestamp()
+    recent_ts = (now - timedelta(minutes=5)).timestamp()
+
+    dumps_root = _dump_dir(tmp_path)
+    fresh_empty = dumps_root / "task_fresh_empty"
+    fresh_empty.mkdir(parents=True)
+    os.utime(fresh_empty, (recent_ts, recent_ts))
+
+    old_empty = dumps_root / "task_old_empty"
+    old_empty.mkdir(parents=True)
+    os.utime(old_empty, (old_ts, old_ts))
+
+    valid_old_dump = dumps_root / "task_valid" / "20261101T000000Z_post"
+    valid_old_dump.mkdir(parents=True)
+    (valid_old_dump / "post_metadata.json").write_text("{}", encoding="utf-8")
+    os.utime(valid_old_dump / "post_metadata.json", (old_ts, old_ts))
+    os.utime(valid_old_dump, (old_ts, old_ts))
+
+    unreadable_task = dumps_root / "task_unreadable"
+    unreadable_task.mkdir(parents=True)
+
+    real_stat = os.stat
+
+    def failing_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if path == "task_unreadable":
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "stat", failing_stat)
+    result = prune_context_dumps(dumps_root, retention_days=14, now=now.timestamp())
+
+    assert fresh_empty.exists(), "fresh empty task dir must be preserved against cross-process creation race"
+    assert not old_empty.exists(), "old empty task dir past retention should be removed"
+    assert not valid_old_dump.exists(), "sweep must continue past unreadable entry"
+    assert not (dumps_root / "task_valid").exists()
+    assert result.dumps_removed == 1
+    assert result.failures >= 1

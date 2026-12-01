@@ -189,11 +189,14 @@ def _prune_task_dump_entry(
     cutoff: float,
     result: ContextDumpPruneResult,
 ) -> None:
+    entry_path = task_path / entry_name
     try:
         info = os.stat(entry_name, dir_fd=task_fd, follow_symlinks=False)
     except FileNotFoundError:
         return
-    entry_path = task_path / entry_name
+    except OSError as exc:
+        note_open_failure(result, entry_path, exc)
+        return
     if stat.S_ISDIR(info.st_mode):
         if info.st_mtime < cutoff and remove_folder_tree(task_fd, entry_name, entry_path, result):
             result.dumps_removed += 1
@@ -210,6 +213,7 @@ def _prune_task_dump_entry(
 def _prune_task_dump_dir(
     root_fd: int,
     task_name: str,
+    task_info: os.stat_result,
     task_path: Path,
     cutoff: float,
     result: ContextDumpPruneResult,
@@ -219,13 +223,25 @@ def _prune_task_dump_dir(
     except OSError as exc:
         note_open_failure(result, task_path, exc)
         return
+    removed_before = result.dumps_removed + result.files_removed + result.folders_removed
+    is_empty = False
     try:
-        for entry_name in os.listdir(task_fd):
+        try:
+            entries = os.listdir(task_fd)
+        except OSError as exc:
+            note_open_failure(result, task_path, exc)
+            return
+        for entry_name in entries:
             _prune_task_dump_entry(task_fd, entry_name, task_path, cutoff, result)
-        is_empty = not os.listdir(task_fd)
+        try:
+            is_empty = not os.listdir(task_fd)
+        except OSError as exc:
+            note_open_failure(result, task_path, exc)
+            return
     finally:
         os.close(task_fd)
-    if is_empty:
+    emptied_now = (result.dumps_removed + result.files_removed + result.folders_removed) > removed_before
+    if is_empty and (emptied_now or task_info.st_mtime < cutoff):
         try:
             os.rmdir(task_name, dir_fd=root_fd)
             result.folders_removed += 1
@@ -261,14 +277,22 @@ def prune_context_dumps(
         return result
     cutoff = retention_cutoff(retention_days, now)
     try:
-        for task_name in os.listdir(root_fd):
+        try:
+            task_names = os.listdir(root_fd)
+        except OSError as exc:
+            note_open_failure(result, target, exc)
+            return result
+        for task_name in task_names:
+            task_path = target / task_name
             try:
                 info = os.stat(task_name, dir_fd=root_fd, follow_symlinks=False)
             except FileNotFoundError:
                 continue
-            task_path = target / task_name
+            except OSError as exc:
+                note_open_failure(result, task_path, exc)
+                continue
             if stat.S_ISDIR(info.st_mode):
-                _prune_task_dump_dir(root_fd, task_name, task_path, cutoff, result)
+                _prune_task_dump_dir(root_fd, task_name, info, task_path, cutoff, result)
             else:
                 note_skipped(result, task_path, SKIPPED_NOT_FILE_OR_FOLDER)
     finally:

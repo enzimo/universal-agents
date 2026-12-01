@@ -1722,3 +1722,55 @@ async def test_hosted_mcp_drainer_keeps_draining_on_symlink_and_cleans_up_on_dea
     assert "event=mcp_host_sidecar_log_write_failed" in caplog.text
     # Startup buffer kept only the newest 128 KiB tail.
     assert len(startup_buffer.text()) == hosting_runtime._STARTUP_BUFFER_MAX_BYTES
+
+
+@pytest.mark.asyncio
+async def test_cancelling_start_during_drainer_eof_propagates_cancellation_and_records_no_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    config = _supervisor_config(tmp_path)
+    definition = _saved(config, _echo_definition(_free_port(), lifecycle=HostedMCPLifecycle.RUNNING))
+    hosted_server_id = definition.hosted_server_id
+    supervisor = MCPHostedProcessSupervisor(config)
+    drainer_waiting = asyncio.Event()
+    release_drainer = asyncio.Event()
+
+    async def slow_drainer(*_args: Any, **_kwargs: Any) -> None:
+        drainer_waiting.set()
+        await release_drainer.wait()
+
+    class _ExitedProcess:
+        pid = 424242
+        returncode = 1
+        stdout = None
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            return None
+
+        async def wait(self) -> int:
+            return 1
+
+    async def fake_spawn(*_args: Any, **_kwargs: Any) -> _ExitedProcess:
+        return _ExitedProcess()
+
+    monkeypatch.setattr(hosting_runtime, "_drain_sidecar_output", slow_drainer)
+    monkeypatch.setattr(hosting_runtime, "_DRAIN_EOF_GRACE_SECONDS", 5.0)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+
+    with caplog.at_level(logging.WARNING):
+        start_task = asyncio.create_task(supervisor.start(hosted_server_id))
+        await asyncio.wait_for(drainer_waiting.wait(), timeout=5.0)
+        # Allow start_task to enter _wait_ready -> _await_drainer_eof on the exited process.
+        await asyncio.sleep(0.05)
+        start_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_task
+    release_drainer.set()
+    await supervisor.close()
+
+    assert hosted_server_id not in supervisor._failed_starts
+    assert supervisor.store.start_failure(hosted_server_id) is None
+    assert "event=mcp_host_sidecar_start_cancelled" in caplog.text

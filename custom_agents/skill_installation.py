@@ -1495,6 +1495,37 @@ def _remove_quarantine_folder(
     return True
 
 
+def _remove_report_if_present(
+    reports_fd: int | None, name: str, shown: Path, result: SkillStagingPruneResult
+) -> bool:
+    """Remove an optional scan report file; False means it exists but could not be safely removed."""
+
+    if reports_fd is None:
+        return True
+    try:
+        info = os.stat(name, dir_fd=reports_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        note_open_failure(result, shown, exc)
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        note_skipped(result, shown, SKIPPED_NOT_FILE_OR_FOLDER)
+        return False
+    try:
+        os.unlink(name, dir_fd=reports_fd)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        if exc.errno != errno.ENOENT:
+            note_skipped(result, shown, SKIPPED_CANNOT_REMOVE, failed=True)
+            return False
+        return True
+    result.files_removed += 1
+    result.bytes_removed += info.st_size
+    return True
+
+
 def _prune_one_install_plan(
     subdirs: Mapping[str, int | None],
     root: Path,
@@ -1514,18 +1545,22 @@ def _prune_one_install_plan(
     expires_at = _read_plan_expiry(plans_fd, name, root / "plans" / name, result)
     if expires_at is None or expires_at > cutoff_dt or _entry_exists_no_follow(receipts_fd, name):
         return
-    # Remove quarantine and reports before unlinking the plan so a mid-sweep crash
-    # leaves the plan behind for the next pass to finish cleanly.
+    # Remove quarantine and reports before unlinking the plan so a mid-sweep crash or
+    # symlinked/unremovable artifact leaves the plan behind for the next pass to retry.
     if not _remove_quarantine_folder(subdirs["quarantine"], change_id, root, result):
         return
     reports_fd = subdirs["reports"]
-    _unlink_regular_file(reports_fd, f"{change_id}.json", root / "reports" / f"{change_id}.json", result)
-    _unlink_regular_file(
+    if not _remove_report_if_present(
+        reports_fd, f"{change_id}.json", root / "reports" / f"{change_id}.json", result
+    ):
+        return
+    if not _remove_report_if_present(
         reports_fd,
         f"{change_id}.semantic.json",
         root / "reports" / f"{change_id}.semantic.json",
         result,
-    )
+    ):
+        return
     if _unlink_regular_file(plans_fd, name, root / "plans" / name, result):
         result.plans_removed += 1
 
@@ -1688,7 +1723,7 @@ def prune_expired_skill_staging(
             subdirs[name] = fd
             if not ok:
                 failed_subdirs.add(name)
-        if "receipts" not in failed_subdirs:
+        if not ({"receipts", "quarantine", "reports"} & failed_subdirs):
             _prune_expired_install_plans(subdirs, root, cutoff_dt, result)
         if "plans" not in failed_subdirs:
             _prune_orphan_quarantine(subdirs, root, cutoff, result)

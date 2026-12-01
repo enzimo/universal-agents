@@ -397,3 +397,45 @@ async def test_gateway_startup_retention_loop_sweeps_attachment_copies_even_when
     assert not old_copy2.exists()
     assert recent_copy.exists()
     assert "event=upload_prune_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_gateway_stored_data_wires_attachment_copies_dir_into_upload_retention(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from assistant_gateway.gateway import _stored_data
+
+    config = GatewayInstanceConfig.create(
+        instance_name="gateway_retention",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_retention",
+        timezone="UTC",
+    )
+    config.interactive_apps.internal_website.attachments.retention_days = 0
+
+    copies_dir = config.layout.attachment_copies_dir
+    copies_dir.mkdir(parents=True, exist_ok=True)
+    old_copy = copies_dir / "attachment-stale.bin"
+    recent_copy = copies_dir / "attachment-fresh.bin"
+    old_copy.write_bytes(b"stale")
+    recent_copy.write_bytes(b"fresh")
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=2)).timestamp()
+    os.utime(old_copy, (old_ts, old_ts))
+
+    stored = _stored_data(
+        config,
+        state_store=SimpleNamespace(delivery_repository=_RecordingRecords()),  # type: ignore[arg-type]
+        access_inbox=SimpleNamespace(
+            access_store=lambda: None,
+            send_notice_once=lambda **_kwargs: None,
+        ),  # type: ignore[arg-type]
+        person_changes=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert stored.uploads._attachment_copies_dir == config.layout.attachment_copies_dir
+    await stored.uploads.run_once()
+    assert not old_copy.exists()
+    assert recent_copy.exists()

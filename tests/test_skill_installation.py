@@ -791,3 +791,50 @@ def test_prune_expired_skill_staging_skips_dependent_passes_when_reference_dir_i
     assert applied_plan.exists()
     assert applied_report.exists()
     assert uninst_plan.exists()
+
+
+def test_prune_expired_skill_staging_preserves_plan_when_quarantine_dir_or_report_is_symlinked(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from custom_agents.skill_installation import prune_expired_skill_staging
+
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    expired_iso = (now - timedelta(days=10)).isoformat()
+
+    # Case 1: quarantine/ itself is a symlink -> expired install plan and reports must stay intact.
+    root1 = tmp_path / "case1" / "skill-installation"
+    for name in ("plans", "reports", "receipts"):
+        (root1 / name).mkdir(parents=True)
+    external_q = tmp_path / "external_quarantine"
+    external_q.mkdir()
+    (root1 / "quarantine").symlink_to(external_q)
+    cid1 = "skill_install_111122223333"
+    plan1 = root1 / "plans" / f"{cid1}.json"
+    plan1.write_text(json.dumps({"change_id": cid1, "expires_at_utc": expired_iso}), encoding="utf-8")
+    rep1 = root1 / "reports" / f"{cid1}.json"
+    rep1.write_text("{}", encoding="utf-8")
+
+    res1 = prune_expired_skill_staging(root1, now=now.timestamp())
+    assert res1.plans_removed == 0
+    assert res1.skipped >= 1
+    assert plan1.exists()
+    assert rep1.exists()
+
+    # Case 2: reports/<id>.json is a symlink -> expired install plan must stay intact and target untouched.
+    root2 = tmp_path / "case2" / "skill-installation"
+    for name in ("plans", "quarantine", "reports", "receipts"):
+        (root2 / name).mkdir(parents=True)
+    outside = tmp_path / "outside_report.json"
+    outside.write_text("protected", encoding="utf-8")
+    cid2 = "skill_install_444455556666"
+    plan2 = root2 / "plans" / f"{cid2}.json"
+    plan2.write_text(json.dumps({"change_id": cid2, "expires_at_utc": expired_iso}), encoding="utf-8")
+    (root2 / "reports" / f"{cid2}.json").symlink_to(outside)
+
+    res2 = prune_expired_skill_staging(root2, now=now.timestamp())
+    assert res2.plans_removed == 0
+    assert res2.skipped >= 1
+    assert plan2.exists()
+    assert outside.read_text(encoding="utf-8") == "protected"
