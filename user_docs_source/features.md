@@ -54,7 +54,13 @@ message. A change approved in the Inbox in the meantime still goes ahead. To
 stop it, decline it in the Inbox or stop the request.
 
 Use **New Chat** or `/new` to start separate work. Once a request finishes,
-your next message in its chat starts another request.
+your next message in its chat starts another request. Long conversations keep a
+rolling summary capped at the newest 40 entries per category so recent goals,
+decisions, and facts stay visible without unbounded growth. The first time a
+conversation's rolling summary exceeds 40 entries and begins trimming older
+items, an inline system notice appears in that chat suggesting that you start a
+new thread with `/new` or **New Chat**, or save long-term notes to a knowledge
+page.
 
 If several tasks ask questions in one chat, the questions wait in order.
 You see one question at a time, and your plain reply answers that question.
