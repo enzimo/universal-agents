@@ -860,11 +860,14 @@ def _vacuum_headroom(db_path: str) -> _VacuumHeadroom:
         )
 
     tmp_dir = _effective_sqlite_temp_dir()
+    db_dev: int | None = None
+    tmp_dev: int | None = None
     try:
         db_dev = os.stat(target_dir).st_dev
         tmp_dev = os.stat(tmp_dir).st_dev
     except OSError:
-        db_dev = tmp_dev = None
+        db_dev = None
+        tmp_dev = None
     if db_dev is not None and tmp_dev is not None and tmp_dev != db_dev:
         tmp_required = total_bytes + VACUUM_HEADROOM_MIN_BUFFER_BYTES
         try:
