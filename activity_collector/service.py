@@ -22,11 +22,19 @@ from custom_messages.enums import TaskActivityStage
 from storage.activity_collector_repository import (
     ActivityCollectorHealth,
     ActivityCollectorRepository,
+    build_activity_collector_retention_handlers,
     create_activity_collector_repository,
+)
+from storage.retention_rules import RetentionProcess, RetentionSettingGroup, rules_for_owner
+from storage.retention_runner import (
+    RetentionPassResult,
+    ensure_row_retention_run_record,
+    run_retention_pass,
 )
 
 INGEST_TOKEN_HEADER = "X-Activity-Collector-Token"
 ACTIVITY_COLLECTOR_HTTP_MAX_BODY_BYTES = 1_048_576
+ACTIVITY_RETENTION_INTERVAL_SECONDS = 6 * 3600
 
 
 @dataclass
@@ -160,6 +168,71 @@ class ActivityCollectorService:
         )
         self._metrics = CollectorMetrics()
         self._broadcaster = SseBroadcaster()
+
+    def ensure_retention_record(self, *, now: datetime | None = None) -> None:
+        """Start ``state/retention_run_activity_collector.json`` so Status tracks overdue passes."""
+
+        state_dir = self.config.state_dir
+        if state_dir is None:
+            return
+        record_path = state_dir / "retention_run_activity_collector.json"
+        try:
+            ensure_row_retention_run_record(
+                record_path,
+                owner=RetentionProcess.ACTIVITY_COLLECTOR,
+                now=now,
+            )
+        except OSError:
+            self._logger.exception(
+                "The activity collector database row-retention record could not be started. "
+                "event=row_retention_record_failed path=%s",
+                record_path,
+            )
+
+    async def run_retention_once(self, *, now: datetime | None = None) -> RetentionPassResult | None:
+        """Run one batched, time-budgeted retention pass on ``activity_events``."""
+
+        state_dir = self.config.state_dir
+        if state_dir is None:
+            return None
+        record_path = state_dir / "retention_run_activity_collector.json"
+        grace_path = state_dir / "retention_run_manager.json"
+        try:
+            return await asyncio.to_thread(
+                run_retention_pass,
+                owner=RetentionProcess.ACTIVITY_COLLECTOR,
+                rules=rules_for_owner(RetentionProcess.ACTIVITY_COLLECTOR),
+                handlers=build_activity_collector_retention_handlers(self.config.storage),
+                group_days={
+                    RetentionSettingGroup.ACTIVITY_EVENTS.value: int(self.config.activity_events_days)
+                },
+                record_path=record_path,
+                grace_state_path=grace_path,
+                sqlite_db_path=self.config.storage.sqlite_path,
+                now=now,
+            )
+        except Exception:
+            self._logger.exception(
+                "Activity collector database row retention failed; it runs again later. "
+                "event=store_retention_failed owner=activity_collector",
+            )
+            return None
+
+    async def run_retention_loop(
+        self,
+        stop_event: asyncio.Event,
+        *,
+        interval_seconds: float = ACTIVITY_RETENTION_INTERVAL_SECONDS,
+    ) -> None:
+        """Run activity-event retention at start and every 6 hours until ``stop_event`` is set."""
+
+        self.ensure_retention_record()
+        while not stop_event.is_set():
+            await self.run_retention_once()
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+            except TimeoutError:
+                pass
 
     def build_app(self) -> web.Application:
         app = web.Application(
@@ -871,7 +944,15 @@ async def run_activity_collector(config: CollectorRuntimeSettings) -> None:
         config.activity_collector.user_url_path,
         config.activity_collector.admin_url_path,
     )
+    stop_event = asyncio.Event()
+    retention_task = asyncio.create_task(
+        service.run_retention_loop(stop_event),
+        name="activity_collector_retention",
+    )
     try:
         await asyncio.Event().wait()
     finally:
+        stop_event.set()
+        retention_task.cancel()
+        await asyncio.gather(retention_task, return_exceptions=True)
         await hosted_site.cleanup()

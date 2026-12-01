@@ -431,3 +431,56 @@ async def test_internal_improvement_runtime_wires_manager_row_retention_and_sile
     matching = [n for n, _read in notices if n.kind is AccessNoticeKind.DATABASE_ROW_RETENTION]
     assert len(matching) == 1
     assert "database" in matching[0].title.lower() or "retention" in matching[0].title.lower()
+
+
+def test_c16_put_bytes_recovers_from_concurrent_unlink_and_empty_shard_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C16: put_bytes refreshes mtime before hashing and recovers cleanly if sweep unlinks blob/shard."""
+    artifacts_dir = tmp_path / "artifacts"
+    store = FilesystemArtifactStore(artifacts_dir)
+    payload = b"concurrent-sweep-recovery-bytes"
+    first_ref = store.put_bytes(kind=ArtifactKind.RESULT, payload=payload, media_type="text/plain")
+    target_path = artifacts_dir / first_ref.storage_key
+    assert target_path.is_file()
+
+    # Case 1: concurrent sweep unlinks target_path and its empty shard right as utime runs.
+    real_utime = os.utime
+    unlinked_once = False
+
+    def _unlink_then_utime(path, times=None, *args, **kwargs):
+        nonlocal unlinked_once
+        if not unlinked_once and Path(path) == target_path:
+            unlinked_once = True
+            target_path.unlink()
+            target_path.parent.rmdir()
+        return real_utime(path, times, *args, **kwargs)
+
+    monkeypatch.setattr(os, "utime", _unlink_then_utime)
+    recovered_ref = store.put_bytes(kind=ArtifactKind.RESULT, payload=payload, media_type="text/plain")
+    assert unlinked_once is True
+    assert recovered_ref.storage_key == first_ref.storage_key
+    assert recovered_ref.sha256 == first_ref.sha256
+    assert recovered_ref.size_bytes == first_ref.size_bytes
+    assert store.read_verified(recovered_ref) == payload
+
+    # Case 2: concurrent _cleanup_empty_shards removes shard dir between mkdir and mkstemp in _write_atomic.
+    import tempfile
+
+    payload2 = b"concurrent-empty-shard-rmdir-recovery"
+    real_mkstemp = tempfile.mkstemp
+    removed_shard_once = False
+
+    def _rmdir_then_mkstemp(*args, **kwargs):
+        nonlocal removed_shard_once
+        parent_dir = Path(kwargs["dir"])
+        if not removed_shard_once and parent_dir.exists() and not any(parent_dir.iterdir()):
+            removed_shard_once = True
+            parent_dir.rmdir()
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "mkstemp", _rmdir_then_mkstemp)
+    ref2 = store.put_bytes(kind=ArtifactKind.BUILD, payload=payload2, media_type="application/octet-stream")
+    assert removed_shard_once is True
+    assert store.read_verified(ref2) == payload2
+

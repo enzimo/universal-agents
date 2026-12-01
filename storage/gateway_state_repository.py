@@ -1748,6 +1748,30 @@ class _RelationalGatewayStateRepository:
             )
             conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_gateway_user_events_created
+                ON gateway_user_events(created_at_utc)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_deliveries_status_delivered
+                ON gateway_deliveries(status, delivered_at, created_at)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_questions_status_closed
+                ON gateway_questions(status, closed_at, created_at)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_user_web_tokens_status_exp
+                ON gateway_user_web_tokens(status, expires_at_utc)
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_gateway_session_conversations_session
                 ON gateway_session_conversations(session_key, updated_at DESC, conversation_id ASC)
                 """

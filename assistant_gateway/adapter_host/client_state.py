@@ -8,8 +8,18 @@ import sqlite3
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
+from storage.config import SqliteStorageSettings, StorageSettings
+from storage.retention_rules import RetentionProcess, rules_for_owner
+from storage.retention_runner import (
+    RetentionRuleContext,
+    RetentionRuleHandler,
+    RetentionRuleOutcome,
+    run_batched_sql_delete,
+    run_retention_pass,
+)
 from storage.sqlite_connection import connect_sqlite
 
 
@@ -148,6 +158,18 @@ class AdapterHostClientStateStore:
                 ON adapter_host_client_deliveries(
                     plugin_id, adapter_instance_id, status, stream_position
                 )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_adapter_host_client_inbox_retention
+                ON adapter_host_client_inbox(status, updated_at_utc)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_adapter_host_client_deliveries_retention
+                ON adapter_host_client_deliveries(status, completion_acknowledged, updated_at_utc)
                 """
             )
             conn.commit()
@@ -715,6 +737,64 @@ class AdapterHostClientStateStore:
                 (plugin_id, adapter_instance_id),
             ).fetchall()
         return [self._delivery(row) for row in rows]
+
+    def prune_completed(
+        self,
+        *,
+        now: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Prune completed and acknowledged inbox and delivery ledger rows older than 7 days.
+
+        Returns ``(inbox_deleted, deliveries_deleted)``. Never deletes pending
+        inbound rows or unacknowledged/in-progress outbound deliveries.
+        """
+
+        settings = StorageSettings(
+            backend="sqlite",
+            sqlite=SqliteStorageSettings(path=self._db_path),
+        )
+
+        def _prune_inbox(ctx: RetentionRuleContext) -> RetentionRuleOutcome:
+            return run_batched_sql_delete(
+                settings,
+                ctx=ctx,
+                pk_columns=("request_id",),
+                where_sql="status = 'accepted' AND updated_at_utc < ?",
+                params=(ctx.cutoff_iso,),
+            )
+
+        def _prune_deliveries(ctx: RetentionRuleContext) -> RetentionRuleOutcome:
+            return run_batched_sql_delete(
+                settings,
+                ctx=ctx,
+                pk_columns=("event_id",),
+                where_sql=(
+                    "status IN ('delivered', 'failed', 'outcome_unknown') "
+                    "AND completion_acknowledged = 1 "
+                    "AND updated_at_utc < ?"
+                ),
+                params=(ctx.cutoff_iso,),
+            )
+
+        handlers: dict[str, RetentionRuleHandler] = {
+            "adapter_host_client_inbox": _prune_inbox,
+            "adapter_host_client_deliveries": _prune_deliveries,
+        }
+        with self._lock:
+            result = run_retention_pass(
+                owner=RetentionProcess.ADAPTER_CLIENT,
+                rules=rules_for_owner(RetentionProcess.ADAPTER_CLIENT),
+                handlers=handlers,
+                group_days={},
+                record_path=None,
+                sqlite_db_path=self._db_path,
+                now=now,
+            )
+        by_id = {outcome.rule_id: outcome.rows for outcome in result.outcomes}
+        return (
+            int(by_id.get("adapter_host_client_inbox", 0)),
+            int(by_id.get("adapter_host_client_deliveries", 0)),
+        )
 
 
 __all__ = [

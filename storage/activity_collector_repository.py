@@ -23,6 +23,13 @@ from .postgres_connection import (
     redact_postgres_dsn,
     validate_postgres_connection,
 )
+from .retention_runner import (
+    RetentionRuleContext,
+    RetentionRuleHandler,
+    RetentionRuleOutcome,
+    run_batched_sql_delete,
+    storage_dialect,
+)
 from .runtime import describe_storage_capabilities, require_repository_backend
 from .schema_setup import begin_schema_setup
 from .sqlite_connection import connect_sqlite
@@ -83,6 +90,58 @@ class ActivityCollectorRepository(Protocol):
     def get_health(self) -> ActivityCollectorHealth: ...
 
 
+_SELECT_EVENT_COLUMNS = (
+    "activity_event_id, created_at, sequence, team_id, manager_agent_id, manager_name, "
+    "top_level_task_id, task_id, parent_task_id, objective_id, objective_title, "
+    "correlation_id, conversation_id, session_key, agent_id, agent_name, named_agent_type, "
+    "activity_type, stage, summary, detail, user_visible, trace_id, span_id, "
+    "details_json, full_event_json"
+)
+
+
+def _event_from_row(row: tuple[object, ...]) -> TaskActivityEvent:
+    """Reconstruct ``TaskActivityEvent`` from columns + ``details_json``, reading legacy ``full_event_json`` too."""
+
+    legacy_json = row[25]
+    if isinstance(legacy_json, str) and legacy_json.strip():
+        return TaskActivityEvent.model_validate_json(legacy_json)
+    raw_details = row[24]
+    details: dict[str, object] = {}
+    if isinstance(raw_details, str) and raw_details.strip():
+        parsed = json.loads(raw_details)
+        if isinstance(parsed, dict):
+            details = parsed
+    return TaskActivityEvent.model_validate(
+        {
+            "activity_event_id": row[0],
+            "created_at": row[1],
+            "sequence": int(row[2] or 0) if isinstance(row[2], (int, str)) else 0,
+            "team_id": row[3],
+            "manager_agent_id": row[4],
+            "manager_name": row[5],
+            "top_level_task_id": row[6],
+            "task_id": row[7],
+            "parent_task_id": row[8],
+            "objective_id": row[9],
+            "objective_title": row[10],
+            "correlation_id": row[11],
+            "conversation_id": row[12],
+            "session_key": row[13],
+            "agent_id": row[14],
+            "agent_name": row[15],
+            "named_agent_type": row[16],
+            "activity_type": row[17],
+            "stage": row[18],
+            "summary": row[19],
+            "detail": row[20],
+            "user_visible": bool(row[21]),
+            "trace_id": row[22],
+            "span_id": row[23],
+            "details": details,
+        }
+    )
+
+
 class _RelationalActivityCollectorRepository:
     _dialect: SqlDialect
 
@@ -97,7 +156,7 @@ class _RelationalActivityCollectorRepository:
         objective_id: Optional[str] = None,
         agent_id: Optional[str] = None,
     ) -> List[TaskActivityEvent]:
-        query_parts = ["SELECT full_event_json FROM activity_events WHERE 1=1"]
+        query_parts = [f"SELECT {_SELECT_EVENT_COLUMNS} FROM activity_events WHERE 1=1"]
         params: list[object] = []
         if team_id:
             query_parts.append(f"AND team_id = {self._dialect.bind}")
@@ -119,7 +178,7 @@ class _RelationalActivityCollectorRepository:
         try:
             with self._connect() as conn:
                 rows = conn.execute(" ".join(query_parts), params).fetchall()
-            return [TaskActivityEvent.model_validate_json(row[0]) for row in rows if row[0]]
+            return [_event_from_row(tuple(row)) for row in rows]
         except Exception as exc:
             self._logger.error("Failed to query activity events: %s", exc)
             return []
@@ -267,7 +326,10 @@ class SqliteActivityCollectorRepository(_RelationalActivityCollectorRepository):
                             event.trace_id,
                             event.span_id,
                             json.dumps(event.details or {}),
-                            event.model_dump_json(),
+                            # Stop duplicating the entire event JSON: all scalar fields live in
+                            # dedicated columns + details_json (full_event_json stays TEXT NOT NULL
+                            # for zero-DDL 0.9 upgrade compatibility).
+                            "",
                         ),
                     )
                     if cursor.rowcount > 0:
@@ -398,7 +460,10 @@ class PostgresActivityCollectorRepository(_RelationalActivityCollectorRepository
                             event.trace_id,
                             event.span_id,
                             json.dumps(event.details or {}),
-                            event.model_dump_json(),
+                            # Stop duplicating the entire event JSON: all scalar fields live in
+                            # dedicated columns + details_json (full_event_json stays TEXT NOT NULL
+                            # for zero-DDL 0.9 upgrade compatibility).
+                            "",
                         ),
                     )
                     if cursor.rowcount > 0:
@@ -427,3 +492,21 @@ def create_activity_collector_repository(
         storage_settings.sqlite_path or STORAGE_DEFAULTS.activity_collector_db_path.value,
         logger=logger,
     )
+
+
+def build_activity_collector_retention_handlers(
+    settings: StorageSettings,
+) -> dict[str, RetentionRuleHandler]:
+    """Return retention rule handlers for the activity collector database."""
+
+    def _prune_activity_events(ctx: RetentionRuleContext) -> RetentionRuleOutcome:
+        p = storage_dialect(settings).bind
+        return run_batched_sql_delete(
+            settings,
+            ctx=ctx,
+            pk_columns=("activity_event_id",),
+            where_sql=f"created_at < {p}",
+            params=(ctx.cutoff_iso,),
+        )
+
+    return {"activity_events": _prune_activity_events}

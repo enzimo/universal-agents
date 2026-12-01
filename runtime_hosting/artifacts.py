@@ -70,10 +70,15 @@ class FilesystemArtifactStore:
         destination = self._path_for_key(storage_key)
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
-            self._verify_existing(destination, digest=digest, expected_size=len(content))
-            # Refresh mtime on content-addressed dedup reuse so a concurrent
-            # execution-artifact sweep respects the 24h safety window (C01).
-            os.utime(destination, None)
+            try:
+                # Refresh mtime BEFORE reading/hashing so a concurrent artifact sweep sees
+                # the changed identity immediately and never unlinks a reused blob (C01, C16).
+                os.utime(destination, None)
+                self._verify_existing(destination, digest=digest, expected_size=len(content))
+            except FileNotFoundError:
+                # Concurrent sweep removed the unreferenced blob between exists() and utime/read.
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                self._write_atomic(destination, content)
         else:
             self._write_atomic(destination, content)
         return ArtifactReferenceV1(
@@ -180,10 +185,19 @@ class FilesystemArtifactStore:
 
     @staticmethod
     def _write_atomic(destination: Path, payload: bytes, *, mode: int = 0o440) -> None:
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{destination.name}.",
-            dir=destination.parent,
-        )
+        # Retry once if a concurrent empty-shard cleanup removed destination.parent
+        # between mkdir and mkstemp (C16).
+        try:
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{destination.name}.",
+                dir=destination.parent,
+            )
+        except FileNotFoundError:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{destination.name}.",
+                dir=destination.parent,
+            )
         temporary = Path(temporary_name)
         try:
             os.fchmod(descriptor, mode)
