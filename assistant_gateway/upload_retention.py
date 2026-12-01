@@ -36,6 +36,10 @@ from typing import ClassVar, Protocol
 
 from access_control import safe_open
 from access_control.safe_open import UnsafePath
+from assistant_gateway.attachments import (
+    AttachmentCopiesSweepResult,
+    sweep_orphaned_attachment_copies,
+)
 from old_file_cleanup import (
     SECONDS_PER_DAY,
     OldFilesRemoved,
@@ -118,10 +122,11 @@ def _remove_old_files(root: Path, cutoff: float, result: UploadPruneResult) -> N
 
 
 class UploadRetention:
-    """Runs the upload cleanup when the gateway starts and every ``CLEANUP_INTERVAL`` after.
+    """Runs upload cleanup and crashed attachment-copy sweeps at start and every ``CLEANUP_INTERVAL``.
 
     ``retention_days`` may change while it runs (Settings > Team); each run
-    reads the current number.
+    reads the current number. Crashed temporary copies in ``state/attachment_copies``
+    are swept independently whenever ``attachment_copies_dir`` is configured.
     """
 
     def __init__(
@@ -131,9 +136,11 @@ class UploadRetention:
         uploads_dir: Path,
         retention_days: int,
         interval: timedelta = CLEANUP_INTERVAL,
+        attachment_copies_dir: Path | None = None,
     ) -> None:
         self._records = records
         self._uploads_dir = uploads_dir
+        self._attachment_copies_dir = attachment_copies_dir
         self._interval = interval
         self.retention_days = retention_days
 
@@ -146,8 +153,9 @@ class UploadRetention:
                 pass
 
     async def run_once(self) -> UploadPruneResult | None:
+        result: UploadPruneResult | None = None
         try:
-            return await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 prune_uploads,
                 records=self._records,
                 uploads_dir=self._uploads_dir,
@@ -157,6 +165,23 @@ class UploadRetention:
             logger.exception(
                 "The upload cleanup failed; it runs again later. event=upload_prune_failed uploads_dir=%s",
                 self._uploads_dir,
+            )
+        await self.sweep_attachment_copies()
+        return result
+
+    async def sweep_attachment_copies(self) -> AttachmentCopiesSweepResult | None:
+        if self._attachment_copies_dir is None:
+            return None
+        try:
+            return await asyncio.to_thread(
+                sweep_orphaned_attachment_copies,
+                self._attachment_copies_dir,
+            )
+        except Exception:
+            logger.exception(
+                "The orphaned attachment-copy sweep failed; it runs again later. "
+                "event=attachment_copies_sweep_failed attachment_copies_dir=%s",
+                self._attachment_copies_dir,
             )
             return None
 

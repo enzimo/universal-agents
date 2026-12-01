@@ -533,6 +533,7 @@ def _stored_data(
         records=state_store.delivery_repository,
         uploads_dir=resolve_inbound_attachment_cache_dir(config),
         retention_days=config.interactive_apps.internal_website.attachments.retention_days,
+        attachment_copies_dir=config.layout.attachment_copies_dir,
     )
     usage = build_storage_usage_notices(
         config,

@@ -37,12 +37,18 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from access_control import safe_open
 from access_control.folders import FOLDER_ROOT_DATA, PathSpellingError, check_spelling_below
 from access_control.safe_open import UnsafePath
 from access_control.sensitive_paths import sensitive_reason
+from old_file_cleanup import (
+    OldFilesRemoved,
+    note_open_failure,
+    remove_old_files,
+    retention_cutoff,
+)
 from assistant_gateway.attachment_media import (
     DEFAULT_ATTACHMENT_CONTENT_TYPE,
     INLINE_IMAGE_CONTENT_TYPES,
@@ -68,6 +74,8 @@ ATTACHMENT_KINDS = {"auto", "image", "document", "audio", "video"}
 # The largest attachment the gateway copies for delivery (the adapter host's own limit).
 MAX_OUTGOING_ATTACHMENT_BYTES = 256 * 1024 * 1024
 _COPY_CHUNK_BYTES = 1024 * 1024
+# Orphaned private copies left behind by a gateway crash are swept once older than 1 day.
+ATTACHMENT_COPIES_RETENTION_DAYS = 1
 
 # Why a staged copy was not read (StagedAttachmentUnavailable.reason).
 STAGED_NO_DIGEST = "no_digest"
@@ -712,3 +720,61 @@ def gateway_staged_attachment_reader(config: Any) -> StagedAttachmentReader:
         roots=(Path(os.path.realpath(layout.workspaces_dir)), Path(os.path.realpath(layout.uploads_dir))),
         private_copies_dir=layout.attachment_copies_dir,
     )
+
+
+@dataclass(kw_only=True)
+class AttachmentCopiesSweepResult(OldFilesRemoved):
+    """What one sweep of crashed ``state/attachment_copies`` files removed."""
+
+    SKIPPED_EVENT: ClassVar[str] = "attachment_copies_sweep_skipped"
+
+    retention_days: int = ATTACHMENT_COPIES_RETENTION_DAYS
+
+
+def sweep_orphaned_attachment_copies(
+    attachment_copies_dir: Path,
+    *,
+    retention_days: int = ATTACHMENT_COPIES_RETENTION_DAYS,
+    now: float | None = None,
+) -> AttachmentCopiesSweepResult:
+    """Remove crashed private attachment copies older than ``retention_days``, never following links.
+
+    Opens ``attachment_copies_dir`` relative to its resolved parent with ``O_NOFOLLOW`` so a
+    symlinked ``attachment_copies`` directory itself is refused rather than followed.
+    """
+
+    result = AttachmentCopiesSweepResult(retention_days=retention_days)
+    if retention_days <= 0:
+        logger.info(
+            "Orphaned attachment-copy sweep is turned off. event=attachment_copies_sweep_disabled retention_days=%s",
+            retention_days,
+        )
+        return result
+    target = attachment_copies_dir.expanduser().absolute()
+    try:
+        if target != target.parent:
+            folder = safe_open.open_directory(target.parent.resolve(), (target.name,))
+        else:
+            folder = safe_open.open_root(target)
+    except UnsafePath as exc:
+        if exc.reason == safe_open.REASON_NOT_FOUND or (
+            exc.reason == safe_open.REASON_ROOT_UNAVAILABLE and isinstance(exc.__cause__, FileNotFoundError)
+        ):
+            return result
+        note_open_failure(result, target, exc)
+        return result
+    cutoff = retention_cutoff(retention_days, now)
+    try:
+        remove_old_files(folder, target, cutoff, result)
+    finally:
+        os.close(folder)
+    logger.info(
+        "Orphaned attachment copies were swept. event=attachment_copies_swept retention_days=%s "
+        "files_removed=%s bytes_removed=%s folders_removed=%s skipped=%s",
+        result.retention_days,
+        result.files_removed,
+        result.bytes_removed,
+        result.folders_removed,
+        result.skipped,
+    )
+    return result
