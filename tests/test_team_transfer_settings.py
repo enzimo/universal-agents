@@ -839,3 +839,39 @@ def test_version_19_export_drops_retired_ua_attachments_settings_in_v20(tmp_path
         "remote_copy_enabled",
     ):
         assert not hasattr(att_settings, retired)
+
+
+def test_version_20_export_upgrades_with_14_day_schedule_receipt_retention_and_v21_carries_choice(
+    tmp_path: Path,
+) -> None:
+    """Settings v21 lowers agent.schedule_workers.retention_days default from 30 to 14."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    class ExportedAsV20(SettingsSection):
+        schema_version = 20
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("heartbeat", "enabled"), value=False)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path, _config = _old_instance(tmp_path / "src-v20")
+    target = tmp_path / "from-v20"
+    plan = _import(_export(tmp_path / "src-v20", path, ExportedAsV20()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported_v20 = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported_v20.agent.schedule_workers.retention_days == 14
+
+    def set_retention_30(config: Any) -> None:
+        config.agent.schedule_workers.retention_days = 30
+
+    path2, _config2 = _old_instance(tmp_path / "src-v21", set_retention_30)
+    out2 = _export(tmp_path / "src-v21", path2)
+    assert {record.dotted: record.value for record in _records(out2)} == {
+        "agent.schedule_workers.retention_days": 30,
+    }
+    target2 = tmp_path / "to-v21"
+    plan2 = _import(out2, target2, dry_run=False)
+    assert not plan2.by_outcome(RecordOutcome.REFUSED)
+    imported_v21 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
+    assert imported_v21.agent.schedule_workers.retention_days == 30
