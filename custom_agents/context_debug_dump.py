@@ -7,14 +7,27 @@ import json
 import logging
 import os
 import re
-import shutil
+import stat
 import time
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, ClassVar, Optional
 
+from access_control import safe_open
+from access_control.safe_open import UnsafePath
 from custom_agents.context_engine.base import AssembledContext, ContextAssemblyRequest
+from old_file_cleanup import (
+    FOLDER_FLAGS,
+    SKIPPED_NOT_FILE_OR_FOLDER,
+    OldFilesRemoved,
+    note_open_failure,
+    note_skipped,
+    remove_file_if_old,
+    remove_folder_tree,
+    retention_cutoff,
+)
 
 
 MODEL_CALL_OBSERVER_API = "strands.middleware.InvokeModelStage.Wrap"
@@ -121,6 +134,156 @@ def merge_context_debug_dump_config(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
         return {**DEFAULT_CONTEXT_DUMP_CONFIG, **value}
     return dict(DEFAULT_CONTEXT_DUMP_CONFIG)
+
+
+DEFAULT_CONTEXT_DUMP_RETENTION_DAYS = int(DEFAULT_CONTEXT_DUMP_CONFIG["retention_days"])
+
+
+@dataclass(kw_only=True)
+class ContextDumpPruneResult(OldFilesRemoved):
+    """What one cleanup of ``state/diagnostics/context_dumps`` removed."""
+
+    SKIPPED_EVENT: ClassVar[str] = "context_dump_prune_skipped"
+
+    retention_days: int = DEFAULT_CONTEXT_DUMP_RETENTION_DAYS
+    dumps_removed: int = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self.retention_days > 0
+
+    def instruction_sentence(self) -> str:
+        """One sentence for InternalImprovementAgent's run instructions."""
+
+        if not self.enabled:
+            return (
+                "Context debug dump cleanup is turned off (agent.debug.context_dump.retention_days is 0), "
+                "so no context debug dumps were removed before this review."
+            )
+        return (
+            f"Before this review, trusted maintenance removed {self.dumps_removed} context debug dumps "
+            f"({self.files_removed} files, {self.bytes_removed} bytes) older than {self.retention_days} days "
+            f"and left {self.skipped} links or other unusual entries in place."
+        )
+
+
+def _open_context_dumps_dir(output_dir: Path, result: ContextDumpPruneResult) -> int | None:
+    target = output_dir.expanduser().absolute()
+    try:
+        if target != target.parent:
+            return safe_open.open_directory(target.parent.resolve(), (target.name,))
+        return safe_open.open_root(target)
+    except UnsafePath as exc:
+        if exc.reason == safe_open.REASON_NOT_FOUND or (
+            exc.reason == safe_open.REASON_ROOT_UNAVAILABLE and isinstance(exc.__cause__, FileNotFoundError)
+        ):
+            return None
+        note_open_failure(result, target, exc)
+        return None
+
+
+def _prune_task_dump_entry(
+    task_fd: int,
+    entry_name: str,
+    task_path: Path,
+    cutoff: float,
+    result: ContextDumpPruneResult,
+) -> None:
+    try:
+        info = os.stat(entry_name, dir_fd=task_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    entry_path = task_path / entry_name
+    if stat.S_ISDIR(info.st_mode):
+        if info.st_mtime < cutoff and remove_folder_tree(task_fd, entry_name, entry_path, result):
+            result.dumps_removed += 1
+        return
+    if stat.S_ISREG(info.st_mode):
+        before = result.files_removed
+        remove_file_if_old(task_fd, entry_name, info, task_path, cutoff, result)
+        if result.files_removed > before:
+            result.dumps_removed += 1
+        return
+    note_skipped(result, entry_path, SKIPPED_NOT_FILE_OR_FOLDER)
+
+
+def _prune_task_dump_dir(
+    root_fd: int,
+    task_name: str,
+    task_path: Path,
+    cutoff: float,
+    result: ContextDumpPruneResult,
+) -> None:
+    try:
+        task_fd = os.open(task_name, FOLDER_FLAGS, dir_fd=root_fd)
+    except OSError as exc:
+        note_open_failure(result, task_path, exc)
+        return
+    try:
+        for entry_name in os.listdir(task_fd):
+            _prune_task_dump_entry(task_fd, entry_name, task_path, cutoff, result)
+        is_empty = not os.listdir(task_fd)
+    finally:
+        os.close(task_fd)
+    if is_empty:
+        try:
+            os.rmdir(task_name, dir_fd=root_fd)
+            result.folders_removed += 1
+        except OSError:
+            pass
+
+
+def prune_context_dumps(
+    output_dir: Path,
+    *,
+    retention_days: int = DEFAULT_CONTEXT_DUMP_RETENTION_DAYS,
+    now: float | None = None,
+    logger: Optional[logging.Logger] = None,
+) -> ContextDumpPruneResult:
+    """Delete context debug dumps older than ``retention_days`` without following links.
+
+    Runs independently of ``agent.debug.context_dump.enabled`` so dumps left over after
+    debugging is turned off still expire. Opens ``output_dir`` relative to its resolved
+    parent with ``O_NOFOLLOW`` so a symlinked ``context_dumps`` directory is refused.
+    """
+
+    log = logger or logging.getLogger(__name__)
+    result = ContextDumpPruneResult(retention_days=retention_days)
+    if not result.enabled:
+        log.info(
+            "Context debug dump cleanup is turned off. event=context_dump_prune_disabled retention_days=%s",
+            retention_days,
+        )
+        return result
+    target = output_dir.expanduser().absolute()
+    root_fd = _open_context_dumps_dir(target, result)
+    if root_fd is None:
+        return result
+    cutoff = retention_cutoff(retention_days, now)
+    try:
+        for task_name in os.listdir(root_fd):
+            try:
+                info = os.stat(task_name, dir_fd=root_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            task_path = target / task_name
+            if stat.S_ISDIR(info.st_mode):
+                _prune_task_dump_dir(root_fd, task_name, task_path, cutoff, result)
+            else:
+                note_skipped(result, task_path, SKIPPED_NOT_FILE_OR_FOLDER)
+    finally:
+        os.close(root_fd)
+    log.info(
+        "Old context debug dumps were pruned. event=context_dumps_pruned retention_days=%s "
+        "dumps_removed=%s files_removed=%s bytes_removed=%s folders_removed=%s skipped=%s",
+        result.retention_days,
+        result.dumps_removed,
+        result.files_removed,
+        result.bytes_removed,
+        result.folders_removed,
+        result.skipped,
+    )
+    return result
 
 
 class ContextDebugDumpWriter:
@@ -519,26 +682,8 @@ class ContextDebugDumpWriter:
             retention_days = int(self.config.get("retention_days") or 0)
         except (TypeError, ValueError):
             retention_days = 0
-        if retention_days <= 0 or not self.output_dir.exists():
-            return
-        cutoff = time.time() - (retention_days * 86400)
         try:
-            for task_dir in self.output_dir.iterdir():
-                if not task_dir.is_dir():
-                    continue
-                for dump_dir in task_dir.iterdir():
-                    try:
-                        if dump_dir.stat().st_mtime < cutoff:
-                            if dump_dir.is_dir():
-                                shutil.rmtree(dump_dir)
-                            else:
-                                dump_dir.unlink()
-                    except FileNotFoundError:
-                        continue
-                try:
-                    next(task_dir.iterdir())
-                except StopIteration:
-                    task_dir.rmdir()
+            prune_context_dumps(self.output_dir, retention_days=retention_days, logger=self.logger)
         except Exception as exc:
             self.logger.warning("Failed to clean old context debug dumps in %s: %s", self.output_dir, exc)
 

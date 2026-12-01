@@ -45,6 +45,10 @@ import hashlib
 import logging
 from typing import Any, Mapping, Optional
 
+from custom_agents.context_debug_dump import (
+    merge_context_debug_dump_config,
+    prune_context_dumps,
+)
 from custom_agents.conversation_runtime import start_new_conversation
 from custom_agents.output_retention import (
     OutputRetentionResult,
@@ -53,7 +57,9 @@ from custom_agents.output_retention import (
     remove_old_outputs_and_record,
 )
 from custom_agents.scratch_retention import prune_scratch_folders
+from custom_agents.skill_installation import prune_expired_skill_staging
 from python_env_lifecycle import prune_request_environments
+from team_transfer.review_cleanup import prune_finished_team_import_reviews
 from custom_agents.scheduled_run_contexts import sign_system_run_async
 from default_values import AGENT_DEFAULTS, TOOL_POLICY_DEFAULTS
 from custom_messages.contracts.runtime_v1 import (
@@ -381,7 +387,13 @@ async def enqueue_internal_improvement_job(
         f"{schedule_id}:{scheduled_message.next_fire_at or 'unknown'}".encode("utf-8")
     ).hexdigest()[:20]
     # Before the worker check, so a worker that cannot start never skips them.
-    scratch_sentence, outputs_sentence = await trusted_cleanups_for_occurrence(agent, schedule_id, occurrence_key)
+    (
+        scratch_sentence,
+        outputs_sentence,
+        context_dumps_sentence,
+        skill_staging_sentence,
+        import_reviews_sentence,
+    ) = await trusted_cleanups_for_occurrence(agent, schedule_id, occurrence_key)
     if not await ensure_maintenance_worker(agent, scheduled_message, occurrence_key):
         agent._logger.warning(
             "[%s] Could not verify or start an InternalImprovementAgent for schedule %s. "
@@ -410,6 +422,9 @@ async def enqueue_internal_improvement_job(
         f"{scratch_sentence}\n\n"
         f"{python_sentence}\n\n"
         f"{outputs_sentence}\n\n"
+        f"{context_dumps_sentence}\n\n"
+        f"{skill_staging_sentence}\n\n"
+        f"{import_reviews_sentence}\n\n"
         f"{schedules_sentence}\n\n"
         f"Canonical schedule_id: {schedule_id}\n"
         "Current compact schedule memory:\n"
@@ -475,20 +490,27 @@ async def enqueue_internal_improvement_job(
 _CLEANUPS_DONE_ATTRIBUTE = "_maintenance_cleanups_done"
 
 
-async def trusted_cleanups_for_occurrence(agent: Any, schedule_id: str, occurrence_key: str) -> tuple[str, str]:
-    """Scratch and saved output clean-ups, once per occurrence; their sentences for the run's instructions.
+async def trusted_cleanups_for_occurrence(
+    agent: Any, schedule_id: str, occurrence_key: str
+) -> tuple[str, str, str, str, str]:
+    """Trusted file clean-ups, once per occurrence; their sentences for the run's instructions.
 
     A retried occurrence (its worker did not start) gets the sentences of
     the clean-ups that already ran for it.
     """
 
     done = getattr(agent, _CLEANUPS_DONE_ATTRIBUTE, None)
-    if isinstance(done, tuple) and len(done) == 3 and done[0] == occurrence_key:
-        return done[1], done[2]
-    scratch_sentence = await prune_scratch_for_maintenance(agent, schedule_id)
-    outputs_sentence = await remove_old_outputs_for_maintenance(agent, schedule_id)
-    setattr(agent, _CLEANUPS_DONE_ATTRIBUTE, (occurrence_key, scratch_sentence, outputs_sentence))
-    return scratch_sentence, outputs_sentence
+    if isinstance(done, tuple) and len(done) == 2 and done[0] == occurrence_key and isinstance(done[1], tuple) and len(done[1]) == 5:
+        return done[1]
+    sentences = (
+        await prune_scratch_for_maintenance(agent, schedule_id),
+        await remove_old_outputs_for_maintenance(agent, schedule_id),
+        await prune_context_dumps_for_maintenance(agent, schedule_id),
+        await prune_expired_skill_staging_for_maintenance(agent, schedule_id),
+        await prune_team_import_reviews_for_maintenance(agent, schedule_id),
+    )
+    setattr(agent, _CLEANUPS_DONE_ATTRIBUTE, (occurrence_key, sentences))
+    return sentences
 
 
 def note_trusted_cleanups_at_start(agent: Any) -> None:
@@ -621,6 +643,114 @@ async def remove_old_outputs_for_maintenance(agent: Any, schedule_id: str) -> st
         return (
             "Saved tool output cleanup failed before this review (manager log event=output_retention_failed); "
             "report it to TeamArchitect."
+        )
+    return result.instruction_sentence()
+
+
+async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> str:
+    """Clean old ``state/diagnostics/context_dumps`` even when debug dumping is disabled."""
+
+    from custom_tools.workspace_scope import current_instance_layout
+
+    dump_config = merge_context_debug_dump_config(
+        (getattr(agent, "debug", None) or {}).get("context_dump")
+    )
+    try:
+        retention_days = int(dump_config.get("retention_days") or 0)
+    except (TypeError, ValueError):
+        retention_days = 0
+    layout = current_instance_layout(agent)
+    if layout is None:
+        agent._logger.warning(
+            "[%s] Context debug dump cleanup did not run because this runtime has no instance folder layout. "
+            "event=context_dump_prune_skipped reason=no_instance_layout schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return "Context debug dump cleanup did not run because this runtime has no instance folder layout; report it."
+    try:
+        result = await asyncio.to_thread(
+            prune_context_dumps,
+            layout.diagnostics_dir / "context_dumps",
+            retention_days=retention_days,
+            logger=agent._logger,
+        )
+    except Exception:
+        agent._logger.exception(
+            "[%s] Context debug dump cleanup failed. event=context_dump_prune_failed schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Context debug dump cleanup failed before this review (manager log event=context_dump_prune_failed); "
+            "report it to TeamArchitect."
+        )
+    return result.instruction_sentence()
+
+
+async def prune_expired_skill_staging_for_maintenance(agent: Any, schedule_id: str) -> str:
+    """Remove expired, never-applied ``runtime/skill-installation`` staging artifacts older than 7 days."""
+
+    from custom_tools.workspace_scope import current_instance_layout
+
+    layout = current_instance_layout(agent)
+    if layout is None:
+        agent._logger.warning(
+            "[%s] Skill-installation staging cleanup did not run because this runtime has no instance folder layout. "
+            "event=skill_staging_prune_skipped reason=no_instance_layout schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Skill-installation staging cleanup did not run because this runtime has no instance folder layout; "
+            "report it."
+        )
+    try:
+        result = await asyncio.to_thread(
+            prune_expired_skill_staging,
+            layout.skill_installation_dir,
+        )
+    except Exception:
+        agent._logger.exception(
+            "[%s] Skill-installation staging cleanup failed. event=skill_staging_prune_failed schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Skill-installation staging cleanup failed before this review "
+            "(manager log event=skill_staging_prune_failed); report it to TeamArchitect."
+        )
+    return result.instruction_sentence()
+
+
+async def prune_team_import_reviews_for_maintenance(agent: Any, schedule_id: str) -> str:
+    """Remove finished ``runtime/team-import/review`` folders older than 30 days after the import receipt."""
+
+    from custom_tools.workspace_scope import current_instance_layout
+
+    layout = current_instance_layout(agent)
+    if layout is None:
+        agent._logger.warning(
+            "[%s] Team-import review cleanup did not run because this runtime has no instance folder layout. "
+            "event=team_import_review_prune_skipped reason=no_instance_layout schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Team-import review cleanup did not run because this runtime has no instance folder layout; "
+            "report it."
+        )
+    try:
+        result = await asyncio.to_thread(prune_finished_team_import_reviews, layout)
+    except Exception:
+        agent._logger.exception(
+            "[%s] Team-import review cleanup failed. event=team_import_review_prune_failed schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Team-import review cleanup failed before this review "
+            "(manager log event=team_import_review_prune_failed); report it to TeamArchitect."
         )
     return result.instruction_sentence()
 

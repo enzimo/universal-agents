@@ -594,3 +594,152 @@ def test_verify_managed_skill_attestation_digest_matches_path_verifier(tmp_path:
             attestation="not-a-mapping",  # type: ignore[arg-type]
             tree_sha256=digest,
         )
+
+
+def test_prune_expired_skill_staging_removes_expired_and_orphans_preserves_active_and_refuses_symlinks(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import os
+    from datetime import datetime, timedelta, timezone
+
+    from custom_agents.skill_installation import (
+        SKILL_STAGING_RETENTION_DAYS,
+        prune_expired_skill_staging,
+    )
+
+    assert SKILL_STAGING_RETENTION_DAYS == 7
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    old_ts = (now - timedelta(days=9)).timestamp()
+    recent_ts = (now - timedelta(days=2)).timestamp()
+
+    root = tmp_path / "runtime" / "skill-installation"
+    for name in (
+        "plans",
+        "quarantine",
+        "reports",
+        "receipts",
+        "installed",
+        "attestations",
+        "removed",
+        "uninstallation-plans",
+        "uninstallation-receipts",
+    ):
+        (root / name).mkdir(parents=True)
+
+    def _write_plan(folder: str, change_id: str, expires_at: datetime, *, schema_version: int = 3) -> Path:
+        path = root / folder / f"{change_id}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": schema_version,
+                    "change_id": change_id,
+                    "expires_at_utc": expires_at.isoformat(),
+                    "artifact_path": str(tmp_path / "should-never-be-used"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    # 1. Expired >7 days never-applied install plan (legacy schema_version=2) -> removed with quarantine + reports.
+    expired_id = "skill_install_aaaaaaaaaaaa"
+    expired_plan = _write_plan("plans", expired_id, now - timedelta(days=8), schema_version=2)
+    expired_q = root / "quarantine" / expired_id / "artifact"
+    expired_q.mkdir(parents=True)
+    (expired_q / "SKILL.md").write_text("expired", encoding="utf-8")
+    expired_rep = root / "reports" / f"{expired_id}.json"
+    expired_sem = root / "reports" / f"{expired_id}.semantic.json"
+    expired_rep.write_text("{}", encoding="utf-8")
+    expired_sem.write_text("{}", encoding="utf-8")
+
+    # 2. Active/unexpired plan -> preserved.
+    active_id = "skill_install_bbbbbbbbbbbb"
+    active_plan = _write_plan("plans", active_id, now + timedelta(hours=12))
+    active_q = root / "quarantine" / active_id / "artifact"
+    active_q.mkdir(parents=True)
+    (active_q / "SKILL.md").write_text("active", encoding="utf-8")
+    active_rep = root / "reports" / f"{active_id}.json"
+    active_rep.write_text("{}", encoding="utf-8")
+
+    # 3. Recently expired (2 days ago, <=7 days) -> preserved.
+    recent_exp_id = "skill_install_cccccccccccc"
+    recent_exp_plan = _write_plan("plans", recent_exp_id, now - timedelta(days=2))
+    recent_exp_q = root / "quarantine" / recent_exp_id
+    recent_exp_q.mkdir()
+
+    # 4. Applied plan (has receipt) -> plan, receipt, and reports preserved.
+    applied_id = "skill_install_dddddddddddd"
+    applied_plan = _write_plan("plans", applied_id, now - timedelta(days=30))
+    applied_receipt = root / "receipts" / f"{applied_id}.json"
+    applied_receipt.write_text("{}", encoding="utf-8")
+    applied_rep = root / "reports" / f"{applied_id}.json"
+    applied_rep.write_text("{}", encoding="utf-8")
+    os.utime(applied_rep, (old_ts, old_ts))
+
+    # 5. Orphaned quarantine >7d with no plan -> removed; recent orphan quarantine -> preserved.
+    orphan_old_q = root / "quarantine" / "skill_install_eeeeeeeeeeee"
+    orphan_old_q.mkdir()
+    (orphan_old_q / "SKILL.md").write_text("orphan", encoding="utf-8")
+    os.utime(orphan_old_q, (old_ts, old_ts))
+    orphan_new_q = root / "quarantine" / "skill_install_ffffffffffff"
+    orphan_new_q.mkdir()
+    os.utime(orphan_new_q, (recent_ts, recent_ts))
+
+    # 6. Orphaned reports from refused staging (>7d removed, <7d preserved).
+    refused_old_id = "skill_install_111111111111"
+    refused_old_rep = root / "reports" / f"{refused_old_id}.json"
+    refused_old_sem = root / "reports" / f"{refused_old_id}.semantic.json"
+    refused_old_rep.write_text("{}", encoding="utf-8")
+    refused_old_sem.write_text("{}", encoding="utf-8")
+    os.utime(refused_old_rep, (old_ts, old_ts))
+    os.utime(refused_old_sem, (old_ts, old_ts))
+    refused_new_rep = root / "reports" / "skill_install_222222222222.json"
+    refused_new_rep.write_text("{}", encoding="utf-8")
+    os.utime(refused_new_rep, (recent_ts, recent_ts))
+
+    # 7. Expired never-applied uninstall plan >7d -> removed; applied uninstall plan -> preserved.
+    uninst_old_id = "skill_uninstall_aaaaaaaaaaaa"
+    uninst_old = _write_plan("uninstallation-plans", uninst_old_id, now - timedelta(days=10))
+    uninst_applied_id = "skill_uninstall_bbbbbbbbbbbb"
+    uninst_applied = _write_plan("uninstallation-plans", uninst_applied_id, now - timedelta(days=10))
+    (root / "uninstallation-receipts" / f"{uninst_applied_id}.json").write_text("{}", encoding="utf-8")
+
+    # 8. Symlink planted at quarantine/<id> must never be followed.
+    outside_dir = tmp_path / "outside_skill"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "keep.txt"
+    outside_file.write_text("untouched", encoding="utf-8")
+    link_id = "skill_install_333333333333"
+    link_plan = _write_plan("plans", link_id, now - timedelta(days=10))
+    link_q = root / "quarantine" / link_id
+    link_q.symlink_to(outside_dir)
+
+    # 9. Installed skill and attestation stay untouched.
+    installed_skill = root / "installed" / "demo-skill" / "SKILL.md"
+    installed_skill.parent.mkdir(parents=True)
+    installed_skill.write_text("installed", encoding="utf-8")
+
+    with caplog.at_level(logging.INFO):
+        result = prune_expired_skill_staging(root, now=now.timestamp())
+
+    assert result.plans_removed == 2
+    assert result.quarantine_removed == 2
+    assert result.skipped >= 1
+    assert not expired_plan.exists()
+    assert not (root / "quarantine" / expired_id).exists()
+    assert not expired_rep.exists() and not expired_sem.exists()
+    assert not orphan_old_q.exists()
+    assert not refused_old_rep.exists() and not refused_old_sem.exists()
+    assert not uninst_old.exists()
+
+    assert active_plan.exists() and active_q.exists() and active_rep.exists()
+    assert recent_exp_plan.exists() and recent_exp_q.exists()
+    assert applied_plan.exists() and applied_receipt.exists() and applied_rep.exists()
+    assert orphan_new_q.exists() and refused_new_rep.exists()
+    assert uninst_applied.exists()
+    assert installed_skill.exists()
+    assert link_q.is_symlink() and link_plan.exists()
+    assert outside_file.read_text(encoding="utf-8") == "untouched"
+    assert "event=skill_staging_pruned" in caplog.text
