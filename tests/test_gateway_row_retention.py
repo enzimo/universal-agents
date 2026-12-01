@@ -289,3 +289,24 @@ async def test_upload_retention_runs_gateway_db_retention_with_readonly_manager_
     assert after_grace is not None and after_grace.dry_run is False and after_grace.total_rows == 13
     saved = read_row_retention_run_record(gw_record)
     assert saved["last_success_at"] is not None
+
+
+def test_f14_audit_history_days_zero_keeps_gateway_user_events_forever(tmp_path: Path) -> None:
+    """F14: audit_history_days=0 skips gateway_user_events and leaves old rows untouched."""
+    db_path = tmp_path / "gw_zero.db"
+    settings = _seed_gateway_db(db_path)
+    rules = [r for r in rules_for_owner(RetentionProcess.GATEWAY) if r.rule_id == "gateway_user_events"]
+    res = run_retention_pass(
+        owner=RetentionProcess.GATEWAY,
+        rules=rules,
+        handlers=build_gateway_retention_handlers(settings),
+        group_days={RetentionSettingGroup.AUDIT_AND_ACCESS.value: 0},
+        dry_run_override=False,
+        now=NOW,
+    )
+    assert res.succeeded is True
+    assert len(res.outcomes) == 1
+    assert res.outcomes[0].skipped is True
+    assert res.outcomes[0].rows == 0
+    with connect_sqlite(str(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM gateway_user_events").fetchone()[0] == 2

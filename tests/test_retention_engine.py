@@ -480,5 +480,116 @@ def test_ensure_row_retention_run_record_clears_stale_grace_when_group_disabled_
     assert findings == []
 
 
+def test_f9_status_skips_disabled_activity_collector_overdue_and_dry_run() -> None:
+    """F9: disabling activity_collector suppresses both overdue warnings and stale dry-run aggregation."""
+    t0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    stale_activity_record = {
+        "owner": "activity_collector",
+        "started_at": (t0 - timedelta(days=5)).isoformat(),
+        "last_success_at": (t0 - timedelta(days=4)).isoformat(),
+        "dry_run": True,
+        "deletes_from": (t0 + timedelta(days=1)).isoformat(),
+        "rules": {"activity_events": {"dry_run": True, "skipped": False, "rows": 42, "total_rows": 42}},
+    }
+    when_enabled = row_retention_findings_from_records(
+        {"activity_collector": stale_activity_record},
+        now=t0.timestamp(),
+        activity_events_days=45,
+        activity_collector_enabled=True,
+    )
+    assert {f.finding_id for f in when_enabled} == {
+        "row_retention_overdue:activity_collector",
+        "row_retention_grace_period",
+    }
+    when_disabled = row_retention_findings_from_records(
+        {"activity_collector": stale_activity_record},
+        now=t0.timestamp(),
+        activity_events_days=45,
+        activity_collector_enabled=False,
+    )
+    assert when_disabled == []
+
+
+def test_f10_status_grace_note_handles_missing_deletes_from_and_partial_reactivation() -> None:
+    """F10: grammatical first-boot grace note and accurate partial re-activation copy."""
+    t0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+    # Case 1: fresh boot before manager records deletes_from (gateway ran first with deletes_from=None).
+    gateway_before_manager = {
+        "owner": "gateway",
+        "started_at": t0.isoformat(),
+        "last_success_at": t0.isoformat(),
+        "dry_run": True,
+        "deletes_from": None,
+        "rules": {"gateway_user_events": {"dry_run": True, "skipped": False, "rows": 12, "total_rows": 12}},
+    }
+    first_boot = row_retention_findings_from_records(
+        {"gateway": gateway_before_manager},
+        now=(t0 + timedelta(minutes=5)).timestamp(),
+    )
+    assert len(first_boot) == 1
+    assert first_boot[0].title == "Expired database records are in their 3-day dry run"
+    assert "from after the 3-day grace window" not in first_boot[0].title
+    assert "3 days after the first maintenance pass records the grace window" in first_boot[0].summary
+
+    # Case 2: partial re-activation (audit_and_access in dry run while quiet_scheduled_runs is actively pruning).
+    manager_partial = {
+        "owner": "manager",
+        "started_at": t0.isoformat(),
+        "last_success_at": t0.isoformat(),
+        "dry_run": True,
+        "deletes_from": (t0 + timedelta(days=3)).isoformat(),
+        "rules": {
+            "quiet_scheduled_runs": {"dry_run": False, "skipped": False, "rows": 5, "total_rows": 5},
+            "access_events_audit": {"dry_run": True, "skipped": False, "rows": 19, "total_rows": 19},
+        },
+    }
+    partial = row_retention_findings_from_records(
+        {"manager": manager_partial},
+        now=(t0 + timedelta(minutes=5)).timestamp(),
+    )
+    assert len(partial) == 1
+    assert partial[0].title.startswith("Newly enabled database retention groups will prune from ")
+    assert "while other enabled groups continue pruning normally" in partial[0].summary
+    assert "Nothing is deleted until" not in partial[0].summary
+
+
+def test_f11_grace_notice_explains_external_service_counts_when_reenabling_non_manager_groups(tmp_path) -> None:
+    """F11: re-enabling activity_events or audit_and_access does not falsely say 0 expired records."""
+    from storage.retention_runner import RetentionPassResult, grace_notice
+
+    t0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc).timestamp()
+    deletes = t0 + 3 * 86_400
+
+    # Re-enabling activity_events alone: manager has 0 outcomes in that group.
+    act_result = RetentionPassResult(
+        owner=RetentionProcess.MANAGER,
+        dry_run=True,
+        active_since=t0,
+        deletes_from=deletes,
+        newly_activated_groups=(RetentionSettingGroup.ACTIVITY_EVENTS.value,),
+        group_active_since={RetentionSettingGroup.ACTIVITY_EVENTS.value: t0},
+        group_deletes_from={RetentionSettingGroup.ACTIVITY_EVENTS.value: deletes},
+    )
+    _nid, _title, summary = grace_notice(act_result)
+    assert "0 expired records found on this first dry run" not in summary
+    assert "activity collector" in summary
+    assert "Status page" in summary
+
+    # Re-enabling audit_and_access spans manager + gateway: mentions gateway counts on Status.
+    audit_result = RetentionPassResult(
+        owner=RetentionProcess.MANAGER,
+        dry_run=True,
+        active_since=t0,
+        deletes_from=deletes,
+        newly_activated_groups=(RetentionSettingGroup.AUDIT_AND_ACCESS.value,),
+        group_active_since={RetentionSettingGroup.AUDIT_AND_ACCESS.value: t0},
+        group_deletes_from={RetentionSettingGroup.AUDIT_AND_ACCESS.value: deletes},
+    )
+    _nid2, _title2, summary2 = grace_notice(audit_result)
+    assert "gateway" in summary2
+    assert "Status page" in summary2
+
+
 async def _async_return(value):
     return value

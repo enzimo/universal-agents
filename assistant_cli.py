@@ -5804,6 +5804,7 @@ def _storage_compact(args: argparse.Namespace) -> None:
 
     run_lock = None
     services_running = False
+    lock_unproven = False
     try:
         run_lock = acquire_process_run(config.layout.process_run_lock_path)
     except ProcessRunBusy:
@@ -5813,25 +5814,41 @@ def _storage_compact(args: argparse.Namespace) -> None:
                 "Cannot run full SQLite VACUUM while Universal Agents services are running. "
                 "Stop the instance first, then run `assistant_cli.py storage compact --full` again."
             ) from None
+    else:
+        if run_lock is None or not run_lock.proven:
+            lock_unproven = True
+            if full:
+                raise SystemExit(
+                    "Cannot run full SQLite VACUUM because this filesystem cannot prove services "
+                    "are stopped via process_run.lock. Run without --full for safe incremental "
+                    "compaction instead."
+                )
 
+    can_run_full = not services_running and not lock_unproven
     had_skipped = False
     try:
-        checkpoint_mode = "PASSIVE" if services_running else "TRUNCATE"
+        checkpoint_mode = "TRUNCATE" if can_run_full else "PASSIVE"
         for label, db_path in targets:
             result = compact_sqlite_database(
                 str(db_path),
                 full=full,
-                allow_full=not services_running,
+                allow_full=can_run_full,
                 max_pages=max_pages,
                 checkpoint_mode=checkpoint_mode,
             )
             if result.mode == "skipped":
                 had_skipped = True
                 if result.skipped_reason == "services_running":
-                    print(
-                        f"{label} ({db_path}): skipped (auto_vacuum=NONE needs one-time VACUUM while "
-                        "services are stopped)"
-                    )
+                    if lock_unproven:
+                        print(
+                            f"{label} ({db_path}): skipped (filesystem cannot prove services are stopped "
+                            "via process_run.lock; full VACUUM requires a proven exclusive lock)"
+                        )
+                    else:
+                        print(
+                            f"{label} ({db_path}): skipped (auto_vacuum=NONE needs one-time VACUUM while "
+                            "services are stopped)"
+                        )
                 else:
                     print(
                         f"{label} ({db_path}): skipped ({result.skipped_reason}; "

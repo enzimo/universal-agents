@@ -8,7 +8,7 @@ import json
 import logging
 import sqlite3
 from dataclasses import dataclass
-from typing import List, Optional, Protocol
+from typing import Any, List, Optional, Protocol
 
 from .backends import STORAGE_BACKEND_POSTGRES
 
@@ -99,8 +99,13 @@ _SELECT_EVENT_COLUMNS = (
 )
 
 
-def _event_from_row(row: tuple[object, ...]) -> TaskActivityEvent:
-    """Reconstruct ``TaskActivityEvent`` from columns + ``details_json``, reading legacy ``full_event_json`` too."""
+def _event_from_row(row: Any) -> TaskActivityEvent:
+    """Reconstruct ``TaskActivityEvent`` from columns + ``details_json``, reading legacy ``full_event_json`` too.
+
+    Accepts any integer-indexed row (``tuple``, ``sqlite3.Row``, or PostgreSQL
+    ``DatabaseRow``). Do NOT pass ``tuple(row)`` because ``DatabaseRow`` is a
+    ``Mapping`` whose iterator yields column names rather than values (F1).
+    """
 
     legacy_json = row[25]
     if isinstance(legacy_json, str) and legacy_json.strip():
@@ -178,7 +183,7 @@ class _RelationalActivityCollectorRepository:
         try:
             with self._connect() as conn:
                 rows = conn.execute(" ".join(query_parts), params).fetchall()
-            return [_event_from_row(tuple(row)) for row in rows]
+            return [_event_from_row(row) for row in rows]
         except Exception as exc:
             self._logger.error("Failed to query activity events: %s", exc)
             return []

@@ -199,6 +199,8 @@ def build_collector_runtime_settings(config: GatewayInstanceConfig):
         team_id=config.manager.team_id,
         state_dir=config.layout.state_dir,
         activity_events_days=config.retention.activity_events_days,
+        retention_record_path=config.layout.row_retention_record_path("activity_collector"),
+        retention_grace_state_path=config.layout.row_retention_record_path("manager"),
     )
 
 

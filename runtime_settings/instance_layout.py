@@ -193,6 +193,15 @@ OUTPUT_RETENTION_RECORD_FILENAME = "output_retention.json"
 ROW_RETENTION_RECORD_PREFIX = "retention_run_"
 _ROW_RETENTION_PROCESSES = frozenset({"manager", "gateway", "activity_collector"})
 
+
+def row_retention_record_filename(process: str) -> str:
+    """Return the canonical filename under ``state/`` for one process's row-retention record."""
+
+    normalized = str(process or "").strip().lower()
+    if normalized not in _ROW_RETENTION_PROCESSES:
+        raise ValueError(f"Unsupported row retention process name: {process!r}")
+    return f"{ROW_RETENTION_RECORD_PREFIX}{normalized}.json"
+
 PERSON_UPLOADS_DIRNAME = "uploads"
 PERSON_RESEARCH_DIRNAME = "research"
 PERSON_PYTHON_ENVS_DIRNAME = "python_envs"
@@ -732,10 +741,7 @@ class InstanceLayout:
         only its own file atomically so concurrent passes never race on one file.
         """
 
-        normalized = str(process or "").strip().lower()
-        if normalized not in _ROW_RETENTION_PROCESSES:
-            raise ValueError(f"Unsupported row retention process name: {process!r}")
-        return self.state_dir / f"{ROW_RETENTION_RECORD_PREFIX}{normalized}.json"
+        return self.state_dir / row_retention_record_filename(process)
 
     @property
     def execution_artifacts_dir(self) -> Path:

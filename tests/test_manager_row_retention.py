@@ -847,6 +847,28 @@ def test_manager_retention_rules_declare_postgres_advisory_lock_keys_and_pass_th
     settings = _settings(tmp_path, "locks.db")
     AccessRepository(settings)
     SqliteKnowledgeRepository(str(settings.sqlite_path))
+    # Seed 1 eligible row in access_events and 1 in knowledge_write_events so F5 opens write
+    # transactions only for non-empty deletes and passes the repository write_lock_key (C06).
+    with connect_sqlite(str(settings.sqlite_path)) as conn:
+        conn.execute(
+            "INSERT INTO access_events(event_id, team_id, sequence, kind, payload_json, recorded_at) "
+            "VALUES ('ev_lock_allow', ?, 1, 'decision', ?, ?), "
+            "       ('ev_lock_deny', ?, 2, 'decision', ?, ?)",
+            (
+                TEAM_ID,
+                json.dumps({"detail": {"allowed": True}}),
+                _iso(120),
+                TEAM_ID,
+                json.dumps({"detail": {"allowed": False}}),
+                _iso(120),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO knowledge_write_events(event_id, team_id, action, outcome, actor_kind, actor_id, created_at_utc) "
+            "VALUES ('kw_lock_old', ?, 'create', 'applied', 'person', 'usr_1', ?)",
+            (TEAM_ID, _iso(120)),
+        )
+        conn.commit()
 
     seen_keys: list[int | None] = []
     real_connect = retention_runner.connect_for_retention
@@ -975,5 +997,427 @@ def test_c13_c14_c15_snapshot_turn_order_owner_effective_roles_and_schedule_occu
         # C15: unfinished schedule occurrence handback kept, finished one pruned.
         handbacks = [r[0] for r in conn.execute("SELECT handback_id FROM worker_task_handbacks").fetchall()]
         assert handbacks == ["hb_sched_open"]
+
+
+def test_f4_f5_f14_quiet_thread_epochs_zero_write_lock_steady_state_and_keep_forever(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4, F5, F14: quiet_scheduled_runs locks + cleans epochs, steady-state takes 0 write locks, 0 keeps forever."""
+    from storage.postgres_connection import CONVERSATION_TAG_WRITE_LOCK_KEY
+    import storage.manager_retention as manager_retention
+    import storage.retention_runner as retention_runner
+
+    settings = _settings(tmp_path, "f4_f5_f14.db")
+    db_path = str(settings.sqlite_path)
+    SqliteConversationRepository(db_path, artifacts_dir=str(tmp_path / "artifacts"))
+    AccessRepository(settings)
+
+    # F4: quiet_scheduled_runs declares CONVERSATION_TAG_WRITE_LOCK_KEY and conversation_context_epochs.
+    quiet_rule = next(r for r in rules_for_owner(RetentionProcess.MANAGER) if r.rule_id == "quiet_scheduled_runs")
+    assert quiet_rule.postgres_write_lock_key == CONVERSATION_TAG_WRITE_LOCK_KEY
+    assert "conversation_context_epochs" in quiet_rule.related_tables
+
+    # F5: access_events_kind_recorded index exists.
+    with connect_sqlite(db_path) as conn:
+        indexes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'access_events'"
+            ).fetchall()
+        }
+        assert "access_events_kind_recorded" in indexes
+
+        # Seed a quiet timer thread with an attached conversation_context_epochs row and an old ALLOWED event.
+        conn.execute(
+            "INSERT INTO conversation_threads(conversation_id, team_id, owner_agent_id, created_at, updated_at) "
+            "VALUES ('conv_timer_ep', ?, 'agent_lead', ?, ?)",
+            (TEAM_ID, _iso(30), _iso(30)),
+        )
+        conn.execute(
+            "INSERT INTO conversation_task_links(conversation_id, task_id, turn_index, owner_agent_id, "
+            "requester_type, delivery_state, task_status, created_at, updated_at) "
+            "VALUES ('conv_timer_ep', 'task_timer_ep', 1, 'agent_lead', 'timer_req', 'suppressed', 'completed', ?, ?)",
+            (_iso(30), _iso(30)),
+        )
+        conn.execute(
+            "INSERT INTO conversation_context_epochs(context_epoch_id, conversation_id, epoch_index, "
+            "through_turn_index, preserved_suffix_start_turn, created_at) "
+            "VALUES ('ep_orphan', 'conv_timer_ep', 1, 1, 1, ?)",
+            (_iso(30),),
+        )
+        conn.execute(
+            "INSERT INTO access_events(event_id, team_id, sequence, kind, payload_json, recorded_at) "
+            "VALUES ('ev_allow_zero', ?, 1, 'decision', ?, ?), "
+            "       ('ev_deny_zero', ?, 2, 'decision', ?, ?)",
+            (
+                TEAM_ID,
+                json.dumps({"detail": {"allowed": True}}),
+                _iso(120),
+                TEAM_ID,
+                json.dumps({"detail": {"allowed": False}}),
+                _iso(120),
+            ),
+        )
+        conn.commit()
+
+    # F14: quiet_scheduled_runs_days=0 and audit_history_days=0 skip rules and leave rows untouched.
+    zero_res = run_retention_pass(
+        owner=RetentionProcess.MANAGER,
+        rules=[
+            r
+            for r in rules_for_owner(RetentionProcess.MANAGER)
+            if r.rule_id in {"quiet_scheduled_runs", "access_events_allowed", "access_events_audit"}
+        ],
+        handlers=build_manager_retention_handlers(settings),
+        group_days={
+            RetentionSettingGroup.QUIET_SCHEDULED_RUNS.value: 0,
+            RetentionSettingGroup.AUDIT_AND_ACCESS.value: 0,
+        },
+        dry_run_override=False,
+        now=NOW,
+    )
+    by_zero = {o.rule_id: o for o in zero_res.outcomes}
+    assert by_zero["quiet_scheduled_runs"].skipped is True
+    assert by_zero["access_events_allowed"].skipped is True
+    assert by_zero["access_events_audit"].skipped is True
+    with connect_sqlite(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM conversation_task_links").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM access_events").fetchone()[0] == 2
+
+    # F4: when quiet_scheduled_runs runs, emptied timer thread and its conversation_context_epochs are removed.
+    live_res = _run_manager_rules(
+        settings,
+        {"quiet_scheduled_runs", "access_events_allowed", "access_events_audit"},
+        tmp_path=tmp_path,
+        dry_run=False,
+    )
+    by_live = {o.rule_id: o for o in live_res.outcomes}
+    assert by_live["quiet_scheduled_runs"].rows == 1
+    assert by_live["quiet_scheduled_runs"].related_rows.get("conversation_threads") == 1
+    assert by_live["quiet_scheduled_runs"].related_rows.get("conversation_context_epochs") == 1
+    with connect_sqlite(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM conversation_threads").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM conversation_context_epochs").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM access_events").fetchone()[0] == 0
+
+    # F5: on a steady-state pass with 0 eligible rows, no handler calls conn.begin_write().
+    begin_write_calls = 0
+    real_connect = retention_runner.connect_for_retention
+
+    class _WriteSpyConn:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def begin_write(self):
+            nonlocal begin_write_calls
+            begin_write_calls += 1
+            return self._inner.begin_write()
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    def _spy_connect(st, **kwargs):
+        return _WriteSpyConn(real_connect(st, **kwargs))
+
+    monkeypatch.setattr(retention_runner, "connect_for_retention", _spy_connect)
+    monkeypatch.setattr(manager_retention, "connect_for_retention", _spy_connect)
+    steady = _run_manager_rules(
+        settings,
+        {
+            "quiet_scheduled_runs",
+            "task_state_snapshots_cap",
+            "access_events_allowed",
+            "access_events_audit",
+            "access_requests_decided",
+            "access_grants_ended_task",
+            "access_notices_read",
+            "conversation_context_epochs_legacy",
+        },
+        tmp_path=tmp_path,
+        dry_run=False,
+    )
+    assert steady.succeeded is True
+    assert begin_write_calls == 0
+
+
+def test_f2_postgres_dialect_database_row_hermetic_all_owners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F2: exercise manager, execution, gateway, and activity retention with POSTGRES dialect + real DatabaseRow."""
+    import re
+    from storage.activity_collector_repository import (
+        SqliteActivityCollectorRepository,
+        build_activity_collector_retention_handlers,
+    )
+    from storage.execution_retention import build_execution_retention_handlers
+    from storage.gateway_retention import build_gateway_retention_handlers
+    from storage.gateway_state_repository import SqliteGatewayStateRepository
+    from storage.postgres_connection import DatabaseRow
+    from storage.sql_dialect import POSTGRES
+    import storage.activity_collector_repository as act_repo_mod
+    import storage.execution_retention as exec_ret_mod
+    import storage.gateway_retention as gw_ret_mod
+    import storage.manager_retention as mgr_ret_mod
+    import storage.retention_runner as runner_mod
+    from custom_messages.contracts.activity_v1 import TaskActivityEvent
+    from storage.execution_control_repository import SqliteExecutionControlRepository
+
+    artifacts_dir = tmp_path / "pg_artifacts"
+
+    mgr_settings = _settings(tmp_path, "pg_mgr.db")
+    gw_settings = _settings(tmp_path, "pg_gw.db")
+    act_settings = _settings(tmp_path, "pg_act.db")
+    mgr_db = str(mgr_settings.sqlite_path)
+    gw_db = str(gw_settings.sqlite_path)
+    act_db = str(act_settings.sqlite_path)
+
+    SqliteConversationRepository(mgr_db, artifacts_dir=str(tmp_path / "conv_art"))
+    AccessRepository(mgr_settings)
+    SqliteExecutionControlRepository(mgr_db)
+    SqliteGatewayStateRepository(gw_db)
+    act_repo = SqliteActivityCollectorRepository(act_db)
+
+    # Seed rows for all 5 F2 unpacking sites (quiet_scheduled_runs, access_requests_decided,
+    # access_grants_ended_task, access_notices_read, execution_run_attempts) + gateway + activity.
+    with connect_sqlite(mgr_db) as conn:
+        conn.execute(
+            "INSERT INTO conversation_threads(conversation_id, team_id, owner_agent_id, created_at, updated_at) "
+            "VALUES ('pg_conv', ?, 'agent_lead', ?, ?)",
+            (TEAM_ID, _iso(30), _iso(30)),
+        )
+        conn.execute(
+            "INSERT INTO conversation_task_links(conversation_id, task_id, turn_index, owner_agent_id, "
+            "requester_type, delivery_state, task_status, created_at, updated_at) "
+            "VALUES ('pg_conv', 'pg_task', 7, 'agent_lead', 'timer_req', 'suppressed', 'completed', ?, ?)",
+            (_iso(30), _iso(30)),
+        )
+        conn.execute(
+            "INSERT INTO conversation_turn_tags(conversation_id, turn_index, tag, team_id, source, status, created_at, updated_at) "
+            "VALUES ('pg_conv', 7, 'quiet', ?, 'agent', 'active', ?, ?)",
+            (TEAM_ID, _iso(30), _iso(30)),
+        )
+        conn.execute(
+            "INSERT INTO conversation_context_epochs(context_epoch_id, conversation_id, epoch_index, "
+            "through_turn_index, preserved_suffix_start_turn, created_at) "
+            "VALUES ('pg_ep', 'pg_conv', 1, 7, 7, ?)",
+            (_iso(30),),
+        )
+        conn.execute(
+            "INSERT INTO access_change_plans(change_id, team_id, kind, plan_digest, payload_json, created_at) "
+            "VALUES ('pg_plan', ?, 'runtime_settings', 'dig', '{}', ?)",
+            (TEAM_ID, _iso(120)),
+        )
+        conn.execute(
+            "INSERT INTO access_requests(request_id, team_id, status, task_id, payload_json, created_at) "
+            "VALUES ('pg_req', ?, 'denied', 't1', ?, ?)",
+            (TEAM_ID, json.dumps({"decided_at_utc": _iso(120), "change": {"change_id": "pg_plan"}}), _iso(120)),
+        )
+        conn.execute(
+            "INSERT INTO access_grants(grant_id, team_id, subject_kind, subject_id, status, revoked_at, payload_json, created_at) "
+            "VALUES ('pg_grant', ?, 'agent', 'w1', 'revoked', ?, ?, ?)",
+            (TEAM_ID, _iso(120), json.dumps({"lifetime": GrantLifetime.TASK.value}), _iso(130)),
+        )
+        conn.execute(
+            "INSERT INTO access_people_synced(team_id, synced_at) VALUES (?, ?)",
+            (TEAM_ID, _iso(1)),
+        )
+        person = TeamPersonV1(
+            team_id=TEAM_ID,
+            person_id="usr_pg",
+            person_ref=new_person_ref(),
+            roles=("admin",),
+            standing=PersonStanding.ACTIVE,
+            changed_at_utc=NOW,
+        )
+        conn.execute(
+            "INSERT INTO access_people(team_id, person_id, payload_json, changed_at, person_ref) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (TEAM_ID, person.person_id, person.model_dump_json(), _iso(1), person.person_ref),
+        )
+        notice = AccessNoticeV1(
+            notice_id="pg_notice",
+            team_id=TEAM_ID,
+            kind=AccessNoticeKind.DATABASE_ROW_RETENTION,
+            recipient_roles=("admin",),
+            title="Notice",
+            summary="Summary",
+            created_at_utc=NOW - timedelta(days=200),
+        )
+        conn.execute(
+            "INSERT INTO access_notices(notice_id, team_id, payload_json, created_at) VALUES (?, ?, ?, ?)",
+            (notice.notice_id, TEAM_ID, notice.model_dump_json(), notice.created_at_utc.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO access_notice_reads(notice_id, person_id, read_at) VALUES ('pg_notice', 'usr_pg', ?)",
+            (_iso(199),),
+        )
+        conn.execute(
+            "INSERT INTO execution_run_attempts(run_id, occurrence_id, job_id, team_id, owner_scope_kind, "
+            "owner_id, status, fence, lease_owner, lease_token, lease_expires_at_utc, scheduled_for_utc, record_json) "
+            "VALUES ('pg_run', 'occ1', 'job1', ?, 'team', ?, 'succeeded', 1, NULL, NULL, NULL, ?, ?)",
+            (TEAM_ID, TEAM_ID, _iso(90), json.dumps({"finished_at_utc": _iso(90)})),
+        )
+        conn.commit()
+
+    with connect_sqlite(gw_db) as conn:
+        conn.execute(
+            "INSERT INTO gateway_user_events(event_id, event_type, canonical_user_id, payload_json, created_at_utc) "
+            "VALUES ('pg_gw_ev', 'login', 'usr_pg', '{}', ?)",
+            (_iso(120),),
+        )
+        conn.commit()
+
+    act_repo.upsert_events(
+        [
+            TaskActivityEvent(
+                activity_event_id="pg_act_old",
+                created_at=_iso(60),
+                sequence=1,
+                team_id=TEAM_ID,
+                top_level_task_id="t1",
+                task_id="t1",
+                agent_id="a1",
+                agent_name="Agent",
+                activity_type="tool_phase",
+                stage="running",
+                summary="Old",
+                user_visible=True,
+                details={"k": 1},
+            )
+        ]
+    )
+
+    for_update_seen: list[str] = []
+
+    class _FakePgCursor:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+            self.rowcount = inner.rowcount
+            self._cols = [d[0] for d in (inner.description or ())]
+
+        def fetchone(self):
+            row = self._inner.fetchone()
+            return DatabaseRow(self._cols, tuple(row)) if row is not None else None
+
+        def fetchall(self):
+            return [DatabaseRow(self._cols, tuple(r)) for r in self._inner.fetchall()]
+
+    class _FakePgConn:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def begin_write(self):
+            return self._inner.begin_write()
+
+        def commit(self):
+            return self._inner.commit()
+
+        def execute(self, sql: str, params=()):
+            # Emulate PostgreSQL information_schema, %s binds, and FOR UPDATE on top of SQLite.
+            if "information_schema.tables" in sql:
+                cur = self._inner.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+                    tuple(params),
+                )
+                return _FakePgCursor(cur)
+            if "information_schema.columns" in sql:
+                table_name, col_name = params[0], params[1]
+                cols = [r[1] for r in self._inner.execute(f"PRAGMA table_info({table_name})").fetchall()]
+                cur = self._inner.execute("SELECT 1 WHERE ?", (1 if col_name in cols else 0,))
+                return _FakePgCursor(cur)
+            translated = sql
+            if "FOR UPDATE" in translated:
+                for_update_seen.append(translated)
+                translated = translated.replace(" FOR UPDATE", "")
+            translated = translated.replace("%s", "?")
+            translated = re.sub(r"\bANY\(\?\)", "IN (?)", translated)
+            cur = self._inner.execute(translated, tuple(params))
+            return _FakePgCursor(cur)
+
+    def _fake_pg_connect(st: StorageSettings, **_kwargs):
+        return _FakePgConn(connect_sqlite(str(st.sqlite_path)))
+
+    for mod in (runner_mod, mgr_ret_mod, exec_ret_mod, gw_ret_mod, act_repo_mod):
+        if hasattr(mod, "storage_dialect"):
+            monkeypatch.setattr(mod, "storage_dialect", lambda _st: POSTGRES)
+        if hasattr(mod, "connect_for_retention"):
+            monkeypatch.setattr(mod, "connect_for_retention", _fake_pg_connect)
+
+    mgr_rules = [
+        r
+        for r in rules_for_owner(RetentionProcess.MANAGER)
+        if r.rule_id
+        in {
+            "quiet_scheduled_runs",
+            "access_requests_decided",
+            "access_grants_ended_task",
+            "access_notices_read",
+            "execution_run_attempts",
+        }
+    ]
+    mgr_handlers = {
+        **build_manager_retention_handlers(mgr_settings),
+        **build_execution_retention_handlers(mgr_settings, artifacts_dir=artifacts_dir),
+    }
+    mgr_res = run_retention_pass(
+        owner=RetentionProcess.MANAGER,
+        rules=mgr_rules,
+        handlers=mgr_handlers,
+        group_days={
+            RetentionSettingGroup.QUIET_SCHEDULED_RUNS.value: 14,
+            RetentionSettingGroup.AUDIT_AND_ACCESS.value: 90,
+            RetentionSettingGroup.EXECUTION_RECORDS.value: 60,
+        },
+        dry_run_override=False,
+        now=NOW,
+    )
+    assert mgr_res.succeeded is True
+    mgr_by_id = {o.rule_id: o for o in mgr_res.outcomes}
+    assert mgr_by_id["quiet_scheduled_runs"].rows == 1
+    assert mgr_by_id["quiet_scheduled_runs"].related_rows.get("conversation_turn_tags") == 1
+    assert mgr_by_id["quiet_scheduled_runs"].related_rows.get("conversation_threads") == 1
+    assert mgr_by_id["quiet_scheduled_runs"].related_rows.get("conversation_context_epochs") == 1
+    assert mgr_by_id["access_requests_decided"].rows == 1
+    assert mgr_by_id["access_requests_decided"].related_rows.get("access_change_plans") == 1
+    assert mgr_by_id["access_grants_ended_task"].rows == 1
+    assert mgr_by_id["access_notices_read"].rows == 1
+    assert mgr_by_id["execution_run_attempts"].rows == 1
+    assert any("conversation_threads" in q for q in for_update_seen)
+
+    gw_res = run_retention_pass(
+        owner=RetentionProcess.GATEWAY,
+        rules=rules_for_owner(RetentionProcess.GATEWAY),
+        handlers=build_gateway_retention_handlers(gw_settings),
+        group_days={RetentionSettingGroup.AUDIT_AND_ACCESS.value: 90},
+        dry_run_override=False,
+        now=NOW,
+    )
+    assert gw_res.succeeded is True
+    assert next(o for o in gw_res.outcomes if o.rule_id == "gateway_user_events").rows == 1
+
+    act_res = run_retention_pass(
+        owner=RetentionProcess.ACTIVITY_COLLECTOR,
+        rules=rules_for_owner(RetentionProcess.ACTIVITY_COLLECTOR),
+        handlers=build_activity_collector_retention_handlers(act_settings),
+        group_days={RetentionSettingGroup.ACTIVITY_EVENTS.value: 45},
+        dry_run_override=False,
+        now=NOW,
+    )
+    assert act_res.succeeded is True
+    assert act_res.outcomes[0].rows == 1
 
 

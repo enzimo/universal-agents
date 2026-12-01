@@ -340,6 +340,10 @@ class AccessRepository:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS access_events_recorded ON access_events(recorded_at, kind)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS access_events_kind_recorded "
+                "ON access_events(kind, recorded_at, event_id)"
+            )
             conn.execute("""CREATE TABLE IF NOT EXISTS access_versions (
                 team_id TEXT PRIMARY KEY, version INTEGER NOT NULL
             )""")

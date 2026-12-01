@@ -188,3 +188,137 @@ async def test_activity_collector_service_retention_respects_grace_prunes_after_
         "evt_recent",
         "evt_ancient",
     }
+
+
+def test_f1_event_from_row_and_list_recent_events_work_with_postgres_database_row() -> None:
+    """F1: real PostgreSQL DatabaseRow instances (whose __iter__ yields column names) decode cleanly."""
+    from storage.activity_collector_repository import (
+        PostgresActivityCollectorRepository,
+        _SELECT_EVENT_COLUMNS,
+        _event_from_row,
+    )
+    from storage.postgres_connection import DatabaseRow
+    from storage.sql_dialect import POSTGRES
+
+    columns = [col.strip() for col in _SELECT_EVENT_COLUMNS.split(",")]
+    new_event = _event("evt_pg_new", days_ago=2, sequence=11, details={"step": 1, "ok": True})
+    legacy_event = _event("evt_pg_legacy", days_ago=1, sequence=12, details={"legacy": True})
+
+    new_row = DatabaseRow(
+        columns,
+        (
+            new_event.activity_event_id,
+            new_event.created_at,
+            new_event.sequence,
+            new_event.team_id,
+            new_event.manager_agent_id,
+            new_event.manager_name,
+            new_event.top_level_task_id,
+            new_event.task_id,
+            new_event.parent_task_id,
+            new_event.objective_id,
+            new_event.objective_title,
+            new_event.correlation_id,
+            new_event.conversation_id,
+            new_event.session_key,
+            new_event.agent_id,
+            new_event.agent_name,
+            new_event.named_agent_type,
+            new_event.activity_type,
+            new_event.stage,
+            new_event.summary,
+            new_event.detail,
+            1 if new_event.user_visible else 0,
+            new_event.trace_id,
+            new_event.span_id,
+            '{"step": 1, "ok": true}',
+            "",
+        ),
+    )
+    legacy_row = DatabaseRow(
+        columns,
+        (
+            legacy_event.activity_event_id,
+            legacy_event.created_at,
+            legacy_event.sequence,
+            legacy_event.team_id,
+            legacy_event.manager_agent_id,
+            legacy_event.manager_name,
+            legacy_event.top_level_task_id,
+            legacy_event.task_id,
+            legacy_event.parent_task_id,
+            legacy_event.objective_id,
+            legacy_event.objective_title,
+            legacy_event.correlation_id,
+            legacy_event.conversation_id,
+            legacy_event.session_key,
+            legacy_event.agent_id,
+            legacy_event.agent_name,
+            legacy_event.named_agent_type,
+            legacy_event.activity_type,
+            legacy_event.stage,
+            legacy_event.summary,
+            legacy_event.detail,
+            1 if legacy_event.user_visible else 0,
+            legacy_event.trace_id,
+            legacy_event.span_id,
+            "{}",
+            legacy_event.model_dump_json(),
+        ),
+    )
+    # Prove DatabaseRow iterates column names (the bug trigger) while indexing returns values.
+    assert tuple(new_row)[0] == "activity_event_id"
+    assert _event_from_row(new_row).activity_event_id == "evt_pg_new"
+    assert _event_from_row(new_row).details == {"step": 1, "ok": True}
+    assert _event_from_row(legacy_row).activity_event_id == "evt_pg_legacy"
+
+    class _FakeCursor:
+        def fetchall(self):
+            return [new_row, legacy_row]
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            assert "%s" in sql
+            return _FakeCursor()
+
+    repo = object.__new__(PostgresActivityCollectorRepository)
+    repo._dialect = POSTGRES
+    repo._logger = __import__("logging").getLogger("test.pg_activity")
+    repo._connect = lambda: _FakeConn()  # type: ignore[method-assign]
+
+    listed = repo.list_recent_events(limit=10, team_id="team_act")
+    assert [e.activity_event_id for e in listed] == ["evt_pg_new", "evt_pg_legacy"]
+    assert listed[0].details == {"step": 1, "ok": True}
+
+
+def test_f13_collector_runtime_settings_uses_instance_layout_retention_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F13: CollectorRuntimeSettings carries InstanceLayout retention paths without hardcoded names."""
+    from assistant_gateway.config import GatewayInstanceConfig
+    from assistant_gateway.runtime_config import build_collector_runtime_settings
+
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_USER_TOKEN", "user-tok-test")
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_ADMIN_TOKEN", "admin-tok-test")
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_INGEST_TOKEN", "ingest-tok-test")
+    instance = GatewayInstanceConfig.create(
+        instance_name="collector-layout-test",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_act",
+        timezone="UTC",
+    )
+    runtime_cfg = build_collector_runtime_settings(instance)
+    assert runtime_cfg.retention_record_path == instance.layout.row_retention_record_path("activity_collector")
+    assert runtime_cfg.retention_grace_state_path == instance.layout.row_retention_record_path("manager")
+
+    service = ActivityCollectorService(runtime_cfg)
+    assert service._retention_paths() == (
+        instance.layout.row_retention_record_path("activity_collector"),
+        instance.layout.row_retention_record_path("manager"),
+    )

@@ -114,3 +114,57 @@ async def test_adapter_host_runtime_prunes_ledger_on_start_and_cancels_daily_tas
     finally:
         await runtime.stop()
     assert runtime._retention_task is None
+
+
+def test_f14_c17_prune_completed_does_not_hold_store_lock_across_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F14/C17: prune_completed() must not hold store._lock while running batched retention passes."""
+    import threading
+    from assistant_gateway.adapter_host import client_state as client_state_mod
+
+    db_path = tmp_path / "adapter_nonlocking.db"
+    store = AdapterHostClientStateStore(db_path)
+    with connect_sqlite(str(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO adapter_host_client_inbox("
+            "request_id, idempotency_key, plugin_id, adapter_instance_id, stream_position, "
+            "payload_json, status, created_at_utc, updated_at_utc"
+            ") VALUES ('in_old_lock', 'k_lock', 'p1', 'a1', 1, '{}', 'accepted', ?, ?)",
+            (_iso(12), _iso(12)),
+        )
+        conn.commit()
+
+    real_run_batched = client_state_mod.run_batched_sql_delete
+    probe_results: dict[str, object] = {}
+
+    def _intercept_batch(settings, **kwargs):
+        if "lock_acquired" not in probe_results:
+            # Probe from a second thread because store._lock is an RLock (same thread would re-enter).
+            def _worker() -> None:
+                acquired = store._lock.acquire(blocking=False)
+                probe_results["lock_acquired"] = acquired
+                if acquired:
+                    store._lock.release()
+                # Also verify a live store write succeeds immediately without blocking.
+                store.save_registration(
+                    plugin_id="p1",
+                    adapter_instance_id="a1",
+                    registration_epoch="ep_live",
+                    inbound_committed_position=5,
+                    outbound_received_position=5,
+                    outbound_completed_position=5,
+                    updated_at_utc=NOW.isoformat(),
+                )
+                probe_results["live_write_ok"] = True
+
+            t = threading.Thread(target=_worker)
+            t.start()
+            t.join(timeout=5.0)
+            assert not t.is_alive(), "Live store write blocked on store._lock during prune_completed()"
+        return real_run_batched(settings, **kwargs)
+
+    monkeypatch.setattr(client_state_mod, "run_batched_sql_delete", _intercept_batch)
+    inbox_deleted, deliveries_deleted = store.prune_completed(now=NOW)
+    assert (inbox_deleted, deliveries_deleted) == (1, 0)
+    assert probe_results == {"lock_acquired": True, "live_write_ok": True}

@@ -509,8 +509,11 @@ on long-running instances, Universal Agents prunes expired operational and audit
 records in small, time-budgeted batches across the manager, gateway, activity
 collector, and remote adapter client ledger. Administrators can view and change
 the five configurable retention groups in **Settings → Team → File Retention**
-or in `instance_config.yaml` (all take effect after the next restart; `0` keeps
-a group's records forever):
+or in `instance_config.yaml` (`0` keeps a group's records forever). The four
+`retention.*` groups take effect after the next restart and use the 3-day
+count-only dry run; `agent.schedule_workers.retention_days` (schedule receipts)
+is read live at the next hourly check without a restart and does not use the
+3-day dry-run grace window:
 
 ```yaml
 retention:
@@ -542,10 +545,11 @@ successful retention pass, the **Status** page displays a warning.
   suppressed or not applicable (did not notify anyone), together with their
   paired archive/tag/delta/snapshot rows and emptied timer-only threads.
 - **Audit and access history (90 days):** Allowed access decisions are logged to
-  structured logs (`event=access_decision`) rather than stored in the database;
-  historical allowed rows, older access refusals and grant events, decided
-  access requests and plans, reviewed after-action reports, and gateway identity
-  events prune after 90 days.
+  structured logs (`event=access_decision`) rather than stored in the database.
+  When `audit_history_days > 0`, all historical `ALLOWED` rows in
+  `access_events` are pruned once the 3-day grace window ends, while access
+  refusals, grant events, decided access requests and plans, reviewed
+  after-action reports, and gateway identity events prune after 90 days.
 - **Activity events (45 days):** Activity collector events store one canonical
   column + `details_json` representation (no duplicate JSON blob) and prune
   every 6 hours after 45 days.

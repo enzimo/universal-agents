@@ -1766,8 +1766,29 @@ class _RelationalGatewayStateRepository:
             )
             conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_gateway_questions_closed_retention
+                ON gateway_questions(closed_at, created_at)
+                WHERE status != 'open'
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_gateway_user_web_tokens_status_exp
                 ON gateway_user_web_tokens(status, expires_at_utc)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_user_web_tokens_expires
+                ON gateway_user_web_tokens(expires_at_utc)
+                WHERE expires_at_utc IS NOT NULL
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_user_web_tokens_inactive
+                ON gateway_user_web_tokens(expires_at_utc, last_used_at_utc, created_at_utc)
+                WHERE status != 'active'
                 """
             )
             conn.execute(

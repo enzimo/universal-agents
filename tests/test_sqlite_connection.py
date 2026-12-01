@@ -1254,3 +1254,150 @@ def test_prepare_instance_databases_logs_the_actual_failing_sqlite_path(tmp_path
         with pytest.raises(sqlite3.OperationalError, match="simulated gateway failure"):
             launch_headless.prepare_instance_databases(config)
     assert f"database={gateway_path}" in caplog.text
+
+
+def test_f3_prepare_sqlite_database_skips_when_separate_temp_filesystem_lacks_headroom(
+    tmp_path, monkeypatch, caplog
+):
+    """F3: startup VACUUM skips cleanly when a separate SQLite temp filesystem is too tight."""
+    db_path = tmp_path / "data" / "legacy.db"
+    tmp_fs = tmp_path / "small_tmp"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fs.mkdir(parents=True, exist_ok=True)
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.execute("PRAGMA auto_vacuum = NONE")
+        raw.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, payload TEXT)")
+        raw.executemany("INSERT INTO t(payload) VALUES (?)", [("x" * 2048,) for _ in range(50)])
+        raw.commit()
+    finally:
+        raw.close()
+
+    monkeypatch.setenv("SQLITE_TMPDIR", str(tmp_fs))
+    real_stat = os.stat
+
+    class _FakeStat:
+        def __init__(self, inner, st_dev: int) -> None:
+            self._inner = inner
+            self.st_dev = st_dev
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    def fake_stat(path, *args, **kwargs):
+        st = real_stat(path, *args, **kwargs)
+        try:
+            resolved = Path(path).resolve()
+        except TypeError:
+            return st
+        if resolved == tmp_fs.resolve():
+            return _FakeStat(st, 999991)
+        if resolved == db_path.parent.resolve():
+            return _FakeStat(st, 111112)
+        return st
+
+    real_disk_usage = sqlite_connection.shutil.disk_usage
+    DiskUsage = type(real_disk_usage(tmp_path))
+
+    def fake_disk_usage(path):
+        resolved = Path(path).resolve()
+        if resolved == tmp_fs.resolve():
+            return DiskUsage(total=10_000_000, used=9_999_000, free=1_000)
+        return DiskUsage(total=100_000_000_000, used=1_000_000, free=99_999_000_000)
+
+    monkeypatch.setattr(sqlite_connection.os, "stat", fake_stat)
+    monkeypatch.setattr(sqlite_connection.shutil, "disk_usage", fake_disk_usage)
+
+    with caplog.at_level(logging.WARNING, logger="storage.sqlite_connection"):
+        assert prepare_sqlite_database(str(db_path)) is True
+    assert "event=sqlite_auto_vacuum_migration_skipped" in caplog.text
+    assert str(tmp_fs) in caplog.text
+    with connect_sqlite(str(db_path)) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+
+
+def test_f3_prepare_sqlite_database_warns_and_continues_on_vacuum_error(tmp_path, monkeypatch, caplog):
+    """F3: a VACUUM OperationalError warns and lets startup continue on auto_vacuum=0."""
+    db_path = tmp_path / "vacuum_fail.db"
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.execute("PRAGMA auto_vacuum = NONE")
+        raw.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, payload TEXT)")
+        raw.execute("INSERT INTO t(payload) VALUES ('hello')")
+        raw.commit()
+    finally:
+        raw.close()
+
+    def boom(_conn, *, db_path: str):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(sqlite_connection, "_run_vacuum_and_truncate", boom)
+    with caplog.at_level(logging.WARNING, logger="storage.sqlite_connection"):
+        assert prepare_sqlite_database(str(db_path)) is True
+    assert "event=sqlite_auto_vacuum_migration_failed" in caplog.text
+    with connect_sqlite(str(db_path)) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+        assert conn.execute("SELECT payload FROM t").fetchone()[0] == "hello"
+
+
+def test_f8_storage_compact_fails_closed_when_process_run_lock_is_unproven(tmp_path, monkeypatch, capsys):
+    """F8: unproven process_run.lock refuses --full and falls back to PASSIVE / allow_full=False."""
+    import assistant_cli
+    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_hosting.process_run import ProcessRunLock
+
+    config = GatewayInstanceConfig.create(
+        instance_name="unproven-lock-test",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_test",
+        timezone="UTC",
+    )
+    config.save(config.layout.instance_config_path)
+
+    manager_db = Path(config.manager_storage_settings.sqlite_path).resolve()
+    manager_db.parent.mkdir(parents=True, exist_ok=True)
+    raw = sqlite3.connect(str(manager_db))
+    try:
+        raw.execute("PRAGMA auto_vacuum = NONE")
+        raw.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        raw.execute("INSERT INTO t(id) VALUES (1)")
+        raw.commit()
+    finally:
+        raw.close()
+
+    unproven_lock = ProcessRunLock(
+        run_id="unproven-test",
+        path=config.layout.process_run_lock_path,
+        fd=None,
+        proven=False,
+    )
+    monkeypatch.setattr("runtime_hosting.process_run.acquire_process_run", lambda _path: unproven_lock)
+
+    parser = assistant_cli.build_parser()
+    full_args = parser.parse_args(
+        ["storage", "compact", "--config", str(config.layout.instance_config_path), "--db", "manager", "--full"]
+    )
+    with pytest.raises(SystemExit, match="process_run.lock"):
+        assistant_cli._storage_compact(full_args)
+
+    captured_calls: list[dict[str, object]] = []
+    real_compact = sqlite_connection.compact_sqlite_database
+
+    def spy_compact(db_path: str, **kwargs):
+        captured_calls.append({"db_path": db_path, **kwargs})
+        return real_compact(db_path, **kwargs)
+
+    monkeypatch.setattr("storage.sqlite_connection.compact_sqlite_database", spy_compact)
+    args = parser.parse_args(
+        ["storage", "compact", "--config", str(config.layout.instance_config_path), "--db", "manager"]
+    )
+    with pytest.raises(SystemExit) as skipped_exit:
+        assistant_cli._storage_compact(args)
+    assert skipped_exit.value.code == 2
+    output = capsys.readouterr().out
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["allow_full"] is False
+    assert captured_calls[0]["checkpoint_mode"] == "PASSIVE"
+    assert "process_run.lock" in output
+    with connect_sqlite(str(manager_db)) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0

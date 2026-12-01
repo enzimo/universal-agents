@@ -118,6 +118,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -818,8 +819,27 @@ def _sqlite_file_bytes(db_path: str) -> tuple[int, int]:
     return db_bytes, wal_bytes
 
 
-def _vacuum_headroom(db_path: str) -> tuple[int, int, int, int]:
-    """Return ``(db_bytes, wal_bytes, required_bytes, free_bytes)`` for full VACUUM safety."""
+@dataclass(frozen=True)
+class _VacuumHeadroom:
+    db_bytes: int
+    wal_bytes: int
+    required_bytes: int
+    free_bytes: int
+    sufficient: bool
+    tight_path: str | None = None
+    tight_free_bytes: int | None = None
+    tight_required_bytes: int | None = None
+
+
+def _effective_sqlite_temp_dir() -> Path:
+    """Return the temporary directory SQLite uses for VACUUM rebuilds."""
+
+    configured = os.environ.get("SQLITE_TMPDIR") or os.environ.get("TMPDIR")
+    return Path(configured) if configured else Path(tempfile.gettempdir())
+
+
+def _vacuum_headroom(db_path: str) -> _VacuumHeadroom:
+    """Check free space on both the DB filesystem and any separate SQLite temp filesystem (F3)."""
 
     db_bytes, wal_bytes = _sqlite_file_bytes(db_path)
     total_bytes = db_bytes + wal_bytes
@@ -827,7 +847,49 @@ def _vacuum_headroom(db_path: str) -> tuple[int, int, int, int]:
     parent = Path(db_path).parent
     target_dir = parent if parent.exists() else Path(".")
     free_bytes = int(shutil.disk_usage(target_dir).free)
-    return db_bytes, wal_bytes, required_bytes, free_bytes
+    if free_bytes < required_bytes:
+        return _VacuumHeadroom(
+            db_bytes=db_bytes,
+            wal_bytes=wal_bytes,
+            required_bytes=required_bytes,
+            free_bytes=free_bytes,
+            sufficient=False,
+            tight_path=str(target_dir),
+            tight_free_bytes=free_bytes,
+            tight_required_bytes=required_bytes,
+        )
+
+    tmp_dir = _effective_sqlite_temp_dir()
+    try:
+        db_dev = os.stat(target_dir).st_dev
+        tmp_dev = os.stat(tmp_dir).st_dev
+    except OSError:
+        db_dev = tmp_dev = None
+    if db_dev is not None and tmp_dev is not None and tmp_dev != db_dev:
+        tmp_required = total_bytes + VACUUM_HEADROOM_MIN_BUFFER_BYTES
+        try:
+            tmp_free = int(shutil.disk_usage(tmp_dir).free)
+        except OSError:
+            tmp_free = 0
+        if tmp_free < tmp_required:
+            return _VacuumHeadroom(
+                db_bytes=db_bytes,
+                wal_bytes=wal_bytes,
+                required_bytes=required_bytes,
+                free_bytes=free_bytes,
+                sufficient=False,
+                tight_path=str(tmp_dir),
+                tight_free_bytes=tmp_free,
+                tight_required_bytes=tmp_required,
+            )
+
+    return _VacuumHeadroom(
+        db_bytes=db_bytes,
+        wal_bytes=wal_bytes,
+        required_bytes=required_bytes,
+        free_bytes=free_bytes,
+        sufficient=True,
+    )
 
 
 def _ensure_auto_vacuum_incremental_for_new_db(conn: sqlite3.Connection) -> None:
@@ -865,18 +927,21 @@ def _migrate_auto_vacuum_if_needed(
     if _first_int(conn.execute("PRAGMA page_count").fetchone()) <= 0:
         return False
     log = logger or _LOGGER
-    db_bytes, wal_bytes, required_bytes, free_bytes = _vacuum_headroom(db_path)
-    if free_bytes < required_bytes:
+    headroom = _vacuum_headroom(db_path)
+    db_bytes = headroom.db_bytes
+    wal_bytes = headroom.wal_bytes
+    if not headroom.sufficient:
         log.warning(
             "Skipped one-time SQLite auto_vacuum=INCREMENTAL migration because free disk headroom is too tight; "
             "the database will continue working normally. Free disk space and run `assistant_cli.py storage compact` "
             "when ready. event=sqlite_auto_vacuum_migration_skipped reason=insufficient_disk_headroom "
-            "database=%s db_bytes=%s wal_bytes=%s free_bytes=%s required_bytes=%s",
+            "database=%s tight_path=%s db_bytes=%s wal_bytes=%s free_bytes=%s required_bytes=%s",
             db_path,
+            headroom.tight_path,
             db_bytes,
             wal_bytes,
-            free_bytes,
-            required_bytes,
+            headroom.tight_free_bytes,
+            headroom.tight_required_bytes,
             extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "auto_vacuum_migrate"},
         )
         return False
@@ -889,10 +954,26 @@ def _migrate_auto_vacuum_if_needed(
         before_bytes,
         db_bytes,
         wal_bytes,
-        free_bytes,
+        headroom.free_bytes,
         extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "auto_vacuum_migrate"},
     )
-    after_db_bytes, after_wal_bytes = _run_vacuum_and_truncate(conn, db_path=db_path)
+    try:
+        after_db_bytes, after_wal_bytes = _run_vacuum_and_truncate(conn, db_path=db_path)
+    except (sqlite3.OperationalError, OSError) as exc:
+        if conn.in_transaction:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+        log.warning(
+            "One-time SQLite auto_vacuum=INCREMENTAL migration failed; continuing startup on current auto_vacuum mode. "
+            "Free disk space and run `assistant_cli.py storage compact` when ready. "
+            "event=sqlite_auto_vacuum_migration_failed database=%s error=%s",
+            db_path,
+            exc,
+            extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "auto_vacuum_migrate"},
+        )
+        return False
     after_bytes = after_db_bytes + after_wal_bytes
     reclaimed_bytes = max(0, before_bytes - after_bytes)
     duration = time.perf_counter() - started
@@ -971,7 +1052,9 @@ def compact_sqlite_database(
     pages = max(1, int(max_pages))
     log = logger or _LOGGER
     started = time.perf_counter()
-    db_bytes, wal_bytes, required_bytes, free_bytes = _vacuum_headroom(db_path)
+    headroom = _vacuum_headroom(db_path)
+    db_bytes = headroom.db_bytes
+    wal_bytes = headroom.wal_bytes
     before_bytes = db_bytes + wal_bytes
     if full:
         close_held_open_databases()
@@ -996,16 +1079,17 @@ def compact_sqlite_database(
                     skipped_reason="services_running",
                     duration_seconds=time.perf_counter() - started,
                 )
-            if free_bytes < required_bytes:
+            if not headroom.sufficient:
                 log.warning(
                     "Skipped SQLite compaction because free disk headroom is too tight. "
                     "event=sqlite_compact_skipped reason=insufficient_disk_headroom "
-                    "database=%s db_bytes=%s wal_bytes=%s free_bytes=%s required_bytes=%s",
+                    "database=%s tight_path=%s db_bytes=%s wal_bytes=%s free_bytes=%s required_bytes=%s",
                     db_path,
+                    headroom.tight_path,
                     db_bytes,
                     wal_bytes,
-                    free_bytes,
-                    required_bytes,
+                    headroom.tight_free_bytes,
+                    headroom.tight_required_bytes,
                     extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "compact"},
                 )
                 return SqliteCompactionResult(

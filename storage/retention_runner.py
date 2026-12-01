@@ -40,6 +40,7 @@ from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres
 from storage.retention_rules import (
     CONFIGURABLE_RETENTION_GROUPS,
+    RETENTION_RULES,
     RetentionProcess,
     RetentionRule,
     RetentionSettingGroup,
@@ -66,9 +67,15 @@ _GROUP_LABELS: dict[str, str] = {
     RetentionSettingGroup.QUIET_SCHEDULED_RUNS.value: "quiet scheduled runs",
     RetentionSettingGroup.AUDIT_AND_ACCESS.value: "audit and access history",
     RetentionSettingGroup.ACTIVITY_EVENTS.value: "activity events",
-    RetentionSettingGroup.SCHEDULE_RECEIPTS.value: "schedule receipts",
     RetentionSettingGroup.EXECUTION_RECORDS.value: "execution records and artifacts",
     RetentionSettingGroup.INTERNAL_BOOKKEEPING.value: "internal bookkeeping records",
+}
+
+_PROCESS_LABELS: dict[RetentionProcess, str] = {
+    RetentionProcess.MANAGER: "manager",
+    RetentionProcess.GATEWAY: "gateway",
+    RetentionProcess.ACTIVITY_COLLECTOR: "activity collector",
+    RetentionProcess.ADAPTER_CLIENT: "adapter client",
 }
 
 
@@ -344,8 +351,10 @@ def run_batched_sql_delete(
         if batches_run > 0 and ctx.budget_exhausted():
             more_remaining = True
             break
-        with connect_for_retention(settings, write_lock_key=rule.postgres_write_lock_key) as conn:
-            if not table_exists(conn, dialect, table):
+        # Discover candidate PKs on a read connection before opening any write lock
+        # so steady-state passes with 0 eligible rows never acquire a write transaction (F5).
+        with connect_for_retention(settings) as read_conn:
+            if not table_exists(read_conn, dialect, table):
                 return RetentionRuleOutcome(
                     rule_id=rule.rule_id,
                     table=table,
@@ -353,15 +362,15 @@ def run_batched_sql_delete(
                     retention_days=ctx.retention_days,
                     dry_run=False,
                 )
-            conn.begin_write()
-            rows = conn.execute(
+            rows = read_conn.execute(
                 f"SELECT {pk_select} FROM {table} WHERE {where_sql} ORDER BY {order_clause} LIMIT {p}",
                 (*params, ctx.batch_size),
             ).fetchall()
-            if not rows:
-                conn.commit()
-                break
-            pk_tuples = [tuple(row[i] for i in range(len(pk_cols))) for row in rows]
+        if not rows:
+            break
+        pk_tuples = [tuple(row[i] for i in range(len(pk_cols))) for row in rows]
+        with connect_for_retention(settings, write_lock_key=rule.postgres_write_lock_key) as conn:
+            conn.begin_write()
             if before_delete_batch is not None:
                 batch_related = before_delete_batch(conn, dialect, pk_tuples)
                 for rel_table, rel_count in batch_related.items():
@@ -603,7 +612,28 @@ def grace_notice(result: RetentionPassResult) -> tuple[str, str, str]:
         for item in result.outcomes
         if item.dry_run and not item.skipped and (item.total_rows > 0 or item.files_removed > 0)
     ]
-    found_block = "\n".join(counted_lines) if counted_lines else "- 0 expired records found on this first dry run."
+    external_notes: list[str] = []
+    for group_name in activated_groups:
+        other_owners = sorted(
+            {
+                rule.owner
+                for rule in RETENTION_RULES
+                if rule.setting_group.value == group_name and rule.owner != result.owner
+            },
+            key=lambda owner: owner.value,
+        )
+        if not other_owners:
+            continue
+        owner_labels = ", ".join(_PROCESS_LABELS.get(owner, owner.value) for owner in other_owners)
+        group_label = _GROUP_LABELS.get(group_name, group_name.replace("_", " "))
+        external_notes.append(
+            f"- {group_label}: tables owned by the {owner_labels} service are counted by that service; "
+            "their dry-run counts appear on the Status page after its dry run."
+        )
+    if counted_lines or external_notes:
+        found_block = "\n".join([*counted_lines, *external_notes])
+    else:
+        found_block = "- 0 expired records found on this first dry run."
     summary = (
         f"What will happen: starting {when} (after a {ROW_RETENTION_GRACE_DAYS}-day dry run), "
         f"automatic database retention will prune expired records for {group_names} in small batches.\n\n"

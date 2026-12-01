@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from access_control import safe_open
+from runtime_hosting.artifacts import artifact_store_lock
 from runtime_hosting.execution_contracts import TERMINAL_RUN_ATTEMPT_STATUSES
 from storage.config import StorageSettings
 from storage.retention_runner import (
@@ -148,12 +149,11 @@ def _prune_execution_run_attempts(
         if batches > 0 and ctx.budget_exhausted():
             more_remaining = True
             break
-        with connect_for_retention(settings) as conn:
-            if not table_exists(conn, dialect, "execution_run_attempts"):
+        # Scan terminal run attempts on a read connection; open a write transaction only when deleting (F2, F5).
+        with connect_for_retention(settings) as read_conn:
+            if not table_exists(read_conn, dialect, "execution_run_attempts"):
                 return _empty_outcome(ctx)
-            if not ctx.dry_run:
-                conn.begin_write()
-            rows = conn.execute(
+            rows = read_conn.execute(
                 f"SELECT run_id, scheduled_for_utc, record_json FROM execution_run_attempts "
                 f"WHERE status IN ({status_in}) "
                 f"AND lease_owner IS NULL "
@@ -169,40 +169,42 @@ def _prune_execution_run_attempts(
                     scan_limit,
                 ),
             ).fetchall()
-            if not rows:
-                if not ctx.dry_run:
-                    conn.commit()
-                break
-            cursor_scheduled = str(rows[-1][1] or "")
-            cursor_run_id = str(rows[-1][0] or "")
+        if not rows:
+            break
+        cursor_scheduled = str(rows[-1][1] or "")
+        cursor_run_id = str(rows[-1][0] or "")
 
-            eligible_ids: list[str] = []
-            for run_id, scheduled_for_utc, record_json in rows:
-                finished_dt: datetime | None = None
-                if isinstance(record_json, str) and record_json:
-                    try:
-                        doc = json.loads(record_json)
-                    except (TypeError, ValueError):
-                        doc = None
-                    if isinstance(doc, dict):
-                        finished_dt = _parse_iso_utc(doc.get("finished_at_utc"))
-                effective_dt = finished_dt or _parse_iso_utc(scheduled_for_utc)
-                if effective_dt is None or effective_dt >= ctx.cutoff:
-                    continue
-                eligible_ids.append(str(run_id))
+        eligible_ids: list[str] = []
+        for row in rows:
+            run_id = row[0]
+            scheduled_for_utc = row[1]
+            record_json = row[2]
+            finished_dt: datetime | None = None
+            if isinstance(record_json, str) and record_json:
+                try:
+                    doc = json.loads(record_json)
+                except (TypeError, ValueError):
+                    doc = None
+                if isinstance(doc, dict):
+                    finished_dt = _parse_iso_utc(doc.get("finished_at_utc"))
+            effective_dt = finished_dt or _parse_iso_utc(scheduled_for_utc)
+            if effective_dt is None or effective_dt >= ctx.cutoff:
+                continue
+            eligible_ids.append(str(run_id))
 
-            if ctx.dry_run:
-                total_rows += len(eligible_ids)
-            else:
-                if eligible_ids:
-                    for i in range(0, len(eligible_ids), 200):
-                        chunk = eligible_ids[i : i + 200]
-                        cur = conn.execute(
-                            f"DELETE FROM execution_run_attempts "
-                            f"WHERE run_id IN ({_placeholders(dialect, len(chunk))})",
-                            tuple(chunk),
-                        )
-                        total_rows += int(cur.rowcount or 0)
+        if ctx.dry_run:
+            total_rows += len(eligible_ids)
+        elif eligible_ids:
+            with connect_for_retention(settings) as conn:
+                conn.begin_write()
+                for i in range(0, len(eligible_ids), 200):
+                    chunk = eligible_ids[i : i + 200]
+                    cur = conn.execute(
+                        f"DELETE FROM execution_run_attempts "
+                        f"WHERE run_id IN ({_placeholders(dialect, len(chunk))})",
+                        tuple(chunk),
+                    )
+                    total_rows += int(cur.rowcount or 0)
                 conn.commit()
         batches += 1
         if len(rows) < scan_limit:
@@ -435,33 +437,38 @@ def _sweep_execution_artifacts(
     more_remaining = False
     touched_shards: list[tuple[str, str]] = []
 
-    for index, item in enumerate(candidates):
-        if index > 0 and (index >= ctx.batch_size and ctx.budget_exhausted()):
-            more_remaining = True
-            break
-        try:
-            removed = safe_open.remove_file(
-                artifacts_dir,
-                item.parts,
-                expected_identity=item.identity,
-            )
-        except safe_open.UnsafePath as exc:
-            if exc.reason == safe_open.REASON_LINK:
-                logger.warning(
-                    "Refused to unlink symlink during execution artifact sweep. "
-                    "event=execution_artifact_symlink_skipped path=%s",
-                    artifacts_dir.joinpath(*item.parts),
-                )
-            elif exc.reason != safe_open.REASON_NOT_FOUND:
-                raise
-            continue
-        if removed:
-            files_removed += 1
-            bytes_removed += item.size_bytes
-            touched_shards.append((item.parts[0], item.parts[1]))
+    # Acquire exclusive flock (LOCK_EX) around unlink and empty-shard cleanup so
+    # concurrent FilesystemArtifactStore.put_bytes (LOCK_SH) cannot reuse a blob
+    # between safe_open's stat check and unlink (F7).
+    if candidates:
+        with artifact_store_lock(artifacts_dir, exclusive=True):
+            for index, item in enumerate(candidates):
+                if index > 0 and (index >= ctx.batch_size and ctx.budget_exhausted()):
+                    more_remaining = True
+                    break
+                try:
+                    removed = safe_open.remove_file(
+                        artifacts_dir,
+                        item.parts,
+                        expected_identity=item.identity,
+                    )
+                except safe_open.UnsafePath as exc:
+                    if exc.reason == safe_open.REASON_LINK:
+                        logger.warning(
+                            "Refused to unlink symlink during execution artifact sweep. "
+                            "event=execution_artifact_symlink_skipped path=%s",
+                            artifacts_dir.joinpath(*item.parts),
+                        )
+                    elif exc.reason != safe_open.REASON_NOT_FOUND:
+                        raise
+                    continue
+                if removed:
+                    files_removed += 1
+                    bytes_removed += item.size_bytes
+                    touched_shards.append((item.parts[0], item.parts[1]))
 
-    if touched_shards:
-        _cleanup_empty_shards(artifacts_dir, touched_shards)
+            if touched_shards:
+                _cleanup_empty_shards(artifacts_dir, touched_shards)
 
     return RetentionRuleOutcome(
         rule_id=ctx.rule.rule_id,

@@ -84,8 +84,9 @@ def _prune_gateway_deliveries(
         settings,
         ctx=ctx,
         pk_columns=("delivery_id",),
-        where_sql=f"status = 'delivered' AND COALESCE(delivered_at, created_at) < {p}",
-        params=(ctx.cutoff_iso,),
+        where_sql=f"status = 'delivered' AND (delivered_at < {p} OR (delivered_at IS NULL AND created_at < {p}))",
+        params=(ctx.cutoff_iso, ctx.cutoff_iso),
+        order_by_sql="delivered_at ASC, delivery_id ASC",
     )
 
 
@@ -93,12 +94,16 @@ def _prune_gateway_questions(
     settings: StorageSettings, ctx: RetentionRuleContext
 ) -> RetentionRuleOutcome:
     p = storage_dialect(settings).bind
+    open_status = PendingQueryStatus.OPEN.value
     return run_batched_sql_delete(
         settings,
         ctx=ctx,
         pk_columns=("task_query_id",),
-        where_sql=f"status != {p} AND COALESCE(closed_at, created_at) < {p}",
-        params=(PendingQueryStatus.OPEN.value, ctx.cutoff_iso),
+        where_sql=(
+            f"status != '{open_status}' AND (closed_at < {p} OR (closed_at IS NULL AND created_at < {p}))"
+        ),
+        params=(ctx.cutoff_iso, ctx.cutoff_iso),
+        order_by_sql="closed_at ASC, task_query_id ASC",
     )
 
 
@@ -239,10 +244,13 @@ def _prune_gateway_user_web_tokens(
         ctx=ctx,
         pk_columns=("token_id",),
         where_sql=(
-            f"(status != 'active' AND COALESCE(expires_at_utc, last_used_at_utc, created_at_utc) < {p}) "
-            f"OR (expires_at_utc IS NOT NULL AND expires_at_utc < {p})"
+            f"(expires_at_utc IS NOT NULL AND expires_at_utc < {p}) "
+            f"OR (status != 'active' AND expires_at_utc IS NULL AND ("
+            f"(last_used_at_utc IS NOT NULL AND last_used_at_utc < {p}) "
+            f"OR (last_used_at_utc IS NULL AND created_at_utc < {p})))"
         ),
-        params=(ctx.cutoff_iso, ctx.cutoff_iso),
+        params=(ctx.cutoff_iso, ctx.cutoff_iso, ctx.cutoff_iso),
+        order_by_sql="expires_at_utc ASC, token_id ASC",
     )
 
 

@@ -13,6 +13,14 @@ Settings of the saved instance configuration (``instance_config.yaml``):
   maintenance run (``custom_agents.output_retention``). The manager reads its
   settings when it starts, so a change to these two applies after the next
   restart;
+- ``retention.*`` (``quiet_scheduled_runs_days``, ``audit_history_days``,
+  ``activity_events_days``, ``execution_records_days``): grouped database record
+  retention periods, read by each owning process when it starts (applies after
+  the next restart) with a 3-day count-only dry run on first activation or
+  re-activation after 0;
+- ``agent.schedule_workers.retention_days``: days finished schedule run receipts
+  are kept, read live by the schedule worker controller at its next hourly check
+  without a restart and without a 3-day dry-run grace window;
 - ``gateway.storage_warnings``: each person's storage notice step
   (``assistant_gateway.storage_usage``) and the Status page's two storage
   levels (``assistant_gateway.storage_capacity``). The gateway's running

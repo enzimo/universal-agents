@@ -49,7 +49,7 @@ from storage.retention_runner import (
     storage_dialect,
     table_exists,
 )
-from storage.sql_dialect import SqlDialect
+from storage.sql_dialect import POSTGRES, SqlDialect
 from storage.worker_handback_repository import (
     HANDBACK_STATUS_CLOSED_CANCELLED,
     HANDBACK_STATUS_CLOSED_FINISHED,
@@ -218,13 +218,14 @@ def _prune_quiet_scheduled_runs(
     status_in = _placeholders(dialect, len(FINISHED_TURN_STATUSES))
     where_sql = (
         f"requester_type = 'timer_req' "
-        f"AND COALESCE(delivery_state, 'not_applicable') IN ({delivery_in}) "
+        f"AND (delivery_state IN ({delivery_in}) OR delivery_state IS NULL) "
         f"AND task_status IN ({status_in}) "
-        f"AND COALESCE(updated_at, created_at) < {p}"
+        f"AND (updated_at < {p} OR (updated_at IS NULL AND created_at < {p}))"
     )
     where_params: tuple[Any, ...] = (
         *QUIET_TIMER_DELIVERY_STATES,
         *FINISHED_TURN_STATUSES,
+        ctx.cutoff_iso,
         ctx.cutoff_iso,
     )
 
@@ -257,25 +258,30 @@ def _prune_quiet_scheduled_runs(
         if batches > 0 and ctx.budget_exhausted():
             more_remaining = True
             break
-        with connect_for_retention(settings) as conn:
-            if not table_exists(conn, dialect, "conversation_task_links"):
+        # Discover candidate rows outside conn.begin_write() so steady-state passes
+        # with 0 eligible rows never acquire a write lock (F5).
+        with connect_for_retention(settings) as read_conn:
+            if not table_exists(read_conn, dialect, "conversation_task_links"):
                 return _empty_outcome(ctx)
-            conn.begin_write()
-            rows = conn.execute(
+            candidate_rows = read_conn.execute(
                 f"SELECT conversation_id, task_id, turn_index FROM conversation_task_links "
                 f"WHERE {where_sql} "
-                f"ORDER BY COALESCE(updated_at, created_at) ASC, conversation_id ASC, task_id ASC "
+                f"ORDER BY updated_at ASC, conversation_id ASC, task_id ASC "
                 f"LIMIT {p}",
                 (*where_params, ctx.batch_size),
             ).fetchall()
-            if not rows:
-                conn.commit()
-                break
+        if not candidate_rows:
+            break
 
-            task_ids = [row[1] for row in rows]
-            conv_ids = list(dict.fromkeys(row[0] for row in rows))
+        # Extract values via explicit integer indexing for PostgreSQL DatabaseRow safety (F2).
+        batch_items = [(row[0], row[1], row[2]) for row in candidate_rows]
+        task_ids = [item[1] for item in batch_items]
+        conv_ids = list(dict.fromkeys(item[0] for item in batch_items))
+
+        with connect_for_retention(settings, write_lock_key=ctx.rule.postgres_write_lock_key) as conn:
+            conn.begin_write()
             links_deleted = 0
-            for conv_id, task_id, _turn_index in rows:
+            for conv_id, task_id, _turn_index in batch_items:
                 cur = conn.execute(
                     f"DELETE FROM conversation_task_links WHERE conversation_id = {p} AND task_id = {p}",
                     (conv_id, task_id),
@@ -291,7 +297,7 @@ def _prune_quiet_scheduled_runs(
             )
             if table_exists(conn, dialect, "conversation_turn_tags"):
                 turn_tags_deleted = 0
-                for conv_id, _task_id, turn_index in rows:
+                for conv_id, _task_id, turn_index in batch_items:
                     cur = conn.execute(
                         f"DELETE FROM conversation_turn_tags WHERE conversation_id = {p} AND turn_index = {p}",
                         (conv_id, turn_index),
@@ -300,12 +306,28 @@ def _prune_quiet_scheduled_runs(
                 _add_related(related, "conversation_turn_tags", turn_tags_deleted)
 
             # Remove timer-only conversation_threads once every turn in the thread is gone
-            # and no conversation_artifacts remain for that conversation (C05).
+            # and no conversation_artifacts remain for that conversation (C05, F4).
             has_artifacts_table = table_exists(conn, dialect, "conversation_artifacts")
             has_threads_table = table_exists(conn, dialect, "conversation_threads")
             if has_threads_table:
-                empty_conv_ids: list[str] = []
+                deleted_thread_ids: list[Any] = []
+                threads_deleted = 0
+                artifact_guard = (
+                    "AND NOT EXISTS (SELECT 1 FROM conversation_artifacts a "
+                    "WHERE a.conversation_id = conversation_threads.conversation_id) "
+                    if has_artifacts_table
+                    else ""
+                )
                 for conv_id in conv_ids:
+                    if dialect == POSTGRES:
+                        # Lock candidate thread row before checking emptiness under READ COMMITTED (F4).
+                        locked = conn.execute(
+                            f"SELECT conversation_id FROM conversation_threads "
+                            f"WHERE conversation_id = {p} FOR UPDATE",
+                            (conv_id,),
+                        ).fetchone()
+                        if locked is None:
+                            continue
                     remaining_turn = conn.execute(
                         f"SELECT 1 FROM conversation_task_links WHERE conversation_id = {p} LIMIT 1",
                         (conv_id,),
@@ -319,23 +341,39 @@ def _prune_quiet_scheduled_runs(
                         ).fetchone()
                         if remaining_artifact is not None:
                             continue
-                    empty_conv_ids.append(conv_id)
-                if empty_conv_ids:
+                    cur = conn.execute(
+                        f"DELETE FROM conversation_threads "
+                        f"WHERE conversation_id = {p} "
+                        f"AND NOT EXISTS (SELECT 1 FROM conversation_task_links l "
+                        f"WHERE l.conversation_id = conversation_threads.conversation_id) "
+                        f"{artifact_guard}",
+                        (conv_id,),
+                    )
+                    removed_here = int(cur.rowcount or 0)
+                    if removed_here > 0:
+                        threads_deleted += removed_here
+                        deleted_thread_ids.append(conv_id)
+                if deleted_thread_ids:
+                    _add_related(related, "conversation_threads", threads_deleted)
                     _add_related(
                         related,
                         "conversation_thread_tags",
-                        _delete_by_single_key(conn, dialect, "conversation_thread_tags", "conversation_id", empty_conv_ids),
+                        _delete_by_single_key(
+                            conn, dialect, "conversation_thread_tags", "conversation_id", deleted_thread_ids
+                        ),
                     )
                     _add_related(
                         related,
-                        "conversation_threads",
-                        _delete_by_single_key(conn, dialect, "conversation_threads", "conversation_id", empty_conv_ids),
+                        "conversation_context_epochs",
+                        _delete_by_single_key(
+                            conn, dialect, "conversation_context_epochs", "conversation_id", deleted_thread_ids
+                        ),
                     )
 
             conn.commit()
         total_deleted += links_deleted
         batches += 1
-        if len(rows) < ctx.batch_size:
+        if len(candidate_rows) < ctx.batch_size:
             break
 
     oldest = None
@@ -449,18 +487,20 @@ def _run_per_group_cap(
         if batches > 0 and ctx.budget_exhausted():
             more_remaining = True
             break
-        with connect_for_retention(settings, write_lock_key=ctx.rule.postgres_write_lock_key) as conn:
-            if not table_exists(conn, dialect, table):
+        # Discover excess PKs on a read connection before taking any write lock (F5).
+        with connect_for_retention(settings) as read_conn:
+            if not table_exists(read_conn, dialect, table):
                 return _empty_outcome(ctx)
-            conn.begin_write()
-            rows = conn.execute(
+            rows = read_conn.execute(
                 f"{excess_cte}SELECT {pk_column} FROM ranked WHERE rn > {p} ORDER BY {pk_column} ASC LIMIT {p}",
                 (keep_newest, ctx.batch_size),
             ).fetchall()
-            if not rows:
-                conn.commit()
-                break
-            deleted = _delete_by_single_key(conn, dialect, table, pk_column, [row[0] for row in rows])
+        if not rows:
+            break
+        excess_pks = [row[0] for row in rows]
+        with connect_for_retention(settings, write_lock_key=ctx.rule.postgres_write_lock_key) as conn:
+            conn.begin_write()
+            deleted = _delete_by_single_key(conn, dialect, table, pk_column, excess_pks)
             conn.commit()
         total_deleted += deleted
         batches += 1
@@ -521,33 +561,28 @@ def _prune_access_events_allowed(
         if batches > 0 and ctx.budget_exhausted():
             more_remaining = True
             break
-        with connect_for_retention(
-            settings,
-            write_lock_key=None if ctx.dry_run else ctx.rule.postgres_write_lock_key,
-        ) as conn:
-            if not table_exists(conn, dialect, "access_events"):
+        # Scan and JSON-filter on a read connection; open a write transaction only when deleting (F5).
+        with connect_for_retention(settings) as read_conn:
+            if not table_exists(read_conn, dialect, "access_events"):
                 return _empty_outcome(ctx)
-            if not ctx.dry_run:
-                conn.begin_write()
-            rows = conn.execute(
+            rows = read_conn.execute(
                 f"SELECT event_id, recorded_at, payload_json FROM access_events "
                 f"WHERE kind = 'decision' "
                 f"AND (recorded_at > {p} OR (recorded_at = {p} AND event_id > {p})) "
                 f"ORDER BY recorded_at ASC, event_id ASC LIMIT {p}",
                 (cursor_recorded, cursor_recorded, cursor_event_id, scan_limit),
             ).fetchall()
-            if not rows:
-                if not ctx.dry_run:
-                    conn.commit()
-                break
-            cursor_recorded = str(rows[-1][1] or "")
-            cursor_event_id = str(rows[-1][0] or "")
-            allowed_ids = [row[0] for row in rows if _is_allowed_decision_event(row[2])]
-            if ctx.dry_run:
-                total_rows += len(allowed_ids)
-            else:
-                if allowed_ids:
-                    total_rows += _delete_by_single_key(conn, dialect, "access_events", "event_id", allowed_ids)
+        if not rows:
+            break
+        cursor_recorded = str(rows[-1][1] or "")
+        cursor_event_id = str(rows[-1][0] or "")
+        allowed_ids = [row[0] for row in rows if _is_allowed_decision_event(row[2])]
+        if ctx.dry_run:
+            total_rows += len(allowed_ids)
+        elif allowed_ids:
+            with connect_for_retention(settings, write_lock_key=ctx.rule.postgres_write_lock_key) as conn:
+                conn.begin_write()
+                total_rows += _delete_by_single_key(conn, dialect, "access_events", "event_id", allowed_ids)
                 conn.commit()
         batches += 1
         if len(rows) < scan_limit:
@@ -603,22 +638,18 @@ def _prune_access_requests_decided(
         if batches > 0 and ctx.budget_exhausted():
             more_remaining = True
             break
-        with connect_for_retention(
-            settings,
-            write_lock_key=None if ctx.dry_run else ctx.rule.postgres_write_lock_key,
-        ) as conn:
-            if not table_exists(conn, dialect, "access_requests"):
+        # Discover eligible decided requests on a read connection; lock only to delete (F5).
+        with connect_for_retention(settings) as read_conn:
+            if not table_exists(read_conn, dialect, "access_requests"):
                 return _empty_outcome(ctx)
-            has_recoveries = table_exists(conn, dialect, "access_decision_recoveries")
+            has_recoveries = table_exists(read_conn, dialect, "access_decision_recoveries")
             recovery_guard = (
                 "AND NOT EXISTS (SELECT 1 FROM access_decision_recoveries r "
                 "WHERE r.request_id = access_requests.request_id) "
                 if has_recoveries
                 else ""
             )
-            if not ctx.dry_run:
-                conn.begin_write()
-            rows = conn.execute(
+            rows = read_conn.execute(
                 f"SELECT request_id, created_at, payload_json FROM access_requests "
                 f"WHERE status != {p} AND created_at < {p} "
                 f"{recovery_guard}"
@@ -626,44 +657,46 @@ def _prune_access_requests_decided(
                 f"ORDER BY created_at ASC, request_id ASC LIMIT {p}",
                 (waiting, ctx.cutoff_iso, cursor_created, cursor_created, cursor_request_id, scan_limit),
             ).fetchall()
-            if not rows:
-                if not ctx.dry_run:
-                    conn.commit()
-                break
-            cursor_created = str(rows[-1][1] or "")
-            cursor_request_id = str(rows[-1][0] or "")
+        if not rows:
+            break
+        cursor_created = str(rows[-1][1] or "")
+        cursor_request_id = str(rows[-1][0] or "")
 
-            eligible_req_ids: list[str] = []
-            plan_ids: list[str] = []
-            for req_id, created_at, payload_json in rows:
-                doc = _safe_json_dict(payload_json)
-                decided_dt = _parse_iso_utc(doc.get("decided_at_utc")) if doc else None
-                effective_dt = decided_dt or _parse_iso_utc(created_at)
-                if effective_dt is None or effective_dt >= ctx.cutoff:
-                    continue
-                eligible_req_ids.append(req_id)
-                change = doc.get("change") if doc else None
-                if isinstance(change, dict) and isinstance(change.get("change_id"), str) and change["change_id"]:
-                    plan_ids.append(change["change_id"])
+        eligible_req_ids: list[str] = []
+        plan_ids: list[str] = []
+        for row in rows:
+            req_id = row[0]
+            created_at = row[1]
+            payload_json = row[2]
+            doc = _safe_json_dict(payload_json)
+            decided_dt = _parse_iso_utc(doc.get("decided_at_utc")) if doc else None
+            effective_dt = decided_dt or _parse_iso_utc(created_at)
+            if effective_dt is None or effective_dt >= ctx.cutoff:
+                continue
+            eligible_req_ids.append(req_id)
+            change = doc.get("change") if doc else None
+            if isinstance(change, dict) and isinstance(change.get("change_id"), str) and change["change_id"]:
+                plan_ids.append(change["change_id"])
 
-            if ctx.dry_run:
-                total_rows += len(eligible_req_ids)
-            else:
-                if eligible_req_ids:
+        if ctx.dry_run:
+            total_rows += len(eligible_req_ids)
+        elif eligible_req_ids:
+            with connect_for_retention(settings, write_lock_key=ctx.rule.postgres_write_lock_key) as conn:
+                conn.begin_write()
+                _add_related(
+                    related,
+                    "access_request_claims",
+                    _delete_by_single_key(conn, dialect, "access_request_claims", "request_id", eligible_req_ids),
+                )
+                if plan_ids:
                     _add_related(
                         related,
-                        "access_request_claims",
-                        _delete_by_single_key(conn, dialect, "access_request_claims", "request_id", eligible_req_ids),
+                        "access_change_plans",
+                        _delete_by_single_key(conn, dialect, "access_change_plans", "change_id", plan_ids),
                     )
-                    if plan_ids:
-                        _add_related(
-                            related,
-                            "access_change_plans",
-                            _delete_by_single_key(conn, dialect, "access_change_plans", "change_id", plan_ids),
-                        )
-                    total_rows += _delete_by_single_key(
-                        conn, dialect, "access_requests", "request_id", eligible_req_ids
-                    )
+                total_rows += _delete_by_single_key(
+                    conn, dialect, "access_requests", "request_id", eligible_req_ids
+                )
                 conn.commit()
         batches += 1
         if len(rows) < scan_limit:
@@ -855,7 +888,6 @@ def _prune_access_grants_ended_task(
     p = dialect.bind
     status_in = _placeholders(dialect, len(ENDED_GRANT_STATUSES))
     scan_limit = max(ctx.batch_size, 500)
-    cursor_ts = ""
     cursor_grant_id = ""
     total_rows = 0
     related: dict[str, int] = {}
@@ -866,50 +898,45 @@ def _prune_access_grants_ended_task(
         if batches > 0 and ctx.budget_exhausted():
             more_remaining = True
             break
-        with connect_for_retention(
-            settings,
-            write_lock_key=None if ctx.dry_run else ctx.rule.postgres_write_lock_key,
-        ) as conn:
-            if not table_exists(conn, dialect, "access_grants"):
+        # Scan ended grants on a read connection without COALESCE in WHERE; lock only to delete (F2, F5).
+        with connect_for_retention(settings) as read_conn:
+            if not table_exists(read_conn, dialect, "access_grants"):
                 return _empty_outcome(ctx)
-            if not ctx.dry_run:
-                conn.begin_write()
-            rows = conn.execute(
+            rows = read_conn.execute(
                 f"SELECT grant_id, COALESCE(revoked_at, created_at) AS ended_at, payload_json "
                 f"FROM access_grants "
                 f"WHERE status IN ({status_in}) "
-                f"AND COALESCE(revoked_at, created_at) < {p} "
+                f"AND (revoked_at < {p} OR (revoked_at IS NULL AND created_at < {p})) "
                 f"AND NOT EXISTS (SELECT 1 FROM access_grants child WHERE child.parent_grant_id = access_grants.grant_id) "
-                f"AND (COALESCE(revoked_at, created_at) > {p} "
-                f"     OR (COALESCE(revoked_at, created_at) = {p} AND grant_id > {p})) "
-                f"ORDER BY COALESCE(revoked_at, created_at) ASC, grant_id ASC LIMIT {p}",
-                (*ENDED_GRANT_STATUSES, ctx.cutoff_iso, cursor_ts, cursor_ts, cursor_grant_id, scan_limit),
+                f"AND grant_id > {p} "
+                f"ORDER BY grant_id ASC LIMIT {p}",
+                (*ENDED_GRANT_STATUSES, ctx.cutoff_iso, ctx.cutoff_iso, cursor_grant_id, scan_limit),
             ).fetchall()
-            if not rows:
-                if not ctx.dry_run:
-                    conn.commit()
-                break
-            cursor_ts = str(rows[-1][1] or "")
-            cursor_grant_id = str(rows[-1][0] or "")
+        if not rows:
+            break
+        cursor_grant_id = str(rows[-1][0] or "")
 
-            eligible_ids: list[str] = []
-            for grant_id, _ended_at, payload_json in rows:
-                doc = _safe_json_dict(payload_json)
-                if doc and doc.get("lifetime") in TASK_BOUND_LIFETIME_VALUES:
-                    eligible_ids.append(grant_id)
+        eligible_ids: list[str] = []
+        for row in rows:
+            grant_id = row[0]
+            payload_json = row[2]
+            doc = _safe_json_dict(payload_json)
+            if doc and doc.get("lifetime") in TASK_BOUND_LIFETIME_VALUES:
+                eligible_ids.append(grant_id)
 
-            if ctx.dry_run:
-                total_rows += len(eligible_ids)
-            else:
-                if eligible_ids:
-                    _add_related(
-                        related,
-                        "access_grant_uses",
-                        _delete_by_single_key(conn, dialect, "access_grant_uses", "grant_id", eligible_ids),
-                    )
-                    total_rows += _delete_by_single_key(
-                        conn, dialect, "access_grants", "grant_id", eligible_ids
-                    )
+        if ctx.dry_run:
+            total_rows += len(eligible_ids)
+        elif eligible_ids:
+            with connect_for_retention(settings, write_lock_key=ctx.rule.postgres_write_lock_key) as conn:
+                conn.begin_write()
+                _add_related(
+                    related,
+                    "access_grant_uses",
+                    _delete_by_single_key(conn, dialect, "access_grant_uses", "grant_id", eligible_ids),
+                )
+                total_rows += _delete_by_single_key(
+                    conn, dialect, "access_grants", "grant_id", eligible_ids
+                )
                 conn.commit()
         batches += 1
         if len(rows) < scan_limit:
@@ -947,8 +974,10 @@ def _load_team_people_for_notices(
         return set(), {}
     people_rows = conn.execute("SELECT team_id, person_id, payload_json FROM access_people").fetchall()
     by_team: dict[str, dict[str, tuple[str, frozenset[str]]]] = {}
-    for team_id, person_id, payload_json in people_rows:
-        t_id = str(team_id)
+    for row in people_rows:
+        t_id = str(row[0])
+        person_id = row[1]
+        payload_json = row[2]
         if t_id not in synced_teams:
             continue
         doc = _safe_json_dict(payload_json)
@@ -1008,23 +1037,16 @@ def _prune_access_notices_read(
         if batches > 0 and ctx.budget_exhausted():
             more_remaining = True
             break
-        with connect_for_retention(
-            settings,
-            write_lock_key=None if ctx.dry_run else ctx.rule.postgres_write_lock_key,
-        ) as conn:
-            if not table_exists(conn, dialect, "access_notices"):
+        # Read notices and read receipts outside conn.begin_write(); lock only to delete (F2, F5).
+        with connect_for_retention(settings) as read_conn:
+            if not table_exists(read_conn, dialect, "access_notices"):
                 return _empty_outcome(ctx)
-            has_reads_table = table_exists(conn, dialect, "access_notice_reads")
-            if not has_reads_table:
+            if not table_exists(read_conn, dialect, "access_notice_reads"):
                 return _empty_outcome(ctx)
-            if not ctx.dry_run:
-                conn.begin_write()
-            synced_teams, people_by_team = _load_team_people_for_notices(conn, dialect)
+            synced_teams, people_by_team = _load_team_people_for_notices(read_conn, dialect)
             if not synced_teams:
-                if not ctx.dry_run:
-                    conn.commit()
                 break
-            rows = conn.execute(
+            rows = read_conn.execute(
                 f"SELECT notice_id, team_id, created_at, payload_json FROM access_notices "
                 f"WHERE created_at < {p} "
                 f"AND (created_at > {p} OR (created_at = {p} AND notice_id > {p})) "
@@ -1032,8 +1054,6 @@ def _prune_access_notices_read(
                 (ctx.cutoff_iso, cursor_created, cursor_created, cursor_notice_id, scan_limit),
             ).fetchall()
             if not rows:
-                if not ctx.dry_run:
-                    conn.commit()
                 break
             cursor_created = str(rows[-1][2] or "")
             cursor_notice_id = str(rows[-1][0] or "")
@@ -1042,41 +1062,45 @@ def _prune_access_notices_read(
             readers_by_notice: dict[str, set[str]] = {}
             for i in range(0, len(batch_notice_ids), 200):
                 chunk = batch_notice_ids[i : i + 200]
-                read_rows = conn.execute(
+                read_rows = read_conn.execute(
                     f"SELECT notice_id, person_id FROM access_notice_reads "
                     f"WHERE notice_id IN ({_placeholders(dialect, len(chunk))})",
                     tuple(chunk),
                 ).fetchall()
-                for n_id, person_id in read_rows:
-                    readers_by_notice.setdefault(str(n_id), set()).add(str(person_id))
+                for read_row in read_rows:
+                    readers_by_notice.setdefault(str(read_row[0]), set()).add(str(read_row[1]))
 
-            eligible_ids: list[str] = []
-            for notice_id, team_id, _created_at, payload_json in rows:
-                t_id = str(team_id)
-                if t_id not in synced_teams:
-                    continue
-                doc = _safe_json_dict(payload_json)
-                if not doc:
-                    continue
-                required = _notice_required_readers(people_by_team.get(t_id, {}), doc)
-                # Require non-empty recipients so unmapped/vacuous notices are never dropped silently (C05).
-                if not required:
-                    continue
-                if required.issubset(readers_by_notice.get(str(notice_id), set())):
-                    eligible_ids.append(str(notice_id))
+        eligible_ids: list[str] = []
+        for row in rows:
+            notice_id = row[0]
+            team_id = row[1]
+            payload_json = row[3]
+            t_id = str(team_id)
+            if t_id not in synced_teams:
+                continue
+            doc = _safe_json_dict(payload_json)
+            if not doc:
+                continue
+            required = _notice_required_readers(people_by_team.get(t_id, {}), doc)
+            # Require non-empty recipients so unmapped/vacuous notices are never dropped silently (C05).
+            if not required:
+                continue
+            if required.issubset(readers_by_notice.get(str(notice_id), set())):
+                eligible_ids.append(str(notice_id))
 
-            if ctx.dry_run:
-                total_rows += len(eligible_ids)
-            else:
-                if eligible_ids:
-                    _add_related(
-                        related,
-                        "access_notice_reads",
-                        _delete_by_single_key(conn, dialect, "access_notice_reads", "notice_id", eligible_ids),
-                    )
-                    total_rows += _delete_by_single_key(
-                        conn, dialect, "access_notices", "notice_id", eligible_ids
-                    )
+        if ctx.dry_run:
+            total_rows += len(eligible_ids)
+        elif eligible_ids:
+            with connect_for_retention(settings, write_lock_key=ctx.rule.postgres_write_lock_key) as conn:
+                conn.begin_write()
+                _add_related(
+                    related,
+                    "access_notice_reads",
+                    _delete_by_single_key(conn, dialect, "access_notice_reads", "notice_id", eligible_ids),
+                )
+                total_rows += _delete_by_single_key(
+                    conn, dialect, "access_notices", "notice_id", eligible_ids
+                )
                 conn.commit()
         batches += 1
         if len(rows) < scan_limit:

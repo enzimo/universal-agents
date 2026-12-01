@@ -14,6 +14,7 @@ from enum import StrEnum
 
 from storage.postgres_connection import (
     ACCESS_STORE_WRITE_LOCK_KEY,
+    CONVERSATION_TAG_WRITE_LOCK_KEY,
     DELEGATED_TASKS_WRITE_LOCK_KEY,
     KNOWLEDGE_WRITE_LOCK_KEY,
 )
@@ -34,7 +35,6 @@ class RetentionSettingGroup(StrEnum):
     QUIET_SCHEDULED_RUNS = "quiet_scheduled_runs"
     AUDIT_AND_ACCESS = "audit_and_access"
     ACTIVITY_EVENTS = "activity_events"
-    SCHEDULE_RECEIPTS = "schedule_receipts"
     EXECUTION_RECORDS = "execution_records"
     INTERNAL_BOOKKEEPING = "internal_bookkeeping"
 
@@ -101,7 +101,9 @@ RETENTION_RULES: tuple[RetentionRule, ...] = (
             "task_state_snapshots",
             "conversation_threads",
             "conversation_thread_tags",
+            "conversation_context_epochs",
         ),
+        postgres_write_lock_key=CONVERSATION_TAG_WRITE_LOCK_KEY,
     ),
     RetentionRule(
         rule_id="task_state_snapshots_cap",

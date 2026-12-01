@@ -15,3 +15,5 @@ class CollectorRuntimeSettings:
     team_id: str
     state_dir: Path | None = None
     activity_events_days: int = RETENTION_DEFAULTS.activity_events_days.value
+    retention_record_path: Path | None = None
+    retention_grace_state_path: Path | None = None

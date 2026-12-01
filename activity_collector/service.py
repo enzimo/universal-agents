@@ -9,6 +9,7 @@ import hmac
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 from aiohttp import BasicAuth, web
@@ -169,13 +170,26 @@ class ActivityCollectorService:
         self._metrics = CollectorMetrics()
         self._broadcaster = SseBroadcaster()
 
+    def _retention_paths(self) -> tuple[Path | None, Path | None]:
+        """Resolve retention run record and manager grace paths via InstanceLayout (F13)."""
+
+        from runtime_settings.instance_layout import row_retention_record_filename
+
+        record_path = self.config.retention_record_path
+        grace_path = self.config.retention_grace_state_path
+        state_dir = self.config.state_dir
+        if record_path is None and state_dir is not None:
+            record_path = state_dir / row_retention_record_filename(RetentionProcess.ACTIVITY_COLLECTOR.value)
+        if grace_path is None and state_dir is not None:
+            grace_path = state_dir / row_retention_record_filename(RetentionProcess.MANAGER.value)
+        return record_path, grace_path
+
     def ensure_retention_record(self, *, now: datetime | None = None) -> None:
         """Start ``state/retention_run_activity_collector.json`` so Status tracks overdue passes."""
 
-        state_dir = self.config.state_dir
-        if state_dir is None:
+        record_path, _ = self._retention_paths()
+        if record_path is None:
             return
-        record_path = state_dir / "retention_run_activity_collector.json"
         try:
             ensure_row_retention_run_record(
                 record_path,
@@ -192,11 +206,9 @@ class ActivityCollectorService:
     async def run_retention_once(self, *, now: datetime | None = None) -> RetentionPassResult | None:
         """Run one batched, time-budgeted retention pass on ``activity_events``."""
 
-        state_dir = self.config.state_dir
-        if state_dir is None:
+        record_path, grace_path = self._retention_paths()
+        if record_path is None:
             return None
-        record_path = state_dir / "retention_run_activity_collector.json"
-        grace_path = state_dir / "retention_run_manager.json"
         try:
             return await asyncio.to_thread(
                 run_retention_pass,

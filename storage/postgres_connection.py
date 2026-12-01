@@ -32,6 +32,9 @@ BLOB_INDEX_WRITE_LOCK_KEY = 7_302_211_556
 # Protocol 1 durable outbox entries and retry scheduling
 # (storage.protocol1_durable_repository).
 PROTOCOL1_OUTBOX_WRITE_LOCK_KEY = 7_302_211_557
+# Conversation threads, turns, and tags (storage.conversation_repository &
+# storage.manager_retention quiet_scheduled_runs).
+CONVERSATION_TAG_WRITE_LOCK_KEY = int.from_bytes(b"uatopics", "big")
 
 
 def ensure_storage_parent_dir(path: Optional[str]) -> None:

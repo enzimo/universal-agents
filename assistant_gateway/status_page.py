@@ -496,10 +496,14 @@ class StatusPage:
             if retention_cfg is not None
             else DEFAULT_ACTIVITY_EVENTS_DAYS
         )
+        activity_collector_enabled = bool(
+            getattr(getattr(self._config, "activity_collector", None), "enabled", True)
+        )
         return row_retention_findings_from_records(
             records,
             now=self._now().timestamp(),
             activity_events_days=activity_days,
+            activity_collector_enabled=activity_collector_enabled,
         )
 
     def _receiver_findings(self) -> list[StatusFindingV1]:
@@ -836,6 +840,7 @@ def row_retention_findings_from_records(
     *,
     now: float,
     activity_events_days: int = 45,
+    activity_collector_enabled: bool = True,
 ) -> list[StatusFindingV1]:
     """Build per-process >2-day staleness warnings and consolidated 3-day grace note."""
 
@@ -855,8 +860,12 @@ def row_retention_findings_from_records(
     total_dry_rows = 0
     total_dry_files = 0
     earliest_deletes_at: datetime | None = None
+    has_active_pruning = False
 
     for process in MONITORED_RETENTION_PROCESSES:
+        # Skip disabled activity_collector completely (neither overdue nor stale dry_run) (F9).
+        if process is RetentionProcess.ACTIVITY_COLLECTOR and not activity_collector_enabled:
+            continue
         key = process.value
         record = records.get(key)
         if not record:
@@ -868,6 +877,17 @@ def row_retention_findings_from_records(
             if since is not None:
                 when = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                 last = f"last succeeded at {when}" if record.get("last_success_at") else f"has not succeeded since {when}"
+                action_text = (
+                    (
+                        "Check that the manager service and its internal-improvement maintenance schedule "
+                        f"are healthy and inspect logs for event=store_retention_failed owner={key}."
+                    )
+                    if process is RetentionProcess.MANAGER
+                    else (
+                        f"Check that the {label} service is healthy and inspect logs for "
+                        f"event=store_retention_failed owner={key}."
+                    )
+                )
                 findings.append(
                     StatusFindingV1(
                         finding_id=f"row_retention_overdue:{key}",
@@ -876,16 +896,18 @@ def row_retention_findings_from_records(
                         summary=(
                             f"Automatic database row pruning for {label} runs in {cadence_text}; it {last}."
                         ),
-                        action=(
-                            f"Check that the {label} service is healthy and inspect logs for "
-                            f"event=store_retention_failed owner={key}."
-                        ),
+                        action=action_text,
                         source=ROW_RETENTION_SOURCE,
                         since=datetime.fromtimestamp(since, timezone.utc),
                     )
                 )
+        rules = record.get("rules") or {}
+        if any(
+            isinstance(entry, dict) and not entry.get("skipped") and not entry.get("dry_run")
+            for entry in rules.values()
+        ):
+            has_active_pruning = True
         if record.get("dry_run"):
-            rules = record.get("rules") or {}
             rows_counted = sum(
                 int(entry.get("total_rows", entry.get("rows", 0)) or 0)
                 for entry in rules.values()
@@ -914,24 +936,55 @@ def row_retention_findings_from_records(
                     pass
 
     if dry_run_parts:
-        when_text = (
-            earliest_deletes_at.strftime("%Y-%m-%d %H:%M UTC")
-            if earliest_deletes_at is not None
-            else "after the 3-day grace window"
-        )
         files_text = f" and {total_dry_files} unreferenced execution artifacts" if total_dry_files else ""
+        kept_text = (
+            "human chat transcripts, conversations, human completed tasks, unread notices, "
+            "lasting grants, and knowledge revisions are kept."
+        )
+        if earliest_deletes_at is None:
+            if has_active_pruning:
+                title = f"Newly enabled database retention groups are in their {ROW_RETENTION_GRACE_DAYS}-day dry run"
+                summary = (
+                    f"Newly enabled database retention groups are in their {ROW_RETENTION_GRACE_DAYS}-day "
+                    f"count-only dry run while other enabled groups continue pruning normally. "
+                    f"Latest dry runs counted {total_dry_rows} database rows{files_text} "
+                    f"({'; '.join(dry_run_parts)}). Nothing in the newly enabled groups is deleted until "
+                    f"{ROW_RETENTION_GRACE_DAYS} days after the first maintenance pass records the grace window; "
+                    f"{kept_text}"
+                )
+            else:
+                title = f"Expired database records are in their {ROW_RETENTION_GRACE_DAYS}-day dry run"
+                summary = (
+                    f"Database row retention is in its {ROW_RETENTION_GRACE_DAYS}-day count-only dry run. "
+                    f"Latest dry runs counted {total_dry_rows} database rows{files_text} "
+                    f"({'; '.join(dry_run_parts)}). Nothing is deleted until "
+                    f"{ROW_RETENTION_GRACE_DAYS} days after the first maintenance pass records the grace window; "
+                    f"{kept_text}"
+                )
+        else:
+            when_text = earliest_deletes_at.strftime("%Y-%m-%d %H:%M UTC")
+            if has_active_pruning:
+                title = f"Newly enabled database retention groups will prune from {when_text}"
+                summary = (
+                    f"Newly enabled database retention groups are in their {ROW_RETENTION_GRACE_DAYS}-day "
+                    f"count-only dry run until {when_text} while other enabled groups continue pruning normally. "
+                    f"Latest dry runs counted {total_dry_rows} database rows{files_text} "
+                    f"({'; '.join(dry_run_parts)}). Nothing in the newly enabled groups is deleted until {when_text}; "
+                    f"{kept_text}"
+                )
+            else:
+                title = f"Expired database records will be pruned from {when_text}"
+                summary = (
+                    f"Database row retention is in its {ROW_RETENTION_GRACE_DAYS}-day count-only dry run. "
+                    f"Latest dry runs counted {total_dry_rows} database rows{files_text} "
+                    f"({'; '.join(dry_run_parts)}). Nothing is deleted until {when_text}; {kept_text}"
+                )
         findings.append(
             StatusFindingV1(
                 finding_id="row_retention_grace_period",
                 severity=StatusSeverity.NOTE,
-                title=f"Expired database records will be pruned from {when_text}",
-                summary=(
-                    f"Database row retention is in its {ROW_RETENTION_GRACE_DAYS}-day count-only dry run. "
-                    f"Latest dry runs counted {total_dry_rows} database rows{files_text} "
-                    f"({'; '.join(dry_run_parts)}). Nothing is deleted until {when_text}; human chat transcripts, "
-                    "conversations, human completed tasks, unread notices, lasting grants, and knowledge revisions "
-                    "are kept."
-                ),
+                title=title,
+                summary=summary,
                 action=(
                     "Keep the defaults, change the periods in Settings → Team → File Retention, or set any group "
                     "to 0 to keep those records forever."

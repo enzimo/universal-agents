@@ -444,19 +444,19 @@ def test_c16_put_bytes_recovers_from_concurrent_unlink_and_empty_shard_removal(
     target_path = artifacts_dir / first_ref.storage_key
     assert target_path.is_file()
 
-    # Case 1: concurrent sweep unlinks target_path and its empty shard right as utime runs.
-    real_utime = os.utime
+    # Case 1: concurrent sweep unlinks target_path and its empty shard right as _touch_regular_file_nofollow opens it.
+    real_open = os.open
     unlinked_once = False
 
-    def _unlink_then_utime(path, times=None, *args, **kwargs):
+    def _unlink_then_open(path, flags, *args, **kwargs):
         nonlocal unlinked_once
-        if not unlinked_once and Path(path) == target_path:
+        if not unlinked_once and isinstance(path, (str, os.PathLike)) and Path(path) == target_path:
             unlinked_once = True
             target_path.unlink()
             target_path.parent.rmdir()
-        return real_utime(path, times, *args, **kwargs)
+        return real_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(os, "utime", _unlink_then_utime)
+    monkeypatch.setattr(os, "open", _unlink_then_open)
     recovered_ref = store.put_bytes(kind=ArtifactKind.RESULT, payload=payload, media_type="text/plain")
     assert unlinked_once is True
     assert recovered_ref.storage_key == first_ref.storage_key
@@ -483,4 +483,142 @@ def test_c16_put_bytes_recovers_from_concurrent_unlink_and_empty_shard_removal(
     ref2 = store.put_bytes(kind=ArtifactKind.BUILD, payload=payload2, media_type="application/octet-stream")
     assert removed_shard_once is True
     assert store.read_verified(ref2) == payload2
+
+
+def test_f6_put_bytes_rejects_symlink_without_modifying_target_mtime(tmp_path: Path) -> None:
+    """F6: put_bytes inspects lstat BEFORE touching timestamps so symlink targets are untouched."""
+    from runtime_hosting.artifacts import ArtifactIntegrityError
+    import hashlib
+
+    artifacts_dir = tmp_path / "artifacts"
+    store = FilesystemArtifactStore(artifacts_dir)
+    payload = b"symlink-target-payload"
+    digest = hashlib.sha256(payload).hexdigest()
+    symlink_dest = artifacts_dir / ArtifactKind.RESULT.value / digest[:2] / digest
+    symlink_dest.parent.mkdir(parents=True, exist_ok=True)
+    old_mtime = (NOW - timedelta(days=30)).timestamp()
+
+    # Case 1: in-root symlink (passes _path_for_key root containment check) is rejected by lstat
+    # with ArtifactIntegrityError without modifying target mtime.
+    in_root_target = artifacts_dir / "other_target.txt"
+    in_root_target.write_bytes(payload)
+    os.utime(in_root_target, (old_mtime, old_mtime))
+    in_root_mtime_ns = in_root_target.stat().st_mtime_ns
+    symlink_dest.symlink_to(in_root_target)
+
+    with pytest.raises(ArtifactIntegrityError):
+        store.put_bytes(kind=ArtifactKind.RESULT, payload=payload, media_type="text/plain")
+    assert in_root_target.stat().st_mtime_ns == in_root_mtime_ns
+
+    # Case 2: external symlink escaping root is rejected with ValueError without touching target mtime.
+    symlink_dest.unlink()
+    external_target = tmp_path / "outside.txt"
+    external_target.write_bytes(payload)
+    os.utime(external_target, (old_mtime, old_mtime))
+    ext_mtime_ns = external_target.stat().st_mtime_ns
+    symlink_dest.symlink_to(external_target)
+
+    with pytest.raises(ValueError, match="escaped"):
+        store.put_bytes(kind=ArtifactKind.RESULT, payload=payload, media_type="text/plain")
+    assert external_target.stat().st_mtime_ns == ext_mtime_ns
+
+
+def test_f7_put_bytes_and_artifact_sweep_coordinate_via_flock(tmp_path: Path) -> None:
+    """F7: put_bytes (LOCK_SH) and execution_artifacts_sweep (LOCK_EX) serialize via .artifact_sweep.lock."""
+    import threading
+    from runtime_hosting.artifacts import ARTIFACT_SWEEP_LOCK_FILENAME, artifact_store_lock
+
+    artifacts_dir = tmp_path / "artifacts"
+    settings = _settings(tmp_path, "f7.db")
+    SqliteExecutionControlRepository(str(settings.sqlite_path))
+    store = FilesystemArtifactStore(artifacts_dir)
+
+    orphan_ref = store.put_bytes(kind=ArtifactKind.RESULT, payload=b"f7-orphan", media_type="text/plain")
+    orphan_path = artifacts_dir / orphan_ref.storage_key
+    old_ts = (NOW - timedelta(hours=36)).timestamp()
+    os.utime(orphan_path, (old_ts, old_ts))
+
+    # 1. Holding LOCK_EX blocks put_bytes (LOCK_SH) until LOCK_EX is released.
+    put_finished = threading.Event()
+    with artifact_store_lock(artifacts_dir, exclusive=True):
+        t = threading.Thread(
+            target=lambda: (
+                store.put_bytes(kind=ArtifactKind.RESULT, payload=b"f7-new", media_type="text/plain"),
+                put_finished.set(),
+            )
+        )
+        t.start()
+        assert not put_finished.wait(timeout=0.15), "put_bytes must wait while sweep holds LOCK_EX"
+    t.join(timeout=5.0)
+    assert put_finished.is_set()
+    assert (artifacts_dir / ARTIFACT_SWEEP_LOCK_FILENAME).is_file()
+
+    # 2. Holding LOCK_SH blocks sweep's LOCK_EX unlink phase until LOCK_SH is released.
+    sweep_finished = threading.Event()
+    sweep_result: list[object] = []
+
+    def _run_sweep() -> None:
+        res = run_retention_pass(
+            owner=RetentionProcess.MANAGER,
+            rules=[r for r in rules_for_owner(RetentionProcess.MANAGER) if r.rule_id == "execution_artifacts_sweep"],
+            handlers=build_execution_retention_handlers(settings, artifacts_dir=artifacts_dir),
+            group_days={RetentionSettingGroup.EXECUTION_RECORDS.value: 60},
+            dry_run_override=False,
+            now=NOW,
+        )
+        sweep_result.append(res)
+        sweep_finished.set()
+
+    with artifact_store_lock(artifacts_dir, exclusive=False):
+        t2 = threading.Thread(target=_run_sweep)
+        t2.start()
+        assert not sweep_finished.wait(timeout=0.15), "artifact sweep unlink must wait while put_bytes holds LOCK_SH"
+    t2.join(timeout=5.0)
+    assert sweep_finished.is_set()
+    assert not orphan_path.exists()
+    assert (artifacts_dir / ARTIFACT_SWEEP_LOCK_FILENAME).is_file()
+
+
+def test_f14_execution_records_days_zero_keeps_attempts_and_artifacts_forever(tmp_path: Path) -> None:
+    """F14: execution_records_days=0 skips both execution_run_attempts and execution_artifacts_sweep."""
+    db_path = tmp_path / "f14_exec.db"
+    artifacts_dir = tmp_path / "artifacts"
+    settings = _settings(tmp_path, "f14_exec.db")
+    SqliteExecutionControlRepository(str(settings.sqlite_path))
+    store = FilesystemArtifactStore(artifacts_dir)
+
+    orphan_ref = store.put_bytes(kind=ArtifactKind.RESULT, payload=b"keep-forever-blob", media_type="text/plain")
+    orphan_path = artifacts_dir / orphan_ref.storage_key
+    old_ts = (NOW - timedelta(days=120)).timestamp()
+    os.utime(orphan_path, (old_ts, old_ts))
+
+    with connect_sqlite(str(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO execution_run_attempts(run_id, occurrence_id, job_id, team_id, owner_scope_kind, "
+            "owner_id, status, fence, lease_owner, lease_token, lease_expires_at_utc, scheduled_for_utc, record_json) "
+            "VALUES ('run_old_zero', 'occ_z', 'job_z', ?, 'team', ?, 'succeeded', 1, NULL, NULL, NULL, ?, ?)",
+            (TEAM_ID, TEAM_ID, _iso(120), json.dumps({"finished_at_utc": _iso(120)})),
+        )
+        conn.commit()
+
+    exec_rules = [
+        r
+        for r in rules_for_owner(RetentionProcess.MANAGER)
+        if r.rule_id in {"execution_run_attempts", "execution_artifacts_sweep"}
+    ]
+    res = run_retention_pass(
+        owner=RetentionProcess.MANAGER,
+        rules=exec_rules,
+        handlers=build_execution_retention_handlers(settings, artifacts_dir=artifacts_dir),
+        group_days={RetentionSettingGroup.EXECUTION_RECORDS.value: 0},
+        dry_run_override=False,
+        now=NOW,
+    )
+    assert res.succeeded is True
+    by_id = {o.rule_id: o for o in res.outcomes}
+    assert by_id["execution_run_attempts"].skipped is True
+    assert by_id["execution_artifacts_sweep"].skipped is True
+    assert orphan_path.is_file()
+    with connect_sqlite(str(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM execution_run_attempts WHERE run_id = 'run_old_zero'").fetchone()[0] == 1
 

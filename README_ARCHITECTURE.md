@@ -5274,9 +5274,12 @@ the gateway's own controls, so `PersonChangeCheck` decides who may. The save
 changes only those fields of `instance_config.yaml`, keeps a backup as the
 configuration editor does, and is refused when the file changed meanwhile.
 Upload retention and the storage warnings apply from the next cleanup or check,
-because the gateway hands the new numbers to its running loops; scratch, saved
-output, and database record retention apply after a restart, because each
-process reads its retention settings when it starts. The team transfer's
+because the gateway hands the new numbers to its running loops, and schedule
+receipt retention (`agent.schedule_workers.retention_days`) applies at the next
+hourly check without a restart or 3-day dry run because the schedule worker
+controller reads `instance_config.yaml` live; scratch, saved output, and the
+four `retention.*` database record retention groups apply after a restart,
+because each process reads those retention settings when it starts. The team transfer's
 settings section is version 22 for `retention.*`. The storage warnings share the
 page because both decide how the team's stored data stays in bounds: retention
 deletes what may go, and the warnings tell people and administrators about what

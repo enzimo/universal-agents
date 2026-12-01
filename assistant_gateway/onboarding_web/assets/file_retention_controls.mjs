@@ -26,15 +26,18 @@ export const FILE_RETENTION_INTRO = "How long the team keeps files people send i
   + "0 keeps them forever. Storage warnings tell people and administrators as stored data grows.";
 export const FILE_RETENTION_ADMIN_ONLY = "Only administrators change how long files are kept.";
 export const FILE_RETENTION_SAVED = "Saved. Chat uploads follow the new number at the next cleanup, "
-  + "within six hours. Scratch files, saved tool outputs, and database record retention apply after "
-  + "the next restart. Storage warnings apply from their next check.";
+  + "within six hours, and schedule receipts apply at the next hourly check. Scratch files, saved tool "
+  + "outputs, and the other database record retention groups apply after the next restart. Storage "
+  + "warnings apply from their next check.";
 export const SAVED_OUTPUTS_HELP = "Large tool results, long tool output from conversations, research results "
   + "and run folders. Applies after the next restart. Lowering the number deletes the older outputs at the next "
   + "maintenance run; when it is first turned on, nothing is deleted for 7 days.";
 export const ROW_RETENTION_TITLE = "Database record retention";
-export const ROW_RETENTION_HELP = "Applies after the next restart. First activation (or turning a group back on "
-  + "after 0) runs a 3-day count-only dry run with one silent administrator Inbox notice before anything is pruned. "
-  + "Human chats, completed human tasks, unread notices, lasting grants, and knowledge revisions are always kept.";
+export const ROW_RETENTION_HELP = "Quiet scheduled runs, audit and access history, activity events, and "
+  + "execution records apply after the next restart, with a 3-day count-only dry run and one silent "
+  + "administrator Inbox notice when first turned on or re-enabled after 0. Schedule receipts apply at "
+  + "the next hourly check without a restart or 3-day dry run. Human chats, completed human tasks, unread "
+  + "notices, lasting grants, and knowledge revisions are always kept.";
 export const STORAGE_WARNINGS_TITLE = "Storage warnings";
 const DEFAULT_ROW_DAYS = {
   quiet_scheduled_runs_days: 14,
@@ -205,7 +208,7 @@ export function createFileRetentionControls({ container, client, browser = globa
       labeledField(document, "Days to keep activity events", activityEvents,
         "Curated activity dashboard events in the activity collector database."),
       labeledField(document, "Days to keep schedule receipts", scheduleReceipts,
-        "Finished schedule run receipts and ended worker start records; newest finished and replay receipts stay."),
+        "Finished schedule run receipts and ended worker start records; applies at the next hourly check without a restart or 3-day dry run. Newest finished and replay receipts stay."),
       labeledField(document, "Days to keep execution records and artifacts", executionRecords,
         "Finished execution run attempts and unreferenced execution artifacts; referenced artifacts stay."),
       element(document, "p", "file-retention-group-title", STORAGE_WARNINGS_TITLE),
