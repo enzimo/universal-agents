@@ -107,13 +107,18 @@ def detect_rolling_trimmed_fields(
         return set()
     trimmed: set[str] = set()
     for field in SYNOPSIS_LIST_FIELDS:
-        capped_items = capped_synopsis.get(field) or []
-        if not isinstance(capped_items, (list, tuple)) or len(capped_items) < max_entries:
+        capped_raw = capped_synopsis.get(field) or []
+        if not isinstance(capped_raw, (list, tuple)):
             continue
-        previous_items = previous_synopsis.get(field) or []
-        if not isinstance(previous_items, (list, tuple)):
-            previous_items = []
-        union = dedupe_newest_wins([*previous_items, *capped_items])
+        previous_raw = previous_synopsis.get(field) or []
+        previous_deduped = (
+            dedupe_newest_wins(previous_raw)
+            if isinstance(previous_raw, (list, tuple))
+            else []
+        )
+        if max(len(previous_deduped), len(capped_raw)) < max_entries:
+            continue
+        union = dedupe_newest_wins([*previous_deduped, *capped_raw])
         if len(union) > max_entries:
             trimmed.add(field)
     return trimmed

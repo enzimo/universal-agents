@@ -473,3 +473,104 @@ def test_postgres_conversation_repository_emits_postgres_sql_for_new_operations(
     assert "SET summary_trim_warned_at = %s" in sql_text
     assert "SET summary_trim_warned_at = NULL" in sql_text
     assert "?" not in sql_text
+
+
+def test_sqlite_conversation_repository_upgrades_pre_010_conversation_threads_table(
+    tmp_path: Path,
+    caplog,
+) -> None:
+    """F3: opening a pre-0.10 conversation_threads table adds summary_trim_warned_at once and preserves older rows."""
+    db_path = tmp_path / "runtime" / "task_history.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE conversation_threads (
+                conversation_id TEXT PRIMARY KEY,
+                team_id TEXT,
+                owner_canonical_user_id TEXT,
+                owner_agent_id TEXT,
+                owner_agent_name TEXT,
+                requester_name TEXT,
+                requester_id TEXT,
+                root_task_id TEXT,
+                latest_task_id TEXT,
+                status TEXT,
+                subject_preview TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                synopsis_json TEXT,
+                synopsis_markdown TEXT,
+                summarized_through_turn_index INTEGER DEFAULT 0,
+                last_token_estimate INTEGER DEFAULT 0,
+                last_compacted_at TEXT,
+                compaction_version INTEGER DEFAULT 1,
+                compactor_type TEXT,
+                compaction_state_json TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO conversation_threads (
+                conversation_id, team_id, owner_canonical_user_id, owner_agent_id,
+                owner_agent_name, requester_name, requester_id, root_task_id,
+                latest_task_id, status, subject_preview, created_at, updated_at,
+                synopsis_json, synopsis_markdown, summarized_through_turn_index,
+                last_token_estimate, last_compacted_at, compaction_version,
+                compactor_type, compaction_state_json
+            ) VALUES (
+                'conv_pre_010', 'team_1', 'person_1', 'lead', 'Lead', 'exampleuser',
+                'person_1', 'task_1', 'task_1', 'active', 'Legacy thread',
+                '2026-11-01T00:00:00+00:00', '2026-11-01T00:00:00+00:00',
+                '{"goals": ["Legacy goal"]}', '### Goals\n- Legacy goal',
+                1, 100, '2026-11-01T00:00:00+00:00', 2, 'heuristic_sliding_window', '{}'
+            )
+            """
+        )
+        conn.commit()
+
+    upgrade_logger = logging.getLogger("test.conversation_repo_upgrade")
+    settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(db_path)}},
+        base_dir=str(tmp_path),
+    )
+
+    with caplog.at_level(logging.INFO, logger=upgrade_logger.name):
+        repo = create_conversation_repository(
+            settings,
+            logger=upgrade_logger,
+            artifacts_dir=tmp_path / "conversation_artifacts",
+        )
+    added_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if "event=storage_column_added" in record.getMessage()
+        and "summary_trim_warned_at" in record.getMessage()
+    ]
+    assert len(added_logs) == 1
+
+    # Reopening does not add or log the column again.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=upgrade_logger.name):
+        reopened = create_conversation_repository(
+            settings,
+            logger=upgrade_logger,
+            artifacts_dir=tmp_path / "conversation_artifacts",
+        )
+    reopened_added_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if "event=storage_column_added" in record.getMessage()
+        and "summary_trim_warned_at" in record.getMessage()
+    ]
+    assert reopened_added_logs == []
+
+    # Pre-existing row remains readable with summary_trim_warned_at=None and can be claimed once.
+    migrated = reopened.get_thread("conv_pre_010")
+    assert migrated is not None
+    assert migrated["subject_preview"] == "Legacy thread"
+    assert migrated["synopsis_json"] == {"goals": ["Legacy goal"]}
+    assert migrated["summary_trim_warned_at"] is None
+    assert repo.mark_summary_trim_warned("conv_pre_010", warned_at="2026-12-01T00:00:00+00:00") is True
+    assert reopened.get_thread("conv_pre_010")["summary_trim_warned_at"] == "2026-12-01T00:00:00+00:00"

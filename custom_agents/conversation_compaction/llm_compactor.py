@@ -133,6 +133,10 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
             existing_synopsis or {},
             max_entries=MAX_SYNOPSIS_LIST_ENTRIES,
         )
+        if existing_trimmed:
+            bounded_existing["summary_markdown"] = self._build_markdown_from_output(
+                bounded_existing
+            )
         prompt = (
             "Update the durable conversation synopsis.\n\n"
             f"Existing synopsis JSON:\n{json.dumps(bounded_existing, ensure_ascii=True, indent=2)}\n\n"
@@ -155,7 +159,11 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
             capped_synopsis,
             max_entries=MAX_SYNOPSIS_LIST_ENTRIES,
         )
-        if not str(capped_synopsis.get("summary_markdown") or "").strip() or llm_trimmed:
+        if (
+            not str(capped_synopsis.get("summary_markdown") or "").strip()
+            or llm_trimmed
+            or existing_trimmed
+        ):
             capped_synopsis["summary_markdown"] = self._build_markdown_from_output(capped_synopsis)
         return capped_synopsis, existing_trimmed | llm_trimmed | rolling_trimmed
 

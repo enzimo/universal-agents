@@ -1197,3 +1197,128 @@ def test_turn_overflow_compaction_helper_notifies_once_via_turn_executor(tmp_pat
     assert publish.await_count == 1
     envelope = publish.await_args.kwargs["message"]
     assert envelope.msg_content.reason == CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON
+
+
+def test_compliant_llm_shrinking_legacy_oversized_row_refreshes_stale_summary_markdown(
+    tmp_path: Path,
+) -> None:
+    """F1: compliant LLM (<=40 output items) shrinking an oversized legacy row refreshes stale markdown."""
+    from custom_agents.conversation_compaction.synopsis import MAX_SYNOPSIS_LIST_ENTRIES
+
+    store, _ = _store(tmp_path)
+    conv_id = "conv_legacy_compliant_llm"
+    _seed_thread(store, conv_id)
+    oversized = store.default_synopsis()
+    oversized["goals"] = [f"Legacy goal {i:03d}" for i in range(1, 76)]
+    oversized["important_facts"] = [f"Legacy fact {i:03d}" for i in range(1, 91)]
+    oversized["summary_markdown"] = "### Goals\n- Legacy goal 001\n\n### Important Facts\n- Legacy fact 001"
+    store.update_thread_compaction(
+        conv_id,
+        synopsis_json=oversized,
+        synopsis_markdown=oversized["summary_markdown"],
+        summarized_through_turn_index=0,
+    )
+    _append_completed_turn(store, conv_id, 1)
+    _append_completed_turn(store, conv_id, 2)
+
+    compliant_model = _ScriptedSummaryModel(
+        lambda prompt: {
+            "goals": [f"Legacy goal {i:03d}" for i in range(46, 76)] + ["New goal 001"],
+            "important_facts": [f"Legacy fact {i:03d}" for i in range(61, 91)] + ["New fact 001"],
+            "summary_markdown": "### Goals\n- Legacy goal 001 (stale echoed markdown)",
+        }
+    )
+    compactor = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        ),
+        summarization_model=compliant_model,
+    )
+
+    result = compactor.compact_if_needed(store=store, conversation_id=conv_id)
+    assert result.compacted is True
+    assert result.summary_trimmed is True
+
+    # Prompt sent to the LLM had its stale summary_markdown refreshed to the newest legacy entries.
+    prompt_existing = json.loads(
+        compliant_model.prompts[0]
+        .split("Existing synopsis JSON:\n", 1)[1]
+        .split("\n\nNew turn block JSON:\n", 1)[0]
+    )
+    assert len(prompt_existing["goals"]) == MAX_SYNOPSIS_LIST_ENTRIES
+    assert "Legacy goal 075" in prompt_existing["summary_markdown"]
+    assert "Legacy goal 001" not in prompt_existing["summary_markdown"]
+
+    # Saved summary_markdown was rebuilt from the newest entries (not stale echoed markdown).
+    thread = store.get_thread(conv_id)
+    assert thread is not None
+    assert "New goal 001" in thread["synopsis_markdown"]
+    assert "New fact 001" in thread["synopsis_markdown"]
+    assert "Legacy goal 001" not in thread["synopsis_markdown"]
+    assert "stale echoed markdown" not in thread["synopsis_markdown"]
+
+
+def test_compliant_llm_pruning_from_40_to_fewer_with_new_item_triggers_trim_while_subcapacity_and_pure_filler_do_not(
+    tmp_path: Path,
+) -> None:
+    """F2: capacity-driven pruning (40 -> <40 with new items) triggers summary_trimmed; sub-capacity or pure filler does not."""
+    from custom_agents.conversation_compaction.synopsis import (
+        MAX_SYNOPSIS_LIST_ENTRIES,
+        detect_rolling_trimmed_fields,
+    )
+
+    # 1. Sub-capacity paraphrasing (20 -> 20 new strings) must NOT trigger trimming.
+    sub_prev = {"goals": [f"Sub goal {i}" for i in range(1, 21)]}
+    sub_next = {"goals": [f"Paraphrased goal {i}" for i in range(1, 21)]}
+    assert detect_rolling_trimmed_fields(sub_prev, sub_next) == set()
+
+    # 2. Pure filler removal at capacity with NO new items (40 -> 35 existing subset) must NOT trigger trimming.
+    full_prev = {"goals": [f"Goal {i:03d}" for i in range(1, MAX_SYNOPSIS_LIST_ENTRIES + 1)]}
+    filler_pruned = {"goals": [f"Goal {i:03d}" for i in range(6, MAX_SYNOPSIS_LIST_ENTRIES + 1)]}
+    assert detect_rolling_trimmed_fields(full_prev, filler_pruned) == set()
+
+    # 3. Capacity-driven pruning with a new item (40 -> 37 items, dropping 4 oldest + adding Goal 041) MUST trigger.
+    pruned_with_new = {
+        "goals": [f"Goal {i:03d}" for i in range(5, MAX_SYNOPSIS_LIST_ENTRIES + 1)] + ["Goal 041"]
+    }
+    assert detect_rolling_trimmed_fields(full_prev, pruned_with_new) == {"goals"}
+
+    # End-to-end via LLMSummarizingConversationCompactor.
+    store, _ = _store(tmp_path)
+    conv_id = "conv_llm_compress_below_40"
+    _seed_thread(store, conv_id)
+    seeded = store.default_synopsis()
+    seeded["goals"] = list(full_prev["goals"])
+    store.update_thread_compaction(
+        conv_id,
+        synopsis_json=seeded,
+        synopsis_markdown="### Goals\n- Goal 040",
+        summarized_through_turn_index=0,
+    )
+    _append_completed_turn(store, conv_id, 1)
+    _append_completed_turn(store, conv_id, 2)
+
+    compressing_model = _ScriptedSummaryModel(
+        lambda prompt: {
+            "goals": list(pruned_with_new["goals"]),
+            "summary_markdown": "### Goals\n- Goal 041",
+        }
+    )
+    compactor = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        ),
+        summarization_model=compressing_model,
+    )
+    result = compactor.compact_if_needed(store=store, conversation_id=conv_id)
+    assert result.compacted is True
+    assert result.summary_trimmed is True
+    latest_epoch = store.get_latest_context_epoch(conv_id)
+    assert latest_epoch is not None
+    assert "goals" in latest_epoch["summary_json"]["trimmed_fields"]
