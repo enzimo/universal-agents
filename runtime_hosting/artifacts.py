@@ -71,6 +71,9 @@ class FilesystemArtifactStore:
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
             self._verify_existing(destination, digest=digest, expected_size=len(content))
+            # Refresh mtime on content-addressed dedup reuse so a concurrent
+            # execution-artifact sweep respects the 24h safety window (C01).
+            os.utime(destination, None)
         else:
             self._write_atomic(destination, content)
         return ArtifactReferenceV1(

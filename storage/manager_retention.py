@@ -364,7 +364,11 @@ def _prune_quiet_scheduled_runs(
 def _prune_task_state_snapshots_cap(
     settings: StorageSettings, ctx: RetentionRuleContext
 ) -> RetentionRuleOutcome:
-    """Keep only the newest ``keep_newest`` (1) snapshot per ``task_id``."""
+    """Keep only the newest ``keep_newest`` (1) snapshot per ``task_id``.
+
+    Orders by ``COALESCE(through_turn_index, -1) DESC, created_at DESC, snapshot_id DESC``
+    to match ``MemoryGraphRepository.get_latest_task_state_snapshot`` (C13).
+    """
 
     keep = max(1, int(ctx.rule.keep_newest or 1))
     return _run_per_group_cap(
@@ -373,7 +377,7 @@ def _prune_task_state_snapshots_cap(
         table="task_state_snapshots",
         pk_column="snapshot_id",
         partition_column="task_id",
-        order_desc_sql="created_at DESC, snapshot_id DESC",
+        order_desc_sql="COALESCE(through_turn_index, -1) DESC, created_at DESC, snapshot_id DESC",
         keep_newest=keep,
         timestamp_column="created_at",
     )
@@ -781,7 +785,7 @@ def _prune_delegated_tasks(
 def _prune_worker_task_handbacks(
     settings: StorageSettings, ctx: RetentionRuleContext
 ) -> RetentionRuleOutcome:
-    """Prune finished handbacks and redispatched handbacks whose task is no longer open (C05)."""
+    """Prune finished handbacks and redispatched handbacks whose task is no longer open (C05, C15)."""
 
     dialect = storage_dialect(settings)
     p = dialect.bind
@@ -789,26 +793,30 @@ def _prune_worker_task_handbacks(
         if not table_exists(conn, dialect, "worker_task_handbacks"):
             return _empty_outcome(ctx)
         has_delegated = table_exists(conn, dialect, "delegated_tasks")
+        has_occurrences = table_exists(conn, dialect, "schedule_occurrences")
 
     terminal_in = _placeholders(dialect, len(TERMINAL_HANDBACK_STATUSES))
+    redisp_guards: list[str] = [f"status = {p}"]
+    redisp_params: list[Any] = [HANDBACK_STATUS_REDISPATCHED]
     if has_delegated:
-        redispatched_clause = (
-            f"(status = {p} AND NOT EXISTS ("
+        redisp_guards.append(
+            f"NOT EXISTS ("
             f"SELECT 1 FROM delegated_tasks d "
             f"WHERE d.team_id = worker_task_handbacks.team_id "
             f"AND d.task_id = worker_task_handbacks.task_id "
-            f"AND d.status IN ({p}, {p})))"
+            f"AND d.status IN ({p}, {p}))"
         )
-        params: tuple[Any, ...] = (
-            ctx.cutoff_iso,
-            *TERMINAL_HANDBACK_STATUSES,
-            HANDBACK_STATUS_REDISPATCHED,
-            DELEGATED_QUEUED,
-            DELEGATED_RUNNING,
+        redisp_params.extend((DELEGATED_QUEUED, DELEGATED_RUNNING))
+    if has_occurrences:
+        redisp_guards.append(
+            "NOT EXISTS ("
+            "SELECT 1 FROM schedule_occurrences o "
+            "WHERE o.team_id = worker_task_handbacks.team_id "
+            "AND o.task_id = worker_task_handbacks.task_id "
+            "AND o.finished_at IS NULL)"
         )
-    else:
-        redispatched_clause = f"status = {p}"
-        params = (ctx.cutoff_iso, *TERMINAL_HANDBACK_STATUSES, HANDBACK_STATUS_REDISPATCHED)
+    redispatched_clause = "(" + " AND ".join(redisp_guards) + ")"
+    params: tuple[Any, ...] = (ctx.cutoff_iso, *TERMINAL_HANDBACK_STATUSES, *redisp_params)
 
     return run_batched_sql_delete(
         settings,
@@ -922,7 +930,9 @@ def _prune_access_grants_ended_task(
 def _load_team_people_for_notices(
     conn: Any, dialect: SqlDialect
 ) -> tuple[set[str], dict[str, dict[str, tuple[str, frozenset[str]]]]]:
-    """Return ``(synced_teams, people_by_team)`` where each person maps to ``(standing, roles)``."""
+    """Return ``(synced_teams, people_by_team)`` where each person maps to ``(standing, effective_roles)``."""
+
+    from access_control.people import effective_roles
 
     if not table_exists(conn, dialect, "access_people_synced") or not table_exists(conn, dialect, "access_people"):
         return set(), {}
@@ -941,7 +951,13 @@ def _load_team_people_for_notices(
             continue
         standing = str(doc.get("standing") or "")
         roles_raw = doc.get("roles")
-        roles = frozenset(str(r) for r in roles_raw) if isinstance(roles_raw, list) else frozenset()
+        raw_tuple = tuple(str(r) for r in roles_raw) if isinstance(roles_raw, list) else ()
+        # Expand owner -> admin through access_control.people.effective_roles (C14).
+        roles = (
+            frozenset(effective_roles(raw_tuple))
+            if standing == PersonStanding.ACTIVE.value
+            else frozenset()
+        )
         by_team.setdefault(t_id, {})[str(person_id)] = (standing, roles)
     return synced_teams, by_team
 

@@ -867,3 +867,113 @@ def test_manager_retention_rules_declare_postgres_advisory_lock_keys_and_pass_th
     assert ACCESS_STORE_WRITE_LOCK_KEY in seen_keys
     assert KNOWLEDGE_WRITE_LOCK_KEY in seen_keys
 
+
+def test_c13_c14_c15_snapshot_turn_order_owner_effective_roles_and_schedule_occurrence_handback_guard(
+    tmp_path: Path,
+) -> None:
+    """Verify C13 (through_turn_index ranking), C14 (owner->admin effective_roles), and C15 (schedule_occurrences guard)."""
+    from storage.schedule_occurrences import ensure_occurrence_schema
+
+    settings = _settings(tmp_path, "c13_14_15.db")
+    db_path = str(settings.sqlite_path)
+    SqliteMemoryGraphRepository(db_path)
+    AccessRepository(settings)
+    WorkerHandbackRepository(settings)
+    DelegatedTaskRepository(settings)
+
+    with connect_sqlite(db_path) as conn:
+        ensure_occurrence_schema(conn)
+
+        # C13: two snapshots with identical created_at but different through_turn_index.
+        # UUID 'snap_a_high_turn' sorts alphabetically BEFORE 'snap_z_low_turn', so
+        # ordering by snapshot_id alone would wrongly delete the higher-turn snapshot.
+        same_ts = _iso(5)
+        conn.execute(
+            "INSERT INTO task_state_snapshots(snapshot_id, task_id, conversation_id, through_turn_index, created_at) "
+            "VALUES ('snap_a_high_turn', 't_tie', 'c1', 9, ?), ('snap_z_low_turn', 't_tie', 'c1', 2, ?)",
+            (same_ts, same_ts),
+        )
+
+        # C14: active owner has raw roles=['owner'] (without explicit 'admin') and has NOT read
+        # an admin-role notice; another admin has read it -> notice MUST stay unread/kept.
+        conn.execute("INSERT INTO access_people_synced(team_id, synced_at) VALUES (?, ?)", (TEAM_ID, _iso(1)))
+        owner_only = TeamPersonV1(
+            team_id=TEAM_ID,
+            person_id="usr_owner_only",
+            person_ref=new_person_ref(),
+            standing=PersonStanding.ACTIVE,
+            roles=("owner",),
+            changed_at_utc=NOW,
+        )
+        admin_reader = TeamPersonV1(
+            team_id=TEAM_ID,
+            person_id="usr_admin_reader",
+            person_ref=new_person_ref(),
+            standing=PersonStanding.ACTIVE,
+            roles=("admin",),
+            changed_at_utc=NOW,
+        )
+        for person in (owner_only, admin_reader):
+            conn.execute(
+                "INSERT INTO access_people(team_id, person_id, payload_json, changed_at, person_ref) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (TEAM_ID, person.person_id, person.model_dump_json(), _iso(1), person.person_ref),
+            )
+        admin_notice = AccessNoticeV1(
+            notice_id="n_admin_owner_check",
+            team_id=TEAM_ID,
+            kind=AccessNoticeKind.DATABASE_ROW_RETENTION,
+            recipient_roles=("admin",),
+            title="Admin notice",
+            summary="Summary",
+            created_at_utc=NOW - timedelta(days=200),
+        )
+        conn.execute(
+            "INSERT INTO access_notices(notice_id, team_id, payload_json, created_at) VALUES (?, ?, ?, ?)",
+            (admin_notice.notice_id, TEAM_ID, admin_notice.model_dump_json(), admin_notice.created_at_utc.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO access_notice_reads(notice_id, person_id, read_at) VALUES (?, 'usr_admin_reader', ?)",
+            (admin_notice.notice_id, _iso(199)),
+        )
+
+        # C15: redispatched handbacks for scheduled runs (no delegated_tasks row):
+        # one has an unfinished schedule_occurrences row (finished_at IS NULL -> MUST STAY),
+        # one has a finished schedule_occurrences row (finished_at IS NOT NULL -> PRUNED).
+        conn.execute(
+            "INSERT INTO schedule_occurrences(occurrence_id, schedule_id, task_id, team_id, owner_id, agent_id, state, due_at, admitted_at, finished_at, payload_json) "
+            "VALUES ('occ_open', 'sched_1', 'sched_task_open', ?, 'usr_owner_only', 'w1', 'admitted', ?, ?, NULL, '{}'), "
+            "       ('occ_done', 'sched_1', 'sched_task_done', ?, 'usr_owner_only', 'w1', 'finished', ?, ?, ?, '{}')",
+            (TEAM_ID, _iso(40), _iso(40), TEAM_ID, _iso(40), _iso(40), _iso(39)),
+        )
+        for hb_id, task_id in (("hb_sched_open", "sched_task_open"), ("hb_sched_done", "sched_task_done")):
+            conn.execute(
+                "INSERT INTO worker_task_handbacks(handback_id, team_id, task_id, worker_agent_id, "
+                "disposition, status, received_at, updated_at, payload_json) "
+                "VALUES (?, ?, ?, 'w1', 'interrupted', ?, ?, ?, '{}')",
+                (hb_id, TEAM_ID, task_id, HANDBACK_STATUS_REDISPATCHED, _iso(40), _iso(40)),
+            )
+        conn.commit()
+
+    res = _run_manager_rules(
+        settings,
+        {"task_state_snapshots_cap", "access_notices_read", "worker_task_handbacks"},
+        tmp_path=tmp_path,
+        dry_run=False,
+    )
+    assert res.succeeded is True
+
+    with connect_sqlite(db_path) as conn:
+        # C13: higher through_turn_index (9) kept, lower (2) removed.
+        snaps = [r[0] for r in conn.execute("SELECT snapshot_id FROM task_state_snapshots").fetchall()]
+        assert snaps == ["snap_a_high_turn"]
+
+        # C14: admin notice kept because owner has not read it yet.
+        notices = [r[0] for r in conn.execute("SELECT notice_id FROM access_notices").fetchall()]
+        assert notices == ["n_admin_owner_check"]
+
+        # C15: unfinished schedule occurrence handback kept, finished one pruned.
+        handbacks = [r[0] for r in conn.execute("SELECT handback_id FROM worker_task_handbacks").fetchall()]
+        assert handbacks == ["hb_sched_open"]
+
+
