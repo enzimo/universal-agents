@@ -468,15 +468,23 @@ def test_saving_storage_warnings_changes_the_saved_file_and_the_running_checks(
 
     saved = _save(
         service, person_id="usr_admin", upload_days=90, scratch_days=21,
-        person_step_gb=0, nearing_limit_percent=70, nearly_full_percent=90,
+        person_step_gb=0, team_step_gb=12, nearing_limit_percent=70, nearly_full_percent=90,
     )
 
-    assert saved.warnings == StorageWarnings(person_step_gb=0, nearing_limit_percent=70, nearly_full_percent=90)
+    assert saved.warnings == StorageWarnings(
+        person_step_gb=0, team_step_gb=12, nearing_limit_percent=70, nearly_full_percent=90
+    )
     stored = _saved(config).gateway.storage_warnings
-    assert (stored.person_step_gb, stored.nearing_limit_percent, stored.nearly_full_percent) == (0, 70, 90)
+    assert (stored.person_step_gb, stored.team_step_gb, stored.nearing_limit_percent, stored.nearly_full_percent) == (
+        0, 12, 70, 90
+    )
     assert service._storage_usage.step_gb == 0, "people's notices stop from the next check"
+    assert service._storage_usage.team_step_gb == 12, "team notices follow the updated step live"
     assert (service._storage_capacity.nearing_limit_percent, service._storage_capacity.nearly_full_percent) == (70, 90)
-    assert "person_step_gb=5->0 nearing_limit_percent=80->70 nearly_full_percent=95->90" in caplog.text
+    assert (
+        "person_step_gb=5->0 team_step_gb=5->12 nearing_limit_percent=80->70 nearly_full_percent=95->90"
+        in caplog.text
+    )
     assert service.page(person_id="usr_admin").warnings == saved.warnings
 
 
@@ -487,6 +495,9 @@ def test_saving_storage_warnings_changes_the_saved_file_and_the_running_checks(
         ({"person_step_gb": 10_001}, "whole number of GB from 0"),
         ({"person_step_gb": "5"}, "whole number of GB from 0"),
         ({"person_step_gb": 2.5}, "whole number of GB from 0"),
+        ({"team_step_gb": -1}, "whole number of GB from 0"),
+        ({"team_step_gb": 10_001}, "whole number of GB from 0"),
+        ({"team_step_gb": "5"}, "whole number of GB from 0"),
         ({"nearing_limit_percent": 0}, "warning level must be a whole percent"),
         ({"nearly_full_percent": 101}, "problem level must be a whole percent"),
         ({"nearing_limit_percent": 95, "nearly_full_percent": 95}, "below the problem level"),

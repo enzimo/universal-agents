@@ -86,7 +86,7 @@ export function parsedDays(value, max) {
 
 /** What is wrong with the storage warning numbers, or "" when they can be saved. */
 export function storageWarningsProblem(values, maxStep) {
-  if (values.person_step_gb === null) {
+  if (values.person_step_gb === null || values.team_step_gb === null) {
     return `Enter a whole number of GB from 0 (no notices) to ${maxStep}. Nothing was saved.`;
   }
   if (values.nearing_limit_percent === null || values.nearly_full_percent === null) {
@@ -167,6 +167,8 @@ export function createFileRetentionControls({ container, client, browser = globa
       element(document, "dd", "", retentionText(payload.execution_records_days ?? DEFAULT_ROW_DAYS.execution_records_days)),
       element(document, "dt", "", "Storage notice to each person"),
       element(document, "dd", "", stepText(payload.person_step_gb)),
+      element(document, "dt", "", "Storage notice for team data"),
+      element(document, "dd", "", stepText(payload.team_step_gb ?? 5)),
       element(document, "dt", "", "Warn administrators"),
       element(document, "dd", "", `At ${Number(payload.nearing_limit_percent)}% full`),
       element(document, "dt", "", "Report a problem"),
@@ -189,6 +191,7 @@ export function createFileRetentionControls({ container, client, browser = globa
     const scheduleReceipts = daysInput(document, payload.schedule_receipts_days ?? DEFAULT_ROW_DAYS.schedule_receipts_days, max);
     const executionRecords = daysInput(document, payload.execution_records_days ?? DEFAULT_ROW_DAYS.execution_records_days, max);
     const step = warningInput(document, payload.person_step_gb, 0, maxStep);
+    const teamStep = warningInput(document, payload.team_step_gb ?? 5, 0, maxStep);
     const nearing = warningInput(document, payload.nearing_limit_percent, 1, 100);
     const full = warningInput(document, payload.nearly_full_percent, 1, 100);
     const group = element(document, "div", "permission-choice-row file-retention-actions");
@@ -214,6 +217,8 @@ export function createFileRetentionControls({ container, client, browser = globa
       element(document, "p", "file-retention-group-title", STORAGE_WARNINGS_TITLE),
       labeledField(document, "Notice to each person every (GB)", step,
         "An Inbox notice each time the data stored for them passes another step. 0 turns it off."),
+      labeledField(document, "Notice to administrators for team data every (GB)", teamStep,
+        "A silent Inbox notice to administrators each time team-owned data (team knowledge, memory graph, team and agents workspaces) passes another step. 0 turns it off."),
       labeledField(document, "Warn administrators at (% full)", nearing,
         "Disks and message storage. Administrators get an Inbox notice."),
       labeledField(document, "Report a problem at (% full)", full, "Above the warning level."),
@@ -232,6 +237,7 @@ export function createFileRetentionControls({ container, client, browser = globa
         schedule_receipts_days: parsedDays(scheduleReceipts.value, max),
         execution_records_days: parsedDays(executionRecords.value, max),
         person_step_gb: parsedWhole(step.value, 0, maxStep),
+        team_step_gb: parsedWhole(teamStep.value, 0, maxStep),
         nearing_limit_percent: parsedWhole(nearing.value, 1, 100),
         nearly_full_percent: parsedWhole(full.value, 1, 100),
       };
@@ -254,7 +260,9 @@ export function createFileRetentionControls({ container, client, browser = globa
       const problem = storageWarningsProblem(values, maxStep);
       if (problem) {
         setStatus(problem, true);
-        (values.person_step_gb === null ? step : values.nearing_limit_percent === null ? nearing : full).focus();
+        (values.person_step_gb === null ? step
+          : values.team_step_gb === null ? teamStep
+          : values.nearing_limit_percent === null ? nearing : full).focus();
         return;
       }
       save(values, submit, group);

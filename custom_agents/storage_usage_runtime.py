@@ -221,7 +221,8 @@ def _memory_graph_text_bytes(storage_settings: StorageSettings) -> int:
 
     dialect = POSTGRES if storage_settings.postgres_dsn else SQLITE
     if storage_settings.postgres_dsn:
-        conn: Any = connect_postgres(storage_settings.postgres_dsn)
+        with read_only_repositories():
+            conn: Any = connect_postgres(storage_settings.postgres_dsn)
     else:
         if not storage_settings.sqlite_path:
             return 0

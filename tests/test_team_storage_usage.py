@@ -328,13 +328,20 @@ def test_status_page_displays_team_storage_breakdown(tmp_path: Path) -> None:
         },
         measured_at=NOW,
     )
+    store_opens = 0
+
+    def _open_store() -> PersonStorageUsageRepository:
+        nonlocal store_opens
+        store_opens += 1
+        return usage_repo
+
     usage = StorageUsageNotices(
         team_id=TEAM,
         step_gb=5,
         team_step_gb=5,
         people=list,
         measure=dict,
-        store=lambda: usage_repo,
+        store=_open_store,
         send_notice_once=lambda _n: True,
         now=lambda: NOW,
     )
@@ -352,6 +359,7 @@ def test_status_page_displays_team_storage_breakdown(tmp_path: Path) -> None:
         person_storage_totals=usage.status_findings,
     )
     report = asyncio.run(page.report())
+    assert store_opens == 1, "C08: status_findings() opens the usage store once per Status check"
     by_id = {f.finding_id: f for f in report.findings}
     assert TEAM_SUMMARY_FINDING_ID in by_id
     summary_finding = by_id[TEAM_SUMMARY_FINDING_ID]

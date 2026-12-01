@@ -1328,6 +1328,7 @@ class FileRetentionApplication(Protocol):
         schedule_receipts_days: object = ...,
         execution_records_days: object = ...,
         person_step_gb: object,
+        team_step_gb: object = ...,
         nearing_limit_percent: object,
         nearly_full_percent: object,
     ) -> FileRetentionPage:

@@ -51,6 +51,7 @@ def retention_payload(page: FileRetentionPage) -> dict[str, Any]:
         "execution_records_days": page.retention.execution_records_days,
         "max_days": MAX_RETENTION_DAYS,
         "person_step_gb": page.warnings.person_step_gb,
+        "team_step_gb": page.warnings.team_step_gb,
         "nearing_limit_percent": page.warnings.nearing_limit_percent,
         "nearly_full_percent": page.warnings.nearly_full_percent,
         "max_step_gb": MAX_STORAGE_WARNING_STEP_GB,
@@ -97,6 +98,7 @@ class WebsiteFileRetentionHandlers(SignedInAccessHandlers):
                     payload["execution_records_days"] if "execution_records_days" in payload else KEEP_SAVED_DAYS
                 ),
                 person_step_gb=payload.get("person_step_gb", KEEP_SAVED_WARNING),
+                team_step_gb=payload.get("team_step_gb", KEEP_SAVED_WARNING),
                 nearing_limit_percent=payload.get("nearing_limit_percent", KEEP_SAVED_WARNING),
                 nearly_full_percent=payload.get("nearly_full_percent", KEEP_SAVED_WARNING),
             )

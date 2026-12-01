@@ -111,6 +111,7 @@ class GatewayFileRetention:
         schedule_receipts_days: object = KEEP_SAVED_DAYS,
         execution_records_days: object = KEEP_SAVED_DAYS,
         person_step_gb: object = KEEP_SAVED_WARNING,
+        team_step_gb: object = KEEP_SAVED_WARNING,
         nearing_limit_percent: object = KEEP_SAVED_WARNING,
         nearly_full_percent: object = KEEP_SAVED_WARNING,
     ) -> FileRetentionPage:
@@ -158,6 +159,7 @@ class GatewayFileRetention:
                 ),
                 warnings=checked_warnings(
                     person_step_gb=saved_warnings.person_step_gb if person_step_gb is KEEP_SAVED_WARNING else person_step_gb,
+                    team_step_gb=saved_warnings.team_step_gb if team_step_gb is KEEP_SAVED_WARNING else team_step_gb,
                     nearing_limit_percent=saved_warnings.nearing_limit_percent if nearing_limit_percent is KEEP_SAVED_WARNING else nearing_limit_percent,
                     nearly_full_percent=saved_warnings.nearly_full_percent if nearly_full_percent is KEEP_SAVED_WARNING else nearly_full_percent,
                 ),
@@ -180,6 +182,7 @@ class GatewayFileRetention:
         config.gateway.storage_warnings = StorageWarningSettings.model_validate(
             {
                 "person_step_gb": wanted.warnings.person_step_gb,
+                "team_step_gb": wanted.warnings.team_step_gb,
                 "nearing_limit_percent": wanted.warnings.nearing_limit_percent,
                 "nearly_full_percent": wanted.warnings.nearly_full_percent,
             }
@@ -192,6 +195,7 @@ class GatewayFileRetention:
         prune_config_backups(path, event_logger=logger, preserve_paths=(backup,))
         self._uploads.retention_days = wanted.retention.upload_days
         self._storage_usage.step_gb = wanted.warnings.person_step_gb
+        self._storage_usage.team_step_gb = wanted.warnings.team_step_gb
         self._storage_capacity.nearing_limit_percent = wanted.warnings.nearing_limit_percent
         self._storage_capacity.nearly_full_percent = wanted.warnings.nearly_full_percent
         logger.info(
@@ -199,7 +203,7 @@ class GatewayFileRetention:
             "upload_days=%s->%s scratch_days=%s->%s output_days=%s->%s "
             "quiet_scheduled_runs_days=%s->%s audit_history_days=%s->%s activity_events_days=%s->%s "
             "schedule_receipts_days=%s->%s execution_records_days=%s->%s "
-            "person_step_gb=%s->%s nearing_limit_percent=%s->%s nearly_full_percent=%s->%s backup=%s",
+            "person_step_gb=%s->%s team_step_gb=%s->%s nearing_limit_percent=%s->%s nearly_full_percent=%s->%s backup=%s",
             person_id,
             before[0].upload_days,
             wanted.retention.upload_days,
@@ -219,6 +223,8 @@ class GatewayFileRetention:
             wanted.retention.execution_records_days,
             before[1].person_step_gb,
             wanted.warnings.person_step_gb,
+            before[1].team_step_gb,
+            wanted.warnings.team_step_gb,
             before[1].nearing_limit_percent,
             wanted.warnings.nearing_limit_percent,
             before[1].nearly_full_percent,
@@ -245,6 +251,7 @@ def _warnings(config: GatewayInstanceConfig) -> StorageWarnings:
     saved = config.gateway.storage_warnings
     return StorageWarnings(
         person_step_gb=saved.person_step_gb,
+        team_step_gb=saved.team_step_gb,
         nearing_limit_percent=saved.nearing_limit_percent,
         nearly_full_percent=saved.nearly_full_percent,
     )

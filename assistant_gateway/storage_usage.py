@@ -98,6 +98,7 @@ STATUS_VIEW_PATH = "/webchat?view=status"
 STALE_FINDING_ID = "person_storage_totals_stale"
 TEAM_STALE_FINDING_ID = "team_storage_totals_stale"
 TEAM_SUMMARY_FINDING_ID = "team_storage_usage_summary"
+_UNSET = object()
 
 
 class ChatRecords(Protocol):
@@ -471,12 +472,13 @@ class StorageUsageNotices:
 
         return sorted({folder for folders in self._stale_sides().values() for folder in folders})
 
-    def _stale_sides(self) -> dict[StorageSide, list[str]]:
+    def _stale_sides(self, *, store: UsageStore | None = None) -> dict[StorageSide, list[str]]:
         now = self._now()
-        store, people = self._store(), self._active_people()
+        active_store = store if store is not None else self._store()
+        people = self._active_people()
         stale = {}
         for side in StorageSide:
-            rows = store.side_usage(self._team_id, side)
+            rows = active_store.side_usage(self._team_id, side)
             folders = sorted(
                 person_folder_name(person.person_id)
                 for person in people
@@ -487,12 +489,12 @@ class StorageUsageNotices:
                 stale[side] = folders
         return stale
 
-    def stale_finding(self) -> StatusFindingV1 | None:
+    def stale_finding(self, *, store: UsageStore | None = None) -> StatusFindingV1 | None:
         """The Status page's warning when people's totals are out of date; None while they are current or notices are off."""
 
         if self.step_gb <= 0:
             return None
-        stale = self._stale_sides()
+        stale = self._stale_sides(store=store)
         if not stale:
             return None
         people = {folder for folders in stale.values() for folder in folders}
@@ -515,24 +517,29 @@ class StorageUsageNotices:
             details="\n".join(f"{side.value.capitalize()} folders: {', '.join(folders)}" for side, folders in stale.items())[:2000],
         )
 
-    def team_stale_finding(self) -> StatusFindingV1 | None:
+    def team_stale_finding(
+        self, *, store: Any = None, team_row: TeamUsage | None | object = _UNSET
+    ) -> StatusFindingV1 | None:
         """Status warning when team-owned stored-data totals are missing or older than ``STALE_AFTER``."""
 
         if self.team_step_gb <= 0:
             return None
-        store = self._store()
-        if not hasattr(store, "team_usage"):
-            return None
+        if team_row is _UNSET:
+            active_store = store if store is not None else self._store()
+            if not hasattr(active_store, "team_usage"):
+                return None
+            resolved_row: TeamUsage | None = active_store.team_usage(self._team_id)
+        else:
+            resolved_row = team_row  # type: ignore[assignment]
         now = self._now()
-        team_row: TeamUsage | None = store.team_usage(self._team_id)
-        if team_row is None:
+        if resolved_row is None:
             if now < self._first_check_at:
                 return None
             measured_text = "never measured"
-        elif now - team_row.measured_at <= STALE_AFTER:
+        elif now - resolved_row.measured_at <= STALE_AFTER:
             return None
         else:
-            measured_text = f"last measured at {team_row.measured_at.astimezone(timezone.utc):%Y-%m-%d %H:%M UTC}"
+            measured_text = f"last measured at {resolved_row.measured_at.astimezone(timezone.utc):%Y-%m-%d %H:%M UTC}"
         return StatusFindingV1(
             finding_id=TEAM_STALE_FINDING_ID,
             severity=StatusSeverity.WARNING,
@@ -549,21 +556,26 @@ class StorageUsageNotices:
             source="gateway",
         )
 
-    def team_storage_finding(self) -> StatusFindingV1 | None:
+    def team_storage_finding(
+        self, *, store: Any = None, team_row: TeamUsage | None | object = _UNSET
+    ) -> StatusFindingV1 | None:
         """Status note showing the latest breakdown of team-owned stored data when measured."""
 
-        store = self._store()
-        if not hasattr(store, "team_usage"):
+        if team_row is _UNSET:
+            active_store = store if store is not None else self._store()
+            if not hasattr(active_store, "team_usage"):
+                return None
+            resolved_row: TeamUsage | None = active_store.team_usage(self._team_id)
+        else:
+            resolved_row = team_row  # type: ignore[assignment]
+        if resolved_row is None:
             return None
-        team_row: TeamUsage | None = store.team_usage(self._team_id)
-        if team_row is None:
-            return None
-        data = TeamStoredData.of(team_row.bytes_by_kind)
+        data = TeamStoredData.of(resolved_row.bytes_by_kind)
         breakdown_lines = [
             f"{label}: {readable_bytes(getattr(data, name))}" for name, label in _TEAM_KIND_LABELS
         ]
         breakdown_lines.append(
-            f"Measured at: {team_row.measured_at.astimezone(timezone.utc):%Y-%m-%d %H:%M UTC}"
+            f"Measured at: {resolved_row.measured_at.astimezone(timezone.utc):%Y-%m-%d %H:%M UTC}"
         )
         step_note = (
             f"Silent administrator Inbox notices fire every {self.team_step_gb} GB "
@@ -582,14 +594,22 @@ class StorageUsageNotices:
             ),
             action="Review the breakdown in Technical Details or adjust gateway.storage_warnings.team_step_gb in Settings > Team > File Retention.",
             source="gateway",
-            since=team_row.measured_at,
+            since=resolved_row.measured_at,
             details="\n".join(breakdown_lines)[:2000],
         )
 
     def status_findings(self) -> list[StatusFindingV1]:
-        """All Status page findings from stored-data totals (person staleness, team staleness, team breakdown)."""
+        """All Status page findings from stored-data totals using a single store handle and team read (C08)."""
 
-        findings = [self.stale_finding(), self.team_stale_finding(), self.team_storage_finding()]
+        store: Any = self._store()
+        team_row: TeamUsage | None | object = (
+            store.team_usage(self._team_id) if hasattr(store, "team_usage") else None
+        )
+        findings = [
+            self.stale_finding(store=store),
+            self.team_stale_finding(store=store, team_row=team_row),
+            self.team_storage_finding(store=store, team_row=team_row),
+        ]
         return [item for item in findings if item is not None]
 
     def _active_people(self) -> list[TeamPersonV1]:
@@ -676,7 +696,7 @@ def build_storage_usage_notices(
     return StorageUsageNotices(
         team_id=team_id,
         step_gb=config.gateway.storage_warnings.person_step_gb,
-        team_step_gb=getattr(config.gateway.storage_warnings, "team_step_gb", 5),
+        team_step_gb=config.gateway.storage_warnings.team_step_gb,
         people=lambda: access_store().team_people(team_id),
         measure=lambda people: measure_gateway_side(people, chat=chat, uploads_dir=uploads_dir),
         # Opened for each use: the table is created on first use, not at gateway start.

@@ -1173,6 +1173,11 @@ class GatewayDefaultValues:
         "Each person gets one Inbox notice when the data the team stores for them (chats, completed tasks, their files and folder) passes each multiple of this many gigabytes (1 GB = 1,000,000,000 bytes): 5, 10, 15 and so on. 0 turns these notices off.",
         onboarding_overridable=False,
     )
+    storage_warnings_team_step_gb: DefaultValue[int] = default_value(
+        5,
+        "Administrators get one silent Inbox notice when team-owned stored data (team knowledge pages and revisions, the memory graph, workspaces/team, and workspaces/agents) passes each multiple of this many gigabytes (1 GB = 1,000,000,000 bytes): 5, 10, 15 and so on. 0 turns these notices off.",
+        onboarding_overridable=False,
+    )
     storage_warnings_nearing_limit_percent: DefaultValue[int] = default_value(
         80,
         "The Status page warns, and administrators get an Inbox notice, when a disk the instance uses or the message server's storage is this full (percent of its limit).",
