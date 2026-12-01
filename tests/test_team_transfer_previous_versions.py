@@ -55,7 +55,7 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         allowed = {fixtures[name]["schema_version"]}
         if name == "schedules":
             allowed.update({4, 5, 6, 7})
-        # Settings versions 6 to 19 have real export/import cases in
+        # Settings versions 6 to 20 have real export/import cases in
         # test_team_transfer_settings, including keep-forever output retention, the
         # retired presence setting (8 and main's 9), version 8 keeping the skill
         # semantic review off, for 9 both main's semantic-review choice and this

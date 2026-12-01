@@ -512,7 +512,7 @@ class ScheduleWorkerRepository:
             ).fetchone()
             legacy = conn.execute(
                 f"SELECT payload_json FROM schedule_occurrences "
-                f"WHERE team_id={p} AND schedule_id={p} AND admitted_at IS NULL",
+                f"WHERE team_id={p} AND schedule_id={p} AND admitted_at IS NULL AND state IS NULL",
                 (team_id, schedule_id),
             ).fetchall()
         records = [
@@ -868,8 +868,9 @@ class ScheduleWorkerRepository:
         with self._connect() as conn:
             rows = conn.execute(
                 f"SELECT payload_json FROM schedule_occurrences "
-                f"WHERE team_id={p} AND schedule_id={p}",
-                (team_id, schedule_id),
+                f"WHERE team_id={p} AND schedule_id={p} "
+                f"AND (state IS NULL OR state != {p})",
+                (team_id, schedule_id, _UNREADABLE_OCCURRENCE_STATE),
             ).fetchall()
         return tuple(ScheduleOccurrenceV1.model_validate_json(row[0]) for row in rows)
 
@@ -895,7 +896,7 @@ class ScheduleWorkerRepository:
                     return True
             legacy = conn.execute(
                 f"SELECT payload_json FROM schedule_occurrences "
-                f"WHERE team_id={p} AND schedule_id={p} AND due_at IS NULL",
+                f"WHERE team_id={p} AND schedule_id={p} AND due_at IS NULL AND state IS NULL",
                 (team_id, schedule_id),
             )
             while (row := legacy.fetchone()) is not None:
@@ -1005,10 +1006,11 @@ class ScheduleWorkerRepository:
                         "event=schedule_occurrence_backfill_unreadable occurrence_id=%s",
                         occurrence_id,
                     )
+                    now_iso = canonical_utc_iso(database_now(conn))
                     cursor = conn.execute(
-                        f"UPDATE schedule_occurrences SET state={p} "
+                        f"UPDATE schedule_occurrences SET state={p},finished_at={p} "
                         f"WHERE occurrence_id={p} AND state IS NULL",
-                        (_UNREADABLE_OCCURRENCE_STATE, occurrence_id),
+                        (_UNREADABLE_OCCURRENCE_STATE, now_iso, occurrence_id),
                     )
                     updated += int(cursor.rowcount == 1)
                     continue
@@ -1082,7 +1084,6 @@ class ScheduleWorkerRepository:
         deleted, delete_has_more = self._delete_old_finished_occurrences(
             team_id,
             before_iso=before_iso,
-            attempts_before_iso=before_utc.isoformat(),
             batch_size=batch_size,
             max_batches=max_batches,
         )
@@ -1255,7 +1256,6 @@ class ScheduleWorkerRepository:
         team_id: str,
         *,
         before_iso: str,
-        attempts_before_iso: str,
         batch_size: int,
         max_batches: int,
     ) -> tuple[int, bool]:
@@ -1265,7 +1265,6 @@ class ScheduleWorkerRepository:
             fetched, deleted, cursor_pos = self._delete_finished_batch(
                 team_id,
                 before_iso=before_iso,
-                attempts_before_iso=attempts_before_iso,
                 batch_size=batch_size,
                 cursor_pos=cursor_pos,
             )
@@ -1288,7 +1287,6 @@ class ScheduleWorkerRepository:
         team_id: str,
         *,
         before_iso: str,
-        attempts_before_iso: str,
         batch_size: int,
         cursor_pos: tuple[str, str] | None,
     ) -> tuple[int, int, tuple[str, str] | None]:
@@ -1326,9 +1324,8 @@ class ScheduleWorkerRepository:
                 placeholders = ",".join([p] * len(chunk))
                 conn.execute(
                     f"DELETE FROM schedule_worker_attempts "
-                    f"WHERE team_id={p} AND next_attempt_at < {p} "
-                    f"AND occurrence_id IN ({placeholders})",
-                    (team_id, attempts_before_iso, *chunk),
+                    f"WHERE team_id={p} AND occurrence_id IN ({placeholders})",
+                    (team_id, *chunk),
                 )
                 cursor = conn.execute(
                     f"DELETE FROM schedule_occurrences "

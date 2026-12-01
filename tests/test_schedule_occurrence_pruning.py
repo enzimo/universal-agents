@@ -352,8 +352,16 @@ def test_legacy_pre_upgrade_rows_are_readable_backfilled_and_pruned(
         launch_id="launch_3",
     ) == 0
 
-    # Remaining legacy rows (including malformed due_at + corrupt JSON) backfill in bounded batches.
+    # Before backfill, corrupt legacy rows still warn cleanly in has_unfinished_runs.
     caplog.set_level(logging.WARNING)
+    with repo._connect() as conn:
+        assert has_unfinished_runs(
+            conn, SQLITE, "sched_corrupt", now=BASE_NOW, logger=logging.getLogger("test")
+        ) is False
+    assert "event=schedule_receipt_unreadable schedule_id=sched_corrupt occurrence_id=occ_corrupt" in caplog.text
+
+    # Remaining legacy rows (including malformed due_at + corrupt JSON) backfill in bounded batches.
+    caplog.clear()
     updated_1, has_more_1 = repo.backfill_occurrences(batch_size=2, max_batches=1)
     assert (updated_1, has_more_1) == (2, True)
     updated_2, has_more_2 = repo.backfill_occurrences(batch_size=10, max_batches=5)
@@ -361,7 +369,7 @@ def test_legacy_pre_upgrade_rows_are_readable_backfilled_and_pruned(
     assert "event=schedule_occurrence_backfill_unreadable occurrence_id=occ_corrupt" in caplog.text
     assert "event=schedule_occurrence_backfill_unreadable occurrence_id=occ_bad_due" in caplog.text
 
-    # Verify canonical UTC indexed columns on backfilled row, and corrupt row still warns in has_unfinished_runs.
+    # Verify canonical UTC indexed columns on backfilled row, and unreadable rows get finished_at set (F2).
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
             "SELECT state, due_at, admitted_at, finished_at FROM schedule_occurrences WHERE occurrence_id=?",
@@ -374,17 +382,23 @@ def test_legacy_pre_upgrade_rows_are_readable_backfilled_and_pruned(
             canonical_utc_iso(BASE_NOW - timedelta(days=25) + timedelta(minutes=2)),
         )
         for bad_id in ("occ_corrupt", "occ_bad_due"):
-            assert conn.execute(
+            bad_state, bad_finished_at = conn.execute(
                 "SELECT state, finished_at FROM schedule_occurrences WHERE occurrence_id=?",
                 (bad_id,),
-            ).fetchone() == ("unreadable", None)
+            ).fetchone()
+            assert bad_state == "unreadable"
+            assert bad_finished_at is not None
 
-    caplog.clear()
-    with repo._connect() as conn:
-        assert has_unfinished_runs(
-            conn, SQLITE, "sched_corrupt", now=BASE_NOW, logger=logging.getLogger("test")
-        ) is False
-    assert "event=schedule_receipt_unreadable schedule_id=sched_corrupt occurrence_id=occ_corrupt" in caplog.text
+    # After backfill, unreadable rows exit unfinished partial indexes and do not break any reader (F2).
+    for bad_sched in ("sched_corrupt", "sched_bad_due"):
+        assert repo.latest_occurrence(bad_sched, TEAM) is None
+        assert repo.ran_again_since(bad_sched, TEAM, (BASE_NOW - timedelta(days=30)).isoformat()) is False
+        assert repo.occurrences_for_schedule(bad_sched, TEAM) == ()
+        assert repo.unfinished_occurrences(bad_sched, TEAM) == ()
+        with repo._connect() as conn:
+            assert has_unfinished_runs(
+                conn, SQLITE, bad_sched, now=BASE_NOW, logger=logging.getLogger("test")
+            ) is False
 
     # Once backfilled, old finished legacy rows are pruned cleanly by prune().
     result = repo.prune(TEAM, before=BASE_NOW - timedelta(days=14), now=BASE_NOW)
@@ -392,6 +406,18 @@ def test_legacy_pre_upgrade_rows_are_readable_backfilled_and_pruned(
     assert repo.get_occurrence(old_finished_1.occurrence_id, TEAM) is None
     assert repo.get_occurrence(old_finished_2.occurrence_id, TEAM) is None
     assert repo.get_occurrence(active_run.occurrence_id, TEAM) is not None
+
+    # Unreadable rows also age out cleanly once retention_days passes after they were closed (F2).
+    future_now = datetime.now(timezone.utc) + timedelta(days=30)
+    future_before = datetime.now(timezone.utc) + timedelta(days=15)
+    aged_result = repo.prune(TEAM, before=future_before, now=future_now)
+    assert aged_result.deleted >= 2
+    with sqlite3.connect(db_path) as conn:
+        for bad_id in ("occ_corrupt", "occ_bad_due"):
+            assert conn.execute(
+                "SELECT 1 FROM schedule_occurrences WHERE occurrence_id=?",
+                (bad_id,),
+            ).fetchone() is None
 
 
 def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
@@ -458,7 +484,9 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
         outcome="completed",
     )
 
-    # Schedule B receipts: very old finished (deleted), newest finished >14d (kept for streak reset), newest superseded >14d (kept for latest_occurrence).
+    # Schedule B receipts: very old finished (deleted), earlier superseded run closed within 14d
+    # (survives pruning so interruption_streak would count it if b_newest_finished were lost),
+    # newest finished >14d (kept for streak reset), newest superseded >14d (kept for latest_occurrence).
     b_old = _occurrence(
         schedule_id="sched_quiet",
         due=BASE_NOW - timedelta(days=25),
@@ -466,6 +494,14 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
         admitted_at=BASE_NOW - timedelta(days=25),
         finished_at=BASE_NOW - timedelta(days=25) + timedelta(minutes=1),
         outcome="completed",
+    )
+    b_earlier_interrupted = _occurrence(
+        schedule_id="sched_quiet",
+        due=BASE_NOW - timedelta(days=21),
+        state="superseded",
+        admitted_at=BASE_NOW - timedelta(days=21),
+        finished_at=BASE_NOW - timedelta(days=5),
+        outcome="superseded",
     )
     b_newest_finished = _occurrence(
         schedule_id="sched_quiet",
@@ -578,6 +614,7 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
             a_replay,
             a_newest,
             b_old,
+            b_earlier_interrupted,
             b_newest_finished,
             b_newest_superseded,
             *c_old_finished,
@@ -705,7 +742,10 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
     assert repo.get_occurrence(d_old.occurrence_id, TEAM) is None
     assert repo.get_occurrence(e_old.occurrence_id, TEAM) is not None
 
-    # Verify interruption_streak still sees b_newest_finished as its reset anchor.
+    # Verify interruption_streak still sees b_newest_finished as its reset anchor (F3):
+    # handback_old belongs to b_earlier_interrupted (due T-21d < b_newest_finished due T-19d),
+    # which survived pruning because its finished_at is within 14d.
+    assert repo.get_occurrence(b_earlier_interrupted.occurrence_id, TEAM) is not None
     handback_repo = WorkerHandbackRepository(repo.settings)
     b_new_interrupted = _occurrence(
         schedule_id="sched_quiet",
@@ -722,10 +762,10 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
         worker_agent_id="worker_1",
         worker_named_agent_type="WebResearchAgent",
         handed_back=HandedBackTaskV1(
-            task_id=b_newest_finished.task_id,
+            task_id=b_earlier_interrupted.task_id,
             disposition=HANDBACK_INTERRUPTED,
             prior_state="in_progress",
-            task=Task(task_id=b_newest_finished.task_id, task_type=MessageMetaType.REQUEST, problem_statement="Run"),
+            task=Task(task_id=b_earlier_interrupted.task_id, task_type=MessageMetaType.REQUEST, problem_statement="Run"),
             header=MessageHeader(),
             meta=MessageMeta(),
             schedule_id="sched_quiet",
@@ -733,8 +773,8 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
         evidence=WorkerLeaseLossEvidenceV1(
             cause=WIND_DOWN_LEASE_LOST,
             launch_id="l1",
-            lease_expires_at_utc=BASE_NOW - timedelta(days=19),
-            lease_lost_at_utc=BASE_NOW - timedelta(days=19),
+            lease_expires_at_utc=BASE_NOW - timedelta(days=21),
+            lease_lost_at_utc=BASE_NOW - timedelta(days=21),
             reason="lease_lost",
         ),
     )
@@ -758,6 +798,21 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
         limit=3,
     )
     assert streak.count == 1  # b_newest_finished reset the streak; only b_new_interrupted counts
+
+    # Prove non-vacuity: if b_newest_finished were removed, b_earlier_interrupted would be counted.
+    with repo._connect() as conn:
+        conn.execute(
+            "DELETE FROM schedule_occurrences WHERE occurrence_id=?",
+            (b_newest_finished.occurrence_id,),
+        )
+        conn.commit()
+    streak_without_anchor = interruption_streak(
+        SimpleNamespace(team_id=TEAM, _schedule_store=store),
+        handback_repo,
+        handback_new,
+        limit=3,
+    )
+    assert streak_without_anchor.count == 2
 
     # R1(c): unfinished receipts younger than 7 days (and overdue freshly admitted) survive.
     for kept in (c_recent_finished, c_unfinished_young, c_overdue_freshly_admitted):
@@ -839,6 +894,53 @@ def test_prune_keyset_cursor_advances_past_all_protected_batch(tmp_path) -> None
     for idx in range(3):
         assert len(repo.occurrences_for_schedule(f"sched_live_{idx}", TEAM)) == 1
     assert repo.occurrences_for_schedule("sched_gone", TEAM) == ()
+
+
+def test_live_schedule_prune_deletes_attempt_when_next_attempt_at_is_after_cutoff(
+    tmp_path,
+) -> None:
+    """F1: deleting a finished live-schedule receipt also removes its attempt even if finished_at < before <= next_attempt_at."""
+    store = ScheduleStore(storage_settings=_settings(tmp_path, "attempt_window.db"))
+    repo = store.worker_records
+    store.add(_schedule("sched_fast", next_fire_at=(BASE_NOW + timedelta(hours=1)).isoformat()))
+
+    cutoff = BASE_NOW - timedelta(days=14)
+    # Fast run: finished 5s before cutoff, while its launch retry backoff next_attempt_at was 25s after cutoff.
+    fast_old = _occurrence(
+        schedule_id="sched_fast",
+        due=cutoff - timedelta(seconds=10),
+        state="finished",
+        admitted_at=cutoff - timedelta(seconds=10),
+        finished_at=cutoff - timedelta(seconds=5),
+        outcome="completed",
+    )
+    newest_kept = _occurrence(
+        schedule_id="sched_fast",
+        due=BASE_NOW - timedelta(hours=1),
+        state="finished",
+        admitted_at=BASE_NOW - timedelta(hours=1),
+        finished_at=BASE_NOW - timedelta(minutes=59),
+        outcome="completed",
+    )
+    with repo._connect() as conn:
+        _insert_indexed(conn, fast_old)
+        _insert_indexed(conn, newest_kept)
+        conn.commit()
+    repo.record_attempt(
+        occurrence_id=fast_old.occurrence_id,
+        schedule_id="sched_fast",
+        team_id=TEAM,
+        launch_id="launch_fast",
+        next_attempt_at=cutoff + timedelta(seconds=25),
+        reason=None,
+        increment=True,
+    )
+
+    result = repo.prune(TEAM, before=cutoff, now=BASE_NOW)
+    assert result.deleted == 1
+    assert repo.get_occurrence(fast_old.occurrence_id, TEAM) is None
+    assert repo.attempt(fast_old.occurrence_id, TEAM) is None
+    assert repo.get_occurrence(newest_kept.occurrence_id, TEAM) is not None
 
 
 def test_expire_scan_reconciles_desynced_indexed_columns(tmp_path, caplog) -> None:
