@@ -23,8 +23,9 @@ import re
 import secrets
 import sys
 import time
-from typing import Any, BinaryIO, Iterator
+from typing import Any, Iterator
 
+from access_control import safe_open
 from mcp_control.hosting import (
     HostedMCPLifecycle,
     HostedMCPStartError,
@@ -32,6 +33,7 @@ from mcp_control.hosting import (
     MCPHostedServerStore,
     resolve_mcp_hosting_paths,
 )
+from rotating_log import append_rotating_log, prepare_rotating_log
 
 
 LOGGER = logging.getLogger(__name__)
@@ -40,6 +42,15 @@ LOGGER = logging.getLogger(__name__)
 # error it prints when the port is taken.
 _LISTENING = re.compile(r"Uvicorn running on \S+:(\d+)")
 _PORT_TAKEN = "address already in use"
+
+# Hosted sidecar log rotation bounds (10 MiB active file + 3 backups, 0600).
+# Read at call time so tests can exercise rotation with smaller sizes.
+HOSTED_MCP_LOG_MAX_BYTES = 10 * 1024 * 1024
+HOSTED_MCP_LOG_BACKUP_COUNT = 3
+_LOG_READ_CHUNK_BYTES = 64 * 1024
+_STARTUP_BUFFER_MAX_BYTES = 128 * 1024
+_DRAIN_EOF_GRACE_SECONDS = 0.5
+_LOG_WRITE_WARN_INTERVAL_SECONDS = 60.0
 
 # How long a start waits for its sidecar to say it listens, and how long a
 # sidecar gets to exit after SIGTERM before SIGKILL: after a failed start, and
@@ -83,25 +94,119 @@ def _port_in_use_reason(server_name: str, address: str) -> str:
     )
 
 
+class _StartupOutputBuffer:
+    """Bounded newest-tail buffer capturing one sidecar's startup output for readiness checks."""
+
+    def __init__(self, limit: int = _STARTUP_BUFFER_MAX_BYTES) -> None:
+        self._limit = max(1, limit)
+        self._buffer = bytearray()
+        self._active = True
+
+    def append(self, chunk: bytes) -> None:
+        if not self._active or not chunk:
+            return
+        if len(chunk) >= self._limit:
+            self._buffer[:] = chunk[-self._limit :]
+            return
+        self._buffer.extend(chunk)
+        overflow = len(self._buffer) - self._limit
+        if overflow > 0:
+            del self._buffer[:overflow]
+
+    def text(self) -> str:
+        return self._buffer.decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        self._active = False
+        self._buffer.clear()
+
+
+def _safe_log_target(log_path: Path) -> tuple[Path, tuple[str, ...]]:
+    parent = log_path.parent
+    if parent != parent.parent:
+        return parent.parent.resolve(), (parent.name, log_path.name)
+    return parent.resolve(), (log_path.name,)
+
+
 def _sidecar_output(log_path: Path, offset: int) -> str:
-    """What the sidecar of this start wrote: its log is appended to on every start."""
+    """What the sidecar of this start wrote, read without following symlinks."""
 
-    with log_path.open("rb") as log:
-        log.seek(offset)
-        return log.read().decode("utf-8", errors="replace")
+    root, parts = _safe_log_target(log_path)
+    with safe_open.opened_file(root, parts) as (descriptor, _info):
+        with os.fdopen(os.dup(descriptor), "rb") as log:
+            log.seek(offset)
+            return log.read().decode("utf-8", errors="replace")
 
 
-def _open_log(log_path: Path) -> tuple[BinaryIO, int]:
-    """The sidecar's log, opened to append and readable only by the broker, and where this start's output begins."""
+async def _drain_sidecar_output(
+    hosted_server_id: str,
+    stream: asyncio.StreamReader | None,
+    *,
+    log_root: Path,
+    log_parts: tuple[str, ...],
+    startup_buffer: _StartupOutputBuffer,
+) -> None:
+    """Stream one sidecar's stdout/stderr into its rotating log without blocking the event loop.
 
-    offset = log_path.stat().st_size if log_path.exists() else 0
-    log = log_path.open("ab", buffering=0)
-    try:
-        log_path.chmod(0o600)
-    except BaseException:
-        log.close()
-        raise
-    return log, offset
+    On a disk or symlink error, logs a throttled broker warning and keeps draining the pipe so
+    the sidecar never deadlocks on a full pipe buffer.
+    """
+
+    if stream is None:
+        return
+    last_warned: float | None = None
+    while True:
+        chunk = await stream.read(_LOG_READ_CHUNK_BYTES)
+        if not chunk:
+            return
+        startup_buffer.append(chunk)
+        try:
+            await asyncio.to_thread(
+                append_rotating_log,
+                log_root,
+                log_parts,
+                chunk,
+                max_bytes=HOSTED_MCP_LOG_MAX_BYTES,
+                backup_count=HOSTED_MCP_LOG_BACKUP_COUNT,
+                mode=0o600,
+            )
+        except OSError as error:
+            now = time.monotonic()
+            if last_warned is None or now - last_warned >= _LOG_WRITE_WARN_INTERVAL_SECONDS:
+                last_warned = now
+                LOGGER.warning(
+                    "Could not write hosted MCP sidecar output to its rotating log; draining output to avoid blocking. "
+                    "event=mcp_host_sidecar_log_write_failed hosted_server_id=%s error=%s",
+                    hosted_server_id,
+                    error,
+                )
+
+
+async def _await_drainer_eof(drainer: asyncio.Task[None] | None) -> None:
+    """Wait briefly for an exited sidecar's drainer to flush remaining buffered output."""
+
+    if drainer is not None and not drainer.done():
+        with suppress(TimeoutError, asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(drainer), timeout=_DRAIN_EOF_GRACE_SECONDS)
+
+
+async def _finish_drainer(drainer: asyncio.Task[None] | None) -> None:
+    """Wait briefly for a sidecar's log drainer to reach EOF, then cancel it cleanly."""
+
+    if drainer is None:
+        return
+    if not drainer.done():
+        try:
+            await asyncio.wait_for(asyncio.shield(drainer), timeout=_DRAIN_EOF_GRACE_SECONDS)
+        except TimeoutError:
+            drainer.cancel()
+        except asyncio.CancelledError:
+            drainer.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await drainer
+            raise
+    with suppress(asyncio.CancelledError, Exception):
+        await drainer
 
 
 @contextmanager
@@ -148,6 +253,8 @@ class MCPHostedProcessSupervisor:
         self.paths = resolve_mcp_hosting_paths(config)
         self.store = MCPHostedServerStore(self.paths)
         self._processes: dict[str, asyncio.subprocess.Process] = {}
+        # Async stdout/stderr pipe drainers writing each sidecar's rotating log.
+        self._log_tasks: dict[str, asyncio.Task[None]] = {}
         # Sidecars being stopped (``_stop_sidecar``), until they have exited.
         self._stopping: dict[str, asyncio.Task[None]] = {}
         # The last failed start of each server (``_repeat_recent_failure``).
@@ -162,6 +269,20 @@ class MCPHostedProcessSupervisor:
 
     def _log_path(self, hosted_server_id: str) -> Path:
         return self.paths.logs / f"{hosted_server_id}.log"
+
+    def _log_target(self, hosted_server_id: str) -> tuple[Path, tuple[str, ...]]:
+        # Open ``logs`` below ``state`` with O_NOFOLLOW so a symlinked logs folder is refused.
+        return self.paths.state, (self.paths.logs.name, f"{hosted_server_id}.log")
+
+    def _pop_log_task(
+        self, hosted_server_id: str, expected: asyncio.Task[None] | None = None
+    ) -> asyncio.Task[None] | None:
+        current = self._log_tasks.get(hosted_server_id)
+        if expected is not None:
+            if current is expected:
+                del self._log_tasks[hosted_server_id]
+            return expected
+        return self._log_tasks.pop(hosted_server_id, None)
 
     def _ensure_token(self, hosted_server_id: str) -> Path:
         path = self._token_path(hosted_server_id)
@@ -183,6 +304,8 @@ class MCPHostedProcessSupervisor:
         *,
         log_path: Path,
         offset: int,
+        startup_buffer: _StartupOutputBuffer | None = None,
+        drainer: asyncio.Task[None] | None = None,
     ) -> None:
         """Return once the sidecar this start launched says it listens on its port, while it still runs.
 
@@ -200,7 +323,9 @@ class MCPHostedProcessSupervisor:
         deadline = asyncio.get_running_loop().time() + timeout_seconds
         while True:
             returncode = process.returncode
-            output = _sidecar_output(log_path, offset)
+            if returncode is not None:
+                await _await_drainer_eof(drainer)
+            output = startup_buffer.text() if startup_buffer is not None else _sidecar_output(log_path, offset)
             if returncode is not None:
                 if _PORT_TAKEN in output:
                     raise HostedMCPPortInUse(_port_in_use_reason(definition.server_name, address))
@@ -285,19 +410,32 @@ class MCPHostedProcessSupervisor:
         raise HostedMCPStartError(failed.reason)
 
     async def _stop_sidecar(
-        self, hosted_server_id: str, process: asyncio.subprocess.Process, *, grace_seconds: float
+        self,
+        hosted_server_id: str,
+        process: asyncio.subprocess.Process,
+        *,
+        grace_seconds: float,
+        drainer: asyncio.Task[None] | None = None,
     ) -> None:
-        """Stop and reap a sidecar, even if whoever asked is cancelled meanwhile.
+        """Stop and reap a sidecar and its log drainer, even if whoever asked is cancelled meanwhile.
 
         The stop runs as its own task, awaited through ``asyncio.shield`` (as
         asyncio does for a spawn it abandons): a second cancellation, such as
         a shutdown cancelling its handlers again, ends this wait but not the
         stop. Until the task ends, the next start or stop of the server waits
         for it (``_finish_stopping``), so nothing launches onto a port the old
-        sidecar still holds.
+        sidecar still holds or writes concurrently to the rotating log.
         """
 
-        task = asyncio.get_running_loop().create_task(_stop_process(process, grace_seconds=grace_seconds))
+        tracked_drainer = self._pop_log_task(hosted_server_id, drainer)
+
+        async def _stop_and_drain() -> None:
+            try:
+                await _stop_process(process, grace_seconds=grace_seconds)
+            finally:
+                await _finish_drainer(tracked_drainer)
+
+        task = asyncio.get_running_loop().create_task(_stop_and_drain())
         self._stopping[hosted_server_id] = task
         task.add_done_callback(partial(self._stopped, hosted_server_id))
         await asyncio.shield(task)
@@ -318,20 +456,32 @@ class MCPHostedProcessSupervisor:
 
         An OS error in any step becomes a ``HostedMCPStartError`` that names
         the step (``_start_step``). Whatever ends the start early also stops
-        and reaps the sidecar it launched before it is raised again. The
-        broker keeps no handle on the log: the sidecar writes to its own copy
-        of the descriptor.
+        and reaps the sidecar it launched before it is raised again. Sidecar
+        output flows over a pipe into a broker-owned drainer that writes
+        bounded, symlink-safe rotating logs and closes the file handle after
+        every chunk.
         """
 
         hosted_server_id = definition.hosted_server_id
         log_path = self._log_path(hosted_server_id)
+        log_root, log_parts = self._log_target(hosted_server_id)
         process: asyncio.subprocess.Process | None = None
+        drainer: asyncio.Task[None] | None = None
+        startup_buffer = _StartupOutputBuffer()
         try:
             with _start_step(definition, "preparing its access token"):
                 token_path = self._ensure_token(hosted_server_id)
             with _start_step(definition, "opening its log"):
-                log, offset = _open_log(log_path)
-            with log, _start_step(definition, "starting its process"):
+                self.paths.state.mkdir(parents=True, mode=0o700, exist_ok=True)
+                offset = await asyncio.to_thread(
+                    prepare_rotating_log,
+                    log_root,
+                    log_parts,
+                    max_bytes=HOSTED_MCP_LOG_MAX_BYTES,
+                    backup_count=HOSTED_MCP_LOG_BACKUP_COUNT,
+                    mode=0o600,
+                )
+            with _start_step(definition, "starting its process"):
                 process = await asyncio.create_subprocess_exec(
                     sys.executable,
                     "-m",
@@ -341,13 +491,32 @@ class MCPHostedProcessSupervisor:
                     "--token-file",
                     str(token_path),
                     stdin=asyncio.subprocess.DEVNULL,
-                    stdout=log,
+                    stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
                     start_new_session=True,
                 )
+            drainer = asyncio.get_running_loop().create_task(
+                _drain_sidecar_output(
+                    hosted_server_id,
+                    process.stdout,
+                    log_root=log_root,
+                    log_parts=log_parts,
+                    startup_buffer=startup_buffer,
+                )
+            )
+            self._log_tasks[hosted_server_id] = drainer
             with _start_step(definition, "reading its log"):
-                await self._wait_ready(definition, process, log_path=log_path, offset=offset)
+                await self._wait_ready(
+                    definition,
+                    process,
+                    log_path=log_path,
+                    offset=offset,
+                    startup_buffer=startup_buffer,
+                    drainer=drainer,
+                )
+            startup_buffer.close()
         except (Exception, asyncio.CancelledError) as error:
+            startup_buffer.close()
             if process is not None:
                 if isinstance(error, asyncio.CancelledError):
                     LOGGER.warning(
@@ -356,7 +525,14 @@ class MCPHostedProcessSupervisor:
                         hosted_server_id,
                         process.pid,
                     )
-                await self._stop_sidecar(hosted_server_id, process, grace_seconds=FAILED_START_STOP_SECONDS)
+                await self._stop_sidecar(
+                    hosted_server_id,
+                    process,
+                    grace_seconds=FAILED_START_STOP_SECONDS,
+                    drainer=drainer,
+                )
+            elif drainer is not None:
+                await _finish_drainer(self._pop_log_task(hosted_server_id, drainer))
             raise
         return process
 
@@ -378,9 +554,10 @@ class MCPHostedProcessSupervisor:
                 }
             # A sidecar that exited after it started is not this broker's to stop
             # any more; a later stop() (also at shutdown) must not clear the note
-            # of a start that failed after it.
+            # of a start that failed after it. Still finish any tracked log drainer.
             self._processes.pop(hosted_server_id, None)
             await self._finish_stopping(hosted_server_id)
+            await _finish_drainer(self._pop_log_task(hosted_server_id))
             self._repeat_recent_failure(definition)
             try:
                 process = await self._launch(definition)
@@ -414,6 +591,7 @@ class MCPHostedProcessSupervisor:
             self._forget_start_failure(hosted_server_id)
             process = self._processes.pop(hosted_server_id, None)
             if process is None or process.returncode is not None:
+                await _finish_drainer(self._pop_log_task(hosted_server_id))
                 return {
                     "status": "stopped",
                     "hosted_server_id": hosted_server_id,
@@ -466,3 +644,5 @@ class MCPHostedProcessSupervisor:
             await self.stop(hosted_server_id)
         if self._stopping:
             await asyncio.wait(list(self._stopping.values()))
+        for hosted_server_id in list(self._log_tasks):
+            await _finish_drainer(self._pop_log_task(hosted_server_id))
