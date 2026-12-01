@@ -71,6 +71,7 @@ from storage.person_storage_usage_repository import (
 from storage.postgres_connection import connect_postgres
 from storage.read_only import read_only_repositories
 from storage.sql_dialect import POSTGRES, SQLITE
+from storage.sqlite_connection import connect_sqlite
 
 logger = logging.getLogger(__name__)
 
@@ -229,10 +230,8 @@ def _memory_graph_text_bytes(storage_settings: StorageSettings) -> int:
         db_file = Path(storage_settings.sqlite_path).expanduser()
         if not db_file.is_file():
             return 0
-        uri = f"{db_file.resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=_READ_ONLY_SQLITE_TIMEOUT_SECONDS)
-        conn.execute("PRAGMA query_only = ON")
-        conn.execute(f"PRAGMA busy_timeout = {int(_READ_ONLY_SQLITE_TIMEOUT_SECONDS * 1000)}")
+        with read_only_repositories():
+            conn = connect_sqlite(str(db_file), busy_timeout_ms=int(_READ_ONLY_SQLITE_TIMEOUT_SECONDS * 1000))
     total = 0
     try:
         for table, columns in _MEMORY_GRAPH_TEXT_COLUMNS:

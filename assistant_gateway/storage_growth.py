@@ -54,6 +54,7 @@ from storage.config import StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
 from storage.postgres_connection import connect_postgres
 from storage.read_only import read_only_repositories
+from storage.sqlite_connection import connect_sqlite
 
 logger = logging.getLogger(__name__)
 
@@ -183,13 +184,10 @@ class _TtlCache(Generic[_T]):
 
 
 def _open_sqlite_readonly(path: Path) -> sqlite3.Connection:
-    """Open an existing SQLite database strictly read-only with bounded busy timeout (C01)."""
+    """Open an existing SQLite database strictly read-only via the shared helper with bounded timeout (C01)."""
 
-    uri = f"{path.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=_READ_ONLY_SQLITE_TIMEOUT_SECONDS)
-    conn.execute("PRAGMA query_only = ON")
-    conn.execute(f"PRAGMA busy_timeout = {int(_READ_ONLY_SQLITE_TIMEOUT_SECONDS * 1000)}")
-    return conn
+    with read_only_repositories():
+        return connect_sqlite(str(path), busy_timeout_ms=int(_READ_ONLY_SQLITE_TIMEOUT_SECONDS * 1000))
 
 
 def _quote_sqlite_ident(name: str) -> str:
