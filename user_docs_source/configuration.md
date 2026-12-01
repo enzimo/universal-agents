@@ -484,12 +484,12 @@ inspection can report the latest run. The scheduled-worker controller prunes
 finished receipts (for both live and deleted schedules) and ended worker launch
 records once per hour, deleting records older than
 `agent.schedule_workers.retention_days` days in small batches (14 days by
-default, range 1 to 365):
+default, range 0 to 3650; 0 keeps receipts forever):
 
 ```yaml
 agent:
   schedule_workers:
-    retention_days: 14
+    retention_days: 14   # 0 keeps schedule receipts forever
 ```
 
 Pruning always keeps:
@@ -501,6 +501,89 @@ Pruning always keeps:
   protection still holds even if a schedule was paused for more than 14 days),
 - each live schedule's newest finished receipt (used for inspection and
   interruption-streak reset).
+
+### Database record retention and SQLite compaction
+
+To prevent databases and execution artifact folders from growing without bound
+on long-running instances, Universal Agents prunes expired operational and audit
+records in small, time-budgeted batches across the manager, gateway, activity
+collector, and remote adapter client ledger. Administrators can view and change
+the five configurable retention groups in **Settings → Team → File Retention**
+or in `instance_config.yaml` (all take effect after the next restart; `0` keeps
+a group's records forever):
+
+```yaml
+retention:
+  quiet_scheduled_runs_days: 14   # Silent scheduled runs that notified nobody (0 keeps forever)
+  audit_history_days: 90          # Access refusals, decided requests, AAR reviews, identity events
+  activity_events_days: 45        # Curated activity collector dashboard events
+  execution_records_days: 60      # Terminal execution run attempts + unreferenced execution artifacts
+```
+
+#### 3-day dry run on first activation
+
+When database record retention first becomes active on an installation (or when
+a group is turned back on after being set to `0`), it runs in count-only dry-run
+mode for **3 days**. Nothing is deleted during those 3 days. Administrators
+receive one silent Inbox notice (never a chat message) listing the counted rows
+and the date when pruning will begin, and the **Status** page shows a note with
+the latest counts until real pruning starts. If any monitored process (manager,
+gateway, or enabled activity collector) goes more than 2 days without a
+successful retention pass, the **Status** page displays a warning.
+
+#### What is pruned and what is always kept
+
+- **Always kept:** Human chat transcripts (`gateway_transcript_messages`),
+  human conversations and completed human tasks, scheduled runs that notified
+  someone or are still pending/running, unread Inbox notices, all lasting access
+  grants, active unexpired web tokens, and all knowledge pages and revision
+  history (`knowledge_pages` and `knowledge_revisions`).
+- **Quiet scheduled runs (14 days):** Finished scheduled runs whose delivery was
+  suppressed or not applicable (did not notify anyone), together with their
+  paired archive/tag/delta/snapshot rows and emptied timer-only threads.
+- **Audit and access history (90 days):** Allowed access decisions are logged to
+  structured logs (`event=access_decision`) rather than stored in the database;
+  historical allowed rows, older access refusals and grant events, decided
+  access requests and plans, reviewed after-action reports, and gateway identity
+  events prune after 90 days.
+- **Activity events (45 days):** Activity collector events store one canonical
+  column + `details_json` representation (no duplicate JSON blob) and prune
+  every 6 hours after 45 days.
+- **Execution records and artifacts (60 days):** Terminal, unleased execution
+  run attempts prune after 60 days. Unreferenced files under
+  `state/execution_artifacts/` older than 24 hours are swept only after
+  verifying every remaining execution table (failing closed with zero deletions
+  if any table is unreadable).
+- **Internal bookkeeping:** Fixed-window operational tables prune automatically
+  (closed delegated tasks after 7 days, finished handbacks and cancellation
+  markers after 30 days, ended task-bound grants after 90 days, read-by-all
+  notices and finished access workflows/tool setup runs after 180 days,
+  knowledge edit logs after 90 days, decided knowledge contributions and
+  resolved notes after 180 days, completed memory review jobs after 90 days,
+  excess legacy context epochs beyond the newest 20, gateway delivered/closed
+  bookkeeping after 30–90 days, and completed acknowledged adapter client ledger
+  entries after 7 days). Because decided knowledge contributions older than 180
+  days are pruned, later team-transfer exports only carry recent and pending
+  contributions while continuing to export all published knowledge pages and
+  their full revision history.
+
+#### SQLite incremental auto-vacuum and manual compaction
+
+Newly created SQLite databases enable `auto_vacuum=INCREMENTAL` automatically.
+For existing databases upgraded from older releases (`auto_vacuum=NONE`), the
+headless launcher checks free disk space at startup before worker processes
+open the database: when free disk space is at least `2 × (db + wal) + 50 MiB`,
+it runs a one-time `PRAGMA auto_vacuum=INCREMENTAL; VACUUM;` migration and
+truncates the WAL. If disk headroom is too tight, startup logs a warning and
+continues normally without failing. After retention passes delete rows, SQLite
+reclaims up to 500 freelist pages incrementally (`PRAGMA incremental_vacuum`).
+
+If startup skipped migration due to tight disk space, you can reclaim space
+manually while the instance is stopped:
+
+```bash
+python assistant_cli.py storage compact --config <path/to/instance_config.yaml>
+```
 
 ### Storage notices
 
@@ -755,6 +838,11 @@ It owns durable non-secret settings such as:
   [Saved tool output retention](#saved-tool-output-retention)).
 - How long chat uploads are kept (`attachments.retention_days` of the internal
   website; see [Upload retention](#upload-retention)).
+- Database record retention periods (`retention.quiet_scheduled_runs_days`,
+  `retention.audit_history_days`, `retention.activity_events_days`,
+  `retention.execution_records_days`, and
+  `agent.schedule_workers.retention_days`; see
+  [Database record retention and SQLite compaction](#database-record-retention-and-sqlite-compaction)).
 - LLM and embedding defaults.
 - Activity collector bind/base URL settings.
 - Voice settings.

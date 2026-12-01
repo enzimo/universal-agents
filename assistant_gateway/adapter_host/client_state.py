@@ -780,16 +780,17 @@ class AdapterHostClientStateStore:
             "adapter_host_client_inbox": _prune_inbox,
             "adapter_host_client_deliveries": _prune_deliveries,
         }
-        with self._lock:
-            result = run_retention_pass(
-                owner=RetentionProcess.ADAPTER_CLIENT,
-                rules=rules_for_owner(RetentionProcess.ADAPTER_CLIENT),
-                handlers=handlers,
-                group_days={},
-                record_path=None,
-                sqlite_db_path=self._db_path,
-                now=now,
-            )
+        # Do not hold self._lock across the batched pass + vacuum (C17): SQLite WAL,
+        # busy_timeout, and per-batch conn.begin_write() let live writes interleave.
+        result = run_retention_pass(
+            owner=RetentionProcess.ADAPTER_CLIENT,
+            rules=rules_for_owner(RetentionProcess.ADAPTER_CLIENT),
+            handlers=handlers,
+            group_days={},
+            record_path=None,
+            sqlite_db_path=self._db_path,
+            now=now,
+        )
         by_id = {outcome.rule_id: outcome.rows for outcome in result.outcomes}
         return (
             int(by_id.get("adapter_host_client_inbox", 0)),

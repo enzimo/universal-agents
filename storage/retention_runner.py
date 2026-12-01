@@ -256,6 +256,23 @@ def table_exists(conn: Any, dialect: SqlDialect, table_name: str) -> bool:
     return row is not None
 
 
+def column_exists(conn: Any, dialect: SqlDialect, table_name: str, column_name: str) -> bool:
+    """Return True when ``column_name`` exists on ``table_name`` (SQLite or PostgreSQL)."""
+
+    if not table_name.replace("_", "").isalnum():
+        raise ValueError(f"Invalid SQL table identifier: {table_name!r}")
+    p = dialect.bind
+    if dialect == POSTGRES:
+        row = conn.execute(
+            f"SELECT 1 FROM information_schema.columns "
+            f"WHERE table_schema = current_schema() AND table_name = {p} AND column_name = {p} LIMIT 1",
+            (table_name, column_name),
+        ).fetchone()
+        return row is not None
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return any(str(row[1]) == column_name for row in rows)
+
+
 def run_batched_sql_delete(
     settings: StorageSettings,
     *,
@@ -957,6 +974,7 @@ __all__ = [
     "RetentionRuleContext",
     "RetentionRuleHandler",
     "RetentionRuleOutcome",
+    "column_exists",
     "connect_for_retention",
     "ensure_row_retention_run_record",
     "grace_notice",

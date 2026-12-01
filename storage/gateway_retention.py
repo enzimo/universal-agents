@@ -22,6 +22,7 @@ from storage.retention_runner import (
     RetentionRuleContext,
     RetentionRuleHandler,
     RetentionRuleOutcome,
+    column_exists,
     connect_for_retention,
     run_batched_sql_delete,
     storage_dialect,
@@ -118,16 +119,22 @@ def _prune_gateway_held_guidance(
                 dry_run=ctx.dry_run,
             )
         has_requests = table_exists(conn, dialect, "gateway_requests")
+        has_run_state = has_requests and column_exists(conn, dialect, "gateway_requests", "run_state")
 
     if has_requests:
         legacy_in = ", ".join([p] * len(LEGACY_ACTIVE_REQUEST_STATUSES))
+        if has_run_state:
+            active_predicate = f"(r.run_state = {p} OR r.status IN ({legacy_in}))"
+            params: tuple[object, ...] = (ctx.cutoff_iso, RUN_STATE_RUNNING, *LEGACY_ACTIVE_REQUEST_STATUSES)
+        else:
+            active_predicate = f"r.status IN ({legacy_in})"
+            params = (ctx.cutoff_iso, *LEGACY_ACTIVE_REQUEST_STATUSES)
         where_sql = (
             f"created_at < {p} AND NOT EXISTS ("
             f"SELECT 1 FROM gateway_requests r "
             f"WHERE r.correlation_id = gateway_held_guidance.target_correlation_id "
-            f"AND (r.run_state = {p} OR r.status IN ({legacy_in})))"
+            f"AND {active_predicate})"
         )
-        params: tuple[object, ...] = (ctx.cutoff_iso, RUN_STATE_RUNNING, *LEGACY_ACTIVE_REQUEST_STATUSES)
     else:
         where_sql = f"created_at < {p}"
         params = (ctx.cutoff_iso,)
@@ -144,16 +151,35 @@ def _prune_gateway_held_guidance(
 def _prune_gateway_tool_setups(
     settings: StorageSettings, ctx: RetentionRuleContext
 ) -> RetentionRuleOutcome:
-    p = storage_dialect(settings).bind
+    dialect = storage_dialect(settings)
+    p = dialect.bind
+    with connect_for_retention(settings) as conn:
+        if not table_exists(conn, dialect, "gateway_tool_setups"):
+            return RetentionRuleOutcome(
+                rule_id=ctx.rule.rule_id,
+                table=ctx.rule.table,
+                setting_group=ctx.rule.setting_group.value,
+                retention_days=ctx.retention_days,
+                dry_run=ctx.dry_run,
+            )
+        has_result_state = column_exists(conn, dialect, "gateway_tool_setups", "result_state")
+
+    if has_result_state:
+        where_sql = (
+            f"status != {p} AND COALESCE(result_state, '') != {p} "
+            f"AND COALESCE(finished_at, created_at) < {p}"
+        )
+        params: tuple[object, ...] = (TOOL_SETUP_STATUS_WAITING, TOOL_SETUP_RESULT_UNSENT, ctx.cutoff_iso)
+    else:
+        where_sql = f"status != {p} AND COALESCE(finished_at, created_at) < {p}"
+        params = (TOOL_SETUP_STATUS_WAITING, ctx.cutoff_iso)
+
     return run_batched_sql_delete(
         settings,
         ctx=ctx,
         pk_columns=("setup_request_id",),
-        where_sql=(
-            f"status != {p} AND COALESCE(result_state, '') != {p} "
-            f"AND COALESCE(finished_at, created_at) < {p}"
-        ),
-        params=(TOOL_SETUP_STATUS_WAITING, TOOL_SETUP_RESULT_UNSENT, ctx.cutoff_iso),
+        where_sql=where_sql,
+        params=params,
     )
 
 

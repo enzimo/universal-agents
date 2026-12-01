@@ -3226,7 +3226,12 @@ def main() -> int:
         return 2
     try:
         prepare_instance_databases(config)
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError) as exc:
+        LOGGER.error(
+            "Headless launch refused: an instance database could not be set up before the services start. "
+            "event=manager_database_prepare_failed error=%s",
+            exc,
+        )
         return 2
     manifest_paths = write_runtime_manifests(
         config,

@@ -43,6 +43,7 @@ from storage.retention_runner import (
     RetentionRuleContext,
     RetentionRuleHandler,
     RetentionRuleOutcome,
+    column_exists,
     connect_for_retention,
     run_batched_sql_delete,
     storage_dialect,
@@ -794,6 +795,9 @@ def _prune_worker_task_handbacks(
             return _empty_outcome(ctx)
         has_delegated = table_exists(conn, dialect, "delegated_tasks")
         has_occurrences = table_exists(conn, dialect, "schedule_occurrences")
+        has_occurrence_finished_at = has_occurrences and column_exists(
+            conn, dialect, "schedule_occurrences", "finished_at"
+        )
 
     terminal_in = _placeholders(dialect, len(TERMINAL_HANDBACK_STATUSES))
     redisp_guards: list[str] = [f"status = {p}"]
@@ -808,12 +812,13 @@ def _prune_worker_task_handbacks(
         )
         redisp_params.extend((DELEGATED_QUEUED, DELEGATED_RUNNING))
     if has_occurrences:
+        finished_filter = " AND o.finished_at IS NULL" if has_occurrence_finished_at else ""
         redisp_guards.append(
             "NOT EXISTS ("
             "SELECT 1 FROM schedule_occurrences o "
             "WHERE o.team_id = worker_task_handbacks.team_id "
-            "AND o.task_id = worker_task_handbacks.task_id "
-            "AND o.finished_at IS NULL)"
+            "AND o.task_id = worker_task_handbacks.task_id"
+            f"{finished_filter})"
         )
     redispatched_clause = "(" + " AND ".join(redisp_guards) + ")"
     params: tuple[Any, ...] = (ctx.cutoff_iso, *TERMINAL_HANDBACK_STATUSES, *redisp_params)
