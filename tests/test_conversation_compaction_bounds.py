@@ -652,3 +652,548 @@ def test_manual_compact_conversation_context_uses_after_turn_index_and_compact_m
     assert manual_epoch["summary_json"]["summary_list_counts"]["goals"] == 34
     assert "goals" not in manual_epoch["summary_json"]
     assert after_args and all(arg == 10 for arg in after_args)
+
+
+def test_summary_trimmed_notification_routes_as_system_notice_and_protocol1_code() -> None:
+    from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
+    from assistant_gateway.application.transcript_service import GatewayTranscriptService
+    from assistant_gateway.domain.message_types import SYSTEM_NOTIFICATION_MESSAGE_TYPE
+    from assistant_gateway.domain.transcript import TRANSCRIPT_ROLE_SYSTEM
+    from custom_agents.protocol1_work import (
+        PROTOCOL1_NOTIFY_REASON_CODES,
+        build_person_notify_body,
+    )
+    from custom_messages.contracts.delivery_v1 import UserNotification
+    from custom_messages.contracts.notification_v1 import (
+        CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON,
+    )
+
+    assert CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON in PROTOCOL1_NOTIFY_REASON_CODES
+    notification = UserNotification(
+        notification_id="conversation_summary_trimmed_1234",
+        text="Summary trimmed notice.",
+        reason=CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON,
+    )
+    message_type = GatewayDeliveryPresentation.message_type(notification)
+    assert message_type == SYSTEM_NOTIFICATION_MESSAGE_TYPE
+    assert GatewayTranscriptService._role_for_message_type(message_type) == TRANSCRIPT_ROLE_SYSTEM
+
+    body = build_person_notify_body(
+        notification=notification,
+        delivery_ref="dr_person_1",
+        conversation_id="conv_1",
+    )
+    assert body["reason"] == {
+        "source": "code",
+        "code": CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON,
+    }
+
+
+def _interactive_task_info(
+    conversation_id: str,
+    task_id: str,
+    *,
+    delivery_ref: str | None = "dr_person_1",
+    delivery_mode: str = "interactive",
+    requester_type: Any = None,
+    parent_task_id: str | None = None,
+    include_gateway_context: bool = True,
+) -> Any:
+    from types import SimpleNamespace
+
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, RequesterType
+
+    gw_ctx = (
+        GatewayContext(
+            canonical_user_id="person_1",
+            delivery_ref=delivery_ref,
+            delivery_mode=delivery_mode,
+        )
+        if include_gateway_context
+        else None
+    )
+    return SimpleNamespace(
+        task=Task(
+            task_id=task_id,
+            parent_task_id=parent_task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=f"Request for {task_id}",
+            answer=f"Answer for {task_id}",
+        ),
+        meta=MessageMeta(
+            from_agent_name="exampleuser",
+            msg_correlation_id=f"corr_{task_id}",
+            conversation_id=conversation_id,
+            requester_type=requester_type or RequesterType.USER_REQUESTER,
+            gateway_context=gw_ctx,
+        ),
+        header=MessageHeader(
+            from_agent_id="gateway",
+            response_routing_key="gateway.reply",
+            agent_signature="",
+        ),
+    )
+
+
+def _dummy_task_manager() -> Any:
+    from types import SimpleNamespace
+
+    from custom_agents.task_operation_runtime import TaskOperationRuntime
+
+    return SimpleNamespace(
+        operations_runtime=TaskOperationRuntime(),
+        summarize_task_history_markdown=lambda **kwargs: "",
+    )
+
+
+def test_finalize_conversation_turn_emits_one_time_inline_notice_for_heuristic_and_llm_across_restarts(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import logging
+
+    from custom_agents.conversation_compaction.synopsis import MAX_SYNOPSIS_LIST_ENTRIES
+    from custom_agents.conversation_runtime import finalize_conversation_turn
+    from custom_messages.contracts.delivery_v1 import UserNotification
+    from custom_messages.contracts.notification_v1 import (
+        CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON,
+    )
+
+    store, _ = _store(tmp_path)
+    sent: list[dict[str, Any]] = []
+
+    async def fake_publish(*, message: Any, routing_key: str) -> None:
+        sent.append({"envelope": message, "routing_key": routing_key})
+
+    # --- 1. Heuristic compactor path ---
+    conv_heur = "conv_warn_heur"
+    _seed_thread(store, conv_heur)
+    oversized = store.default_synopsis()
+    oversized["goals"] = [f"Old goal {i:03d}" for i in range(1, 55)]
+    store.update_thread_compaction(
+        conv_heur,
+        synopsis_json=oversized,
+        synopsis_markdown="Old",
+        summarized_through_turn_index=0,
+    )
+    _append_completed_turn(store, conv_heur, 1)
+    t2 = _append_completed_turn(store, conv_heur, 2)
+    heur = HeuristicSlidingWindowCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        )
+    )
+    asyncio.run(
+        finalize_conversation_turn(
+            conversation_store=store,
+            conversation_compactor=heur,
+            conversation_artifact_offloader=None,
+            strands_messages=[],
+            task_manager=_dummy_task_manager(),
+            task_info=_interactive_task_info(conv_heur, t2),
+            task_status="completed",
+            logger=logging.getLogger("test"),
+            agent_id="lead",
+            team_id="team_1",
+            named_agent_type="TeamLead",
+            publish=fake_publish,
+            agent_name="Nova",
+        )
+    )
+    assert len(sent) == 1
+    envelope = sent[0]["envelope"]
+    assert isinstance(envelope.msg_content, UserNotification)
+    assert envelope.msg_content.reason == CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON
+    assert "40 entries" in envelope.msg_content.text
+    assert "/new" in envelope.msg_content.text
+    assert "New Chat" in envelope.msg_content.text
+    assert "knowledge page" in envelope.msg_content.text
+    assert envelope.msg_meta.msg_correlation_id == envelope.msg_content.notification_id
+    assert envelope.msg_header.idempotency_key == envelope.msg_content.notification_id
+    assert envelope.msg_meta.msg_correlation_id != f"corr_{t2}"
+    assert sent[0]["routing_key"] == "gateway.reply"
+    assert store.get_thread(conv_heur)["summary_trim_warned_at"] is not None
+
+    # Turn 3 on same store does NOT repeat.
+    t3 = _append_completed_turn(store, conv_heur, 3)
+    asyncio.run(
+        finalize_conversation_turn(
+            conversation_store=store,
+            conversation_compactor=heur,
+            conversation_artifact_offloader=None,
+            strands_messages=[],
+            task_manager=_dummy_task_manager(),
+            task_info=_interactive_task_info(conv_heur, t3),
+            task_status="completed",
+            logger=logging.getLogger("test"),
+            agent_id="lead",
+            team_id="team_1",
+            named_agent_type="TeamLead",
+            publish=fake_publish,
+            agent_name="Nova",
+        )
+    )
+    assert len(sent) == 1
+
+    # Simulated restart: fresh ConversationStore pointing at same DB does NOT repeat.
+    reopened_store, _ = _store(tmp_path)
+    t4 = _append_completed_turn(reopened_store, conv_heur, 4)
+    asyncio.run(
+        finalize_conversation_turn(
+            conversation_store=reopened_store,
+            conversation_compactor=heur,
+            conversation_artifact_offloader=None,
+            strands_messages=[],
+            task_manager=_dummy_task_manager(),
+            task_info=_interactive_task_info(conv_heur, t4),
+            task_status="completed",
+            logger=logging.getLogger("test"),
+            agent_id="lead",
+            team_id="team_1",
+            named_agent_type="TeamLead",
+            publish=fake_publish,
+            agent_name="Nova",
+        )
+    )
+    assert len(sent) == 1
+
+    # --- 2. Compliant LLM compactor path (shifted 40 items at capacity, C02) ---
+    sent.clear()
+    conv_llm = "conv_warn_llm"
+    _seed_thread(reopened_store, conv_llm)
+    full_40 = reopened_store.default_synopsis()
+    full_40["goals"] = [f"Goal {i:03d}" for i in range(1, MAX_SYNOPSIS_LIST_ENTRIES + 1)]
+    reopened_store.update_thread_compaction(
+        conv_llm,
+        synopsis_json=full_40,
+        synopsis_markdown="### Goals\n- Goal 040",
+        summarized_through_turn_index=0,
+    )
+    _append_completed_turn(reopened_store, conv_llm, 1)
+    lt2 = _append_completed_turn(reopened_store, conv_llm, 2)
+    shift_counter = {"n": 0}
+
+    def _shifted_handler(_prompt: str) -> dict[str, Any]:
+        shift_counter["n"] += 1
+        start = 1 + shift_counter["n"]
+        return {
+            "goals": [f"Goal {i:03d}" for i in range(start, start + MAX_SYNOPSIS_LIST_ENTRIES)],
+            "summary_markdown": f"### Goals\n- Goal {start + MAX_SYNOPSIS_LIST_ENTRIES - 1:03d}",
+        }
+
+    llm_compactor = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        ),
+        summarization_model=_ScriptedSummaryModel(_shifted_handler),
+    )
+    asyncio.run(
+        finalize_conversation_turn(
+            conversation_store=reopened_store,
+            conversation_compactor=llm_compactor,
+            conversation_artifact_offloader=None,
+            strands_messages=[],
+            task_manager=_dummy_task_manager(),
+            task_info=_interactive_task_info(conv_llm, lt2),
+            task_status="completed",
+            logger=logging.getLogger("test"),
+            agent_id="lead",
+            team_id="team_1",
+            named_agent_type="TeamLead",
+            publish=fake_publish,
+            agent_name="Nova",
+        )
+    )
+    assert len(sent) == 1
+    assert sent[0]["envelope"].msg_content.reason == CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON
+
+    # Next turn + restart does NOT repeat for LLM compactor either.
+    reopened_again, _ = _store(tmp_path)
+    lt3 = _append_completed_turn(reopened_again, conv_llm, 3)
+    asyncio.run(
+        finalize_conversation_turn(
+            conversation_store=reopened_again,
+            conversation_compactor=llm_compactor,
+            conversation_artifact_offloader=None,
+            strands_messages=[],
+            task_manager=_dummy_task_manager(),
+            task_info=_interactive_task_info(conv_llm, lt3),
+            task_status="completed",
+            logger=logging.getLogger("test"),
+            agent_id="lead",
+            team_id="team_1",
+            named_agent_type="TeamLead",
+            publish=fake_publish,
+            agent_name="Nova",
+        )
+    )
+    assert len(sent) == 1
+
+
+def test_summary_trimmed_notice_suppressed_for_silent_system_scheduled_and_missing_delivery_ref(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import logging
+
+    from custom_agents.conversation_compaction.base import CompactionResult
+    from custom_agents.conversation_runtime import maybe_notify_conversation_summary_trimmed
+    from custom_messages.enums import RequesterType
+
+    store, _ = _store(tmp_path)
+    conv_id = "conv_silent_cases"
+    _seed_thread(store, conv_id)
+    sent: list[Any] = []
+
+    async def fake_publish(*, message: Any, routing_key: str) -> None:
+        sent.append((message, routing_key))
+
+    trimmed_result = CompactionResult(
+        compacted=True,
+        token_estimate=100,
+        prompt_context="",
+        summary_trimmed=True,
+        summary_trim_already_warned=False,
+    )
+
+    suppressed_cases = [
+        _interactive_task_info(conv_id, "t_no_ctx", include_gateway_context=False),
+        _interactive_task_info(conv_id, "t_agent", requester_type=RequesterType.AGENT_REQUESTER),
+        _interactive_task_info(
+            conv_id,
+            "t_cron",
+            requester_type=RequesterType.TIMER_REQUESTER,
+            delivery_mode="cron",
+        ),
+        # C01: interactive GatewayContext without delivery_ref must not raise AttributeError or emit.
+        _interactive_task_info(conv_id, "t_no_ref", delivery_ref=None),
+        _interactive_task_info(conv_id, "t_subtask", parent_task_id="parent_task_1"),
+    ]
+    for info in suppressed_cases:
+        emitted = asyncio.run(
+            maybe_notify_conversation_summary_trimmed(
+                conversation_store=store,
+                conversation_id=conv_id,
+                compaction_result=trimmed_result,
+                task_id=info.task.task_id,
+                parent_task_id=info.task.parent_task_id,
+                msg_meta=info.meta,
+                msg_header=info.header,
+                agent_id="lead",
+                agent_name="Nova",
+                publish=fake_publish,
+                logger=logging.getLogger("test"),
+            )
+        )
+        assert emitted is False
+
+    assert sent == []
+    assert store.get_thread(conv_id)["summary_trim_warned_at"] is None
+
+    # Now a real interactive user turn with delivery_ref still emits once.
+    interactive_info = _interactive_task_info(conv_id, "t_real_user", delivery_ref="dr_real_1")
+    emitted = asyncio.run(
+        maybe_notify_conversation_summary_trimmed(
+            conversation_store=store,
+            conversation_id=conv_id,
+            compaction_result=trimmed_result,
+            task_id=interactive_info.task.task_id,
+            parent_task_id=None,
+            msg_meta=interactive_info.meta,
+            msg_header=interactive_info.header,
+            agent_id="lead",
+            agent_name="Nova",
+            publish=fake_publish,
+            logger=logging.getLogger("test"),
+        )
+    )
+    assert emitted is True
+    assert len(sent) == 1
+    assert store.get_thread(conv_id)["summary_trim_warned_at"] is not None
+
+
+def test_summary_trimmed_notice_concurrent_dedup_operations_runtime_and_failure_rollback(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import logging
+
+    from custom_agents.conversation_compaction.base import CompactionResult
+    from custom_agents.conversation_runtime import maybe_notify_conversation_summary_trimmed
+
+    store, _ = _store(tmp_path)
+    conv_id = "conv_concurrency_rollback"
+    _seed_thread(store, conv_id)
+
+    trimmed_result = CompactionResult(
+        compacted=True,
+        token_estimate=100,
+        prompt_context="",
+        summary_trimmed=True,
+        summary_trim_already_warned=False,
+    )
+    info = _interactive_task_info(conv_id, "t_1")
+    runtime_calls: list[str] = []
+
+    class _TrackingOpsRuntime:
+        async def run(self, fn, *args, **kwargs):
+            runtime_calls.append(getattr(getattr(fn, "func", fn), "__name__", "op"))
+            return fn(*args, **kwargs)
+
+    # 1. Transient publish failure rolls back via operations_runtime.run without raising (C05).
+    async def failing_publish(*, message: Any, routing_key: str) -> None:
+        raise RuntimeError("transport down")
+
+    emitted_failed = asyncio.run(
+        maybe_notify_conversation_summary_trimmed(
+            conversation_store=store,
+            conversation_id=conv_id,
+            compaction_result=trimmed_result,
+            task_id=info.task.task_id,
+            parent_task_id=None,
+            msg_meta=info.meta,
+            msg_header=info.header,
+            agent_id="lead",
+            agent_name="Nova",
+            publish=failing_publish,
+            operations_runtime=_TrackingOpsRuntime(),
+            logger=logging.getLogger("test"),
+        )
+    )
+    assert emitted_failed is False
+    assert runtime_calls == ["mark_summary_trim_warned", "clear_summary_trim_warned"]
+    assert store.get_thread(conv_id)["summary_trim_warned_at"] is None
+
+    # 2. If clear_summary_trim_warned ALSO fails during rollback, it logs and returns False without raising (C05).
+    orig_clear = store.clear_summary_trim_warned
+
+    def broken_clear(*args: Any, **kwargs: Any) -> bool:
+        raise RuntimeError("db busy during rollback")
+
+    store.clear_summary_trim_warned = broken_clear  # type: ignore[method-assign]
+    try:
+        emitted_double_fail = asyncio.run(
+            maybe_notify_conversation_summary_trimmed(
+                conversation_store=store,
+                conversation_id=conv_id,
+                compaction_result=trimmed_result,
+                task_id=info.task.task_id,
+                parent_task_id=None,
+                msg_meta=info.meta,
+                msg_header=info.header,
+                agent_id="lead",
+                agent_name="Nova",
+                publish=failing_publish,
+                operations_runtime=_TrackingOpsRuntime(),
+                logger=logging.getLogger("test"),
+            )
+        )
+        assert emitted_double_fail is False
+    finally:
+        store.clear_summary_trim_warned = orig_clear  # type: ignore[method-assign]
+    # Reset claim for concurrency test.
+    saved = store.get_thread(conv_id)["summary_trim_warned_at"]
+    assert saved is not None
+    assert store.clear_summary_trim_warned(conv_id, expected_warned_at=saved) is True
+
+    # 3. Concurrent callers emit exactly one notice.
+    sent: list[Any] = []
+
+    async def ok_publish(*, message: Any, routing_key: str) -> None:
+        await asyncio.sleep(0.01)
+        sent.append(message)
+
+    async def _run_concurrent() -> list[bool]:
+        return await asyncio.gather(
+            *[
+                maybe_notify_conversation_summary_trimmed(
+                    conversation_store=store,
+                    conversation_id=conv_id,
+                    compaction_result=trimmed_result,
+                    task_id=f"t_conc_{i}",
+                    parent_task_id=None,
+                    msg_meta=info.meta,
+                    msg_header=info.header,
+                    agent_id="lead",
+                    agent_name="Nova",
+                    publish=ok_publish,
+                    operations_runtime=_TrackingOpsRuntime(),
+                    logger=logging.getLogger("test"),
+                )
+                for i in range(4)
+            ]
+        )
+
+    outcomes = asyncio.run(_run_concurrent())
+    assert outcomes.count(True) == 1
+    assert outcomes.count(False) == 3
+    assert len(sent) == 1
+
+
+def test_turn_overflow_compaction_helper_notifies_once_via_turn_executor(tmp_path: Path) -> None:
+    """C05: Strands turn executor's shared overflow compaction notifier emits once off the event loop."""
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from custom_agents.conversation_compaction.base import CompactionResult
+    from custom_agents.task_operation_runtime import TaskOperationRuntime
+    from custom_messages.contracts.notification_v1 import (
+        CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON,
+    )
+    from tests.llm_turn_fixtures import turn_executor_for
+
+    store, _ = _store(tmp_path)
+    conv_id = "conv_turn_overflow"
+    _seed_thread(store, conv_id)
+    publish = AsyncMock()
+    agent = SimpleNamespace(
+        id="lead",
+        name="Nova",
+        _logger=logging.getLogger("test"),
+        task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()),
+        _context_engine=SimpleNamespace(conversation_store=store),
+        publish=publish,
+        team_comms=SimpleNamespace(send_message=publish),
+    )
+    info = _interactive_task_info(conv_id, "t_overflow_1")
+    request = SimpleNamespace(
+        incoming_content=info.task,
+        incoming_meta=info.meta,
+        incoming_header=info.header,
+    )
+    trimmed = CompactionResult(
+        compacted=True,
+        token_estimate=500,
+        prompt_context="",
+        summary_trimmed=True,
+        summary_trim_already_warned=False,
+    )
+
+    executor = turn_executor_for(agent)
+    first = asyncio.run(
+        executor._notify_if_conversation_summary_trimmed(
+            compaction_result=trimmed,
+            request=request,
+        )
+    )
+    second = asyncio.run(
+        executor._notify_if_conversation_summary_trimmed(
+            compaction_result=trimmed,
+            request=request,
+        )
+    )
+    assert first is True
+    assert second is False
+    assert publish.await_count == 1
+    envelope = publish.await_args.kwargs["message"]
+    assert envelope.msg_content.reason == CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON

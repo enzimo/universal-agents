@@ -39,12 +39,15 @@ when admission dropped any. Later turns of the conversation find them by id.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from access_control.ownership import conversation_continuation
 from custom_agents.conversation_attachments import AdmittedRequestFiles
+from custom_agents.conversation_compaction.synopsis import MAX_SYNOPSIS_LIST_ENTRIES
 from custom_agents.conversation_summary import (
     ConversationSummaryGenerator,
     TurnSummaryRequest,
@@ -52,7 +55,14 @@ from custom_agents.conversation_summary import (
     stringify_task_answer,
     stringify_task_errors,
 )
+from custom_agents.instance_delivery_context import has_delivery_ref
+from custom_messages.contracts.delivery_v1 import UserNotification
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.notification_v1 import (
+    CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON,
+)
 from custom_messages.contracts.routing_v1 import (
+    DELIVERY_MODE_INTERACTIVE,
     GatewayContext,
     MessageHeader,
     MessageMeta,
@@ -401,6 +411,193 @@ def extract_conversation_tool_artifacts(
         return []
 
 
+def _conversation_summary_trimmed_notification_id(conversation_id: str) -> str:
+    digest = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()[:16]
+    return f"{CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON}_{digest}"
+
+
+def _conversation_summary_trimmed_notice_text() -> str:
+    return (
+        f"This conversation's rolling summary has grown past {MAX_SYNOPSIS_LIST_ENTRIES} entries, "
+        "so older summary items are now being trimmed to keep context current. "
+        "For ongoing topics, consider starting a new thread with /new or New Chat, "
+        "or saving long-term notes to a knowledge page."
+    )
+
+
+def _interactive_summary_notice_route(
+    *,
+    parent_task_id: Optional[str],
+    msg_meta: Any,
+    msg_header: Any,
+    agent_id: str,
+) -> tuple[Optional[str], Any]:
+    """Return ``(routing_key, gateway_context)`` only for interactive user-facing top-level runs."""
+    if parent_task_id is not None or msg_meta is None:
+        return None, None
+    if getattr(msg_meta, "requester_type", None) != RequesterType.USER_REQUESTER:
+        return None, None
+    gateway_context = getattr(msg_meta, "gateway_context", None)
+    if gateway_context is None:
+        return None, None
+    delivery_mode = str(getattr(gateway_context, "delivery_mode", "") or "").strip().lower()
+    if delivery_mode != DELIVERY_MODE_INTERACTIVE:
+        return None, None
+    if not has_delivery_ref(gateway_context):
+        return None, None
+    routing_key = str(getattr(msg_header, "response_routing_key", "") or "").strip()
+    if not routing_key or routing_key == agent_id:
+        return None, None
+    return routing_key, gateway_context
+
+
+async def _run_conversation_store_op(
+    operations_runtime: Optional[Any],
+    func: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    if operations_runtime is not None and callable(getattr(operations_runtime, "run", None)):
+        return await operations_runtime.run(partial(func, *args, **kwargs))
+    return func(*args, **kwargs)
+
+
+async def maybe_notify_conversation_summary_trimmed(
+    *,
+    conversation_store: Any,
+    conversation_id: Optional[str],
+    compaction_result: Any,
+    task_id: Optional[str],
+    parent_task_id: Optional[str],
+    msg_meta: Any,
+    msg_header: Any,
+    agent_id: str,
+    agent_name: Optional[str],
+    publish: Optional[Callable[..., Awaitable[Any]]],
+    operations_runtime: Optional[Any] = None,
+    logger: logging.Logger = logger,
+) -> bool:
+    """Emit a one-time inline system notice when an interactive thread's summary trims past 40 entries."""
+    if compaction_result is None or not getattr(compaction_result, "summary_trimmed", False):
+        return False
+    if getattr(compaction_result, "summary_trim_already_warned", False):
+        return False
+    if not conversation_id or conversation_store is None or not callable(publish):
+        return False
+    mark_warned = getattr(conversation_store, "mark_summary_trim_warned", None)
+    if not callable(mark_warned):
+        return False
+    routing_key, gateway_context = _interactive_summary_notice_route(
+        parent_task_id=parent_task_id,
+        msg_meta=msg_meta,
+        msg_header=msg_header,
+        agent_id=agent_id,
+    )
+    if not routing_key or gateway_context is None:
+        return False
+
+    warned_at = datetime.now(timezone.utc).isoformat()
+    try:
+        claimed = bool(
+            await _run_conversation_store_op(
+                operations_runtime,
+                mark_warned,
+                conversation_id,
+                warned_at=warned_at,
+            )
+        )
+    except Exception as exc:
+        logger.warning(
+            "[%s] event=conversation_summary_trimmed_claim_failed conversation_id=%s task_id=%s error_type=%s error=%s",
+            agent_id,
+            conversation_id,
+            task_id or "unknown",
+            type(exc).__name__,
+            exc,
+        )
+        return False
+    if not claimed:
+        return False
+
+    notification_id = _conversation_summary_trimmed_notification_id(conversation_id)
+    resolved_agent_name = str(agent_name or agent_id or "Assistant")
+    gateway_context_copy = (
+        gateway_context.model_copy(deep=True)
+        if hasattr(gateway_context, "model_copy")
+        else gateway_context
+    )
+    envelope = MessageEnvelope(
+        msg_content=UserNotification(
+            notification_id=notification_id,
+            text=_conversation_summary_trimmed_notice_text(),
+            urgency="normal",
+            reason=CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON,
+            source_task_id=task_id,
+            source_agent_id=agent_id,
+            source_agent_name=resolved_agent_name,
+        ),
+        msg_meta=MessageMeta(
+            from_agent_name=resolved_agent_name,
+            msg_correlation_id=notification_id,
+            conversation_id=conversation_id,
+            followup_to_task_id=task_id,
+            objective_id=getattr(msg_meta, "objective_id", None),
+            request_timezone=getattr(msg_meta, "request_timezone", None),
+            requester_type=RequesterType.AGENT_REQUESTER,
+            is_response_requested=False,
+            gateway_context=gateway_context_copy,
+        ),
+        msg_header=MessageHeader(
+            from_agent_id=agent_id,
+            to_routing_path=routing_key,
+            response_routing_key=agent_id,
+            idempotency_key=notification_id,
+            agent_signature="",
+        ),
+    )
+    try:
+        await publish(message=envelope, routing_key=routing_key)
+    except Exception as exc:
+        logger.warning(
+            "[%s] event=conversation_summary_trimmed_notification_failed conversation_id=%s task_id=%s notification_id=%s error_type=%s error=%s",
+            agent_id,
+            conversation_id,
+            task_id or "unknown",
+            notification_id,
+            type(exc).__name__,
+            exc,
+        )
+        clear_warned = getattr(conversation_store, "clear_summary_trim_warned", None)
+        if callable(clear_warned):
+            try:
+                await _run_conversation_store_op(
+                    operations_runtime,
+                    clear_warned,
+                    conversation_id,
+                    expected_warned_at=warned_at,
+                )
+            except Exception as rollback_exc:
+                logger.warning(
+                    "[%s] event=conversation_summary_trimmed_claim_rollback_failed conversation_id=%s task_id=%s notification_id=%s error_type=%s error=%s",
+                    agent_id,
+                    conversation_id,
+                    task_id or "unknown",
+                    notification_id,
+                    type(rollback_exc).__name__,
+                    rollback_exc,
+                )
+        return False
+
+    logger.info(
+        "[%s] event=conversation_summary_trimmed_notification_sent conversation_id=%s task_id=%s notification_id=%s",
+        agent_id,
+        conversation_id,
+        task_id or "unknown",
+        notification_id,
+    )
+    return True
+
+
 async def finalize_conversation_turn(
     *,
     conversation_store: Any,
@@ -415,6 +612,8 @@ async def finalize_conversation_turn(
     team_id: Optional[str],
     named_agent_type: Optional[str],
     summary_generator: Optional[ConversationSummaryGenerator] = None,
+    publish: Optional[Callable[..., Awaitable[Any]]] = None,
+    agent_name: Optional[str] = None,
 ) -> None:
     """Persist detached turn data without transferring service or SDK ownership."""
     operation = partial(
@@ -429,12 +628,27 @@ async def finalize_conversation_turn(
         named_agent_type=named_agent_type,
         summary_generator=summary_generator,
     )
-    await task_manager.operations_runtime.run(
+    compaction_result = await task_manager.operations_runtime.run(
         operation,
         strands_messages=strands_messages,
         task_info=task_info,
         task_status=task_status,
     )
+    if compaction_result is not None and getattr(compaction_result, "summary_trimmed", False):
+        await maybe_notify_conversation_summary_trimmed(
+            conversation_store=conversation_store,
+            conversation_id=getattr(getattr(task_info, "meta", None), "conversation_id", None),
+            compaction_result=compaction_result,
+            task_id=getattr(getattr(task_info, "task", None), "task_id", None),
+            parent_task_id=getattr(getattr(task_info, "task", None), "parent_task_id", None),
+            msg_meta=getattr(task_info, "meta", None),
+            msg_header=getattr(task_info, "header", None),
+            agent_id=agent_id,
+            agent_name=agent_name or named_agent_type,
+            publish=publish,
+            operations_runtime=getattr(task_manager, "operations_runtime", None),
+            logger=logger,
+        )
 
 
 def _finalize_conversation_turn(
@@ -451,14 +665,14 @@ def _finalize_conversation_turn(
     team_id: Optional[str],
     named_agent_type: Optional[str],
     summary_generator: Optional[ConversationSummaryGenerator] = None,
-) -> None:
+) -> Any:
     if (
         conversation_store is None
         or not task_info.meta
         or not getattr(task_info.meta, "conversation_id", None)
         or task_info.task.parent_task_id is not None
     ):
-        return
+        return None
 
     final_answer_text = stringify_task_answer(task_info.task.answer)
     if task_info.task.errors:
@@ -520,8 +734,9 @@ def _finalize_conversation_turn(
     )
     if conversation_compactor is not None and not interrupted:
         with summaries_with_person_model(task_info.meta):
-            conversation_compactor.compact_if_needed(
+            return conversation_compactor.compact_if_needed(
                 store=conversation_store,
                 conversation_id=task_info.meta.conversation_id,
                 latest_request_text="",
             )
+    return None

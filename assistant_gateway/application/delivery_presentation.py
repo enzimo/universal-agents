@@ -11,7 +11,7 @@ from assistant_gateway.domain.message_types import (
     TOOL_SETUP_MESSAGE_TYPE,
 )
 from custom_messages.contracts.notification_v1 import (
-    MODEL_PROVIDER_FAILOVER_NOTIFICATION_REASON,
+    SYSTEM_NOTIFICATION_REASONS,
 )
 from custom_messages.contracts.control_v1 import (
     AGENT_STATUS_RUNTIME_ONLY_FIELDS,
@@ -152,7 +152,7 @@ class GatewayDeliveryPresentation:
         if isinstance(content, TaskSteering):
             return TASK_STEERING_MESSAGE_TYPE
         if isinstance(content, UserNotification):
-            if content.reason == MODEL_PROVIDER_FAILOVER_NOTIFICATION_REASON:
+            if content.reason in SYSTEM_NOTIFICATION_REASONS:
                 return SYSTEM_NOTIFICATION_MESSAGE_TYPE
             return "user_notification"
         status_message_type = _status_message_type(content)
