@@ -102,11 +102,19 @@ class _ConversationStore:
         ]
 
     def get_recent_turns(
-        self, conversation_id, limit=None, *, include_pending_delivery=True
+        self,
+        conversation_id,
+        limit=None,
+        *,
+        include_pending_delivery=True,
+        after_turn_index=None,
     ):
         assert conversation_id == "conversation_context_1"
         assert include_pending_delivery is False
-        return list(self.turns[:limit])
+        turns = list(self.turns)
+        if after_turn_index is not None:
+            turns = [t for t in turns if int(t.get("turn_index") or 0) > int(after_turn_index)]
+        return turns[:limit]
 
 
 class _CountingModel:

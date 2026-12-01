@@ -3772,6 +3772,8 @@ class UniversalAgent(BaseModel):
             strands_messages=task_strands_messages(task_info.task.task_id),
             task_info=task_info,
             task_status=task_status,
+            publish=getattr(self, "_publish_turn_outbound", None),
+            agent_name=getattr(self, "name", None),
         )
         await self._notify_context_after_turn(
             task_info=task_info, task_status=task_status

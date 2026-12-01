@@ -60,6 +60,7 @@
                 "task_queue_near_capacity",
                 "task_queue_safety",
                 "model_provider_failover",
+                "conversation_summary_trimmed",
                 "tool_setup_workflow",
                 "messages_set_aside",
                 "work_stuck",

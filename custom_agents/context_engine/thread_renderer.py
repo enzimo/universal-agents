@@ -65,7 +65,11 @@ class BudgetedThreadContextRenderer:
 
         epoch = self._load_latest_epoch(store, conversation_id=conversation_id)
         epoch_through_turn = int((epoch or {}).get("through_turn_index") or 0)
-        turns = self._load_turns(store, conversation_id=conversation_id)
+        turns = self._load_turns(
+            store,
+            conversation_id=conversation_id,
+            after_turn_index=epoch_through_turn,
+        )
         turns, duplicate_task_ids = self._dedupe_turns(turns)
         if duplicate_task_ids:
             _LOGGER.warning(
@@ -157,21 +161,26 @@ class BudgetedThreadContextRenderer:
             return store.get_latest_context_epoch(conversation_id)
         return None
 
-    def _load_turns(self, store: Any, *, conversation_id: str) -> list[dict[str, Any]]:
+    def _load_turns(
+        self,
+        store: Any,
+        *,
+        conversation_id: str,
+        after_turn_index: int = 0,
+    ) -> list[dict[str, Any]]:
         if hasattr(store, "get_recent_turns"):
-            return list(
-                store.get_recent_turns(
-                    conversation_id,
-                    limit=self.config.max_turns_to_load,
-                    include_pending_delivery=False,
-                )
-                or []
-            )
+            kwargs: dict[str, Any] = {
+                "limit": self.config.max_turns_to_load,
+                "include_pending_delivery": False,
+            }
+            if after_turn_index > 0:
+                kwargs["after_turn_index"] = after_turn_index
+            return list(store.get_recent_turns(conversation_id, **kwargs) or [])
         if hasattr(store, "get_conversation_turns"):
             return list(
                 store.get_conversation_turns(
                     conversation_id=conversation_id,
-                    start_turn=1,
+                    start_turn=after_turn_index + 1 if after_turn_index > 0 else 1,
                     limit=self.config.max_turns_to_load,
                 )
                 or []

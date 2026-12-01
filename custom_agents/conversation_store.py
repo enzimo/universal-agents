@@ -15,6 +15,7 @@ from storage.config import StorageSettings, resolve_storage_settings
 from storage.operation_outcomes import CommandOutcome, StoredOutcome
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.conversation_repository import (
+    MAX_CONTEXT_EPOCHS_PER_CONVERSATION as MAX_CONTEXT_EPOCHS_PER_CONVERSATION,
     create_conversation_repository,
     default_synopsis,
 )
@@ -127,6 +128,28 @@ class ConversationStore:
             last_token_estimate=token_estimate,
             compactor_type=compactor_type,
             compaction_state=compaction_state,
+        )
+
+    def mark_summary_trim_warned(
+        self,
+        conversation_id: str,
+        *,
+        warned_at: Optional[str] = None,
+    ) -> bool:
+        return self._repository.mark_summary_trim_warned(
+            conversation_id,
+            warned_at=warned_at,
+        )
+
+    def clear_summary_trim_warned(
+        self,
+        conversation_id: str,
+        *,
+        expected_warned_at: str,
+    ) -> bool:
+        return self._repository.clear_summary_trim_warned(
+            conversation_id,
+            expected_warned_at=expected_warned_at,
         )
 
     def get_turn_by_task_id(self, task_id: str) -> Optional[dict[str, Any]]:
@@ -320,11 +343,13 @@ class ConversationStore:
         limit: Optional[int] = None,
         *,
         include_pending_delivery: bool = True,
+        after_turn_index: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         return self._repository.get_recent_turns(
             conversation_id,
             limit=limit,
             include_pending_delivery=include_pending_delivery,
+            after_turn_index=after_turn_index,
         )
 
     def get_conversation_summary(self, conversation_id: str) -> dict[str, Any]:

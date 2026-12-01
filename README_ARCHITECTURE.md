@@ -609,7 +609,8 @@ threads. Background completion archives model messages only from that task's
 own work record. Optional model-generated summaries and compaction use fresh
 SDK history for every operation, while reusing the selected provider model.
 The saved conversation synopsis still carries earlier context forward: each
-compaction prompt includes that thread's prior synopsis and the next block of
+compaction prompt includes that thread's prior synopsis (bounded to the newest
+40 distinct entries per list before sending) and the next block of uncompacted
 turns. A fresh SDK agent removes only implicit history from earlier summary
 calls. `NullConversationManager` disables SDK history trimming, not retention,
 so reusing a summary agent would include another thread's prompts and answers.
@@ -1384,7 +1385,29 @@ The memory system has the five stores the README lists, which agents recall
 from (conversation history, user memory, team memory, the memory graph and the
 knowledge base), plus task history:
 
-- Conversation history stores durable threads and compaction boundaries. A
+- Conversation history stores durable threads and compaction boundaries. Each
+  rolling conversation synopsis caps every summary list (`goals`, `decisions`,
+  `rationales`, `constraints`, `active_assumptions`, `important_facts`,
+  `tool_results`, `artifacts`, `rejected_approaches`, `open_risks`, and
+  `open_questions`) at the newest 40 entries with newest-wins deduplication
+  (`custom_agents/conversation_compaction/synopsis.py`, `MAX_SYNOPSIS_LIST_ENTRIES = 40`),
+  renders the newest 8 entries per list (12 for `important_facts`) in
+  chronological order into `summary_markdown`, and shrinks any oversized legacy
+  synopsis rows on the next compaction. Prompt assembly and compaction read only
+  uncompacted turns after `summarized_through_turn_index` in SQL
+  (`get_recent_turns(..., after_turn_index=...)`, backed by the
+  `(conversation_id, turn_index)` index on SQLite and PostgreSQL). Each
+  `conversation_context_epochs` row stores compact per-epoch added deltas in
+  `summary_json` alongside the bounded `summary_markdown`, and creation
+  atomically trims the table to keep at most the newest 20 epochs per
+  conversation (`MAX_CONTEXT_EPOCHS_PER_CONVERSATION = 20`). The first time
+  compaction trims a summary list past 40 entries on an interactive user-facing
+  thread, the runtime claims `conversation_threads.summary_trim_warned_at` once
+  and sends a one-time inline system notice (`conversation_summary_trimmed` via
+  Protocol 1 `person.notify` -> `SYSTEM_NOTIFICATION_MESSAGE_TYPE` ->
+  `TRANSCRIPT_ROLE_SYSTEM`) suggesting starting a new thread or saving long-term
+  notes to a knowledge page; silent, system, and scheduled runs do not emit this
+  chat notice. A
   conversation and each of its turns belong to the person the task's signed
   context names, or, for a scheduled run, to the schedule's owner. A person id
   in the message fields alone never makes someone the owner. A new task
