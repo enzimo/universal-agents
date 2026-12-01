@@ -472,6 +472,82 @@ class DelegatedTaskRepository:
             conn.commit()
             return int(cursor.rowcount or 0)
 
+    def prune_batch(
+        self,
+        *,
+        before: datetime,
+        batch_size: int = 500,
+        dry_run: bool = False,
+        team_id: str | None = None,
+    ) -> tuple[int, int, bool]:
+        """Count or delete up to ``batch_size`` closed delegated tasks and finished waits.
+
+        Runs under the repository write lock (``DELEGATED_TASKS_WRITE_LOCK_KEY`` on
+        PostgreSQL) so newly published tasks never lose their parent wait row.
+        Returns ``(task_rows, wait_rows, more_remaining)``.
+        """
+
+        p = self.dialect.bind
+        cutoff = before.isoformat()
+        team_clause = f"team_id={p} AND " if team_id is not None else ""
+        team_params: tuple[Any, ...] = (team_id,) if team_id is not None else ()
+        if dry_run:
+            with self._connect() as conn:
+                task_count_row = conn.execute(
+                    f"SELECT COUNT(*) FROM delegated_tasks "
+                    f"WHERE {team_clause}status NOT IN ({p},{p}) AND updated_at<{p}",
+                    (*team_params, DELEGATED_QUEUED, DELEGATED_RUNNING, cutoff),
+                ).fetchone()
+                wait_count_row = conn.execute(
+                    f"SELECT COUNT(*) FROM delegation_waits w "
+                    f"WHERE {('w.team_id=' + p + ' AND ') if team_id is not None else ''}"
+                    f"w.updated_at<{p} AND NOT EXISTS ("
+                    f"SELECT 1 FROM delegated_tasks d WHERE d.team_id=w.team_id "
+                    f"AND d.parent_task_id=w.parent_task_id AND d.status IN ({p},{p}))",
+                    (*team_params, cutoff, DELEGATED_QUEUED, DELEGATED_RUNNING),
+                ).fetchone()
+            return (
+                int(task_count_row[0] or 0) if task_count_row else 0,
+                int(wait_count_row[0] or 0) if wait_count_row else 0,
+                False,
+            )
+
+        with self._connect() as conn:
+            conn.begin_write()
+            task_rows = conn.execute(
+                f"SELECT team_id, task_id FROM delegated_tasks "
+                f"WHERE {team_clause}status NOT IN ({p},{p}) AND updated_at<{p} "
+                f"ORDER BY updated_at ASC, team_id ASC, task_id ASC LIMIT {p}",
+                (*team_params, DELEGATED_QUEUED, DELEGATED_RUNNING, cutoff, batch_size),
+            ).fetchall()
+            tasks_deleted = 0
+            for row in task_rows:
+                cur = conn.execute(
+                    f"DELETE FROM delegated_tasks WHERE team_id={p} AND task_id={p}",
+                    (row[0], row[1]),
+                )
+                tasks_deleted += int(cur.rowcount or 0)
+
+            wait_rows = conn.execute(
+                f"SELECT w.team_id, w.parent_task_id FROM delegation_waits w "
+                f"WHERE {('w.team_id=' + p + ' AND ') if team_id is not None else ''}"
+                f"w.updated_at<{p} AND NOT EXISTS ("
+                f"SELECT 1 FROM delegated_tasks d WHERE d.team_id=w.team_id "
+                f"AND d.parent_task_id=w.parent_task_id AND d.status IN ({p},{p})) "
+                f"ORDER BY w.updated_at ASC, w.team_id ASC, w.parent_task_id ASC LIMIT {p}",
+                (*team_params, cutoff, DELEGATED_QUEUED, DELEGATED_RUNNING, batch_size),
+            ).fetchall()
+            waits_deleted = 0
+            for row in wait_rows:
+                cur = conn.execute(
+                    f"DELETE FROM delegation_waits WHERE team_id={p} AND parent_task_id={p}",
+                    (row[0], row[1]),
+                )
+                waits_deleted += int(cur.rowcount or 0)
+            conn.commit()
+        more = len(task_rows) >= batch_size or len(wait_rows) >= batch_size
+        return tasks_deleted, waits_deleted, more
+
     # -- waits ------------------------------------------------------------------
 
     def _read_wait(self, conn: Any, team_id: str, parent_task_id: str) -> Optional[DelegationWaitV1]:

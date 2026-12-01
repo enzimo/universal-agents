@@ -213,6 +213,40 @@ def test_retention_days_default_is_14() -> None:
     assert ScheduleWorkersConfig(retention_days=0).retention_days == 0
 
 
+@pytest.mark.asyncio
+async def test_schedule_worker_controller_skips_pruning_when_retention_days_is_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C12: setting schedule_receipts_days / retention_days=0 keeps receipts and launches forever."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import custom_agents.schedule_worker_controller as schedule_worker_controller
+
+    launch_prune = MagicMock()
+    occurrence_prune = MagicMock()
+
+    class _FakeLauncher:
+        def __init__(self, _agent) -> None:
+            self.repository = SimpleNamespace(prune=launch_prune)
+
+    monkeypatch.setattr(schedule_worker_controller, "AgentInstantiationService", _FakeLauncher)
+
+    async def _run_sync(fn):
+        return fn()
+
+    lead = SimpleNamespace(
+        team_id=TEAM,
+        _schedule_store=SimpleNamespace(worker_records=SimpleNamespace(prune=occurrence_prune)),
+        task_manager=SimpleNamespace(operations_runtime=SimpleNamespace(run=_run_sync)),
+    )
+    controller = schedule_worker_controller.ScheduleWorkerController(lead)
+    result = await controller.prune_records(limits=ScheduleWorkersConfig(retention_days=0))
+    assert result.has_more is False
+    launch_prune.assert_not_called()
+    occurrence_prune.assert_not_called()
+
+
 def test_legacy_pre_upgrade_rows_are_readable_backfilled_and_pruned(
     tmp_path, caplog
 ) -> None:

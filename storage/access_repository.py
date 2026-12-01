@@ -311,6 +311,10 @@ class AccessRepository:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS access_grants_parent ON access_grants(parent_grant_id)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS access_grants_status "
+                "ON access_grants(status, revoked_at, created_at)"
+            )
             # Which call took each use of a grant with a use count (consume).
             # operation_id is the call's id from the access hook
             # (custom_agents.access_runtime.call_operation_id). Uses end with
@@ -332,6 +336,9 @@ class AccessRepository:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS access_events_order ON access_events(team_id, sequence)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS access_events_recorded ON access_events(recorded_at, kind)"
             )
             conn.execute("""CREATE TABLE IF NOT EXISTS access_versions (
                 team_id TEXT PRIMARY KEY, version INTEGER NOT NULL

@@ -813,6 +813,12 @@ class _RelationalConversationRepository:
             )
             conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_conversation_task_links_timer_quiet
+                ON conversation_task_links(requester_type, delivery_state, task_status, updated_at)
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_conversation_task_links_owner
                 ON conversation_task_links(owner_agent_id, updated_at DESC)
                 """
