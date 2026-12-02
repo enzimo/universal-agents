@@ -151,7 +151,8 @@ _DLQ_NOTICE_OVERHEAD_BYTES: Final[int] = 4096
 # Upgrade stage persisted in state/upgrades/gateway-work.json.
 # Stage 1 = step 6a (DB chat/attachment migration + person task/query/notification work drain).
 # Stage 2 = step 6b (credential form, manual signup, and tool setup work drain + retired SignupAutomationResult cleanup).
-CURRENT_UPGRADE_STAGE: Final[int] = 2
+# Stage 3 = step 7a (agent-to-agent credential/signup legacy work drain into UA1_DLQ_<team>).
+CURRENT_UPGRADE_STAGE: Final[int] = 3
 
 # Old wrapper content classes moved to protocol 1 or deleted in steps 6a, 6b, and 7a.
 _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
@@ -2336,7 +2337,7 @@ def upgrade_gateway_work(
 
     manager_storage, gateway_storage = _resolve_storages(config, env=source_env)
 
-    # If stage 2 already completed and only a pending administrator report remained, deliver it and finish.
+    # If the current stage already completed and only a pending administrator report remained, deliver it and finish.
     if prior_stage >= CURRENT_UPGRADE_STAGE:
         notice_stored = _report_issues(manager_storage, team_id=team_id, issues=persisted_issues, now=moment)
         if persisted_issues:
@@ -2373,9 +2374,11 @@ def upgrade_gateway_work(
         counts.obsolete_consumers_deleted = deleted_consumers
 
     # 3. Database conversion:
-    #    - Stage 0 -> 2 (0.9 upgrade): run full stage-1 chat/attachment/target conversions plus stage-2 cleanup.
-    #    - Stage 1 -> 2 (already-upgraded step-6a instance): skip stage-1 DB conversions and only prune retired
+    #    - Stage 0 -> 3 (0.9 upgrade): run full stage-1 chat/attachment/target conversions plus stage-2 cleanup.
+    #    - Stage 1 -> 3 (step-6a instance): skip stage-1 DB conversions and only prune retired
     #      SignupAutomationResult deferred rows (C03).
+    #    - Stage 2 -> 3 (step-6b instance): skip stage-1 and stage-2 DB conversions; only NATS <prefix>_WORK
+    #      drain ran above for newly moved Step 7a agent-to-agent credential/signup frames (F17).
     ctx: _UpgradeContext | None = None
     stage2_deferred_issues: list[GatewayWorkUpgradeIssue] = []
     if prior_stage < 1:
@@ -2401,7 +2404,7 @@ def upgrade_gateway_work(
             )
         elif nats_issues:
             _persist_issues(nats_issues)
-    else:
+    elif prior_stage < 2:
         stage2_deferred_issues = _remove_stage2_obsolete_deferred_messages(
             manager_storage,
             team_id=team_id,
@@ -2410,6 +2413,8 @@ def upgrade_gateway_work(
         )
         if nats_issues and not stage2_deferred_issues:
             _persist_issues(nats_issues)
+    elif nats_issues:
+        _persist_issues(nats_issues)
 
     new_issues = ctx.issues if ctx is not None else [*nats_issues, *stage2_deferred_issues]
     all_issues = _merge_issues(persisted_issues, new_issues)

@@ -14,7 +14,7 @@ Write lifecycle:
 - Terminal ``task.result`` (delegated subtask) -> deleted immediately.
 - Terminal ``task.result`` (edge-bound root task) -> updated to terminal ``state`` keeping
   ``holder`` and ``custody_token`` so copy-first publishing never races the gateway's holder
-  check, then deleted on ``delivery.receipt`` or after the 300 s fallback TTL in upkeep.
+  check, then deleted on ``delivery.receipt`` or after the 7-day fallback TTL in upkeep.
 - Expired-unsent copies and person departure -> deleted immediately.
 - Startup reconciliation (``reconcile_startup`` while holding the team lock) -> mirrors all
   active custody rows and removes stale ``<team>.task.*`` keys left by crashes.
@@ -105,10 +105,17 @@ class TeamViewTaskWriter:
         self._last_sequences: dict[str, int] = {}
         # C15: per-task refcounted lock serializing concurrent sync_record / delete_task calls.
         self._task_locks: dict[str, list[Any]] = {}
+        self._startup_reconciled: bool = False
 
     @property
     def team_id(self) -> str:
         return self._team_id
+
+    @property
+    def startup_reconciled(self) -> bool:
+        """Whether initial startup reconciliation of ``UA1_TEAM_VIEW_<team>`` has succeeded (F11)."""
+
+        return self._startup_reconciled
 
     @contextlib.asynccontextmanager
     async def _lock_task(self, task_id: str) -> AsyncIterator[None]:
@@ -224,15 +231,20 @@ class TeamViewTaskWriter:
         existing_keys = await records.keys(TEAM_VIEW_RECORD, prefix, team=self._team_id)
 
         deleted = 0
+        all_ok = True
         for key in existing_keys:
             if key not in expected_by_key:
                 if await self._delete_key(records, key):
                     deleted += 1
+                else:
+                    all_ok = False
 
         published = 0
         for row in active_rows:
             if await self.sync_record(row, now=moment, force=True):
                 published += 1
+            else:
+                all_ok = False
 
         # Clear any remaining dirty rows whose target state is deletion.
         dirty_rows = await asyncio.to_thread(self._repository.list_dirty_team_view_rows, self._team_id)
@@ -240,13 +252,18 @@ class TeamViewTaskWriter:
             if row.should_delete_team_view(moment):
                 if await self.sync_record(row, now=moment):
                     deleted += 1
+                else:
+                    all_ok = False
 
+        if all_ok:
+            self._startup_reconciled = True
         self._logger.info(
             "Reconciled team view task entries at startup. "
-            "event=team_view_tasks_reconciled team=%s published=%d deleted=%d",
+            "event=team_view_tasks_reconciled team=%s published=%d deleted=%d complete=%s",
             self._team_id,
             published,
             deleted,
+            all_ok,
         )
         return published, deleted
 

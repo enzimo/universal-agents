@@ -1948,6 +1948,7 @@ async def test_schedule_install_client_separate_installs_get_distinct_request_id
         team_id="team_1",
         task_id=str(token["bound_to"]["id"]),
         holder_agent_id="lead_1",
+        person_ref=person_ref,
     )
 
     sent_request_ids: list[str] = []

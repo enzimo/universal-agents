@@ -857,6 +857,7 @@ async def test_live_schedules_install_from_gateway_and_agent_task_under_operator
                 team_id=TEAM,
                 task_id="task-agent-sched-1",
                 holder_agent_id=lead_agent,
+                person_ref=ADA_REF,
             )
             team_audience = {
                 "installation": cluster.installation,

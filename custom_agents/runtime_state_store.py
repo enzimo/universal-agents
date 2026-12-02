@@ -109,6 +109,21 @@ class RuntimeStateStore:
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]:
         return self._repository.get_task_custody(team_id, task_ids)
 
+    def holds_local_scheduled_run(
+        self,
+        team_id: str,
+        agent_id: str,
+        *,
+        schedule_id: Optional[str],
+        root_task_id: Optional[str] = None,
+    ) -> bool:
+        return self._repository.holds_local_scheduled_run(
+            team_id,
+            agent_id,
+            schedule_id=schedule_id,
+            root_task_id=root_task_id,
+        )
+
     def save_task_runtime_task(
         self, *, owner_agent_id: str, task: TaskSnapshotRecord,
         task_plan_links: dict[str, str], task_objective_links: dict[str, str],

@@ -149,6 +149,8 @@ class GatewayTeamViewTasks:
         self._key_writers: dict[str, set[str]] = {}
         self._inactive_slots: OrderedDict[tuple[str, str], bool] = OrderedDict()
         self._delete_generations: OrderedDict[str, int] = OrderedDict()
+        self._cache_generation: int = 0
+        self._key_cache_generations: dict[str, int] = {}
         self.ready = asyncio.Event()
         self.running = False
 
@@ -238,10 +240,26 @@ class GatewayTeamViewTasks:
         while len(self._delete_generations) > self._max_inactive_sequences:
             self._delete_generations.popitem(last=False)
         removed = self._by_key.pop(key, None)
+        self._key_cache_generations.pop(key, None)
         if removed is not None and self._by_task_id.get(removed.task_id) == removed:
             self._by_task_id.pop(removed.task_id, None)
         for writer_runtime in tuple(self._key_writers.get(key, ())):
             self._mark_inactive_slot((key, writer_runtime), deleted=True)
+
+    def _evict_unseen_cached_key_on_catchup(self, key: str) -> None:
+        """Evict a pre-watch cached key not seen during initial catch-up without tombstoning (F9).
+
+        Only genuine KV delete events (``raw is None`` or ``read_report`` returning ``None``)
+        record a deleted tombstone in ``_inactive_slots``. Catch-up eviction must leave live
+        watch events and direct refreshes at the same sequence acceptable.
+        """
+
+        removed = self._by_key.pop(key, None)
+        self._key_cache_generations.pop(key, None)
+        if removed is not None and self._by_task_id.get(removed.task_id) == removed:
+            self._by_task_id.pop(removed.task_id, None)
+        for writer_runtime in tuple(self._key_writers.get(key, ())):
+            self._mark_inactive_slot((key, writer_runtime), deleted=False)
 
     def _accept_verified(self, key: str, verified: VerifiedRecord) -> Optional[VerifiedTeamViewTask]:
         task = _to_verified_task(self.team, key, verified)
@@ -271,6 +289,8 @@ class GatewayTeamViewTasks:
                 self._mark_inactive_slot((key, previous.writer_runtime), deleted=False)
         self._by_key[key] = task
         self._by_task_id[task.task_id] = task
+        self._cache_generation += 1
+        self._key_cache_generations[key] = self._cache_generation
         return task
 
     async def _verify_and_cache_raw(self, key: str, raw: bytes) -> Optional[VerifiedTeamViewTask]:
@@ -375,10 +395,27 @@ class GatewayTeamViewTasks:
         prefix_filter = f"{self.team}.task.*"
         caught_up = asyncio.Event()
         seen_on_init: set[str] = set()
+        watch_start_gen = self._cache_generation
+        pre_existing_keys = set(self._by_key)
         reconciled = False
 
-        async def _consume() -> None:
+        def _reconcile_caught_up() -> None:
             nonlocal reconciled
+            if reconciled:
+                return
+            # F9: Only evict keys that were already cached before this watch started and were not
+            # seen during catch-up nor freshly inserted/refreshed by lookup_task since watch start,
+            # and never stamp a deleted tombstone on catch-up eviction.
+            for stale_key in pre_existing_keys:
+                if stale_key in seen_on_init:
+                    continue
+                if self._key_cache_generations.get(stale_key, 0) > watch_start_gen:
+                    continue
+                self._evict_unseen_cached_key_on_catchup(stale_key)
+            reconciled = True
+            self.ready.set()
+
+        async def _consume() -> None:
             async for key, raw in records.watch(
                 TEAM_VIEW_RECORD,
                 prefix_filter,
@@ -388,11 +425,7 @@ class GatewayTeamViewTasks:
                 if stop.is_set():
                     return
                 if not reconciled and caught_up.is_set():
-                    for stale_key in list(self._by_key):
-                        if stale_key not in seen_on_init:
-                            self._delete_cached_key(stale_key)
-                    reconciled = True
-                    self.ready.set()
+                    _reconcile_caught_up()
                 if not reconciled:
                     seen_on_init.add(key)
                 if raw is None:
@@ -401,14 +434,8 @@ class GatewayTeamViewTasks:
                     await self._verify_and_cache_raw(key, raw)
 
         async def _mark_caught_up() -> None:
-            nonlocal reconciled
             await caught_up.wait()
-            if not reconciled:
-                for stale_key in list(self._by_key):
-                    if stale_key not in seen_on_init:
-                        self._delete_cached_key(stale_key)
-                reconciled = True
-                self.ready.set()
+            _reconcile_caught_up()
 
         consume_task = asyncio.create_task(_consume(), name=f"gateway_team_view_tasks_watch_{self.team}")
         caught_up_task = asyncio.create_task(_mark_caught_up(), name=f"gateway_team_view_tasks_init_{self.team}")

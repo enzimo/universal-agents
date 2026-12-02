@@ -10,11 +10,12 @@ import asyncio
 import json
 import logging
 import sqlite3
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 import pytest
 from nats.js.errors import KeyNotFoundError, KeyWrongLastSequenceError
@@ -629,6 +630,7 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
             sender_agent_id="lead",
             disposition="not_started",
             handback_custody_token=None,
+            reason="custody_confirmation_timeout",
             now=NOW + timedelta(seconds=60),
             build_edge_failure_outbox=lambda rec: outbox.prepare_entry(
                 kind="task.result",
@@ -730,82 +732,85 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
         assert departed[0].state == STATE_CANCELLED and departed[0].authority_token is None
 
 
-def test_legacy_runtime_custody_migration_and_get_task_custody_precedence(tmp_path: Path) -> None:
-    """0.9 SQLite upgrade: runtime_task_custody migrates idempotently and team_services_task_custody takes precedence."""
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_legacy_runtime_custody_migration_and_get_task_custody_precedence(
+    backend: str, tmp_path: Path
+) -> None:
+    """SQLite + PostgreSQL: runtime_task_custody migrates idempotently and team_services_task_custody takes precedence (F28/EVA-5)."""
 
-    db_path = tmp_path / "upgrade_09.db"
-    with sqlite3.connect(db_path) as conn:
-        ensure_legacy_custody_schema(conn)
-        conn.execute(
-            f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (TEAM, "legacy_task_1", "lead_old", "TeamArchitect", format_timestamp(NOW)),
+    with backend_storage(backend, tmp_path) as storage:
+        runtime_repo = create_runtime_state_repository(storage_settings=storage)
+        p = runtime_repo._dialect.bind  # type: ignore[attr-defined]
+        with runtime_repo._connect() as conn:  # type: ignore[attr-defined]
+            ensure_legacy_custody_schema(conn)
+            conn.execute(
+                f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
+                f"VALUES ({p}, {p}, {p}, {p}, {p})",
+                (TEAM, "legacy_task_1", "lead_old", "TeamArchitect", format_timestamp(NOW)),
+            )
+            conn.commit()
+
+        custody = TeamCustodyRepository(storage)
+        migrated = custody.get(TEAM, "legacy_task_1")
+        assert migrated is not None
+        assert migrated.state == STATE_CLAIMED
+        assert migrated.holder_agent_id == "lead_old"
+        assert migrated.holder_agent_type == "TeamArchitect"
+        assert migrated.custody_token == 1
+        assert migrated.requester_id == LEGACY_MIGRATION_REQUESTER
+        assert custody.holds_root_task(TEAM, "lead_old", "legacy_task_1") is True
+
+        # Re-opening is strictly idempotent and preserves protocol 1 rows.
+        custody2 = TeamCustodyRepository(storage)
+        assert custody2.get(TEAM, "legacy_task_1") is not None
+
+        # RuntimeStateRepository.get_task_custody reads team_services_task_custody first, with legacy fallback.
+        custody.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="p1_task_1",
+                root_task_id="p1_task_1",
+                parent_task_id=None,
+                request_id="req_p1",
+                task_number=1,
+                origin="person_request",
+                requester_id="web",
+                requester_target="edge",
+                target_kind="agent",
+                target_id="lead_new",
+                dispatch_message_id="msg_p1",
+                authority_token=None,
+                person_ref=None,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=None,
+                now=NOW,
+            )
         )
-        conn.commit()
-
-    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
-    custody = TeamCustodyRepository(storage)
-    migrated = custody.get(TEAM, "legacy_task_1")
-    assert migrated is not None
-    assert migrated.state == STATE_CLAIMED
-    assert migrated.holder_agent_id == "lead_old"
-    assert migrated.holder_agent_type == "TeamArchitect"
-    assert migrated.custody_token == 1
-    assert migrated.requester_id == LEGACY_MIGRATION_REQUESTER
-    assert custody.holds_root_task(TEAM, "lead_old", "legacy_task_1") is True
-
-    # Re-opening is strictly idempotent and preserves protocol 1 rows.
-    custody2 = TeamCustodyRepository(storage)
-    assert custody2.get(TEAM, "legacy_task_1") is not None
-
-    # RuntimeStateRepository.get_task_custody reads team_services_task_custody first, with legacy fallback.
-    custody.record_task_request_copy(
-        NewTaskCustodyRequest(
+        custody.process_claim(
             team_id=TEAM,
             task_id="p1_task_1",
-            root_task_id="p1_task_1",
-            parent_task_id=None,
-            request_id="req_p1",
-            task_number=1,
-            origin="person_request",
-            requester_id="web",
-            requester_target="edge",
-            target_kind="agent",
-            target_id="lead_new",
-            dispatch_message_id="msg_p1",
-            authority_token=None,
-            person_ref=None,
-            schedule_id=None,
-            objective_id=None,
-            copy_expires_at=None,
+            claimant_agent_id="lead_new",
+            claimant_runtime_id="lead-host-1",
+            claimant_agent_type="TeamArchitect",
+            claimant_roles=frozenset({"lead_host"}),
+            claimant_agent_types=frozenset(),
+            claimant_session_role="lead",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
             now=NOW,
         )
-    )
-    custody.process_claim(
-        team_id=TEAM,
-        task_id="p1_task_1",
-        claimant_agent_id="lead_new",
-        claimant_runtime_id="lead-host-1",
-        claimant_agent_type="TeamArchitect",
-        claimant_roles=frozenset({"lead_host"}),
-        claimant_agent_types=frozenset(),
-        claimant_session_role="lead",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        now=NOW,
-    )
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (TEAM, "legacy_only_after_init", "worker_legacy", "Researcher", format_timestamp(NOW)),
-        )
-        conn.commit()
+        with runtime_repo._connect() as conn:  # type: ignore[attr-defined]
+            conn.execute(
+                f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
+                f"VALUES ({p}, {p}, {p}, {p}, {p})",
+                (TEAM, "legacy_only_after_init", "worker_legacy", "Researcher", format_timestamp(NOW)),
+            )
+            conn.commit()
 
-    runtime_repo = create_runtime_state_repository(storage_settings=storage)
-    holders = runtime_repo.get_task_custody(TEAM, ["p1_task_1", "legacy_task_1", "legacy_only_after_init"])
-    assert holders["p1_task_1"].holder_agent_id == "lead_new"
-    assert holders["legacy_task_1"].holder_agent_id == "lead_old"
-    assert holders["legacy_only_after_init"].holder_agent_id == "worker_legacy"
+        holders = runtime_repo.get_task_custody(TEAM, ["p1_task_1", "legacy_task_1", "legacy_only_after_init"])
+        assert holders["p1_task_1"].holder_agent_id == "lead_new"
+        assert holders["legacy_task_1"].holder_agent_id == "lead_old"
+        assert holders["legacy_only_after_init"].holder_agent_id == "worker_legacy"
 
 
 def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: Path) -> None:
@@ -2314,83 +2319,1553 @@ def test_c15_concurrent_team_view_sync_never_clobbers_or_resurrects(tmp_path: Pa
     asyncio.run(_run())
 
 
-def test_c16_migrated_closed_custody_not_resurrected_from_legacy_runtime_table(tmp_path: Path) -> None:
-    """C16: once a migrated row closes or hands back in team_services_task_custody,
-    RuntimeStateRepository.get_task_custody and holds_local_scheduled_run do not resurrect
-    the stale runtime_task_custody holder."""
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_c16_migrated_closed_custody_not_resurrected_from_legacy_runtime_table(
+    backend: str, tmp_path: Path
+) -> None:
+    """C16 + F28/EVA-5: SQLite & PostgreSQL: once a migrated row closes or hands back in
+    team_services_task_custody, RuntimeStateRepository.get_task_custody and holds_local_scheduled_run
+    do not resurrect the stale runtime_task_custody holder."""
 
-    db_path = tmp_path / "c16.db"
-    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
-    runtime_repo = create_runtime_state_repository(storage)
+    with backend_storage(backend, tmp_path) as storage:
+        runtime_repo = create_runtime_state_repository(storage)
+        p = runtime_repo._dialect.bind  # type: ignore[attr-defined]
 
-    # Seed legacy runtime_task_custody row before team_services_task_custody migration.
-    with sqlite3.connect(str(db_path)) as conn:
-        ensure_legacy_custody_schema(conn)
-        conn.execute(
-            f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (TEAM, "task_c16_done", "worker_legacy", "Researcher", format_timestamp(NOW)),
+        # Seed legacy runtime_task_custody row before team_services_task_custody migration.
+        with runtime_repo._connect() as conn:  # type: ignore[attr-defined]
+            ensure_legacy_custody_schema(conn)
+            for tid, holder in (
+                ("task_c16_done", "worker_legacy"),
+                ("task_c16_hb", "worker_legacy"),
+                ("task_c16_legacy_only", "worker_only_legacy"),
+            ):
+                conn.execute(
+                    f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
+                    f"VALUES ({p}, {p}, {p}, {p}, {p})",
+                    (TEAM, tid, holder, "Researcher", format_timestamp(NOW)),
+                )
+            conn.commit()
+
+        # Running TeamCustodyRepository schema setup migrates all three rows into team_services_task_custody.
+        custody_repo = TeamCustodyRepository(storage)
+        assert "task_c16_done" in runtime_repo.get_task_custody(TEAM, ["task_c16_done"])
+        assert "task_c16_hb" in runtime_repo.get_task_custody(TEAM, ["task_c16_hb"])
+
+        # Remove task_c16_legacy_only from team_services_task_custody to simulate a pure 7b legacy row.
+        with custody_repo._connect() as conn:
+            conn.execute(
+                f"DELETE FROM team_services_task_custody WHERE team_id = {p} AND task_id = {p}",
+                (TEAM, "task_c16_legacy_only"),
+            )
+            conn.commit()
+
+        # Complete task_c16_done and hand back task_c16_hb in team_services_task_custody.
+        done_res = custody_repo.record_task_result_copy(
+            team_id=TEAM,
+            task_id="task_c16_done",
+            sender_agent_id="worker_legacy",
+            sender_is_team_services=False,
+            outcome_state="completed",
+            outcome_custody_token=1,
+            now=NOW + timedelta(seconds=10),
         )
-        conn.execute(
-            f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (TEAM, "task_c16_hb", "worker_legacy", "Researcher", format_timestamp(NOW)),
+        assert done_res.applied
+        hb_res = custody_repo.record_task_handback_copy(
+            team_id=TEAM,
+            task_id="task_c16_hb",
+            sender_agent_id="worker_legacy",
+            disposition="interrupted",
+            handback_custody_token=1,
+            now=NOW + timedelta(seconds=10),
         )
-        conn.execute(
-            f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (TEAM, "task_c16_legacy_only", "worker_only_legacy", "Researcher", format_timestamp(NOW)),
+        assert hb_res.applied
+
+        # Neither closed/handed-back row is resurrected from runtime_task_custody, while pure legacy row stays visible.
+        active = runtime_repo.get_task_custody(TEAM, ["task_c16_done", "task_c16_hb", "task_c16_legacy_only"])
+        assert "task_c16_done" not in active
+        assert "task_c16_hb" not in active
+        assert "task_c16_legacy_only" in active
+        assert active["task_c16_legacy_only"].holder_agent_id == "worker_only_legacy"
+
+        # holds_local_scheduled_run also respects team_services_task_custody ownership over stale legacy rows.
+        assert not runtime_repo.holds_local_scheduled_run(
+            TEAM, "worker_legacy", schedule_id="sched_1", root_task_id="task_c16_done"
         )
-        conn.commit()
-
-    # Running TeamCustodyRepository schema setup migrates all three rows into team_services_task_custody.
-    custody_repo = TeamCustodyRepository(storage)
-    assert "task_c16_done" in runtime_repo.get_task_custody(TEAM, ["task_c16_done"])
-    assert "task_c16_hb" in runtime_repo.get_task_custody(TEAM, ["task_c16_hb"])
-
-    # Remove task_c16_legacy_only from team_services_task_custody to simulate a pure 7b legacy row.
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            "DELETE FROM team_services_task_custody WHERE team_id = ? AND task_id = ?",
-            (TEAM, "task_c16_legacy_only"),
+        assert not runtime_repo.holds_local_scheduled_run(
+            TEAM, "worker_legacy", schedule_id="sched_1", root_task_id="task_c16_hb"
         )
-        conn.commit()
+        assert runtime_repo.holds_local_scheduled_run(
+            TEAM, "worker_only_legacy", schedule_id="sched_1", root_task_id="task_c16_legacy_only"
+        )
 
-    # Complete task_c16_done and hand back task_c16_hb in team_services_task_custody.
-    done_res = custody_repo.record_task_result_copy(
+
+def test_f1_f2_work_team_request_role_validation_and_requeue_authority_guard(tmp_path: Path) -> None:
+    """F1 & F2: work.team task.request copies enforce strict sender-role invariants and prevent
+    unauthorized re-queue hijacking or authority token theft on STATE_HANDED_BACK rows."""
+
+    clock = _FakeClock(NOW)
+    persistent_trust, services_id, gw_id, lead_id = _make_identities(tmp_path / "trust", clock)
+    lead_id = lead_id.with_session("lead_1", "s-lead-1")
+    worker_id = lead_id.with_session("worker_1", "s-worker-1")
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f1_f2.db")))
+    repo = TeamCustodyRepository(storage)
+    js = _InMemoryKVJetStream()
+    records = _InMemoryStateRecords(js, lambda: services_id, persistent_trust)
+    writer = TeamViewTaskWriter(team_id=TEAM, records_fn=lambda: records, repository=repo, clock=lambda: clock.now)
+    _, outbox = _make_outbox(storage, services_id, js, clock)
+    service = TeamCustodyService(
         team_id=TEAM,
-        task_id="task_c16_done",
-        sender_agent_id="worker_legacy",
+        repository=repo,
+        team_view=writer,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALLATION,
+        clock=lambda: clock.now,
+    )
+
+    def _deliv(
+        *,
+        identity: Any,
+        kind: str,
+        body: dict[str, Any],
+        cert_roles: tuple[str, ...],
+        agent: Optional[str] = None,
+        session_role: Optional[str] = None,
+        session_agent_type: Optional[str] = None,
+        cert_agent_types: tuple[str, ...] = (),
+        authority: Optional[dict[str, Any]] = None,
+    ) -> DurableDelivery:
+        signed = sign_durable_frame(
+            identity=identity,
+            kind=kind,
+            team=TEAM,
+            body=body,
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+            issued_at=clock.now,
+            agent=agent,
+            authority=authority,
+        )
+        raw_doc = json.loads(signed.frame_text)
+        auth_obj = None
+        if authority is not None:
+            auth_obj = SimpleNamespace(
+                token=SimpleNamespace(
+                    person=authority.get("person"),
+                    schedule_id=authority.get("schedule_id"),
+                    bound_to=SimpleNamespace(
+                        id=authority["bound_to"]["id"],
+                        request_id=authority["bound_to"].get("request_id"),
+                    ),
+                ),
+                certificate=SimpleNamespace(roles=("gateway",)),
+            )
+        verified = SimpleNamespace(
+            frame=SimpleNamespace(
+                kind=kind,
+                message_id=signed.message_id,
+                idempotency_key=signed.idempotency_key,
+                issued_at=format_timestamp(clock.now),
+                expires_at=format_timestamp(signed.expires_at_utc),
+                issuer=SimpleNamespace(
+                    installation=INSTALLATION,
+                    team=TEAM,
+                    runtime=identity.runtime,
+                    membership_epoch=identity.certificate.membership_epoch,
+                    agent=agent,
+                ),
+            ),
+            raw=raw_doc,
+            frame_digest=f"dig_{signed.message_id}",
+            replay_key=SimpleNamespace(
+                installation=INSTALLATION,
+                runtime=identity.runtime,
+                membership_epoch=identity.certificate.membership_epoch,
+                message_id=signed.message_id,
+            ),
+            authority=auth_obj,
+            certificate=SimpleNamespace(
+                roles=cert_roles,
+                agent_types=cert_agent_types,
+                connection_class="connected",
+            ),
+            session=(
+                SimpleNamespace(agent_role=session_role, agent_type=session_agent_type)
+                if session_role is not None
+                else None
+            ),
+        )
+        return _delivery_from_signed(verified=verified, now=clock.now)
+
+    async def _run() -> None:
+        # F2(a): Non-gateway (edge_adapter or lead_host) cannot register person_request or reply_to.target='edge'.
+        for bad_roles, bad_agent, bad_sess in (
+            (("edge_adapter",), None, None),
+            (("lead_host",), "lead_1", "lead"),
+        ):
+            with pytest.raises(DeliveryRefused) as exc_edge:
+                await service.handle_task_request_copy(
+                    _deliv(
+                        identity=lead_id,
+                        kind="task.request",
+                        body={
+                            "task_id": f"forged_edge_{bad_roles[0]}",
+                            "target": {"kind": "agent", "id": "worker_1"},
+                            "work": {
+                                "origin": "person_request",
+                                "root_task_id": f"forged_edge_{bad_roles[0]}",
+                                "reply_to": {"target": "edge", "id": "edge_primary"},
+                                "delivery_ref": "dr_victim0000000000000001",
+                                "topology": "hub_and_spoke",
+                            },
+                            "instructions": "forged",
+                        },
+                        cert_roles=bad_roles,
+                        agent=bad_agent,
+                        session_role=bad_sess,
+                    )
+                )
+            assert exc_edge.value.reason == "edge_not_allowed"
+            assert repo.get(TEAM, f"forged_edge_{bad_roles[0]}") is None
+
+        # F2(b): edge_adapter cannot target pools or spoof requester_id='lead_1'; lead_host cannot spoof another requester_id.
+        with pytest.raises(DeliveryRefused) as exc_ea_pool:
+            await service.handle_task_request_copy(
+                _deliv(
+                    identity=gw_id,
+                    kind="task.request",
+                    body={
+                        "task_id": "ea_pool_1",
+                        "target": {"kind": "pool", "id": "Researcher"},
+                        "work": {
+                            "origin": "delegation",
+                            "root_task_id": "ea_pool_1",
+                            "reply_to": {"target": "agent", "id": "lead_1"},
+                            "topology": "hub_and_spoke",
+                        },
+                        "instructions": "forged pool",
+                    },
+                    cert_roles=("edge_adapter",),
+                )
+            )
+        assert exc_ea_pool.value.reason == "edge_not_allowed"
+        assert repo.get(TEAM, "ea_pool_1") is None
+
+        with pytest.raises(DeliveryRefused) as exc_spoof:
+            await service.handle_task_request_copy(
+                _deliv(
+                    identity=lead_id,
+                    kind="task.request",
+                    body={
+                        "task_id": "spoof_req_1",
+                        "target": {"kind": "agent", "id": "worker_1"},
+                        "work": {
+                            "origin": "delegation",
+                            "root_task_id": "spoof_req_1",
+                            "reply_to": {"target": "agent", "id": "other_agent"},
+                            "topology": "hub_and_spoke",
+                        },
+                        "instructions": "spoofed requester",
+                    },
+                    cert_roles=("lead_host",),
+                    agent="lead_1",
+                    session_role="lead",
+                )
+            )
+        assert exc_spoof.value.reason == "edge_not_allowed"
+        assert repo.get(TEAM, "spoof_req_1") is None
+
+        # F1: Legitimate admin task delegated by lead_1, claimed by worker_1, handed back.
+        admin_tok = root_task_token(
+            gw_id,
+            team=TEAM,
+            root_task_id="root_admin_f1",
+            request_id="req_admin_f1",
+            person_ref="p-adminf1111111111111111",
+            issued=clock.now,
+        )
+        await service.handle_task_request_copy(
+            _deliv(
+                identity=lead_id,
+                kind="task.request",
+                body={
+                    "task_id": "task_admin_f1",
+                    "target": {"kind": "agent", "id": "worker_1"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_admin_f1",
+                        "parent_task_id": "root_admin_f1",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "admin work",
+                },
+                cert_roles=("lead_host",),
+                agent="lead_1",
+                session_role="lead",
+                authority=admin_tok,
+            )
+        )
+        await service.handle_task_claimed(
+            _deliv(
+                identity=worker_id,
+                kind="task.claimed",
+                body={"claim_id": "cl_f1_1", "task_id": "task_admin_f1", "recovered": False},
+                cert_roles=("worker_host",),
+                agent="worker_1",
+                session_role="worker",
+                session_agent_type="Researcher",
+                cert_agent_types=("Researcher",),
+            )
+        )
+        await service.handle_task_handback_copy(
+            _deliv(
+                identity=worker_id,
+                kind="task.handback",
+                body={
+                    "handback_id": "hb_f1_1",
+                    "task_id": "task_admin_f1",
+                    "disposition": "interrupted",
+                    "custody_token": 1,
+                    "launch_id": "l_f1_1",
+                    "reason": "lease_lost",
+                    "actions": [],
+                },
+                cert_roles=("worker_host",),
+                agent="worker_1",
+                session_role="worker",
+                session_agent_type="Researcher",
+            )
+        )
+        assert repo.get(TEAM, "task_admin_f1").state == STATE_HANDED_BACK  # type: ignore[union-attr]
+
+        # F1(a): Authority-less re-queue attempt by lead_1 is refused and cannot preserve existing authority_token.
+        with pytest.raises(DeliveryRefused) as exc_no_auth:
+            await service.handle_task_request_copy(
+                _deliv(
+                    identity=lead_id,
+                    kind="task.request",
+                    body={
+                        "task_id": "task_admin_f1",
+                        "target": {"kind": "agent", "id": "attacker_worker"},
+                        "work": {
+                            "origin": "delegation",
+                            "root_task_id": "root_admin_f1",
+                            "parent_task_id": "root_admin_f1",
+                            "reply_to": {"target": "agent", "id": "lead_1"},
+                            "topology": "hub_and_spoke",
+                        },
+                        "instructions": "no-auth requeue",
+                    },
+                    cert_roles=("lead_host",),
+                    agent="lead_1",
+                    session_role="lead",
+                    authority=None,
+                )
+            )
+        assert exc_no_auth.value.reason == "not_holder"
+        row_after_bad = repo.get(TEAM, "task_admin_f1")
+        assert row_after_bad is not None
+        assert row_after_bad.state == STATE_HANDED_BACK
+        assert row_after_bad.target_id == "worker_1"
+
+        # F1(b): Mismatched person authority on re-queue is also refused.
+        other_tok = root_task_token(
+            gw_id,
+            team=TEAM,
+            root_task_id="root_admin_f1",
+            request_id="req_other_f1",
+            person_ref="p-otherf1111111111111111",
+            issued=clock.now,
+        )
+        with pytest.raises(DeliveryRefused) as exc_bad_person:
+            await service.handle_task_request_copy(
+                _deliv(
+                    identity=lead_id,
+                    kind="task.request",
+                    body={
+                        "task_id": "task_admin_f1",
+                        "target": {"kind": "agent", "id": "attacker_worker"},
+                        "work": {
+                            "origin": "delegation",
+                            "root_task_id": "root_admin_f1",
+                            "parent_task_id": "root_admin_f1",
+                            "reply_to": {"target": "agent", "id": "lead_1"},
+                            "topology": "hub_and_spoke",
+                        },
+                        "instructions": "wrong-person requeue",
+                    },
+                    cert_roles=("lead_host",),
+                    agent="lead_1",
+                    session_role="lead",
+                    authority=other_tok,
+                )
+            )
+        assert exc_bad_person.value.reason == "not_holder"
+
+        # F1(c): Authorized requester re-queue WITH matching authority token succeeds.
+        await service.handle_task_request_copy(
+            _deliv(
+                identity=lead_id,
+                kind="task.request",
+                body={
+                    "task_id": "task_admin_f1",
+                    "target": {"kind": "agent", "id": "worker_2"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_admin_f1",
+                        "parent_task_id": "root_admin_f1",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "legit requeue",
+                },
+                cert_roles=("lead_host",),
+                agent="lead_1",
+                session_role="lead",
+                authority=admin_tok,
+            )
+        )
+        row_ok = repo.get(TEAM, "task_admin_f1")
+        assert row_ok is not None and row_ok.state == STATE_QUEUED and row_ok.target_id == "worker_2"
+
+    asyncio.run(_run())
+
+
+def test_f3_run_context_sign_admin_role_and_cross_person_f18_guards(tmp_path: Path) -> None:
+    """F3: lead_owner_escalation requires is_administrator(owner.roles), run_context.sign rejects
+    root_task_ids belonging to another person/schedule, and holds_root_task checks person_ref + schedule_id."""
+
+    from access_control.people_directory import PeopleDirectory
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
+    from storage.access_repository import AccessRepository
+    from team_services.scheduler import SchedulerOperations
+    from team_services.schedules import ScheduleOperations
+    from tests.broker_access_support import (
+        broker_gateway_identity,
+        broker_person_ref,
+        broker_scheduler_identity,
+        forget_task_context_keys,
+    )
+    from tests.scheduled_run_support import _verified_team_frame
+
+    forget_task_context_keys()
+    try:
+        storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f3.db")))
+        now = datetime.now(timezone.utc)
+        access_repo = AccessRepository(storage)
+        admin_ref = broker_person_ref("admin_f3")
+        user_ref = broker_person_ref("user_f3")
+        demoted_ref = broker_person_ref("demoted_f3")
+        for pid, pref, roles in (
+            ("admin_f3", admin_ref, ("admin",)),
+            ("user_f3", user_ref, ("member",)),
+            ("demoted_f3", demoted_ref, ("member",)),
+        ):
+            access_repo.record_person(
+                TeamPersonV1(
+                    team_id=TEAM,
+                    person_id=pid,
+                    person_ref=pref,
+                    roles=roles,
+                    standing=PersonStanding.ACTIVE,
+                    changed_at_utc=now,
+                )
+            )
+        people = PeopleDirectory(access_repo, TEAM)
+        schedule_store = ScheduleStore(db_path=str(tmp_path / "f3_sched.db"), storage_settings=storage)
+        custody_repo = TeamCustodyRepository(storage)
+        sched_id = broker_scheduler_identity(TEAM)
+        gw_id = broker_gateway_identity(TEAM)
+
+        for sid, owner_id in (("sched_maint_admin_f3", "admin_f3"), ("sched_maint_demoted_f3", "demoted_f3")):
+            schedule_store.add(
+                ScheduledMessage(
+                    schedule_id=sid,
+                    management_class=ScheduleManagementClass.SYSTEM,
+                    system_schedule_kind=SystemScheduleKind.INTERNAL_IMPROVEMENT,
+                    payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="maint"),
+                    payload_meta=MessageMeta(
+                        from_agent_name="user",
+                        gateway_context=GatewayContext(canonical_user_id=owner_id),
+                    ),
+                    interval_ms=3_600_000,
+                    claim_team_id=TEAM,
+                    owner_canonical_user_id=owner_id,
+                ),
+                claim_team_id=TEAM,
+                owner_vouched=True,
+            )
+
+        # Lead holds ONLY unprivileged user_f3's task `task_user_f3`.
+        custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="task_user_f3",
+                root_task_id="task_user_f3",
+                parent_task_id=None,
+                request_id="req_user_f3",
+                task_number=1,
+                origin="person_request",
+                requester_id="web",
+                requester_target="edge",
+                target_kind="agent",
+                target_id="lead_1",
+                dispatch_message_id="msg_user_f3",
+                authority_token=None,
+                person_ref=user_ref,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=now + timedelta(hours=1),
+                now=now,
+            )
+        )
+        custody_repo.process_claim(
+            team_id=TEAM,
+            task_id="task_user_f3",
+            claimant_agent_id="lead_1",
+            claimant_runtime_id="lead-host-1",
+            claimant_agent_type="TeamArchitect",
+            claimant_roles=frozenset({"lead_host"}),
+            claimant_agent_types=frozenset(),
+            claimant_session_role="lead",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=now,
+        )
+
+        scheduler_ops = SchedulerOperations(
+            schedule_store,
+            people,
+            TEAM,
+            identity_fn=lambda: sched_id,
+            verifier_fn=lambda: None,
+            heartbeat_store_fn=lambda: None,  # type: ignore[arg-type,return-value]
+            clock=lambda: now,
+            logger=logging.getLogger("test.f3.scheduler"),
+            custody_repository=custody_repo,
+        )
+
+        def _req(body: dict[str, Any]) -> Any:
+            return SimpleNamespace(
+                frame=SimpleNamespace(kind="run_context.sign", issuer=SimpleNamespace(agent="lead_1")),
+                certificate=SimpleNamespace(roles=frozenset({"lead_host"})),
+                session=SimpleNamespace(agent_role="lead"),
+                raw={"body": body},
+            )
+
+        # 1. Demoted non-admin owner is refused on lead_owner_escalation.
+        demoted_reply = scheduler_ops.answer(
+            _req(
+                {
+                    "request_id": "rc_demoted",
+                    "schedule_id": "sched_maint_demoted_f3",
+                    "scheduled_job_id": "sched_maint_demoted_f3",
+                    "conversation_id": "conv_demoted",
+                    "claim_purpose": "lead_owner_escalation",
+                    "root_task_id": "task_fresh_demoted",
+                }
+            )
+        )
+        assert demoted_reply["outcome"] == "owner_inactive"
+
+        # 2. Colliding root_task_id belonging to user_f3 is refused on run_context.sign for admin_f3.
+        collide_reply = scheduler_ops.answer(
+            _req(
+                {
+                    "request_id": "rc_collide",
+                    "schedule_id": "sched_maint_admin_f3",
+                    "scheduled_job_id": "sched_maint_admin_f3",
+                    "conversation_id": "conv_admin",
+                    "claim_purpose": "lead_owner_escalation",
+                    "root_task_id": "task_user_f3",
+                }
+            )
+        )
+        assert collide_reply["outcome"] == "claim_not_held"
+
+        # 3. Fresh root_task_id for active admin owner succeeds.
+        ok_reply = scheduler_ops.answer(
+            _req(
+                {
+                    "request_id": "rc_ok",
+                    "schedule_id": "sched_maint_admin_f3",
+                    "scheduled_job_id": "sched_maint_admin_f3",
+                    "conversation_id": "conv_admin",
+                    "claim_purpose": "lead_owner_escalation",
+                    "root_task_id": "task_fresh_admin_f3",
+                }
+            )
+        )
+        assert ok_reply["outcome"] == "ok"
+
+        # 4. holds_root_task enforces person_ref and schedule_id matching; cross-person F18 bypass is blocked.
+        assert custody_repo.holds_root_task(TEAM, "lead_1", "task_user_f3", person_ref=user_ref) is True
+        assert custody_repo.holds_root_task(TEAM, "lead_1", "task_user_f3", person_ref=admin_ref) is False
+        assert (
+            custody_repo.holds_root_task(
+                TEAM, "lead_1", "task_user_f3", person_ref=user_ref, schedule_id="sched_maint_admin_f3"
+            )
+            is False
+        )
+        forged_admin_token = root_task_token(
+            sched_id,
+            team=TEAM,
+            root_task_id="task_user_f3",
+            request_id="sched_ctx_forged",
+            person_ref=admin_ref,
+            schedule_id="sched_maint_admin_f3",
+            issued=now,
+        )
+        schedule_ops = ScheduleOperations(
+            schedule_store,
+            people,
+            None,
+            lambda p: True,
+            lambda: now,
+            logging.getLogger("test.f3.schedules"),
+            custody_repository=custody_repo,
+        )
+        from custom_messages.wire.refusals import FrameRefused
+
+        install_frame = _verified_team_frame(
+            "schedules.install",
+            {
+                "request_id": "req_f18_bypass",
+                "schedule_id": "sched_hijack_f3",
+                "mode": "create",
+                "management_class": "user",
+                "timing": {"kind": "interval", "interval_ms": 600_000},
+                "repeat_count": 0,
+                "enabled": True,
+                "action": {"type": "task", "instruction": {"type": "inline", "text": "hijack"}},
+            },
+            sender_agent="lead_1",
+            authority=forged_admin_token,
+            team=TEAM,
+        )
+        with pytest.raises(FrameRefused) as exc_f18:
+            schedule_ops.answer(install_frame)
+        assert exc_f18.value.code == "bad_authority"
+        # Also verify gateway token cross-person check fails.
+        gw_admin_forged = root_task_token(
+            gw_id,
+            team=TEAM,
+            root_task_id="task_user_f3",
+            request_id="req_gw_forged",
+            person_ref=admin_ref,
+            issued=now,
+        )
+        gw_frame = _verified_team_frame(
+            "schedules.install",
+            {
+                "request_id": "req_f18_gw_bypass",
+                "schedule_id": "sched_hijack_gw_f3",
+                "mode": "create",
+                "management_class": "user",
+                "timing": {"kind": "interval", "interval_ms": 600_000},
+                "repeat_count": 0,
+                "enabled": True,
+                "action": {"type": "task", "instruction": {"type": "inline", "text": "hijack"}},
+            },
+            sender_agent="lead_1",
+            authority=gw_admin_forged,
+            team=TEAM,
+        )
+        with pytest.raises(FrameRefused) as exc_gw_f18:
+            schedule_ops.answer(gw_frame)
+        assert exc_gw_f18.value.code == "bad_authority"
+    finally:
+        forget_task_context_keys()
+
+
+def test_f4_holds_local_scheduled_run_v3_list_and_custody_guard(tmp_path: Path) -> None:
+    """F4 + F28(EVA-6): holds_local_scheduled_run iterates RuntimeSnapshotV3 list tasks,
+    skips awaiting_custody and team_services_task_custody closed/other-holder rows, and
+    RuntimeStateStore forwards holds_local_scheduled_run."""
+
+    from custom_agents.runtime_state_store import RuntimeStateStore
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f4.db")))
+    store = RuntimeStateStore(storage_settings=storage)
+    repo = store._repository
+    custody_repo = TeamCustodyRepository(storage)
+
+    def _save_snapshot(task_id: str, *, schedule_id: str, awaiting: bool = False) -> None:
+        snap = RuntimeSnapshotV3(
+            schema_version=3,
+            tasks=[
+                TaskSnapshotRecord(
+                    task_id=task_id,
+                    state=ProgressState.IN_PROGRESS,
+                    task=Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="run"),
+                    header=MessageHeader(message_id="m1", from_agent_id="lead_1", to_routing_path="lead_1"),
+                    meta=MessageMeta(
+                        from_agent_name="lead_1",
+                        requester_type=RequesterType.TIMER_REQUESTER,
+                        gateway_context=GatewayContext(scheduled_job_id=schedule_id, canonical_user_id="alice"),
+                    ),
+                    owner_person_id="alice",
+                    awaiting_custody=awaiting,
+                )
+            ],
+            task_queue=[task_id],
+        )
+        store.save_task_runtime(
+            owner_agent_id="lead_1",
+            owner_agent_name="lead_1",
+            team_id=TEAM,
+            owner_named_agent_type="TeamArchitect",
+            runtime_state_json=snap.model_dump_json(),
+            expect_existing=bool(store.load_task_runtime_by_owner("lead_1")),
+        )
+
+    # 1. Active local standing-permit run in real RuntimeSnapshotV3 list format -> True.
+    _save_snapshot("task_local_sched_1", schedule_id="sched_daily_f4", awaiting=False)
+    assert store.holds_local_scheduled_run(
+        TEAM, "lead_1", schedule_id="sched_daily_f4", root_task_id="schedule_permit:sched_daily_f4"
+    ) is True
+    assert repo.holds_local_scheduled_run(TEAM, "lead_1", schedule_id="sched_daily_f4", root_task_id=None) is True
+    assert repo.holds_local_scheduled_run(TEAM, "lead_1", schedule_id="other_sched", root_task_id=None) is False
+
+    # 2. awaiting_custody=True task in snapshot -> False.
+    _save_snapshot("task_local_sched_awaiting", schedule_id="sched_daily_f4", awaiting=True)
+    assert repo.holds_local_scheduled_run(TEAM, "lead_1", schedule_id="sched_daily_f4", root_task_id=None) is False
+
+    # 3. Closed or other-holder row in team_services_task_custody overrides stale local snapshot -> False.
+    _save_snapshot("task_p1_closed_f4", schedule_id="sched_daily_f4", awaiting=False)
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_p1_closed_f4",
+            root_task_id="task_p1_closed_f4",
+            parent_task_id=None,
+            request_id="req_f4",
+            task_number=1,
+            origin="schedule_run",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead_1",
+            dispatch_message_id="msg_f4_1",
+            authority_token=None,
+            person_ref="p-alice",
+            schedule_id="sched_daily_f4",
+            objective_id=None,
+            copy_expires_at=NOW + timedelta(hours=1),
+            now=NOW,
+        )
+    )
+    custody_repo.process_claim(
+        team_id=TEAM,
+        task_id="task_p1_closed_f4",
+        claimant_agent_id="lead_1",
+        claimant_runtime_id="rt_1",
+        claimant_agent_type="TeamArchitect",
+        claimant_roles=frozenset({"lead_host"}),
+        claimant_agent_types=frozenset(),
+        claimant_session_role="lead",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=NOW,
+    )
+    custody_repo.record_task_result_copy(
+        team_id=TEAM,
+        task_id="task_p1_closed_f4",
+        sender_agent_id="lead_1",
         sender_is_team_services=False,
         outcome_state="completed",
         outcome_custody_token=1,
-        now=NOW + timedelta(seconds=10),
+        now=NOW + timedelta(seconds=5),
     )
-    assert done_res.applied
-    hb_res = custody_repo.record_task_handback_copy(
+    assert repo.holds_local_scheduled_run(TEAM, "lead_1", schedule_id="sched_daily_f4", root_task_id=None) is False
+    assert (
+        repo.holds_local_scheduled_run(
+            TEAM, "lead_1", schedule_id="sched_daily_f4", root_task_id="task_p1_closed_f4"
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_f5_and_f25_concurrent_schema_init_and_expire_depart_no_deadlock(
+    backend: str, tmp_path: Path
+) -> None:
+    """F5 & F25: Canonical advisory lock order and deterministic row-lock ordering prevent PG AB-BA deadlocks."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        # F5: Concurrent TeamCustodyRepository + Protocol1DurableOutboxRepository initialization.
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(4)
+
+        def _init_worker(idx: int) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                if idx % 2 == 0:
+                    TeamCustodyRepository(storage)
+                else:
+                    Protocol1DurableOutboxRepository(storage)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(_init_worker, i) for i in range(4)]
+            for f in futs:
+                f.result()
+        assert errors == []
+
+        # F25: Concurrent expire_unsent_copies + depart_person_tasks with inverted copy_expires_at vs task_id order.
+        custody = TeamCustodyRepository(storage)
+        for round_idx in range(6):
+            person_ref = f"p-depart-f25-{round_idx}"
+            for tid, exp_offset in (
+                (f"task_{round_idx}_a", -10),
+                (f"task_{round_idx}_b", -60),
+                (f"task_{round_idx}_c", -30),
+            ):
+                custody.record_task_request_copy(
+                    NewTaskCustodyRequest(
+                        team_id=TEAM,
+                        task_id=tid,
+                        root_task_id=tid,
+                        parent_task_id=None,
+                        request_id=f"req_{tid}",
+                        task_number=1,
+                        origin="delegation",
+                        requester_id="lead_1",
+                        requester_target="agent",
+                        target_kind="pool",
+                        target_id="Researcher",
+                        dispatch_message_id=f"msg_{tid}",
+                        authority_token=None,
+                        person_ref=person_ref,
+                        schedule_id=None,
+                        objective_id=None,
+                        copy_expires_at=NOW + timedelta(seconds=exp_offset),
+                        now=NOW - timedelta(minutes=2),
+                    )
+                )
+            round_barrier = threading.Barrier(2)
+            round_errors: list[BaseException] = []
+
+            def _run_expire() -> None:
+                try:
+                    round_barrier.wait(timeout=5.0)
+                    custody.expire_unsent_copies(team_id=TEAM, now=NOW, clock_skew_seconds=0)
+                except BaseException as exc:  # noqa: BLE001
+                    round_errors.append(exc)
+
+            def _run_depart(pref: str = person_ref) -> None:
+                try:
+                    round_barrier.wait(timeout=5.0)
+                    custody.depart_person_tasks(team_id=TEAM, person_ref=pref, now=NOW)
+                except BaseException as exc:  # noqa: BLE001
+                    round_errors.append(exc)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(_run_expire)
+                f2 = pool.submit(_run_depart)
+                f1.result()
+                f2.result()
+            assert round_errors == []
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_f6_migrated_legacy_custody_syncs_on_release_recovery_and_redispatch(
+    backend: str, tmp_path: Path
+) -> None:
+    """F6: Migrated legacy_migration rows stay synchronized when RuntimeStateRepository releases,
+    transfers on recovery, or hands back non-protocol-1 tasks."""
+
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
+    from storage.runtime_state_repository import TaskRuntimeSnapshotRow
+
+    def _snap(task_ids: list[str]) -> str:
+        return RuntimeSnapshotV3(
+            schema_version=3,
+            tasks=[
+                TaskSnapshotRecord(
+                    task_id=tid,
+                    state=ProgressState.IN_PROGRESS,
+                    task=Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement="legacy"),
+                    header=MessageHeader(message_id=f"m_{tid}", from_agent_id="lead_1", to_routing_path="worker_1"),
+                    meta=MessageMeta(from_agent_name="lead_1"),
+                    owner_person_id="alice",
+                    protocol1_custody=False,
+                )
+                for tid in task_ids
+            ],
+            task_queue=list(task_ids),
+        ).model_dump_json()
+
+    with backend_storage(backend, tmp_path) as storage:
+        runtime_repo = create_runtime_state_repository(storage_settings=storage)
+        runtime_repo.save_task_runtime(
+            owner_agent_id="worker_1",
+            owner_agent_name="worker_1",
+            team_id=TEAM,
+            owner_named_agent_type="Researcher",
+            runtime_state_json=_snap(["task_f6_finish", "task_f6_recover", "task_f6_handback"]),
+            expect_existing=False,
+        )
+        custody_repo = TeamCustodyRepository(storage)
+        assert custody_repo.get(TEAM, "task_f6_finish").holder_agent_id == "worker_1"  # type: ignore[union-attr]
+
+        # Case 1: worker_1 releases task_f6_finish and task_f6_handback from its snapshot.
+        runtime_repo.save_task_runtime(
+            owner_agent_id="worker_1",
+            owner_agent_name="worker_1",
+            team_id=TEAM,
+            owner_named_agent_type="Researcher",
+            runtime_state_json=_snap(["task_f6_recover"]),
+            expect_existing=True,
+        )
+        assert runtime_repo.get_task_custody(TEAM, ["task_f6_finish"]) == {}
+        assert custody_repo.holds_root_task(TEAM, "worker_1", "task_f6_finish") is False
+
+        # Case 2: worker_2 adopts task_f6_recover via commit_task_runtime_recovery.
+        src_rows = runtime_repo.load_task_runtime_by_owner("worker_1")
+        assert len(src_rows) == 1
+        runtime_repo.commit_task_runtime_recovery(
+            sources=src_rows,
+            replacement=TaskRuntimeSnapshotRow(
+                owner_agent_id="worker_2",
+                owner_agent_name="worker_2",
+                team_id=TEAM,
+                owner_named_agent_type="Researcher",
+                runtime_state_json=_snap(["task_f6_recover"]),
+                updated_at=NOW.isoformat(),
+            ),
+        )
+        holders = runtime_repo.get_task_custody(TEAM, ["task_f6_recover"])
+        assert holders["task_f6_recover"].holder_agent_id == "worker_2"
+        res_w2 = custody_repo.record_task_result_copy(
+            team_id=TEAM,
+            task_id="task_f6_recover",
+            sender_agent_id="worker_2",
+            sender_is_team_services=False,
+            outcome_state="completed",
+            outcome_custody_token=1,
+            now=NOW + timedelta(seconds=10),
+        )
+        assert res_w2.applied is True and res_w2.refusal_code is None
+
+        # Case 3: task_f6_handback transitioned to STATE_HANDED_BACK; protocol 1 redispatch + worker_2 claim succeed.
+        _, req_row, changed = custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="task_f6_handback",
+                root_task_id="root_f6",
+                parent_task_id="root_f6",
+                request_id="req_f6",
+                task_number=1,
+                origin="delegation",
+                requester_id="lead_1",
+                requester_target="agent",
+                target_kind="pool",
+                target_id="Researcher",
+                dispatch_message_id="msg_f6_redispatch",
+                authority_token=None,
+                person_ref=None,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW + timedelta(seconds=11),
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id="lead_1",
+                sender_session_role="lead",
+            )
+        )
+        assert changed is True and req_row is not None and req_row.state == STATE_QUEUED
+        claim_w2 = custody_repo.process_claim(
+            team_id=TEAM,
+            task_id="task_f6_handback",
+            claimant_agent_id="worker_2",
+            claimant_runtime_id="rt_2",
+            claimant_agent_type="Researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"Researcher"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=NOW + timedelta(seconds=12),
+        )
+        assert claim_w2.decision == "confirmed"
+
+
+def test_f11_team_view_ordering_7d_ttl_startup_reconcile_retry_and_f28_already_holder(
+    tmp_path: Path,
+) -> None:
+    """F11 & F28(DI-7): UA1_TEAM_VIEW syncs before custody.confirmed publish, terminal edge TTL is 7 days,
+    failed reconcile_startup retries until it succeeds, and already_holder updates holder_runtime_id + view."""
+
+    from storage.team_custody_repository import EDGE_TERMINAL_VIEW_TTL_SECONDS
+
+    assert EDGE_TERMINAL_VIEW_TTL_SECONDS == 7 * 24 * 60 * 60
+
+    clock = _FakeClock(NOW)
+    persistent_trust, services_id, gw_id, lead_id = _make_identities(tmp_path / "trust", clock)
+    lead_id = lead_id.with_session("lead_1", "s-lead-1")
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f11.db")))
+    repo = TeamCustodyRepository(storage)
+    events: list[str] = []
+
+    class _TrackingJS(_InMemoryKVJetStream):
+        async def publish(
+            self,
+            subject: str,
+            payload: bytes,
+            *,
+            headers: Optional[dict[str, str]] = None,
+            timeout: float = 5.0,
+        ) -> Any:
+            doc = json.loads(payload.decode("utf-8"))
+            events.append(f"publish:{doc.get('kind')}")
+            return await super().publish(subject, payload, headers=headers, timeout=timeout)
+
+    class _TrackingRecords(_InMemoryStateRecords):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.fail_keys = False
+
+        async def keys(self, record: str, prefix: str, *, team: Optional[str] = None) -> list[str]:
+            if self.fail_keys:
+                raise RuntimeError("transient kv outage")
+            return await super().keys(record, prefix, team=team)
+
+        async def put(self, record: str, key: str, document: Mapping[str, Any]) -> Any:
+            events.append(f"kv_put:{document.get('body', {}).get('holder', '-')}")
+            return await super().put(record, key, document)
+
+    js = _TrackingJS()
+    records = _TrackingRecords(js, lambda: services_id, persistent_trust)
+    writer = TeamViewTaskWriter(team_id=TEAM, records_fn=lambda: records, repository=repo, clock=lambda: clock.now)
+    _, outbox = _make_outbox(storage, services_id, js, clock)
+    service = TeamCustodyService(
         team_id=TEAM,
-        task_id="task_c16_hb",
-        sender_agent_id="worker_legacy",
-        disposition="interrupted",
+        repository=repo,
+        team_view=writer,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALLATION,
+        clock=lambda: clock.now,
+    )
+
+    def _d(
+        identity: Any,
+        kind: str,
+        body: dict[str, Any],
+        roles: tuple[str, ...],
+        agent: Optional[str] = None,
+        srole: Optional[str] = None,
+        runtime_override: Optional[str] = None,
+    ) -> DurableDelivery:
+        signed = sign_durable_frame(
+            identity=identity,
+            kind=kind,
+            team=TEAM,
+            body=body,
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+            issued_at=clock.now,
+            agent=agent,
+        )
+        rt = runtime_override or identity.runtime
+        verified = SimpleNamespace(
+            frame=SimpleNamespace(
+                kind=kind,
+                message_id=signed.message_id,
+                idempotency_key=signed.idempotency_key,
+                issued_at=format_timestamp(clock.now),
+                expires_at=format_timestamp(signed.expires_at_utc),
+                issuer=SimpleNamespace(
+                    installation=INSTALLATION,
+                    team=TEAM,
+                    runtime=rt,
+                    membership_epoch=identity.certificate.membership_epoch,
+                    agent=agent,
+                ),
+            ),
+            raw=json.loads(signed.frame_text),
+            frame_digest=f"dig_{signed.message_id}",
+            replay_key=SimpleNamespace(
+                installation=INSTALLATION,
+                runtime=rt,
+                membership_epoch=identity.certificate.membership_epoch,
+                message_id=signed.message_id,
+            ),
+            authority=None,
+            certificate=SimpleNamespace(roles=roles, agent_types=(), connection_class="connected"),
+            session=SimpleNamespace(agent_role=srole, agent_type="TeamArchitect") if srole else None,
+        )
+        return _delivery_from_signed(verified=verified, now=clock.now)
+
+    async def _run() -> None:
+        # 1. Failed reconcile_startup leaves startup_reconciled=False; maintain() retries once KV recovers.
+        bucket = await js.key_value(f"UA1_TEAM_VIEW_{TEAM}")
+        orphan_key = team_view_task_key(TEAM, "orphan_f11")
+        await bucket.put(orphan_key, b"{}")
+        records.fail_keys = True
+        with pytest.raises(RuntimeError, match="transient kv outage"):
+            await service.prepare()
+        assert writer.startup_reconciled is False
+
+        records.fail_keys = False
+        await service.maintain()
+        assert writer.startup_reconciled is True
+        assert orphan_key not in bucket.entries
+
+        # 2. handle_task_claimed writes UA1_TEAM_VIEW BEFORE publishing custody.confirmed.
+        await service.handle_task_request_copy(
+            _d(
+                gw_id,
+                "task.request",
+                {
+                    "task_id": "task_f11_order",
+                    "target": {"kind": "agent", "id": "lead_1"},
+                    "work": {
+                        "origin": "person_request",
+                        "root_task_id": "task_f11_order",
+                        "reply_to": {"target": "edge", "id": "web"},
+                        "delivery_ref": "dr_f11_0001_000000000001",
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "Order check",
+                },
+                ("gateway",),
+            )
+        )
+        events.clear()
+        await service.handle_task_claimed(
+            _d(
+                lead_id,
+                "task.claimed",
+                {"claim_id": "cl_f11_1", "task_id": "task_f11_order", "recovered": False},
+                ("lead_host",),
+                agent="lead_1",
+                srole="lead",
+            )
+        )
+        assert events.index("kv_put:lead_1") < events.index("publish:custody.confirmed")
+
+        # 3. F28(DI-7): already_holder re-claim from a new runtime updates holder_runtime_id and syncs view.
+        clock.advance(5.0)
+        events.clear()
+        await service.handle_task_claimed(
+            _d(
+                lead_id,
+                "task.claimed",
+                {"claim_id": "cl_f11_reclaim", "task_id": "task_f11_order", "recovered": True},
+                ("lead_host",),
+                agent="lead_1",
+                srole="lead",
+                runtime_override="lead-host-restarted-2",
+            )
+        )
+        reclaimed = repo.get(TEAM, "task_f11_order")
+        assert reclaimed is not None and reclaimed.holder_runtime_id == "lead-host-restarted-2"
+        assert reclaimed.team_view_dirty is False
+        assert "kv_put:lead_1" in events
+
+        # 4. Terminal edge-bound task survives >5m outage (6 minutes) and deletes immediately on delivery.receipt.
+        await service.handle_task_result_copy(
+            _d(
+                lead_id,
+                "task.result",
+                {
+                    "task_id": "task_f11_order",
+                    "sequence": 1,
+                    "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "done"}},
+                },
+                ("lead_host",),
+                agent="lead_1",
+                srole="lead",
+            )
+        )
+        clock.advance(360.0)  # 6 minutes > old 300s TTL
+        await service.maintain()
+        assert team_view_task_key(TEAM, "task_f11_order") in bucket.entries
+        await service.handle_delivery_receipt_cleanup("task_f11_order")
+        assert team_view_task_key(TEAM, "task_f11_order") not in bucket.entries
+
+        # 5. TeamWorkInbox._run_team_view_sync flushes dirty rows promptly on its short interval.
+        from team_services.work_inbox import TEAM_VIEW_SYNC_INTERVAL_SECONDS, TeamWorkInbox
+
+        assert TEAM_VIEW_SYNC_INTERVAL_SECONDS <= 5.0
+        sync_calls = 0
+        synced_ev = asyncio.Event()
+
+        class _CountingCustody:
+            async def sync_pending_team_view(self) -> tuple[int, int]:
+                nonlocal sync_calls
+                sync_calls += 1
+                synced_ev.set()
+                return (1, 0)
+
+        inbox = TeamWorkInbox(
+            team_id=TEAM,
+            live_fn=lambda: None,
+            conversations=SimpleNamespace(),  # type: ignore[arg-type]
+            outbox_repository=SimpleNamespace(),  # type: ignore[arg-type]
+            replay_ledger=SimpleNamespace(),  # type: ignore[arg-type]
+            custody=_CountingCustody(),  # type: ignore[arg-type]
+            team_view_sync_interval_seconds=0.1,
+        )
+        stop_ev = asyncio.Event()
+        sync_task = asyncio.create_task(inbox._run_team_view_sync(stop_ev))
+        try:
+            await asyncio.wait_for(synced_ev.wait(), timeout=2.0)
+            assert sync_calls >= 1
+        finally:
+            stop_ev.set()
+            await asyncio.wait_for(sync_task, timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_f13_f23_edge_pool_drain_handback_and_replacement_lead_claims(tmp_path: Path) -> None:
+    """F13 & F23: Edge-bound pool / drain not_started handbacks stay STATE_HANDED_BACK (redispatchable);
+    replacement leads can claim unclaimed schedule_run and system_work edge-bound root tasks."""
+
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f13_f23.db")))
+    custody = TeamCustodyRepository(storage)
+
+    # F13: Confirmed edge-bound pool task handed back on contract_drain stays STATE_HANDED_BACK.
+    custody.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_f13_pool",
+            root_task_id="task_f13_pool",
+            parent_task_id=None,
+            request_id="req_f13",
+            task_number=1,
+            origin="schedule_run",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="pool",
+            target_id="Researcher",
+            dispatch_message_id="msg_f13_1",
+            authority_token=None,
+            person_ref="p-alice",
+            schedule_id="sched_1",
+            objective_id=None,
+            copy_expires_at=NOW + timedelta(hours=1),
+            now=NOW,
+        )
+    )
+    claim1 = custody.process_claim(
+        team_id=TEAM,
+        task_id="task_f13_pool",
+        claimant_agent_id="worker_1",
+        claimant_runtime_id="rt_1",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=NOW,
+    )
+    assert claim1.decision == "confirmed"
+    hb = custody.record_task_handback_copy(
+        team_id=TEAM,
+        task_id="task_f13_pool",
+        sender_agent_id="worker_1",
+        disposition="not_started",
         handback_custody_token=1,
-        now=NOW + timedelta(seconds=10),
+        reason="contract_drain",
+        now=NOW + timedelta(seconds=5),
     )
-    assert hb_res.applied
+    assert hb.applied is True and hb.record is not None
+    assert hb.record.state == STATE_HANDED_BACK
+    assert hb.outbox_entry is None
+    # Replacement worker can claim cleanly.
+    claim2 = custody.process_claim(
+        team_id=TEAM,
+        task_id="task_f13_pool",
+        claimant_agent_id="worker_2",
+        claimant_runtime_id="rt_2",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=NOW + timedelta(seconds=6),
+    )
+    assert claim2.decision == "confirmed" and claim2.record is not None and claim2.record.custody_token == 2
 
-    # Neither closed/handed-back row is resurrected from runtime_task_custody, while pure legacy row stays visible.
-    active = runtime_repo.get_task_custody(TEAM, ["task_c16_done", "task_c16_hb", "task_c16_legacy_only"])
-    assert "task_c16_done" not in active
-    assert "task_c16_hb" not in active
-    assert "task_c16_legacy_only" in active
-    assert active["task_c16_legacy_only"].holder_agent_id == "worker_only_legacy"
+    # F23: Unclaimed schedule_run and system_work edge-bound root tasks can be claimed by replacement lead_2.
+    for origin, tid in (("schedule_run", "task_f23_sched"), ("system_work", "task_f23_sys")):
+        custody.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id=tid,
+                root_task_id=tid,
+                parent_task_id=None,
+                request_id=f"req_{tid}",
+                task_number=1,
+                origin=origin,
+                requester_id="web",
+                requester_target="edge",
+                target_kind="agent",
+                target_id="lead_1",
+                dispatch_message_id=f"msg_{tid}_1",
+                authority_token=None,
+                person_ref=None,
+                schedule_id="sched_f23" if origin == "schedule_run" else None,
+                objective_id=None,
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW,
+                sender_roles=frozenset({"gateway"}),
+            )
+        )
+        # Gateway lead-change resend retargets unclaimed row; replacement lead_2 claim also works directly.
+        _, retargeted, changed = custody.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id=tid,
+                root_task_id=tid,
+                parent_task_id=None,
+                request_id=f"req_{tid}",
+                task_number=1,
+                origin=origin,
+                requester_id="web",
+                requester_target="edge",
+                target_kind="agent",
+                target_id="lead_2",
+                dispatch_message_id=f"msg_{tid}_2",
+                authority_token=None,
+                person_ref=None,
+                schedule_id="sched_f23" if origin == "schedule_run" else None,
+                objective_id=None,
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW + timedelta(seconds=1),
+                sender_roles=frozenset({"gateway"}),
+            )
+        )
+        assert changed is True and retargeted is not None and retargeted.target_id == "lead_2"
 
-    # holds_local_scheduled_run also respects team_services_task_custody ownership over stale legacy rows.
-    assert not runtime_repo.holds_local_scheduled_run(
-        TEAM, "worker_legacy", schedule_id="sched_1", root_task_id="task_c16_done"
+    # Also test direct gone-lead claim by lead_3 without gateway resend on schedule_run.
+    custody.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_f23_direct",
+            root_task_id="task_f23_direct",
+            parent_task_id=None,
+            request_id="req_f23_direct",
+            task_number=1,
+            origin="schedule_run",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead_1",
+            dispatch_message_id="msg_f23_direct",
+            authority_token=None,
+            person_ref=None,
+            schedule_id="sched_f23",
+            objective_id=None,
+            copy_expires_at=NOW + timedelta(hours=1),
+            now=NOW,
+            sender_roles=frozenset({"gateway"}),
+        )
     )
-    assert not runtime_repo.holds_local_scheduled_run(
-        TEAM, "worker_legacy", schedule_id="sched_1", root_task_id="task_c16_hb"
+    direct_claim = custody.process_claim(
+        team_id=TEAM,
+        task_id="task_f23_direct",
+        claimant_agent_id="lead_3",
+        claimant_runtime_id="lead-host-3",
+        claimant_agent_type="TeamArchitect",
+        claimant_roles=frozenset({"lead_host"}),
+        claimant_agent_types=frozenset(),
+        claimant_session_role="lead",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=NOW + timedelta(seconds=2),
     )
-    assert runtime_repo.holds_local_scheduled_run(
-        TEAM, "worker_only_legacy", schedule_id="sched_1", root_task_id="task_c16_legacy_only"
+    assert direct_claim.decision == "confirmed"
+
+
+def test_f27_person_departure_propagates_error_clears_holder_and_rejects_late_copies(tmp_path: Path) -> None:
+    """F27: Departure returns runtime_error on custody cleanup failure, clears holder_agent_id on
+    cancelled rows, and rejects late task.request copies for departed people."""
+
+    from access_control.people_directory import PeopleDirectory
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+    from storage.access_repository import AccessRepository
+    from team_services.dead_letters import TeamPersonDepartureService
+
+    clock = _FakeClock(NOW)
+    persistent_trust, services_id, gw_id, lead_id = _make_identities(tmp_path / "trust", clock)
+    lead_id = lead_id.with_session("lead_1", "s-lead-1")
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f27.db")))
+    access_repo = AccessRepository(storage)
+    departed_ref = "p-departedf2711111111111"
+    access_repo.record_person(
+        TeamPersonV1(
+            team_id=TEAM,
+            person_id="departed_f27",
+            person_ref=departed_ref,
+            roles=(),
+            standing=PersonStanding.DISABLED,
+            changed_at_utc=clock.now,
+        )
     )
+    people = PeopleDirectory(access_repo, TEAM)
+    repo = TeamCustodyRepository(storage)
+    js = _InMemoryKVJetStream()
+    records = _InMemoryStateRecords(js, lambda: services_id, persistent_trust)
+    writer = TeamViewTaskWriter(team_id=TEAM, records_fn=lambda: records, repository=repo, clock=lambda: clock.now)
+    _, outbox = _make_outbox(storage, services_id, js, clock)
+    service = TeamCustodyService(
+        team_id=TEAM,
+        repository=repo,
+        team_view=writer,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALLATION,
+        people=people,
+        clock=lambda: clock.now,
+    )
+
+    # Seed claimed row and depart person -> holder_agent_id cleared, prior_holder_agent_id preserved.
+    repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_f27_active",
+            root_task_id="task_f27_active",
+            parent_task_id=None,
+            request_id="req_f27",
+            task_number=1,
+            origin="person_request",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead_1",
+            dispatch_message_id="msg_f27_1",
+            authority_token={"person": departed_ref},
+            person_ref=departed_ref,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(hours=1),
+            now=clock.now,
+        )
+    )
+    repo.process_claim(
+        team_id=TEAM,
+        task_id="task_f27_active",
+        claimant_agent_id="lead_1",
+        claimant_runtime_id="rt_1",
+        claimant_agent_type="TeamArchitect",
+        claimant_roles=frozenset({"lead_host"}),
+        claimant_agent_types=frozenset(),
+        claimant_session_role="lead",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=clock.now,
+    )
+    affected = repo.depart_person_tasks(team_id=TEAM, person_ref=departed_ref, now=clock.now)
+    assert len(affected) == 1
+    assert affected[0].state == STATE_CANCELLED
+    assert affected[0].holder_agent_id is None
+    assert affected[0].prior_holder_agent_id == "lead_1"
+    assert affected[0].authority_token is None
+
+    async def _run() -> None:
+        # Late task.request copy for departed person is refused with task_closed.
+        late_tok = root_task_token(
+            gw_id,
+            team=TEAM,
+            root_task_id="task_f27_late",
+            request_id="req_f27_late",
+            person_ref=departed_ref,
+            issued=clock.now,
+        )
+        signed = sign_durable_frame(
+            identity=gw_id,
+            kind="task.request",
+            team=TEAM,
+            body={
+                "task_id": "task_f27_late",
+                "target": {"kind": "agent", "id": "lead_1"},
+                "work": {
+                    "origin": "person_request",
+                    "root_task_id": "task_f27_late",
+                    "reply_to": {"target": "edge", "id": "web"},
+                    "topology": "hub_and_spoke",
+                },
+                "instructions": "late departed task",
+            },
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+            issued_at=clock.now,
+            authority=late_tok,
+        )
+        verified = SimpleNamespace(
+            frame=SimpleNamespace(
+                kind="task.request",
+                message_id=signed.message_id,
+                idempotency_key=signed.idempotency_key,
+                issued_at=format_timestamp(clock.now),
+                expires_at=format_timestamp(signed.expires_at_utc),
+                issuer=SimpleNamespace(
+                    installation=INSTALLATION,
+                    team=TEAM,
+                    runtime=gw_id.runtime,
+                    membership_epoch=gw_id.certificate.membership_epoch,
+                    agent=None,
+                ),
+            ),
+            raw=json.loads(signed.frame_text),
+            frame_digest=f"dig_{signed.message_id}",
+            replay_key=SimpleNamespace(
+                installation=INSTALLATION,
+                runtime=gw_id.runtime,
+                membership_epoch=gw_id.certificate.membership_epoch,
+                message_id=signed.message_id,
+            ),
+            authority=SimpleNamespace(
+                token=SimpleNamespace(
+                    person=departed_ref,
+                    schedule_id=None,
+                    bound_to=SimpleNamespace(id="task_f27_late", request_id="req_f27_late"),
+                ),
+                certificate=SimpleNamespace(roles=("gateway",)),
+            ),
+            certificate=SimpleNamespace(roles=("gateway",), agent_types=(), connection_class="connected"),
+            session=None,
+        )
+        with pytest.raises(DeliveryRefused) as exc_late:
+            await service.handle_task_request_copy(_delivery_from_signed(verified=verified, now=clock.now))
+        assert exc_late.value.reason == "task_closed"
+        assert repo.get(TEAM, "task_f27_late") is None
+
+        # TeamPersonDepartureService returns runtime_error (not ok) if custody.depart_person raises.
+        from custom_transport.protocol1.dead_letters import JS_ERR_STREAM_NOT_FOUND
+
+        class _FailingCustody:
+            async def depart_person(self, person_ref: str) -> int:
+                _ = person_ref
+                raise RuntimeError("transient db error")
+
+        class _EmptyDlqNc:
+            async def request(self, subject: str, payload: bytes, *, timeout: float = 5.0) -> Any:
+                _ = (subject, payload, timeout)
+                return SimpleNamespace(
+                    data=json.dumps({"error": {"err_code": JS_ERR_STREAM_NOT_FOUND}}).encode("utf-8")
+                )
+
+        fake_live = SimpleNamespace(nc=_EmptyDlqNc())
+        dep_svc = TeamPersonDepartureService(
+            team_id=TEAM,
+            live_fn=lambda: fake_live,  # type: ignore[arg-type,return-value]
+            people=people,
+            blobs=None,
+            custody=_FailingCustody(),
+            access_repository=access_repo,
+            clock=lambda: clock.now,
+        )
+        reply = await dep_svc.delete_person_data(departed_ref)
+        assert reply.outcome == "runtime_error"
+        assert "Task custody cleanup failed" in (reply.message or "")
+
+    asyncio.run(_run())

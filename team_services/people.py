@@ -85,6 +85,7 @@ class InstallActorCheck:
     bound_root_task_id: Optional[str] = None
     is_lead_host: bool = False
     session_agent_role: Optional[str] = None
+    person_ref: Optional[str] = None
 
 
 def command_person(verified: VerifiedFrame, people: PeopleDirectory, logger: logging.Logger) -> PersonCheck:
@@ -249,6 +250,7 @@ def schedule_install_actor(
         bound_root_task_id=str(bound.id) if isinstance(bound.id, str) and bound.id else None,
         is_lead_host="lead_host" in set(certificate.roles),
         session_agent_role=session_agent_role,
+        person_ref=authority.token.person,
     )
 
 

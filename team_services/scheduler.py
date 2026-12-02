@@ -33,6 +33,7 @@ from typing import Any, Callable, Optional
 from uuid import uuid4
 
 from access_control.authority_verifier import AuthorityTokenVerifier
+from access_control.people import is_administrator
 from access_control.people_directory import PeopleDirectory, PersonNow
 from custom_agents.heartbeat_store import HeartbeatStore, is_heartbeat_launcher
 from custom_agents.schedule_management import effective_system_schedule_kind, is_system_managed_schedule
@@ -56,6 +57,7 @@ from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
 from custom_transport.protocol1.identity import HostIdentity
+from storage.team_custody_repository import TeamCustodyRepository
 from team_services.service import OperationFamily
 
 SCHEDULER_ADDRESS = "svc.scheduler"
@@ -138,6 +140,7 @@ class SchedulerOperations:
         heartbeat_store_fn: Callable[[], HeartbeatStore],
         clock: Callable[[], datetime],
         logger: logging.Logger,
+        custody_repository: Optional[TeamCustodyRepository] = None,
     ) -> None:
         self._store = store
         self._people = people
@@ -147,6 +150,7 @@ class SchedulerOperations:
         self._heartbeat_store_fn = heartbeat_store_fn
         self._clock = clock
         self._logger = logger
+        self._custody_repository = custody_repository
 
     def family(self) -> OperationFamily:
         return OperationFamily(
@@ -330,17 +334,36 @@ class SchedulerOperations:
         root_task_id = requested_root_task_id or f"run_{uuid4().hex}"
         owner_id = owner_canonical_user_id_for_schedule(schedule)
         if claim_purpose == "lead_owner_escalation":
-            # Maintenance escalations act for the schedule's active vouched administrator owner (C04).
+            # Maintenance escalations act for the schedule's active vouched administrator owner (C04, F3).
             if not owner_id:
                 return {"outcome": "owner_inactive", "message": "The maintenance schedule has no owner."}
             owner: PersonNow = self._people.person(owner_id)
             if inactive_owner(owner, schedule_id=scheduled_job_id) or not owner.active:
                 return {"outcome": "owner_inactive", "message": "The schedule's owner is not active."}
+            if not is_administrator(owner.roles):
+                return {
+                    "outcome": "owner_inactive",
+                    "message": "The maintenance schedule's owner is not an active administrator.",
+                }
             person_ref = _person_ref_of(self._people, owner_id)
             if person_ref is None:
                 return {"outcome": "owner_inactive", "message": "The schedule's owner has no person reference."}
             if not is_schedule_vouched(schedule_id, schedule, store=self._store):
                 return {"outcome": "claim_not_held", "message": "The maintenance schedule owner is not vouched."}
+            if (
+                requested_root_task_id is not None
+                and self._custody_repository is not None
+                and self._custody_repository.has_conflicting_root_task(
+                    self._team_id,
+                    requested_root_task_id,
+                    person_ref=person_ref,
+                    schedule_id=scheduled_job_id,
+                )
+            ):
+                return {
+                    "outcome": "claim_not_held",
+                    "message": "root_task_id already belongs to another person or schedule.",
+                }
             token = root_task_token(
                 identity,
                 team=self._team_id,
@@ -353,6 +376,20 @@ class SchedulerOperations:
             return {"outcome": "ok", "system_work": False, "authority": token}
 
         if _is_system_work(schedule) or not owner_id:
+            if (
+                requested_root_task_id is not None
+                and self._custody_repository is not None
+                and self._custody_repository.has_conflicting_root_task(
+                    self._team_id,
+                    requested_root_task_id,
+                    person_ref=None,
+                    schedule_id=scheduled_job_id,
+                )
+            ):
+                return {
+                    "outcome": "claim_not_held",
+                    "message": "root_task_id already belongs to another person or schedule.",
+                }
             token = root_task_token(
                 identity,
                 team=self._team_id,
@@ -369,6 +406,20 @@ class SchedulerOperations:
         person_ref = _person_ref_of(self._people, owner_id)
         if person_ref is None:
             return {"outcome": "owner_inactive", "message": "The schedule's owner has no person reference."}
+        if (
+            requested_root_task_id is not None
+            and self._custody_repository is not None
+            and self._custody_repository.has_conflicting_root_task(
+                self._team_id,
+                requested_root_task_id,
+                person_ref=person_ref,
+                schedule_id=scheduled_job_id,
+            )
+        ):
+            return {
+                "outcome": "claim_not_held",
+                "message": "root_task_id already belongs to another person or schedule.",
+            }
 
         vouched = is_schedule_vouched(schedule_id, schedule, store=self._store)
         run_prefix = SCHEDULE_RUN_CONTEXT_PREFIX if vouched else UNVOUCHED_RUN_CONTEXT_PREFIX

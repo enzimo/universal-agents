@@ -697,6 +697,27 @@ class GatewayDeliveryProjection:
                 return matched
         return None
 
+    def peek_session_for_delivery_ref(self, *, delivery_ref: str) -> SessionRecord | None:
+        """Read-only lookup of a gateway session matching ``delivery_ref`` without side effects (F14)."""
+
+        if not delivery_ref or self._delivery_refs is None:
+            return None
+        session = self._match_default_target_session_ref(delivery_ref)
+        if session is None:
+            session = self._match_direct_session_ref(
+                delivery_ref=delivery_ref,
+                request_record=None,
+                scheduled_job_id=None,
+            )
+        if session is None:
+            session = self._scan_sessions_for_delivery_ref(
+                delivery_ref=delivery_ref,
+                expected_owner=None,
+                scheduled_job_id=None,
+                task_id=None,
+            )
+        return session
+
     def _resolve_session_for_delivery_ref(
         self,
         *,

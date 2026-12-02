@@ -380,6 +380,7 @@ def team_operations(
                                       artifacts_dir=config.layout.conversation_artifacts_dir)
     topics = TopicOperations(conversations, people, clock, _LOGGER)
     schedule_store = ScheduleStore(storage_settings=storage, default_cron_timezone=config.user.timezone)
+    custody_repo = TeamCustodyRepository(storage)
     scheduler: Optional[SchedulerOperations] = None
     if host is not None:
         scheduler = SchedulerOperations(
@@ -399,11 +400,11 @@ def team_operations(
             ),
             clock=clock,
             logger=_LOGGER,
+            custody_repository=custody_repo,
         )
     heartbeat_source_id = config.heartbeat.source_id or operational_id(
         HEARTBEAT_SOURCE_ID_PREFIX, config.instance_name
     )
-    custody_repo = TeamCustodyRepository(storage)
     runtime_state_repo = create_runtime_state_repository(storage_settings=storage, logger=_LOGGER)
     schedules = ScheduleOperations(
         schedule_store,
@@ -507,6 +508,7 @@ def team_operations(
             outbox_fn=lambda: shared_outbox,
             installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
             blobs=blob_service,
+            people=people,
             clock=clock,
             logger=_LOGGER,
         )

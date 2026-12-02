@@ -384,7 +384,12 @@ class ScheduleOperations:
             holds = bool(
                 root_task_id
                 and self._custody_repository is not None
-                and self._custody_repository.holds_root_task(team_id, agent_id, root_task_id)
+                and self._custody_repository.holds_root_task(
+                    team_id,
+                    agent_id,
+                    root_task_id,
+                    person_ref=actor.person_ref,
+                )
             )
             if not holds:
                 self._logger.warning(
@@ -414,9 +419,20 @@ class ScheduleOperations:
             and (
                 (
                     actor.bound_root_task_id
-                    and self._custody_repository.holds_root_task(team_id, agent_id, actor.bound_root_task_id)
+                    and self._custody_repository.holds_root_task(
+                        team_id,
+                        agent_id,
+                        actor.bound_root_task_id,
+                        person_ref=actor.person_ref,
+                        schedule_id=backing_schedule_id,
+                    )
                 )
-                or self._custody_repository.holds_schedule_task(team_id, agent_id, backing_schedule_id)
+                or self._custody_repository.holds_schedule_task(
+                    team_id,
+                    agent_id,
+                    backing_schedule_id,
+                    person_ref=actor.person_ref,
+                )
             )
         )
         if holds_custody:

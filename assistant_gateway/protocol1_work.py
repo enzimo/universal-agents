@@ -2511,6 +2511,42 @@ class GatewayProtocol1WorkBridge:
         await self._manager_client.handle_response(envelope)
         return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
+    def _active_root_task_id_for_question(
+        self,
+        *,
+        delivery_ref: Optional[str],
+        conversation_id: Optional[str],
+    ) -> Optional[str]:
+        """Resolve an active non-ended root task id on the gateway session named by ``delivery_ref`` (F14)."""
+
+        if not delivery_ref:
+            return None
+        peek_fn = getattr(self._projection, "peek_session_for_delivery_ref", None)
+        if not callable(peek_fn):
+            return None
+        session = peek_fn(delivery_ref=delivery_ref)
+        if session is None:
+            return None
+        target_conv = conversation_id or session.conversation_id
+        running_fn = getattr(self._requests, "running_request", None)
+        if callable(running_fn):
+            running = running_fn(session_key=session.session_key, conversation_id=target_conv)
+            if (
+                running is not None
+                and getattr(running, "active_task_id", None)
+                and not request_task_ended(running)
+            ):
+                return str(running.active_task_id)
+        list_fn = getattr(self._requests, "list_for_session", None)
+        if callable(list_fn):
+            for rec in list_fn(session.session_key, limit=5):
+                if request_task_ended(rec) or not getattr(rec, "active_task_id", None):
+                    continue
+                if target_conv and rec.conversation_id and rec.conversation_id != target_conv:
+                    continue
+                return str(rec.active_task_id)
+        return None
+
     async def _handle_task_question(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
         body = verified.raw.get("body")
@@ -2535,17 +2571,45 @@ class GatewayProtocol1WorkBridge:
             )
             raise DeliveryRefused("not_holder", task_id=task_id or None)
 
-        request_record = self._requests.get_by_task_id(task_id) if task_id else None
-        view_entry = await self._enforce_team_view_holder(
-            verified=verified,
-            kind="task.question",
-            task_id=task_id or None,
-            known_request_exists=request_record is not None,
-        )
-        scheduled_targets_only = self._team_view_active() and view_entry is None
-
         raw_conv = body.get("conversation_id")
         conversation_id = str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None
+        _, auth_root_task_id = self._authority_context(
+            verified,
+            kind="task.question",
+            task_id=task_id or None,
+        )
+        view_entry: Optional[VerifiedTeamViewTask] = None
+        if auth_root_task_id:
+            view_entry = await self._enforce_team_view_holder(
+                verified=verified,
+                kind="task.question",
+                task_id=auth_root_task_id,
+                known_request_exists=self._requests.get_by_task_id(auth_root_task_id) is not None,
+            )
+        if view_entry is None:
+            request_record = self._requests.get_by_task_id(task_id) if task_id else None
+            view_entry = await self._enforce_team_view_holder(
+                verified=verified,
+                kind="task.question",
+                task_id=task_id or None,
+                known_request_exists=request_record is not None,
+            )
+        if self._team_view_active() and view_entry is None and delivery_ref:
+            # F14: During a worker blocking escalation, TeamLead admits a synthetic escalation turn
+            # (no UA1_TEAM_VIEW entry for task_id). Verify the lead holds the session's active root task.
+            active_root_id = self._active_root_task_id_for_question(
+                delivery_ref=delivery_ref,
+                conversation_id=conversation_id,
+            )
+            if active_root_id and active_root_id != task_id:
+                view_entry = await self._enforce_team_view_holder(
+                    verified=verified,
+                    kind="task.question",
+                    task_id=active_root_id,
+                    known_request_exists=True,
+                )
+        scheduled_targets_only = self._team_view_active() and view_entry is None
+
         resolved = self._resolve_delivery_or_refuse(
             kind="task.question",
             delivery_ref=delivery_ref,
@@ -2724,7 +2788,7 @@ class GatewayProtocol1WorkBridge:
                     known_request_exists=self._requests.get_by_task_id(root_task_id) is not None,
                 )
                 if view_entry is None and task_id and task_id != root_task_id:
-                    await self._enforce_team_view_holder(
+                    view_entry = await self._enforce_team_view_holder(
                         verified=verified,
                         kind="person.notify",
                         task_id=task_id,
@@ -2919,7 +2983,7 @@ class GatewayProtocol1WorkBridge:
             known_request_exists=root_record is not None,
         )
         if root_entry is None and task_id and task_id != root_task_id:
-            await self._enforce_team_view_holder(
+            root_entry = await self._enforce_team_view_holder(
                 verified=verified,
                 kind="credential.form.request",
                 task_id=task_id,
@@ -2939,6 +3003,7 @@ class GatewayProtocol1WorkBridge:
                 verified.frame.message_id,
             )
             raise DeliveryRefused("task_closed", task_id=task_id or None)
+        scheduled_targets_only = self._team_view_active() and root_entry is None
         resolved = self._resolve_delivery_or_refuse(
             kind="credential.form.request",
             delivery_ref=delivery_ref,
@@ -2950,6 +3015,8 @@ class GatewayProtocol1WorkBridge:
             root_task_id=root_task_id or None,
             request_record_override=root_record,
             use_request_record_override=True,
+            scheduled_targets_only=scheduled_targets_only,
+            refusal_reason="not_holder" if scheduled_targets_only else "task_unknown",
         )
         template_dict = await self._resolve_template_variant_blob(
             body,
@@ -3068,7 +3135,7 @@ class GatewayProtocol1WorkBridge:
             known_request_exists=root_record is not None,
         )
         if root_entry is None and task_id and task_id != root_task_id:
-            await self._enforce_team_view_holder(
+            root_entry = await self._enforce_team_view_holder(
                 verified=verified,
                 kind="tool.setup.request",
                 task_id=task_id,
@@ -3088,6 +3155,7 @@ class GatewayProtocol1WorkBridge:
                 verified.frame.message_id,
             )
             raise DeliveryRefused("task_closed", task_id=task_id or None)
+        scheduled_targets_only = self._team_view_active() and root_entry is None
         resolved = self._resolve_delivery_or_refuse(
             kind="tool.setup.request",
             delivery_ref=delivery_ref,
@@ -3099,6 +3167,8 @@ class GatewayProtocol1WorkBridge:
             root_task_id=root_task_id or None,
             request_record_override=root_record,
             use_request_record_override=True,
+            scheduled_targets_only=scheduled_targets_only,
+            refusal_reason="not_holder" if scheduled_targets_only else "task_unknown",
         )
         correlation_id = self._correlation_for_tool_setup_request(
             task_id=task_id,

@@ -2503,3 +2503,58 @@ def test_stage2_deferred_pruning_acquires_write_lock_sqlite_and_postgres_sql(
         persist_issues=lambda _i: None,
     )
     assert any("FROM agent_deferred_messages" in sql and "FOR UPDATE" in sql for sql in pg_sql)
+
+
+
+def test_stage3_upgrade_from_step6b_stage2_instance_drains_step7a_legacy_work_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    """F17: Bumping CURRENT_UPGRADE_STAGE to 3 ensures Step 6b (stage: 2) instances drain Step 7a
+    legacy credential/signup frames from <prefix>_WORK without re-running stage-1/stage-2 DB steps."""
+
+    assert CURRENT_UPGRADE_STAGE == 3
+    config = _make_config(tmp_path / "stage2_to_3")
+    marker_path = config.layout.gateway_work_upgrade_path
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_text(
+        json.dumps({"team_id": TEAM, "stage": 2, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+        encoding="utf-8",
+    )
+    assert gateway_work_upgrade_done(config) is False
+
+    drain_calls = 0
+
+    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+        nonlocal drain_calls
+        drain_calls += 1
+        return (
+            2,
+            0,
+            [
+                GatewayWorkUpgradeIssue(
+                    category="queued_message_set_aside",
+                    table=f"{TEAM.upper()}_WORK",
+                    record_id="seq:77",
+                    reason="upgrade_old_format",
+                    detail="class=SecureCredentialCollectionRequest, copy_id=abcdef0123456789",
+                )
+            ],
+        )
+
+    res = upgrade_gateway_work(config, drain_work_stream=_fake_drain, now=NOW)
+    assert res.already_done is False
+    assert drain_calls == 1
+    assert res.counts.queued_messages_set_aside == 2
+    assert res.counts.deferred_messages_removed == 0
+    assert res.counts.chat_contexts_converted == 0
+    assert res.counts.expected_hosts_backfilled == 0
+    assert gateway_work_upgrade_done(config) is True
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert marker["stage"] == 3
+
+    # Second run is a clean idempotent no-op at stage 3.
+    def _forbid_nats(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+        raise AssertionError("stage-3 marker must short-circuit before touching NATS")
+
+    res2 = upgrade_gateway_work(config, drain_work_stream=_forbid_nats, now=NOW)
+    assert res2.already_done is True

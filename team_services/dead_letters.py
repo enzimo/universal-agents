@@ -299,6 +299,8 @@ class _DepartureRun:
     next_seq: int = 1
     blob_failed: bool = False
     blob_error: Optional[str] = None
+    custody_failed: bool = False
+    custody_error: Optional[str] = None
     initial_done: asyncio.Event = None  # type: ignore[assignment]
     initial_reply: Optional[PersonDataDeleteReply] = None
     initial_error: Optional[Exception] = None
@@ -2502,7 +2504,17 @@ class TeamPersonDepartureService:
                 return run.initial_reply
         if run.blob_failed and self._blobs is not None and not self._stopping:
             await self._run_blob_deletion(run)
-        if run.blob_failed:
+        if run.custody_failed and self._custody is not None and not self._stopping:
+            await self._run_custody_departure(run)
+        if run.blob_failed or run.custody_failed:
+            error_parts = [
+                part
+                for part in (
+                    run.blob_error if run.blob_failed else None,
+                    run.custody_error if run.custody_failed else None,
+                )
+                if part
+            ]
             return PersonDataDeleteReply(
                 outcome="runtime_error",
                 owners_removed=run.owners_removed,
@@ -2510,7 +2522,9 @@ class TeamPersonDepartureService:
                 blobs_kept=run.blobs_kept,
                 dlq_copies_deleted=run.dlq_copies_deleted,
                 dlq_copies_kept=run.dlq_copies_kept,
-                message=run.blob_error or "Blob deletion failed and remains queued for retry.",
+                message=_short_message("; ".join(error_parts))
+                if error_parts
+                else "Departed-person cleanup failed and remains queued for retry.",
             )
         return PersonDataDeleteReply(
             outcome="retry_later",
@@ -2552,6 +2566,26 @@ class TeamPersonDepartureService:
             run.blob_error = None
         return None
 
+    async def _run_custody_departure(self, run: _DepartureRun) -> None:
+        """Run task custody departure into ``run``; record failure for caller retry instead of swallowing (F27)."""
+
+        if self._custody is None:
+            return
+        try:
+            await self._custody.depart_person(run.person_ref)
+        except Exception as exc:
+            run.custody_failed = True
+            run.custody_error = _short_message(f"Task custody cleanup failed: {exc}")
+            self._logger.exception(
+                "Departed-person task custody cleanup raised unexpectedly; continuing dead-letter scan. "
+                "event=team_delete_person_data_custody_failed team=%s person_id=%s",
+                self._team_id,
+                run.person_id,
+            )
+        else:
+            run.custody_failed = False
+            run.custody_error = None
+
     async def _execute_initial_run(self, run: _DepartureRun) -> PersonDataDeleteReply:
         keep_registered = False
         try:
@@ -2560,19 +2594,10 @@ class TeamPersonDepartureService:
                 run.initial_reply = refused
                 return refused
 
-            if self._custody is not None:
-                try:
-                    await self._custody.depart_person(run.person_ref)
-                except Exception:
-                    self._logger.exception(
-                        "Departed-person task custody cleanup raised unexpectedly; continuing dead-letter scan. "
-                        "event=team_delete_person_data_custody_failed team=%s person_id=%s",
-                        self._team_id,
-                        run.person_id,
-                    )
+            await self._run_custody_departure(run)
 
-            # F4/FA-2: Always run the dead-letter raw-copy scan even when blob deletion reported an error,
-            # preserving pending blob retries and returning combined counts.
+            # F4/FA-2: Always run the dead-letter raw-copy scan even when blob/custody cleanup reported an error,
+            # preserving pending retries and returning combined counts.
             started = time.monotonic()
             finished = await self._scan_dlq_segment(run, budget_seconds=self._delete_budget_seconds)
             while finished and run.needs_rescan and not self._stopping:
@@ -2581,7 +2606,15 @@ class TeamPersonDepartureService:
                 remaining = max(0.0, self._delete_budget_seconds - (time.monotonic() - started))
                 finished = await self._scan_dlq_segment(run, budget_seconds=remaining)
             if finished:
-                if run.blob_failed:
+                if run.blob_failed or run.custody_failed:
+                    error_parts = [
+                        part
+                        for part in (
+                            run.blob_error if run.blob_failed else None,
+                            run.custody_error if run.custody_failed else None,
+                        )
+                        if part
+                    ]
                     reply = PersonDataDeleteReply(
                         outcome="runtime_error",
                         owners_removed=run.owners_removed,
@@ -2589,15 +2622,20 @@ class TeamPersonDepartureService:
                         blobs_kept=run.blobs_kept,
                         dlq_copies_deleted=run.dlq_copies_deleted,
                         dlq_copies_kept=run.dlq_copies_kept,
-                        message=run.blob_error,
+                        message=_short_message("; ".join(error_parts))
+                        if error_parts
+                        else "Departed-person cleanup failed and remains queued for retry.",
                     )
                     run.initial_reply = reply
                     self._logger.warning(
-                        "Departed-person dead-letter scan finished, but blob deletion had errors queued for retry. "
-                        "event=team_delete_person_data_partial_blob_error team=%s person_id=%s "
-                        "owners_removed=%s blobs_deleted=%s blobs_kept=%s dlq_copies_deleted=%s dlq_copies_kept=%s",
+                        "Departed-person dead-letter scan finished, but blob or custody cleanup had errors queued for retry. "
+                        "event=team_delete_person_data_partial_error team=%s person_id=%s "
+                        "blob_failed=%s custody_failed=%s owners_removed=%s blobs_deleted=%s "
+                        "blobs_kept=%s dlq_copies_deleted=%s dlq_copies_kept=%s",
                         self._team_id,
                         run.person_id,
+                        run.blob_failed,
+                        run.custody_failed,
                         run.owners_removed,
                         run.blobs_deleted,
                         run.blobs_kept,

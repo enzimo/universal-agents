@@ -69,7 +69,18 @@ OPEN_CUSTODY_STATES = frozenset({STATE_QUEUED, STATE_CLAIMED, STATE_HANDED_BACK}
 TERMINAL_CUSTODY_STATES = frozenset(
     {STATE_COMPLETED, STATE_PARTIAL, STATE_FAILED, STATE_CANCELLED, STATE_REJECTED, STATE_EXPIRED_UNSENT}
 )
-EDGE_TERMINAL_VIEW_TTL_SECONDS = 300
+# Align terminal edge-bound team-view retention with UA1_EDGE_WORK_<team> (7 days);
+# gateway delivery.receipt still deletes the entry immediately on receipt.
+EDGE_TERMINAL_VIEW_TTL_SECONDS = 7 * 24 * 60 * 60
+
+
+class CustodyRequestRefused(RuntimeError):
+    """Raised when a ``task.request`` copy on ``work.team`` violates re-queue/authority invariants."""
+
+    def __init__(self, code: CustodyRefusalCode, reason: str) -> None:
+        super().__init__(reason)
+        self.code: CustodyRefusalCode = code
+        self.reason = reason
 
 ClaimDecision = Literal[
     "confirmed",
@@ -275,6 +286,9 @@ class NewTaskCustodyRequest:
     now: datetime
     delivery_ref: Optional[str] = None
     conversation_id: Optional[str] = None
+    sender_roles: frozenset[str] = frozenset()
+    sender_agent_id: Optional[str] = None
+    sender_session_role: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -535,9 +549,11 @@ def _claimant_matches_target(
     if row.target_kind == "agent":
         if claimant_agent_id == row.target_id:
             return True
-        # Gone-lead takeover for person requests: a replacement lead session on lead_host may claim.
+        # Gone-lead takeover for edge-bound root tasks (person_request, schedule_run, system_work):
+        # a replacement lead session on lead_host may claim.
         return (
-            row.origin == "person_request"
+            row.parent_task_id is None
+            and row.requester_target == "edge"
             and claimant_session_role == "lead"
             and "lead_host" in claimant_roles
         )
@@ -550,6 +566,89 @@ def _claimant_matches_target(
     return False
 
 
+def _authorize_requeue(
+    existing: TeamTaskCustodyRecord,
+    req: NewTaskCustodyRequest,
+    auth_json: Optional[str],
+) -> Optional[str]:
+    """Validate requester/role and authority continuity before re-queueing or retargeting a custody row (F1)."""
+
+    sender_is_ts = "team_services" in req.sender_roles and req.sender_agent_id is None
+    sender_is_edge_adapter = "edge_adapter" in req.sender_roles and not (
+        {"gateway", "lead_host", "team_services", "scheduler"} & req.sender_roles
+    )
+    if sender_is_edge_adapter:
+        raise CustodyRequestRefused(
+            "edge_not_allowed",
+            "edge_adapter may not re-queue or retarget internal custody tasks",
+        )
+    if existing.requester_id == LEGACY_MIGRATION_REQUESTER:
+        # Pre-upgrade legacy rows hold no authority token and may be superseded once handed back.
+        return auth_json
+
+    if not sender_is_ts:
+        if existing.requester_target == "edge":
+            if req.requester_target != "edge" or req.requester_id != existing.requester_id:
+                raise CustodyRequestRefused(
+                    "not_holder",
+                    "only the original edge requester may re-queue an edge-bound task",
+                )
+            if req.sender_roles and "gateway" not in req.sender_roles:
+                raise CustodyRequestRefused(
+                    "edge_not_allowed",
+                    "only a gateway host may re-queue an edge-bound task",
+                )
+        else:
+            if req.requester_target != "agent":
+                raise CustodyRequestRefused(
+                    "not_holder",
+                    "only an agent requester may re-queue a delegated task",
+                )
+            if req.sender_roles:
+                same_agent = (
+                    bool(req.sender_agent_id)
+                    and req.sender_agent_id == existing.requester_id
+                    and req.requester_id == existing.requester_id
+                )
+                replacement_lead = (
+                    "lead_host" in req.sender_roles
+                    and req.sender_session_role == "lead"
+                    and bool(req.sender_agent_id)
+                    and req.requester_id == req.sender_agent_id
+                )
+                if not (same_agent or replacement_lead):
+                    raise CustodyRequestRefused(
+                        "not_holder",
+                        "re-queue sender does not match original requester or lead session role",
+                    )
+            elif req.requester_id != existing.requester_id:
+                raise CustodyRequestRefused(
+                    "not_holder",
+                    "re-queue requester_id does not match original requester",
+                )
+
+    if existing.authority_token_json is not None:
+        if sender_is_ts:
+            return auth_json if auth_json is not None else existing.authority_token_json
+        if auth_json is None:
+            raise CustodyRequestRefused(
+                "not_holder",
+                "re-queueing an authority-bearing task requires a matching verified authority token",
+            )
+        if req.person_ref != existing.person_ref or req.root_task_id != existing.root_task_id:
+            raise CustodyRequestRefused(
+                "not_holder",
+                "re-queue authority token person or root_task_id does not match existing task custody",
+            )
+        if existing.schedule_id is not None and req.schedule_id != existing.schedule_id:
+            raise CustodyRequestRefused(
+                "not_holder",
+                "re-queue authority token schedule_id does not match existing task custody",
+            )
+        return auth_json
+    return auth_json
+
+
 class TeamCustodyRepository:
     """SQLite and PostgreSQL storage for ``team_services_task_custody``."""
 
@@ -560,9 +659,11 @@ class TeamCustodyRepository:
             raise ValueError("TeamCustodyRepository requires configured storage.")
         ensure_storage_parent_dir(settings.sqlite_path)
         with self._connect() as conn:
-            ensure_team_custody_schema(conn, self.dialect)
-            ensure_replay_ledger_table(conn, self.dialect)
+            # Canonical schema-setup advisory lock order across all stores:
+            # protocol1_durable_repository -> protocol1_replay_ledger -> team_services_task_custody (F5).
             ensure_outbox_table(conn, self.dialect)
+            ensure_replay_ledger_table(conn, self.dialect)
+            ensure_team_custody_schema(conn, self.dialect)
             conn.commit()
 
     def _connect(self) -> Any:
@@ -613,41 +714,102 @@ class TeamCustodyRepository:
             ).fetchall()
         return {str(row["task_id"]): _row_to_record(row) for row in rows}
 
-    def holds_root_task(self, team_id: str, agent_id: str, root_task_id: str) -> bool:
-        """Whether ``agent_id`` currently holds an open claimed task under ``root_task_id`` (#227 F18)."""
+    def holds_root_task(
+        self,
+        team_id: str,
+        agent_id: str,
+        root_task_id: str,
+        *,
+        person_ref: Optional[str] = None,
+        schedule_id: Optional[str] = None,
+    ) -> bool:
+        """Whether ``agent_id`` currently holds an open claimed task under ``root_task_id`` (#227 F18, F3)."""
 
         if not agent_id or not root_task_id:
             return False
         p = self.dialect.bind
+        clauses = [
+            f"team_id = {p}",
+            f"state = {p}",
+            f"holder_agent_id = {p}",
+            f"(root_task_id = {p} OR task_id = {p})",
+        ]
+        params: list[Any] = [team_id, STATE_CLAIMED, agent_id, root_task_id, root_task_id]
+        if person_ref is not None:
+            clauses.append(f"person_ref = {p}")
+            params.append(person_ref)
+        if schedule_id is not None:
+            clauses.append(f"schedule_id = {p}")
+            params.append(schedule_id)
+        where_sql = " AND ".join(clauses)
         with self._connect() as conn:
             row = conn.execute(
-                f"""SELECT 1 FROM {TEAM_CUSTODY_TABLE}
-                    WHERE team_id = {p}
-                      AND state = {p}
-                      AND holder_agent_id = {p}
-                      AND (root_task_id = {p} OR task_id = {p})
-                    LIMIT 1""",
-                (team_id, STATE_CLAIMED, agent_id, root_task_id, root_task_id),
+                f"SELECT 1 FROM {TEAM_CUSTODY_TABLE} WHERE {where_sql} LIMIT 1",
+                tuple(params),
             ).fetchone()
         return row is not None
 
-    def holds_schedule_task(self, team_id: str, agent_id: str, schedule_id: str) -> bool:
-        """Whether ``agent_id`` currently holds an open claimed task for ``schedule_id`` (#227 F18)."""
+    def holds_schedule_task(
+        self,
+        team_id: str,
+        agent_id: str,
+        schedule_id: str,
+        *,
+        person_ref: Optional[str] = None,
+    ) -> bool:
+        """Whether ``agent_id`` currently holds an open claimed task for ``schedule_id`` (#227 F18, F3)."""
 
         if not agent_id or not schedule_id:
             return False
         p = self.dialect.bind
+        clauses = [
+            f"team_id = {p}",
+            f"state = {p}",
+            f"holder_agent_id = {p}",
+            f"schedule_id = {p}",
+        ]
+        params: list[Any] = [team_id, STATE_CLAIMED, agent_id, schedule_id]
+        if person_ref is not None:
+            clauses.append(f"person_ref = {p}")
+            params.append(person_ref)
+        where_sql = " AND ".join(clauses)
         with self._connect() as conn:
             row = conn.execute(
-                f"""SELECT 1 FROM {TEAM_CUSTODY_TABLE}
-                    WHERE team_id = {p}
-                      AND state = {p}
-                      AND holder_agent_id = {p}
-                      AND schedule_id = {p}
-                    LIMIT 1""",
-                (team_id, STATE_CLAIMED, agent_id, schedule_id),
+                f"SELECT 1 FROM {TEAM_CUSTODY_TABLE} WHERE {where_sql} LIMIT 1",
+                tuple(params),
             ).fetchone()
         return row is not None
+
+    def has_conflicting_root_task(
+        self,
+        team_id: str,
+        root_task_id: str,
+        *,
+        person_ref: Optional[str],
+        schedule_id: Optional[str] = None,
+    ) -> bool:
+        """Whether ``root_task_id`` already belongs to a custody row for another person or schedule (F3)."""
+
+        if not team_id or not root_task_id:
+            return False
+        p = self.dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT person_ref, schedule_id FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND (task_id = {p} OR root_task_id = {p})""",
+                (team_id, root_task_id, root_task_id),
+            ).fetchall()
+        expected_person = person_ref or None
+        expected_schedule = schedule_id or None
+        for row in rows:
+            row_person = None if row["person_ref"] is None else (str(row["person_ref"]) or None)
+            row_schedule = None if row["schedule_id"] is None else (str(row["schedule_id"]) or None)
+            if row_person != expected_person:
+                return True
+            if expected_schedule is not None and row_schedule != expected_schedule:
+                return True
+        return False
 
     def list_active_team_view_rows(self, team_id: str, *, now: datetime) -> list[TeamTaskCustodyRecord]:
         """Return every row that should currently have an entry in ``UA1_TEAM_VIEW_<team>``."""
@@ -702,7 +864,7 @@ class TeamCustodyRepository:
     def list_due_terminal_team_view_deletes(
         self, team_id: str, *, now: datetime, limit: int = 200
     ) -> list[TeamTaskCustodyRecord]:
-        """Return terminal edge-bound rows whose 300s fallback team-view TTL has elapsed."""
+        """Return terminal edge-bound rows whose fallback team-view TTL has elapsed."""
 
         p = self.dialect.bind
         now_text = _iso_utc(now)
@@ -852,18 +1014,122 @@ class TeamCustodyRepository:
             existing = self._select_one(conn, req.team_id, req.task_id, for_update=True)
             assert existing is not None
             if existing.state == STATE_HANDED_BACK and existing.dispatch_message_id != req.dispatch_message_id:
-                new_auth_json = auth_json if auth_json is not None else existing.authority_token_json
+                try:
+                    new_auth_json = _authorize_requeue(existing, req, auth_json)
+                except CustodyRequestRefused:
+                    conn.rollback()
+                    raise
+                if existing.requester_id == LEGACY_MIGRATION_REQUESTER:
+                    # Supersede a handed-back pre-upgrade legacy row with real protocol 1 request fields (F6).
+                    conn.execute(
+                        f"""UPDATE {TEAM_CUSTODY_TABLE}
+                            SET root_task_id = {p},
+                                parent_task_id = {p},
+                                request_id = {p},
+                                task_number = {p},
+                                origin = {p},
+                                requester_id = {p},
+                                requester_target = {p},
+                                target_kind = {p},
+                                target_id = {p},
+                                dispatch_message_id = {p},
+                                state = {p},
+                                progress_state = 'not_started',
+                                holder_agent_id = NULL,
+                                holder_runtime_id = NULL,
+                                holder_agent_type = NULL,
+                                custody_window_json = NULL,
+                                authority_token_json = {p},
+                                person_ref = {p},
+                                schedule_id = {p},
+                                objective_id = {p},
+                                delivery_ref = {p},
+                                conversation_id = {p},
+                                copy_expires_at = {p},
+                                team_view_sequence = team_view_sequence + 1,
+                                team_view_dirty = 1,
+                                updated_at = {p}
+                            WHERE team_id = {p} AND task_id = {p}""",
+                        (
+                            req.root_task_id,
+                            req.parent_task_id,
+                            req.request_id,
+                            int(req.task_number),
+                            req.origin,
+                            req.requester_id,
+                            req.requester_target,
+                            req.target_kind,
+                            req.target_id,
+                            req.dispatch_message_id,
+                            STATE_QUEUED,
+                            new_auth_json,
+                            req.person_ref,
+                            req.schedule_id,
+                            req.objective_id,
+                            req.delivery_ref,
+                            req.conversation_id,
+                            copy_exp_text,
+                            now_text,
+                            req.team_id,
+                            req.task_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        f"""UPDATE {TEAM_CUSTODY_TABLE}
+                            SET dispatch_message_id = {p},
+                                requester_id = {p},
+                                target_kind = {p},
+                                target_id = {p},
+                                state = {p},
+                                progress_state = 'not_started',
+                                holder_agent_id = NULL,
+                                holder_runtime_id = NULL,
+                                holder_agent_type = NULL,
+                                custody_window_json = NULL,
+                                authority_token_json = {p},
+                                copy_expires_at = {p},
+                                team_view_sequence = team_view_sequence + 1,
+                                team_view_dirty = 1,
+                                updated_at = {p}
+                            WHERE team_id = {p} AND task_id = {p}""",
+                        (
+                            req.dispatch_message_id,
+                            req.requester_id,
+                            req.target_kind,
+                            req.target_id,
+                            STATE_QUEUED,
+                            new_auth_json,
+                            copy_exp_text,
+                            now_text,
+                            req.team_id,
+                            req.task_id,
+                        ),
+                    )
+                updated = self._select_one(conn, req.team_id, req.task_id)
+                conn.commit()
+                return status, updated, True
+
+            # F23: Allow an authorized gateway resend to retarget an unclaimed edge-bound root task to a new lead.
+            if (
+                existing.state == STATE_QUEUED
+                and existing.dispatch_message_id != req.dispatch_message_id
+                and existing.requester_target == "edge"
+                and existing.parent_task_id is None
+                and existing.target_kind == "agent"
+                and req.target_kind == "agent"
+                and req.target_id
+                and req.target_id != existing.target_id
+            ):
+                try:
+                    new_auth_json = _authorize_requeue(existing, req, auth_json)
+                except CustodyRequestRefused:
+                    conn.rollback()
+                    raise
                 conn.execute(
                     f"""UPDATE {TEAM_CUSTODY_TABLE}
                         SET dispatch_message_id = {p},
-                            target_kind = {p},
                             target_id = {p},
-                            state = {p},
-                            progress_state = 'not_started',
-                            holder_agent_id = NULL,
-                            holder_runtime_id = NULL,
-                            holder_agent_type = NULL,
-                            custody_window_json = NULL,
                             authority_token_json = {p},
                             copy_expires_at = {p},
                             team_view_sequence = team_view_sequence + 1,
@@ -872,9 +1138,7 @@ class TeamCustodyRepository:
                         WHERE team_id = {p} AND task_id = {p}""",
                     (
                         req.dispatch_message_id,
-                        req.target_kind,
                         req.target_id,
-                        STATE_QUEUED,
                         new_auth_json,
                         copy_exp_text,
                         now_text,
@@ -1058,14 +1322,40 @@ class TeamCustodyRepository:
             # row.state == STATE_CLAIMED
             if row.holder_agent_id == claimant_agent_id:
                 new_seq = row.custody_sequence + 1
-                conn.execute(
-                    f"""UPDATE {TEAM_CUSTODY_TABLE}
-                        SET custody_sequence = {p},
-                            custody_window_json = {p},
-                            updated_at = {p}
-                        WHERE team_id = {p} AND task_id = {p}""",
-                    (new_seq, window_json, now_text, team_id, task_id),
+                view_changed = (
+                    row.holder_runtime_id != claimant_runtime_id
+                    or row.holder_agent_type != claimant_agent_type
+                    or row.custody_window_json != window_json
                 )
+                if view_changed:
+                    conn.execute(
+                        f"""UPDATE {TEAM_CUSTODY_TABLE}
+                            SET holder_runtime_id = {p},
+                                holder_agent_type = {p},
+                                custody_sequence = {p},
+                                custody_window_json = {p},
+                                team_view_sequence = team_view_sequence + 1,
+                                team_view_dirty = 1,
+                                updated_at = {p}
+                            WHERE team_id = {p} AND task_id = {p}""",
+                        (
+                            claimant_runtime_id,
+                            claimant_agent_type,
+                            new_seq,
+                            window_json,
+                            now_text,
+                            team_id,
+                            task_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        f"""UPDATE {TEAM_CUSTODY_TABLE}
+                            SET custody_sequence = {p},
+                                updated_at = {p}
+                            WHERE team_id = {p} AND task_id = {p}""",
+                        (new_seq, now_text, team_id, task_id),
+                    )
                 updated = self._select_one(conn, team_id, task_id)
                 assert updated is not None
                 outbox_entry = (
@@ -1264,6 +1554,7 @@ class TeamCustodyRepository:
         disposition: str,
         handback_custody_token: Optional[int],
         now: datetime,
+        reason: Optional[str] = None,
         replay_admission: Optional[ReplayAdmission] = None,
         build_edge_failure_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
     ) -> CustodyTransitionResult:
@@ -1348,10 +1639,19 @@ class TeamCustodyRepository:
             else:
                 status = ReplayStatus.NEW
 
-            if row.requester_target == "edge" and disposition == "not_started":
-                # C01/C20: edge-bound root tasks never strand in handed_back; emit signed failed task.result
-                # from team_services (which bypasses gateway holder checks) and immediately revoke holder
-                # and delete the UA1_TEAM_VIEW_<team> entry so the former holder cannot keep posting.
+            # F13: Only terminally fail an edge-bound task on not_started handback when
+            # reason=='custody_confirmation_timeout' and target_kind=='agent' (no agent requester or
+            # pool redispatch path). Pool tasks and lease-loss/drain handbacks transition cleanly to
+            # STATE_HANDED_BACK so they remain redispatchable/claimable.
+            if (
+                row.requester_target == "edge"
+                and disposition == "not_started"
+                and row.target_kind == "agent"
+                and reason == "custody_confirmation_timeout"
+            ):
+                # C01/C20: edge-bound named-agent confirmation timeout never strands in handed_back; emit
+                # signed failed task.result from team_services (which bypasses gateway holder checks) and
+                # immediately revoke holder and delete the UA1_TEAM_VIEW_<team> entry.
                 conn.execute(
                     f"""UPDATE {TEAM_CUSTODY_TABLE}
                         SET state = {p},
@@ -1548,15 +1848,33 @@ class TeamCustodyRepository:
         with self._connect() as conn:
             conn.begin_write()
             lock = self._lock_clause()
+            # F25: Select candidate expired task_ids first, then lock rows in canonical
+            # ORDER BY team_id ASC, task_id ASC matching depart_person_tasks to prevent PG AB-BA deadlocks.
             rows = conn.execute(
                 f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
                     WHERE team_id = {p}
+                      AND task_id IN (
+                          SELECT task_id FROM {TEAM_CUSTODY_TABLE}
+                          WHERE team_id = {p}
+                            AND state = {p}
+                            AND copy_expires_at IS NOT NULL
+                            AND copy_expires_at < {p}
+                          ORDER BY copy_expires_at ASC, task_id ASC
+                          LIMIT {p}
+                      )
                       AND state = {p}
                       AND copy_expires_at IS NOT NULL
                       AND copy_expires_at < {p}
-                    ORDER BY copy_expires_at ASC, task_id ASC
-                    LIMIT {p}{lock}""",
-                (team_id, STATE_QUEUED, cutoff_text, max(1, int(limit))),
+                    ORDER BY team_id ASC, task_id ASC{lock}""",
+                (
+                    team_id,
+                    team_id,
+                    STATE_QUEUED,
+                    cutoff_text,
+                    max(1, int(limit)),
+                    STATE_QUEUED,
+                    cutoff_text,
+                ),
             ).fetchall()
             for raw_row in rows:
                 task_id = str(raw_row["task_id"])
@@ -1602,7 +1920,7 @@ class TeamCustodyRepository:
                     WHERE team_id = {p}
                       AND person_ref = {p}
                       AND (state IN ({p}, {p}, {p}) OR team_view_delete_after IS NOT NULL)
-                    ORDER BY task_id ASC{lock}""",
+                    ORDER BY team_id ASC, task_id ASC{lock}""",
                 (team_id, person_ref, STATE_QUEUED, STATE_CLAIMED, STATE_HANDED_BACK),
             ).fetchall()
             for raw_row in rows:
@@ -1610,10 +1928,17 @@ class TeamCustodyRepository:
                 state = str(raw_row["state"])
                 next_state = STATE_CANCELLED if state in OPEN_CUSTODY_STATES else state
                 next_progress = "cancelled" if state in OPEN_CUSTODY_STATES else str(raw_row["progress_state"])
+                # F27: Clear holder fields (preserving prior_holder_agent_id) so former holders
+                # can no longer pass custody checks on departed/cancelled tasks.
                 conn.execute(
                     f"""UPDATE {TEAM_CUSTODY_TABLE}
                         SET state = {p},
                             progress_state = {p},
+                            prior_holder_agent_id = COALESCE(holder_agent_id, prior_holder_agent_id),
+                            holder_agent_id = NULL,
+                            holder_runtime_id = NULL,
+                            holder_agent_type = NULL,
+                            custody_window_json = NULL,
                             authority_token_json = NULL,
                             team_view_sequence = team_view_sequence + 1,
                             team_view_dirty = 1,
@@ -1633,6 +1958,7 @@ class TeamCustodyRepository:
 __all__ = [
     "ClaimDecision",
     "CustodyClaimOutcome",
+    "CustodyRequestRefused",
     "CustodyTransitionResult",
     "EDGE_TERMINAL_VIEW_TTL_SECONDS",
     "LEGACY_CUSTODY_TABLE",

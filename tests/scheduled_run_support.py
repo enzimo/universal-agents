@@ -226,7 +226,9 @@ def seed_test_task_custody(
     effective_task_id = task_id
     existing = custody_repo.get(team_id, effective_task_id)
     if existing is not None and (
-        existing.holder_agent_id != holder_agent_id or existing.root_task_id != resolved_root
+        existing.holder_agent_id != holder_agent_id
+        or existing.root_task_id != resolved_root
+        or (person_ref is not None and existing.person_ref != person_ref)
     ):
         effective_task_id = f"seed:{effective_task_id}:{holder_agent_id}"
     custody_repo.record_task_request_copy(
@@ -419,12 +421,19 @@ class FakeSchedulerHost:
                 )
                 seed_root_id = bound_id or str(active_task_id or "")
                 seed_task_id = bound_id if (sched_id and bound_id) else str(active_task_id or bound_id or "")
+                raw_person = authority.get("person")
+                seed_person_ref = str(raw_person) if isinstance(raw_person, str) and raw_person else None
+                seed_sched_id = str(sched_id) if isinstance(sched_id, str) and sched_id else None
                 needs_seed = bool(seed_root_id) and not ops._custody_repository.holds_root_task(
-                    team_id, sender_agent, seed_root_id
+                    team_id,
+                    sender_agent,
+                    seed_root_id,
+                    person_ref=seed_person_ref,
+                    schedule_id=seed_sched_id,
                 )
-                if not needs_seed and isinstance(sched_id, str) and sched_id:
+                if not needs_seed and seed_sched_id:
                     needs_seed = not ops._custody_repository.holds_schedule_task(
-                        team_id, sender_agent, sched_id
+                        team_id, sender_agent, seed_sched_id, person_ref=seed_person_ref
                     )
                 if needs_seed and seed_task_id:
                     seed_test_task_custody(
@@ -433,7 +442,8 @@ class FakeSchedulerHost:
                         task_id=seed_task_id,
                         root_task_id=seed_root_id or seed_task_id,
                         holder_agent_id=sender_agent,
-                        schedule_id=str(sched_id) if isinstance(sched_id, str) and sched_id else None,
+                        schedule_id=seed_sched_id,
+                        person_ref=seed_person_ref,
                     )
         verified = _verified_team_frame(
             kind, payload, sender_agent=sender_agent, authority=authority, team=team_id
