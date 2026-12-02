@@ -12,7 +12,6 @@ while it works on a specialist's escalation.
 from __future__ import annotations
 
 import json
-import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,11 +27,10 @@ from custom_agents.structured_llm_messages import (
     ModelWorkerTurnDecision,
 )
 from custom_agents.task_message_runtime import (
-    DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
     _credential_result_resume_directive,
-    refuse_credential_request_from_delegate,
 )
 from custom_messages.contracts.credentials_v1 import (
+    DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
     SecureCredentialCollectionRequest,
     SecureCredentialCollectionResult,
     SignupAutomationRequest,
@@ -162,26 +160,39 @@ class _Comms:
         ),
     ],
 )
-async def test_a_credential_request_from_a_delegate_is_refused_back_to_it(caplog, request_content):
-    comms = _Comms()
-    lead = SimpleNamespace(id="lead_1", name="TeamArchitect-1", team_comms=comms, _logger=logging.getLogger("test.refusal"))
-    header = MessageHeader(from_agent_id="worker_1", response_routing_key="worker_1")
-    meta = MessageMeta(msg_correlation_id="corr_1", conversation_id="conv_1")
+async def test_a_worker_credential_request_routes_to_lead_via_protocol1_setup_question(request_content):
+    from unittest.mock import AsyncMock
 
-    with caplog.at_level(logging.WARNING, logger="test.refusal"):
-        await refuse_credential_request_from_delegate(lead, request_content, header, meta)
+    from custom_agents.protocol1_work import dispatch_agent_protocol1_outbound
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
 
-    assert len(comms.sent) == 1
-    sent = comms.sent[0]
-    envelope = sent["message"]
-    refusal = envelope.msg_content
-    assert sent["routing_key"] == "worker_1" and envelope.msg_header.to_routing_path == "worker_1"
-    assert isinstance(refusal, SecureCredentialCollectionResult)
-    assert refusal.credential_request_id == request_content.get_id()
-    assert refusal.status == "credential_unavailable" and refusal.continue_task is True
-    assert refusal.parent_task_id == "task_w" and refusal.error == DELEGATE_CREDENTIAL_REQUEST_REFUSAL
-    assert envelope.msg_meta.msg_correlation_id == "corr_1"
-    assert any("event=delegate_credential_request_refused" in r.getMessage() for r in caplog.records)
+    bridge = SimpleNamespace(send_agent_task_question=AsyncMock())
+    worker = SimpleNamespace(
+        id="worker_1",
+        team_id="team_creds",
+        named_agent_type_queue_map={"TeamArchitect": "team_creds_TeamArchitect"},
+        known_agents=SimpleNamespace(
+            agent_map={"lead_1": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
+        ),
+        _protocol1_work_bridge=bridge,
+    )
+    envelope = MessageEnvelope(
+        msg_content=request_content,
+        msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="lead_1", response_routing_key="worker_1"),
+        msg_meta=MessageMeta(
+            msg_correlation_id="corr_1",
+            conversation_id="conv_1",
+            requester_type=RequesterType.AGENT_REQUESTER,
+        ),
+    )
+
+    routed = await dispatch_agent_protocol1_outbound(worker, envelope=envelope, routing_key="lead_1")
+    assert routed is True
+    bridge.send_agent_task_question.assert_awaited_once()
+    kwargs = bridge.send_agent_task_question.await_args.kwargs
+    assert kwargs["recipient_agent_id"] == "lead_1"
+    assert kwargs["setup_request"] == request_content
+    assert kwargs["task_id"] == "task_w"
 
 
 def test_the_refusal_resumes_the_specialist_with_the_escalation_guidance():

@@ -111,9 +111,10 @@ def requester_bound_primary_route(
     person's chat: when TeamArchitect works on a specialist's escalation the
     immediate requester is that specialist, and only the gateway can show the
     person a form. Specialists have no credential-form or signup actions
-    (``structured_llm_messages.ModelWorkerTurnDecision``); a stray request of
-    theirs goes to the agent that delegated the task, which refuses it
-    (``task_message_runtime.refuse_credential_request_from_delegate``).
+    (``structured_llm_messages.ModelWorkerTurnDecision``); any stray request of
+    theirs goes over protocol 1 as ``task.question`` (``kind=setup``) to the
+    delegating requester, whose bridge refuses it with ``task.answer``
+    (``DELEGATE_CREDENTIAL_REQUEST_REFUSAL``).
     """
     if not _is_requester_bound_request(content):
         return None

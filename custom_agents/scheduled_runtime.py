@@ -619,7 +619,9 @@ async def _dispatch_heartbeat_item_to_worker(
             agent_signature=internal_header.agent_signature,
         ),
     )
-    await agent.team_comms.send_message(message=outbound, routing_key=routing_key)
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    await send_agent_outbound(agent, message=outbound, routing_key=routing_key)
     agent._logger.info(
         "[%s] Heartbeat item %s dispatched to %s with conversation_id=%s.",
         agent.id,
@@ -796,6 +798,8 @@ async def _signed_heartbeat_runs(
             item.heartbeat_item_id,
             run.owner,
             heartbeat_item_id=item.heartbeat_item_id,
+            root_task_id=run.task.task_id,
+            require_wire_token=bool(item.target_agent_type),
         )
         if not await sign_scheduled_run(agent, run.meta, signing):
             return None
@@ -1492,7 +1496,11 @@ async def _enqueue_owner_run(
     # system work instead.
     if for_nobody:
         if not await sign_system_run_async(
-            agent, internal_meta, schedule_id=scheduled_job_id, claim_token=claim_token
+            agent,
+            internal_meta,
+            schedule_id=scheduled_job_id,
+            claim_token=claim_token,
+            root_task_id=task.task_id,
         ):
             return False
     elif not await sign_scheduled_run(
@@ -1504,6 +1512,7 @@ async def _enqueue_owner_run(
             scheduled_job_id,
             owner,
             from_runtime_mailbox=from_runtime_mailbox,
+            root_task_id=task.task_id,
         ),
     ):
         return False

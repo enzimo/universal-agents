@@ -455,7 +455,9 @@ async def send_task_claim(
         ),
     )
     try:
-        await agent.team_comms.send_message(message=envelope, routing_key=route)
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        await send_agent_outbound(agent, message=envelope, routing_key=route)
     except Exception:
         # Admitted work has transactional custody even if its announcement
         # fails. A pre-admission rejection has no such record: its claim must
@@ -490,6 +492,10 @@ async def report_held_delegated_tasks(agent: Any) -> int:
     sent = 0
     for info in infos:
         if manager.is_terminal_state(info.state) or not info.task.parent_task_id:
+            continue
+        if getattr(info, "protocol1_custody", False) and getattr(info, "awaiting_custody", False):
+            # Protocol1CustodyCoordinator.rearm_awaiting_tasks_on_startup handles awaiting tasks
+            # (emitting recovered task.claimed only when remaining ack_wait > 0, else timing out).
             continue
         if await send_task_claim(
             agent,

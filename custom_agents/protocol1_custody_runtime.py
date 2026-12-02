@@ -197,6 +197,7 @@ class Protocol1CustodyCoordinator:
         self._logger = logger
         self._pending_custody: OrderedDict[str, _BufferedCustodyEvent] = OrderedDict()
         self._high_water_sequence: OrderedDict[str, int] = OrderedDict()
+        self._min_custody_token: OrderedDict[str, int] = OrderedDict()
         self._dropped_at: OrderedDict[str, datetime] = OrderedDict()
         self._awaiting_meta: dict[str, _AwaitingTaskMeta] = {}
         self._awaiting_timers: dict[str, asyncio.Task[None]] = {}
@@ -221,10 +222,32 @@ class Protocol1CustodyCoordinator:
         while len(self._high_water_sequence) > self._max_watermark_entries:
             self._high_water_sequence.popitem(last=False)
 
-    def _record_dropped(self, task_id: str, *, sequence: Optional[int] = None) -> None:
+    def _record_min_custody_token(self, task_id: str, min_token: int) -> None:
+        """Raise the bounded per-task minimum custody_token floor after a drop or timeout (C29)."""
+
+        floor = max(0, int(min_token))
+        if floor <= 0:
+            return
+        existing = self._min_custody_token.get(task_id, 0)
+        if floor > existing:
+            self._min_custody_token[task_id] = floor
+        if task_id in self._min_custody_token:
+            self._min_custody_token.move_to_end(task_id)
+        while len(self._min_custody_token) > self._max_watermark_entries:
+            self._min_custody_token.popitem(last=False)
+
+    def _record_dropped(
+        self,
+        task_id: str,
+        *,
+        sequence: Optional[int] = None,
+        min_custody_token: Optional[int] = None,
+    ) -> None:
         self._pending_custody.pop(task_id, None)
         if sequence is not None:
             self._record_high_water_sequence(task_id, sequence)
+        if min_custody_token is not None:
+            self._record_min_custody_token(task_id, min_custody_token)
         self._dropped_at[task_id] = self._clock()
         self._dropped_at.move_to_end(task_id)
         while len(self._dropped_at) > self._max_watermark_entries:
@@ -373,21 +396,25 @@ class Protocol1CustodyCoordinator:
         buffered = self._pending_custody.pop(task_id, None)
         if buffered is not None:
             high_water = self._high_water_sequence.get(task_id, 0)
+            min_token = self._min_custody_token.get(task_id, 0)
             if (
                 fresh_admission
                 or buffered.sequence <= high_water
+                or buffered.custody_token < min_token
                 or (admitted_at is not None and buffered.received_at < admitted_at)
             ):
                 self._record_high_water_sequence(task_id, buffered.sequence)
                 self._logger.info(
                     "Discarded stale buffered custody frame during awaiting-task registration. "
                     "event=protocol1_stale_buffered_custody_discarded agent_id=%s task_id=%s "
-                    "kind=%s sequence=%d high_water=%d fresh_admission=%s",
+                    "kind=%s sequence=%d high_water=%d custody_token=%d min_custody_token=%d fresh_admission=%s",
                     self._agent_id,
                     task_id,
                     buffered.kind,
                     buffered.sequence,
                     high_water,
+                    buffered.custody_token,
+                    min_token,
                     fresh_admission,
                 )
                 buffered = None
@@ -402,7 +429,11 @@ class Protocol1CustodyCoordinator:
                 self._cancel_timer(task_id)
                 self._awaiting_meta.pop(task_id, None)
                 if dropped:
-                    self._record_dropped(task_id, sequence=buffered.sequence)
+                    self._record_dropped(
+                        task_id,
+                        sequence=buffered.sequence,
+                        min_custody_token=max(2, buffered.custody_token + 1),
+                    )
                     await self._invoke_callback(self._on_dropped, task_id, buffered.reason)
                     return "dropped"
                 self._record_high_water_sequence(task_id, buffered.sequence)
@@ -475,6 +506,7 @@ class Protocol1CustodyCoordinator:
 
         info = self._task_manager.get_task_info(task_id)
         info_seq = int(getattr(info, "custody_sequence", 0) or 0) if info is not None else 0
+        info_token = int(getattr(info, "custody_token", 0) or 0) if info is not None else 0
         meta = self._awaiting_meta.get(task_id)
         dropped = self._task_manager.drop_unconfirmed_protocol1_task(
             task_id,
@@ -487,7 +519,11 @@ class Protocol1CustodyCoordinator:
 
         self._cancel_timer(task_id)
         self._awaiting_meta.pop(task_id, None)
-        self._record_dropped(task_id, sequence=info_seq if info_seq > 0 else None)
+        self._record_dropped(
+            task_id,
+            sequence=info_seq if info_seq > 0 else None,
+            min_custody_token=max(2, info_token + 1),
+        )
         if meta is not None:
             reply_target, reply_id = meta.reply_target, meta.reply_id
         elif info is not None:
@@ -545,6 +581,20 @@ class Protocol1CustodyCoordinator:
 
         high_water = self._high_water_sequence.get(decoded.task_id, 0)
         if decoded.sequence <= high_water:
+            return "stale"
+        min_token = self._min_custody_token.get(decoded.task_id, 0)
+        if decoded.custody_token < min_token:
+            self._record_high_water_sequence(decoded.task_id, decoded.sequence)
+            self._logger.info(
+                "Discarded late custody.confirmed whose custody_token is below the post-drop floor. "
+                "event=protocol1_stale_custody_token_discarded agent_id=%s task_id=%s "
+                "kind=custody.confirmed custody_token=%d min_custody_token=%d sequence=%d",
+                self._agent_id,
+                decoded.task_id,
+                decoded.custody_token,
+                min_token,
+                decoded.sequence,
+            )
             return "stale"
 
         info = self._task_manager.get_task_info(decoded.task_id)
@@ -620,11 +670,27 @@ class Protocol1CustodyCoordinator:
         high_water = self._high_water_sequence.get(decoded.task_id, 0)
         if decoded.sequence <= high_water:
             return "stale"
+        min_token = self._min_custody_token.get(decoded.task_id, 0)
+        if decoded.custody_token < min_token:
+            self._record_high_water_sequence(decoded.task_id, decoded.sequence)
+            self._logger.info(
+                "Discarded late custody.moved whose custody_token is below the post-drop floor. "
+                "event=protocol1_stale_custody_token_discarded agent_id=%s task_id=%s "
+                "kind=custody.moved custody_token=%d min_custody_token=%d sequence=%d reason=%s",
+                self._agent_id,
+                decoded.task_id,
+                decoded.custody_token,
+                min_token,
+                decoded.sequence,
+                decoded.reason,
+            )
+            return "stale"
 
         info = self._task_manager.get_task_info(decoded.task_id)
         if info is None:
             if decoded.task_id in self._dropped_at:
                 self._record_high_water_sequence(decoded.task_id, decoded.sequence)
+                self._record_min_custody_token(decoded.task_id, max(2, decoded.custody_token + 1))
                 self._logger.info(
                     "Discarded late custody.moved for a task already dropped on this worker. "
                     "event=protocol1_late_custody_moved_discarded_after_drop agent_id=%s "
@@ -665,7 +731,11 @@ class Protocol1CustodyCoordinator:
 
         self._cancel_timer(decoded.task_id)
         self._awaiting_meta.pop(decoded.task_id, None)
-        self._record_dropped(decoded.task_id, sequence=decoded.sequence)
+        self._record_dropped(
+            decoded.task_id,
+            sequence=decoded.sequence,
+            min_custody_token=max(2, decoded.custody_token + 1),
+        )
         await self._invoke_callback(self._on_dropped, decoded.task_id, decoded.reason)
         return "dropped"
 

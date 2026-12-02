@@ -17,11 +17,7 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
-from custom_messages.contracts.credentials_v1 import (
-    is_legacy_delegate_credential_refusal,
-)
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.enums import RequesterType
 from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_transport.base import (
     ConsumerScope,
@@ -109,11 +105,15 @@ _CREDENTIAL_REFUSAL_MARKERS = (
 )
 # Consumer roles. A worker queue is shared by every worker of one type.
 NAMED_WORKER_CONSUMER_ROLE = "named_worker"
-# Legacy gateway<->agent message classes moved to protocol 1 in steps 6a and 6b:
-# never published to legacy gateway response subjects (AGENTS.md section 1, A5).
-_PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES = frozenset({
+# Legacy message classes moved to protocol 1 in steps 6a, 6b, and 7a: refused on
+# every non-operational legacy NATS subject (gateway, agent, or pool). Step 7b
+# (TaskSteering, WorkerTaskHandbackV1, ControlInstruction stops), Step 8
+# (.operational, ScheduledMessage), and Step 9 (AccessRequestResolvedV1) remain.
+_PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
     "Task",
     "TaskQuery",
+    "AfterActionReport",
+    "DelegatedTaskClaimedV1",
     "UserNotification",
     "SecureCredentialCollectionRequest",
     "SecureCredentialCollectionResult",
@@ -121,20 +121,6 @@ _PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES = frozenset({
     "SignupAutomationResult",
     "ToolSetupRequestV1",
     "ToolSetupResultV1",
-})
-# Gateway-only classes that have no agent-to-agent legacy path at all: refused on
-# every non-operational legacy NATS subject (gateway or agent).
-_PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
-    "UserNotification",
-    "ToolSetupRequestV1",
-    "ToolSetupResultV1",
-    "SignupAutomationResult",
-})
-# Form/signup request classes whose gateway<->agent path moved in step 6b while delegate
-# agent-to-agent requests (AGENT_REQUESTER) remain until step 7a.
-_PROTOCOL1_MOVED_GATEWAY_FORM_REQUEST_CLASSES = frozenset({
-    "SecureCredentialCollectionRequest",
-    "SignupAutomationRequest",
 })
 # What happened to an unreadable Core NATS message: nothing can give it back.
 _DROPPED = "dropped"
@@ -1290,37 +1276,11 @@ class NatsTransportAdapter:
         msg_class = getattr(envelope.msg_content, "message_class", None)
         if not msg_class:
             return
-        if (
-            ".gateway." in subject
-            and subject.endswith(".response")
-            and msg_class in _PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES
-        ):
-            raise RuntimeError(
-                f"{type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
-                f"published to legacy gateway response subject {subject!r}."
-            )
         if msg_class in _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES:
             raise RuntimeError(
                 f"{type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
                 f"published to legacy NATS subject {subject!r}."
             )
-        if msg_class == "SecureCredentialCollectionResult":
-            if not is_legacy_delegate_credential_refusal(
-                envelope.msg_content, envelope.msg_meta, envelope.msg_header
-            ):
-                raise RuntimeError(
-                    f"SecureCredentialCollectionResult moved to protocol 1 and cannot be "
-                    f"published to legacy NATS subject {subject!r}."
-                )
-            return
-        if msg_class in _PROTOCOL1_MOVED_GATEWAY_FORM_REQUEST_CLASSES:
-            requester_type = getattr(envelope.msg_meta, "requester_type", None)
-            from_agent_id = getattr(envelope.msg_header, "from_agent_id", None)
-            if requester_type == RequesterType.USER_REQUESTER or from_agent_id == "gateway":
-                raise RuntimeError(
-                    f"Gateway {type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
-                    f"published to legacy NATS subject {subject!r}."
-                )
 
     async def publish_subject(
         self,

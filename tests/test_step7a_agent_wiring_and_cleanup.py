@@ -1,0 +1,1098 @@
+"""Checkpoint 4c tests: agent-side Step 7a protocol 1 wiring, per-run tokens, and legacy cleanup.
+
+Covers:
+1. ``dispatch_agent_protocol1_outbound`` / ``dispatch_protocol1_outbound`` / ``send_agent_outbound``
+   for all moved Step 7a kinds (named agent delegation, pool delegation with Decision 43
+   ``copy_authority`` + proactive catalog ``rejoin``, ``worker_result`` -> ``task.report``,
+   ``AfterActionReport`` -> ``task.report`` lessons, blocking ``manager_escalation`` ->
+   ``task.question``, worker credential/signup -> ``task.question`` setup, lead escalation reply ->
+   ``task.answer``, worker ``Task(RESPONSE)`` -> ``task.result`` + coordinator close,
+   ``TaskQuery(REQUEST/RESPONSE)`` -> ``task.question``/``task.answer``, ``DelegatedTaskClaimedV1`` ->
+   ``task.claimed``, and standing-permit refusal on ``task.request``).
+2. ``build_agent_protocol1_work_bridge`` live Step 7a wiring:
+   - ``task.request`` admission sets ``protocol1_custody=True`` + ``awaiting_custody=True`` with
+     ZERO ``runtime_task_custody`` writes, emits ``task.claimed``, and waits for ``custody.confirmed``;
+   - Decision 43 top-level pool task defers conversation join until ``custody.confirmed`` delivers
+     the verified authority token, then finalizes the conversation turn;
+   - worker blocking ``manager_escalation`` -> ``task.question`` -> lead turn carrying
+     ``reply_question_id`` -> lead ``Task(RESPONSE)`` emits ``task.answer`` -> worker validates lead
+     sender (even on a top-level worker task) and completes the waiting escalation subtask while
+     refusing non-lead spoofs;
+   - worker ``task.report`` (lessons and ``worker_result`` on scrubbed terminal custody rows and
+     ``ScheduleStore.worker_records`` fallback) + non-holder refusal;
+   - requester ``task.handback(not_started)`` redispatch up to bounded cap and parent failure wake
+     via ``start_owned_task`` once cap is reached.
+3. Per-run ``root_task`` token alignment (C04): ``_verify_signed_reply`` root_task_id check,
+   ``sign_system_run_async(..., require_wire_token=True, root_task_id=...)`` bypassing standing
+   permits, and ``sign_memory_review_for_protocol1`` requesting ``claim_purpose='lead_memory_review'``.
+4. Legacy NATS refusal on both ``NatsTransportAdapter.publish`` and
+   ``UniversalAgent._is_legacy_moved_gateway_delivery`` for all 11 moved Step 6a/6b/7a classes,
+   while preserving Step 7b/8/9 classes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
+from custom_agents.protocol1_work import (
+    build_agent_protocol1_work_bridge,
+    dispatch_agent_protocol1_outbound,
+    dispatch_protocol1_outbound,
+    send_agent_outbound,
+)
+from custom_agents.scheduled_run_contexts import (
+    NOT_STARTED_REPLY_MISMATCH,
+    _verify_signed_reply,
+    sign_memory_review_for_protocol1,
+    sign_system_run_async,
+)
+from custom_agents.strands_agent import _is_legacy_moved_gateway_delivery
+from custom_agents.task_manager import TaskManager
+from custom_agents.worker_handback_runtime import handle_protocol1_confirmation_timeout_handback
+from custom_messages.contracts.access_v2 import (
+    AccessRequestResolvedV1,
+    PersonStanding,
+    ScheduleRunIdentityV1,
+    TeamPersonV1,
+)
+from custom_messages.contracts.control_v1 import ControlInstruction
+from custom_messages.contracts.credentials_v1 import (
+    SecureCredentialCollectionRequest,
+    SecureCredentialCollectionResult,
+    SignupAutomationRequest,
+    SignupAutomationResult,
+    ToolSetupRequestV1,
+    ToolSetupResultV1,
+)
+from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
+from custom_messages.contracts.delivery_v1 import UserNotification
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    ManagerEscalationContext,
+    MessageHeader,
+    MessageMeta,
+)
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
+from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskQuery, TaskSteering
+from custom_messages.enums import (
+    ControlType,
+    MessageMetaType,
+    ProgressState,
+    RequesterType,
+    ScheduleManagementClass,
+    SystemScheduleKind,
+    TaskSteeringType,
+)
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+from custom_messages.wire.frame import Receiver, verify_frame
+from custom_transport.base import TransportPublishOptions
+from custom_transport.nats_adapter import NatsSubjectMapper, NatsTransportAdapter, NatsTransportConfig
+from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
+from custom_transport.protocol1.durable_outbox import sign_durable_frame
+from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.access_repository import AccessRepository
+from storage.config import SqliteStorageSettings, StorageSettings
+from storage.delegated_task_repository import (
+    DELEGATED_FAILED,
+    DelegatedTaskRepository,
+)
+from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
+from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+from tests.test_step7a_custody_runtime_and_bridge import (
+    INSTALLATION,
+    TEAM,
+    _FakeClock,
+    _FakeJetStream,
+    _build_identities,
+)
+
+NOW = datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc)
+
+
+def _sqlite(tmp_path: Path, name: str) -> StorageSettings:
+    return StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / name)))
+
+
+def _make_delivery(
+    trust: object,
+    signed: object,
+    *,
+    receiver: Receiver,
+    receiver_scope: str,
+    now: datetime,
+) -> DurableDelivery:
+    raw_bytes = (
+        signed.frame_bytes
+        if hasattr(signed, "frame_bytes")
+        else signed.frame_text.encode("utf-8")
+    )
+    verified = verify_frame(
+        raw_bytes,
+        trust=trust,
+        receiver=receiver,
+        arrived_on=signed.subject,
+        now=now,
+        replay=lambda _k: None,
+    )
+    return DurableDelivery(
+        verified=verified,
+        admission=ReplayAdmission.from_verified(receiver_scope, verified, now=now),
+        message=None,
+        stored_at=now,
+        arrived_on=signed.subject,
+    )
+
+
+@pytest.mark.asyncio
+async def test_dispatch_agent_protocol1_outbound_covers_all_step7a_kinds_and_decision43_pool_rejoin(
+    tmp_path: Path,
+) -> None:
+    """Outbound Step 7a dispatch routes every moved agent/pool kind through AgentProtocol1WorkBridge."""
+
+    clock = _FakeClock()
+    ids = _build_identities(tmp_path, clock)
+    gw_id = ids["gw"]
+    root_tok = AuthorityTokenRecord.model_validate(
+        root_task_token(
+            gw_id,
+            team=TEAM,
+            person_ref="p-alice11111111111111111",
+            root_task_id="root_4c",
+            request_id="req_4c",
+            issued=clock.now,
+        )
+    )
+    rejoined_types: list[str] = []
+
+    async def _ensure_pool(agent_type: str) -> bool:
+        rejoined_types.append(agent_type)
+        return True
+
+    closed_tasks: list[str] = []
+    bridge = SimpleNamespace(
+        send_delegated_task_request=AsyncMock(),
+        send_delegated_task_result=AsyncMock(),
+        send_task_report=AsyncMock(),
+        send_agent_task_question=AsyncMock(),
+        send_task_answer=AsyncMock(),
+        send_task_claimed=AsyncMock(),
+        _custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
+    )
+    storage = _sqlite(tmp_path, "outbound_4c.db")
+    manager = TaskManager(storage_settings=storage)
+    manager.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
+    # Record a lead escalation turn carrying reply_question_id so its Task(RESPONSE) sends task.answer.
+    manager.add_task(
+        Task(task_id="esc_q_1", parent_task_id="worker_task_1", task_type=MessageMetaType.REQUEST, problem_statement="Help"),
+        MessageHeader(from_agent_id="worker_1", to_routing_path="lead_1", response_routing_key="worker_1"),
+        MessageMeta(
+            requester_type=RequesterType.AGENT_REQUESTER,
+            manager_escalation=ManagerEscalationContext(
+                escalation_id="esc_q_1",
+                escalation_type="needs_specialist_support",
+                source_task_id="worker_task_1",
+                source_agent_id="worker_1",
+                reply_question_id="esc_q_1",
+                reply_worker_agent_id="worker_1",
+                reply_worker_task_id="worker_task_1",
+            ),
+        ),
+        owner_person_id="usr_alice",
+    )
+
+    agent = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        named_agent_type_queue_map={
+            "Researcher": f"{TEAM}_Researcher",
+            "TeamArchitect": f"{TEAM}_TeamArchitect",
+        },
+        known_agents=SimpleNamespace(
+            agent_map={"lead_1": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
+        ),
+        task_manager=manager,
+        _protocol1_work_bridge=bridge,
+        _protocol1_host=SimpleNamespace(ensure_pool_type_granted=_ensure_pool),
+    )
+
+    # 1. Pool Task(REQUEST) -> triggers proactive catalog rejoin + pool dispatch with Decision 43 token.
+    pool_env = MessageEnvelope(
+        msg_content=Task(task_id="sub_pool_1", parent_task_id="root_4c", task_type=MessageMetaType.REQUEST, problem_statement="Research"),
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_Researcher", response_routing_key="lead_1"),
+        msg_meta=MessageMeta(
+            to_named_agent_type="Researcher",
+            requester_type=RequesterType.AGENT_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id="usr_alice", task_context=root_tok),
+        ),
+    )
+    assert await dispatch_protocol1_outbound(agent, envelope=pool_env, routing_key=f"{TEAM}_Researcher") is True
+    assert rejoined_types == ["Researcher"]
+    kw = bridge.send_delegated_task_request.await_args.kwargs
+    assert kw["target_kind"] == "pool" and kw["target_id"] == "Researcher"
+    assert kw["root_task_id"] == "root_4c" and kw["authority"]["bound_to"]["id"] == "root_4c"
+
+    # 2. Named agent Task(REQUEST) -> target_kind="agent".
+    named_env = MessageEnvelope(
+        msg_content=Task(task_id="sub_named_1", parent_task_id="root_4c", task_type=MessageMetaType.REQUEST, problem_statement="Code"),
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_9", response_routing_key="lead_1"),
+        msg_meta=MessageMeta(
+            to_agent_name="Coder-9",
+            requester_type=RequesterType.AGENT_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id="usr_alice", task_context=root_tok),
+        ),
+    )
+    assert await dispatch_agent_protocol1_outbound(agent, envelope=named_env, routing_key="worker_9") is True
+    assert bridge.send_delegated_task_request.await_args.kwargs["target_kind"] == "agent"
+    assert bridge.send_delegated_task_request.await_args.kwargs["target_id"] == "worker_9"
+
+    # 3. Standing schedule permit on task.request is refused rather than leaking onto NATS.
+    from tests.broker_access_support import broker_scheduler_identity
+
+    sched_id_obj = broker_scheduler_identity(TEAM)
+    permit = AuthorityTokenRecord.model_validate(
+        schedule_permit_token(
+            sched_id_obj,
+            team=TEAM,
+            schedule_id="sched_local_1",
+            person_ref="p-alice11111111111111111",
+            issued=clock.now,
+        )
+    )
+    permit_env = MessageEnvelope(
+        msg_content=Task(task_id="sub_bad_permit", parent_task_id="root_4c", task_type=MessageMetaType.REQUEST, problem_statement="Bad"),
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_9", response_routing_key="lead_1"),
+        msg_meta=MessageMeta(
+            requester_type=RequesterType.AGENT_REQUESTER,
+            gateway_context=GatewayContext(
+                canonical_user_id="usr_alice",
+                schedule_run=ScheduleRunIdentityV1(
+                    context_id="schedule_run_abc",
+                    started_at_utc=clock.now,
+                    permit=permit,
+                ),
+            ),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="standing schedule permit"):
+        await dispatch_agent_protocol1_outbound(agent, envelope=permit_env, routing_key="worker_9")
+
+    # 4. Lead Task(RESPONSE) for an escalation turn with reply_question_id sends task.answer (C03).
+    esc_reply_env = MessageEnvelope(
+        msg_content=Task(
+            task_id="esc_q_1",
+            parent_task_id="worker_task_1",
+            task_type=MessageMetaType.RESPONSE,
+            problem_statement="Help",
+            answer="Use the staging endpoint.",
+        ),
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1"),
+        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    assert await dispatch_agent_protocol1_outbound(agent, envelope=esc_reply_env, routing_key="worker_1") is True
+    bridge.send_task_answer.assert_awaited_once()
+    ans_kw = bridge.send_task_answer.await_args.kwargs
+    assert (ans_kw["recipient_agent_id"], ans_kw["question_id"], ans_kw["task_id"], ans_kw["text"]) == (
+        "worker_1",
+        "esc_q_1",
+        "worker_task_1",
+        "Use the staging endpoint.",
+    )
+    assert bridge.send_delegated_task_result.await_count == 0
+
+    # 5. Ordinary delegated Task(RESPONSE) sends task.result and closes coordinator state.
+    res_env = MessageEnvelope(
+        msg_content=Task(
+            task_id="sub_done_1",
+            parent_task_id="root_4c",
+            task_type=MessageMetaType.RESPONSE,
+            problem_statement="Done",
+            answer="Result payload",
+        ),
+        msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="lead_1", response_routing_key="worker_1"),
+        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    assert await send_agent_outbound(agent, message=res_env, routing_key="lead_1") is None
+    bridge.send_delegated_task_result.assert_awaited_once()
+    assert closed_tasks == ["sub_done_1"]
+
+    # 6. worker_result -> task.report, blocking manager_escalation -> task.question, AAR -> task.report(lessons),
+    #    TaskQuery(REQUEST/RESPONSE) -> task.question/task.answer, DelegatedTaskClaimedV1 -> task.claimed.
+    wr_env = MessageEnvelope(
+        msg_content=Task(task_id="worker_report_1", parent_task_id="sub_w1", task_type=MessageMetaType.REQUEST, problem_statement="Audit summary"),
+        msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path=f"{TEAM}_TeamArchitect"),
+        msg_meta=MessageMeta(
+            requester_type=RequesterType.AGENT_REQUESTER,
+            is_response_requested=False,
+            manager_escalation=ManagerEscalationContext(
+                escalation_id="worker_report_1",
+                escalation_type="worker_result",
+                source_task_id="sub_w1",
+            ),
+        ),
+    )
+    assert await dispatch_agent_protocol1_outbound(agent, envelope=wr_env, routing_key=f"{TEAM}_TeamArchitect") is True
+    assert bridge.send_task_report.await_args.kwargs["recipient_agent_id"] == "lead_1"
+    assert bridge.send_task_report.await_args.kwargs["worker_result_task"].task_id == "worker_report_1"
+
+    esc_env = MessageEnvelope(
+        msg_content=Task(task_id="esc_block_1", parent_task_id="sub_w1", task_type=MessageMetaType.REQUEST, problem_statement="Need help"),
+        msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path=f"{TEAM}_TeamArchitect"),
+        msg_meta=MessageMeta(
+            requester_type=RequesterType.AGENT_REQUESTER,
+            manager_escalation=ManagerEscalationContext(
+                escalation_id="esc_block_1",
+                escalation_type="needs_specialist_support",
+                source_task_id="sub_w1",
+                target_specialist_type="Coder",
+            ),
+        ),
+    )
+    assert await dispatch_agent_protocol1_outbound(agent, envelope=esc_env, routing_key=f"{TEAM}_TeamArchitect") is True
+    assert bridge.send_agent_task_question.await_args.kwargs["recipient_agent_id"] == "lead_1"
+    assert bridge.send_agent_task_question.await_args.kwargs["escalation_task"].task_id == "esc_block_1"
+
+    aar_env = MessageEnvelope(
+        msg_content=AfterActionReport(
+            report_id="aar_1",
+            source_task_id="sub_w1",
+            parent_task_id="root_4c",
+            summary="Lesson learned",
+        ),
+        msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="lead_1"),
+        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    assert await dispatch_agent_protocol1_outbound(agent, envelope=aar_env, routing_key="lead_1") is True
+    assert bridge.send_task_report.await_args.kwargs["lessons_report"].report_id == "aar_1"
+
+    q_req_env = MessageEnvelope(
+        msg_content=TaskQuery(task_query_id="query_1", query_type=MessageMetaType.REQUEST, parent_task_id="sub_w1", message="Which env?"),
+        msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="lead_1"),
+        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    assert await dispatch_agent_protocol1_outbound(agent, envelope=q_req_env, routing_key="lead_1") is True
+    assert bridge.send_agent_task_question.await_args.kwargs["query"].task_query_id == "query_1"
+
+    q_res_env = MessageEnvelope(
+        msg_content=TaskQuery(
+            task_query_id="query_1",
+            query_type=MessageMetaType.RESPONSE,
+            parent_task_id="sub_w1",
+            message="Staging",
+            selected_choice_ids=["staging"],
+        ),
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    assert await dispatch_agent_protocol1_outbound(agent, envelope=q_res_env, routing_key="worker_1") is True
+    assert bridge.send_task_answer.await_args.kwargs["question_id"] == "query_1"
+    assert bridge.send_task_answer.await_args.kwargs["selected_choice_ids"] == ["staging"]
+
+    claim_env = MessageEnvelope(
+        msg_content=DelegatedTaskClaimedV1(
+            claim_id="claim_1",
+            team_id=TEAM,
+            task_id="sub_w1",
+            parent_task_id="root_4c",
+            worker_agent_id="worker_1",
+            claimed_at_utc=clock.now,
+        ),
+        msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="lead_1"),
+        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    assert await dispatch_agent_protocol1_outbound(agent, envelope=claim_env, routing_key="lead_1") is True
+    bridge.send_task_claimed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_build_agent_protocol1_work_bridge_step7a_handshake_escalation_and_handback_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live build_agent_protocol1_work_bridge enforces awaiting_custody handshake, zero legacy writes,
+    blocking escalation task.question/task.answer round-trip, terminal report provenance, and handback redispatch cap."""
+
+    import json
+
+    from access_control.authority_verifier import AuthorityTokenVerifier
+    from custom_messages.wire.encoding import format_timestamp
+    from custom_transport.protocol1.state_records import sign_state
+    from tests.test_turn_action_outbox import _make_agent
+
+    clock = _FakeClock()
+    ids = _build_identities(tmp_path, clock)
+    trust = ids["trust"]
+    gw_id = ids["gw"]
+    lead_id = ids["lead"]
+    lead_agent_id = ids["lead_agent"]
+    w1_id = ids["worker"]
+    pool_type = ids["worker_agent_type"]
+    ts_id = ids["ts"]
+    # Register a second worker session worker_2 on the same worker host for spoof/non-holder checks.
+    w2_session = sign_state(
+        {
+            "record": "agent_session",
+            "protocol": "1.0-pre",
+            "key": f"session.{INSTALLATION}.{TEAM}.s-worker-2",
+            "writer": {
+                "type": "host",
+                "installation": INSTALLATION,
+                "runtime": ts_id.certificate.runtime,
+                "membership_epoch": ts_id.certificate.membership_epoch,
+                "key_id": ts_id.keys.key_id,
+            },
+            "sequence": 1,
+            "issued_at": format_timestamp(clock.now),
+            "expires_at": format_timestamp(clock.now + timedelta(days=7)),
+            "body": {
+                "session": "s-worker-2",
+                "installation": INSTALLATION,
+                "team": TEAM,
+                "agent": "worker_2",
+                "agent_type": pool_type,
+                "agent_role": "worker",
+                "runtime": w1_id.certificate.runtime,
+                "placement_revision": 1,
+                "started_at": format_timestamp(clock.now),
+                "ends_at": format_timestamp(clock.now + timedelta(days=7)),
+            },
+        },
+        ts_id.keys.application_key,
+    )
+    trust.add(json.dumps(w2_session, separators=(",", ":")).encode("utf-8"), now=clock.now)
+    w2_id = w1_id.with_session("worker_2", "s-worker-2")
+    storage = _sqlite(tmp_path, "bridge_4c.db")
+    access_repo = AccessRepository(storage)
+    access_repo.record_person(
+        TeamPersonV1(
+            person_ref="p-alice11111111111111111",
+            team_id=TEAM,
+            person_id="usr_alice",
+            roles=("member",),
+            standing=PersonStanding.ACTIVE,
+            changed_at_utc=clock.now,
+        )
+    )
+    verifier = AuthorityTokenVerifier(
+        trust=trust,
+        installation=INSTALLATION,
+        people=access_repo,
+    )
+    team_custody = TeamCustodyRepository(storage)
+    del_repo = DelegatedTaskRepository(storage)
+
+    # Set up real worker agent + bridge (emit_claim_on_admit=True).
+    worker_tm = TaskManager(storage_settings=storage)
+    worker_tm.runtime_state_store.set_authority_verifier(verifier)
+    worker_tm.set_owner_identity("worker_1", "Researcher-1", TEAM, pool_type)
+    worker_agent = _make_agent(tmp_path / "worker", task_manager=worker_tm)
+    worker_agent._authority_verifier = verifier
+    worker_agent.team_id = TEAM
+    worker_agent.named_agent_type = pool_type
+    worker_agent.id = "worker_1"
+    worker_agent.is_team_lead = False
+    worker_agent._worker_ready = True
+    monkeypatch.setattr(worker_agent, "_refresh_self_agent_state", AsyncMock())
+    worker_js = _FakeJetStream()
+    worker_host = SimpleNamespace(
+        team=TEAM,
+        profile=SimpleNamespace(runtime=w1_id.runtime),
+        host=SimpleNamespace(identity=w1_id, nc=SimpleNamespace(jetstream=lambda: worker_js)),
+        loop=None,
+    )
+    worker_admitted: list[int] = []
+    worker_bridge = build_agent_protocol1_work_bridge(
+        worker_agent,
+        worker_host,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: worker_admitted.append(1),
+    )
+    assert worker_bridge._pool_agent_type == pool_type
+    assert worker_bridge._emit_claim_on_admit is True
+
+    # 1. Deliver a Decision 43 pool task.request (NO authority token on pool primary).
+    pool_req_signed = sign_durable_frame(
+        identity=lead_id,
+        kind="task.request",
+        team=TEAM,
+        body={
+            "task_id": "sub_4c_1",
+            "instructions": "Analyze logs",
+            "target": {"kind": "pool", "id": pool_type},
+            "work": {
+                "origin": "delegation",
+                "reply_to": {"target": "agent", "id": lead_agent_id},
+                "root_task_id": "root_4c_1",
+                "parent_task_id": "root_4c_1",
+                "topology": "hub_and_spoke",
+            },
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "pool", "id": pool_type},
+        agent=lead_agent_id,
+        issued_at=clock.now,
+    )
+    pool_delivery = _make_delivery(
+        trust,
+        pool_req_signed,
+        receiver=Receiver(INSTALLATION, TEAM, "pool", pool_type, w1_id.runtime, agent_role="worker"),
+        receiver_scope=f"agent:{TEAM}:worker_1",
+        now=clock.now,
+    )
+    assert await worker_bridge.handle_pool_delivery(pool_delivery) is ReplayStatus.NEW
+    info = worker_tm.get_task_info("sub_4c_1")
+    assert info is not None
+    assert info.protocol1_custody is True
+    assert info.awaiting_custody is True
+    # Must NOT have woken execution before custody.confirmed, and ZERO legacy runtime_task_custody writes!
+    assert worker_admitted == []
+    assert worker_tm.get_next_task_to_process() is None
+    assert worker_tm.runtime_state_store._repository.get_task_custody(TEAM, ["sub_4c_1"]) == {}
+    # Emitted task.claimed (copy to work.team + primary to work.control.lead_1).
+    assert any(".work.team" in subj for subj, _, _ in worker_js.published)
+
+    # 2. Deliver custody.confirmed with Decision 43 authority token -> unblocks execution & attaches owner!
+    root_tok = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref="p-alice11111111111111111",
+        root_task_id="root_4c_1",
+        request_id="req_4c_1",
+        issued=clock.now,
+    )
+    conf_signed = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.confirmed",
+        team=TEAM,
+        body={
+            "task_id": "sub_4c_1",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        authority=root_tok,
+        issued_at=clock.now,
+    )
+    conf_delivery = _make_delivery(
+        trust,
+        conf_signed,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", w1_id.runtime, agent_role="worker"),
+        receiver_scope=f"agent:{TEAM}:worker_1",
+        now=clock.now,
+    )
+    assert await worker_bridge.handle_control_delivery(conf_delivery) is ReplayStatus.NEW
+    info_after = worker_tm.get_task_info("sub_4c_1")
+    assert info_after is not None and info_after.awaiting_custody is False
+    assert info_after.custody_token == 1 and info_after.owner_person_id == "usr_alice"
+    assert info_after.meta.gateway_context.task_context.bound_to.id == "root_4c_1"
+    assert worker_admitted == [1]
+
+    # 3. Blocking manager_escalation task.question -> lead admits turn with reply_question_id ->
+    #    lead's task.answer completes the worker's pending escalation subtask while non-lead spoof is refused!
+    worker_tm.add_task(
+        Task(task_id="esc_sub_1", parent_task_id="sub_4c_1", task_type=MessageMetaType.REQUEST, problem_statement="Need advice"),
+        MessageHeader(from_agent_id="worker_1", to_routing_path=lead_agent_id, response_routing_key="worker_1"),
+        MessageMeta(
+            requester_type=RequesterType.AGENT_REQUESTER,
+            manager_escalation=ManagerEscalationContext(
+                escalation_id="esc_sub_1",
+                escalation_type="needs_specialist_support",
+                source_task_id="sub_4c_1",
+                target_specialist_type="Coder",
+            ),
+        ),
+        owner_person_id="usr_alice",
+    )
+    # Non-lead worker_2 trying to answer worker_1's escalation subtask is refused with not_holder.
+    spoof_ans = sign_durable_frame(
+        identity=w2_id,
+        kind="task.answer",
+        team=TEAM,
+        body={"question_id": "esc_sub_1", "task_id": "sub_4c_1", "text": "Spoofed answer"},
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        agent="worker_2",
+        issued_at=clock.now,
+    )
+    with pytest.raises(DeliveryRefused) as spoof_exc:
+        await worker_bridge.handle_inbox_delivery(
+            _make_delivery(
+                trust,
+                spoof_ans,
+                receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", w1_id.runtime, agent_role="worker"),
+                receiver_scope=f"agent:{TEAM}:worker_1",
+                now=clock.now,
+            )
+        )
+    assert spoof_exc.value.reason == "not_holder"
+
+    # Real lead task.answer is accepted and synthesized as Task(RESPONSE, task_id="esc_sub_1") in deferred_inbox!
+    lead_ans = sign_durable_frame(
+        identity=lead_id,
+        kind="task.answer",
+        team=TEAM,
+        body={"question_id": "esc_sub_1", "task_id": "sub_4c_1", "text": "Proceed with plan B."},
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        agent=lead_agent_id,
+        issued_at=clock.now,
+    )
+    assert await worker_bridge.handle_inbox_delivery(
+        _make_delivery(
+            trust,
+            lead_ans,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", w1_id.runtime, agent_role="worker"),
+            receiver_scope=f"agent:{TEAM}:worker_1",
+            now=clock.now,
+        )
+    ) is ReplayStatus.NEW
+    assert len(worker_agent.deferred_inbox.messages) == 1
+    synth = worker_agent.deferred_inbox.messages[0].msg_content
+    assert isinstance(synth, Task) and synth.task_type == MessageMetaType.RESPONSE
+    assert synth.task_id == "esc_sub_1" and synth.parent_task_id == "sub_4c_1" and synth.answer == "Proceed with plan B."
+
+    # 4. Lead-side bridge: task.question -> admits lead escalation turn carrying reply_question_id;
+    #    terminal task.report (worker_result) verifies scrubbed terminal custody provenance; non-holder refused!
+    lead_tm = TaskManager(storage_settings=storage)
+    lead_tm.runtime_state_store.set_authority_verifier(verifier)
+    lead_tm.set_owner_identity(lead_agent_id, "Lead", TEAM, "TeamArchitect")
+    lead_tm.add_task(
+        Task(task_id="root_4c_1", task_type=MessageMetaType.REQUEST, problem_statement="Root"),
+        MessageHeader(from_agent_id="gateway", to_routing_path=lead_agent_id),
+        MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            conversation_id="conv_4c",
+            gateway_context=GatewayContext(
+                canonical_user_id="usr_alice",
+                delivery_ref="edge:web:1",
+                task_context=AuthorityTokenRecord.model_validate(root_tok),
+            ),
+        ),
+        owner_person_id="usr_alice",
+    )
+    lead_tm.add_subtask(
+        "root_4c_1",
+        Task(task_id="sub_4c_1", parent_task_id="root_4c_1", task_type=MessageMetaType.REQUEST, problem_statement="Sub"),
+        MessageHeader(from_agent_id=lead_agent_id, to_routing_path=f"{TEAM}_{pool_type}", response_routing_key=lead_agent_id),
+        MessageMeta(
+            requester_type=RequesterType.AGENT_REQUESTER,
+            to_named_agent_type=pool_type,
+            gateway_context=GatewayContext(
+                canonical_user_id="usr_alice",
+                task_context=AuthorityTokenRecord.model_validate(root_tok),
+            ),
+        ),
+    )
+    team_custody.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="sub_4c_1",
+            root_task_id="root_4c_1",
+            parent_task_id="root_4c_1",
+            request_id="req_4c_1",
+            task_number=1,
+            origin="delegation",
+            requester_id=lead_agent_id,
+            requester_target="agent",
+            target_kind="pool",
+            target_id=pool_type,
+            dispatch_message_id="msg_req_4c",
+            authority_token=root_tok,
+            person_ref="p-alice11111111111111111",
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
+    )
+    team_custody.process_claim(
+        team_id=TEAM,
+        task_id="sub_4c_1",
+        claimant_agent_id="worker_1",
+        claimant_runtime_id=w1_id.runtime,
+        claimant_agent_type=pool_type,
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({pool_type}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=clock.now,
+    )
+    lead_inbox = DeferredMessageInbox(
+        owner=DeferredInboxOwner(agent_id=lead_agent_id, agent_name="Lead", team_id=TEAM, named_agent_type="TeamArchitect"),
+        repository=lead_tm.runtime_state_store._repository,
+        is_execution_cancelled=AsyncMock(return_value=False),
+        logger=logging.getLogger("test.4c.lead_inbox"),
+    )
+    lead_agent = SimpleNamespace(
+        id=lead_agent_id,
+        name="Lead",
+        team_id=TEAM,
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        task_manager=lead_tm,
+        deferred_inbox=lead_inbox,
+        _logger=logging.getLogger("test.4c.lead"),
+    )
+    lead_host = SimpleNamespace(
+        team=TEAM,
+        profile=SimpleNamespace(runtime=lead_id.runtime),
+        host=SimpleNamespace(identity=lead_id, nc=None),
+        loop=None,
+    )
+    lead_admitted: list[int] = []
+    lead_bridge = build_agent_protocol1_work_bridge(
+        lead_agent,
+        lead_host,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: lead_admitted.append(1),
+    )
+
+    # Worker sends blocking task.question(help) -> lead admits escalation turn with reply_question_id.
+    q_signed = sign_durable_frame(
+        identity=w1_id,
+        kind="task.question",
+        team=TEAM,
+        body={
+            "question_id": "esc_from_w1",
+            "task_id": "sub_4c_1",
+            "sequence": 1,
+            "text": "Need coder specialist",
+            "can_answer": "lead",
+            "purpose": {"type": "help", "agent_type": "Coder"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": lead_agent_id},
+        agent="worker_1",
+        issued_at=clock.now,
+    )
+    assert await lead_bridge.handle_inbox_delivery(
+        _make_delivery(
+            trust,
+            q_signed,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", lead_agent_id, lead_id.runtime, agent_role="lead"),
+            receiver_scope=f"lead:{TEAM}",
+            now=clock.now,
+        )
+    ) is ReplayStatus.NEW
+    q_env = lead_inbox.messages[-1]
+    assert isinstance(q_env.msg_content, Task) and q_env.msg_content.task_id == "esc_from_w1"
+    esc_meta = q_env.msg_meta.manager_escalation
+    assert esc_meta.reply_question_id == "esc_from_w1"
+    assert esc_meta.reply_worker_agent_id == "worker_1"
+    assert esc_meta.reply_worker_task_id == "sub_4c_1"
+    assert q_env.msg_meta.gateway_context.canonical_user_id == "usr_alice"
+
+    # Non-holder worker_2 sending task.report is refused with not_holder.
+    bad_rep = sign_durable_frame(
+        identity=w2_id,
+        kind="task.report",
+        team=TEAM,
+        body={
+            "report_id": "rep_spoof",
+            "task_id": "sub_4c_1",
+            "sequence": 1,
+            "for_person": True,
+            "summary": "Spoofed report",
+            "kind": {"type": "worker_result", "text": "Spoof"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": lead_agent_id},
+        agent="worker_2",
+        issued_at=clock.now,
+    )
+    with pytest.raises(DeliveryRefused) as bad_rep_exc:
+        await lead_bridge.handle_control_delivery(
+            _make_delivery(
+                trust,
+                bad_rep,
+                receiver=Receiver(INSTALLATION, TEAM, "agent", lead_agent_id, lead_id.runtime, agent_role="lead"),
+                receiver_scope=f"lead:{TEAM}",
+                now=clock.now,
+            )
+        )
+    assert bad_rep_exc.value.reason == "not_holder"
+
+    # 5. Requester confirmation-timeout handback redispatches up to cap, then fails subtask + wakes parent via owned task.
+    from custom_agents.delegated_work_runtime import record_publication
+
+    record_publication(
+        lead_agent,
+        subtask_id="sub_4c_1",
+        parent_task_id="root_4c_1",
+        named_agent_type=pool_type,
+        target_agent_name=None,
+        publish_sequence=None,
+    )
+    sent_redispatches: list[MessageEnvelope] = []
+    resumed_parents: list[str] = []
+
+    async def _capture_send(**kwargs):
+        sent_redispatches.append(kwargs["message"])
+
+    async def _resume_parent(pid: str) -> None:
+        resumed_parents.append(pid)
+
+    owned: set[asyncio.Task[None]] = set()
+    lead_for_hb = SimpleNamespace(
+        id=lead_agent_id,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        named_agent_type_queue_map={pool_type: f"{TEAM}_{pool_type}"},
+        schedule_workers={},
+        task_manager=lead_tm,
+        team_comms=SimpleNamespace(send_message=_capture_send),
+        _resume_parent_task_if_ready=_resume_parent,
+        _owned_tasks=owned,
+        _should_exit=asyncio.Event(),
+        _logger=logging.getLogger("test.4c.hb"),
+    )
+    for attempt in range(1, 4):
+        outcome = await handle_protocol1_confirmation_timeout_handback(
+            lead_for_hb,
+            task_id="sub_4c_1",
+            handback_id=f"hb_{attempt}",
+            prior_holder_agent_id="worker_1",
+            reason="custody_confirmation_timeout",
+            already_requeued=True,
+        )
+        assert outcome == "redispatched"
+    assert len(sent_redispatches) == 3
+    assert sent_redispatches[-1].msg_meta.redispatch_notice.prior_disposition == "not_started"
+
+    # 4th confirmation timeout exceeds cap (default 3) -> fails subtask and wakes parent via start_owned_task.
+    cap_outcome = await handle_protocol1_confirmation_timeout_handback(
+        lead_for_hb,
+        task_id="sub_4c_1",
+        handback_id="hb_4",
+        prior_holder_agent_id="worker_1",
+        reason="custody_confirmation_timeout",
+        already_requeued=True,
+    )
+    assert cap_outcome == "failed_cap_reached"
+    assert lead_tm.get_task_info("sub_4c_1").state == ProgressState.FAILED
+    assert del_repo.get(TEAM, "sub_4c_1").status == DELEGATED_FAILED
+    if owned:
+        await asyncio.gather(*list(owned))
+    assert resumed_parents == ["root_4c_1"]
+    await worker_bridge._custody_coordinator.close()
+
+
+@pytest.mark.asyncio
+async def test_per_run_root_task_token_alignment_for_heartbeats_internal_improvement_and_memory_review(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C04: _verify_signed_reply enforces expected_root_task_id, sign_system_run_async(require_wire_token=True)
+    bypasses standing permits, and sign_memory_review_for_protocol1 requests claim_purpose='lead_memory_review'."""
+
+    from tests.broker_access_support import broker_person_ref
+    from tests.scheduled_run_support import (
+        ANN,
+        SCHEDULE_ID,
+        TEAM as SCHED_TEAM,
+        build_world,
+        claim,
+        issue_permits,
+        record_ann,
+        save_schedule,
+    )
+
+    world = build_world(tmp_path, monkeypatch)
+    record_ann(world, PersonStanding.ACTIVE, ("member",))
+    save_schedule(world)
+    issue_permits(world)
+
+    # 1. _verify_signed_reply rejects a token whose bound_to.id disagrees with expected_root_task_id.
+    claimed = claim(world)
+    worker = SimpleNamespace(id="worker_1", team_id=SCHED_TEAM, _authority_verifier=world.verifier)
+    tok = root_task_token(
+        world.scheduler_state["identity"],
+        team=SCHED_TEAM,
+        root_task_id="task_wrong_root",
+        request_id="req_sched_1",
+        person_ref=broker_person_ref(ANN),
+        schedule_id=SCHEDULE_ID,
+        issued=datetime.now(timezone.utc),
+    )
+    reply = {"outcome": "ok", "system_work": False, "authority": tok}
+    assert (
+        _verify_signed_reply(
+            worker,
+            reply,
+            expected_schedule_id=SCHEDULE_ID,
+            expected_person_id=ANN,
+            expected_root_task_id="task_expected_root",
+        )
+        == NOT_STARTED_REPLY_MISMATCH
+    )
+    verified_ok = _verify_signed_reply(
+        worker,
+        reply,
+        expected_schedule_id=SCHEDULE_ID,
+        expected_person_id=ANN,
+        expected_root_task_id="task_wrong_root",
+    )
+    assert isinstance(verified_ok, AuthorityTokenRecord) and verified_ok.bound_to.id == "task_wrong_root"
+
+    # 2. sign_system_run_async(require_wire_token=True) skips standing permit and passes root_task_id.
+    asked: list[dict] = []
+
+    async def _fake_ask_scheduler(_agent, kind: str, body: dict, **_kw):
+        asked.append({"kind": kind, "body": dict(body)})
+        is_mem = body.get("claim_purpose") == "lead_memory_review"
+        return {
+            "outcome": "ok",
+            "system_work": not is_mem,
+            "authority": root_task_token(
+                world.scheduler_state["identity"],
+                team=SCHED_TEAM,
+                root_task_id=str(body["root_task_id"]),
+                request_id="req_wire_1",
+                person_ref=broker_person_ref(ANN) if is_mem else None,
+                schedule_id=str(body["scheduled_job_id"]),
+                issued=datetime.now(timezone.utc),
+            ),
+        }
+
+    monkeypatch.setattr("custom_agents.scheduled_run_contexts.ask_scheduler", _fake_ask_scheduler)
+    sys_meta = MessageMeta(conversation_id="conv_sys")
+    sys_agent = SimpleNamespace(
+        id="lead_1",
+        team_id=SCHED_TEAM,
+        _schedule_store=world.store,
+        _authority_verifier=world.verifier,
+    )
+    ok_sys = await sign_system_run_async(
+        sys_agent,
+        sys_meta,
+        schedule_id=SCHEDULE_ID,
+        claim_token=claimed["claim_token"],
+        root_task_id="task_ii_wire_1",
+        require_wire_token=True,
+    )
+    assert ok_sys is True
+    assert sys_meta.gateway_context.schedule_run is None
+    assert sys_meta.gateway_context.task_context.bound_to.id == "task_ii_wire_1"
+    assert asked[-1]["body"]["root_task_id"] == "task_ii_wire_1"
+
+    # 3. sign_memory_review_for_protocol1 uses claim_purpose='lead_memory_review' without claim_token.
+    from custom_messages.system_schedules import STALE_CONVERSATION_SCHEDULE_NAME_PREFIX
+
+    mem_sched_id = "sched_mem_review_ann"
+    world.store.add(
+        ScheduledMessage(
+            schedule_id=mem_sched_id,
+            schedule_name=f"{STALE_CONVERSATION_SCHEDULE_NAME_PREFIX}{ANN}",
+            management_class=ScheduleManagementClass.SYSTEM,
+            system_schedule_kind=SystemScheduleKind.MEMORY_REVIEW_STALE_CONVERSATIONS,
+            payload=Task(task_id="task_mem_tpl", task_type=MessageMetaType.REQUEST, problem_statement="Review"),
+            payload_header=MessageHeader(from_agent_id="lead_1", to_routing_path="lead_1"),
+            payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ANN)),
+            interval_ms=3_600_000,
+            next_fire_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        ),
+        claim_team_id=SCHED_TEAM,
+        claim_named_agent_type="TeamArchitect",
+    )
+    lead_mem_agent = SimpleNamespace(
+        id="lead_1",
+        team_id=SCHED_TEAM,
+        task_manager=world.tasks,
+        _schedule_store=world.store,
+        _authority_verifier=world.verifier,
+    )
+    signed_mem = await sign_memory_review_for_protocol1(
+        lead_mem_agent,
+        MessageMeta(conversation_id="conv_ann"),
+        person_id=ANN,
+        review_job_id="job_1",
+        root_task_id="task_mem_wire_1",
+    )
+    assert signed_mem is not None
+    assert signed_mem.gateway_context.schedule_run is None
+    assert signed_mem.gateway_context.task_context.bound_to.id == "task_mem_wire_1"
+    assert asked[-1]["body"]["claim_purpose"] == "lead_memory_review"
+    assert "claim_token" not in asked[-1]["body"]
+    assert asked[-1]["body"]["root_task_id"] == "task_mem_wire_1"
+
+
+@pytest.mark.asyncio
+async def test_legacy_nats_publish_and_inbound_refuse_all_moved_7a_classes_while_preserving_7b_8_9() -> None:
+    """A5: Both NatsTransportAdapter.publish and _is_legacy_moved_gateway_delivery refuse all 11 moved
+    Step 6a/6b/7a wrapper classes while keeping Step 7b, Step 8, and Step 9 classes working."""
+
+    adapter = NatsTransportAdapter(
+        config=NatsTransportConfig(servers=["nats://127.0.0.1:4222"]),
+        mapper=NatsSubjectMapper(team_id=TEAM, named_agent_type_queue_map={"Researcher": f"{TEAM}_Researcher"}),
+    )
+    adapter._nc = SimpleNamespace(is_connected=True)
+    adapter.publish_subject = AsyncMock()
+
+    moved_contents = [
+        Task(task_id="t1", parent_task_id="r1", task_type=MessageMetaType.REQUEST, problem_statement="Sub"),
+        Task(task_id="t1", parent_task_id="r1", task_type=MessageMetaType.RESPONSE, problem_statement="Sub", answer="Ok"),
+        TaskQuery(task_query_id="q1", query_type=MessageMetaType.REQUEST, parent_task_id="t1", message="Ask"),
+        TaskQuery(task_query_id="q1", query_type=MessageMetaType.RESPONSE, parent_task_id="t1", message="Ans"),
+        AfterActionReport(report_id="r1", source_task_id="t1", parent_task_id="r1", summary="Lesson"),
+        DelegatedTaskClaimedV1(
+            claim_id="c1", team_id=TEAM, task_id="t1", parent_task_id="r1", worker_agent_id="w1", claimed_at_utc=NOW
+        ),
+        UserNotification(text="Hi"),
+        SecureCredentialCollectionRequest(service_name="GH", credential_key="gh", purpose="Auth", parent_task_id="t1"),
+        SecureCredentialCollectionResult(
+            credential_request_id="cr1", status="credential_unavailable", credential_key="gh", service_name="GH", parent_task_id="t1"
+        ),
+        SignupAutomationRequest(service_name="GH", signup_url="https://gh.test", credential_key="gh", parent_task_id="t1"),
+        SignupAutomationResult(
+            signup_request_id="sr1", status="signup_completed", credential_key="gh", service_name="GH", parent_task_id="t1"
+        ),
+        ToolSetupRequestV1(parent_task_id="t1", tool_id="cli:gh", kind="sign_in", owner="person", reason="Sign in"),
+        ToolSetupResultV1(
+            setup_request_id="ts1", status="completed", parent_task_id="t1", tool_id="cli:gh", kind="sign_in", owner="person"
+        ),
+    ]
+    for content in moved_contents:
+        env = MessageEnvelope(
+            msg_content=content,
+            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+            msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        )
+        assert _is_legacy_moved_gateway_delivery(content, env.msg_meta, env.msg_header, is_team_lead=False) is True
+        assert _is_legacy_moved_gateway_delivery(content, env.msg_meta, env.msg_header, is_team_lead=True) is True
+        with pytest.raises(RuntimeError, match="moved to protocol 1"):
+            await adapter.publish(envelope=env, routing_key="worker_1")
+    assert adapter.publish_subject.await_count == 0
+
+    # Step 7b (TaskSteering, ControlInstruction stop), Step 8 (ScheduledMessage, operational), Step 9 (AccessRequestResolvedV1) remain allowed.
+    from custom_messages.contracts.control_v1 import Instruction
+
+    preserved_contents = [
+        TaskSteering(steering_type=TaskSteeringType.INTERRUPT_REQUEST, target_task_id="r1"),
+        ControlInstruction(type=ControlType.CONTROL_MSG, instruction=Instruction(instruction="stop")),
+        AccessRequestResolvedV1(message_id="m_1", request_id="ar_1", team_id=TEAM),
+    ]
+    for content in preserved_contents:
+        env = MessageEnvelope(
+            msg_content=content,
+            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+            msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        )
+        assert _is_legacy_moved_gateway_delivery(content, env.msg_meta, env.msg_header, is_team_lead=False) is False
+        await adapter.publish(envelope=env, routing_key="worker_1")
+    assert adapter.publish_subject.await_count == len(preserved_contents)
+
+    # Operational publishes remain allowed (Step 8).
+    op_env = MessageEnvelope(
+        msg_content=TaskSteering(steering_type=TaskSteeringType.INTERRUPT_REQUEST, target_task_id="r1"),
+        msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead_1"),
+        msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+    )
+    await adapter.publish(envelope=op_env, routing_key="lead_1", options=TransportPublishOptions(operational=True))
+    assert adapter.publish_subject.await_count == len(preserved_contents) + 1

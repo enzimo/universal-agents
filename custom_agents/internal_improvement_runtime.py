@@ -460,9 +460,17 @@ async def enqueue_internal_improvement_job(
     meta.gateway_context.delivery_mode = INTERNAL_IMPROVEMENT_DELIVERY_MODE
     meta.gateway_context.scheduled_job_id = schedule_id
     meta.gateway_context.schedule_owner_agent_id = getattr(agent, "id", None)
-    # System work for no person, naming this schedule: standing permit first,
-    # else run_context.sign on svc.scheduler. Never dispatch unsigned.
-    if not await sign_system_run_async(agent, meta, schedule_id=schedule_id, claim_token=claim_token):
+    # System work for no person, naming this schedule: cross-process protocol 1 dispatches
+    # require a real per-run root_task token bound to task.task_id (C04). Never dispatch unsigned.
+    require_wire_token = getattr(agent, "_protocol1_work_bridge", None) is not None
+    if not await sign_system_run_async(
+        agent,
+        meta,
+        schedule_id=schedule_id,
+        claim_token=claim_token,
+        root_task_id=task.task_id,
+        require_wire_token=require_wire_token,
+    ):
         return False
 
     envelope = MessageEnvelope(
@@ -477,7 +485,9 @@ async def enqueue_internal_improvement_job(
         ),
     )
     try:
-        await agent.team_comms.send_message(message=envelope, routing_key=routing_key)
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        await send_agent_outbound(agent, message=envelope, routing_key=routing_key)
     except Exception:
         agent._logger.exception(
             "[%s] Failed to dispatch internal improvement occurrence %s for schedule %s. "

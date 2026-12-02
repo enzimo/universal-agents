@@ -2857,18 +2857,21 @@ class AgentProtocol1WorkBridge:
                         owner=owner,
                         name="answer.txt",
                     )
-            if (
-                not resolved_artifacts
-                and isinstance(task.answer, TaskAnswer)
-                and task.answer.attachments
-            ):
-                resolved_artifacts = await self._upload_result_artifacts(
-                    task.answer.attachments,
-                    authority=authority,
-                    schedule_run=schedule_run,
-                    blob_owner=blob_owner,
-                    person_id=person_id,
-                )
+            if not resolved_artifacts:
+                encoded_artifacts: list[dict[str, Any]] = []
+                if task.attachments:
+                    encoded_artifacts.extend(self._encode_task_attachments(task.attachments))
+                if isinstance(task.answer, TaskAnswer) and task.answer.attachments:
+                    encoded_artifacts.extend(
+                        await self._upload_result_artifacts(
+                            task.answer.attachments,
+                            authority=authority,
+                            schedule_run=schedule_run,
+                            blob_owner=blob_owner,
+                            person_id=person_id,
+                        )
+                    )
+                resolved_artifacts = encoded_artifacts
         body = build_task_result_body(
             task=task,
             delivery_ref=None,
@@ -4105,9 +4108,23 @@ async def _fail_expired_delegated_task_request(
         if ended:
             resume_parent = getattr(owner_agent, "_resume_parent_task_if_ready", None)
             if callable(resume_parent):
-                result = resume_parent(parent_task_id)
-                if inspect.isawaitable(result):
-                    await result
+                if hasattr(owner_agent, "_owned_tasks") and hasattr(owner_agent, "_should_exit"):
+                    from custom_agents.pending_work_runtime import start_owned_task
+
+                    async def _run_parent_resume() -> None:
+                        result = resume_parent(parent_task_id)
+                        if inspect.isawaitable(result):
+                            await result
+
+                    start_owned_task(
+                        owner_agent,
+                        _run_parent_resume,
+                        name=f"expired-delegation-resume:{parent_task_id}",
+                    )
+                else:
+                    result = resume_parent(parent_task_id)
+                    if inspect.isawaitable(result):
+                        await result
             elif hasattr(owner_agent, "_pending_work_requested") and hasattr(owner_agent, "_should_exit"):
                 from custom_agents.pending_work_runtime import schedule_pending_work
 
@@ -4644,6 +4661,11 @@ async def dispatch_gateway_protocol1_outbound(
             schedule_run=schedule_run,
             person_id=getattr(gw_ctx, "canonical_user_id", None),
         )
+        coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
+            bridge, "_custody_coordinator", None
+        )
+        if coordinator is not None:
+            coordinator.record_task_closed(content.task_id)
         return True
 
     if is_gateway_question:
@@ -4723,6 +4745,586 @@ async def dispatch_gateway_protocol1_outbound(
     return True
 
 
+def _is_pool_queue_route(agent: Any, route: str) -> Optional[str]:
+    """Return the worker pool ``agent_type`` when ``route`` names a type queue, else None."""
+
+    cleaned = route.strip()
+    if not cleaned:
+        return None
+    queue_map = getattr(agent, "named_agent_type_queue_map", None) or {}
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    user_postfix = str(getattr(agent, "user_name_postfix", "") or "user").strip()
+    user_key = f"{team_id}_{user_postfix}" if team_id else ""
+    for agent_type, mapped_queue in queue_map.items():
+        if agent_type == user_key or not isinstance(mapped_queue, str):
+            continue
+        if mapped_queue.strip() == cleaned:
+            return str(agent_type).strip() or None
+    return None
+
+
+def _resolve_team_lead_agent_id(
+    agent: Any,
+    *,
+    routing_key: Optional[str],
+    fallback_task_id: Optional[str] = None,
+) -> str:
+    """Resolve the concrete live TeamLead ``agent_id`` for worker-to-lead protocol 1 frames."""
+
+    from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    route = str(routing_key or "").strip()
+    lead_type_queues = {TEAM_ARCHITECT_AGENT_TYPE}
+    if team_id:
+        lead_type_queues.add(f"{team_id}_{TEAM_ARCHITECT_AGENT_TYPE}")
+    mapped_lead = (getattr(agent, "named_agent_type_queue_map", None) or {}).get(TEAM_ARCHITECT_AGENT_TYPE)
+    if isinstance(mapped_lead, str) and mapped_lead.strip():
+        lead_type_queues.add(mapped_lead.strip())
+
+    if route and route not in lead_type_queues and _is_pool_queue_route(agent, route) is None:
+        return route
+
+    known = getattr(getattr(agent, "known_agents", None), "agent_map", None)
+    if isinstance(known, Mapping):
+        for candidate_id, entry in sorted(known.items()):
+            if getattr(entry, "is_team_lead", False) or getattr(entry, "named_agent_type", None) == TEAM_ARCHITECT_AGENT_TYPE:
+                cleaned = str(candidate_id).strip()
+                if cleaned:
+                    return cleaned
+
+    try:
+        from custom_agents.agent_requests import process_host
+
+        host = process_host()
+        team_agents = getattr(host, "team_agents", None) if host is not None else None
+        if team_agents is not None:
+            for item_id, item in sorted(team_agents.live().items()):
+                if getattr(item, "is_lead", False) or getattr(item, "agent_type", None) == TEAM_ARCHITECT_AGENT_TYPE:
+                    cleaned = str(item_id).strip()
+                    if cleaned:
+                        return cleaned
+    except Exception:  # noqa: BLE001 - fall through to task header lookup
+        pass
+
+    if fallback_task_id:
+        task_manager = getattr(agent, "task_manager", None)
+        if task_manager is not None:
+            info = task_manager.get_task_info(fallback_task_id)
+            if info is not None:
+                for candidate in (
+                    getattr(info.header, "response_routing_key", None),
+                    getattr(info.header, "from_agent_id", None),
+                ):
+                    cleaned = str(candidate or "").strip()
+                    if (
+                        cleaned
+                        and cleaned != str(getattr(agent, "id", "") or "")
+                        and cleaned not in lead_type_queues
+                        and _is_pool_queue_route(agent, cleaned) is None
+                    ):
+                        return cleaned
+
+    raise RuntimeError(
+        f"Cannot resolve a live team lead agent_id for protocol 1 routing (routing_key={routing_key!r})."
+    )
+
+
+def _resolve_agent_or_pool_target(
+    agent: Any,
+    *,
+    routing_key: Optional[str],
+    meta: MessageMeta,
+) -> tuple[str, str]:
+    """Resolve ``('agent', agent_id)`` or ``('pool', agent_type)`` for an outbound ``task.request``."""
+
+    from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+
+    route = str(routing_key or "").strip()
+    to_type = str(getattr(meta, "to_named_agent_type", "") or "").strip()
+    to_name = str(getattr(meta, "to_agent_name", "") or "").strip()
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+
+    pool_type = _is_pool_queue_route(agent, route) if route else None
+    if pool_type is None and to_type and (not route or (team_id and route == f"{team_id}_{to_type}") or route == to_type):
+        if not to_name:
+            pool_type = to_type
+
+    if pool_type is not None:
+        if pool_type == TEAM_ARCHITECT_AGENT_TYPE:
+            return "agent", _resolve_team_lead_agent_id(agent, routing_key=None)
+        return "pool", pool_type
+
+    if route:
+        return "agent", route
+
+    if to_name:
+        by_name = getattr(agent, "_agent_id_by_name", None) or {}
+        resolved = by_name.get(to_name)
+        if isinstance(resolved, str) and resolved.strip():
+            return "agent", resolved.strip()
+
+    raise RuntimeError(
+        f"Cannot resolve protocol 1 task.request target from routing_key={route!r}, "
+        f"to_named_agent_type={to_type!r}, to_agent_name={to_name!r}."
+    )
+
+
+def _resolve_direct_agent_id(
+    agent: Any,
+    *,
+    routing_key: Optional[str],
+    header: MessageHeader,
+    fallback_task_id: Optional[str] = None,
+) -> str:
+    """Resolve a concrete agent id for direct agent-to-agent frames (``task.result``, ``task.report``, ``task.question``, ``task.answer``)."""
+
+    from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+
+    route = str(routing_key or getattr(header, "to_routing_path", "") or "").strip()
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    pool_type = _is_pool_queue_route(agent, route) if route else None
+    if pool_type == TEAM_ARCHITECT_AGENT_TYPE or (team_id and route == f"{team_id}_{TEAM_ARCHITECT_AGENT_TYPE}") or route == TEAM_ARCHITECT_AGENT_TYPE:
+        return _resolve_team_lead_agent_id(agent, routing_key=None, fallback_task_id=fallback_task_id)
+    if route:
+        return route
+    raise RuntimeError("Cannot resolve protocol 1 recipient agent_id.")
+
+
+async def _ensure_host_pool_type_granted(agent: Any, agent_type: str) -> None:
+    """Proactively rejoin when delegating to a catalog pool type missing from this host's certificate (C10)."""
+
+    try:
+        from custom_agents.agent_requests import process_host
+
+        host = getattr(agent, "_protocol1_host", None) or process_host()
+        ensure_fn = getattr(host, "ensure_pool_type_granted", None) if host is not None else None
+        if callable(ensure_fn):
+            await ensure_fn(agent_type)
+    except Exception:  # noqa: BLE001 - outbox retry handles transient authority blips
+        _LOGGER.debug(
+            "Proactive host pool-type rejoin check skipped or failed; continuing with outbox publish. "
+            "agent_type=%s",
+            agent_type,
+            exc_info=True,
+        )
+
+
+async def _resolve_delegated_task_authority(
+    agent: Any,
+    *,
+    task: Task,
+    meta: MessageMeta,
+) -> tuple[Optional[dict[str, Any]], str, str]:
+    """Resolve ``(authority_dict, root_task_id, origin)`` for an outbound protocol 1 ``task.request``."""
+
+    from custom_messages.wire.authority_bindings import is_schedule_permit_binding
+
+    gw_ctx = getattr(meta, "gateway_context", None)
+    token = getattr(gw_ctx, "task_context", None)
+    authority: Optional[dict[str, Any]] = None
+    root_task_id: Optional[str] = None
+
+    if isinstance(token, AuthorityTokenRecord):
+        bound_id = str(token.bound_to.id or "").strip()
+        if is_schedule_permit_binding(bound_id):
+            raise RuntimeError(
+                f"Cannot send protocol 1 task.request for task {task.task_id} using standing schedule permit {bound_id!r}."
+            )
+        authority = token.model_dump(mode="json", exclude_none=True)
+        root_task_id = bound_id
+    elif gw_ctx is not None and getattr(gw_ctx, "schedule_run", None) is not None:
+        # Local permit-backed lead tasks must obtain a real per-run root_task token before
+        # dispatching protocol 1 task.request across NATS (C04).
+        sched_run = gw_ctx.schedule_run
+        sched_id = str(getattr(sched_run, "schedule_id", "") or getattr(gw_ctx, "scheduled_job_id", "") or "").strip()
+        task_manager = getattr(agent, "task_manager", None)
+        candidate_root = (
+            task_manager.resolve_root_task_id(task.parent_task_id)
+            if task_manager is not None and task.parent_task_id
+            else task.task_id
+        ) or task.task_id
+        if sched_id and getattr(agent, "is_team_lead", False):
+            from custom_agents.scheduled_run_contexts import (
+                sign_memory_review_for_protocol1,
+                sign_owner_escalation_for_protocol1,
+            )
+
+            signed_meta = await sign_owner_escalation_for_protocol1(
+                agent,
+                meta,
+                schedule_id=sched_id,
+                root_task_id=candidate_root,
+                task_id=task.task_id,
+            )
+            if signed_meta is None and getattr(gw_ctx, "canonical_user_id", None):
+                signed_meta = await sign_memory_review_for_protocol1(
+                    agent,
+                    meta,
+                    person_id=str(gw_ctx.canonical_user_id),
+                    review_job_id=task.task_id,
+                    root_task_id=candidate_root,
+                )
+            signed_token = (
+                getattr(getattr(signed_meta, "gateway_context", None), "task_context", None)
+                if signed_meta is not None
+                else None
+            )
+            if isinstance(signed_token, AuthorityTokenRecord):
+                authority = signed_token.model_dump(mode="json", exclude_none=True)
+                root_task_id = str(signed_token.bound_to.id)
+        if authority is None:
+            raise RuntimeError(
+                f"Cannot send protocol 1 task.request for task {task.task_id} with a standing schedule permit "
+                f"without a per-run root_task authority token (schedule_id={sched_id or '-'})."
+            )
+
+    if not root_task_id:
+        task_manager = getattr(agent, "task_manager", None)
+        if task_manager is not None and task.parent_task_id:
+            root_task_id = task_manager.resolve_root_task_id(task.parent_task_id)
+        root_task_id = root_task_id or task.task_id
+
+    if authority is None:
+        origin = "system_work"
+    elif task.parent_task_id is None and (
+        meta.requester_type == RequesterType.TIMER_REQUESTER
+        or bool(getattr(gw_ctx, "scheduled_job_id", None))
+    ):
+        origin = "system_work" if not authority.get("person") else "schedule_run"
+    else:
+        origin = "delegation"
+    return authority, root_task_id, origin
+
+
+def _valid_protocol1_delivery_mode(raw: Any) -> Optional[str]:
+    from custom_agents.protocol1_delegation import _VALID_DELIVERY_MODES
+
+    if isinstance(raw, str) and raw.strip() in _VALID_DELIVERY_MODES:
+        return raw.strip()
+    return None
+
+
+async def dispatch_agent_protocol1_outbound(
+    agent: Any,
+    *,
+    envelope: MessageEnvelope,
+    routing_key: Optional[str],
+    ttl_seconds: Optional[float] = None,
+    require_bridge: bool = False,
+) -> bool:
+    """Route Step 7a agent-to-agent and pool kinds over protocol 1.
+
+    Handles:
+    - ``Task(REQUEST)``: ``worker_result`` -> ``task.report``; blocking ``manager_escalation``
+      -> ``task.question``; delegated agent/pool tasks -> ``task.request`` (with Decision 43
+      ``copy_authority`` for pools and proactive catalog ``rejoin``).
+    - ``Task(RESPONSE)``: lead reply to a blocking escalation -> ``task.answer``; delegated
+      subtask response -> ``task.result`` (closing custody coordinator state).
+    - ``AfterActionReport`` -> ``task.report`` (``lessons``).
+    - ``TaskQuery(REQUEST/RESPONSE)`` (non-gateway) -> ``task.question`` / ``task.answer``.
+    - Worker ``SecureCredentialCollectionRequest`` / ``SignupAutomationRequest`` (non-gateway)
+      -> ``task.question`` (``setup``).
+    - ``DelegatedTaskClaimedV1`` -> ``task.claimed``.
+    """
+
+    from custom_agents.worker_result_reports import is_worker_result_report
+    from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
+
+    content = envelope.msg_content
+    meta = envelope.msg_meta or MessageMeta()
+    header = envelope.msg_header
+    gateway_target = _is_gateway_outbound_route(agent, routing_key)
+
+    is_task_request = isinstance(content, Task) and content.task_type == MessageMetaType.REQUEST
+    is_task_response = (
+        isinstance(content, Task)
+        and content.task_type == MessageMetaType.RESPONSE
+        and not (content.parent_task_id is None and gateway_target)
+    )
+    is_aar = isinstance(content, AfterActionReport)
+    is_agent_query_request = (
+        isinstance(content, TaskQuery)
+        and content.query_type == MessageMetaType.REQUEST
+        and not gateway_target
+    )
+    is_agent_query_response = (
+        isinstance(content, TaskQuery)
+        and content.query_type == MessageMetaType.RESPONSE
+        and not gateway_target
+    )
+    is_worker_setup_request = (
+        isinstance(content, (SecureCredentialCollectionRequest, SignupAutomationRequest))
+        and content.request_type == MessageMetaType.REQUEST
+        and not gateway_target
+    )
+    is_claim = isinstance(content, DelegatedTaskClaimedV1)
+
+    if not (
+        is_task_request
+        or is_task_response
+        or is_aar
+        or is_agent_query_request
+        or is_agent_query_response
+        or is_worker_setup_request
+        or is_claim
+    ):
+        return False
+
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    if bridge is None:
+        has_real_nats = getattr(getattr(agent, "team_comms", None), "nats_adapter", None) is not None
+        if require_bridge or has_real_nats:
+            raise RuntimeError(
+                f"Cannot send protocol 1 {type(content).__name__} for agent {getattr(agent, 'id', '-')} "
+                "without an attached protocol 1 work bridge."
+            )
+        return False
+
+    gw_ctx = getattr(meta, "gateway_context", None)
+    token = getattr(gw_ctx, "task_context", None)
+    authority = token.model_dump(mode="json", exclude_none=True) if isinstance(token, AuthorityTokenRecord) else None
+    schedule_run = getattr(gw_ctx, "schedule_run", None)
+    person_id = getattr(gw_ctx, "canonical_user_id", None)
+
+    if is_task_request:
+        assert isinstance(content, Task)
+        if is_worker_result_report(meta):
+            esc = getattr(meta, "manager_escalation", None)
+            lead_id = _resolve_team_lead_agent_id(
+                agent,
+                routing_key=routing_key,
+                fallback_task_id=getattr(esc, "source_task_id", None) or content.parent_task_id,
+            )
+            await bridge.send_task_report(
+                recipient_agent_id=lead_id,
+                worker_result_task=content,
+                source_task_id=getattr(esc, "source_task_id", None) or content.parent_task_id,
+                summary=str(content.problem_statement or "")[:_SHORT_TEXT_MAX],
+                authority=authority,
+                schedule_run=schedule_run,
+                person_id=person_id,
+            )
+            return True
+
+        esc = getattr(meta, "manager_escalation", None)
+        if esc is not None:
+            lead_id = _resolve_team_lead_agent_id(
+                agent,
+                routing_key=routing_key,
+                fallback_task_id=getattr(esc, "source_task_id", None) or content.parent_task_id,
+            )
+            await bridge.send_agent_task_question(
+                recipient_agent_id=lead_id,
+                escalation_task=content,
+                escalation_context=esc,
+                task_id=getattr(esc, "source_task_id", None) or content.parent_task_id,
+                conversation_id=getattr(meta, "conversation_id", None),
+            )
+            return True
+
+        target_kind, target_id = _resolve_agent_or_pool_target(agent, routing_key=routing_key, meta=meta)
+        if target_kind == "pool":
+            await _ensure_host_pool_type_granted(agent, target_id)
+        req_authority, root_task_id, origin = await _resolve_delegated_task_authority(
+            agent,
+            task=content,
+            meta=meta,
+        )
+        reply_route = str(getattr(header, "response_routing_key", "") or "").strip()
+        if reply_route and _is_gateway_outbound_route(agent, reply_route):
+            reply_edge = _resolve_outbound_reply_edge(agent, reply_route)
+            reply_target = "edge" if reply_edge else "agent"
+            reply_id = reply_edge or str(getattr(agent, "id", ""))
+        else:
+            reply_target = "agent"
+            reply_id = reply_route or str(getattr(agent, "id", ""))
+        lifetime_seconds = int(ttl_seconds) if isinstance(ttl_seconds, (int, float)) and ttl_seconds >= 1 else None
+        await bridge.send_delegated_task_request(
+            task=content,
+            target_kind=target_kind,
+            target_id=target_id,
+            root_task_id=root_task_id,
+            origin=origin,
+            reply_target=reply_target,
+            reply_id=reply_id,
+            authority=req_authority,
+            parent_task_id=content.parent_task_id,
+            conversation_id=getattr(meta, "conversation_id", None),
+            objective_id=getattr(meta, "objective_id", None),
+            delivery_ref=getattr(gw_ctx, "delivery_ref", None),
+            delivery_mode=_valid_protocol1_delivery_mode(getattr(gw_ctx, "delivery_mode", None)),
+            time_zone=getattr(meta, "request_timezone", None),
+            reassignment_notice=getattr(meta, "redispatch_notice", None),
+            schedule_run=schedule_run,
+            person_id=person_id,
+            lifetime_seconds=lifetime_seconds,
+        )
+        return True
+
+    if is_task_response:
+        assert isinstance(content, Task)
+        # Check if this lead turn was admitted for a worker's blocking task.question (C03):
+        # if so, reply with task.answer(question_id, task_id) instead of task.result.
+        task_manager = getattr(agent, "task_manager", None)
+        task_info = task_manager.get_task_info(content.task_id) if task_manager is not None else None
+        esc_meta = getattr(getattr(task_info, "meta", None), "manager_escalation", None)
+        if esc_meta is None:
+            esc_meta = getattr(meta, "manager_escalation", None)
+        reply_q_id = getattr(esc_meta, "reply_question_id", None) if esc_meta is not None else None
+        reply_worker_id = getattr(esc_meta, "reply_worker_agent_id", None) if esc_meta is not None else None
+        reply_worker_task = getattr(esc_meta, "reply_worker_task_id", None) if esc_meta is not None else None
+        if reply_q_id and reply_worker_id and reply_worker_task:
+            answer_text = _answer_text_from_task(content)
+            if not answer_text.strip() and content.errors:
+                answer_text = "; ".join(str(err) for err in content.errors if str(err).strip())
+            answer_attachments = list(content.attachments or ())
+            await bridge.send_task_answer(
+                recipient_agent_id=str(reply_worker_id),
+                question_id=str(reply_q_id),
+                task_id=str(reply_worker_task),
+                text=answer_text,
+                attachments=answer_attachments,
+                authority=authority,
+                schedule_run=schedule_run,
+                person_id=person_id,
+            )
+            return True
+
+        requester_agent_id = _resolve_direct_agent_id(
+            agent,
+            routing_key=routing_key,
+            header=header,
+            fallback_task_id=content.task_id,
+        )
+        await bridge.send_delegated_task_result(
+            task=content,
+            requester_agent_id=requester_agent_id,
+            conversation_id=getattr(meta, "conversation_id", None),
+            custody_version=_task_custody_version_for(agent, content.task_id),
+            authority=authority,
+            schedule_run=schedule_run,
+            person_id=person_id,
+        )
+        coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
+            bridge, "_custody_coordinator", None
+        )
+        if coordinator is not None:
+            coordinator.record_task_closed(content.task_id)
+        return True
+
+    if is_aar:
+        assert isinstance(content, AfterActionReport)
+        recipient_id = _resolve_direct_agent_id(
+            agent,
+            routing_key=routing_key,
+            header=header,
+            fallback_task_id=content.source_task_id,
+        )
+        await bridge.send_task_report(
+            recipient_agent_id=recipient_id,
+            lessons_report=content,
+        )
+        return True
+
+    if is_agent_query_request:
+        assert isinstance(content, TaskQuery)
+        recipient_id = _resolve_direct_agent_id(
+            agent,
+            routing_key=routing_key,
+            header=header,
+            fallback_task_id=content.parent_task_id,
+        )
+        await bridge.send_agent_task_question(
+            recipient_agent_id=recipient_id,
+            query=content,
+            task_id=content.parent_task_id,
+            conversation_id=getattr(meta, "conversation_id", None),
+        )
+        return True
+
+    if is_agent_query_response:
+        assert isinstance(content, TaskQuery)
+        recipient_id = _resolve_direct_agent_id(
+            agent,
+            routing_key=routing_key,
+            header=header,
+            fallback_task_id=content.parent_task_id,
+        )
+        await bridge.send_task_answer(
+            recipient_agent_id=recipient_id,
+            question_id=content.task_query_id,
+            task_id=str(content.parent_task_id or ""),
+            text=str(content.message or ""),
+            selected_choice_ids=list(content.selected_choice_ids or ()),
+            decision=None,
+            attachments=list(content.attachments or ()),
+            authority=authority,
+            schedule_run=schedule_run,
+            person_id=person_id,
+        )
+        return True
+
+    if is_worker_setup_request:
+        assert isinstance(content, (SecureCredentialCollectionRequest, SignupAutomationRequest))
+        lead_id = _resolve_team_lead_agent_id(
+            agent,
+            routing_key=routing_key,
+            fallback_task_id=content.parent_task_id,
+        )
+        await bridge.send_agent_task_question(
+            recipient_agent_id=lead_id,
+            setup_request=content,
+            task_id=content.parent_task_id,
+            conversation_id=getattr(meta, "conversation_id", None),
+        )
+        return True
+
+    assert isinstance(content, DelegatedTaskClaimedV1)
+    requester_id = _resolve_direct_agent_id(
+        agent,
+        routing_key=routing_key,
+        header=header,
+        fallback_task_id=content.task_id,
+    )
+    await bridge.send_task_claimed(
+        task_id=content.task_id,
+        reply_target="agent",
+        reply_id=requester_id,
+        parent_task_id=content.parent_task_id,
+        recovered=content.recovered,
+        claim_id=content.claim_id,
+    )
+    return True
+
+
+async def dispatch_protocol1_outbound(
+    agent: Any,
+    *,
+    envelope: MessageEnvelope,
+    routing_key: Optional[str],
+    ttl_seconds: Optional[float] = None,
+    for_administrators: bool = False,
+    require_bridge: bool = False,
+) -> bool:
+    """Combined protocol 1 outbound dispatcher covering Step 6a/6b gateway kinds and Step 7a agent/pool kinds."""
+
+    if await dispatch_gateway_protocol1_outbound(
+        agent,
+        envelope=envelope,
+        routing_key=routing_key,
+        for_administrators=for_administrators,
+    ):
+        return True
+    return await dispatch_agent_protocol1_outbound(
+        agent,
+        envelope=envelope,
+        routing_key=routing_key,
+        ttl_seconds=ttl_seconds,
+        require_bridge=require_bridge,
+    )
+
+
 async def send_agent_outbound(
     agent: Any,
     *,
@@ -4733,14 +5335,15 @@ async def send_agent_outbound(
     ttl_seconds: Optional[float] = None,
     for_administrators: bool = False,
 ) -> Optional[int]:
-    """Shared agent outbound send boundary: protocol 1 for moved gateway kinds, ``team_comms`` otherwise (C40)."""
+    """Shared agent outbound send boundary: protocol 1 for moved Step 6a/6b/7a kinds, ``team_comms`` otherwise."""
 
     msg_header = getattr(message, "msg_header", None)
     effective_route = routing_key or getattr(msg_header, "to_routing_path", None)
-    if isinstance(message, MessageEnvelope) and await dispatch_gateway_protocol1_outbound(
+    if isinstance(message, MessageEnvelope) and await dispatch_protocol1_outbound(
         agent,
         envelope=message,
         routing_key=str(effective_route) if effective_route else None,
+        ttl_seconds=ttl_seconds,
         for_administrators=for_administrators,
     ):
         return None
@@ -4759,6 +5362,97 @@ async def send_agent_outbound(
     return int(result) if isinstance(result, int) else None
 
 
+def _derive_escalation_provenance_meta(
+    agent: Any,
+    *,
+    team_id: str,
+    worker_task_id: str,
+    provenance: Any,
+    team_custody_repo: Any,
+    person_resolver: Callable[[str], Optional[str]],
+    base_meta: MessageMeta,
+) -> MessageMeta:
+    """Populate verified ``GatewayContext`` / schedule provenance on a lead turn for a worker report or question (C03)."""
+
+    meta = base_meta.model_copy(deep=True)
+    task_manager = getattr(agent, "task_manager", None)
+
+    # 1. Prefer the lead's own live parent/subtask TaskInfo when it holds the work locally.
+    candidate_ids: list[str] = [worker_task_id]
+    if getattr(provenance, "parent_task_id", None):
+        candidate_ids.append(str(provenance.parent_task_id))
+    if getattr(provenance, "root_task_id", None):
+        candidate_ids.append(str(provenance.root_task_id))
+    if task_manager is not None:
+        parent_id = task_manager.get_parent_task_id(worker_task_id)
+        if parent_id:
+            candidate_ids.insert(0, parent_id)
+        for cid in candidate_ids:
+            info = task_manager.get_task_info(cid)
+            if info is None:
+                continue
+            src_meta = info.meta
+            if getattr(src_meta, "gateway_context", None) is not None:
+                meta.gateway_context = src_meta.gateway_context.model_copy(deep=True)
+                if not meta.conversation_id:
+                    meta.conversation_id = getattr(src_meta, "conversation_id", None)
+                if not meta.objective_id:
+                    meta.objective_id = getattr(src_meta, "objective_id", None)
+                if not meta.request_timezone:
+                    meta.request_timezone = getattr(src_meta, "request_timezone", None)
+                return meta
+
+    # 2. Fall back to team_services_task_custody provenance (including terminal rows after scrubbing).
+    gw_ctx = meta.gateway_context.model_copy(deep=True) if meta.gateway_context is not None else GatewayContext()
+    custody_row = team_custody_repo.get(team_id, worker_task_id)
+    if custody_row is not None:
+        if not meta.conversation_id and custody_row.conversation_id:
+            meta.conversation_id = custody_row.conversation_id
+        if not meta.objective_id and custody_row.objective_id:
+            meta.objective_id = custody_row.objective_id
+        if custody_row.delivery_ref and not gw_ctx.delivery_ref:
+            gw_ctx.delivery_ref = custody_row.delivery_ref
+        if custody_row.schedule_id and not gw_ctx.scheduled_job_id:
+            gw_ctx.scheduled_job_id = custody_row.schedule_id
+        if custody_row.person_ref and not gw_ctx.canonical_user_id:
+            gw_ctx.canonical_user_id = person_resolver(custody_row.person_ref)
+        if custody_row.authority_token_json and gw_ctx.task_context is None:
+            try:
+                gw_ctx.task_context = AuthorityTokenRecord.model_validate_json(custody_row.authority_token_json)
+            except Exception:  # noqa: BLE001 - fall through to schedule permit
+                pass
+
+    # 3. For scheduled runs (including local permit-backed worker schedules or scrubbed terminal
+    #    schedule custody rows), attach the schedule's standing permit so sign_system_escalation
+    #    or person identity verification succeeds on lead admission.
+    sched_id = str(getattr(provenance, "schedule_id", "") or gw_ctx.scheduled_job_id or "").strip()
+    if sched_id:
+        gw_ctx.scheduled_job_id = sched_id
+        meta.gateway_context = gw_ctx
+        schedule_store = getattr(agent, "_schedule_store", None)
+        schedule = schedule_store.get_scheduled_message(sched_id) if schedule_store is not None else None
+        if schedule is not None and gw_ctx.task_context is None and gw_ctx.schedule_run is None:
+            from custom_agents.schedule_permits import attach_run_permit
+            from custom_messages.contracts.routing_v1 import PERSON_GATEWAY_FIELDS
+
+            stored_ctx = getattr(getattr(schedule, "payload_meta", None), "gateway_context", None)
+            origin = str(getattr(provenance, "origin", "") or "")
+            is_system = origin == "system_work" or not gw_ctx.canonical_user_id
+            if not is_system and stored_ctx is not None:
+                for field_name in PERSON_GATEWAY_FIELDS:
+                    if getattr(gw_ctx, field_name, None) is None:
+                        setattr(gw_ctx, field_name, getattr(stored_ctx, field_name, None))
+            attach_run_permit(
+                agent,
+                meta,
+                schedule_id=sched_id,
+                person_id=None if is_system else gw_ctx.canonical_user_id,
+            )
+    else:
+        meta.gateway_context = gw_ctx
+    return meta
+
+
 def build_agent_protocol1_work_bridge(
     agent: Any,
     host: Any,
@@ -4766,24 +5460,43 @@ def build_agent_protocol1_work_bridge(
     inbox_ready: Callable[[], Any],
     on_admitted: Callable[[], None],
     gone_agent_ids: Sequence[str] = (),
+    emit_claim_on_admit: bool = True,
 ) -> AgentProtocol1WorkBridge:
-    """Build an ``AgentProtocol1WorkBridge`` wired to ``agent``'s direct task admission and ``host``'s identity."""
+    """Build an ``AgentProtocol1WorkBridge`` wired to ``agent``'s direct task admission, custody, and ``host``'s identity."""
 
     from assistant_gateway.attachments import read_outgoing_attachment_bytes
     from assistant_gateway.config import GatewayInstanceConfig
     from custom_agents.agent_requests import agent_blob_store, blob_store_for_host, host_loop_runner
+    from custom_agents.contract_drain_state import is_contract_draining
+    from custom_agents.pool_intake import may_take_pool_task
+    from custom_agents.protocol1_custody_runtime import (
+        CONFIRMATION_TIMEOUT_REASON,
+        verify_report_or_question_holder,
+        verify_requester_task_claimed,
+        verify_requester_task_handback,
+        verify_requester_task_result_holder,
+    )
+    from custom_messages.contracts.routing_v1 import ManagerEscalationContext
     from storage.access_repository import AccessRepository
+    from storage.delegated_task_repository import DelegatedTaskRepository
+    from storage.team_custody_repository import TeamCustodyRepository
 
     team_id = str(getattr(agent, "team_id", "") or host.team)
     agent_id = str(agent.id)
     storage_settings = agent.task_manager.storage_settings
     access_repo = AccessRepository(storage_settings)
+    team_custody_repo = TeamCustodyRepository(storage_settings)
+    delegated_repo = DelegatedTaskRepository(storage_settings)
+    is_lead = bool(getattr(agent, "is_team_lead", False))
     # F8 (FA-2 / DI-3): Team leads use the durable role scope lead:<team> so replacement leads
     # share one replay ledger across arbitrary restarts and gone-lead drains.
-    replay_scope = f"lead:{team_id}" if bool(getattr(agent, "is_team_lead", False)) else f"agent:{team_id}:{agent_id}"
+    replay_scope = f"lead:{team_id}" if is_lead else f"agent:{team_id}:{agent_id}"
     replay_ledger = Protocol1ReplayLedger(storage_settings, receiver_scope=replay_scope)
     runtime_name = str(getattr(getattr(host, "profile", None), "runtime", "") or "").strip() or agent_id
     outbox_scope = f"host:{team_id}:{runtime_name}"
+    agent_logger = getattr(agent, "_logger", _LOGGER)
+    deferred_pool_root_tasks: set[str] = set()
+    bridge_holder: list[AgentProtocol1WorkBridge] = []
 
     def _load_outgoing_attachment(
         item: UserNotificationAttachment,
@@ -4814,37 +5527,115 @@ def build_agent_protocol1_work_bridge(
         person = access_repo.team_person_by_ref(team_id, person_ref)
         return person.person_id if person is not None else None
 
+    async def _send_timeout_handback(tid: str, r_target: str, r_id: str) -> None:
+        if bridge_holder:
+            await bridge_holder[0].send_task_handback(
+                task_id=tid,
+                disposition="not_started",
+                reason=CONFIRMATION_TIMEOUT_REASON,
+                reply_target=r_target,
+                reply_id=r_id,
+                launch_id=getattr(getattr(agent, "_worker_launch", None), "launch_id", None),
+            )
+
+    async def _on_custody_confirmed(tid: str) -> None:
+        needs_root_finalize = tid in deferred_pool_root_tasks
+        deferred_pool_root_tasks.discard(tid)
+        if not needs_root_finalize:
+            info = await _run_task_manager_op(agent.task_manager, agent.task_manager.get_task_info, tid)
+            if (
+                info is not None
+                and info.task.parent_task_id is None
+                and info.protocol1_origin != "system_work"
+                and getattr(info.meta, "conversation_id", None)
+                and getattr(agent, "_conversation_store", None) is not None
+            ):
+                get_turn = getattr(agent._conversation_store, "get_turn", None)
+                if callable(get_turn):
+                    existing = await _run_task_manager_op(agent.task_manager, get_turn, tid)
+                    if existing is None:
+                        needs_root_finalize = True
+        if needs_root_finalize:
+            from custom_agents.task_message_runtime import finalize_confirmed_pool_root_task
+
+            ok = await finalize_confirmed_pool_root_task(agent, tid)
+            if not ok:
+                return
+        refresh = getattr(agent, "_refresh_self_agent_state", None)
+        if callable(refresh):
+            should_exit = getattr(agent, "_should_exit", None)
+            await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
+        on_admitted()
+
+    async def _on_custody_dropped(tid: str, _reason: str) -> None:
+        deferred_pool_root_tasks.discard(tid)
+        refresh = getattr(agent, "_refresh_self_agent_state", None)
+        if callable(refresh):
+            should_exit = getattr(agent, "_should_exit", None)
+            await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
+
+    ack_wait = float(getattr(getattr(agent, "team_comms", None), "nats_ack_wait_seconds", 60.0) or 60.0)
+    custody_coordinator = Protocol1CustodyCoordinator(
+        agent_id=agent_id,
+        task_manager=agent.task_manager,
+        on_timeout_handback=_send_timeout_handback,
+        on_confirmed=_on_custody_confirmed,
+        on_dropped=_on_custody_dropped,
+        ack_wait_seconds=ack_wait,
+        logger=agent_logger,
+    )
+    try:
+        agent._protocol1_custody_coordinator = custody_coordinator
+        agent._protocol1_host = host
+    except Exception:  # noqa: BLE001 - lightweight read-only stubs
+        pass
+
     async def _admit_request(
         decoded: DecodedProtocol1TaskRequest,
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
-        """Admit protocol 1 ``task.request`` directly into ``TaskManager`` (C41).
-
-        Avoids routing new requests through ``deferred_inbox`` so parallel lanes,
-        busy/paused visibility in ``active_task_runtime``, full-queue rejection
-        before acknowledgement, and decision 52 ``stored_at`` verification all hold.
-        """
+        """Admit protocol 1 ``task.request`` directly into ``TaskManager`` (C41 / Step 7a)."""
 
         envelope = decoded.envelope
         task_request = envelope.msg_content
         assert isinstance(task_request, Task)
         msg_meta = envelope.msg_meta or MessageMeta()
-        source_queue = f"protocol1:{decoded.reply_edge or 'inbox'}"
+        source_queue = f"protocol1:{'pool' if decoded.from_pool else (decoded.reply_edge or 'inbox')}"
         admit_ledger = (
             replay_ledger
             if replay_admission.receiver_scope == replay_ledger.receiver_scope
             else Protocol1ReplayLedger(storage_settings, receiver_scope=replay_admission.receiver_scope)
         )
-        status = await agent._handle_task_request(
-            task_request=task_request,
-            msg_header=envelope.msg_header,
-            msg_meta=msg_meta,
-            message_handled_at=utc_now().isoformat(),
-            source_queue_name=source_queue,
-            message_stored_at=decoded.stored_at,
-            replay_admission=replay_admission,
-            replay_ledger=admit_ledger,
-        )
+        # Only pass Step 7a kwargs when _handle_task_request supports them (lightweight test fakes may not).
+        handle_req = agent._handle_task_request
+        req_kwargs: dict[str, Any] = {
+            "task_request": task_request,
+            "msg_header": envelope.msg_header,
+            "msg_meta": msg_meta,
+            "message_handled_at": utc_now().isoformat(),
+            "source_queue_name": source_queue,
+            "message_stored_at": decoded.stored_at,
+            "replay_admission": replay_admission,
+            "replay_ledger": admit_ledger,
+        }
+        try:
+            sig = inspect.signature(handle_req)
+            param_names = frozenset(sig.parameters.keys())
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        except (TypeError, ValueError):
+            param_names = frozenset()
+            accepts_var_kw = True
+        if accepts_var_kw or "protocol1_custody" in param_names:
+            req_kwargs.update(
+                {
+                    "protocol1_custody": True,
+                    "awaiting_custody": emit_claim_on_admit,
+                    "protocol1_root_task_id": decoded.root_task_id,
+                    "protocol1_origin": decoded.origin,
+                    "from_pool": decoded.from_pool,
+                }
+            )
+        status = await handle_req(**req_kwargs)
         refresh = getattr(agent, "_refresh_self_agent_state", None)
         if callable(refresh):
             should_exit = getattr(agent, "_should_exit", None)
@@ -4856,16 +5647,36 @@ def build_agent_protocol1_work_bridge(
                 f"got={status!r})"
             )
         if status is ReplayStatus.NEW:
-            on_admitted()
+            gw_ctx = getattr(msg_meta, "gateway_context", None)
+            if (
+                emit_claim_on_admit
+                and decoded.from_pool
+                and task_request.parent_task_id is None
+                and decoded.origin != "system_work"
+                and getattr(gw_ctx, "task_context", None) is None
+            ):
+                deferred_pool_root_tasks.add(task_request.task_id)
+            if not emit_claim_on_admit:
+                on_admitted()
         return status
+
+    def _open_blocking_escalation_subtask(task_id: str, question_id: str) -> Any:
+        sub_info = agent.task_manager.get_task_info(question_id)
+        if (
+            sub_info is not None
+            and sub_info.task.parent_task_id == task_id
+            and getattr(sub_info.meta, "manager_escalation", None) is not None
+            and not agent.task_manager.is_terminal_state(sub_info.state)
+        ):
+            return sub_info
+        return None
 
     def _validate_task_answer(
         verified: VerifiedFrame,
         decoded: DecodedProtocol1TaskAnswer,
     ) -> None:
-        """Enforce gateway authority for person questions/pauses and open-question matching for agent answers (F3)."""
+        """Enforce gateway authority for person questions/pauses and open-question/escalation matching for agent answers (F3 / Step 7a)."""
 
-        agent_logger = getattr(agent, "_logger", _LOGGER)
         sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
         parent_task_info = agent.task_manager.get_task_info(decoded.task_id)
 
@@ -4908,9 +5719,9 @@ def build_agent_protocol1_work_bridge(
                     raise DeliveryRefused("not_holder", task_id=decoded.task_id)
             return
 
-        if not issuer_agent or parent_task_info is None:
+        if not issuer_agent or parent_task_info is None or issuer_agent == agent_id:
             agent_logger.warning(
-                "Agent refused non-gateway task.answer for unknown task or unnamed issuer. "
+                "Agent refused non-gateway task.answer for unknown task or invalid issuer. "
                 "event=agent_task_answer_not_holder agent_id=%s task_id=%s issuer_agent=%s message_id=%s",
                 agent_id,
                 decoded.task_id,
@@ -4918,6 +5729,30 @@ def build_agent_protocol1_work_bridge(
                 verified.frame.message_id,
             )
             raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+
+        # Step 7a (C03): Check pending blocking manager_escalation subtasks FIRST (works even on
+        # top-level scheduled worker tasks whose parent_task_id is None).
+        escalation_sub = _open_blocking_escalation_subtask(decoded.task_id, decoded.question_id)
+        if escalation_sub is not None:
+            session_role = getattr(verified.session, "agent_role", None) if verified.session is not None else None
+            cert_roles = frozenset(getattr(verified.certificate, "roles", ()) or ())
+            is_lead_sender = session_role == "lead" and "lead_host" in cert_roles
+            expected_route = str(getattr(escalation_sub.header, "to_routing_path", "") or "").strip()
+            if is_lead_sender or (expected_route and expected_route == issuer_agent):
+                return
+            agent_logger.warning(
+                "Agent refused non-lead task.answer targeting a pending manager_escalation subtask. "
+                "event=agent_task_answer_escalation_non_lead agent_id=%s task_id=%s question_id=%s "
+                "issuer_agent=%s session_role=%s message_id=%s",
+                agent_id,
+                decoded.task_id,
+                decoded.question_id,
+                issuer_agent,
+                session_role or "-",
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+
         if (
             parent_task_info.meta.requester_type == RequesterType.USER_REQUESTER
             or parent_task_info.task.parent_task_id is None
@@ -4956,7 +5791,6 @@ def build_agent_protocol1_work_bridge(
             or open_request.query_reason == TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE
             or not asked_agent
             or asked_agent != issuer_agent
-            or issuer_agent == agent_id
         ):
             agent_logger.warning(
                 "Agent refused non-gateway task.answer that did not match an open agent question to issuer. "
@@ -4975,6 +5809,59 @@ def build_agent_protocol1_work_bridge(
         decoded: DecodedProtocol1TaskAnswer,
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
+        # Resolve pending blocking manager_escalation subtask first (C03), else TaskQuery wait.
+        escalation_sub = _open_blocking_escalation_subtask(decoded.task_id, decoded.question_id)
+        if escalation_sub is not None:
+            query_msg = decoded.envelope.msg_content
+            assert isinstance(query_msg, TaskQuery)
+            answer_text = str(query_msg.message or "")
+            attachments = list(query_msg.attachments or ())
+            answer_payload: Any = (
+                TaskAnswer(answer=answer_text, attachments=attachments) if attachments else answer_text
+            )
+            sub_response = Task(
+                task_id=decoded.question_id,
+                parent_task_id=decoded.task_id,
+                task_type=MessageMetaType.RESPONSE,
+                problem_statement=escalation_sub.task.problem_statement,
+                answer=answer_payload,
+            )
+            synth_envelope = MessageEnvelope(
+                msg_content=sub_response,
+                msg_header=decoded.envelope.msg_header,
+                msg_meta=decoded.envelope.msg_meta,
+            )
+            status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
+                synth_envelope,
+                replay_admission=replay_admission,
+            )
+            if status is ReplayStatus.NEW:
+                on_admitted()
+            return status
+
+        status = await agent.deferred_inbox.admit_with_replay(
+            decoded.envelope,
+            replay_admission=replay_admission,
+        )
+        if status is ReplayStatus.NEW:
+            on_admitted()
+        return status
+
+    async def _admit_delegated_result(
+        decoded: DecodedDelegatedTaskResult,
+        verified: VerifiedFrame,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        _ = verified
+        verify_requester_task_result_holder(
+            team_custody_repo,
+            delegated_repo,
+            team_id=team_id,
+            task_id=decoded.task_id,
+            sender_agent_id=decoded.sender_agent_id,
+            custody_token=decoded.custody_token,
+            logger=agent_logger,
+        )
         status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
             decoded.envelope,
             replay_admission=replay_admission,
@@ -4982,6 +5869,288 @@ def build_agent_protocol1_work_bridge(
         if status is ReplayStatus.NEW:
             on_admitted()
         return status
+
+    async def _handle_task_claimed(
+        decoded: DecodedTaskClaimed,
+        verified: VerifiedFrame,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        _ = verified
+        outcome = verify_requester_task_claimed(
+            team_custody_repo,
+            delegated_repo,
+            team_id=team_id,
+            decoded=decoded,
+            logger=agent_logger,
+        )
+        if outcome is not None and outcome.moved:
+            agent_logger.info(
+                "Delegated task moved to a new authoritative holder. "
+                "event=protocol1_delegated_task_holder_moved team_id=%s task_id=%s "
+                "new_holder=%s handed_over=%s",
+                team_id,
+                decoded.task_id,
+                decoded.claimant_agent_id,
+                outcome.handed_over,
+            )
+        return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+
+    async def _handle_task_handback(
+        decoded: DecodedTaskHandback,
+        verified: VerifiedFrame,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        _ = verified
+        should_redispatch = verify_requester_task_handback(
+            team_custody_repo,
+            delegated_repo,
+            team_id=team_id,
+            decoded=decoded,
+            logger=agent_logger,
+        )
+        if should_redispatch and decoded.disposition == "not_started":
+            from custom_agents.worker_handback_runtime import (
+                handle_protocol1_confirmation_timeout_handback,
+            )
+
+            await handle_protocol1_confirmation_timeout_handback(
+                agent,
+                task_id=decoded.task_id,
+                handback_id=decoded.handback_id,
+                prior_holder_agent_id=decoded.sender_agent_id,
+                reason=decoded.reason,
+                already_requeued=True,
+            )
+        return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+
+    async def _handle_task_report(
+        decoded: DecodedTaskReport,
+        verified: VerifiedFrame,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        provenance = verify_report_or_question_holder(
+            team_custody_repo,
+            getattr(agent, "_schedule_store", None),
+            team_id=team_id,
+            task_id=decoded.task_id,
+            sender_agent_id=decoded.sender_agent_id,
+            logger=agent_logger,
+        )
+        if decoded.kind_type == "lessons" and decoded.lessons_envelope is not None:
+            handler = getattr(agent, "_handle_after_action_report", None)
+            lessons_content = decoded.lessons_envelope.msg_content
+            if callable(handler) and isinstance(lessons_content, AfterActionReport):
+                res = handler(
+                    report=lessons_content,
+                    msg_header=decoded.lessons_envelope.msg_header,
+                    msg_meta=decoded.lessons_envelope.msg_meta,
+                )
+                if inspect.isawaitable(res):
+                    await res
+            return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+
+        # worker_result escalation: admit a no-reply lead review turn carrying verified provenance.
+        report_task = Task(
+            task_id=decoded.report_id,
+            parent_task_id=decoded.task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=decoded.worker_result_text or decoded.summary,
+            attachments=list(decoded.decoded_attachments or ()),
+        )
+        esc_ctx = ManagerEscalationContext(
+            escalation_id=decoded.report_id,
+            escalation_type="worker_result",
+            source_task_id=decoded.task_id,
+            source_schedule_id=provenance.schedule_id,
+            source_agent_id=decoded.sender_agent_id,
+            source_agent_name=decoded.sender_agent_id,
+            source_named_agent_type=decoded.sender_agent_type,
+            original_requester="worker_schedule" if provenance.schedule_id else "worker_task",
+        )
+        base_meta = MessageMeta(
+            from_agent_name=decoded.sender_agent_id,
+            requester_type=RequesterType.AGENT_REQUESTER,
+            is_response_requested=False,
+            manager_escalation=esc_ctx,
+        )
+        enriched_meta = _derive_escalation_provenance_meta(
+            agent,
+            team_id=team_id,
+            worker_task_id=decoded.task_id,
+            provenance=provenance,
+            team_custody_repo=team_custody_repo,
+            person_resolver=_person_resolver,
+            base_meta=base_meta,
+        )
+        report_envelope = MessageEnvelope(
+            msg_content=report_task,
+            msg_header=MessageHeader(
+                message_id=verified.frame.message_id,
+                idempotency_key=verified.frame.idempotency_key,
+                from_agent_id=decoded.sender_agent_id,
+                to_routing_path=agent_id,
+                response_routing_key=decoded.sender_agent_id,
+                agent_signature="",
+            ),
+            msg_meta=enriched_meta,
+        )
+        status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
+            report_envelope,
+            replay_admission=replay_admission,
+        )
+        if status is ReplayStatus.NEW:
+            on_admitted()
+        return status
+
+    async def _handle_task_question(
+        decoded: DecodedAgentTaskQuestion,
+        verified: VerifiedFrame,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        provenance = verify_report_or_question_holder(
+            team_custody_repo,
+            getattr(agent, "_schedule_store", None),
+            team_id=team_id,
+            task_id=decoded.task_id,
+            sender_agent_id=decoded.sender_agent_id,
+            logger=agent_logger,
+        )
+        # TaskQuery clarification / runtime_pause / recovery_checkpoint from a delegated worker:
+        is_direct_task_query = decoded.purpose_type in {"runtime_pause", "recovery_checkpoint"} or (
+            decoded.purpose_type == "input"
+            and decoded.task_query_envelope is not None
+            and decoded.question_id.startswith("query_")
+            and agent.task_manager.get_task_info(decoded.task_id) is not None
+        )
+        if is_direct_task_query and decoded.task_query_envelope is not None:
+            status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
+                decoded.task_query_envelope,
+                replay_admission=replay_admission,
+            )
+            if status is ReplayStatus.NEW:
+                on_admitted()
+            return status
+
+        # Blocking manager_escalation / setup question: check question_id idempotency and admit a
+        # lead model turn carrying reply_question_id so its terminal response emits task.answer (C03).
+        if agent.task_manager.get_task_info(decoded.question_id) is not None:
+            return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+
+        esc_ctx = (
+            decoded.escalation_context.model_copy(
+                update={
+                    "source_schedule_id": provenance.schedule_id,
+                    "original_requester": "worker_schedule" if provenance.schedule_id else "worker_task",
+                    "reply_question_id": decoded.question_id,
+                    "reply_worker_agent_id": decoded.sender_agent_id,
+                    "reply_worker_task_id": decoded.task_id,
+                },
+                deep=True,
+            )
+            if decoded.escalation_context is not None
+            else ManagerEscalationContext(
+                escalation_id=decoded.question_id,
+                escalation_type="needs_user_input",
+                source_task_id=decoded.task_id,
+                source_schedule_id=provenance.schedule_id,
+                source_agent_id=decoded.sender_agent_id,
+                source_agent_name=decoded.sender_agent_id,
+                source_named_agent_type=decoded.sender_agent_type,
+                original_requester="worker_schedule" if provenance.schedule_id else "worker_task",
+                reply_question_id=decoded.question_id,
+                reply_worker_agent_id=decoded.sender_agent_id,
+                reply_worker_task_id=decoded.task_id,
+            )
+        )
+        escalation_task = Task(
+            task_id=decoded.question_id,
+            parent_task_id=decoded.task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=decoded.text,
+        )
+        base_meta = MessageMeta(
+            from_agent_name=decoded.sender_agent_id,
+            requester_type=RequesterType.AGENT_REQUESTER,
+            is_response_requested=True,
+            manager_escalation=esc_ctx,
+        )
+        enriched_meta = _derive_escalation_provenance_meta(
+            agent,
+            team_id=team_id,
+            worker_task_id=decoded.task_id,
+            provenance=provenance,
+            team_custody_repo=team_custody_repo,
+            person_resolver=_person_resolver,
+            base_meta=base_meta,
+        )
+        question_envelope = MessageEnvelope(
+            msg_content=escalation_task,
+            msg_header=MessageHeader(
+                message_id=verified.frame.message_id,
+                idempotency_key=verified.frame.idempotency_key,
+                from_agent_id=decoded.sender_agent_id,
+                to_routing_path=agent_id,
+                response_routing_key=decoded.sender_agent_id,
+                agent_signature="",
+            ),
+            msg_meta=enriched_meta,
+        )
+        status = await agent.deferred_inbox.admit_with_replay(
+            question_envelope,
+            replay_admission=replay_admission,
+        )
+        if status is ReplayStatus.NEW:
+            on_admitted()
+        return status
+
+    async def _handle_task_progress(
+        decoded: DecodedTaskProgress,
+        verified: VerifiedFrame,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        _ = verified
+        verify_requester_task_result_holder(
+            team_custody_repo,
+            delegated_repo,
+            team_id=team_id,
+            task_id=decoded.task_id,
+            sender_agent_id=decoded.sender_agent_id,
+            custody_token=decoded.custody_token,
+            logger=agent_logger,
+        )
+        agent_logger.debug(
+            "Recorded protocol 1 task.progress update from authoritative holder. "
+            "event=protocol1_task_progress_received team_id=%s task_id=%s sender=%s state=%s",
+            team_id,
+            decoded.task_id,
+            decoded.sender_agent_id,
+            decoded.state,
+        )
+        return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+
+    async def _handle_task_account(
+        decoded: DecodedTaskAccount,
+        verified: VerifiedFrame,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        _ = verified
+        verify_requester_task_result_holder(
+            team_custody_repo,
+            delegated_repo,
+            team_id=team_id,
+            task_id=decoded.task_id,
+            sender_agent_id=decoded.sender_agent_id,
+            custody_token=None,
+            logger=agent_logger,
+        )
+        agent_logger.debug(
+            "Recorded protocol 1 task.account update from authoritative holder. "
+            "event=protocol1_task_account_received team_id=%s task_id=%s sender=%s",
+            team_id,
+            decoded.task_id,
+            decoded.sender_agent_id,
+        )
+        return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
     async def _admit_credential_form_result(
         decoded: DecodedProtocol1CredentialFormResult,
@@ -5011,7 +6180,6 @@ def build_agent_protocol1_work_bridge(
     if resolved_blob_store is None:
         resolved_blob_store = agent_blob_store(agent)
 
-    agent_logger = getattr(agent, "_logger", _LOGGER)
     outbox_holder: list[Protocol1DurableOutbox] = []
 
     def _lookup_live_agent(target_id: Optional[str]) -> Any:
@@ -5044,7 +6212,18 @@ def build_agent_protocol1_work_bridge(
         if shared_host_outbox is not None:
             outbox_holder.append(shared_host_outbox)
 
-    is_lead = bool(getattr(agent, "is_team_lead", False))
+    worker_pool_type: Optional[str] = None
+    pool_ready_fn: Optional[Callable[[], bool]] = None
+    if not is_lead:
+        raw_pool_type = str(getattr(agent, "named_agent_type", "") or "").strip()
+        if raw_pool_type:
+            worker_pool_type = raw_pool_type
+
+            def _pool_ready() -> bool:
+                return not is_contract_draining(agent) and may_take_pool_task(agent)
+
+            pool_ready_fn = _pool_ready
+
     bridge = create_agent_protocol1_work_bridge(
         team_id=team_id,
         agent_id=agent_id,
@@ -5055,10 +6234,21 @@ def build_agent_protocol1_work_bridge(
         identity_provider=_identity_provider,
         on_task_request=_admit_request,
         agent_role="lead" if is_lead else "worker",
+        pool_agent_type=worker_pool_type,
+        pool_ready=pool_ready_fn,
+        custody_coordinator=custody_coordinator,
+        emit_claim_on_admit=emit_claim_on_admit,
         on_task_answer=_admit_answer,
         validate_task_answer=_validate_task_answer,
         on_credential_form_result=_admit_credential_form_result if is_lead else None,
         on_tool_setup_result=_admit_tool_setup_result if is_lead else None,
+        on_task_result=_admit_delegated_result,
+        on_task_question=_handle_task_question,
+        on_task_claimed=_handle_task_claimed,
+        on_task_handback=_handle_task_handback,
+        on_task_report=_handle_task_report,
+        on_task_progress=_handle_task_progress,
+        on_task_account=_handle_task_account,
         inbox_ready=inbox_ready,
         person_resolver=_person_resolver,
         gone_agent_ids=gone_agent_ids,
@@ -5070,6 +6260,7 @@ def build_agent_protocol1_work_bridge(
         owns_outbox_drainer=owns_drainer,
         logger=agent_logger,
     )
+    bridge_holder.append(bridge)
     if not outbox_holder:
         outbox_holder.append(bridge._outbox)
     return bridge
@@ -5114,7 +6305,9 @@ __all__ = [
     "decode_task_request_envelope",
     "decode_tool_setup_result_envelope",
     "default_reply_edge_for_team",
+    "dispatch_agent_protocol1_outbound",
     "dispatch_gateway_protocol1_outbound",
+    "dispatch_protocol1_outbound",
     "handle_agent_outbox_expired",
     "send_agent_outbound",
     "signup_request_to_credential_collection_request",

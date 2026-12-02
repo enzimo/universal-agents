@@ -348,7 +348,26 @@ class _Team:
                 )
             ],
         )
-        delegated = _last_sent(lead, Task)
+        assert self.lead_p1 is not None
+        req_frames = [
+            f for f in self.lead_p1.js.published if f.kind == "task.request" and not f.is_team_copy
+        ]
+        assert req_frames
+        req_frame = req_frames[-1]
+        delegated_task_id = str(req_frame.body["task_id"])
+        delegated_info = lead.task_manager.get_task_info(delegated_task_id)
+        assert delegated_info is not None
+        delegated = MessageEnvelope(
+            msg_content=Task(
+                task_id=delegated_task_id,
+                parent_task_id=(req_frame.body.get("work") or {}).get("parent_task_id"),
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=str(req_frame.body.get("instructions") or ""),
+                attachments=decode_protocol1_attachments(req_frame.body.get("attachments")),
+            ),
+            msg_header=delegated_info.header.model_copy(deep=True),
+            msg_meta=delegated_info.meta.model_copy(deep=True),
+        )
         self.work_id = delegated.msg_content.task_id
         await task_message_runtime._handle_task_request(worker, delegated.msg_content, delegated.msg_header, delegated.msg_meta)
         await _deliver_claims(worker, lead)
@@ -356,6 +375,21 @@ class _Team:
         escalation = _last_sent(worker, Task)
         await task_message_runtime._handle_task_request(lead, escalation.msg_content, escalation.msg_header, escalation.msg_meta)
         await _deliver_claims(lead, worker)
+        for frame in self.lead_p1.js.published:
+            if frame.kind == "task.claimed" and not frame.is_team_copy:
+                await handle_delegated_task_claimed(
+                    worker,
+                    claim=DelegatedTaskClaimedV1(
+                        claim_id=str(frame.message_id),
+                        team_id=TEAM,
+                        task_id=str(frame.body["task_id"]),
+                        parent_task_id=escalation.msg_content.parent_task_id,
+                        worker_agent_id=lead.id,
+                        claimed_at_utc=NOW,
+                    ),
+                    msg_header=MessageHeader(from_agent_id=lead.id, to_routing_path=worker.id),
+                    msg_meta=MessageMeta(),
+                )
         await _turn(
             lead,
             escalation.msg_content.task_id,
@@ -415,15 +449,17 @@ class _Team:
 class _LeadTurns:
     """The lead's model after the answer: records the escalation's prompt, then sends the worker its result."""
 
-    def __init__(self, lead: Any, worker: Any) -> None:
+    def __init__(self, lead: Any, worker: Any, *, lead_p1: Any = None) -> None:
         self.lead = lead
         self.worker = worker
+        self.lead_p1 = lead_p1
         self.prompts: list[Any] = []
         self.result: MessageEnvelope | None = None
 
     async def __call__(self, *, msg_content: Any, msg_header: MessageHeader, msg_meta: MessageMeta) -> Any:
         use_agent(self.lead, msg_content.task_id)
         self.prompts.append(_prompt(self.lead, msg_content, msg_header, msg_meta))
+        p1_before = len(self.lead_p1.js.published) if self.lead_p1 is not None else 0
         sent_before = len(_sent(self.lead))
         result = await self.lead._execute_turn_decision_outbox(
             decision=StructuredAgentTurnDecision(
@@ -437,8 +473,40 @@ class _LeadTurns:
             incoming_header=msg_header,
             incoming_meta=msg_meta,
         )
-        [(route, self.result)] = [item for item in _sent(self.lead)[sent_before:] if isinstance(item[1].msg_content, Task)]
-        assert route == self.worker.id
+        if self.lead_p1 is not None:
+            res_frames = [
+                f
+                for f in self.lead_p1.js.published[p1_before:]
+                if f.kind == "task.result" and not f.is_team_copy
+            ]
+            assert len(res_frames) == 1
+            res_frame = res_frames[0]
+            assert res_frame.frame["audience"]["id"] == self.worker.id
+            outcome = res_frame.body.get("outcome") or {}
+            answer_obj = outcome.get("answer") or {}
+            self.result = MessageEnvelope(
+                msg_content=Task(
+                    task_id=str(res_frame.body["task_id"]),
+                    parent_task_id=msg_content.parent_task_id,
+                    task_type=MessageMetaType.RESPONSE,
+                    answer=str(answer_obj.get("text") or ""),
+                    attachments=decode_protocol1_attachments(outcome.get("artifacts")),
+                ),
+                msg_header=MessageHeader(
+                    from_agent_id=self.lead.id,
+                    to_routing_path=self.worker.id,
+                    agent_signature="",
+                ),
+                msg_meta=msg_meta.model_copy(
+                    update={
+                        "requester_type": RequesterType.AGENT_REQUESTER,
+                        "is_response_requested": False,
+                    }
+                ),
+            )
+        else:
+            [(route, self.result)] = [item for item in _sent(self.lead)[sent_before:] if isinstance(item[1].msg_content, Task)]
+            assert route == self.worker.id
         await task_message_runtime._handle_task_response(
             self.worker, self.result.msg_content, self.result.msg_header, self.result.msg_meta
         )
@@ -489,7 +557,7 @@ async def test_an_answer_to_a_workers_escalation_keeps_its_file_on_the_request_a
     # The lead's question goes to the person's chat through the team's gateway route.
     lead.instance_config_path = "instance.yaml"
     monkeypatch.setattr(GatewayInstanceConfig, "load_for_process", lambda _path: gateway.config)
-    lead_turns, worker_turns = _LeadTurns(lead, worker), _WorkerTurns(worker)
+    lead_turns, worker_turns = _LeadTurns(lead, worker, lead_p1=lead_p1), _WorkerTurns(worker)
     object.__setattr__(lead, "process_llm_interaction", lead_turns)
     object.__setattr__(worker, "process_llm_interaction", worker_turns)
     app = InternalWebsiteInteractiveApp(gateway.config, gateway=gateway, bridge=SimpleNamespace())
@@ -539,7 +607,10 @@ async def test_an_answer_to_a_workers_escalation_keeps_its_file_on_the_request_a
 
             # The result carries the answer's file and nothing else.
             result = lead_turns.result.msg_content
-            assert (result.task_id, result.parent_task_id, result.attachments) == (escalation_id, work_id, [notes])
+            assert (result.task_id, result.parent_task_id) == (escalation_id, work_id)
+            assert [a.model_dump(exclude={"created_at"}) for a in result.attachments] == [
+                notes.model_dump(exclude={"created_at"})
+            ]
 
             # The worker keeps it as its task's own: listed without a path, opened by id.
             [files_entry] = _files_entries(worker.task_manager, work_id)

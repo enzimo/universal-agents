@@ -148,6 +148,7 @@ def _protocol1_bridge_for_agent(agent, *, person_id: str | None = None, person_r
         fake_host,
         inbox_ready=lambda: True,
         on_admitted=lambda: schedule_pending_work(agent),
+        emit_claim_on_admit=False,
     )
     if person_id is not None and person_ref is not None:
         bridge._person_resolver = lambda ref: person_id if ref == person_ref else None

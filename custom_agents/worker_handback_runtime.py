@@ -362,8 +362,10 @@ async def _publish_redispatch(
             }
         ),
     )
-    sequence: int | None = await agent.team_comms.send_message(
-        message=envelope, routing_key=route
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    sequence: int | None = await send_agent_outbound(
+        agent, message=envelope, routing_key=route
     )
     agent._logger.warning(
         "Returned task sent out again for another worker. "
@@ -545,4 +547,211 @@ def _rejection_reason(
 
 def _handback_repository(agent: Any) -> WorkerHandbackRepository:
     return WorkerHandbackRepository(agent.task_manager.storage_settings)
+
+
+async def handle_protocol1_confirmation_timeout_handback(
+    agent: Any,
+    *,
+    task_id: str,
+    handback_id: str,
+    prior_holder_agent_id: str,
+    reason: str,
+    already_requeued: bool = False,
+) -> str:
+    """Requester-side handling of a protocol 1 ``not_started`` confirmation-timeout ``task.handback`` (C01).
+
+    Requeues the subtask, redispatches a fresh ``task.request`` (new ``message_id``) up to
+    the bounded interruption cap (default 3), or fails the subtask and resumes the parent task
+    via an owned background task once the retry cap is exhausted.
+    """
+
+    from custom_agents.agent_instantiation_service import effective_worker_rules
+    from custom_agents.delegated_work_runtime import delegated_tasks
+    from custom_agents.protocol1_work import send_agent_outbound
+    from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
+    from custom_messages.records.task_results import TaskResultUpdate
+    from storage.delegated_task_repository import DELEGATED_FAILED
+
+    task_manager = agent.task_manager
+    ops = getattr(task_manager, "operations_runtime", None)
+
+    async def _run_op(fn: Any, *args: Any) -> Any:
+        if ops is not None and callable(getattr(ops, "run", None)):
+            return await ops.run(fn, *args)
+        return fn(*args)
+
+    parent_task_id = await _run_op(task_manager.get_parent_task_id, task_id)
+    if not parent_task_id:
+        return "ignored"
+    info = await _run_op(task_manager.get_task_info, task_id)
+    if info is None or task_manager.is_terminal_state(info.state):
+        return "ignored"
+
+    if already_requeued:
+        await _run_op(
+            task_manager.update_main_task_state,
+            task_id,
+            ProgressState.ACCEPTED,
+            datetime.now(timezone.utc).isoformat(),
+        )
+    else:
+        requeued = await _run_op(
+            _requeue_lead_subtask, agent, prior_holder_agent_id, task_id
+        )
+        if not requeued:
+            return "already_reclaimed"
+
+    target_type_for_rules = str(
+        getattr(info.meta, "to_named_agent_type", None) or getattr(agent, "named_agent_type", None) or ""
+    )
+    rules = effective_worker_rules(agent, target_type_for_rules, {})
+    max_retries = max(1, int(getattr(rules, "max_interruptions", 3) or 3))
+    history = list(getattr(getattr(info, "task", None), "execution_history", None) or ())
+    prior_attempts = sum(
+        1
+        for entry in history
+        if (getattr(entry, "details", None) or {}).get("event") == "protocol1_confirmation_timeout_redispatch"
+    )
+    next_attempt = prior_attempts + 1
+
+    if next_attempt > max_retries:
+        error_text = (
+            f"Delegated task {task_id} timed out waiting for custody confirmation "
+            f"{prior_attempts + 1} times (last holder: {prior_holder_agent_id}, reason: {reason})."
+        )
+
+        def _fail_subtask() -> None:
+            current = task_manager.get_task_info(task_id)
+            if current is None or task_manager.is_terminal_state(current.state):
+                return
+            existing_errors = list(getattr(getattr(current, "task", None), "errors", None) or [])
+            task_manager.update_task_result(
+                task_id,
+                TaskResultUpdate(errors=[*existing_errors, error_text]),
+            )
+            task_manager.update_main_task_state(
+                task_id,
+                ProgressState.FAILED,
+                datetime.now(timezone.utc).isoformat(),
+            )
+            task_manager.bubble_subtask_result(parent_task_id, task_id)
+            delegated_tasks(agent).mark_closed(
+                team_id=str(agent.team_id),
+                task_id=task_id,
+                status=DELEGATED_FAILED,
+            )
+            task_manager.append_history_entry(
+                parent_task_id,
+                error_text,
+                entry_type=TaskHistoryType.SUBTASK_EVENT,
+                importance=TaskHistoryImportance.HIGH,
+                related_task_id=task_id,
+                details={
+                    "event": "protocol1_confirmation_timeout_failed",
+                    "handback_id": handback_id,
+                    "prior_holder_agent_id": prior_holder_agent_id,
+                    "attempts": next_attempt,
+                },
+            )
+
+        await _run_op(_fail_subtask)
+        resume_parent = getattr(agent, "_resume_parent_task_if_ready", None)
+        if callable(resume_parent):
+            if hasattr(agent, "_owned_tasks") and hasattr(agent, "_should_exit"):
+                import inspect
+                from custom_agents.pending_work_runtime import start_owned_task
+
+                async def _run_resume() -> None:
+                    res = resume_parent(parent_task_id)
+                    if inspect.isawaitable(res):
+                        await res
+
+                start_owned_task(
+                    agent,
+                    _run_resume,
+                    name=f"handback-cap-resume:{parent_task_id}",
+                )
+            else:
+                import inspect
+
+                res = resume_parent(parent_task_id)
+                if inspect.isawaitable(res):
+                    await res
+        agent._logger.warning(
+            "Delegated task exceeded confirmation-timeout redispatch cap and failed cleanly. "
+            "event=protocol1_confirmation_timeout_cap_exceeded agent_id=%s task_id=%s "
+            "parent_task_id=%s handback_id=%s attempts=%d max_retries=%d",
+            agent.id,
+            task_id,
+            parent_task_id,
+            handback_id,
+            next_attempt,
+            max_retries,
+        )
+        return "failed_cap_reached"
+
+    target_type = getattr(info.meta, "to_named_agent_type", None)
+    original_route = getattr(info.header, "to_routing_path", None)
+    if target_type and not getattr(info.meta, "to_agent_name", None):
+        route = (getattr(agent, "named_agent_type_queue_map", {}) or {}).get(
+            target_type
+        ) or f"{agent.team_id}_{target_type}"
+    else:
+        route = original_route or (
+            f"{agent.team_id}_{target_type}" if target_type else prior_holder_agent_id
+        )
+    notice = TaskRedispatchNoticeV1(
+        handback_id=handback_id,
+        prior_disposition="not_started",
+        prior_worker_agent_id=prior_holder_agent_id,
+        interruption_count=next_attempt,
+        interrupted_at_utc=datetime.now(timezone.utc),
+        dispatched_actions=[],
+    )
+    envelope = MessageEnvelope(
+        msg_content=info.task.model_copy(deep=True),
+        msg_header=info.header.model_copy(
+            update={
+                "message_id": new_id("msg_id"),
+                "to_routing_path": route,
+                "idempotency_key": f"redispatch:{handback_id}",
+                "outbox_action_id": None,
+            }
+        ),
+        msg_meta=info.meta.model_copy(
+            update={
+                "redispatch_notice": notice,
+            }
+        ),
+    )
+    await send_agent_outbound(agent, message=envelope, routing_key=route)
+    await _run_op(
+        partial(
+            task_manager.append_history_entry,
+            task_id,
+            f"Redispatched task after confirmation timeout handback {handback_id} (attempt {next_attempt}/{max_retries}).",
+            entry_type=TaskHistoryType.SUBTASK_EVENT,
+            importance=TaskHistoryImportance.NORMAL,
+            related_task_id=parent_task_id,
+            details={
+                "event": "protocol1_confirmation_timeout_redispatch",
+                "handback_id": handback_id,
+                "prior_holder_agent_id": prior_holder_agent_id,
+                "attempt": next_attempt,
+            },
+        )
+    )
+    agent._logger.warning(
+        "Redispatched delegated task after protocol 1 confirmation-timeout handback. "
+        "event=protocol1_confirmation_timeout_redispatched agent_id=%s task_id=%s "
+        "parent_task_id=%s handback_id=%s prior_holder=%s route=%s attempt=%d",
+        agent.id,
+        task_id,
+        parent_task_id,
+        handback_id,
+        prior_holder_agent_id,
+        route,
+        next_attempt,
+    )
+    return "redispatched"
 

@@ -2116,3 +2116,314 @@ async def test_c27_expired_delegated_task_request_retries_unavailable_loop_and_w
     assert manager.get_task_info("sub_c27").state == ProgressState.FAILED
     assert del_repo.get(TEAM, "sub_c27").status == DELEGATED_FAILED
     assert resumed == ["parent_c27"]
+
+
+@pytest.mark.asyncio
+async def test_c28_expired_delegated_task_request_schedules_parent_resume_as_owned_task(
+    tmp_path: Path,
+) -> None:
+    """C28: _fail_expired_delegated_task_request schedules _resume_parent_task_if_ready via start_owned_task
+    so the shared outbox drainer returns immediately and transient LLM errors cannot block mark_failure_reported."""
+
+    from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
+    from custom_messages.enums import RequesterType
+    from storage.delegated_task_repository import DELEGATED_FAILED
+
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c28_owned_resume.db")))
+    manager = TaskManager(storage_settings=storage)
+    manager.set_owner_identity("lead_1", "Lead", TEAM, "TeamArchitect")
+    base_lead = SimpleNamespace(id="lead_1", team_id=TEAM, task_manager=manager)
+    del_repo = delegated_tasks(base_lead)
+
+    for task_suffix, should_fail_resume in (("ok", False), ("err", True)):
+        parent_id = f"parent_c28_{task_suffix}"
+        sub_id = f"sub_c28_{task_suffix}"
+        manager.add_task(
+            Task(task_id=parent_id, task_type=MessageMetaType.REQUEST, problem_statement="Parent"),
+            MessageHeader(from_agent_id="gateway", to_routing_path="lead_1"),
+            MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+            owner_person_id="usr_alice",
+        )
+        manager.add_subtask(
+            parent_id,
+            Task(
+                task_id=sub_id,
+                parent_task_id=parent_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Sub",
+            ),
+            MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_Researcher"),
+            MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, to_named_agent_type="Researcher"),
+        )
+        record_publication(
+            base_lead,
+            subtask_id=sub_id,
+            parent_task_id=parent_id,
+            named_agent_type="Researcher",
+            target_agent_name=None,
+            publish_sequence=None,
+        )
+
+        resume_started = asyncio.Event()
+        release_resume = asyncio.Event()
+        resumed_ids: list[str] = []
+
+        async def _slow_resume(pid: str, *, _fail: bool = should_fail_resume) -> None:
+            resumed_ids.append(pid)
+            resume_started.set()
+            await release_resume.wait()
+            if _fail:
+                raise RuntimeError("transient LLM timeout during parent resume")
+
+        owned_tasks: set[asyncio.Task[None]] = set()
+        live_lead = SimpleNamespace(
+            id="lead_1",
+            team_id=TEAM,
+            task_manager=manager,
+            _runtime_loop=asyncio.get_running_loop(),
+            _resume_parent_task_if_ready=_slow_resume,
+            _owned_tasks=owned_tasks,
+            _should_exit=asyncio.Event(),
+            _logger=logging.getLogger("test.c28"),
+        )
+        body = {
+            "task_id": sub_id,
+            "work": {"parent_task_id": parent_id, "root_task_id": parent_id, "origin": "delegation"},
+        }
+        entry = DurableOutboxEntry(
+            message_id=f"msg_c28_{task_suffix}",
+            owner_scope=f"host:{TEAM}:lead-host-1",
+            team_id=TEAM,
+            kind="task.request",
+            task_id=sub_id,
+            root_task_id=parent_id,
+            correlation={"task_id": sub_id, "parent_task_id": parent_id, "agent_id": "lead_1"},
+            primary_subject=f"ua.v1.{TEAM}.work.pool.Researcher",
+            primary_headers={},
+            primary_frame_text=json.dumps({"kind": "task.request", "body": body}),
+            primary_idempotency_key=f"idem_c28_{task_suffix}",
+            primary_published_at_utc=None,
+            copy_message_id=f"msg_c28_copy_{task_suffix}",
+            copy_subject=f"ua.v1.{TEAM}.work.team",
+            copy_headers={},
+            copy_frame_text="{}",
+            copy_idempotency_key=f"idem_c28_copy_{task_suffix}",
+            copy_published_at_utc=NOW,
+            status="expired",
+            attempt_count=3,
+            next_attempt_at_utc=NOW,
+            created_at_utc=NOW - timedelta(minutes=5),
+            expires_at_utc=NOW,
+            authority_expires_at_utc=NOW,
+            effective_expires_at_utc=NOW,
+            last_error_code="timeout",
+            last_error="primary publish timed out",
+            last_logged_reason=None,
+            last_logged_at_utc=None,
+            expired_at_utc=NOW,
+            failure_reported_at_utc=None,
+            report_attempt_count=0,
+            next_report_at_utc=None,
+            updated_at_utc=NOW,
+        )
+
+        # Must return immediately WITHOUT blocking on _slow_resume (which is held on release_resume).
+        await asyncio.wait_for(
+            handle_agent_outbox_expired(
+                entry,
+                team_id=TEAM,
+                outbox_provider=lambda: None,
+                agent_lookup=lambda _aid, _lead=live_lead: _lead,
+            ),
+            timeout=1.0,
+        )
+        assert manager.get_task_info(sub_id).state == ProgressState.FAILED
+        assert del_repo.get(TEAM, sub_id).status == DELEGATED_FAILED
+        assert len(owned_tasks) == 1
+        task_ref = next(iter(owned_tasks))
+        assert task_ref.get_name() == f"expired-delegation-resume:{parent_id}"
+        await asyncio.wait_for(resume_started.wait(), timeout=1.0)
+        assert not task_ref.done()
+
+        # Releasing the owned resume task completes cleanly (catching transient LLM error inside _run_owned).
+        release_resume.set()
+        await asyncio.wait_for(task_ref, timeout=1.0)
+        assert resumed_ids == [parent_id]
+        assert len(owned_tasks) == 0
+
+
+@pytest.mark.asyncio
+async def test_c29_late_attempt1_custody_after_seq0_timeout_ignored_once_attempt2_admitted(
+    tmp_path: Path,
+) -> None:
+    """C29: When attempt 1 times out at sequence=0 and attempt 2 is admitted before attempt 1's delayed
+    custody.confirmed(token=1, seq=1) or custody.moved(token=1, seq=2) arrives, _min_custody_token
+    discards attempt 1's stale frames and allows attempt 2's custody.confirmed(token=2, seq=3) to succeed."""
+
+    from custom_agents.protocol1_delegation import decode_custody_confirmed, decode_custody_moved
+
+    clock = _FakeClock()
+    ids = _build_identities(tmp_path, clock)
+    trust = ids["trust"]
+    gw_id = ids["gw"]
+    ts_id = ids["ts"]
+    worker_id = ids["worker"]
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c29_min_token.db")))
+    manager = TaskManager(storage_settings=storage)
+    manager.set_owner_identity("worker_1", "Researcher-1", TEAM, "Researcher")
+
+    handbacks: list[tuple[str, str, str]] = []
+    confirmed: list[str] = []
+    dropped: list[tuple[str, str]] = []
+
+    async def _on_handback(tid: str, rt: str, rid: str) -> None:
+        handbacks.append((tid, rt, rid))
+
+    coordinator = Protocol1CustodyCoordinator(
+        agent_id="worker_1",
+        task_manager=manager,
+        on_timeout_handback=_on_handback,
+        on_confirmed=lambda tid: confirmed.append(tid),
+        on_dropped=lambda tid, reason: dropped.append((tid, reason)),
+        ack_wait_seconds=0.05,
+        clock=clock,
+    )
+
+    root_tok = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref="p-alice11111111111111111",
+        root_task_id="root_c29",
+        request_id="req_c29",
+        issued=clock.now,
+    )
+
+    def _admit_attempt(tid: str) -> None:
+        from custom_messages.enums import RequesterType
+
+        manager.add_task(
+            Task(task_id=tid, parent_task_id="root_c29", task_type=MessageMetaType.REQUEST, problem_statement="Work"),
+            MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_Researcher", response_routing_key="lead_1"),
+            MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, to_named_agent_type="Researcher"),
+            owner_person_id=None,
+            protocol1_custody=True,
+            awaiting_custody=True,
+            awaiting_custody_since=clock.now.isoformat(),
+            protocol1_root_task_id="root_c29",
+            protocol1_origin="delegation",
+        )
+
+    # Attempt 1 admitted and times out at sequence=0 before any custody frame arrives.
+    _admit_attempt("sub_c29")
+    assert await coordinator.register_awaiting_task(
+        "sub_c29",
+        reply_target="agent",
+        reply_id="lead_1",
+        root_task_id="root_c29",
+        parent_task_id="root_c29",
+        admitted_at=clock.now,
+        fresh_admission=True,
+    ) == "awaiting"
+    await asyncio.sleep(0.12)
+    assert handbacks == [("sub_c29", "agent", "lead_1")]
+    assert manager.get_task_info("sub_c29") is None
+
+    # Requester redispatches attempt 2 to the SAME worker before attempt 1's delayed frames arrive.
+    clock.advance(seconds=1)
+    _admit_attempt("sub_c29")
+    assert await coordinator.register_awaiting_task(
+        "sub_c29",
+        reply_target="agent",
+        reply_id="lead_1",
+        root_task_id="root_c29",
+        parent_task_id="root_c29",
+        admitted_at=clock.now,
+        fresh_admission=True,
+        arm_timer=False,
+    ) == "awaiting"
+
+    # Attempt 1's delayed custody.confirmed (token=1, seq=1) must be discarded as stale.
+    late_conf_signed = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.confirmed",
+        team=TEAM,
+        body={
+            "task_id": "sub_c29",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        authority=root_tok,
+        issued_at=clock.now,
+    )
+    late_conf_v = _make_delivery(
+        trust,
+        late_conf_signed,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+        receiver_scope=f"agent:{TEAM}:worker_1",
+        now=clock.now,
+    ).verified
+    assert await coordinator.handle_custody_confirmed(
+        decode_custody_confirmed(late_conf_v, connection_class="connected"),
+        late_conf_v,
+        host_connection_class="connected",
+        person_resolver=lambda _ref: "usr_alice",
+    ) == "stale"
+    assert manager.get_task_info("sub_c29").awaiting_custody is True
+    assert confirmed == []
+
+    # Attempt 1's delayed custody.moved (token=1, seq=2) must also be discarded and must NOT drop attempt 2.
+    late_moved_signed = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.moved",
+        team=TEAM,
+        body={"task_id": "sub_c29", "custody_token": 1, "sequence": 2, "reason": "claimed_elsewhere"},
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        issued_at=clock.now,
+    )
+    late_moved_v = _make_delivery(
+        trust,
+        late_moved_signed,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+        receiver_scope=f"agent:{TEAM}:worker_1",
+        now=clock.now,
+    ).verified
+    assert await coordinator.handle_custody_moved(decode_custody_moved(late_moved_v)) == "stale"
+    assert manager.get_task_info("sub_c29") is not None
+    assert manager.get_task_info("sub_c29").awaiting_custody is True
+
+    # Attempt 2's genuine custody.confirmed (token=2, seq=3) confirms cleanly with token=2.
+    conf2_signed = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.confirmed",
+        team=TEAM,
+        body={
+            "task_id": "sub_c29",
+            "custody_token": 2,
+            "sequence": 3,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        authority=root_tok,
+        issued_at=clock.now,
+    )
+    conf2_v = _make_delivery(
+        trust,
+        conf2_signed,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+        receiver_scope=f"agent:{TEAM}:worker_1",
+        now=clock.now,
+    ).verified
+    assert await coordinator.handle_custody_confirmed(
+        decode_custody_confirmed(conf2_v, connection_class="connected"),
+        conf2_v,
+        host_connection_class="connected",
+        person_resolver=lambda _ref: "usr_alice",
+    ) == "confirmed"
+    info2 = manager.get_task_info("sub_c29")
+    assert info2 is not None and info2.awaiting_custody is False and info2.custody_token == 2
+    assert confirmed == ["sub_c29"]
+    await coordinator.close()

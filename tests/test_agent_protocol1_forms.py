@@ -1309,46 +1309,29 @@ async def test_credential_form_result_retry_after_transient_error_and_cross_lead
         assert len(event_entries) == 1
 
 
-def test_is_legacy_delegate_credential_refusal_tightened() -> None:
-    """F19 / SEC-7: delegate refusal predicate requires None broker_session_id, empty metadata, and non-gateway sender."""
+def test_legacy_delegate_credential_refusal_path_removed_in_step7a() -> None:
+    """Step 7a (A5): is_legacy_delegate_credential_refusal is deleted and all credential/signup wrappers are refused on legacy NATS."""
 
-    from custom_messages.contracts.credentials_v1 import (
-        DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
-        is_legacy_delegate_credential_refusal,
-    )
+    import custom_messages.contracts.credentials_v1 as creds_mod
+    from custom_agents.strands_agent import _is_legacy_moved_gateway_delivery
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.enums import RequesterType
 
-    valid_content = SecureCredentialCollectionResult(
+    assert not hasattr(creds_mod, "is_legacy_delegate_credential_refusal")
+    content = SecureCredentialCollectionResult(
         credential_request_id="cred_ref_1",
         status="credential_unavailable",
         credential_key="svc.key",
         service_name="Svc",
         parent_task_id="sub_1",
-        message=DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
-        error=DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
+        message=creds_mod.DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
+        error=creds_mod.DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
         continue_task=True,
     )
-    valid_meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER)
-    valid_header = MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1")
-    assert is_legacy_delegate_credential_refusal(valid_content, valid_meta, valid_header) is True
-
-    # Normalized gateway sender variants rejected.
-    for gw_sender in ("gateway", "Gateway", "  GATEWAY  ", ""):
-        hdr = MessageHeader(from_agent_id=gw_sender, to_routing_path="worker_1")
-        assert is_legacy_delegate_credential_refusal(valid_content, valid_meta, hdr) is False
-
-    # Non-None broker_session_id rejected.
-    with_bsid = valid_content.model_copy(update={"broker_session_id": "broker_sess_123456"})
-    assert is_legacy_delegate_credential_refusal(with_bsid, valid_meta, valid_header) is False
-
-    # Non-empty metadata rejected.
-    with_meta = valid_content.model_copy(update={"metadata": {"flow": "credential_collection"}})
-    assert is_legacy_delegate_credential_refusal(with_meta, valid_meta, valid_header) is False
-
-    # Unexpected message rejected.
-    with_msg = valid_content.model_copy(update={"message": "Forged gateway message"})
-    assert is_legacy_delegate_credential_refusal(with_msg, valid_meta, valid_header) is False
+    meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER)
+    header = MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1")
+    assert _is_legacy_moved_gateway_delivery(content, meta, header, is_team_lead=False) is True
+    assert _is_legacy_moved_gateway_delivery(content, meta, header, is_team_lead=True) is True
 
 
 @pytest.mark.asyncio

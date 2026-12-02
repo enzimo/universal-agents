@@ -1438,6 +1438,60 @@ class AgentProcessHost:
     def _catalog_types(self) -> Iterable[str]:
         return self.catalog_types() if self.catalog_types is not None else self.profile.agent_types
 
+    async def ensure_pool_type_granted(self, agent_type: str) -> bool:
+        """Ensure ``agent_type`` is in this host's certificate and pool consumers via ``rejoin`` (C10).
+
+        Safe to call from any event loop (runs on the host loop when called from an agent loop).
+        Returns True when ``agent_type`` is already granted or was granted by ``rejoin``, False otherwise.
+        """
+
+        cleaned = str(agent_type or "").strip()
+        if not cleaned or not AGENT_TYPE_PATTERN.fullmatch(cleaned):
+            return False
+        host_loop = self.loop
+        if host_loop is None or host_loop.is_closed():
+            return False
+
+        async def _ensure_on_host_loop() -> bool:
+            msg_host = self.host
+            if msg_host is None or getattr(msg_host, "identity", None) is None:
+                return False
+            certified = frozenset(getattr(msg_host.identity.certificate, "agent_types", ()) or ())
+            if cleaned in certified:
+                return True
+            try:
+                catalog = frozenset(await asyncio.to_thread(self._catalog_types))
+            except Exception:
+                self.logger.exception(
+                    "The team's agent catalog could not be read while checking pool type. "
+                    "event=agent_host_catalog_unreadable runtime=%s agent_type=%s",
+                    self.profile.runtime,
+                    cleaned,
+                )
+                return False
+            if cleaned not in catalog:
+                return False
+            try:
+                rejoined = await msg_host.rejoin([cleaned])
+            except Exception as error:  # noqa: BLE001
+                self.logger.warning(
+                    "Host rejoin for catalog pool type did not succeed yet. "
+                    "event=agent_host_pool_rejoin_failed runtime=%s agent_type=%s error=%s",
+                    self.profile.runtime,
+                    cleaned,
+                    error,
+                )
+                return False
+            return cleaned in rejoined.granted
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is host_loop:
+            return await _ensure_on_host_loop()
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_ensure_on_host_loop(), host_loop))
+
     def _refused(self, hosted: _HostedAgent, code: str, message: str, *, retry_in: Optional[float]) -> None:
         """Note why the agent has no session: logged once per change, listed in the host record (module docstring)."""
 
@@ -2450,7 +2504,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
             from custom_agents.protocol1_work import (
                 build_agent_protocol1_work_bridge,
                 default_reply_edge_for_team,
-                dispatch_gateway_protocol1_outbound,
+                dispatch_protocol1_outbound,
             )
             from custom_agents.tool_setup_run_runtime import register_outbox_expiry_hook
 
@@ -2474,7 +2528,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
             )
             if callable(set_dispatcher):
                 set_dispatcher(
-                    lambda env, route: dispatch_gateway_protocol1_outbound(
+                    lambda env, route: dispatch_protocol1_outbound(
                         agent, envelope=env, routing_key=route
                     )
                 )
