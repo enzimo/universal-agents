@@ -24,7 +24,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from strands import tool
-from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
 from access_control.decisions import HandDownRefused
@@ -48,8 +47,12 @@ from custom_messages.contracts.task_v1 import (
     ACCESS_REQUEST_INTERRUPT_KIND,
 )
 from custom_tools.provider_contract import ToolProvider
-from custom_tools.providers.access import ACCESS_REQUEST_INTERRUPT_NAME
-from custom_tools.runtime_context import active_task_context, get_agent_ref
+from custom_tools.runtime_context import (
+    active_task_context,
+    durable_wait_reservation,
+    get_agent_ref,
+    request_durable_wait,
+)
 from storage.access_workflow_repository import WorkflowConflict
 
 logger = logging.getLogger(__name__)
@@ -322,13 +325,24 @@ class _Batch:
 
         return f"{self.tool_use_id}:{change_id}"
 
-    def made(self, change_id: str) -> Any:
-        return self.requests.service.store.request_for_tool_use(
+    def made(self, proposal: ChangeProposalV1) -> Any:
+        """Return an existing non-withdrawn request in this task for this change and plan digest."""
+
+        existing = self.requests.service.store.change_requests_for_task(
             team_id=self.requests.service.team_id,
             agent_id=self.acting.agent.agent_id,
+            agent_type=self.acting.agent.agent_type,
             task_id=self.acting.task_id,
-            tool_use_id=self.call_id(change_id),
+            change_id=proposal.change_id,
         )
+        matching = [
+            request
+            for request in existing
+            if request.change is not None
+            and request.change.plan_digest == proposal.plan_digest
+            and request.status is not AccessRequestStatus.WITHDRAWN
+        ]
+        return matching[-1] if matching else None
 
 
 def _open_batch(workflow_id: str, change_ids: list[str], reason: str, tool_context: ToolContext) -> _Batch:
@@ -356,7 +370,7 @@ def _open_batch(workflow_id: str, change_ids: list[str], reason: str, tool_conte
 def _submit_changes(batch: _Batch, reason: str) -> list[dict[str, Any]]:
     """One change request per change (reused when this call already made it)."""
 
-    made = {proposal.change_id: batch.made(proposal.change_id) for proposal in batch.proposals}
+    made = {proposal.change_id: batch.made(proposal) for proposal in batch.proposals}
     for proposal in batch.proposals:
         if made[proposal.change_id] is None:
             _check_batch_steps(batch.service, batch.record, proposal)
@@ -383,8 +397,8 @@ def _submit_changes(batch: _Batch, reason: str) -> list[dict[str, Any]]:
     return entries
 
 
-def _pause_until_decided(batch: _Batch, entries: list[dict[str, Any]], tool_context: ToolContext) -> None:
-    """Pause once for every request that waits; the task resumes when all are decided."""
+def _pause_until_decided(batch: _Batch, entries: list[dict[str, Any]], tool_context: ToolContext) -> list[str]:
+    """Request one durable wait for every waiting request; the task resumes when all are decided."""
 
     store = batch.requests.service.store
     current = {entry["request_id"]: store.get_request(entry["request_id"]) for entry in entries if entry["request_id"]}
@@ -394,14 +408,16 @@ def _pause_until_decided(batch: _Batch, entries: list[dict[str, Any]], tool_cont
         if request is not None and request.status is AccessRequestStatus.WAITING
     ]
     if not waiting:
-        return
+        return []
     logger.info(
         "A workflow's changes wait for a person together. event=workflow_batch_waiting workflow_id=%s request_ids=%s",
         batch.record.workflow_id,
         ",".join(waiting),
     )
-    tool_context.interrupt(
-        ACCESS_REQUEST_INTERRUPT_NAME,
+    tool_use_id = str(tool_context.tool_use.get("toolUseId") or "")
+    request_durable_wait(
+        kind=ACCESS_REQUEST_INTERRUPT_KIND,
+        wait_id=waiting[0],
         reason={
             "kind": ACCESS_REQUEST_INTERRUPT_KIND,
             ACCESS_REQUEST_ID_KEY: waiting[0],
@@ -409,21 +425,37 @@ def _pause_until_decided(batch: _Batch, entries: list[dict[str, Any]], tool_cont
             "summary": f"Waiting for a person to decide {len(waiting)} change(s) of the workflow "
             f"\"{batch.record.title}\".",
         },
+        tool_name="request_access_workflow_approvals",
+        tool_use_id=tool_use_id,
     )
+    return waiting
 
 
 def _submit_batch(workflow_id: str, change_ids: list[str], reason: str, tool_context: ToolContext) -> dict[str, Any]:
     """The blocking part (plan checks, store, Cedar), run in a worker thread."""
 
     batch = _open_batch(workflow_id, change_ids, reason, tool_context)
-    entries = _submit_changes(batch, reason)
-    _pause_until_decided(batch, entries, tool_context)
+    with durable_wait_reservation():
+        entries = _submit_changes(batch, reason)
+        waiting = _pause_until_decided(batch, entries, tool_context)
     record = batch.service.repository.get(workflow_id) or batch.record
     store = batch.requests.service.store
+    results = [_batch_result(batch.service, record, store, entry) for entry in entries]
+    if waiting:
+        return {
+            "status": "waiting",
+            "workflow_id": workflow_id,
+            "review_url": _review_url(workflow_id),
+            "request_ids": waiting,
+            "results": results,
+            "message": (
+                f"Waiting for a person to decide {len(waiting)} change(s). The task will resume once all are decided."
+            ),
+        }
     return {
         "workflow_id": workflow_id,
         "review_url": _review_url(workflow_id),
-        "results": [_batch_result(batch.service, record, store, entry) for entry in entries],
+        "results": results,
         "next_step": (
             "Apply each approved change with apply_change(change_id, reason), check each result, and report the "
             "step's progress. Never apply or ask again for a denied change."
@@ -450,8 +482,6 @@ async def request_access_workflow_approvals(
 
     try:
         outcome = await asyncio.to_thread(_submit_batch, workflow_id, change_ids, reason, tool_context)
-    except InterruptException:
-        raise
     except AuthorizationOff:
         return _json(
             {

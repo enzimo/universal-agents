@@ -17,7 +17,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
-from strands.interrupt import InterruptException
 
 from access_control.changes import ChangeApproval
 from assistant_gateway.config import GatewayInstanceConfig
@@ -198,8 +197,8 @@ def test_a_person_approves_the_exact_specialist_and_its_removal(tmp_path: Path) 
     plan = _stage(service)
     call = ToolCall()
 
-    with pytest.raises(InterruptException):
-        run_apply_change(agent, plan["change_id"], call, confirmed=True)
+    waiting = run_apply_change(agent, plan["change_id"], call, confirmed=True)
+    assert waiting["status"] == "waiting", waiting
     nothing_written = not Path(plan["final_bundle_path"]).exists()
     request = stored_request(agent, call)
     decide(agent, call)
@@ -221,8 +220,8 @@ def test_a_person_approves_the_exact_specialist_and_its_removal(tmp_path: Path) 
     # Removing it is its own change, approved separately.
     rollback = service.stage_rollback(plan["change_id"], reason="Remove the test specialist.")
     removal = ToolCall("tooluse_rollback")
-    with pytest.raises(InterruptException):
-        run_apply_change(agent, rollback["change_id"], removal)
+    removal_waiting = run_apply_change(agent, rollback["change_id"], removal)
+    assert removal_waiting["status"] == "waiting", removal_waiting
     removal_request = stored_request(agent, removal)
     decide(agent, removal)
     removed = run_apply_change(agent, rollback["change_id"], removal)
@@ -311,8 +310,8 @@ def test_communications_worker_loads_search_and_file_tools(
     plan = stage_communications(GeneratedAgentProvisioningService(lead))
     if authorization_enabled:
         call = ToolCall()
-        with pytest.raises(InterruptException):
-            run_apply_change(lead, plan["change_id"], call)
+        waiting = run_apply_change(lead, plan["change_id"], call)
+        assert waiting["status"] == "waiting", waiting
         decide(lead, call)
         applied = run_apply_change(lead, plan["change_id"], call)
     else:

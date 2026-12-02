@@ -21,7 +21,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from strands.interrupt import InterruptException
 
 # Runtime composition installs the cycle-free catalog lookup the services use.
 from custom_agents import agent_catalog as _agent_catalog  # noqa: F401
@@ -168,8 +167,8 @@ def _notices(agent: SimpleNamespace, person_id: str, roles: tuple[str, ...]) -> 
 
 def _waits_for_inbox(agent: SimpleNamespace, change_id: str) -> ToolCall:
     call = ToolCall()
-    with pytest.raises(InterruptException):
-        run_apply_change(agent, change_id, call)
+    waiting = run_apply_change(agent, change_id, call)
+    assert waiting["status"] == "waiting", waiting
     return call
 
 

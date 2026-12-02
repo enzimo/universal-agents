@@ -1900,12 +1900,19 @@ class AccessRepository:
         return [request for request in requests if request.requester_agent_id == agent_id]
 
     def change_requests_for_task(
-        self, *, team_id: str, agent_id: str, task_id: str, change_id: str
+        self,
+        *,
+        team_id: str,
+        agent_id: str,
+        task_id: str,
+        change_id: str,
+        agent_type: str | None = None,
     ) -> list[AccessRequestV1]:
-        """This agent's requests in one task to apply one staged change, oldest first.
+        """This agent's (or same agent type's after restart) requests in one task for one staged change, oldest first.
 
         ``apply_change`` uses them when a request for the change was made by
-        another call, such as a workflow's batch of approvals.
+        another call (a workflow's batch of approvals, or an earlier turn before
+        the task paused and resumed on a new process).
         """
 
         p = self.dialect.bind
@@ -1919,7 +1926,10 @@ class AccessRepository:
         return [
             request
             for request in requests
-            if request.requester_agent_id == agent_id
+            if (
+                request.requester_agent_id == agent_id
+                or (agent_type is not None and request.requester_agent_type == agent_type)
+            )
             and request.change is not None
             and request.change.change_id == change_id
         ]

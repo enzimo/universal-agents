@@ -19,17 +19,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from strands.interrupt import InterruptException
 
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
-from tests.task_work_support import bind_turn
-from custom_agents import access_request_runtime, access_runtime, task_steering_runtime
+from custom_agents import access_request_runtime, access_runtime, durable_wait_runtime
 from custom_agents.access_workflow_runtime import WorkflowCompletionRefused, defer_workflow_completion
 from custom_agents.access_workflows import workflow_service_for
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
-    clear_answered_blocker,
     get_human_interaction_blocker,
 )
 from custom_messages.contracts.access_v2 import (
@@ -106,18 +103,19 @@ def apply(agent, change_id: str, tool_use_id: str) -> dict:
     return run_tool(agent, apply_change, change_id, "Apply the approved change", ToolCall(tool_use_id, "apply_change"))
 
 
-def start_batch(agent, changes) -> tuple[str, list[str], ToolCall, InterruptException]:
+def start_batch(agent, changes):
     specialists, restarts = changes
     workflow_id = running_workflow(agent)
     ids = [specialists.stage("crawler"), restarts.stage("team")]
     call = ToolCall()
-    with pytest.raises(InterruptException) as raised:
-        batch(agent, workflow_id, ids, call)
-    return workflow_id, ids, call, raised.value
+    waiting = batch(agent, workflow_id, ids, call)
+    assert waiting["status"] == "waiting", waiting
+    assert len(call.waits) == 1
+    return workflow_id, ids, call, call.waits[0]
 
 
 def test_a_batch_asks_once_per_change_links_each_to_its_step_and_pauses_once(lead, changes) -> None:
-    workflow_id, ids, call, _raised = start_batch(lead, changes)
+    workflow_id, ids, call, _wait = start_batch(lead, changes)
 
     [reason] = call.reasons  # one pause
     requests = store(lead).list_requests(TEAM)
@@ -131,18 +129,17 @@ def test_a_batch_asks_once_per_change_links_each_to_its_step_and_pauses_once(lea
     assert record.step("specialist").request_ids == (by_change[ids[0]].request_id,)
     assert record.step("restart").request_ids == (by_change[ids[1]].request_id,)
 
-    # The resumed call finds its own requests instead of asking again.
+    # On a fresh turn, calling the batch tool again finds its own requests instead of asking again.
     for item in requests:
         people_side(lead).decide(item.request_id, OWNER, AccessReviewChoice.APPROVE)
-    call.response = {"kind": "access_request_decision"}
-    result = batch(lead, workflow_id, ids, call)
+    result = batch(lead, workflow_id, ids, ToolCall("tooluse-batch-resumed"))
     assert [entry["status"] for entry in result["results"]] == ["granted", "granted"]
     assert len(store(lead).list_requests(TEAM)) == 2
 
 
 def test_apply_change_applies_each_approved_change_found_by_its_change_id_once(lead, changes) -> None:
     specialists, restarts = changes
-    workflow_id, ids, call, _raised = start_batch(lead, changes)
+    workflow_id, ids, call, _wait = start_batch(lead, changes)
     by_change = {item.change.change_id: item for item in store(lead).list_requests(TEAM)}
     for item in by_change.values():
         people_side(lead).decide(item.request_id, OWNER, AccessReviewChoice.APPROVE)
@@ -166,13 +163,12 @@ def test_apply_change_applies_each_approved_change_found_by_its_change_id_once(l
 
 def test_a_denied_change_is_reported_closes_its_step_and_is_not_asked_for_again(lead, changes) -> None:
     specialists, _restarts = changes
-    workflow_id, ids, call, _raised = start_batch(lead, changes)
+    workflow_id, ids, call, _wait = start_batch(lead, changes)
     by_change = {item.change.change_id: item for item in store(lead).list_requests(TEAM)}
     people_side(lead).decide(by_change[ids[0]].request_id, OWNER, AccessReviewChoice.DENY)
     people_side(lead).decide(by_change[ids[1]].request_id, OWNER, AccessReviewChoice.APPROVE)
-    call.response = {"kind": "access_request_decision"}
 
-    result = batch(lead, workflow_id, ids, call)
+    result = batch(lead, workflow_id, ids, ToolCall("tooluse-batch-resumed"))
 
     statuses = {entry["change_id"]: entry["status"] for entry in result["results"]}
     assert statuses == {ids[0]: "denied", ids[1]: "granted"}
@@ -200,72 +196,79 @@ def test_a_batch_is_refused_before_asking_when_a_change_has_no_running_step(lead
 
 @pytest.mark.asyncio
 async def test_the_task_resumes_only_after_every_request_of_the_batch_is_decided(lead, changes) -> None:
-    _workflow_id, _ids, call, raised = start_batch(lead, changes)
+    _workflow_id, _ids, call, wait_req = start_batch(lead, changes)
     manager = lead.task_manager
     info = manager.get_task_info("task-lead")
-    bind_turn(info.task.task_id)
-    await task_steering_runtime.send_interrupt_request_for_result(
-        lead, result=SimpleNamespace(interrupts=[raised.interrupt]), task=info.task, msg_header=info.header,
-        msg_meta=info.meta, invoke_kwargs={}, callback_handler=lambda **_: None, full_prompt="",
+    await durable_wait_runtime.pause_for_durable_wait(
+        lead, wait_request=wait_req, task=info.task, msg_meta=info.meta
     )
     blocker = get_human_interaction_blocker(manager, "task-lead")
     first, second = call.reasons[0]["access_request_ids"]
     assert blocker["kind"] == ACCESS_REQUEST_BLOCKER and blocker["access_request_ids"] == [first, second]
-
-    steered = AsyncMock()
-    original = task_steering_runtime.handle_task_steering_message
-    task_steering_runtime.handle_task_steering_message = steered
-    try:
-        for request_id in (first, second):
-            people_side(lead).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
-            await access_request_runtime.handle_access_request_resolved(
-                lead, message=AccessRequestResolvedV1(message_id=f"m-{request_id}", team_id=TEAM, request_id=request_id),
-                msg_header=MessageHeader(), msg_meta=MessageMeta(),
-            )
-            if request_id == first:
-                steered.assert_not_awaited()
-    finally:
-        task_steering_runtime.handle_task_steering_message = original
-    steered.assert_awaited_once()
-    steering = steered.await_args.kwargs["steering"]
-    assert steering.idempotency_key == f"access_resume:{raised.interrupt.id}"
-    answered = [(item["interrupt_id"], item["response"]) for item in steering.interrupt_responses]
-    assert clear_answered_blocker(manager, "task-lead", answered)
-    assert get_human_interaction_blocker(manager, "task-lead") is None
-
-
-@pytest.mark.asyncio
-async def test_after_a_restart_the_task_resumes_from_a_directive_once_the_batch_is_decided(lead, changes) -> None:
-    _workflow_id, _ids, call, raised = start_batch(lead, changes)
-    manager = lead.task_manager
-    info = manager.get_task_info("task-lead")
-    bind_turn(info.task.task_id)
-    await task_steering_runtime.send_interrupt_request_for_result(
-        lead, result=SimpleNamespace(interrupts=[raised.interrupt]), task=info.task, msg_header=info.header,
-        msg_meta=info.meta, invoke_kwargs={}, callback_handler=lambda **_: None, full_prompt="",
-    )
-    lead._interrupted_turn_sessions.clear()  # the paused turn is gone after a restart
-    first, second = call.reasons[0]["access_request_ids"]
+    assert manager.get_task_info("task-lead").state == ProgressState.WAITING
 
     people_side(lead).decide(first, OWNER, AccessReviewChoice.APPROVE)
     await access_request_runtime.handle_access_request_resolved(
-        lead, message=AccessRequestResolvedV1(message_id="m1", team_id=TEAM, request_id=first),
-        msg_header=MessageHeader(), msg_meta=MessageMeta(),
+        lead,
+        message=AccessRequestResolvedV1(message_id=f"m-{first}", team_id=TEAM, request_id=first),
+        msg_header=MessageHeader(),
+        msg_meta=MessageMeta(),
     )
     assert get_human_interaction_blocker(manager, "task-lead") is not None
     assert manager.get_task_info("task-lead").state == ProgressState.WAITING
 
-    people_side(lead).decide(second, OWNER, AccessReviewChoice.DENY)
+    people_side(lead).decide(second, OWNER, AccessReviewChoice.APPROVE)
     await access_request_runtime.handle_access_request_resolved(
-        lead, message=AccessRequestResolvedV1(message_id="m2", team_id=TEAM, request_id=second),
-        msg_header=MessageHeader(), msg_meta=MessageMeta(),
+        lead,
+        message=AccessRequestResolvedV1(message_id=f"m-{second}", team_id=TEAM, request_id=second),
+        msg_header=MessageHeader(),
+        msg_meta=MessageMeta(),
+    )
+    assert get_human_interaction_blocker(manager, "task-lead") is None
+    assert manager.get_task_info("task-lead").state == ProgressState.ACCEPTED
+    directive = manager.read_runtime_resume_directive("task-lead")
+    assert directive is not None and "apply_change" in directive and first in directive and second in directive
+    await asyncio.wait_for(lead._pending_work_task, 2)
+    lead._continue_pending_work.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_after_a_restart_the_task_resumes_from_a_directive_once_the_batch_is_decided(lead, changes) -> None:
+    _workflow_id, _ids, call, wait_req = start_batch(lead, changes)
+    manager = lead.task_manager
+    info = manager.get_task_info("task-lead")
+    await durable_wait_runtime.pause_for_durable_wait(
+        lead, wait_request=wait_req, task=info.task, msg_meta=info.meta
+    )
+    restarted = SimpleNamespace(**vars(lead))
+    restarted.id = "agent-TeamArchitect-after-restart"
+    restarted._pending_work_task = None
+    restarted._continue_pending_work = AsyncMock()
+    first, second = call.reasons[0]["access_request_ids"]
+
+    people_side(restarted).decide(first, OWNER, AccessReviewChoice.APPROVE)
+    await access_request_runtime.handle_access_request_resolved(
+        restarted,
+        message=AccessRequestResolvedV1(message_id="m1", team_id=TEAM, request_id=first),
+        msg_header=MessageHeader(),
+        msg_meta=MessageMeta(),
+    )
+    assert get_human_interaction_blocker(manager, "task-lead") is not None
+    assert manager.get_task_info("task-lead").state == ProgressState.WAITING
+
+    people_side(restarted).decide(second, OWNER, AccessReviewChoice.DENY)
+    await access_request_runtime.handle_access_request_resolved(
+        restarted,
+        message=AccessRequestResolvedV1(message_id="m2", team_id=TEAM, request_id=second),
+        msg_header=MessageHeader(),
+        msg_meta=MessageMeta(),
     )
     assert get_human_interaction_blocker(manager, "task-lead") is None
     assert manager.get_task_info("task-lead").state == ProgressState.ACCEPTED
     directive = manager.task_state.runtime_resume_directives["task-lead"]
     assert "apply_change" in json.dumps(directive) and first in json.dumps(directive)
-    await asyncio.wait_for(lead._pending_work_task, 2)  # the retained drain runs the task
-    lead._continue_pending_work.assert_awaited()
+    await asyncio.wait_for(restarted._pending_work_task, 2)  # the retained drain runs the task
+    restarted._continue_pending_work.assert_awaited()
 
 
 def test_a_task_cannot_finish_while_its_workflow_has_unfinished_steps(lead, changes) -> None:

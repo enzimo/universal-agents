@@ -34,8 +34,6 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from strands.interrupt import InterruptException
-
 from assistant_gateway.config import GatewayInstanceConfig
 
 # Load the trusted catalog composition root as the agent runtime does before
@@ -136,11 +134,9 @@ def _administrator_notices(agent: Any) -> list[Any]:
 
 def _install_with_person_approval(agent: Any, plan: dict[str, Any], checks: dict[str, bool]) -> dict[str, Any]:
     call = ToolCall("tooluse_install")
-    try:
-        run_apply_change(agent, plan["change_id"], call, reason="Install the reviewed skill for the team")
-        raise AssertionError("apply_change did not pause for the owner's approval")
-    except InterruptException:
-        pass
+    waiting = run_apply_change(agent, plan["change_id"], call, reason="Install the reviewed skill for the team")
+    if waiting.get("status") != "waiting":
+        raise AssertionError(f"apply_change did not pause for the owner's approval: {waiting}")
     request = stored_request(agent, call)
     checks["install_waits_for_the_owner"] = (
         request.status is AccessRequestStatus.WAITING

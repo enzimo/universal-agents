@@ -40,7 +40,6 @@ from typing import Any
 
 from pydantic import ValidationError
 from strands import tool
-from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
 from access_catalog.catalog import CatalogError, ToolCatalog, load_catalog
@@ -94,8 +93,12 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND
 from custom_tools.provider_contract import ToolProvider
-from custom_tools.providers.access import ACCESS_REQUEST_INTERRUPT_NAME
-from custom_tools.runtime_context import active_task_context, get_agent_ref
+from custom_tools.runtime_context import (
+    active_task_context,
+    durable_wait_reservation,
+    get_agent_ref,
+    request_durable_wait,
+)
 from id_generation import new_id
 from storage.access_repository import AccessRepository, AccessStoreConflict
 
@@ -239,7 +242,12 @@ def _result(
         message = f"Approved but not applied: {request.apply_error or 'the gateway could not apply it'}."
     else:
         message = "Still waiting for an administrator to decide. Do not propose it again."
-    return {"status": request.status.value, "request_id": request.request_id, "message": message}
+    return {
+        "status": request.status.value,
+        "request_id": request.request_id,
+        "proposal_id": request.change.change_id if request.change else None,
+        "message": message,
+    }
 
 
 def _mcp_store(agent: Any) -> Any:
@@ -851,26 +859,32 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
 
 
 def submit_and_wait(agent: Any, build: Callable[[], AccessProposalV1], tool_context: ToolContext) -> dict[str, Any]:
-    """Submit the proposal ``build`` returns (once per tool call) and pause until an administrator decides.
+    """Submit the proposal ``build`` returns (once per tool call) and pause durably until an administrator decides.
 
-    A resumed call finds its request by its tool-use id and does not build
-    the proposal again (``build`` may record things, such as a new MCP
-    connection).
+    A call with a reused tool-use id finds its request by its tool-use id and
+    does not build the proposal again (``build`` may record things, such as a
+    new MCP connection).
     """
 
     from custom_agents.access_runtime import runtime_requests
 
-    request = _existing_request(agent, tool_context) or _submit(agent, build(), tool_context)
-    if request.status is AccessRequestStatus.WAITING:
-        tool_context.interrupt(
-            ACCESS_REQUEST_INTERRUPT_NAME,
-            reason={
-                "kind": ACCESS_REQUEST_INTERRUPT_KIND,
-                "access_request_id": request.request_id,
-                "summary": f"Waiting for an administrator to review the proposal: {request.change.title if request.change else ''}.",
-            },
-        )
-        request = runtime_requests(agent).service.store.get_request(request.request_id) or request
+    tool_use_id = str(tool_context.tool_use.get("toolUseId") or "")
+    tool_name = str(tool_context.tool_use.get("name") or "propose_access_change")
+    with durable_wait_reservation():
+        request = _existing_request(agent, tool_context) or _submit(agent, build(), tool_context)
+        if request.status is AccessRequestStatus.WAITING:
+            request_durable_wait(
+                kind=ACCESS_REQUEST_INTERRUPT_KIND,
+                wait_id=request.request_id,
+                reason={
+                    "kind": ACCESS_REQUEST_INTERRUPT_KIND,
+                    "access_request_id": request.request_id,
+                    "summary": f"Waiting for an administrator to review the proposal: "
+                    f"{request.change.title if request.change else ''}.",
+                },
+                tool_name=tool_name,
+                tool_use_id=tool_use_id,
+            )
     service = runtime_requests(agent).service
     return _result(request, service.store, service.catalog)
 
@@ -1001,8 +1015,6 @@ async def propose_access_change(
             tool_removals,
         )
         outcome = await asyncio.to_thread(_propose, proposal, tool_context, confirmed)
-    except InterruptException:
-        raise
     except ValidationError as exc:
         return _json({"status": "refused", "reason": f"The proposal is not valid: {exc.errors(include_url=False)}"})
     except (AuthorizationOff, *PROPOSAL_REFUSALS) as exc:

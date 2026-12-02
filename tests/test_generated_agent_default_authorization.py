@@ -12,7 +12,6 @@ import json
 from pathlib import Path
 
 import pytest
-from strands.interrupt import InterruptException
 
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_agents import access_runtime
@@ -61,8 +60,8 @@ def test_default_settings_need_a_person_for_the_specialist_and_again_for_its_res
     plan = stage_communications(GeneratedAgentProvisioningService(agent))
     call = ToolCall()
 
-    with pytest.raises(InterruptException):
-        run_apply_change(agent, plan["change_id"], call)
+    waiting = run_apply_change(agent, plan["change_id"], call)
+    assert waiting["status"] == "waiting", waiting
     specialist_request = stored_request(agent, call)
     decide(agent, call)
     applied = run_apply_change(agent, plan["change_id"], call)
@@ -90,8 +89,8 @@ def test_default_settings_need_a_person_for_the_specialist_and_again_for_its_res
     assert not list(_restart_requests(agent).glob("*.json"))
 
     restart_call = ToolCall("tooluse_restart")
-    with pytest.raises(InterruptException):
-        run_apply_change(agent, restart_plan["change_id"], restart_call)
+    restart_waiting = run_apply_change(agent, restart_plan["change_id"], restart_call)
+    assert restart_waiting["status"] == "waiting", restart_waiting
     restart_request = stored_request(agent, restart_call)
     decide(agent, restart_call)
     restarted = run_apply_change(agent, restart_plan["change_id"], restart_call)

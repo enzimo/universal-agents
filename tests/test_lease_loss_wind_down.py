@@ -39,10 +39,8 @@ from custom_messages.contracts.worker_handback_v1 import (
 )
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.contracts.access_v2 import AccessRequestStatus
-from custom_tools.providers import access as access_tools
 from tests.task_work_support import set_agent_ref
 from runtime_settings.schedule_workers import ScheduleWorkersConfig
-from strands.interrupt import InterruptException
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import context_verify_keys
 from storage.worker_handback_repository import WorkerHandbackRepository
@@ -587,10 +585,10 @@ async def test_failing_a_waiting_task_at_the_deadline_withdraws_its_access_reque
     requester = access_tests.make_agent(access_storage, tmp_path)
     set_agent_ref(requester)
     access_runtime.AccessDecisionHook(requester)  # registers the cleanup, as for every agent
-    context = access_tests.Context()
-    with pytest.raises(InterruptException):
-        access_tools.request_access(tool_id="fn:schedules", level="write", reason="Track", tool_context=context)
-    request_id = context.raised[0]["access_request_id"]
+    waiting, _pending = access_tests.request_and_wait(
+        requester, tool_id="fn:schedules", level="write", reason="Track"
+    )
+    request_id = waiting["request_id"]
     manager = requester.task_manager
     manager.update_main_task_state(requester.test_task_id, ProgressState.WAITING, NOW())
     agent = _worker(manager, wait_seconds=0.05, monkeypatch=monkeypatch)

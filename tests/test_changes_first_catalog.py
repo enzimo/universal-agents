@@ -13,16 +13,20 @@ from pathlib import Path
 
 import pytest
 from strands import Agent
-from strands.interrupt import _InterruptState
 
 from custom_agents import access_runtime
 from custom_agents.default_tools import builtin_tool_catalog
-from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
+from custom_agents.sdk.strands.changes_first import (
+    NOT_RUN_WAIT_TEXT,
+    ChangesFirstToolExecutor,
+    DurableWaitStopHook,
+)
 from custom_messages.contracts.access_v2 import AccessLevel, AccessReviewChoice
 from custom_messages.enums import ChangeRecordKind
 from custom_tools.providers.changes import apply_change
 from custom_tools.providers.knowledge_curation import publish_contribution
 from custom_tools.providers.schedules import disable_scheduled_job, pause_scheduled_job
+from custom_tools.runtime_context import pending_durable_wait, task_work
 from tests.task_work_support import set_agent_ref
 from tests.change_approval_support import needs_cedar, owner, use_signed_contexts
 from tests.test_changes_first_executor import CALLS, DenyCall, ScriptedModel, not_run, read_note, step_results
@@ -76,7 +80,7 @@ def test_every_mutation_in_the_knowledge_and_change_tools_is_ordered(tool_id, ki
 
 
 @needs_cedar
-def test_a_real_system_schedule_approval_skips_calls_that_stay_skipped_on_resume(
+def test_a_real_system_schedule_approval_skips_calls_and_applies_on_resumed_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     use_signed_contexts(monkeypatch)
@@ -87,6 +91,7 @@ def test_a_real_system_schedule_approval_skips_calls_that_stay_skipped_on_resume
     set_agent_ref(lead)
     staged = json.loads(pause_scheduled_job("hb_sched_team", _version(lead, "hb_sched_team"), duration_minutes=30))
     assert staged["status"] == "approval_required"
+    catalog = builtin_tool_catalog()
     agent = Agent(
         model=ScriptedModel(
             [
@@ -100,38 +105,87 @@ def test_a_real_system_schedule_approval_skips_calls_that_stay_skipped_on_resume
         ),
         tools=[read_note, apply_change, disable_scheduled_job],
         callback_handler=None,
-        tool_executor=ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
+        hooks=[DurableWaitStopHook()],
+        tool_executor=ChangesFirstToolExecutor(catalog.record_kind, pauses_turn_of=catalog.pauses_turn),
     )
     try:
-        paused = asyncio.run(agent.invoke_async("go"))
+        with task_work(lead.task_manager.current_task_id, can_pause=True):
+            paused = asyncio.run(agent.invoke_async("go"))
+            wait_req = pending_durable_wait()
 
-        assert paused.stop_reason == "interrupt"
+        assert paused.stop_reason == "end_turn"
+        assert wait_req is not None
         assert CALLS == []
         assert _stored(lead, "hb_sched_team").paused_until is None
-        pending = agent._interrupt_state.pending_tool_execution
-        assert pending is not None
-        assert {result["toolUseId"] for result in pending.completed_tool_results} == {"call-0", "call-2"}
-        assert all(not_run(result) for result in pending.completed_tool_results)
-        # Exercise the persisted pause used by a session restore, rather than
-        # keeping only the live SDK objects from the first invocation.
-        agent._interrupt_state = _InterruptState.from_dict(json.loads(json.dumps(agent._interrupt_state.to_dict())))
-        interrupt = paused.interrupts[0]
+        first_results = {result["toolUseId"]: result for result in step_results(agent)}
+        assert first_results["call-0"]["content"][0]["text"] == NOT_RUN_WAIT_TEXT
+        assert first_results["call-2"]["content"][0]["text"] == NOT_RUN_WAIT_TEXT
+        assert json.loads(first_results["call-1"]["content"][0]["text"])["status"] == "waiting"
+
         requests = access_runtime.runtime_requests(lead)
-        decision = requests.decide(interrupt.reason["access_request_id"], owner(lead), AccessReviewChoice.APPROVE)
+        requests.decide(wait_req.reason["access_request_id"], owner(lead), AccessReviewChoice.APPROVE)
 
-        asyncio.run(
-            agent.invoke_async(
-                [{"interruptResponse": {"interruptId": interrupt.id, "response": {"status": decision.status.value}}}]
-            )
+        # Fresh turn after approval applies the approved change without re-running skipped calls.
+        resumed_agent = Agent(
+            model=ScriptedModel(
+                [("apply_change", {"change_id": staged["change_id"], "reason": "Pause for maintenance."})]
+            ),
+            tools=[apply_change],
+            callback_handler=None,
+            hooks=[DurableWaitStopHook()],
+            tool_executor=ChangesFirstToolExecutor(catalog.record_kind, pauses_turn_of=catalog.pauses_turn),
         )
+        with task_work(lead.task_manager.current_task_id, can_pause=True):
+            asyncio.run(resumed_agent.invoke_async("continue"))
+            assert pending_durable_wait() is None
 
-        results = {result["toolUseId"]: result for result in step_results(agent)}
-        assert results["call-1"]["status"] == "success"
-        assert json.loads(results["call-1"]["content"][0]["text"])["status"] == "applied"
+        results = {result["toolUseId"]: result for result in step_results(resumed_agent)}
+        assert results["call-0"]["status"] == "success"
+        assert json.loads(results["call-0"]["content"][0]["text"])["status"] == "applied"
         assert _stored(lead, "hb_sched_team").paused_until is not None
         assert _stored(lead, "sched_personal").enabled is True
-        assert not_run(results["call-0"]) and not_run(results["call-2"])
         assert CALLS == []
     finally:
         set_agent_ref(None)
         access_runtime._runtime_access.cache_clear()
+
+
+def test_every_provider_calling_request_durable_wait_is_marked_pauses_turn_in_catalog() -> None:
+    """C05: every tool provider module calling request_durable_wait must have its waiting operation(s) marked pauses_turn."""
+    import ast
+
+    catalog = builtin_tool_catalog()
+    providers_dir = Path(__file__).resolve().parents[1] / "custom_tools" / "providers"
+    pausing_modules: set[str] = set()
+    for path in sorted(providers_dir.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+                if name in {"request_durable_wait", "submit_and_wait"}:
+                    pausing_modules.add(path.stem)
+                    break
+
+    # Every module that requests a durable wait must have at least one catalog binding marked pauses_turn,
+    # and every binding in the catalog marked pauses_turn must resolve via catalog.pauses_turn(...).
+    assert pausing_modules == {
+        "access",
+        "access_proposals",
+        "access_workflows",
+        "capabilities",
+        "changes",
+        "timed_waits",
+    }
+    expected_pausing_calls = [
+        ("wait", {}),
+        ("long_wait", {}),
+        ("request_access", {}),
+        ("apply_change", {}),
+        ("request_access_workflow_approvals", {}),
+        ("propose_access_change", {}),
+        ("mcp_connections", {"action": "propose"}),
+        ("set_up_tools", {}),
+    ]
+    for fn, args in expected_pausing_calls:
+        assert catalog.pauses_turn(fn, args) is True, (fn, args)

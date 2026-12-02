@@ -45,8 +45,8 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestServer
 from mcp import types
-from strands.interrupt import InterruptException
 from strands.tools.registry import ToolRegistry
+from custom_tools.runtime_context import bound_task_id, get_agent_ref, task_work
 
 from access_catalog.catalog import CatalogSource, load_catalog
 from access_control.caller_tokens import CALLER_MANAGER
@@ -58,7 +58,7 @@ from access_control.identity import ContextVerifier
 from access_control.proposals import ACCESS_PROPOSAL_KIND, ProposalApplier
 from access_control.requests import AccessRequests
 from assistant_gateway.config import GatewayInstanceConfig
-from custom_agents import access_request_runtime, access_runtime
+from custom_agents import access_runtime
 from custom_agents.tool_sync import GrantToolSync, startup_tools
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
@@ -248,17 +248,19 @@ def world(storage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 async def propose(context: Context, **extra: Any) -> dict[str, Any]:
-    return json.loads(
-        await mcp_connections(
-            action="propose",
-            connection_name="tickets",
-            endpoint="https://tickets.example.test/mcp",
-            reason="The person asked me to triage their support tickets.",
-            credential_injections=[SLOT],
-            tool_context=context,
-            **extra,
+    task_id = bound_task_id() or getattr(get_agent_ref(), "test_task_id", "task-TeamArchitect")
+    with task_work(task_id, can_pause=True):
+        return json.loads(
+            await mcp_connections(
+                action="propose",
+                connection_name="tickets",
+                endpoint="https://tickets.example.test/mcp",
+                reason="The person asked me to triage their support tickets.",
+                credential_injections=[SLOT],
+                tool_context=context,
+                **extra,
+            )
         )
-    )
 
 
 def model_view(agent: Any) -> tuple[ToolRegistry, Any]:
@@ -301,13 +303,10 @@ async def install(world: World) -> Any:
 
     set_agent_ref(world.lead)
     context = Context("tooluse-propose-mcp")
-    with pytest.raises(InterruptException):
-        await propose(context)
-    request = world.service.store.get_request(context.raised[0]["access_request_id"])
+    waiting = await propose(context)
+    assert waiting["status"] == "waiting", waiting
+    request = world.service.store.get_request(waiting["request_id"])
     decided = world.requests().decide(request.request_id, OWNER, AccessReviewChoice.APPROVE_ALL)
-    context.responses[access_tools.ACCESS_REQUEST_INTERRUPT_NAME] = access_request_runtime.decision_response(
-        world.service.store.get_request(request.request_id)
-    )
     resumed = await propose(context)
     assert resumed["status"] == "applied", resumed
     return decided
@@ -318,10 +317,10 @@ async def test_one_call_proposes_and_one_review_installs_the_server_and_its_use(
     set_agent_ref(world.lead)
     context = Context("tooluse-propose-mcp")
 
-    with pytest.raises(InterruptException):
-        await propose(context)
+    waiting = await propose(context)
+    assert waiting["status"] == "waiting", waiting
 
-    request = world.service.store.get_request(context.raised[0]["access_request_id"])
+    request = world.service.store.get_request(waiting["request_id"])
     rows = {row.item_id: row for row in request.change.items}
     [pending] = world.mcp_store().list_records()
     assert request.status is AccessRequestStatus.WAITING and request.change.kind == ACCESS_PROPOSAL_KIND
@@ -354,9 +353,6 @@ async def test_one_call_proposes_and_one_review_installs_the_server_and_its_use(
     catalog_tool = world.catalogs.current().tools[TOOL_ID]
     assert catalog_tool.tool_sets == ("mcp_servers",)
 
-    context.responses[access_tools.ACCESS_REQUEST_INTERRUPT_NAME] = access_request_runtime.decision_response(
-        world.service.store.get_request(request.request_id)
-    )
     resumed = await propose(context)
     assert resumed["status"] == "applied" and resumed["grant_ids"] == [grant.grant_id]
     assert len(world.mcp_store().list_records()) == 1, "the resumed call did not record another connection"
@@ -370,9 +366,9 @@ async def test_a_second_approval_while_the_first_applies_is_refused_and_the_serv
     # server as pending put it back to pending when it lost the race.
     set_agent_ref(world.lead)
     context = Context("tooluse-propose-mcp-twice")
-    with pytest.raises(InterruptException):
-        await propose(context)
-    request_id = context.raised[0]["access_request_id"]
+    waiting = await propose(context)
+    assert waiting["status"] == "waiting", waiting
+    request_id = waiting["request_id"]
     [pending] = world.mcp_store().list_records()
     store = world.service.store
     original = store.apply_together
@@ -408,9 +404,9 @@ async def test_a_busy_database_while_applying_leaves_the_server_pending_and_a_la
 
     set_agent_ref(world.lead)
     context = Context("tooluse-propose-mcp-busy")
-    with pytest.raises(InterruptException):
-        await propose(context)
-    request_id = context.raised[0]["access_request_id"]
+    waiting = await propose(context)
+    assert waiting["status"] == "waiting", waiting
+    request_id = waiting["request_id"]
     [pending] = world.mcp_store().list_records()
     store = world.service.store
     original = store.apply_together
@@ -446,9 +442,9 @@ async def test_an_unconfirmed_mcp_install_keeps_or_restores_the_server_on_recove
 
     set_agent_ref(world.lead)
     context = Context("tooluse-propose-mcp-uncertain")
-    with pytest.raises(InterruptException):
-        await propose(context)
-    request_id = context.raised[0]["access_request_id"]
+    waiting = await propose(context)
+    assert waiting["status"] == "waiting", waiting
+    request_id = waiting["request_id"]
     [pending] = world.mcp_store().list_records()
     store = world.service.store
     with uncertain_store(monkeypatch, store, "apply_together", committed=committed):
@@ -571,9 +567,9 @@ async def test_agents_use_every_function_for_whom_it_was_authorized_and_hand_it_
 async def test_a_failure_while_storing_leaves_the_server_pending_and_no_grants(world, monkeypatch) -> None:
     set_agent_ref(world.lead)
     context = Context("tooluse-propose-mcp")
-    with pytest.raises(InterruptException):
-        await propose(context)
-    request_id = context.raised[0]["access_request_id"]
+    waiting = await propose(context)
+    assert waiting["status"] == "waiting", waiting
+    request_id = waiting["request_id"]
 
     def broken(*_args: Any, **_kwargs: Any) -> None:
         raise ValueError("disk full")
@@ -610,9 +606,9 @@ async def test_recovery_prevents_a_paused_decision_from_activating_its_server(wo
 
     set_agent_ref(world.lead)
     context = Context("tooluse-paused-activation")
-    with pytest.raises(InterruptException):
-        await propose(context)
-    request_id = context.raised[0]["access_request_id"]
+    waiting = await propose(context)
+    assert waiting["status"] == "waiting", waiting
+    request_id = waiting["request_id"]
     publish = world.service.store.decision_effect_transaction
     later = world.service.clock() + timedelta(minutes=11)
 

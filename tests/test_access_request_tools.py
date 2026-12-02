@@ -1,41 +1,39 @@
-"""The agent access tools and the pause and resume around a request.
+"""The agent access tools and the durable pause and resume around a request.
 
-Real Cedar, SQLite and TaskManager. Covers: a request that waits pauses the
-tool with an access interrupt, a resumed call finds its own request instead of
-asking again, an automatic hand-down returns at once, access already held,
-authorization off, giving/restricting/revoking and listing; the interrupt
-waits locally with a blocker instead of asking the requester; a decision
-resumes a live turn through its interrupt or, after a restart, from a
-directive; and a request is withdrawn when its task ends first.
+Real Cedar, SQLite and TaskManager. Covers: a request that waits records a
+durable pause (returning ``status: "waiting"`` without Strands interrupts), an
+automatic hand-down returns at once, access already held, authorization off,
+giving/restricting/revoking and listing; the pause waits locally with a blocker
+instead of asking the requester; a decision resumes the task onto a fresh turn
+(including when decided before WAITING flushes, or after a restart); a
+refused ``long_wait`` -> ``request_access`` -> approval -> fresh-turn
+``long_wait`` pause/resume chain works end-to-end; and a request is withdrawn
+when its task ends first.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from strands.interrupt import Interrupt, InterruptException
 
 from access_catalog.catalog import load_catalog
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal
 from access_control.starter_profiles import apply_starter_profile
-from custom_agents import access_request_runtime, access_runtime
+from custom_agents import access_request_runtime, access_runtime, durable_wait_runtime, timed_wait_runtime
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
+    TIMED_WAIT_BLOCKER,
     get_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_steering_runtime import (
-    INTERRUPT_REQUEST_EVENT,
-    INTERRUPT_WAITS_ON_REQUESTER_KEY,
-    send_interrupt_request_for_result,
-)
 from custom_messages.contracts.access_v2 import (
     AccessRequestResolvedV1,
     AccessRequestStatus,
@@ -46,11 +44,17 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND, Task
+from custom_messages.contracts.task_v1 import (
+    ACCESS_REQUEST_ID_KEY,
+    ACCESS_REQUEST_INTERRUPT_KIND,
+    Task,
+)
 from custom_messages.enums import MessageMetaType, ProgressState
+from custom_agents.timed_waits import TIMED_WAIT_KIND
 from custom_tools.providers import access as tools
-from custom_tools.providers import tool_loading
-from tests.task_work_support import acting_as, bind_turn, set_agent_ref
+from custom_tools.providers import timed_waits, tool_loading
+from custom_tools.runtime_context import DurableWaitRequest, pending_durable_wait, task_work
+from tests.task_work_support import acting_as, set_agent_ref
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import context_signer, context_verify_keys
@@ -65,18 +69,10 @@ pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-aut
 
 
 class Context:
-    """A Strands tool context: one tool call, answered interrupts by name."""
+    """A Strands tool context carrying one tool call's metadata."""
 
-    def __init__(self, tool_use_id: str = "tooluse-1") -> None:
-        self.tool_use = {"toolUseId": tool_use_id, "name": "request_access"}
-        self.responses: dict[str, object] = {}
-        self.raised: list[dict] = []
-
-    def interrupt(self, name: str, reason=None):
-        if name in self.responses:
-            return self.responses[name]
-        self.raised.append(reason)
-        raise InterruptException(Interrupt(id=f"interrupt-{name}", name=name, reason=reason))
+    def __init__(self, tool_use_id: str = "tooluse-1", name: str = "request_access") -> None:
+        self.tool_use = {"toolUseId": tool_use_id, "name": name}
 
 
 @pytest.fixture
@@ -146,27 +142,42 @@ def call(tool, **kwargs) -> dict:
     return json.loads(tool(**kwargs))
 
 
-def test_a_waiting_request_pauses_and_the_resumed_call_returns_the_decision(storage, tmp_path) -> None:
+def request_and_wait(worker, *, tool_use_id: str = "tooluse-1", **kwargs) -> tuple[dict, DurableWaitRequest]:
+    """Call ``request_access`` inside a pausable task turn and return ``(payload, pending_wait)``."""
+
+    with task_work(worker.test_task_id, can_pause=True):
+        payload = json.loads(tools.request_access(tool_context=Context(tool_use_id), **kwargs))
+        pending = pending_durable_wait()
+    assert payload["status"] == "waiting", payload
+    assert pending is not None and pending.kind == ACCESS_REQUEST_INTERRUPT_KIND
+    return payload, pending
+
+
+def test_a_waiting_request_pauses_durably_and_after_approval_access_is_held(storage, tmp_path) -> None:
     worker = make_agent(storage, tmp_path)
     set_agent_ref(worker)
-    context = Context()
 
-    with pytest.raises(InterruptException):
-        tools.request_access(tool_id="fn:schedules", level="write", reason="Track the report", tool_context=context)
-    [reason] = context.raised
-    assert reason["kind"] == ACCESS_REQUEST_INTERRUPT_KIND and "Schedules" in reason["summary"]
+    waiting, pending = request_and_wait(worker, tool_id="fn:schedules", level="write", reason="Track the report")
+    assert "Schedules" in str(pending.reason.get("summary") or "")
+    assert pending.reason.get(ACCESS_REQUEST_ID_KEY) == waiting["request_id"]
     requests = access_runtime.runtime_requests(worker)
-    request = requests.service.store.get_request(reason["access_request_id"])
+    request = requests.service.store.get_request(waiting["request_id"])
     assert request.status is AccessRequestStatus.WAITING and request.conversation_id == "conv-1"
 
     requests.decide(request.request_id, OWNER, AccessReviewChoice.APPROVE_TASK)
-    context.responses[tools.ACCESS_REQUEST_INTERRUPT_NAME] = access_request_runtime.decision_response(
-        requests.service.store.get_request(request.request_id)
-    )
-    result = call(tools.request_access, tool_id="fn:schedules", level="write", reason="Track the report", tool_context=context)
+    # On the fresh resumed turn, access is already held so no second request is created.
+    with task_work(worker.test_task_id, can_pause=True):
+        result = call(
+            tools.request_access,
+            tool_id="fn:schedules",
+            level="write",
+            reason="Track the report",
+            tool_context=Context("tooluse-2"),
+        )
+        assert pending_durable_wait() is None
 
-    assert result["status"] == "granted" and "this task only" in result["message"]
-    assert len(requests.service.store.list_requests(TEAM)) == 1, "the resumed call did not ask again"
+    assert result["status"] == "already_held"
+    assert len(requests.service.store.list_requests(TEAM)) == 1, "approval left access held without asking again"
     assert decide(worker, "create_scheduled_job", {}).allowed
 
 
@@ -322,10 +333,8 @@ async def test_an_access_request_pause_is_flushed_to_disk_after_its_record_and_w
     worker._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
     worker.team_comms = SimpleNamespace(send_message=AsyncMock())
     set_agent_ref(worker)
-    context = Context()
-    with pytest.raises(InterruptException) as raised:
-        tools.request_access(tool_id="fn:schedules", level="write", reason="Track", tool_context=context)
-    request_id = context.raised[0]["access_request_id"]
+    waiting, pending = request_and_wait(worker, tool_id="fn:schedules", level="write", reason="Track")
+    request_id = waiting["request_id"]
     manager = worker.task_manager
     task_id = worker.test_task_id
     info = manager.get_task_info(task_id)
@@ -346,23 +355,18 @@ async def test_an_access_request_pause_is_flushed_to_disk_after_its_record_and_w
         return None
 
     monkeypatch.setattr(runtime_state_repository, "sync_sqlite_commits_to_disk", recording_flush)
-    bind_turn(info.task.task_id)
-    await send_interrupt_request_for_result(
+    await durable_wait_runtime.pause_for_durable_wait(
         worker,
-        result=SimpleNamespace(interrupts=[raised.value.interrupt]),
         task=info.task,
-        msg_header=info.header,
         msg_meta=info.meta,
-        invoke_kwargs={},
-        callback_handler=lambda **_: None,
-        full_prompt="",
+        wait_request=pending,
     )
 
     assert flushes == [(ProgressState.WAITING.value, ACCESS_REQUEST_BLOCKER, True)]
 
 
 @pytest.mark.asyncio
-async def test_an_access_interrupt_waits_here_and_a_decision_resumes_the_task(storage, tmp_path) -> None:
+async def test_an_access_wait_pauses_durably_and_a_decision_resumes_a_fresh_turn(storage, tmp_path) -> None:
     worker = make_agent(storage, tmp_path)
     worker.mid_turn_steering = {}
     worker._agent_id_by_name = {}
@@ -370,92 +374,167 @@ async def test_an_access_interrupt_waits_here_and_a_decision_resumes_the_task(st
     worker._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
     worker.team_comms = SimpleNamespace(send_message=AsyncMock())
     set_agent_ref(worker)
-    context = Context()
-    with pytest.raises(InterruptException) as raised:
-        tools.request_access(tool_id="fn:schedules", level="write", reason="Track", tool_context=context)
-    request_id = context.raised[0]["access_request_id"]
+    waiting, pending = request_and_wait(worker, tool_id="fn:schedules", level="write", reason="Track")
+    request_id = waiting["request_id"]
     manager = worker.task_manager
     task_id = worker.test_task_id
     info = manager.get_task_info(task_id)
 
     # Scheduled work has no requester route; an access wait needs none.
-    bind_turn(info.task.task_id)
-    await send_interrupt_request_for_result(
+    await durable_wait_runtime.pause_for_durable_wait(
         worker,
-        result=SimpleNamespace(interrupts=[raised.value.interrupt]),
         task=info.task,
-        msg_header=info.header,
         msg_meta=info.meta,
-        invoke_kwargs={},
-        callback_handler=lambda **_: None,
-        full_prompt="",
+        wait_request=pending,
     )
 
     worker.team_comms.send_message.assert_not_awaited()
     blocker = get_human_interaction_blocker(manager, task_id)
     assert blocker["kind"] == ACCESS_REQUEST_BLOCKER and blocker["access_request_id"] == request_id
     assert manager.get_task_info(task_id).state == ProgressState.WAITING
-    # It waits through its blocker, not on the requester (custom_agents.task_wait_reasons).
-    (paused,) = [
-        entry.details for entry in manager.get_task_info(task_id).task.execution_history
-        if entry.details.get("event") == INTERRUPT_REQUEST_EVENT
-    ]
-    assert paused[INTERRUPT_WAITS_ON_REQUESTER_KEY] is False
 
-    # A live turn is answered through its interrupt.
+    # A decision always resumes the task onto a fresh turn with a resume directive (no live interrupt session).
     requests = access_runtime.runtime_requests(worker)
     requests.decide(request_id, OWNER, AccessReviewChoice.APPROVE)
-    steered = AsyncMock()
-    from custom_agents import task_steering_runtime
-
-    original = task_steering_runtime.handle_task_steering_message
-    task_steering_runtime.handle_task_steering_message = steered
-    try:
-        message = AccessRequestResolvedV1(message_id="m1", team_id=TEAM, request_id=request_id)
-        await access_request_runtime.handle_access_request_resolved(
-            worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
-        )
-    finally:
-        task_steering_runtime.handle_task_steering_message = original
-    steering = steered.await_args.kwargs["steering"]
-    assert steering.interrupt_responses[0]["response"]["status"] == "granted"
-
-    # After a restart there is no live turn: the task resumes from a directive.
-    worker._interrupted_turn_sessions.clear()
+    message = AccessRequestResolvedV1(message_id="m1", team_id=TEAM, request_id=request_id)
     await access_request_runtime.handle_access_request_resolved(
         worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
     )
     assert get_human_interaction_blocker(manager, task_id) is None
     assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
+    directive = manager.read_runtime_resume_directive(task_id)
+    assert directive is not None and "access request" in directive.lower() and '"status": "granted"' in directive
     # The decision's handler returned before the turn; the retained drain runs it.
     worker._continue_pending_work.assert_not_awaited()
     await asyncio.wait_for(worker._pending_work_task, 2)
     worker._continue_pending_work.assert_awaited()
 
 
+@pytest.mark.asyncio
+async def test_c01_decision_arriving_before_waiting_persists_resumes_after_flush(storage, tmp_path) -> None:
+    """C01: if a reviewer decides before WAITING is persisted, pause_for_durable_wait still wakes the task."""
+    worker = make_agent(storage, tmp_path)
+    worker._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+    set_agent_ref(worker)
+    waiting, pending = request_and_wait(worker, tool_id="fn:schedules", level="write", reason="Track")
+    request_id = waiting["request_id"]
+    manager = worker.task_manager
+    task_id = worker.test_task_id
+    info = manager.get_task_info(task_id)
+    manager.update_main_task_state(task_id, ProgressState.IN_PROGRESS, "2026-09-25T00:00:00+00:00")
+
+    # Reviewer approves AND the live notification fires before the turn persists WAITING.
+    access_runtime.runtime_requests(worker).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
+    message = AccessRequestResolvedV1(message_id="m-early", team_id=TEAM, request_id=request_id)
+    await access_request_runtime.handle_access_request_resolved(
+        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
+    )
+    # Early notice saw no WAITING task yet; now pause_for_durable_wait commits WAITING + flush and checks.
+    await durable_wait_runtime.pause_for_durable_wait(
+        worker,
+        task=info.task,
+        msg_meta=info.meta,
+        wait_request=pending,
+    )
+
+    assert get_human_interaction_blocker(manager, task_id) is None
+    assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
+    directive = manager.read_runtime_resume_directive(task_id)
+    assert directive is not None and '"status": "granted"' in directive
+    await asyncio.wait_for(worker._pending_work_task, 2)
+    worker._continue_pending_work.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_c11_long_wait_refused_then_request_access_approved_then_long_wait_pauses_and_resumes(
+    storage, tmp_path, monkeypatch
+) -> None:
+    """C11: long_wait denied -> request_access pauses -> approved -> fresh turn long_wait pauses & wakes on due."""
+    from custom_agents import timed_waits as timed_waits_rules
+
+    base = datetime(2026, 9, 25, 10, 0, tzinfo=timezone.utc)
+    now = [base]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now[0])
+
+    worker = make_agent(storage, tmp_path)
+    worker._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+    worker._wake_scheduler = lambda: None
+    set_agent_ref(worker)
+    manager = worker.task_manager
+    task_id = worker.test_task_id
+    info = manager.get_task_info(task_id)
+    manager.update_main_task_state(task_id, ProgressState.IN_PROGRESS, base.isoformat())
+
+    # 1. long_wait is initially denied by Cedar.
+    assert not decide(worker, "long_wait", {"minutes": 180, "reason": "Wait for batch job"}).allowed
+
+    # 2. Worker asks for fn:long_wait via request_access -> pauses durably.
+    waiting, access_pending = request_and_wait(
+        worker, tool_id="fn:long_wait", level="write", reason="Wait 3h for batch job"
+    )
+    request_id = waiting["request_id"]
+    await durable_wait_runtime.pause_for_durable_wait(
+        worker, task=info.task, msg_meta=info.meta, wait_request=access_pending
+    )
+    assert get_human_interaction_blocker(manager, task_id)["kind"] == ACCESS_REQUEST_BLOCKER
+    assert manager.get_task_info(task_id).state == ProgressState.WAITING
+
+    # 3. Owner approves for the task; resolution wakes the task to ACCEPTED.
+    access_runtime.runtime_requests(worker).decide(request_id, OWNER, AccessReviewChoice.APPROVE_TASK)
+    await access_request_runtime.handle_access_request_resolved(
+        worker,
+        message=AccessRequestResolvedV1(message_id="m-lw", team_id=TEAM, request_id=request_id),
+        msg_header=MessageHeader(),
+        msg_meta=MessageMeta(),
+    )
+    assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
+    assert get_human_interaction_blocker(manager, task_id) is None
+
+    # 4. On the fresh resumed turn, long_wait is allowed and pauses durably with TIMED_WAIT_BLOCKER.
+    manager.update_main_task_state(task_id, ProgressState.IN_PROGRESS, base.isoformat())
+    assert decide(worker, "long_wait", {"minutes": 180, "reason": "Wait for batch job"}).allowed
+    with task_work(task_id, can_pause=True):
+        lw_raw = await timed_waits.long_wait(
+            minutes=180, reason="Wait for batch job", tool_context=Context("tu-lw", name="long_wait")
+        )
+        lw_pending = pending_durable_wait()
+    lw_payload = json.loads(lw_raw)
+    assert lw_payload["status"] == "waiting" and lw_pending is not None
+    assert lw_pending.kind == TIMED_WAIT_KIND
+    await durable_wait_runtime.pause_for_durable_wait(
+        worker, task=info.task, msg_meta=info.meta, wait_request=lw_pending
+    )
+    assert get_human_interaction_blocker(manager, task_id)["kind"] == TIMED_WAIT_BLOCKER
+    assert manager.get_task_info(task_id).state == ProgressState.WAITING
+
+    # 5. Once due, timed_wait_runtime wakes the task back to ACCEPTED with a timed-wait directive.
+    now[0] = base + timedelta(minutes=181)
+    assert await timed_wait_runtime.resume_due_timed_waits(worker) == 1
+    assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
+    assert get_human_interaction_blocker(manager, task_id) is None
+    directive = manager.read_runtime_resume_directive(task_id)
+    assert directive is not None and "wait" in directive.lower()
+
+
 def test_a_request_is_withdrawn_when_its_task_ends_first(storage, tmp_path) -> None:
     worker = make_agent(storage, tmp_path)
     set_agent_ref(worker)
     access_runtime.AccessDecisionHook(worker)  # registers the task-ended cleanup
-    context = Context()
-    with pytest.raises(InterruptException):
-        tools.request_access(tool_id="fn:schedules", level="write", reason="Track", tool_context=context)
+    waiting, _pending = request_and_wait(worker, tool_id="fn:schedules", level="write", reason="Track")
 
     manager = worker.task_manager
     manager.update_main_task_state(worker.test_task_id, ProgressState.CANCELLED, "2026-09-25T00:00:00+00:00")
 
-    request = access_runtime.runtime_requests(worker).service.store.get_request(context.raised[0]["access_request_id"])
+    request = access_runtime.runtime_requests(worker).service.store.get_request(waiting["request_id"])
     assert request.status is AccessRequestStatus.WITHDRAWN and "cancelled" in request.decision_note
 
 
 def approved_for_the_task(worker) -> str:
     """The worker asks for access for its task only and the owner approves; returns the grant id."""
 
-    context = Context()
-    with pytest.raises(InterruptException):
-        tools.request_access(tool_id="fn:schedules", level="write", reason="Track", tool_context=context)
+    waiting, _pending = request_and_wait(worker, tool_id="fn:schedules", level="write", reason="Track")
     requests = access_runtime.runtime_requests(worker)
-    decided = requests.decide(context.raised[0]["access_request_id"], OWNER, AccessReviewChoice.APPROVE_TASK)
+    decided = requests.decide(waiting["request_id"], OWNER, AccessReviewChoice.APPROVE_TASK)
     [grant_id] = decided.grant_ids
     assert requests.service.store.get(grant_id).status.value == "active"
     return grant_id
@@ -529,12 +608,15 @@ def test_asking_again_for_more_leaves_one_entry_that_remove_takes_whole(storage,
     requests = access_runtime.runtime_requests(worker)
 
     def ask_and_approve(tool_use_id: str, level: str, lifetime: str, choice: AccessReviewChoice) -> list[str]:
-        context = Context(tool_use_id)
-        with pytest.raises(InterruptException):
-            tools.request_access(
-                tool_id="fn:publishing", level=level, lifetime=lifetime, reason="Publish the report", tool_context=context
-            )
-        return list(requests.decide(context.raised[0]["access_request_id"], OWNER, choice).grant_ids)
+        waiting, _pending = request_and_wait(
+            worker,
+            tool_use_id=tool_use_id,
+            tool_id="fn:publishing",
+            level=level,
+            lifetime=lifetime,
+            reason="Publish the report",
+        )
+        return list(requests.decide(waiting["request_id"], OWNER, choice).grant_ids)
 
     [for_the_task] = ask_and_approve("tooluse-1", "read", "task", AccessReviewChoice.APPROVE_TASK)
     # Kept: the team lead keeps it (and may hand it on); the worker's task gets it from there.
@@ -594,17 +676,13 @@ async def _waiting_on_request(storage, tmp_path):
     worker._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
     worker.team_comms = SimpleNamespace(send_message=AsyncMock())
     set_agent_ref(worker)
-    context = Context()
-    with pytest.raises(InterruptException) as raised:
-        tools.request_access(tool_id="fn:schedules", level="write", reason="Track", tool_context=context)
+    waiting, pending = request_and_wait(worker, tool_id="fn:schedules", level="write", reason="Track")
     task_id = worker.test_task_id
     info = worker.task_manager.get_task_info(task_id)
-    bind_turn(info.task.task_id)
-    await send_interrupt_request_for_result(
-        worker, result=SimpleNamespace(interrupts=[raised.value.interrupt]), task=info.task,
-        msg_header=info.header, msg_meta=info.meta, invoke_kwargs={}, callback_handler=lambda **_: None, full_prompt="",
+    await durable_wait_runtime.pause_for_durable_wait(
+        worker, task=info.task, msg_meta=info.meta, wait_request=pending
     )
-    return worker, context.raised[0]["access_request_id"], task_id
+    return worker, waiting["request_id"], task_id
 
 
 def _restarted(worker):

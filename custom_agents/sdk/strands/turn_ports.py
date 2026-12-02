@@ -335,7 +335,6 @@ class PauseForDurableWaitOperation(Protocol):
         *,
         wait_request: DurableWaitRequest,
         task: Task,
-        msg_header: MessageHeader,
         msg_meta: MessageMeta,
     ) -> DurableWaitPaused: ...
 
@@ -410,7 +409,7 @@ class TurnRuntimeEffects:
     should_notify_user: ShouldNotifyUserOperation
     transform_result: Callable[[ContentType, AgentResult], AgentResult]
     publish: PublishTurnMessage
-    pause_for_durable_wait: Optional[PauseForDurableWaitOperation] = None
+    pause_for_durable_wait: PauseForDurableWaitOperation
 
 
 class PublishTurnMessage(Protocol):

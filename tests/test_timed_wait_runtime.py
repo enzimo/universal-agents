@@ -272,7 +272,6 @@ async def _invoke_and_pause(
                 paused = await durable_wait_runtime.pause_for_durable_wait(
                     agent,
                     task=task_info.task,
-                    msg_header=task_info.header,
                     msg_meta=task_info.meta,
                     wait_request=work.pending_wait,
                 )
@@ -567,7 +566,6 @@ async def test_c06_stage_timed_wait_refuses_without_charging_and_requeues_atomic
                 paused = await durable_wait_runtime.pause_for_durable_wait(
                     agent,
                     task=task_info.task,
-                    msg_header=task_info.header,
                     msg_meta=task_info.meta,
                     wait_request=work.pending_wait,
                 )
@@ -644,38 +642,149 @@ async def test_c01_due_wait_between_stage_and_waiting_resumes_immediately_after_
 
 
 @pytest.mark.asyncio
-async def test_c01_idempotent_stage_keeps_original_times_and_never_double_charges(
+async def test_c09_second_wait_on_fresh_turn_with_existing_blocker_returns_to_waiting_without_orphaning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """C09: a task woken while holding an earlier wait record that calls wait() again returns to WAITING on the earlier record."""
+    from tests.test_runtime_owner_boundaries import build_turn_owner
+
     now_box = [BASE_TIME]
     monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+    agent = _make_runtime_agent(tmp_path / "c09_defer.db")
+    mgr = agent.task_manager
 
-    agent = _make_runtime_agent(tmp_path / "manager.db")
-    reason = {
-        "kind": TIMED_WAIT_KIND,
-        "wait_id": "wait-same",
-        "tool": WAIT_TOOL_NAME,
-        "tool_use_id": "tu-same",
-        "minutes": 10,
-        "reason": "redeploy",
-    }
-    first_decision = await stage_timed_wait(
-        agent, task_id=TASK_ID, wait_id="wait-same", reason=reason, msg_meta=MessageMeta()
-    )
-    assert first_decision.action == "record"
-    assert await finish_timed_wait(agent, first_decision)
+    # First 10-minute wait is already saved on disk.
+    model1 = _ScriptedWaitModel([[("tu-first", "wait", {"minutes": 10, "reason": "first deploy"})]])
+    await _invoke_and_pause(agent, _make_strands_agent(model1))
+    first_blocker = get_human_interaction_blocker(mgr, TASK_ID)
+    assert first_blocker is not None and first_blocker["minutes"] == 10
 
-    # 3 minutes later the same wait_id is staged again -> no second charge, original resume_at kept.
-    now_box[0] = BASE_TIME + timedelta(minutes=3)
-    second_decision = await stage_timed_wait(
-        agent, task_id=TASK_ID, wait_id="wait-same", reason=reason, msg_meta=MessageMeta()
+    # Two minutes later another wake-up runs a fresh turn (setting IN_PROGRESS) without removing the blocker.
+    now_box[0] = BASE_TIME + timedelta(minutes=2)
+    mgr.update_main_task_state(TASK_ID, ProgressState.IN_PROGRESS, now_box[0].isoformat())
+
+    model2 = _ScriptedWaitModel([[("tu-second", "wait", {"minutes": 3, "reason": "second deploy"})]])
+    strands2 = _make_strands_agent(model2)
+
+    async def invoke_second(prompt: str, **_kwargs: Any) -> Any:
+        set_agent_ref(agent)
+        try:
+            return await strands2.invoke_async(prompt)
+        finally:
+            set_agent_ref(None)
+
+    executor, _ = build_turn_owner(
+        invoke=invoke_second,
+        guidance=deque(["", ""]),
+        committed=[],
+        cleared=[],
+        task_operations={
+            "read_runtime_resume_directive": mgr.read_runtime_resume_directive,
+            "read_partial_tool_call_limit": mgr.read_partial_tool_call_limit,
+            "release_turn_start_notes": mgr.release_turn_start_notes,
+            "record_turn_work": mgr.record_turn_work,
+        },
     )
-    assert second_decision.action == "restore"
-    assert await finish_timed_wait(agent, second_decision)
-    assert WaitLedger.from_history(agent.task_manager.get_task_info(TASK_ID)).total_minutes == 10
-    blocker = get_human_interaction_blocker(agent.task_manager, TASK_ID)
-    assert blocker is not None
-    assert blocker["resume_at"] == (BASE_TIME + timedelta(minutes=10)).isoformat()
+
+    async def pause_op(*, task: Task, msg_meta: MessageMeta, wait_request: Any) -> Any:
+        return await durable_wait_runtime.pause_for_durable_wait(
+            agent, task=task, msg_meta=msg_meta, wait_request=wait_request
+        )
+
+    executor.effects = dataclasses.replace(executor.effects, pause_for_durable_wait=pause_op)
+    info = mgr.get_task_info(TASK_ID)
+    assert info is not None
+    with task_work(TASK_ID, can_pause=True):
+        out = await executor.process_llm_interaction(info.task, info.header, info.meta)
+
+    assert isinstance(out, DurableWaitPaused)
+    assert out.wait_id == first_blocker["wait_id"]
+    # Task is back in WAITING on the earlier record, NOT stuck IN_PROGRESS, and not double-charged!
+    assert mgr.get_task_info(TASK_ID).state == ProgressState.WAITING
+    assert mgr.task_state.current_in_progress_task_id is None
+    assert get_human_interaction_blocker(mgr, TASK_ID)["wait_id"] == first_blocker["wait_id"]
+    assert WaitLedger.from_history(mgr.get_task_info(TASK_ID)).total_minutes == 10
+
+
+@pytest.mark.asyncio
+async def test_c09_refused_wait_whose_requeue_fails_raises_instead_of_returning_paused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C09: if a start-time refused wait cannot re-queue a still-running task, raise instead of returning DurableWaitPaused."""
+    from custom_agents import timed_wait_runtime as twr
+    from custom_tools.runtime_context import DurableWaitRequest
+
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
+    agent = _make_runtime_agent(tmp_path / "c09_refuse_fail.db")
+    mgr = agent.task_manager
+    monkeypatch.setattr(twr, "requeue_task_with_note", lambda *_a, **_k: False)
+
+    # Invalid minutes (0) triggers start-time refusal without charging.
+    req = DurableWaitRequest(
+        kind=TIMED_WAIT_KIND,
+        wait_id="wait-refuse-fail",
+        reason={"kind": TIMED_WAIT_KIND, "wait_id": "wait-refuse-fail", "minutes": 0, "reason": "bad"},
+        tool_name=WAIT_TOOL_NAME,
+        tool_use_id="tu-bad",
+    )
+    info = mgr.get_task_info(TASK_ID)
+    assert info is not None
+    with pytest.raises(RuntimeError, match="Could not re-queue task"):
+        await durable_wait_runtime.pause_for_durable_wait(agent, task=info.task, msg_meta=info.meta, wait_request=req)
+
+
+@pytest.mark.asyncio
+async def test_c12_task_query_turn_refuses_waiting_tool_via_prepare_invocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C12: LLMTurnExecutor._prepare_invocation sets can_pause=False for TaskQuery turns so wait() is refused."""
+    from custom_messages.contracts.task_v1 import TaskQuery
+    from tests.test_runtime_owner_boundaries import build_turn_owner
+
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
+    agent = _make_runtime_agent(tmp_path / "c12_query.db")
+    mgr = agent.task_manager
+    model = _ScriptedWaitModel([[("tu-query-wait", "wait", {"minutes": 5, "reason": "query turn"})]])
+    strands_agent = _make_strands_agent(model)
+
+    async def invoke_query(prompt: str, **_kwargs: Any) -> Any:
+        set_agent_ref(agent)
+        try:
+            await strands_agent.invoke_async(prompt)
+            return turn_result
+        finally:
+            set_agent_ref(None)
+
+    executor, turn_result = build_turn_owner(
+        invoke=invoke_query,
+        guidance=deque(["", ""]),
+        committed=[],
+        cleared=[],
+        task_operations={
+            "read_runtime_resume_directive": mgr.read_runtime_resume_directive,
+            "read_partial_tool_call_limit": mgr.read_partial_tool_call_limit,
+            "release_turn_start_notes": mgr.release_turn_start_notes,
+            "record_turn_work": mgr.record_turn_work,
+        },
+    )
+
+    async def answer_query(**_kwargs: Any) -> TaskQuery:
+        return TaskQuery(query_type=MessageMetaType.RESPONSE, message="answered", parent_task_id=TASK_ID)
+
+    executor.effects = dataclasses.replace(
+        executor.effects,
+        execute_turn_decision_outbox=answer_query,
+        history_task_id_for_content=lambda content: getattr(content, "task_id", None) or content.parent_task_id,
+    )
+    query = TaskQuery(query_type=MessageMetaType.REQUEST, message="Status?", parent_task_id=TASK_ID)
+    with task_work(TASK_ID, can_pause=True) as work:
+        out = await executor.process_llm_interaction(query, MessageHeader(from_agent_id="lead"), MessageMeta())
+        assert work.can_pause is False
+        assert work.pending_wait is None
+
+    assert isinstance(out, TaskQuery)
+    assert any(r.get("status") == "refused" and "cannot pause" in r.get("reason", "").lower() for r in model.observed_tool_results)
+    assert WaitLedger.from_history(mgr.get_task_info(TASK_ID)).total_minutes == 0
 
 
 # -- Anomaly isolation and backoff -----------------------------------------------------------
@@ -1279,9 +1388,9 @@ async def test_c06_exception_after_pending_wait_skips_retry_and_commits_pause(
         },
     )
 
-    async def pause_op(*, task: Task, msg_header: MessageHeader, msg_meta: MessageMeta, wait_request: Any) -> Any:
+    async def pause_op(*, task: Task, msg_meta: MessageMeta, wait_request: Any) -> Any:
         return await durable_wait_runtime.pause_for_durable_wait(
-            agent, task=task, msg_header=msg_header, msg_meta=msg_meta, wait_request=wait_request
+            agent, task=task, msg_meta=msg_meta, wait_request=wait_request
         )
 
     executor.effects = dataclasses.replace(executor.effects, pause_for_durable_wait=pause_op)
@@ -1349,9 +1458,9 @@ async def test_c08_turn_work_before_wait_excludes_durable_wait_sentinel_text(
         callback_handler=None,
     )
 
-    async def pause_op(*, task: Task, msg_header: MessageHeader, msg_meta: MessageMeta, wait_request: Any) -> Any:
+    async def pause_op(*, task: Task, msg_meta: MessageMeta, wait_request: Any) -> Any:
         return await durable_wait_runtime.pause_for_durable_wait(
-            agent, task=task, msg_header=msg_header, msg_meta=msg_meta, wait_request=wait_request
+            agent, task=task, msg_meta=msg_meta, wait_request=wait_request
         )
 
     executor.effects = dataclasses.replace(executor.effects, pause_for_durable_wait=pause_op)

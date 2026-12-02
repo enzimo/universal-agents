@@ -170,7 +170,8 @@ def _host(manager: Any) -> Any:
         id="lead", name="Lead", team_id="team", named_agent_type="TeamArchitect", task_manager=manager,
         mid_turn_steering={"enabled": True}, _pending_proactive_task_steering={},
         _processed_task_steering_ids=set(), _agent_id_by_name={}, named_agent_type_queue_map={},
-        _interrupted_turn_sessions={}, _logger=logging.getLogger(__name__),
+        _interrupted_turn_sessions={}, team_comms=SimpleNamespace(send_message=AsyncMock()),
+        _logger=logging.getLogger(__name__),
     )
 
 
@@ -198,6 +199,17 @@ def _fresh_turn(
         task_operations={"get_task_info": runtime.task_manager.get_task_info, **(tasks or {})},
     )
     executor.model = partial(turn_strands_agent, runtime)
+    async def _send_interrupt(**kwargs: Any) -> Any:
+        header = kwargs.get("msg_header")
+        if header is not None and not header.response_routing_key and not header.from_agent_id:
+            kwargs = {
+                **kwargs,
+                "msg_header": header.model_copy(
+                    update={"from_agent_id": "requester", "response_routing_key": "requester"}
+                ),
+            }
+        return await send_interrupt_request_for_result(runtime, **kwargs)
+
     executor.effects = replace(
         executor.effects,
         **{
@@ -208,7 +220,7 @@ def _fresh_turn(
             "consume_pending_proactive_guidance_message": lambda task_id: consume_pending_proactive_guidance_message(
                 runtime, task_id
             ),
-            "send_interrupt_request_for_result": lambda **kwargs: send_interrupt_request_for_result(runtime, **kwargs),
+            "send_interrupt_request_for_result": _send_interrupt,
             **effects,
         },
     )

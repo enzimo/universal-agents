@@ -22,7 +22,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from strands.interrupt import InterruptException
 
 # Runtime composition installs the cycle-free catalog lookup the services use.
 from custom_agents import agent_catalog as _agent_catalog  # noqa: F401
@@ -343,8 +342,8 @@ def test_without_team_skill_access_a_person_approves_the_install(
     plan = SkillInstallationService(agent).stage(repository_url=REPOSITORY_URL, skill_name="reviewed-skill")
     call = ToolCall()
 
-    with pytest.raises(InterruptException):
-        run_apply_change(agent, plan["change_id"], call, confirmed=True)
+    waiting = run_apply_change(agent, plan["change_id"], call, confirmed=True)
+    assert waiting["status"] == "waiting", waiting
     nothing_installed = not Path(plan["destination_path"]).exists()
     request = stored_request(agent, call)
     decide(agent, call)

@@ -50,7 +50,6 @@ from custom_agents.task_human_interaction_blockers import (
     TIMED_WAIT_BLOCKER,
     get_human_interaction_blocker,
     is_timed_wait_blocker,
-    record_human_interaction_blocker,
 )
 from custom_agents.task_state_transitions import (
     record_blocker_with_history,
@@ -60,7 +59,6 @@ from custom_agents.timed_waits import (
     TIMED_WAIT_ENDED_EVENT,
     TIMED_WAIT_STARTED_EVENT,
     WAIT_TOOL_NAME,
-    WaitLedger,
     is_due,
     next_run_refusal,
     resume_at_of,
@@ -271,7 +269,7 @@ async def check_schedule_next_run(
 # -- begin -----------------------------------------------------------------------------------
 
 
-async def _refuse_at_start(agent: Any, *, task_id: str, wait_id: str, refusal: str) -> None:
+async def _refuse_at_start(agent: Any, *, task_id: str, wait_id: str, refusal: str) -> bool:
     """Atomically re-queue a task whose timed wait was refused at start time without charging budget."""
 
     logger.info(
@@ -304,18 +302,26 @@ async def _refuse_at_start(agent: Any, *, task_id: str, wait_id: str, refusal: s
     )
     if requeued:
         schedule_pending_work(agent)
+        return True
+    task_info = await run_ops(manager.get_task_info, task_id)
+    if task_info is not None and not await run_ops(manager.is_terminal_state, task_info.state):
+        raise RuntimeError(
+            f"Could not re-queue task {task_id} after timed wait {wait_id} was refused at start time ({refusal})."
+        )
+    return False
 
 
 @dataclass(frozen=True)
 class TimedWaitDecision:
     """Decision for one timed-wait request, separated from the write and post-WAITING effects."""
 
-    action: Literal["record", "restore", "defer", "refuse", "skip"]
+    action: Literal["record", "defer", "refuse", "skip"]
     task_id: str
     wait_id: str
     record: dict[str, Any] | None = None
     history_details: dict[str, Any] | None = None
     refusal: str | None = None
+    existing_blocker: dict[str, Any] | None = None
 
 
 async def decide_timed_wait(
@@ -342,7 +348,12 @@ async def decide_timed_wait(
             wait_id,
             existing_blocker.get("kind"),
         )
-        return TimedWaitDecision(action="defer", task_id=task_id, wait_id=wait_id)
+        return TimedWaitDecision(
+            action="defer",
+            task_id=task_id,
+            wait_id=wait_id,
+            existing_blocker=dict(existing_blocker),
+        )
 
     task_info = await run_ops(manager.get_task_info, task_id)
     if task_info is None or await run_ops(manager.is_terminal_state, task_info.state):
@@ -353,24 +364,6 @@ async def decide_timed_wait(
     raw_minutes = reason.get("minutes")
     minutes = raw_minutes if isinstance(raw_minutes, int) and not isinstance(raw_minutes, bool) else 0
     wait_reason = str(reason.get("reason") or "").strip() or "timed wait"
-
-    prior = WaitLedger.from_history(task_info).entries_by_wait_id.get(wait_id)
-    if prior is not None:
-        restored = timed_wait_record(
-            wait_id=wait_id,
-            tool=prior.tool or tool,
-            tool_use_id=prior.tool_use_id or tool_use_id,
-            minutes=prior.minutes,
-            reason=prior.reason or wait_reason,
-            requested_at=prior.requested_at,
-            resume_at=prior.resume_at,
-        )
-        return TimedWaitDecision(
-            action="restore",
-            task_id=task_id,
-            wait_id=wait_id,
-            record=restored,
-        )
 
     if minutes < 1:
         logger.warning(
@@ -432,15 +425,10 @@ async def write_timed_wait(agent: Any, decision: TimedWaitDecision) -> bool:
     """
 
     record = decision.record
-    if record is None:
+    if decision.action != "record" or record is None or decision.history_details is None:
         return False
     manager = agent.task_manager
     run_ops = manager.operations_runtime.run
-    if decision.action == "restore":
-        await run_ops(partial(record_human_interaction_blocker, manager), decision.task_id, record)
-        return await run_ops(manager.get_task_info, decision.task_id) is not None
-    if decision.action != "record" or decision.history_details is None:
-        return False
     written = await run_ops(
         partial(record_blocker_with_history, manager),
         decision.task_id,
@@ -481,7 +469,7 @@ async def stage_timed_wait(
             reason=reason,
             msg_meta=msg_meta,
         )
-        if decision.action in ("record", "restore"):
+        if decision.action == "record":
             if not await write_timed_wait(agent, decision):
                 return TimedWaitDecision(action="skip", task_id=task_id, wait_id=wait_id)
         return decision
@@ -490,10 +478,18 @@ async def stage_timed_wait(
 async def finish_timed_wait(agent: Any, decision: TimedWaitDecision) -> bool:
     """Run post-``WAITING`` effects for a staged timed wait (wake scheduler, resume if already due, or refuse)."""
 
-    if decision.action in ("record", "restore"):
+    if decision.action == "record":
         _wake_scheduler(agent)
         now = timed_waits_rules.utc_now()
         if decision.record is not None and is_due(decision.record, now):
+            await _resume_one_due_task(agent, decision.task_id, now, wake=True)
+        return True
+    if decision.action == "defer":
+        _wake_scheduler(agent)
+        now = timed_waits_rules.utc_now()
+        if decision.existing_blocker is not None and is_timed_wait_blocker(decision.existing_blocker) and is_due(
+            decision.existing_blocker, now
+        ):
             await _resume_one_due_task(agent, decision.task_id, now, wake=True)
         return True
     if decision.action == "refuse":

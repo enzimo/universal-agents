@@ -28,7 +28,6 @@ from typing import Any
 
 import httpx
 import pytest
-from strands.interrupt import InterruptException
 
 from access_catalog.catalog import mcp_tool_id
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller, agent_caller_label
@@ -202,8 +201,8 @@ def test_a_person_approves_installing_a_hosted_server_for_the_agent_types_it_nam
         reason="Let the team echo reviewed arguments.",
     )
     call = ToolCall()
-    with pytest.raises(InterruptException):
-        run_apply_change(agent, plan["change_id"], call)
+    paused = run_apply_change(agent, plan["change_id"], call)
+    assert paused["status"] == "waiting"
     waiting = MCPHostingAdministration(config).store.require(definition.hosted_server_id).lifecycle
     request = stored_request(agent, call)
     decide(agent, call)

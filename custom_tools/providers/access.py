@@ -29,7 +29,6 @@ import logging
 from typing import Any, Callable
 
 from strands import tool
-from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
 from access_control.decisions import HandDownRefused
@@ -49,11 +48,17 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND
 from custom_tools.provider_contract import ToolProvider
-from custom_tools.runtime_context import get_agent_ref
+from custom_tools.runtime_context import (
+    DurableWaitRefused,
+    durable_wait_reservation,
+    get_agent_ref,
+    request_durable_wait,
+)
 
 logger = logging.getLogger(__name__)
 
-ACCESS_REQUEST_INTERRUPT_NAME = "access_request"
+# Read-only lookup tools are safe to expose without extra gating; mutations go
+# through request_access, restrict_access, and revoke_access.
 LEVELS_HIGH_FIRST = (AccessLevel.FULL, AccessLevel.WRITE, AccessLevel.READ)
 STATUS_REFUSED = "refused"
 
@@ -119,11 +124,9 @@ def _guarded(call: Callable[[], str]) -> str:
 
     try:
         return call()
-    except InterruptException:
-        raise
     except AuthorizationOff as exc:
         return _json({"status": "not_needed", "reason": str(exc)})
-    except (HandDownRefused, IdentityRejected, FolderIdError, ValueError) as exc:
+    except (DurableWaitRefused, HandDownRefused, IdentityRejected, FolderIdError, ValueError) as exc:
         return _refused(str(exc))
 
 
@@ -276,35 +279,38 @@ def request_access(
             if tool_use_id
             else None
         )
-        if request is None:
-            _meta_task, meta = _active_meta(agent)
-            outcome = requests.submit(
-                requester=principal,
-                person=person,
-                target=_target(tool_id, "", folder),
-                level=_level(level),
-                reason=str(reason).strip(),
-                lifetime=_lifetime(lifetime),
-                hours=int(hours) or None,
-                task_id=task_id,
-                conversation_id=getattr(meta, "conversation_id", None),
-                tool_use_id=tool_use_id,
-                hand_on=bool(hand_on),
-            )
-            if outcome.request is None:
-                return _json({"status": "already_held", "message": outcome.message})
-            request = outcome.request
-        if request.status is AccessRequestStatus.WAITING:
-            tool_context.interrupt(
-                ACCESS_REQUEST_INTERRUPT_NAME,
-                reason={
-                    "kind": ACCESS_REQUEST_INTERRUPT_KIND,
-                    "access_request_id": request.request_id,
-                    "summary": f"Waiting for {LEVEL_WORDS[request.level]} access to "
-                    f"{requests.target_name(request.target)}.",
-                },
-            )
-            request = requests.service.store.get_request(request.request_id) or request
+        with durable_wait_reservation():
+            if request is None:
+                _meta_task, meta = _active_meta(agent)
+                outcome = requests.submit(
+                    requester=principal,
+                    person=person,
+                    target=_target(tool_id, "", folder),
+                    level=_level(level),
+                    reason=str(reason).strip(),
+                    lifetime=_lifetime(lifetime),
+                    hours=int(hours) or None,
+                    task_id=task_id,
+                    conversation_id=getattr(meta, "conversation_id", None),
+                    tool_use_id=tool_use_id,
+                    hand_on=bool(hand_on),
+                )
+                if outcome.request is None:
+                    return _json({"status": "already_held", "message": outcome.message})
+                request = outcome.request
+            if request.status is AccessRequestStatus.WAITING:
+                request_durable_wait(
+                    kind=ACCESS_REQUEST_INTERRUPT_KIND,
+                    wait_id=request.request_id,
+                    reason={
+                        "kind": ACCESS_REQUEST_INTERRUPT_KIND,
+                        "access_request_id": request.request_id,
+                        "summary": f"Waiting for {LEVEL_WORDS[request.level]} access to "
+                        f"{requests.target_name(request.target)}.",
+                    },
+                    tool_name="request_access",
+                    tool_use_id=tool_use_id or "",
+                )
         return _request_result(request, requests)
 
     return _guarded(run)
@@ -385,7 +391,6 @@ ACCESS_TOOL_NAMES = frozenset(("list_my_access", "request_access", "restrict_acc
 PROVIDER = ToolProvider("access", ACCESS_TOOLS)
 
 __all__ = [
-    "ACCESS_REQUEST_INTERRUPT_NAME",
     "ACCESS_TOOLS",
     "ACCESS_TOOL_NAMES",
     "PROVIDER",

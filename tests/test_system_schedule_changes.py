@@ -20,7 +20,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from strands.interrupt import InterruptException
 
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_agents import access_runtime
@@ -175,8 +174,8 @@ def test_system_schedule_change_waits_for_a_person_then_applies_once(tmp_path: P
     assert _stored(lead, "hb_sched_team").paused_until is None
 
     call = ToolCall()
-    with pytest.raises(InterruptException):
-        run_apply_change(lead, staged["change_id"], call, reason="Pause the heartbeat for maintenance.")
+    waiting = run_apply_change(lead, staged["change_id"], call, reason="Pause the heartbeat for maintenance.")
+    assert waiting["status"] == "waiting", waiting
     request = stored_request(lead, call)
     assert request.kind is AccessRequestKind.CHANGE
     assert request.status is AccessRequestStatus.WAITING
@@ -217,8 +216,8 @@ def test_a_run_between_staging_and_approval_does_not_make_the_change_stale(tmp_p
     # The scheduler runs the schedule, which moves its next run time.
     assert lead._schedule_store.update_after_fire("hb_sched_ran") == AdvanceOutcome.ADVANCED
     call = ToolCall()
-    with pytest.raises(InterruptException):
-        run_apply_change(lead, staged["change_id"], call)
+    waiting = run_apply_change(lead, staged["change_id"], call)
+    assert waiting["status"] == "waiting", waiting
     decide(lead, call)
     assert lead._schedule_store.update_after_fire("hb_sched_ran") == AdvanceOutcome.ADVANCED  # and again while it waited
     applied = run_apply_change(lead, staged["change_id"], call)
@@ -296,8 +295,8 @@ def test_denied_system_schedule_change_is_not_applied(tmp_path: Path) -> None:
     staged = _call(lead, remove_scheduled_job, "hb_sched_keep", _version(lead, "hb_sched_keep"))
 
     call = ToolCall()
-    with pytest.raises(InterruptException):
-        run_apply_change(lead, staged["change_id"], call)
+    waiting = run_apply_change(lead, staged["change_id"], call)
+    assert waiting["status"] == "waiting", waiting
     decide(lead, call, AccessReviewChoice.DENY)
     denied = run_apply_change(lead, staged["change_id"], call)
 

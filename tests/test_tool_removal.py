@@ -1746,20 +1746,25 @@ def _seed_http_tool_with_impacts(world: dict, tool_id: str = "http:portainer", h
     return path
 
 
+def _propose_removal(world: dict[str, object], ctx: object, **kwargs: object) -> dict[str, object]:
+    import asyncio
+    import json
+
+    from custom_tools.providers.access_proposals import propose_access_change
+    from custom_tools.runtime_context import task_work
+
+    with task_work(world["lead"].test_task_id, can_pause=True):
+        return json.loads(asyncio.run(propose_access_change(tool_context=ctx, **kwargs)))
+
+
 def test_end_to_end_http_and_cli_tool_removal_through_propose_access_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A3 + C02: second admin approves HTTP + CLI removal, revoking grants/blocks/links/setup while keeping CLI binary."""
 
-    import asyncio
-    import json
-
-    from strands.interrupt import InterruptException
-
     from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
     from access_control.decisions import HandDownRefused
     from custom_messages.contracts.access_v2 import AccessReviewChoice
-    from custom_tools.providers.access_proposals import propose_access_change
     from secure_tool_broker.access_gate import REASON_UNLISTED_HOST
     from tests.broker_access_support import agent_context
     from tests.test_access_request_tools import Context
@@ -1800,18 +1805,17 @@ def test_end_to_end_http_and_cli_tool_removal_through_propose_access_change(
         access_runtime._runtime_access.cache_clear()
 
         ctx = Context("tooluse-remove-http-cli")
-        with pytest.raises(InterruptException):
-            asyncio.run(
-                propose_access_change(
-                    title="Remove retired Portainer and Demo CLI",
-                    reason="Both tools have been decommissioned.",
-                    tool_context=ctx,
-                    tool_removals=[{"tool_id": "http:portainer"}, {"tool_id": "cli:demo"}],
-                    # Also test C02 overlap: revoke_grant_ids naming a grant on a removed tool.
-                    revoke_grant_ids=["grant_lead_portainer"],
-                )
-            )
-        request_id = ctx.raised[0]["access_request_id"]
+        paused = _propose_removal(
+            world,
+            ctx,
+            title="Remove retired Portainer and Demo CLI",
+            reason="Both tools have been decommissioned.",
+            tool_removals=[{"tool_id": "http:portainer"}, {"tool_id": "cli:demo"}],
+            # Also test C02 overlap: revoke_grant_ids naming a grant on a removed tool.
+            revoke_grant_ids=["grant_lead_portainer"],
+        )
+        assert paused["status"] == "waiting", paused
+        request_id = paused["request_id"]
         waiting = service.store.get_request(request_id)
         assert waiting is not None and waiting.change is not None
         assert any(item.section == "tool_removal" and "http:portainer" in item.text for item in waiting.change.items)
@@ -1870,16 +1874,13 @@ def test_end_to_end_http_and_cli_tool_removal_through_propose_access_change(
         assert list(http_file.parent.glob(".removed-*.tmp")) == []
 
         # Resuming the paused propose_access_change call returns applied.
-        resumed = json.loads(
-            asyncio.run(
-                propose_access_change(
-                    title="Remove retired Portainer and Demo CLI",
-                    reason="Both tools have been decommissioned.",
-                    tool_context=ctx,
-                    tool_removals=[{"tool_id": "http:portainer"}, {"tool_id": "cli:demo"}],
-                    revoke_grant_ids=["grant_lead_portainer"],
-                )
-            )
+        resumed = _propose_removal(
+            world,
+            ctx,
+            title="Remove retired Portainer and Demo CLI",
+            reason="Both tools have been decommissioned.",
+            tool_removals=[{"tool_id": "http:portainer"}, {"tool_id": "cli:demo"}],
+            revoke_grant_ids=["grant_lead_portainer"],
         )
         assert resumed["status"] == "applied"
     finally:
@@ -1891,14 +1892,9 @@ def test_tool_removal_refuses_file_changed_or_symlinked_after_review_and_rolls_b
 ) -> None:
     """A3: file modified or symlinked after review is refused; authority failure inside apply_together restores the file."""
 
-    import asyncio
-
-    from strands.interrupt import InterruptException
-
     from access_control.decisions import AccessService, HandDownRefused
     from custom_agents import access_runtime
     from custom_messages.contracts.access_v2 import AccessReviewChoice
-    from custom_tools.providers.access_proposals import propose_access_change
     from tests.test_access_request_tools import Context
 
     world = _build_real_world(tmp_path, monkeypatch)
@@ -1914,16 +1910,15 @@ def test_tool_removal_refuses_file_changed_or_symlinked_after_review_and_rolls_b
 
         # 1. Propose removal, then modify file on disk before approval -> refused, file untouched.
         c1 = Context("tooluse-remove-modified")
-        with pytest.raises(InterruptException):
-            asyncio.run(
-                propose_access_change(
-                    title="Remove Portainer",
-                    reason="Retired.",
-                    tool_context=c1,
-                    tool_removals=[{"tool_id": "http:portainer"}],
-                )
-            )
-        req1 = c1.raised[0]["access_request_id"]
+        p1 = _propose_removal(
+            world,
+            c1,
+            title="Remove Portainer",
+            reason="Retired.",
+            tool_removals=[{"tool_id": "http:portainer"}],
+        )
+        assert p1["status"] == "waiting", p1
+        req1 = p1["request_id"]
         modified_bytes = original_bytes + b"\n# edited after review\n"
         http_file.write_bytes(modified_bytes)
         with pytest.raises(HandDownRefused, match="changed after the proposal was prepared"):
@@ -1947,16 +1942,15 @@ def test_tool_removal_refuses_file_changed_or_symlinked_after_review_and_rolls_b
         access_runtime._runtime_access.cache_clear()
 
         c2 = Context("tooluse-remove-auth-fail")
-        with pytest.raises(InterruptException):
-            asyncio.run(
-                propose_access_change(
-                    title="Remove Portainer",
-                    reason="Retired.",
-                    tool_context=c2,
-                    tool_removals=[{"tool_id": "http:portainer"}],
-                )
-            )
-        req2 = c2.raised[0]["access_request_id"]
+        p2 = _propose_removal(
+            world,
+            c2,
+            title="Remove Portainer",
+            reason="Retired.",
+            tool_removals=[{"tool_id": "http:portainer"}],
+        )
+        assert p2["status"] == "waiting", p2
+        req2 = p2["request_id"]
 
         # F6: fail may_revoke ONLY AFTER remove_proposed_tool_file has actually staged the file,
         # proving synchronous rollback in ProposalApplier._apply_items restores the staged file!
@@ -2011,16 +2005,15 @@ def test_tool_removal_refuses_file_changed_or_symlinked_after_review_and_rolls_b
         )
         service.store.create(admin_block)
         c3 = Context("tooluse-remove-real-cedar-precheck")
-        with pytest.raises(InterruptException):
-            asyncio.run(
-                propose_access_change(
-                    title="Remove Portainer Real Cedar Precheck",
-                    reason="Retired.",
-                    tool_context=c3,
-                    tool_removals=[{"tool_id": "http:portainer"}],
-                )
-            )
-        req3 = c3.raised[0]["access_request_id"]
+        p3 = _propose_removal(
+            world,
+            c3,
+            title="Remove Portainer Real Cedar Precheck",
+            reason="Retired.",
+            tool_removals=[{"tool_id": "http:portainer"}],
+        )
+        assert p3["status"] == "waiting", p3
+        req3 = p3["request_id"]
         remove_called = {"called": False}
 
         def _never_called(*args, **kwargs):
@@ -2045,14 +2038,9 @@ def test_tool_removal_crash_recovery_after_reopening_store(
 ) -> None:
     """A4: unconfirmed tool removal is reconciled after store reopen (restored if uncommitted, kept gone if committed)."""
 
-    import asyncio
-
-    from strands.interrupt import InterruptException
-
     from access_control.requests import DecisionOutcomeUnknown
     from custom_agents import access_runtime
     from custom_messages.contracts.access_v2 import AccessReviewChoice
-    from custom_tools.providers.access_proposals import propose_access_change
     from tests.access_decision_support import uncertain_store
     from tests.test_access_request_tools import Context
 
@@ -2068,16 +2056,15 @@ def test_tool_removal_crash_recovery_after_reopening_store(
         access_runtime._runtime_access.cache_clear()
 
         ctx = Context(f"tooluse-remove-crash-{committed}")
-        with pytest.raises(InterruptException):
-            asyncio.run(
-                propose_access_change(
-                    title="Remove Portainer",
-                    reason="Retired.",
-                    tool_context=ctx,
-                    tool_removals=[{"tool_id": "http:portainer"}],
-                )
-            )
-        req_id = ctx.raised[0]["access_request_id"]
+        paused = _propose_removal(
+            world,
+            ctx,
+            title="Remove Portainer",
+            reason="Retired.",
+            tool_removals=[{"tool_id": "http:portainer"}],
+        )
+        assert paused["status"] == "waiting", paused
+        req_id = paused["request_id"]
 
         with uncertain_store(monkeypatch, service.store, "apply_together", committed=committed):
             with pytest.raises(DecisionOutcomeUnknown, match="could not yet confirm"):
@@ -2115,14 +2102,9 @@ def test_tool_removal_recovery_refuses_to_overwrite_external_file_and_respects_g
 ) -> None:
     """A4 + C01: recover keeps externally recreated file, skips restore on non-matching GRANTED or WAITING+claimed_elsewhere, and retries PermissionError."""
 
-    import asyncio
-
-    from strands.interrupt import InterruptException
-
     from access_control.requests import DecisionOutcomeUnknown
     from custom_agents import access_runtime
     from custom_messages.contracts.access_v2 import AccessReviewChoice
-    from custom_tools.providers.access_proposals import propose_access_change
     from tests.access_decision_support import uncertain_store
     from tests.test_access_request_tools import Context
 
@@ -2141,16 +2123,15 @@ def test_tool_removal_recovery_refuses_to_overwrite_external_file_and_respects_g
 
         # Part 1: externally recreated file after crash is NOT overwritten; logs access_decision_artifact_changed.
         c1 = Context("tooluse-remove-external-recreate")
-        with pytest.raises(InterruptException):
-            asyncio.run(
-                propose_access_change(
-                    title="Remove Portainer",
-                    reason="Retired.",
-                    tool_context=c1,
-                    tool_removals=[{"tool_id": "http:portainer"}],
-                )
-            )
-        req1 = c1.raised[0]["access_request_id"]
+        p1 = _propose_removal(
+            world,
+            c1,
+            title="Remove Portainer",
+            reason="Retired.",
+            tool_removals=[{"tool_id": "http:portainer"}],
+        )
+        assert p1["status"] == "waiting", p1
+        req1 = p1["request_id"]
         with uncertain_store(monkeypatch, service.store, "apply_together", committed=False):
             with pytest.raises(DecisionOutcomeUnknown):
                 requests().decide(req1, owner, AccessReviewChoice.APPROVE)
@@ -2225,16 +2206,15 @@ def test_tool_removal_recovery_refuses_to_overwrite_external_file_and_respects_g
         http_file.write_bytes(original_bytes)
         access_runtime._runtime_access.cache_clear()
         c2 = Context("tooluse-remove-retry-restore")
-        with pytest.raises(InterruptException):
-            asyncio.run(
-                propose_access_change(
-                    title="Remove Portainer Retry",
-                    reason="Retired.",
-                    tool_context=c2,
-                    tool_removals=[{"tool_id": "http:portainer"}],
-                )
-            )
-        req2 = c2.raised[0]["access_request_id"]
+        p2 = _propose_removal(
+            world,
+            c2,
+            title="Remove Portainer Retry",
+            reason="Retired.",
+            tool_removals=[{"tool_id": "http:portainer"}],
+        )
+        assert p2["status"] == "waiting", p2
+        req2 = p2["request_id"]
         with uncertain_store(monkeypatch, service.store, "apply_together", committed=False):
             with pytest.raises(DecisionOutcomeUnknown):
                 requests().decide(req2, owner, AccessReviewChoice.APPROVE)
@@ -2493,15 +2473,10 @@ def test_f1_concurrent_removal_proposals_and_stalled_claim_never_resurrect_delet
 ) -> None:
     """F1: concurrent removal loser and stalled-claim wakeup after maintenance reconciliation never resurrect a deleted tool."""
 
-    import asyncio
-
-    from strands.interrupt import InterruptException
-
     import access_control.proposals as proposals_mod
     from access_control.decisions import HandDownRefused
     from custom_agents import access_runtime
     from custom_messages.contracts.access_v2 import AccessReviewChoice
-    from custom_tools.providers.access_proposals import propose_access_change
     from tests.test_access_request_tools import Context
 
     world = _build_real_world(tmp_path, monkeypatch)
@@ -2519,28 +2494,26 @@ def test_f1_concurrent_removal_proposals_and_stalled_claim_never_resurrect_delet
         access_runtime._runtime_access.cache_clear()
 
         c1 = Context("tooluse-f1-race-1")
-        with pytest.raises(InterruptException):
-            asyncio.run(
-                propose_access_change(
-                    title="Remove Race Tool 1",
-                    reason="Decommissioned.",
-                    tool_context=c1,
-                    tool_removals=[{"tool_id": "http:race"}],
-                )
-            )
-        req1 = c1.raised[0]["access_request_id"]
+        p1 = _propose_removal(
+            world,
+            c1,
+            title="Remove Race Tool 1",
+            reason="Decommissioned.",
+            tool_removals=[{"tool_id": "http:race"}],
+        )
+        assert p1["status"] == "waiting", p1
+        req1 = p1["request_id"]
 
         c2 = Context("tooluse-f1-race-2")
-        with pytest.raises(InterruptException):
-            asyncio.run(
-                propose_access_change(
-                    title="Remove Race Tool 2",
-                    reason="Decommissioned too.",
-                    tool_context=c2,
-                    tool_removals=[{"tool_id": "http:race"}],
-                )
-            )
-        req2 = c2.raised[0]["access_request_id"]
+        p2 = _propose_removal(
+            world,
+            c2,
+            title="Remove Race Tool 2",
+            reason="Decommissioned too.",
+            tool_removals=[{"tool_id": "http:race"}],
+        )
+        assert p2["status"] == "waiting", p2
+        req2 = p2["request_id"]
 
         real_remove = proposals_mod.remove_proposed_tool_file
         interleaved = {"done": False}
@@ -2577,16 +2550,15 @@ def test_f1_concurrent_removal_proposals_and_stalled_claim_never_resurrect_delet
         access_runtime._runtime_access.cache_clear()
 
         c3 = Context("tooluse-f1-stalled")
-        with pytest.raises(InterruptException):
-            asyncio.run(
-                propose_access_change(
-                    title="Remove Stalled Tool",
-                    reason="Decommissioned.",
-                    tool_context=c3,
-                    tool_removals=[{"tool_id": "http:stalled"}],
-                )
-            )
-        req3 = c3.raised[0]["access_request_id"]
+        p3 = _propose_removal(
+            world,
+            c3,
+            title="Remove Stalled Tool",
+            reason="Decommissioned.",
+            tool_removals=[{"tool_id": "http:stalled"}],
+        )
+        assert p3["status"] == "waiting", p3
+        req3 = p3["request_id"]
 
         real_apply_together = service.store.apply_together
         stall_state = {"reconciled": False}
@@ -2633,15 +2605,10 @@ def test_f2_refuses_new_unreviewed_grants_blocks_or_links_added_after_submission
 ) -> None:
     """F2: newly added grant, block, pending grant, or credential link after submission is refused without revoking."""
 
-    import asyncio
-
-    from strands.interrupt import InterruptException
-
     import access_control.proposals as proposals_mod
     from access_control.decisions import HandDownRefused
     from custom_agents import access_runtime
     from custom_messages.contracts.access_v2 import AccessReviewChoice
-    from custom_tools.providers.access_proposals import propose_access_change
     from tests.test_access_request_tools import Context
 
     world = _build_real_world(tmp_path, monkeypatch)
@@ -2658,16 +2625,15 @@ def test_f2_refuses_new_unreviewed_grants_blocks_or_links_added_after_submission
 
         # Submit removal when 0 grants, blocks, or links exist on http:clean.
         ctx = Context("tooluse-f2-clean")
-        with pytest.raises(InterruptException):
-            asyncio.run(
-                propose_access_change(
-                    title="Remove Clean Tool",
-                    reason="No longer needed.",
-                    tool_context=ctx,
-                    tool_removals=[{"tool_id": "http:clean"}],
-                )
-            )
-        req_id = ctx.raised[0]["access_request_id"]
+        paused = _propose_removal(
+            world,
+            ctx,
+            title="Remove Clean Tool",
+            reason="No longer needed.",
+            tool_removals=[{"tool_id": "http:clean"}],
+        )
+        assert paused["status"] == "waiting", paused
+        req_id = paused["request_id"]
         now = service.clock()
         owner_ref = SubjectRefV1(kind=SubjectKind.USER, id=owner.person_id)
 
@@ -2843,10 +2809,6 @@ def test_link_row_parsing_and_approval_succeed_when_owner_id_contains_on_or_colo
 ) -> None:
     """F2: link_id precedes free-form owner_id with ':' so ' on ' in owner_id never breaks impact locking."""
 
-    import asyncio
-
-    from strands.interrupt import InterruptException
-
     from access_control.tool_removals import (
         is_tool_removal_overview_row,
         parse_tool_removal_row_target,
@@ -2854,7 +2816,6 @@ def test_link_row_parsing_and_approval_succeed_when_owner_id_contains_on_or_colo
     )
     from custom_agents import access_runtime
     from custom_messages.contracts.access_v2 import AccessReviewChoice
-    from custom_tools.providers.access_proposals import propose_access_change
     from tests.test_access_request_tools import Context
 
     # Direct parser check with ' on ' and ':' inside owner_id, plus malformed detail rows.
@@ -2885,16 +2846,15 @@ def test_link_row_parsing_and_approval_succeed_when_owner_id_contains_on_or_colo
         )
 
         ctx = Context("tooluse-f2-owner-on")
-        with pytest.raises(InterruptException):
-            asyncio.run(
-                propose_access_change(
-                    title="Remove On-Call Tool",
-                    reason="Decommissioned.",
-                    tool_context=ctx,
-                    tool_removals=[{"tool_id": "http:oncall"}],
-                )
-            )
-        req_id = ctx.raised[0]["access_request_id"]
+        paused = _propose_removal(
+            world,
+            ctx,
+            title="Remove On-Call Tool",
+            reason="Decommissioned.",
+            tool_removals=[{"tool_id": "http:oncall"}],
+        )
+        assert paused["status"] == "waiting", paused
+        req_id = paused["request_id"]
         waiting = service.store.get_request(req_id)
         assert waiting is not None and waiting.change is not None
         assert is_tool_removal_overview_row(waiting.change.items[0]) is True

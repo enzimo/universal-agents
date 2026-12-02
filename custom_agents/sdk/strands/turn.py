@@ -3200,8 +3200,6 @@ class LLMTurnExecutor:
                 return work_yield_response
         self.effects.raise_if_stop_requested(turn.active_task_id)
         if wait_request is not None and isinstance(turn.msg_content, Task):
-            if self.effects.pause_for_durable_wait is None:
-                raise RuntimeError("Durable wait requested, but no pause_for_durable_wait effect is configured.")
             # Record tool calls done before waiting (started_wait=False so max_waits_per_task
             # counts only outbound waits) and release this turn's start notes BEFORE WAITING
             # is saved so a fast resolution cannot race with start-note release.
@@ -3211,7 +3209,6 @@ class LLMTurnExecutor:
             return await self.effects.pause_for_durable_wait(
                 wait_request=wait_request,
                 task=turn.msg_content,
-                msg_header=turn.msg_header,
                 msg_meta=turn.msg_meta,
             )
         turn.result = self._apply_agent_result_transformer(

@@ -103,23 +103,17 @@ from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError, set
 from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
 from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
 from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
     clear_answered_blocker,
     clear_human_interaction_blocker,
-    record_human_interaction_blocker,
 )
 from custom_agents.task_state_transitions import clear_answered_blocker_with_resume_note
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import (
-    ACCESS_REQUEST_ID_KEY,
-    ACCESS_REQUEST_IDS_KEY,
-    ACCESS_REQUEST_INTERRUPT_KIND,
     Task,
     TaskSteering,
     TaskSteeringInterruptRecord,
-    access_interrupt_request_ids,
 )
 from custom_messages.enums import (
     ProgressState,
@@ -1442,19 +1436,6 @@ async def _finish_resumed_turn(
     return content
 
 
-# Waits trusted code ends in this process (people decide in the Inbox or on
-# setup pages); never sent to a requester.
-_LOCAL_WAIT_KINDS = frozenset({ACCESS_REQUEST_INTERRUPT_KIND, TOOL_SETUP_RUN_KIND})
-
-
-def _is_local_wait(record: TaskSteeringInterruptRecord) -> bool:
-    return isinstance(record.reason, dict) and record.reason.get("kind") in _LOCAL_WAIT_KINDS
-
-
-def _is_access_request(record: TaskSteeringInterruptRecord) -> bool:
-    return isinstance(record.reason, dict) and record.reason.get("kind") == ACCESS_REQUEST_INTERRUPT_KIND
-
-
 def _is_setup_run(record: TaskSteeringInterruptRecord) -> bool:
     return isinstance(record.reason, dict) and record.reason.get("kind") == TOOL_SETUP_RUN_KIND
 
@@ -1495,11 +1476,10 @@ async def send_interrupt_request_for_result(
         )
         for interrupt in list(getattr(result, "interrupts", None) or [])
     ]
-    # Access requests wait here for a decision people make in the Inbox; only
-    # other interrupts ask the requester (the parent agent or the chat).
-    access_interrupts = [record for record in interrupt_records if _is_access_request(record)]
+    # Setup runs wait here until the setup workflow settles; only other
+    # interrupts ask the requester (the parent agent or the chat).
     setup_runs = [record for record in interrupt_records if _is_setup_run(record)]
-    upstream_interrupts = [record for record in interrupt_records if not _is_local_wait(record)]
+    upstream_interrupts = [record for record in interrupt_records if not _is_setup_run(record)]
     routing_key = None
     if upstream_interrupts:
         routing_key = await resolve_requester_routing_key(
@@ -1547,24 +1527,6 @@ async def send_interrupt_request_for_result(
         steering_id=steering.steering_id,
         start_notes=start_notes,
     )
-    if access_interrupts:
-        access_interrupt = access_interrupts[0]
-        assert isinstance(access_interrupt.reason, dict)
-        waited_ids = access_interrupt_request_ids(access_interrupt.reason)
-        await agent.task_manager.operations_runtime.run(
-            partial(record_human_interaction_blocker, agent.task_manager),
-            task.task_id,
-            {
-                "kind": ACCESS_REQUEST_BLOCKER,
-                ACCESS_REQUEST_ID_KEY: waited_ids[0] if waited_ids else "",
-                # One pause for a workflow's batch waits on every listed request.
-                ACCESS_REQUEST_IDS_KEY: waited_ids,
-                "interrupt_id": access_interrupt.interrupt_id,
-                "summary": str(access_interrupt.reason.get("summary") or ""),
-                "correlation_id": getattr(msg_meta, "msg_correlation_id", None),
-                "conversation_id": getattr(msg_meta, "conversation_id", None),
-            },
-        )
     staged_setup_run_ids: list[str] = []
     if setup_runs:
         # Stage setup runs (blocker record and run.interrupt_id) BEFORE
@@ -1605,7 +1567,7 @@ async def send_interrupt_request_for_result(
         ProgressState.WAITING,
         datetime.now(timezone.utc).isoformat(),
     )
-    if access_interrupts or staged_setup_run_ids:
+    if staged_setup_run_ids:
         await _make_pause_durable(agent, task.task_id)
     for run_id in staged_setup_run_ids:
         # set_up_tools paused the turn (now waiting); trusted code announces the workflow and opens its pages.

@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents.runtime_recovery import recover_runtime_after_restart
-from custom_agents.access_request_runtime import _resume_without_live_turn
+from custom_agents.access_request_runtime import _resume_waiting_task
 from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER, record_human_interaction_blocker
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_runtime_state import TurnStartNotes
@@ -192,9 +192,15 @@ async def test_restart_outcome_survives_another_access_wait(tmp_path: Path, save
     assert "Check the loaded settings" in pending
     # Another approval adds its own continuation; it cannot replace the
     # restart result before the next model invocation consumes it.
-    decision = SimpleNamespace(task_id=TASK_ID, request_id="another_request",
-                               status=AccessRequestStatus.GRANTED, decision_note="Continue")
-    await _resume_without_live_turn(agent, decision)
+    decision = SimpleNamespace(
+        task_id=TASK_ID,
+        request_id="another_request",
+        status=AccessRequestStatus.GRANTED,
+        decision=None,
+        decision_note="Continue",
+        change=None,
+    )
+    await _resume_waiting_task(agent, decision)
     directive = agent.task_manager.read_runtime_resume_directive(TASK_ID)
     assert directive is not None
     assert "runtime_restart_aaaaaaaaaaaa" in directive

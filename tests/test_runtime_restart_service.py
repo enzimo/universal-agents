@@ -28,8 +28,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from custom_tools.runtime_context import bound_task_id, pending_durable_wait, task_work
 from tests.tool_result_support import tool_json
-from strands.interrupt import Interrupt, InterruptException
 
 from access_control.entities import PersonPrincipal
 from assistant_gateway.config import GatewayInstanceConfig
@@ -124,18 +124,21 @@ def _report(agent, status: AgentStatus) -> None:
 
 
 class _Call:
-    """A Strands tool context for one apply_change call; pauses until answered."""
+    """A Strands tool context for one apply_change call; captures durable wait reasons."""
 
-    def __init__(self) -> None:
-        self.tool_use = {"toolUseId": "tooluse_restart", "name": "apply_change"}
-        self.response = None
+    def __init__(self, tool_use_id: str = "tooluse_restart") -> None:
+        self.tool_use = {"toolUseId": tool_use_id, "name": "apply_change"}
         self.reasons: list[dict] = []
 
-    def interrupt(self, name, reason=None):
-        if self.response is not None:
-            return self.response
-        self.reasons.append(reason)
-        raise InterruptException(Interrupt(id=f"interrupt-{name}", name=name, reason=reason))
+
+def _run_apply(agent, change_id: str, reason: str, call: _Call) -> dict:
+    task_id = bound_task_id() or "task_restart"
+    with task_work(task_id, can_pause=True):
+        result = tool_json(asyncio.run(apply_change._tool_func(change_id, reason, call)))
+        wait = pending_durable_wait()
+        if wait is not None:
+            call.reasons.append(dict(wait.reason))
+    return result
 
 
 def _make_agent(
@@ -204,7 +207,6 @@ def _decide(agent, call: _Call, choice: AccessReviewChoice = AccessReviewChoice.
     requests = access_runtime.runtime_requests(agent)
     owner = PersonPrincipal(agent.owner_id, TEAM, ("owner",))
     requests.decide(call.reasons[0]["access_request_id"], owner, choice, note=note)
-    call.response = {"kind": "access_request_decision", "status": choice.value}
 
 
 def _approve(agent, call: _Call, note: str = "") -> None:
@@ -239,14 +241,14 @@ def test_a_restart_waits_for_a_person_and_the_supervisor_accepts_it(agent) -> No
     plan = RuntimeRestartService(agent).stage(scope="manager", reason="Load the new model settings")
     call = _Call()
 
-    with pytest.raises(InterruptException):
-        asyncio.run(apply_change._tool_func(plan["change_id"], "Load the new model settings", call))
+    waiting = _run_apply(agent, plan["change_id"], "Load the new model settings", call)
+    assert waiting["status"] == "waiting", waiting
     assert not list(_requests_dir(agent).glob("*.json")), "nothing restarts before approval"
     request = access_runtime.runtime_requests(agent).service.store.get_request(call.reasons[0]["access_request_id"])
     assert request.change.kind == "runtime_restart" and "manager" in request.change.title
     assert request.change.summary.startswith("Restart ") and "manager" in request.change.summary
     _approve(agent, call, note="Go ahead, nobody is using it now")
-    applied = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "Load the new model settings", call)))
+    applied = _run_apply(agent, plan["change_id"], "Load the new model settings", _Call("tooluse_restart_resumed"))
 
     assert applied["status"] == "applied", applied
     assert applied["note"] == "Go ahead, nobody is using it now"
@@ -275,11 +277,11 @@ def test_a_restart_waits_for_a_person_and_the_supervisor_accepts_it(agent) -> No
 def test_a_denied_restart_returns_the_note(agent) -> None:
     plan = RuntimeRestartService(agent).stage(scope="manager", reason="Reload")
     call = _Call()
-    with pytest.raises(InterruptException):
-        asyncio.run(apply_change._tool_func(plan["change_id"], "Reload", call))
+    waiting = _run_apply(agent, plan["change_id"], "Reload", call)
+    assert waiting["status"] == "waiting", waiting
     _decide(agent, call, AccessReviewChoice.DENY, note="Not during office hours")
 
-    result = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "Reload", call)))
+    result = _run_apply(agent, plan["change_id"], "Reload", _Call("tooluse_restart_denied"))
 
     assert result["status"] == "denied" and result["note"] == "Not during office hours"
     assert not list(_requests_dir(agent).glob("*.json"))
@@ -289,19 +291,18 @@ def test_a_denied_restart_returns_the_note(agent) -> None:
 def _ask(agent, change_id: str, *, call_id: str = "tooluse_restart") -> _Call:
     """apply_change asks a person; the task waits for them, as the runtime records it."""
 
-    call = _Call()
-    call.tool_use["toolUseId"] = call_id
-    with pytest.raises(InterruptException):
-        asyncio.run(apply_change._tool_func(change_id, "Reload", call))
+    call = _Call(call_id)
+    waiting = _run_apply(agent, change_id, "Reload", call)
+    assert waiting["status"] == "waiting", waiting
     _set_state(agent, "task_restart", ProgressState.WAITING)
     return call
 
 
 def _resume(agent, change_id: str, call: _Call) -> dict:
-    """The person decided; the task runs again and the call returns."""
+    """The person decided; the task runs again on a fresh turn and applies the change."""
 
     _set_state(agent, "task_restart", ProgressState.IN_PROGRESS)
-    return tool_json(asyncio.run(apply_change._tool_func(change_id, "Reload", call)))
+    return _run_apply(agent, change_id, "Reload", _Call(f"{call.tool_use['toolUseId']}_resumed"))
 
 
 def _published(agent) -> list[dict]:
@@ -544,12 +545,11 @@ def test_the_supervisor_refuses_agent_restarts_without_an_approval(tmp_path: Pat
 
 def _dispatch_approved(agent, *, scope: str = "manager", call_id: str = "tooluse_restart") -> dict:
     plan = RuntimeRestartService(agent).stage(scope=scope, reason="Reload saved settings")
-    call = _Call()
-    call.tool_use["toolUseId"] = call_id
-    with pytest.raises(InterruptException):
-        asyncio.run(apply_change._tool_func(plan["change_id"], "Reload saved settings", call))
+    call = _Call(call_id)
+    waiting = _run_apply(agent, plan["change_id"], "Reload saved settings", call)
+    assert waiting["status"] == "waiting", waiting
     _approve(agent, call, note="Check the saved settings")
-    result = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "Reload saved settings", call)))
+    result = _run_apply(agent, plan["change_id"], "Reload saved settings", _Call(f"{call_id}_resumed"))
     assert result["status"] == "applied", result
     return plan
 
@@ -645,26 +645,21 @@ def test_failed_receipt_permissions_leave_request_retryable(agent, monkeypatch) 
 def test_manager_process_death_cannot_record_an_unpublished_all_restart(tmp_path: Path, death_at: str) -> None:
     """Another manager restart may stop the publisher on either side of rename."""
     script = """
-import asyncio, json, os, sys
+import json, os, sys
 from pathlib import Path
 import pytest
-from strands.interrupt import InterruptException
 from custom_agents import runtime_restart_service
 from custom_agents.runtime_restart_service import RuntimeRestartService
-from custom_tools.providers.changes import apply_change
-from tests.test_runtime_restart_service import _make_agent, _dispatch_approved, _Call, _approve
+from tests.test_runtime_restart_service import _make_agent, _dispatch_approved, _Call, _approve, _run_apply
 root, death_at = Path(sys.argv[1]), sys.argv[2]
 with pytest.MonkeyPatch.context() as patch:
     generator = _make_agent(root, patch)
     agent = next(generator)
     first = _dispatch_approved(agent, call_id='first_manager')
     second = RuntimeRestartService(agent).stage(scope='all', reason='Reload all processes')
-    call = _Call()
-    call.tool_use['toolUseId'] = 'second_all'
-    try:
-        asyncio.run(apply_change._tool_func(second['change_id'], 'Reload all', call))
-    except InterruptException:
-        pass
+    call = _Call('second_all')
+    waiting = _run_apply(agent, second['change_id'], 'Reload all', call)
+    assert waiting['status'] == 'waiting', waiting
     _approve(agent, call, note='Reload the gateway too')
     (root / 'plans.json').write_text(json.dumps({'first': first['change_id'], 'second': second['change_id']}))
     write = runtime_restart_service.atomic_write_json
@@ -673,7 +668,7 @@ with pytest.MonkeyPatch.context() as patch:
             write(path, payload, **kwargs)
         os._exit(73)
     patch.setattr(runtime_restart_service, 'atomic_write_json', interrupted_publication)
-    asyncio.run(apply_change._tool_func(second['change_id'], 'Reload all', call))
+    _run_apply(agent, second['change_id'], 'Reload all', _Call('second_all_resumed'))
 """
     child = subprocess.run([sys.executable, "-c", script, str(tmp_path), death_at], cwd=ROOT,
                            capture_output=True, text=True, timeout=30)

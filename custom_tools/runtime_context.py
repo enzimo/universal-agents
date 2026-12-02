@@ -152,16 +152,6 @@ def pending_durable_wait() -> DurableWaitRequest | None:
     return work.pending_wait if work is not None else None
 
 
-def can_pause_for_durable_wait() -> bool:
-    """Whether the active context is a pausable task turn with no pending or reserved wait."""
-
-    work = _task_work.get()
-    if work is None or not work.task_id or not work.can_pause:
-        return False
-    with work._wait_lock:
-        return work.pending_wait is None and not work._wait_reserved
-
-
 @contextmanager
 def durable_wait_reservation() -> Iterator[TaskWork]:
     """Reserve the turn's single durable-wait slot before creating any external wait record.

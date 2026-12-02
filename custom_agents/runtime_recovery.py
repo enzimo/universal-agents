@@ -579,6 +579,25 @@ async def recover_runtime_after_restart(agent: Any) -> None:
         if await agent.task_manager.operations_runtime.run(
             agent.task_manager.is_runnable_state, task_info.state
         ):
+            if has_pending_human_interaction(agent.task_manager, task_id):
+                # A saved wait blocker on a runnable task means a pause was
+                # already staged before the restart; return it to WAITING so
+                # the task does not run prematurely and its wait can resume it.
+                await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.append_history_entry,
+                    task_id,
+                    "Recovery found a saved wait record for this task; returned it to WAITING.",
+                    entry_type=TaskHistoryType.STATE_CHANGE,
+                    importance=TaskHistoryImportance.NORMAL,
+                    timestamp=now_ts,
+                )
+                await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.update_main_task_state,
+                    task_id,
+                    ProgressState.WAITING,
+                    now_ts,
+                )
+                continue
             await agent.task_manager.operations_runtime.run(
                 agent.task_manager.enqueue_task, task_id
             )

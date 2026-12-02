@@ -28,7 +28,6 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import ValidationError
 from strands import tool
-from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
 from custom_agents.generated_agent_provisioning import GeneratedAgentProvisioningService
@@ -238,8 +237,6 @@ async def mcp_connections(
     )
     try:
         outcome = await asyncio.to_thread(_propose_connection, agent, fields, reason or "", tool_context, confirmed)
-    except InterruptException:
-        raise
     except ValidationError as exc:
         return json.dumps({"status": "refused", "reason": f"The proposal is not valid: {exc.errors(include_url=False)}"})
     except (AuthorizationOff, PermissionError, *PROPOSAL_REFUSALS) as exc:

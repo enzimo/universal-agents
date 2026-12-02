@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 from typing import Any, Iterable, Mapping, Optional
 
+from custom_agents.sdk.strands.changes_first import NOT_RUN_TEXT, NOT_RUN_WAIT_TEXT
 from custom_agents.structured_llm_messages import is_worker_result_escalation
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery
@@ -137,12 +138,25 @@ def _tool_call(tool_use: Mapping[str, Any], excluded: set[str]) -> Optional[dict
     }
 
 
+def _is_not_run_result(tool_result: Mapping[str, Any]) -> bool:
+    content = tool_result.get("content")
+    if not isinstance(content, list):
+        return False
+    for part in content:
+        if isinstance(part, Mapping) and part.get("text") in (NOT_RUN_TEXT, NOT_RUN_WAIT_TEXT):
+            return True
+    return False
+
+
 def _apply_result(tool_result: Any, by_id: dict[str, dict[str, Any]]) -> None:
     if not isinstance(tool_result, Mapping):
         return
     call = by_id.get(str(tool_result.get("toolUseId") or ""))
     if call is not None:
-        call["status"] = str(tool_result.get("status") or "unknown")
+        if _is_not_run_result(tool_result):
+            call["status"] = "not_run"
+        else:
+            call["status"] = str(tool_result.get("status") or "unknown")
 
 
 def _action_content(action: Any) -> Any:

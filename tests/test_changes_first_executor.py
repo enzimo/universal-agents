@@ -29,9 +29,11 @@ from custom_agents.default_tools import builtin_tool_catalog
 from custom_agents.sdk.strands.changes_first import (
     DURABLE_WAIT_END_TURN_TEXT,
     NOT_RUN_TEXT,
+    NOT_RUN_WAIT_TEXT,
     ChangesFirstToolExecutor,
     DurableWaitStopHook,
 )
+from custom_agents.turn_work_notes import tool_calls_from_messages
 from custom_messages.enums import ChangeRecordKind
 from custom_tools.runtime_context import request_durable_wait, task_work
 
@@ -335,6 +337,13 @@ def test_the_shipped_catalog_names_which_calls_pause_the_turn(
 
 
 @tool
+def read_after() -> str:
+    """A read call listed after a waiting tool."""
+    CALLS.append("read_after")
+    return "after"
+
+
+@tool
 def wait_durably() -> str:
     """A tool that requests a durable wait without an in-process Strands interrupt."""
     CALLS.append("wait_durably")
@@ -342,15 +351,15 @@ def wait_durably() -> str:
     return json.dumps({"status": "waiting", "wait_id": "w-1"})
 
 
-def test_durable_wait_runs_first_skips_remaining_calls_and_stops_turn_without_second_model_call(
+def test_durable_wait_preserves_earlier_calls_skips_later_calls_as_not_run_and_stops_turn(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """C05: a pausing tool runs first, skips all remaining calls with NOT_RUN_TEXT, and exits the loop cleanly."""
+    """C05/C10: calls listed before a waiting tool run; later calls are skipped with NOT_RUN_WAIT_TEXT and logged as not_run."""
     CALLS.clear()
-    model = ScriptedModel([("read_note", {}), ("wait_durably", {}), ("change_b", {})])
+    model = ScriptedModel([("read_note", {}), ("wait_durably", {}), ("read_after", {})])
     agent = Agent(
         model=model,
-        tools=[read_note, wait_durably, change_b],
+        tools=[read_note, wait_durably, read_after],
         callback_handler=None,
         hooks=[DurableWaitStopHook()],
         tool_executor=ChangesFirstToolExecutor(
@@ -364,12 +373,20 @@ def test_durable_wait_runs_first_skips_remaining_calls_and_stops_turn_without_se
 
     assert result.stop_reason == "end_turn"
     assert model.steps == 1
-    assert CALLS == ["wait_durably"]
+    assert CALLS == ["read_note", "wait_durably"]
     results = step_results(agent)
     assert [r["toolUseId"] for r in results] == ["call-0", "call-1", "call-2"]
-    assert not_run(results[0])
+    assert results[0]["status"] == "success"
     assert results[1]["status"] == "success"
-    assert not_run(results[2])
+    assert results[2]["status"] == "error" and results[2]["content"][0]["text"] == NOT_RUN_WAIT_TEXT
     assert str(result).strip() == DURABLE_WAIT_END_TURN_TEXT
     assert "event=changes_first_step_stopped" in caplog.text
     assert "outcome=waiting" in caplog.text
+
+    # Turn work note records the skipped call as not_run rather than error (C10).
+    recorded = tool_calls_from_messages(agent.messages)
+    assert [(c["tool"], c["status"]) for c in recorded] == [
+        ("read_note", "success"),
+        ("wait_durably", "success"),
+        ("read_after", "not_run"),
+    ]
