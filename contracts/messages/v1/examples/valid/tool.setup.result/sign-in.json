@@ -2,7 +2,7 @@
   "protocol": "1.0-pre",
   "kind": "tool.setup.result",
   "message_id": "01928f3a-7b2c-7340-8000-000000000340",
-  "idempotency_key": "tool.setup.result:__nS-o7yq-8JgpwI7x6_WN-bznjBa69mzmJlYat1HHc",
+  "idempotency_key": "tool.setup.result:0zflcMQShzCuWFWOGiBi0EGWHTTLFJXWlBbsq0zHBgk",
   "issuer": {
     "installation": "install_example",
     "team": "team_example",
@@ -40,5 +40,5 @@
     "broker_session_id": "Tq3nW8yHs2LkP5vR0cXe7A"
   },
   "body_digest": "209NUqfGftuwEFRdPynQA6mBQVFO-jB-bYKR7lBYVSk",
-  "signature": "sR1XwewDFyp6mwkUfo_-UXnM-CG2CBJviqD3AohKi-vHZh8YD2IM_Ayb0lKrwNqQWOxrXKPYd8SPIOYADKPqDw"
+  "signature": "Q1mnFwg24sMWnPN7S51oHC1-7YQxjqTSMFDihjRqiHHsspvrbio2B1nlNMykpzwuMoUHl7OE4XH_cuzkN2HQDw"
 }

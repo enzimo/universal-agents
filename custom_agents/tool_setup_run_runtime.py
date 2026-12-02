@@ -302,7 +302,6 @@ def _chat_envelope(agent: Any, content: Any, task_info: Any, *, key: str, correl
         instance_config_path=getattr(agent, "instance_config_path", None),
         team_id=agent.team_id,
         requester_type=getattr(meta, "requester_type", None),
-        preserve_reply_edge=isinstance(content, UserNotification),
     )
     if not route:
         raise RuntimeError("No route reaches the person's chat.")
@@ -368,8 +367,10 @@ async def _announce_workflow(agent: Any, run: ToolSetupRunV1) -> ToolSetupRunV1:
 async def send_setup_request(agent: Any, request: ToolSetupRequestV1, task_info: Any) -> None:
     """Send one setup page request to the gateway for the person's chat (module docstring)."""
 
+    from custom_agents.protocol1_work import send_agent_outbound
+
     envelope, route = _chat_envelope(agent, request, task_info, key=request.setup_request_id)
-    await agent.team_comms.send_message(message=envelope, routing_key=route)
+    await send_agent_outbound(agent, message=envelope, routing_key=route)
 
 
 def _page_reason(run: ToolSetupRunV1, piece: RunPieceV1, name: str) -> str:
@@ -1029,6 +1030,40 @@ def outcome_for(agent: Any, run: ToolSetupRunV1) -> dict[str, Any]:
     return outcome(run, _names(agent, run))
 
 
+async def _advance_expired_tool_setup_run(
+    owner_agent: Any,
+    expired_result: ToolSetupResultV1,
+    task_id: str,
+) -> None:
+    """Apply an outbox-expired ``ToolSetupResultV1`` and continue the setup run on the agent loop (C06, C09)."""
+
+    applied = await apply_page_result(owner_agent, expired_result)
+    if applied.outcome is PageResultOutcome.APPLIED:
+        task_manager = getattr(owner_agent, "task_manager", None)
+        if task_manager is None:
+            task_info = None
+        else:
+            ops_runtime = getattr(task_manager, "operations_runtime", None)
+            if ops_runtime is not None and callable(getattr(ops_runtime, "run", None)):
+                task_info = await ops_runtime.run(task_manager.get_task_info, task_id)
+            else:
+                task_info = task_manager.get_task_info(task_id)
+        header = getattr(task_info, "header", None)
+        meta = getattr(task_info, "meta", None)
+        await continue_after_page_result(owner_agent, expired_result, applied, header, meta)
+
+
+def register_outbox_expiry_hook() -> None:
+    """Register the expired ``tool.setup.request`` outbox handler (one-way import into ``protocol1_work``)."""
+
+    from custom_agents.protocol1_work import register_expired_tool_setup_handler
+
+    register_expired_tool_setup_handler(_advance_expired_tool_setup_run)
+
+
+register_outbox_expiry_hook()
+
+
 __all__ = [
     "AppliedPageResult",
     "PageResultOutcome",
@@ -1039,6 +1074,7 @@ __all__ = [
     "mark_page_result_handled",
     "on_access_decided",
     "outcome_for",
+    "register_outbox_expiry_hook",
     "resume_ended_setup_runs",
     "resume_without_paused_turn",
     "run_repository",

@@ -3941,12 +3941,14 @@ person which command to run or asking whether to start:
    pauses the turn with a local Strands interrupt (`tool_setup_run`), which
    `task_steering_runtime` keeps local like access requests and records as the
    task's blocker. `custom_agents/tool_setup_run_runtime.py` then opens every
-   page that may start (one `ToolSetupRequestV1` per page to the gateway's
-   route for the person's chat, all at once), hands the worker its access with
-   `AccessRequests.give` once TeamLead holds it, applies each
-   `ToolSetupResultV1` and access decision, offers an expired or unwatched
-   page again (at most three per tool and kind), stops at a closed page or a
-   denial, and resumes the turn: the live interrupt is answered, or after an
+   page that may start (one signed protocol 1 `tool.setup.request` per page to
+   the gateway's edge queue for the person's chat, carrying `delivery_ref`,
+   `root_task` authority, and `step_id` persisted on `gateway_tool_setups`, all
+   at once), hands the worker its access with
+   `AccessRequests.give` once TeamLead holds it, applies each signed
+   `tool.setup.result` (`ToolSetupResultV1`) and access decision, offers an
+   expired or unwatched page again (at most three per tool and kind), stops at
+   a closed page or a denial, and resumes the turn: the live interrupt is answered, or after an
    agent restart the task resumes from a directive with the same compact
    result. The call returns per tool `ready` and `what_happened`.
    The task's record of the wait (its `tool_setup_run` blocker) stays until
@@ -8134,28 +8136,41 @@ They serve the team's address (`svc.team`) and answer, so far:
 **Delivery references and protocol 1 gateway work** (`custom_transport.protocol1.delivery_refs`,
 `assistant_gateway.protocol1_work`, `custom_agents.protocol1_work`, `team_services.work_inbox`):
 a person's request (`task.request`), result (`task.result`), question (`task.question`),
-answer (`task.answer`), notice (`person.notify`), and delivery receipt (`delivery.receipt`)
-travel as signed protocol 1 durable frames through persistent SQLite/PostgreSQL outboxes
+answer (`task.answer`), notice (`person.notify`), delivery receipt (`delivery.receipt`),
+credential and manual-signup forms (`credential.form.request` and `credential.form.result`),
+and tool setup (`tool.setup.request` and `tool.setup.result`) travel as signed protocol 1
+durable frames through persistent SQLite/PostgreSQL outboxes
 (`custom_transport.protocol1.durable_outbox`, sign-once saved bytes, copy-first to
 `UA1_TEAM_WORK_<team>`, backoff on JetStream `10077`) and pull receivers
 (`custom_transport.protocol1.durable_receiver` on `PullRunner(bind_only=True)` with
 atomic domain + replay-ledger transactions in `storage.protocol1_replay_ledger`).
+Kept `credential.form.result` and `tool.setup.result` sends sign and publish directly to the
+currently known lead with `/audience/id` in their idempotency key so resending to a
+replacement lead inside NATS's 600-second duplicate window is never dropped; recovered
+credential-form and tool-setup results wait until team records confirm the routed lead
+(`route_not_confirmed`) and wake on `confirm_lead` / `set_lead`.
 Every chat is named on the wire and in agent-side state only by an opaque `delivery_ref`
 (`dr_` plus a keyed HMAC-SHA256 of the gateway's session key, using
 `InstanceLayout.trust_delivery_ref_key_path`, mode 0600) and `delivery_mode`; no agent-side
-record, prompt, or `notify_user` result holds chat, channel, or account ids. Each gateway
-reads only its own `edge~<team>~<edge>` consumer(s) on `UA1_EDGE_WORK_<team>` (provisioned
-by the authority from explicit, disjoint per-team `edges` in `trust/expected-hosts.json`)
-and resolves `delivery_ref` strictly from its own sessions, requests, and scheduled targets
-(logging and refusing unknown references, never guessing). Attachments and oversized text
-travel through `UA1_BLOBS` (`OBJ_UA1_BLOBS`) with SHA-256 verification and owner-tracked
-retention (`TeamWorkInbox` records `root_task_id -> request_id` on `task.request` copies
-and starts retention countdown when the lead's terminal root `task.result` copy arrives;
-departure deletion in `team.delete_person_data` also passes the departing person's
-`delivery_refs` so dead-letter raw copies naming them only by `delivery_ref` are deleted).
-First-start upgrades from 0.9 run `instance_upgrades.gateway_work` (`state/upgrades/gateway-work.json`)
-to convert stored chat fields to delivery references, backfill gateway `edges`, and set aside
-old queued messages of moved kinds in `<prefix>_WORK` as `upgrade_old_format`.
+record, prompt, form/setup frame, or `notify_user` result holds chat, channel, or account ids.
+Each gateway reads only its own `edge~<team>~<edge>` consumer(s) on `UA1_EDGE_WORK_<team>`
+(provisioned by the authority from explicit, disjoint per-team `edges` in
+`trust/expected-hosts.json`), accepts `credential.form.request` and `tool.setup.request` only
+from a verified `lead_host` (`agent_role == "lead"`) with a matching `root_task` authority
+token, and resolves `delivery_ref` strictly from its own sessions, requests, and scheduled
+targets (logging and refusing unknown references, never guessing). Attachments, oversized
+text, and non-secret credential form `template_variant` JSON travel through `UA1_BLOBS`
+(`OBJ_UA1_BLOBS`) with SHA-256 verification and owner-tracked retention (`TeamWorkInbox`
+records `root_task_id -> request_id` on `task.request` copies and starts retention countdown
+when the lead's terminal root `task.result` copy arrives; departure deletion in
+`team.delete_person_data` also passes the departing person's `delivery_refs` so dead-letter
+raw copies—including set-aside `credential.form.request` and `tool.setup.request` frames
+naming them only by `delivery_ref`—are deleted).
+First-start upgrades from 0.9 (and stage-1 to stage-2 upgrades from earlier 0.10 builds) run
+`instance_upgrades.gateway_work` (`state/upgrades/gateway-work.json`, `stage: 2`) to convert
+stored chat fields to delivery references, backfill gateway `edges`, and set aside old queued
+messages of moved kinds (including credential form, manual signup, and tool setup messages)
+in `<prefix>_WORK` as `upgrade_old_format`.
 
 Every other operation is answered `unsupported` at once; today's team operations still
 run in the team lead's process and move here one family at a time.

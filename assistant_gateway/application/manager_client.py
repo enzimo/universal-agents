@@ -25,8 +25,11 @@ from assistant_gateway.application.reply_leftovers import ArrivalRoute, ReplyLef
 from custom_messages.contracts.control_v1 import AgentStatus, SystemStatusMessage
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
+    SecureCredentialCollectionResult,
     SignupAutomationRequest,
+    SignupAutomationResult,
     ToolSetupRequestV1,
+    ToolSetupResultV1,
 )
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import GATEWAY_MANAGER_CONTROL_TYPES, MessageEnvelope
@@ -42,6 +45,17 @@ ManagerTransitionHandler = Callable[
 ]
 TraceEnabled = Callable[[], bool]
 _MANAGER_CONTROL_TYPES = GATEWAY_MANAGER_CONTROL_TYPES
+_PROTOCOL1_MOVED_OPERATIONAL_TYPES = (
+    Task,
+    TaskQuery,
+    UserNotification,
+    SecureCredentialCollectionRequest,
+    SecureCredentialCollectionResult,
+    SignupAutomationRequest,
+    SignupAutomationResult,
+    ToolSetupRequestV1,
+    ToolSetupResultV1,
+)
 
 
 @dataclass(frozen=True)
@@ -379,6 +393,16 @@ class GatewayManagerClient:
 
         return correlation_id in self.pending_response_ids
 
+    def has_reply_wait(
+        self,
+        correlation_id: str,
+        *,
+        task_id: str | None = None,
+    ) -> bool:
+        """Return whether an open reply wait exists for the exact ``(correlation_id, task_id)`` pair."""
+
+        return (correlation_id, task_id) in self._response_queues
+
     def pending_response_correlation_ids(self) -> tuple[str, ...]:
         """Requests the gateway is still waiting on the agent to answer."""
 
@@ -414,7 +438,7 @@ class GatewayManagerClient:
             task_id = content.task_id
         elif isinstance(content, TaskSteering):
             task_id = content.target_task_id
-        elif isinstance(content, (TaskQuery, SecureCredentialCollectionRequest, ToolSetupRequestV1, SignupAutomationRequest)):
+        elif isinstance(content, (TaskQuery, SecureCredentialCollectionRequest, ToolSetupRequestV1)):
             task_id = content.parent_task_id
         elif isinstance(content, UserNotification):
             task_id = content.source_task_id
@@ -455,28 +479,6 @@ class GatewayManagerClient:
         header = getattr(envelope, "msg_header", None)
         content = getattr(envelope, "msg_content", None)
         correlation_id = getattr(meta, "msg_correlation_id", None)
-        # Non-moved step 6b forms emitted during a protocol 1 task arrive without a
-        # gateway-local correlation_id; match them to their waiting parent_task_id.
-        if (
-            isinstance(
-                content,
-                (SecureCredentialCollectionRequest, ToolSetupRequestV1, SignupAutomationRequest),
-            )
-            and content.parent_task_id
-            and not (correlation_id and self._response_targets(correlation_id, envelope))
-        ):
-            matching_corrs = [
-                wait_corr
-                for (wait_corr, wait_task_id) in self._response_queues
-                if wait_task_id == content.parent_task_id
-            ]
-            if len(matching_corrs) == 1:
-                correlation_id = matching_corrs[0]
-                if meta is not None:
-                    envelope = envelope.model_copy(
-                        update={"msg_meta": meta.model_copy(update={"msg_correlation_id": correlation_id})}
-                    )
-                    meta = envelope.msg_meta
         if correlation_id and correlation_id in self._control_queues:
             await self._control_queues[correlation_id].put(envelope)
             return
@@ -538,8 +540,20 @@ class GatewayManagerClient:
         header = getattr(envelope, "msg_header", None)
         if getattr(header, "from_agent_id", None) == self.settings.response_route:
             return
+        content = getattr(envelope, "msg_content", None)
         meta = getattr(envelope, "msg_meta", None)
         correlation_id = getattr(meta, "msg_correlation_id", None)
+        if isinstance(content, _PROTOCOL1_MOVED_OPERATIONAL_TYPES):
+            self._logger.warning(
+                "Refused an obsolete wrapper message on legacy operational route; "
+                "this message kind moved to protocol 1 (F13). "
+                "event=gateway_legacy_operational_moved_kind_refused message_class=%s "
+                "message_id=%s correlation_id=%s",
+                type(content).__name__,
+                getattr(header, "message_id", None),
+                correlation_id,
+            )
+            return
         if correlation_id and correlation_id in self._control_queues:
             await self._control_queues[correlation_id].put(envelope)
             return

@@ -1977,7 +1977,9 @@ async def _watch_credential_form(
 
 
 def _credential_form_gateway(tmp_path: Path):
-    """An opened form's gateway with real SQLite state and captured chat events."""
+    """An opened form's gateway with real SQLite state, protocol 1 bridge, and captured chat events."""
+
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
 
     config = _build_test_config(tmp_path)
     events: list = []
@@ -1987,6 +1989,7 @@ def _credential_form_gateway(tmp_path: Path):
         event_sink=events.append,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
     )
+    attach_gateway_protocol1_work(gateway)
     gateway.state_store.create_session(
         session_key="session_1",
         conversation_id="conv_1",
@@ -2001,11 +2004,28 @@ def _credential_form_gateway(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_credential_form_closes_when_manager_delivery_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    gateway, events, request = _credential_form_gateway(tmp_path)
+    from dataclasses import replace
 
-    gateway._manager_client.publish_durable = AsyncMock(side_effect=[RuntimeError("Gateway is not connected"), None])
+    from tests.protocol1_work_support import gateway_protocol1_harness
+
+    gateway, events, request = _credential_form_gateway(tmp_path)
+    p1 = gateway_protocol1_harness(gateway)
+    gateway._credential_workflow._settings = replace(gateway._credential_workflow._settings, poll_interval_seconds=0.01)
+    monkeypatch.setattr("assistant_gateway.application.credential_workflow.SECURE_RESULT_RETRY_MIN_SECONDS", 0.01)
+    attempts = 0
+    real_publish = p1.js.publish
+
+    async def fail_once(subject: str, payload: bytes, *, headers=None, timeout=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("Gateway is not connected")
+        return await real_publish(subject, payload, headers=headers, timeout=timeout)
+
+    p1.js.publish = fail_once  # type: ignore[method-assign]
     await _watch_credential_form(gateway, monkeypatch, request, "credential_stored")
-    assert gateway._manager_client.publish_durable.await_count == 2
+    assert attempts == 2
+    assert len(p1.js.credential_form_results()) == 1
 
     [closing] = [event for event in events if event.message_type == "secure_credential_result"]
     assert closing.correlation_id == request.credential_request_id
@@ -2018,19 +2038,16 @@ async def test_a_declined_credential_form_closes_and_tells_the_task_declined(
 ) -> None:
     """The person chose Decline on the broker's form: the watch ends, the chat says so, the task hears declined."""
 
+    from tests.protocol1_work_support import decode_captured_credential_form_result, gateway_protocol1_harness
+
     gateway, events, request = _credential_form_gateway(tmp_path)
-    gateway._manager_client.publish_durable = AsyncMock(return_value=None)
+    p1 = gateway_protocol1_harness(gateway)
     await _watch_credential_form(gateway, monkeypatch, request, "credential_declined")
 
     [closing] = [event for event in events if event.message_type == "secure_credential_result"]
     assert closing.correlation_id == request.credential_request_id
     assert closing.text == "The secure form for `bifrost_virtual_key` was declined: nothing was stored or deleted."
-    sent = [
-        value.msg_content
-        for call in gateway._manager_client.publish_durable.await_args_list
-        for value in (*call.args, *call.kwargs.values())
-        if hasattr(value, "msg_content")
-    ]
+    sent = [decode_captured_credential_form_result(frame) for frame in p1.js.credential_form_results()]
     assert [result.status for result in sent] == ["credential_declined"]
 
 
@@ -2040,7 +2057,15 @@ async def test_a_credential_form_ending_while_no_team_lead_is_known_never_ends_t
 ) -> None:
     """The watcher keeps the result and retries; the person's running request is never marked finished."""
 
+    from dataclasses import replace
+
+    from custom_messages.wire.frame import idempotency_key as wire_idempotency_key
+    from tests.protocol1_work_support import decode_captured_credential_form_result, gateway_protocol1_harness
+
     gateway, _events, request = _credential_form_gateway(tmp_path)
+    p1 = gateway_protocol1_harness(gateway)
+    gateway._credential_workflow._settings = replace(gateway._credential_workflow._settings, poll_interval_seconds=0.01)
+    monkeypatch.setattr("assistant_gateway.application.credential_workflow.SECURE_RESULT_RETRY_MIN_SECONDS", 0.01)
     gateway.state_store.record_request(
         correlation_id="corr_1", session_key="session_1", request_kind="interactive", request_text="Store my key",
         conversation_id="conv_1", followup_to_task_id=None, status="waiting_for_credential",
@@ -2048,8 +2073,6 @@ async def test_a_credential_form_ending_while_no_team_lead_is_known_never_ends_t
     )
     lead = gateway._manager_client.manager_id
     gateway._manager_client._manager_id = None
-    publish = AsyncMock()
-    gateway._manager_client.publish_durable = publish
     monkeypatch.setattr(
         gateway._secure_broker,
         "get_collection_status",
@@ -2061,35 +2084,37 @@ async def test_a_credential_form_ending_while_no_team_lead_is_known_never_ends_t
             }
         ),
     )
-    sleeps = 0
     while_waiting: list[tuple[str, str | None]] = []
 
-    async def lead_back_on_the_retry(_seconds) -> None:
-        # The first wait is the watcher's poll; the second is the result's retry.
-        nonlocal sleeps
-        sleeps += 1
-        if sleeps >= 2:
-            record = gateway.state_store.get_request("corr_1")
-            while_waiting.append((record.status, record.run_state))
-            gateway._manager_client._manager_id = lead
-
-    monkeypatch.setattr(broker_session_watch_module.asyncio, "sleep", lead_back_on_the_retry)
-    await gateway._credential_workflow.poll_session(
-        status_url="http://127.0.0.1:18600/v1/credential-collection/sessions/session_123",
-        session_id="session_123",
-        request_content=request,
-        correlation_id="corr_1",
-        conversation_id="conv_1",
-        session_key="session_1",
+    watch = asyncio.create_task(
+        gateway._credential_workflow.poll_session(
+            status_url="http://127.0.0.1:18600/v1/credential-collection/sessions/session_123",
+            session_id="session_123",
+            request_content=request,
+            correlation_id="corr_1",
+            conversation_id="conv_1",
+            session_key="session_1",
+        )
     )
+    for _ in range(100):
+        if gateway._credential_workflow._kept_result_wakes:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.03)
+    record = gateway.state_store.get_request("corr_1")
+    while_waiting.append((record.status, record.run_state))
+    assert p1.js.credential_form_results() == []
+    gateway._manager_client._manager_id = lead
+    gateway._credential_workflow.wake_kept_results()
+    await asyncio.wait_for(watch, timeout=5.0)
 
     assert while_waiting == [("waiting_for_credential", "running")], "no finished status while the result waits"
-    [call] = publish.await_args_list
-    envelope = call.args[0]
-    assert isinstance(envelope.msg_content, SecureCredentialCollectionResult)
-    assert call.kwargs["routing_key"] == lead
-    assert envelope.msg_header.idempotency_key == (
-        f"secure_result:secure_credential_collection_result:{request.credential_request_id}:{lead}"
+    [frame] = p1.js.credential_form_results()
+    decoded = decode_captured_credential_form_result(frame)
+    assert isinstance(decoded, SecureCredentialCollectionResult)
+    assert frame.frame["audience"]["id"] == lead
+    assert frame.idempotency_key == wire_idempotency_key(
+        "credential.form.result", request.credential_request_id, lead
     )
     after = gateway.state_store.get_request("corr_1")
     assert (after.status, after.run_state) == ("waiting_for_credential_result", "running")
@@ -2097,15 +2122,20 @@ async def test_a_credential_form_ending_while_no_team_lead_is_known_never_ends_t
 
 @pytest.mark.asyncio
 async def test_credential_form_closes_before_stalled_manager_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.protocol1_work_support import gateway_protocol1_harness
+
     gateway, events, request = _credential_form_gateway(tmp_path)
+    p1 = gateway_protocol1_harness(gateway)
     entered = asyncio.Event()
     release = asyncio.Event()
+    real_publish = p1.js.publish
 
-    async def stalled_publish(*args, **kwargs):
+    async def stalled_publish(subject: str, payload: bytes, *, headers=None, timeout=None):
         entered.set()
         await release.wait()
+        return await real_publish(subject, payload, headers=headers, timeout=timeout)
 
-    gateway._manager_client.publish_durable = stalled_publish
+    p1.js.publish = stalled_publish  # type: ignore[method-assign]
     watch = asyncio.create_task(_watch_credential_form(gateway, monkeypatch, request, "credential_stored"))
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
@@ -2122,20 +2152,25 @@ async def test_credential_form_closes_before_stalled_manager_delivery(tmp_path: 
 async def test_credential_result_reaches_manager_while_chat_delivery_stalls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from tests.protocol1_work_support import gateway_protocol1_harness
+
     gateway, _events, request = _credential_form_gateway(tmp_path)
+    p1 = gateway_protocol1_harness(gateway)
     closing_started = asyncio.Event()
     published = asyncio.Event()
     release = asyncio.Event()
+    real_publish = p1.js.publish
 
     async def stalled_emit(_event):
         closing_started.set()
         await release.wait()
 
-    async def publish(*args, **kwargs):
+    async def publish(subject: str, payload: bytes, *, headers=None, timeout=None):
         published.set()
+        return await real_publish(subject, payload, headers=headers, timeout=timeout)
 
     monkeypatch.setattr(gateway._credential_workflow._event_output, "emit", stalled_emit)
-    gateway._manager_client.publish_durable = publish
+    p1.js.publish = publish  # type: ignore[method-assign]
     watch = asyncio.create_task(_watch_credential_form(gateway, monkeypatch, request, "credential_stored"))
     try:
         await asyncio.wait_for(published.wait(), timeout=5)
@@ -2150,7 +2185,10 @@ async def test_credential_result_reaches_manager_while_chat_delivery_stalls(
 async def test_credential_watcher_shutdown_cancels_both_deliveries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from tests.protocol1_work_support import gateway_protocol1_harness
+
     gateway, _events, request = _credential_form_gateway(tmp_path)
+    p1 = gateway_protocol1_harness(gateway)
     chat_started = asyncio.Event()
     manager_started = asyncio.Event()
     chat_stopped = asyncio.Event()
@@ -2171,7 +2209,7 @@ async def test_credential_watcher_shutdown_cancels_both_deliveries(
             manager_stopped.set()
 
     monkeypatch.setattr(gateway._credential_workflow._event_output, "emit", stalled_emit)
-    gateway._manager_client.publish_durable = stalled_publish
+    p1.js.publish = stalled_publish  # type: ignore[method-assign]
     gateway._credential_workflow._watches.start(
         _watch_credential_form(gateway, monkeypatch, request, "credential_stored"), name="credential-shutdown-test"
     )
@@ -2189,8 +2227,10 @@ async def test_credential_watcher_shutdown_cancels_both_deliveries(
 async def test_missing_credential_form_has_an_unknown_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, http_status: int
 ) -> None:
+    from tests.protocol1_work_support import decode_captured_credential_form_result, gateway_protocol1_harness
+
     gateway, events, request = _credential_form_gateway(tmp_path)
-    gateway._manager_client.publish_durable = AsyncMock()
+    p1 = gateway_protocol1_harness(gateway)
     monkeypatch.setattr(
         gateway._secure_broker,
         "get_collection_status",
@@ -2212,7 +2252,8 @@ async def test_missing_credential_form_has_an_unknown_result(
         "The secure form for `bifrost_virtual_key` could not be checked. "
         "The gateway cannot confirm whether anything was stored or changed."
     )
-    result = gateway._manager_client.publish_durable.await_args.args[0].msg_content
+    [frame] = p1.js.credential_form_results()
+    result = decode_captured_credential_form_result(frame)
     assert result.status == "credential_unavailable"
     assert result.error == "Credential collection result could not be confirmed."
     assert result.message == "The gateway cannot confirm whether anything was stored or changed."
@@ -2224,7 +2265,6 @@ async def test_credential_form_deadline_does_not_claim_no_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_fails: bool
 ) -> None:
     gateway, events, request = _credential_form_gateway(tmp_path)
-    gateway._manager_client.publish_durable = AsyncMock()
     clock = _FixedGatewayClock(datetime.now(timezone.utc))
     monkeypatch.setattr(gateway._credential_workflow, "_clock", clock)
     monkeypatch.setattr(gateway._secure_broker, "_collection_ttl_seconds", 60)
@@ -2253,6 +2293,8 @@ async def test_credential_form_deadline_does_not_claim_no_change(
 async def test_a_credential_form_that_never_opened_posts_no_closing_line(tmp_path: Path) -> None:
     """The broker refused to open the form: the task hears, but there was no card to close."""
 
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
+
     config = _build_test_config(tmp_path)
     events: list = []
     gateway = UserGateway(
@@ -2261,13 +2303,13 @@ async def test_a_credential_form_that_never_opened_posts_no_closing_line(tmp_pat
         event_sink=events.append,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
     )
+    p1 = attach_gateway_protocol1_work(gateway)
     gateway.state_store.create_session(
         session_key="session_1",
         conversation_id="conv_1",
         manager_agent_id=config.manager.manager_agent_id,
         owner_canonical_user_id=config.user.canonical_user_id,
     )
-    gateway._manager_client.publish_durable = AsyncMock()
 
     await gateway._credential_workflow.fail_unmatched_collection_request(
         request_content=SecureCredentialCollectionRequest(
@@ -2279,7 +2321,7 @@ async def test_a_credential_form_that_never_opened_posts_no_closing_line(tmp_pat
         session_key="session_1",
     )
 
-    gateway._manager_client.publish_durable.assert_awaited_once()
+    assert len(p1.js.credential_form_results()) == 1
     assert [event for event in events if event.message_type == "secure_credential_result"] == []
 
 
@@ -2313,6 +2355,8 @@ async def test_a_finished_credential_form_posts_one_line_that_closes_its_card(
     until the agent's final answer, however long the agent worked on.
     """
 
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
+
     config = _build_test_config(tmp_path)
     events: list = []
     gateway = UserGateway(
@@ -2321,13 +2365,13 @@ async def test_a_finished_credential_form_posts_one_line_that_closes_its_card(
         event_sink=events.append,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
     )
+    p1 = attach_gateway_protocol1_work(gateway)
     gateway.state_store.create_session(
         session_key="session_1",
         conversation_id="conv_1",
         manager_agent_id=config.manager.manager_agent_id,
         owner_canonical_user_id=config.user.canonical_user_id,
     )
-    gateway._manager_client.publish_durable = AsyncMock()
     request_content = SecureCredentialCollectionRequest(
         service_name="Bifrost",
         credential_key="bifrost_virtual_key",
@@ -2338,7 +2382,7 @@ async def test_a_finished_credential_form_posts_one_line_that_closes_its_card(
 
     await _watch_credential_form(gateway, monkeypatch, request_content, status)
 
-    gateway._manager_client.publish_durable.assert_awaited_once()
+    assert len(p1.js.credential_form_results()) == 1
     [closing] = [event for event in events if event.message_type == "secure_credential_result"]
     assert closing.correlation_id == request_content.credential_request_id
     assert (closing.session_key, closing.conversation_id, closing.text) == ("session_1", "conv_1", text)
@@ -2348,6 +2392,8 @@ async def test_a_finished_credential_form_posts_one_line_that_closes_its_card(
 async def test_a_credential_form_line_that_cannot_be_posted_is_logged_and_the_agent_still_hears(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
+
     config = _build_test_config(tmp_path)
 
     def broken_sink(_event) -> None:
@@ -2359,13 +2405,13 @@ async def test_a_credential_form_line_that_cannot_be_posted_is_logged_and_the_ag
         event_sink=broken_sink,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
     )
+    p1 = attach_gateway_protocol1_work(gateway)
     gateway.state_store.create_session(
         session_key="session_1",
         conversation_id="conv_1",
         manager_agent_id=config.manager.manager_agent_id,
         owner_canonical_user_id=config.user.canonical_user_id,
     )
-    gateway._manager_client.publish_durable = AsyncMock()
 
     request_content = SecureCredentialCollectionRequest(
         service_name="Bifrost", credential_key="bifrost_virtual_key", purpose="Store it.", parent_task_id="task_1"
@@ -2373,7 +2419,7 @@ async def test_a_credential_form_line_that_cannot_be_posted_is_logged_and_the_ag
     with caplog.at_level(logging.ERROR):
         await _watch_credential_form(gateway, monkeypatch, request_content, "credential_stored")
 
-    gateway._manager_client.publish_durable.assert_awaited_once()
+    assert len(p1.js.credential_form_results()) == 1
     assert "event=gateway_credential_form_closing_failed" in caplog.text
 
 
@@ -2381,19 +2427,21 @@ async def test_a_credential_form_line_that_cannot_be_posted_is_logged_and_the_ag
 async def test_gateway_secure_credential_result_preserves_request_flow_metadata(
     tmp_path: Path,
 ) -> None:
+    from tests.protocol1_work_support import attach_gateway_protocol1_work, decode_captured_credential_form_result
+
     config = _build_test_config(tmp_path)
     gateway = UserGateway(
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
     )
+    p1 = attach_gateway_protocol1_work(gateway)
     gateway.state_store.create_session(
         session_key="session_1",
         conversation_id="conv_1",
         manager_agent_id=config.manager.manager_agent_id,
         owner_canonical_user_id=config.user.canonical_user_id,
     )
-    gateway._manager_client.publish_durable = AsyncMock()
     request_content = SecureCredentialCollectionRequest(
         service_name="Sealbox",
         credential_key="test_credential",
@@ -2420,38 +2468,36 @@ async def test_gateway_secure_credential_result_preserves_request_flow_metadata(
         session_key="session_1",
     )
 
-    gateway._manager_client.publish_durable.assert_awaited_once()
-    published = gateway._manager_client.publish_durable.await_args.args[0]
-    assert isinstance(published.msg_content, SecureCredentialCollectionResult)
-    assert published.msg_content.status == "credential_unavailable"
-    assert published.msg_content.service_name == "Sealbox"
-    assert published.msg_content.display_name is None
-    assert published.msg_content.message == ""
-    assert published.msg_content.metadata["flow"] == "credential_deletion"
-    assert published.msg_content.metadata["source"] == "sealbox"
-    assert (
-        published.msg_content.metadata["source_item_id"]
-        == "team-nats-agents:default:test_credential"
-    )
+    [frame] = p1.js.credential_form_results()
+    decoded = decode_captured_credential_form_result(frame)
+    assert isinstance(decoded, SecureCredentialCollectionResult)
+    assert decoded.status == "credential_unavailable"
+    assert decoded.service_name == "Sealbox"
+    assert decoded.display_name is None
+    assert decoded.message == ""
+    assert decoded.metadata["flow"] == "credential_deletion"
+    assert decoded.error == "sealbox-cli credential delete exited with code 2"
 
 
 @pytest.mark.asyncio
 async def test_gateway_credential_result_preserves_friendly_service_context(
     tmp_path: Path,
 ) -> None:
+    from tests.protocol1_work_support import attach_gateway_protocol1_work, decode_captured_credential_form_result
+
     config = _build_test_config(tmp_path)
     gateway = UserGateway(
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
     )
+    p1 = attach_gateway_protocol1_work(gateway)
     gateway.state_store.create_session(
         session_key="session_ally_bank",
         conversation_id="conv_ally_bank",
         manager_agent_id=config.manager.manager_agent_id,
         owner_canonical_user_id=config.user.canonical_user_id,
     )
-    gateway._manager_client.publish_durable = AsyncMock()
     request_content = SecureCredentialCollectionRequest(
         service_name="Ally Bank",
         display_name="Ally Bank login",
@@ -2478,11 +2524,12 @@ async def test_gateway_credential_result_preserves_friendly_service_context(
         session_key="session_ally_bank",
     )
 
-    published = gateway._manager_client.publish_durable.await_args.args[0]
-    assert isinstance(published.msg_content, SecureCredentialCollectionResult)
-    assert published.msg_content.service_name == "Ally Bank"
-    assert published.msg_content.display_name == "Ally Bank login"
-    assert published.msg_content.message == ""
+    [frame] = p1.js.credential_form_results()
+    decoded = decode_captured_credential_form_result(frame)
+    assert isinstance(decoded, SecureCredentialCollectionResult)
+    assert decoded.service_name == "Ally Bank"
+    assert decoded.display_name == "Ally Bank login"
+    assert decoded.message == ""
 
 
 def test_delivery_policy_quiet_hours_and_digest():
@@ -7443,8 +7490,11 @@ async def test_gateway_lead_returning_in_the_records_sends_the_recovery_notice(
 async def test_web_chat_keeps_the_credential_form_closing_line_under_the_forms_own_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
+
     config = _build_test_config(tmp_path)
     gateway = UserGateway(config, output_sink=None, state_store=GatewayStateStore(str(tmp_path / "state.db")))
+    attach_gateway_protocol1_work(gateway)
     owner = config.user.canonical_user_id
     gateway.state_store.create_session(
         session_key="session_1",
@@ -7455,7 +7505,6 @@ async def test_web_chat_keeps_the_credential_form_closing_line_under_the_forms_o
         chat_id="web-chat",
         owner_canonical_user_id=owner,
     )
-    gateway._manager_client.publish_durable = AsyncMock()
     request_content = SecureCredentialCollectionRequest(
         service_name="Bifrost", credential_key="bifrost_virtual_key", purpose="Store it.", parent_task_id="task_1"
     )

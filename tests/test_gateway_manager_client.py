@@ -14,10 +14,10 @@ from assistant_gateway.application.manager_client import (
 from assistant_gateway.application.reply_leftovers import ArrivalRoute
 from assistant_gateway.team_view import GatewayTeamView, TeamLeadFollower
 from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand, SystemStatusMessage
-from custom_messages.contracts.task_v1 import Task
+from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.enums import MessageMetaType
+from custom_messages.enums import MessageMetaType, TaskSteeringType
 from custom_messages.wire.encoding import format_timestamp
 from custom_transport.protocol1.host_runtime import LIVENESS_INTERVAL, MessageHost
 from custom_transport.protocol1.team_agents import TeamAgents, _Held
@@ -208,8 +208,15 @@ async def test_task_reply_waits_share_a_correlation_without_consuming_sibling_re
     receive = getattr(client, f"handle_{channel}")
 
     def reply(task_id):
+        # Operational channel refuses protocol-1-moved wrapper kinds (F13), so use a
+        # non-moved operational message carrying task_id (TaskSteering.target_task_id).
+        content = (
+            TaskSteering(steering_type=TaskSteeringType.STATUS, target_task_id=task_id)
+            if channel == "operational"
+            else Task(task_id=task_id, task_type=MessageMetaType.RESPONSE, answer="Done")
+        )
         return MessageEnvelope(
-            msg_content=Task(task_id=task_id, task_type=MessageMetaType.RESPONSE, answer="Done"),
+            msg_content=content,
             msg_header=MessageHeader(from_agent_id="manager_1"),
             msg_meta=MessageMeta(msg_correlation_id="corr_shared"),
         )
@@ -218,7 +225,13 @@ async def test_task_reply_waits_share_a_correlation_without_consuming_sibling_re
         async with client.response_channel("corr_shared", task_id="task_two") as second:
             assert client.pending_response_ids == ("corr_shared",)
             await receive(reply("task_two"))
-            assert (await second.get()).msg_content.task_id == "task_two"
+            received = await second.get()
+            received_task_id = (
+                received.msg_content.target_task_id
+                if channel == "operational"
+                else received.msg_content.task_id
+            )
+            assert received_task_id == "task_two"
             assert first.empty()
             await receive(reply("task_other"))
             assert first.empty() and second.empty()

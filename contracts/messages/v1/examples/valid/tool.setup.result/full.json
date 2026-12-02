@@ -2,7 +2,7 @@
   "protocol": "1.0-pre",
   "kind": "tool.setup.result",
   "message_id": "01928f3a-7b2c-7120-8000-000000000120",
-  "idempotency_key": "tool.setup.result:AZ_z54toYcnKnhI5IATQeidPJyuBKG3h46lyFn4oBU0",
+  "idempotency_key": "tool.setup.result:um94JbOO7gxuDYrVFjyCAPoZj_naktNZZU5zoCVprNI",
   "issuer": {
     "installation": "install_example",
     "team": "team_example",
@@ -24,6 +24,7 @@
   "body": {
     "setup_request_id": "setup_1",
     "task_id": "task_root_1",
+    "delivery_ref": "dr_Wm9vbVJvb21XZWJDaGF0",
     "status": "completed",
     "tool_id": "mcp:example.calendar",
     "setup": {
@@ -40,6 +41,6 @@
     "link_id": "link_1",
     "broker_session_id": "Tq3nW8yHs2LkP5vR0cXe7A"
   },
-  "body_digest": "k8WFX1mVgR0ICJlxfvXnP8bgs1ZcTBeakpE-LhgAI7c",
-  "signature": "6xLWwwtO-HlileIOyohYzTVDBXlqUkG1zmNEC8p4YRn6mvFCvp_SISwv7esoNd-uvPb4xxNLumSFRt8GXdgHAw"
+  "body_digest": "pZWWueBHPMFUd5XOgEF9DRCyJnkV2yg3arf3WI9ADEc",
+  "signature": "lp6JPZ8EwuEl3C_azFstkJ2rfhFUgcbNma04V-3alCrYpm0NNMG2x7JqTUIeLi462syoOmdKHKevUs-1-mPJAg"
 }

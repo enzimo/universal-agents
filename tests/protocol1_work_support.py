@@ -153,6 +153,18 @@ class FakeProtocol1JetStream:
     def person_notifies(self) -> list[CapturedProtocol1Frame]:
         return self.frames("person.notify")
 
+    def credential_form_requests(self) -> list[CapturedProtocol1Frame]:
+        return self.frames("credential.form.request")
+
+    def credential_form_results(self) -> list[CapturedProtocol1Frame]:
+        return self.frames("credential.form.result")
+
+    def tool_setup_requests(self) -> list[CapturedProtocol1Frame]:
+        return self.frames("tool.setup.request")
+
+    def tool_setup_results(self) -> list[CapturedProtocol1Frame]:
+        return self.frames("tool.setup.result")
+
 
 class InMemoryProtocol1BlobStore:
     """In-memory ``BlobStore`` matching protocol 1 ``UA1_BLOBS`` digest checks."""
@@ -206,6 +218,11 @@ def test_agent_identity(
 ) -> HostIdentity:
     """Return a signed protocol 1 test ``HostIdentity`` with a live session for ``agent_id``."""
 
+    from datetime import timedelta
+
+    from custom_messages.wire.encoding import format_timestamp
+    from custom_messages.wire.trust import sign_state
+
     auth = _protocol1_test_authority()
     role = "lead_host" if is_lead else "worker_host"
     cache_key = ("agent_host", role, team_id)
@@ -213,9 +230,58 @@ def test_agent_identity(
     base = extra.get(cache_key)
     if base is None:
         runtime = f"{role.replace('_', '-')}-extra-{len(extra) + 1}"
-        base = auth["make_host"](runtime, [role], teams=[team_id])
+        base = auth["make_host"](
+            runtime,
+            [role],
+            teams=[team_id],
+            agent_types=["team_lead"] if is_lead else ["worker"],
+            session_limit=16,
+        )
         extra[cache_key] = base
-    return base.with_session(agent_id, f"sess-{agent_id}")
+    session_id = f"sess-{agent_id}"
+    store = auth["store"]
+    if store.agent_session(base.installation, team_id, session_id) is None:
+        now = datetime.now(timezone.utc)
+        services = auth["scheduler"]
+        if team_id not in services.certificate.teams:
+            services_key = ("team_services", team_id)
+            services = extra.get(services_key)
+            if services is None:
+                services = auth["make_host"](
+                    f"team-services-extra-{len(extra) + 1}",
+                    ["team_services", "scheduler"],
+                    teams=[team_id],
+                )
+                extra[services_key] = services
+        session_doc = {
+            "protocol": "1.0-pre",
+            "record": "agent_session",
+            "key": f"session.{base.installation}.{team_id}.{session_id}",
+            "sequence": 1,
+            "issued_at": format_timestamp(now - timedelta(minutes=1)),
+            "writer": {
+                "type": "host",
+                "installation": base.installation,
+                "runtime": services.runtime,
+                "membership_epoch": services.certificate.membership_epoch,
+                "key_id": services.keys.key_id,
+            },
+            "body": {
+                "session": session_id,
+                "installation": base.installation,
+                "team": team_id,
+                "agent": agent_id,
+                "agent_type": "team_lead" if is_lead else "worker",
+                "agent_role": "lead" if is_lead else "worker",
+                "runtime": base.runtime,
+                "placement_revision": 1,
+                "started_at": format_timestamp(now - timedelta(minutes=1)),
+                "ends_at": format_timestamp(now + timedelta(hours=12)),
+            },
+        }
+        signed = sign_state(session_doc, services.keys.application_key)
+        store.add(json.dumps(signed, separators=(",", ":")).encode("utf-8"), now=now)
+    return base.with_session(agent_id, session_id)
 
 
 @dataclass
@@ -320,6 +386,7 @@ def attach_gateway_protocol1_work(
         identity_provider=lambda: resolved_identity,
         admin_targets_resolver=lambda: (),
         person_id_resolver=_person_id_resolver,
+        tool_setup_repository=gateway.state_store.tool_setup_repository,
         blob_store=blob_store,
         attachment_bytes_loader=_load_attachment_bytes,
         partitions=partitions,
@@ -331,13 +398,145 @@ def attach_gateway_protocol1_work(
     gateway._clarification_core._protocol1_work = bridge
     gateway._deferred_delivery_application._protocol1_work = bridge
     gateway._thread_guidance._protocol1_work = bridge
-    return GatewayProtocol1TestHarness(
+    gateway._credential_workflow._publisher._protocol1_work = bridge
+    if getattr(gateway._credential_handoffs, "_delivery_refs", None) is None:
+        gateway._credential_handoffs._delivery_refs = delivery_refs
+    harness = GatewayProtocol1TestHarness(
         bridge=bridge,
         js=js,
         blob_store=blob_store,
         identity=resolved_identity,
         delivery_refs=delivery_refs,
     )
+    gateway._p1_test_harness = harness
+    return harness
+
+
+def gateway_protocol1_harness(gateway: Any) -> GatewayProtocol1TestHarness:
+    """Return the ``GatewayProtocol1TestHarness`` attached to ``gateway``."""
+
+    harness = getattr(gateway, "_p1_test_harness", None)
+    if not isinstance(harness, GatewayProtocol1TestHarness):
+        raise RuntimeError("attach_gateway_protocol1_work(gateway) has not been called.")
+    return harness
+
+
+async def deliver_gateway_protocol1_edge_frame(
+    harness: GatewayProtocol1TestHarness,
+    *,
+    kind: str,
+    body: Mapping[str, Any],
+    sender_identity: HostIdentity,
+    agent_id: str,
+    authority: Optional[Mapping[str, Any]] = None,
+    edge_id: str = "web",
+    issued_at: Optional[datetime] = None,
+) -> tuple[str, ReplayStatus]:
+    """Sign, verify, and deliver one protocol 1 frame into ``harness.bridge`` as a real edge message."""
+
+    from custom_messages.wire.frame import Receiver, verify_frame
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from storage.protocol1_replay_ledger import ReplayAdmission
+
+    now = issued_at or datetime.now(timezone.utc)
+    team_id = harness.bridge.team_id
+    signed = sign_durable_frame(
+        identity=sender_identity,
+        kind=kind,
+        team=team_id,
+        body=body,
+        audience={
+            "installation": harness.identity.installation,
+            "team": team_id,
+            "target": "edge",
+            "id": edge_id,
+        },
+        agent=agent_id,
+        authority=authority,
+        issued_at=now,
+    )
+    trust = _protocol1_test_authority()["store"]
+    verified = verify_frame(
+        signed.frame_bytes,
+        arrived_on=signed.subject,
+        headers=signed.headers,
+        receiver=Receiver(
+            harness.identity.installation,
+            team_id,
+            "edge",
+            edge_id,
+            harness.identity.runtime,
+        ),
+        trust=trust,
+        now=now,
+        replay=lambda _k: None,
+    )
+    delivery = DurableDelivery(
+        verified=verified,
+        admission=ReplayAdmission.from_verified(harness.bridge._replay_ledger.receiver_scope, verified, now=now),
+        message=None,
+        stored_at=now,
+        arrived_on=signed.subject,
+    )
+    status = await harness.bridge.handle_edge_delivery(delivery)
+    return signed.message_id, status
+
+
+def decode_captured_tool_setup_result(
+    captured: CapturedProtocol1Frame,
+    *,
+    receiver_identity: Optional[HostIdentity] = None,
+    now: Optional[datetime] = None,
+) -> Any:
+    """Verify and decode a captured protocol 1 ``tool.setup.result`` frame into ``ToolSetupResultV1``."""
+
+    from custom_agents.protocol1_work import decode_tool_setup_result_envelope
+    from custom_messages.wire.frame import Receiver, verify_frame
+
+    audience = captured.frame["audience"]
+    lead_id = str(audience["id"])
+    team_id = str(audience["team"])
+    installation = str(audience["installation"])
+    agent_identity = receiver_identity or test_agent_identity(team_id, lead_id, is_lead=True)
+    verified = verify_frame(
+        captured.raw,
+        arrived_on=captured.subject,
+        headers=captured.headers,
+        receiver=Receiver(installation, team_id, "agent", lead_id, agent_identity.runtime),
+        trust=_protocol1_test_authority()["store"],
+        now=now or datetime.now(timezone.utc),
+        replay=lambda _k: None,
+    )
+    return decode_tool_setup_result_envelope(verified, receiver_agent_id=lead_id).envelope.msg_content
+
+
+def decode_captured_credential_form_result(
+    captured: CapturedProtocol1Frame,
+    *,
+    receiver_identity: Optional[HostIdentity] = None,
+    now: Optional[datetime] = None,
+) -> Any:
+    """Verify and decode a captured protocol 1 ``credential.form.result`` frame into ``SecureCredentialCollectionResult``."""
+
+    from custom_agents.protocol1_work import decode_credential_form_result_envelope
+    from custom_messages.wire.frame import Receiver, verify_frame
+
+    audience = captured.frame["audience"]
+    lead_id = str(audience["id"])
+    team_id = str(audience["team"])
+    installation = str(audience["installation"])
+    agent_identity = receiver_identity or test_agent_identity(team_id, lead_id, is_lead=True)
+    verified = verify_frame(
+        captured.raw,
+        arrived_on=captured.subject,
+        headers=captured.headers,
+        receiver=Receiver(installation, team_id, "agent", lead_id, agent_identity.runtime),
+        trust=_protocol1_test_authority()["store"],
+        now=now or datetime.now(timezone.utc),
+        replay=lambda _k: None,
+    )
+    return decode_credential_form_result_envelope(verified, receiver_agent_id=lead_id).envelope.msg_content
 
 
 def attach_agent_protocol1_work(
@@ -416,6 +615,8 @@ def attach_agent_protocol1_work(
         identity_provider=lambda: resolved_identity,
         on_task_request=_noop_admit,
         on_task_answer=_noop_admit,
+        on_credential_form_result=_noop_admit,
+        on_tool_setup_result=_noop_admit,
         blob_store=blob_store,
         outgoing_attachment_loader=_load_outgoing_attachment,
         partitions=partitions,

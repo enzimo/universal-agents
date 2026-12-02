@@ -1254,7 +1254,7 @@ def prepare_gateway_work_for_launch(
         if gateway_work_upgrade_done(config) and not has_pending_gateway_work_report(config):
             return
         LOGGER.info(
-            "Running one-time step 6a gateway-work upgrade after installation authority is ready. "
+            "Running one-time gateway-work upgrade after installation authority is ready. "
             "event=gateway_work_upgrade_start"
         )
         result = subprocess.run(
@@ -1265,7 +1265,7 @@ def prepare_gateway_work_for_launch(
         )
         if result.returncode != 0:
             raise RuntimeError(
-                f"Step 6a gateway-work first-start upgrade exited with status {result.returncode}; "
+                f"Gateway-work first-start upgrade exited with status {result.returncode}; "
                 "see the error above."
             )
 

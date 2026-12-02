@@ -61,6 +61,7 @@ from assistant_gateway.application.secure_results import (
     GatewayCredentialWorkflowSettings,
     SecureResultPublisher,
     SendOutcome,
+    is_permanent_wire_error,
 )
 from assistant_gateway.application.tool_setup import (
     REQUEST_KIND_TOOL_SETUP_RESULT,
@@ -71,6 +72,7 @@ from assistant_gateway.application.transient_presentation import (
     GatewayTransientAction,
 )
 from assistant_gateway.domain.message_types import SECURE_CREDENTIAL_RESULT_MESSAGE_TYPE
+from assistant_gateway.domain.protocol1_ports import GatewayProtocol1WorkPort
 from assistant_gateway.domain.sessions import SessionRecord
 from assistant_gateway.domain.request_state import CredentialCollectionRecord
 from assistant_gateway.ports.repositories import CredentialCollectionRepository, SessionRepository, ToolSetupRepository
@@ -80,7 +82,6 @@ from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
     SecureCredentialCollectionResult,
     SecureCredentialResultStatus,
-    SignupAutomationRequest,
 )
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 
@@ -118,6 +119,10 @@ _FORM_FAILED = f"could not finish. {_FORM_CHANGE_UNCONFIRMED}"
 _FORM_UNCONFIRMED = f"could not be checked. {_FORM_CHANGE_UNCONFIRMED}"
 
 
+class _SessionMissingError(RuntimeError):
+    """Raised when a credential form's gateway session has been removed (e.g., person departure)."""
+
+
 def _mapping(value: object) -> dict[str, Any]:
     """A copy of a broker JSON object, or an empty one for anything else."""
 
@@ -151,6 +156,7 @@ class GatewayCredentialWorkflow:
         clock: GatewayClock,
         event_output: GatewayEventOutput,
         kept_results_wait_for_records: bool = False,
+        protocol1_work: GatewayProtocol1WorkPort | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -159,6 +165,8 @@ class GatewayCredentialWorkflow:
         self._session_repository = session_repository
         self._collections = collection_repository
         self._collection_watches: set[str] = set()
+        self._kept_results_wait_for_records = kept_results_wait_for_records
+        self._kept_result_wakes: set[asyncio.Event] = set()
         self._request_service = request_service
         self._clock = clock
         self._event_output = event_output
@@ -168,6 +176,7 @@ class GatewayCredentialWorkflow:
             settings=settings,
             manager_client=manager_client,
             request_service=request_service,
+            protocol1_work=protocol1_work,
             logger=self._logger,
         )
         # The setup pages tasks ask for (sign-ins, account links, the team's
@@ -409,41 +418,39 @@ class GatewayCredentialWorkflow:
             and envelope.msg_header.from_agent_id == self._manager_client.manager_id
         )
 
-    async def execute_approved_signup_probe(
+    def wake_kept_results(self) -> int:
+        """Wake credential-form watchers waiting for a confirmed lead route or publish retry."""
+
+        woken = 0
+        for event in tuple(self._kept_result_wakes):
+            event.set()
+            woken += 1
+        return woken
+
+    def _kept_result_route_waiting(
         self,
-        signup_request: SignupAutomationRequest,
         *,
+        credential_request_id: str,
+        correlation_id: str,
         session_key: str,
-        conversation_id: str | None,
-    ) -> dict[str, Any] | None:
-        if not self._broker.available:
-            return None
-        session = self._require_session(session_key)
-        owner_canonical_user_id = str(session.owner_canonical_user_id or "").strip()
-        if not owner_canonical_user_id:
-            return None
-        try:
-            return await self._broker.execute_approved_signup(
-                request=signup_request.model_dump(
-                    mode="json",
-                    exclude_none=True,
-                ),
-                context=self._broker_context(
-                    owner_canonical_user_id=owner_canonical_user_id,
-                    task_id=signup_request.parent_task_id,
-                    conversation_id=conversation_id,
-                ),
-            )
-        except Exception as exc:
-            self._logger.warning(
-                "Approved signup probe errored. "
-                "event=gateway_approved_signup_probe_failed "
-                "credential_key=%s session_key=%s error=%s",
-                signup_request.credential_key,
-                session_key,
-                exc,
-            )
-            return None
+    ) -> bool:
+        """Whether a kept credential form result must wait until team records confirm the routed lead."""
+
+        if not self._kept_results_wait_for_records:
+            return False
+        manager_id = self._manager_client.manager_id
+        if manager_id is None or self._manager_client.lead_from_records:
+            return False
+        self._logger.info(
+            "A kept credential form result waits until the team's records name the team lead. "
+            "event=gateway_secure_result_not_sent reason=route_not_confirmed "
+            "credential_request_id=%s correlation_id=%s session_key=%s manager_id=%s",
+            credential_request_id,
+            correlation_id,
+            session_key,
+            manager_id,
+        )
+        return True
 
     async def fail_unmatched_collection_request(
         self,
@@ -569,57 +576,94 @@ class GatewayCredentialWorkflow:
                     },
                 },
             }
-        # Neither destination must wait for the other. Start the chat receipt
-        # first, but keep both operations owned by this watcher through failure
-        # and shutdown rather than leaving a detached notification task.
-        results = await asyncio.gather(
-            self._post_closing(
-                request_content,
-                _collection_result_status(final_payload),
-                session_key,
-                completion_confirmed=outcome.ending == WATCH_FINISHED,
-            ),
-            self.publish_result(
+        wake_event = asyncio.Event()
+        self._kept_result_wakes.add(wake_event)
+
+        async def _try_publish_kept() -> bool | SendOutcome:
+            wake_event.clear()
+            if self._kept_result_route_waiting(
+                credential_request_id=request_content.credential_request_id,
+                correlation_id=correlation_id,
+                session_key=session_key,
+            ):
+                return SendOutcome.LEAD_NOT_FROM_RECORDS
+            return await self.publish_result(
                 request_content=request_content,
                 session_payload=final_payload,
                 correlation_id=correlation_id,
                 conversation_id=conversation_id,
                 session_key=session_key,
-            ),
-            return_exceptions=True,
-        )
-        if isinstance(results[0], Exception):
-            self._logger.warning(
-                "Could not close the credential form's chat card. "
-                "event=gateway_credential_collection_closing_failed credential_request_id=%s error=%s",
-                request_content.credential_request_id, results[0],
             )
-        elif isinstance(results[0], BaseException):
-            raise results[0]
-        published = results[1]
-        retry_seconds = max(SECURE_RESULT_RETRY_MIN_SECONDS, self._settings.poll_interval_seconds)
-        while published is False or isinstance(published, Exception):
-            if isinstance(published, Exception):
+
+        try:
+            # Neither destination must wait for the other. Start the chat receipt
+            # first, but keep both operations owned by this watcher through failure
+            # and shutdown rather than leaving a detached notification task.
+            results = await asyncio.gather(
+                self._post_closing(
+                    request_content,
+                    _collection_result_status(final_payload),
+                    session_key,
+                    completion_confirmed=outcome.ending == WATCH_FINISHED,
+                ),
+                _try_publish_kept(),
+                return_exceptions=True,
+            )
+            if isinstance(results[0], Exception):
                 self._logger.warning(
-                    "Credential form result delivery failed; the saved outcome will be retried. "
-                    "event=gateway_credential_collection_result_retry credential_request_id=%s correlation_id=%s error=%s",
-                    request_content.credential_request_id, correlation_id, published,
+                    "Could not close the credential form's chat card. "
+                    "event=gateway_credential_collection_closing_failed credential_request_id=%s error=%s",
+                    request_content.credential_request_id, results[0],
                 )
-            # Keep the final broker outcome while its destination is absent.
-            # Re-reading later could lose it when the broker expires the session.
-            await asyncio.sleep(retry_seconds)
-            try:
-                published = await self.publish_result(
-                    request_content=request_content, session_payload=final_payload,
-                    correlation_id=correlation_id, conversation_id=conversation_id, session_key=session_key,
-                )
-            except Exception as exc:
-                published = exc
-            retry_seconds = min(SECURE_RESULT_RETRY_MAX_SECONDS, retry_seconds * 2)
-        if isinstance(published, BaseException):
-            raise published
-        if published is True:
-            self._collections.remove_credential_collection(request_content.credential_request_id)
+            elif isinstance(results[0], BaseException):
+                raise results[0]
+            published = results[1]
+            base_retry_seconds = max(SECURE_RESULT_RETRY_MIN_SECONDS, self._settings.poll_interval_seconds)
+            retry_seconds = base_retry_seconds
+            while (
+                published is False
+                or published is SendOutcome.LEAD_NOT_FROM_RECORDS
+                or isinstance(published, Exception)
+            ):
+                if isinstance(published, Exception):
+                    if is_permanent_wire_error(published) or isinstance(published, _SessionMissingError):
+                        self._logger.error(
+                            "Credential form result can never be sent; retiring the saved collection record. "
+                            "event=gateway_credential_collection_result_unsendable "
+                            "credential_request_id=%s correlation_id=%s error_type=%s error=%s",
+                            request_content.credential_request_id,
+                            correlation_id,
+                            type(published).__name__,
+                            published,
+                        )
+                        self._collections.remove_credential_collection(request_content.credential_request_id)
+                        return
+                    self._logger.warning(
+                        "Credential form result delivery failed; the saved outcome will be retried. "
+                        "event=gateway_credential_collection_result_retry credential_request_id=%s correlation_id=%s error=%s",
+                        request_content.credential_request_id, correlation_id, published,
+                    )
+                # Keep the final broker outcome while its destination is absent or unconfirmed.
+                # Re-reading later could lose it when the broker expires the session.
+                if published is SendOutcome.LEAD_NOT_FROM_RECORDS:
+                    await wake_event.wait()
+                    retry_seconds = base_retry_seconds
+                else:
+                    try:
+                        await asyncio.wait_for(wake_event.wait(), timeout=retry_seconds)
+                        retry_seconds = base_retry_seconds
+                    except asyncio.TimeoutError:
+                        retry_seconds = min(SECURE_RESULT_RETRY_MAX_SECONDS, retry_seconds * 2)
+                try:
+                    published = await _try_publish_kept()
+                except Exception as exc:
+                    published = exc
+            if isinstance(published, BaseException):
+                raise published
+            if published is True:
+                self._collections.remove_credential_collection(request_content.credential_request_id)
+        finally:
+            self._kept_result_wakes.discard(wake_event)
 
     async def publish_result(
         self,
@@ -736,7 +780,7 @@ class GatewayCredentialWorkflow:
     def _require_session(self, session_key: str) -> SessionRecord:
         session = self._session_repository.get_session(session_key)
         if session is None:
-            raise RuntimeError(f"Gateway session {session_key!r} is unavailable.")
+            raise _SessionMissingError(f"Gateway session {session_key!r} is unavailable.")
         return session
 
     def _broker_context(

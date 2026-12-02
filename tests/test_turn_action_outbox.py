@@ -181,18 +181,25 @@ async def test_normal_schedule_action_keeps_context_without_repair_anomaly(tmp_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize("gateway_team", ["test_team", "other_team", None])
 async def test_setup_pages_for_delegated_work_route_to_the_configured_gateway(tmp_path, gateway_team):
-    """set_up_tools sends its pages to the person's chat even when a worker needed the account."""
+    """set_up_tools sends its pages to the person's chat on protocol 1 even when a worker needed the account."""
 
     from custom_agents.tool_setup_run_runtime import send_setup_request
     from custom_agents.message_routing import OutgoingRoutingError
+    from tests.broker_access_support import signed_task_token
+    from tests.protocol1_work_support import attach_agent_protocol1_work
 
     manager = _make_task_manager(tmp_path)
     parent = _add_active_parent_task(manager, requester_type=RequesterType.AGENT_REQUESTER)
     info = manager.get_task_info(parent.task_id)
     info.header.from_agent_id = "background_worker"
     info.header.response_routing_key = "background_worker"
-    info.meta.gateway_context = GatewayContext(delivery_ref="dr_session", canonical_user_id="owner")
+    info.meta.gateway_context = GatewayContext(
+        delivery_ref="dr_" + "S" * 43,
+        canonical_user_id="owner",
+        task_context=signed_task_token("owner", team_id="test_team"),
+    )
     agent = _make_agent(tmp_path, task_manager=manager, instance_config_path="instance.yaml" if gateway_team else None)
+    p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     config = SimpleNamespace(manager=SimpleNamespace(team_id=gateway_team, response_queue_name="configured_gateway"))
     request = ToolSetupRequestV1(
         parent_task_id=parent.task_id, tool_id="http:portainer", kind="account_link", owner="team",
@@ -207,15 +214,16 @@ async def test_setup_pages_for_delegated_work_route_to_the_configured_gateway(tm
         await send_setup_request(agent, request, info)
     if gateway_team != "test_team":
         agent.team_comms.send_message.assert_not_awaited()
+        assert p1.js.tool_setup_requests() == []
         return
-    agent.team_comms.send_message.assert_awaited_once()
-    sent = agent.team_comms.send_message.call_args.kwargs
-    assert sent["routing_key"] == "configured_gateway"
-    message = sent["message"]
-    assert message.msg_content == request
-    assert message.msg_header.idempotency_key == request.setup_request_id
-    assert message.msg_meta.gateway_context.delivery_ref == "dr_session"
-    assert not hasattr(message.msg_meta.gateway_context, "session_key")
+    agent.team_comms.send_message.assert_not_awaited()
+    [frame] = p1.js.tool_setup_requests()
+    assert frame.body["setup_request_id"] == request.setup_request_id
+    assert frame.body["task_id"] == parent.task_id
+    assert frame.body["tool_id"] == "http:portainer"
+    assert frame.body["setup"] == {"type": "account_link", "owner": "team"}
+    assert frame.body["delivery_ref"] == "dr_" + "S" * 43
+    assert frame.authority is not None
 
 
 def test_raw_messages_cannot_carry_tool_setup_requests() -> None:

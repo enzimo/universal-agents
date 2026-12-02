@@ -459,9 +459,12 @@ class AgentProcessHost:
         """Return this host's single shared ``Protocol1DurableOutbox`` (thread-safe, F7 / F14)."""
 
         from custom_agents.agent_requests import host_loop_runner
+        from custom_agents.tool_setup_run_runtime import register_outbox_expiry_hook
         from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
         from custom_transport.protocol1.identity import HostIdentity
         from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+
+        register_outbox_expiry_hook()
 
         with self._work_outbox_lock:
             if on_expired is not None and self._work_outbox_on_expired is None:
@@ -2449,6 +2452,9 @@ def attach_agent(agent: Any, adapter: Any) -> None:
                 default_reply_edge_for_team,
                 dispatch_gateway_protocol1_outbound,
             )
+            from custom_agents.tool_setup_run_runtime import register_outbox_expiry_hook
+
+            register_outbox_expiry_hook()
 
             gone_ids = tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
             work_bridge = build_agent_protocol1_work_bridge(

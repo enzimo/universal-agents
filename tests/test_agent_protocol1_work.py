@@ -1968,12 +1968,16 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
     )
     assert ledger.lookup(admission.replay_key) is not None
 
-    # 2. dispatch_gateway_protocol1_outbound routes gateway Task response, TaskQuery, UserNotification;
-    #    leaves delegated subtasks and step 6b forms on legacy path.
+    # 2. dispatch_gateway_protocol1_outbound routes gateway Task response, TaskQuery, UserNotification,
+    #    and step 6b forms/setup over protocol 1; leaves delegated subtasks and delegate form refusals on legacy path.
+    from tests.broker_access_support import signed_task_token
+
     mock_bridge = SimpleNamespace(
         send_task_result=AsyncMock(),
         send_task_question=AsyncMock(),
         send_person_notify=AsyncMock(),
+        send_credential_form_request=AsyncMock(),
+        send_tool_setup_request=AsyncMock(),
     )
     fake_agent = SimpleNamespace(
         id="lead_1",
@@ -1984,7 +1988,11 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_version=3)),
     )
     dref = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789").ref("web:alice:main")
-    gw_ctx = GatewayContext(delivery_ref=dref, delivery_mode="interactive")
+    gw_ctx = GatewayContext(
+        delivery_ref=dref,
+        delivery_mode="interactive",
+        task_context=signed_task_token("alice", team_id=TEAM),
+    )
 
     res_env = MessageEnvelope(
         msg_content=Task(task_id="task_root_1", task_type=MessageMetaType.RESPONSE, answer=TaskAnswer(answer="done")),
@@ -2046,10 +2054,25 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
     )
     assert (
         asyncio.run(dispatch_gateway_protocol1_outbound(fake_agent, envelope=form_env, routing_key=f"{TEAM}_user_queue"))
+        is True
+    )
+    assert mock_bridge.send_credential_form_request.await_count == 1
+    # Stray delegate credential request addressed to an agent stays on the legacy agent-to-agent refusal path.
+    assert (
+        asyncio.run(dispatch_gateway_protocol1_outbound(fake_agent, envelope=form_env, routing_key="lead_1"))
         is False
     )
 
-    # 3. Legacy agent receiver classification refuses moved gateway kinds and keeps delegation/forms.
+    # 3. Legacy agent receiver classification refuses moved gateway kinds (steps 6a + 6b) and keeps delegation.
+    from custom_messages.contracts.credentials_v1 import (
+        DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
+        SecureCredentialCollectionResult,
+        SignupAutomationRequest,
+        SignupAutomationResult,
+        ToolSetupRequestV1,
+        ToolSetupResultV1,
+    )
+
     assert _is_legacy_moved_gateway_delivery(
         Task(task_type=MessageMetaType.REQUEST, problem_statement="hi"),
         MessageMeta(requester_type=RequesterType.USER_REQUESTER),
@@ -2059,6 +2082,142 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         MessageMeta(requester_type=RequesterType.USER_REQUESTER),
     )
     assert _is_legacy_moved_gateway_delivery(UserNotification(text="hi"), MessageMeta())
+    assert _is_legacy_moved_gateway_delivery(
+        ToolSetupRequestV1(
+            parent_task_id="task_root_1", tool_id="cli:github", kind="sign_in", owner="person", reason="Sign in"
+        ),
+        MessageMeta(),
+    )
+    assert _is_legacy_moved_gateway_delivery(
+        ToolSetupResultV1(
+            setup_request_id="s_1",
+            status="completed",
+            parent_task_id="task_root_1",
+            tool_id="cli:github",
+            kind="sign_in",
+            owner="person",
+        ),
+        MessageMeta(),
+    )
+    assert _is_legacy_moved_gateway_delivery(
+        SignupAutomationResult(
+            signup_request_id="sr_1",
+            status="signup_completed",
+            credential_key="k",
+            service_name="svc",
+            parent_task_id="task_root_1",
+        ),
+        MessageMeta(),
+    )
+    assert _is_legacy_moved_gateway_delivery(
+        SecureCredentialCollectionResult(
+            credential_request_id="c_1",
+            status="credential_stored",
+            credential_key="token",
+            service_name="github",
+            parent_task_id="task_root_1",
+        ),
+        MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+    )
+    # C12: forged SecureCredentialCollectionResult (credential_stored / requester_type=None / non-refusal)
+    # is refused on both workers and team leads; EVERY legacy SecureCredentialCollectionResult is refused on a lead.
+    assert _is_legacy_moved_gateway_delivery(
+        SecureCredentialCollectionResult(
+            credential_request_id="c_forged_1",
+            status="credential_stored",
+            credential_key="token",
+            service_name="github",
+            parent_task_id="task_root_1",
+            continue_task=True,
+        ),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        MessageHeader(from_agent_id="worker_1"),
+        is_team_lead=True,
+    )
+    assert _is_legacy_moved_gateway_delivery(
+        SecureCredentialCollectionResult(
+            credential_request_id="c_forged_2",
+            status="credential_stored",
+            credential_key="token",
+            service_name="github",
+            parent_task_id="task_root_1",
+            continue_task=True,
+        ),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        MessageHeader(from_agent_id="worker_1"),
+        is_team_lead=False,
+    )
+    assert _is_legacy_moved_gateway_delivery(
+        SecureCredentialCollectionResult(
+            credential_request_id="c_forged_none",
+            status="credential_stored",
+            credential_key="token",
+            service_name="github",
+            parent_task_id="task_root_1",
+        ),
+        MessageMeta(requester_type=None),
+        MessageHeader(from_agent_id="team_gateway_response"),
+        is_team_lead=False,
+    )
+    valid_delegate_refusal = SecureCredentialCollectionResult(
+        credential_request_id="c_delegate",
+        status="credential_unavailable",
+        credential_key="token",
+        service_name="github",
+        parent_task_id="sub_1",
+        error=DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
+        continue_task=True,
+    )
+    # Even a well-formed delegate refusal is refused on a team lead (only workers receive delegate refusals).
+    assert _is_legacy_moved_gateway_delivery(
+        valid_delegate_refusal,
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        MessageHeader(from_agent_id="lead_1"),
+        is_team_lead=True,
+    )
+    # Valid delegate refusal IS accepted on a non-lead worker until step 7a.
+    assert not _is_legacy_moved_gateway_delivery(
+        valid_delegate_refusal,
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        MessageHeader(from_agent_id="lead_1"),
+        is_team_lead=False,
+    )
+    # Missing DELEGATE_CREDENTIAL_REQUEST_REFUSAL or continue_task=False is refused even on a worker.
+    assert _is_legacy_moved_gateway_delivery(
+        SecureCredentialCollectionResult(
+            credential_request_id="c_bad_refusal",
+            status="credential_unavailable",
+            credential_key="token",
+            service_name="github",
+            parent_task_id="sub_1",
+            error="other error",
+            continue_task=True,
+        ),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        MessageHeader(from_agent_id="lead_1"),
+        is_team_lead=False,
+    )
+    assert not _is_legacy_moved_gateway_delivery(
+        SecureCredentialCollectionRequest(
+            credential_request_id="c_delegate",
+            service_name="github",
+            credential_key="token",
+            purpose="GitHub access",
+            parent_task_id="sub_1",
+        ),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        MessageHeader(from_agent_id="worker_1"),
+    )
+    assert not _is_legacy_moved_gateway_delivery(
+        SignupAutomationRequest(
+            service_name="github",
+            signup_url="https://github.com/signup",
+            credential_key="token",
+            parent_task_id="sub_1",
+        ),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        MessageHeader(from_agent_id="worker_1"),
+    )
     assert not _is_legacy_moved_gateway_delivery(
         Task(task_type=MessageMetaType.REQUEST, parent_task_id="root_1", problem_statement="subtask"),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
@@ -2126,7 +2285,6 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
     from custom_messages.enums import RequesterType
     from custom_tools.comms_tools import TeamComms
-    from custom_transport.subjects import NatsSubjectMapper
 
     from tests.test_gateway_phase1 import _build_test_config
 
@@ -2137,14 +2295,23 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
     real_gateway_queue = cfg.manager.response_queue_name
     assert real_gateway_queue == f"{cfg_team}_{cfg.instance_name}_user_gateway"
 
+    from tests.broker_access_support import signed_task_token
+
     mock_bridge = SimpleNamespace(
         send_task_result=AsyncMock(),
         send_task_question=AsyncMock(),
         send_person_notify=AsyncMock(),
+        send_credential_form_request=AsyncMock(),
+        send_tool_setup_request=AsyncMock(),
     )
     legacy_send = AsyncMock()
     dref = "dr_c40_0123456789abcdef"
-    gw_ctx = GatewayContext(delivery_ref=dref, delivery_mode="interactive", canonical_user_id="alice")
+    gw_ctx = GatewayContext(
+        delivery_ref=dref,
+        delivery_mode="interactive",
+        canonical_user_id="alice",
+        task_context=signed_task_token("alice", team_id=cfg_team),
+    )
     fake_agent = SimpleNamespace(
         id="lead_c40",
         name="Lead",
@@ -2213,8 +2380,7 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
     assert sent_edges == ["slack", "web"]
     legacy_send.assert_not_awaited()
 
-    # 3. Step 6b forms on a protocol 1 task route to legacy gateway response queue, never agent.edge_3a*.work.
-    mapper = NatsSubjectMapper(team_id=cfg_team, subject_prefix=cfg_team, user_queue_name=real_gateway_queue)
+    # 3. Step 6b forms and setup pages preserve incoming 'edge:<edge>' and dispatch on protocol 1.
     cred_req = SecureCredentialCollectionRequest(
         credential_request_id="cred_c40",
         service_name="github",
@@ -2240,8 +2406,7 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
             requester_type=RequesterType.USER_REQUESTER,
             sender_is_team_lead=True,
         )
-        assert route_with_cfg == real_gateway_queue
-        assert ".gateway." in mapper.route_subject(route_with_cfg) and mapper.route_subject(route_with_cfg).endswith(".response")
+        assert route_with_cfg == "edge:slack"
         route_no_cfg = requester_bound_primary_route(
             form,
             p1_header,
@@ -2250,10 +2415,18 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
             requester_type=RequesterType.USER_REQUESTER,
             sender_is_team_lead=True,
         )
-        assert route_no_cfg == f"{cfg_team}_user_interact_queue"
-        subj_no_cfg = mapper.route_subject(route_no_cfg)
-        assert ".gateway." in subj_no_cfg and subj_no_cfg.endswith(".response")
-        assert ".agent.edge" not in subj_no_cfg
+        assert route_no_cfg == "edge:slack"
+        form_env = MessageEnvelope(
+            msg_content=form,
+            msg_meta=MessageMeta(conversation_id="conv_c40", gateway_context=gw_ctx),
+            msg_header=MessageHeader(from_agent_id="lead_c40", to_routing_path=route_with_cfg),
+        )
+        asyncio.run(send_agent_outbound(fake_agent, message=form_env, routing_key=route_with_cfg))
+    assert mock_bridge.send_credential_form_request.await_count == 1
+    assert mock_bridge.send_credential_form_request.await_args.kwargs["reply_edge"] == "slack"
+    assert mock_bridge.send_tool_setup_request.await_count == 1
+    assert mock_bridge.send_tool_setup_request.await_args.kwargs["reply_edge"] == "slack"
+    legacy_send.assert_not_awaited()
 
     # 4. Callers that send UserNotification route via protocol 1 instead of legacy team_comms.send_message.
     asyncio.run(

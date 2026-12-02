@@ -776,7 +776,7 @@ kinds:
     receivers: [lead_host]
     expiry_seconds: 604800
     authority: none
-    idempotency: [/body/form_id]
+    idempotency: [/body/form_id, /audience/id]
     admission: {execution_slot: true, accepted_while_paused: false, priority: normal}
     routing: requester
     topology_edge: none
@@ -811,7 +811,7 @@ kinds:
     receivers: [lead_host]
     expiry_seconds: 604800
     authority: none
-    idempotency: [/body/setup_request_id]
+    idempotency: [/body/setup_request_id, /audience/id]
     admission: {execution_slot: true, accepted_while_paused: false, priority: normal}
     routing: requester
     topology_edge: none

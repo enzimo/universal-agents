@@ -2217,7 +2217,11 @@ def test_cp12_live_gateway_wires_protocol1_bridge_refuses_legacy_and_handles_end
         with pytest.raises(RuntimeError, match="moved to protocol 1"):
             asyncio.run(runtime.publish_durable(env_moved, routing_key="lead"))
 
-    # 3. NatsGatewayManagerRuntime legacy gateway_response handler refuses moved kinds but allows 6b forms.
+    # 3. NatsGatewayManagerRuntime legacy gateway_response handler refuses step 6a and 6b moved kinds
+    #    while still passing step 8 steering/control messages through.
+    from custom_messages.contracts.task_v1 import TaskSteering
+    from custom_messages.enums import TaskSteeringType
+
     seen_envelopes: list[MessageEnvelope] = []
 
     async def _on_resp(envelope: MessageEnvelope) -> None:
@@ -2252,9 +2256,26 @@ def test_cp12_live_gateway_wires_protocol1_bridge_refuses_legacy_and_handles_end
         ),
         ack=AsyncMock(),
     )
-    asyncio.run(legacy_handler(form_delivery))
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(legacy_handler(form_delivery))
     assert form_delivery.ack.await_count == 1
+    assert seen_envelopes == []
+
+    steering_delivery = SimpleNamespace(
+        envelope=MessageEnvelope(
+            msg_content=TaskSteering(
+                steering_type=TaskSteeringType.INTERRUPT_REQUEST,
+                target_task_id="task_1",
+            ),
+            msg_meta=MessageMeta(msg_correlation_id="corr_steer_1"),
+            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
+        ),
+        ack=AsyncMock(),
+    )
+    asyncio.run(legacy_handler(steering_delivery))
+    assert steering_delivery.ack.await_count == 1
     assert len(seen_envelopes) == 1
+    assert isinstance(seen_envelopes[0].msg_content, TaskSteering)
 
     # 4. PendingQueryRecord persists asking_agent_id and asking_agent_role across store reload,
     #    and answering a question from an ended non-lead worker closes it instead of routing to lead (C06).
@@ -4151,10 +4172,10 @@ def test_person_notify_uses_notice_id_not_active_request_correlation_id() -> Non
     assert env.msg_meta.conversation_id == "conv_active_1"
 
 
-def test_manager_client_matches_step6b_credential_form_by_parent_task_id() -> None:
-    """Non-moved step-6b forms (SecureCredentialCollectionRequest) emitted during a protocol 1
-    task carry parent_task_id instead of the gateway-local correlation_id and must wake the
-    waiting request queue."""
+def test_manager_client_does_not_remap_mismatched_correlation_id_by_parent_task_id() -> None:
+    """Step 6b deletes the temporary step-6a parent_task_id correlation shim: protocol 1
+    credential.form.request frames resolve their own gateway correlation_id from delivery_ref
+    and task records, so an unrelated correlation_id never hijacks a waiting reply channel."""
 
     from assistant_gateway.application.manager_client import (
         GatewayManagerClient,
@@ -4214,9 +4235,8 @@ def test_manager_client_matches_step6b_credential_form_by_parent_task_id() -> No
         )
         await client.handle_response(env)
 
-        assert unsolicited == []
-        delivered = queue.get_nowait()
-        assert delivered.msg_content == cred_req
+        assert queue.empty()
+        assert unsolicited == [env]
 
     asyncio.run(_run())
 

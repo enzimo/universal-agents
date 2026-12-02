@@ -806,11 +806,18 @@ async def test_a_first_result_for_a_piece_whose_page_send_failed_is_not_a_duplic
 
     lead = lead_agent(tmp_path, enabled=False)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
-    lead.team_comms.send_message.side_effect = TimeoutError("nats: timeout")
+    attempted: list = []
+    original_send = lead._protocol1_work_bridge.send_tool_setup_request
+
+    async def _fail_send(*, request, **kwargs):
+        attempted.append(request)
+        raise TimeoutError("nats: timeout")
+
+    monkeypatch.setattr(lead._protocol1_work_bridge, "send_tool_setup_request", _fail_send)
     _tool_call, raised = start(lead, [GITHUB], purpose="list the repos")
     await pause_turn(lead, raised.interrupt)
-    [page] = sent_pages(lead)
-    lead.team_comms.send_message.side_effect = None
+    [page] = attempted
+    monkeypatch.setattr(lead._protocol1_work_bridge, "send_tool_setup_request", original_send)
 
     with caplog.at_level("INFO"):
         await gateway_result(lead, page, "completed", account_label="exampleuser")

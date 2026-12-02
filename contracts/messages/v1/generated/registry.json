@@ -608,7 +608,8 @@
       "description": "What became of a credential form.",
       "expiry_seconds": 604800,
       "idempotency": [
-        "/body/form_id"
+        "/body/form_id",
+        "/audience/id"
       ],
       "ledger": "form_wait_closed",
       "receivers": [
@@ -6188,7 +6189,8 @@
       "description": "What became of a tool setup.",
       "expiry_seconds": 604800,
       "idempotency": [
-        "/body/setup_request_id"
+        "/body/setup_request_id",
+        "/audience/id"
       ],
       "ledger": "setup_wait_closed",
       "receivers": [

@@ -1535,3 +1535,115 @@ def test_f9_raw_copy_names_person_matches_delivery_ref_and_probe_p1() -> None:
     truncated = f'{{"kind":"task.result","body":{{"delivery_ref":"{alice_dr}","summary":"cut'.encode("utf-8")
     assert raw_copy_names_person(truncated, delivery_refs=(alice_dr,)) is True
     assert raw_copy_names_person(truncated, delivery_refs=(bob_dr,)) is False
+
+
+def test_f9_raw_copy_names_person_matches_credential_form_and_tool_setup_delivery_ref() -> None:
+    """F9 / A3: set-aside credential.form.request and tool.setup.request match by body.delivery_ref, and
+    legacy 0.9 form/setup/signup copies extract parent_task_id + request ids without free text."""
+
+    alice_dr = "dr_" + "C" * 43
+    bob_dr = "dr_" + "D" * 43
+
+    # Protocol 1 credential.form.request (collect, delete, manual_signup) and tool.setup.request
+    # carrying body.delivery_ref (even when matched by delivery_ref alone without person_ref).
+    p1_frames = [
+        {
+            "protocol": "1.0-pre",
+            "kind": "credential.form.request",
+            "message_id": "m_form_collect",
+            "body": {
+                "form_id": "cred_req_1",
+                "task_id": "task_1",
+                "root_task_id": "task_1",
+                "delivery_ref": alice_dr,
+                "flow": {"type": "collect", "service_name": "GitHub", "credential_key": "gh", "purpose": "API"},
+            },
+        },
+        {
+            "protocol": "1.0-pre",
+            "kind": "credential.form.request",
+            "message_id": "m_form_signup",
+            "body": {
+                "form_id": "signup_req_1",
+                "task_id": "task_2",
+                "root_task_id": "task_2",
+                "delivery_ref": alice_dr,
+                "flow": {"type": "manual_signup", "service_name": "Acme", "credential_key": "acme", "signup_url": "https://acme.example/signup"},
+            },
+        },
+        {
+            "protocol": "1.0-pre",
+            "kind": "tool.setup.request",
+            "message_id": "m_setup_1",
+            "body": {
+                "setup_request_id": "tool_setup_req_1",
+                "task_id": "task_3",
+                "root_task_id": "task_3",
+                "delivery_ref": alice_dr,
+                "tool_id": "http:gitea",
+                "reason": "Link your Gitea token.",
+                "setup": {"type": "external_step", "owner": "person", "step_id": "create_token"},
+            },
+        },
+    ]
+    for frame in p1_frames:
+        raw = json.dumps(frame).encode("utf-8")
+        assert raw_copy_names_person(raw, person_ref="pref_alice", person_id="alice") is False
+        assert raw_copy_names_person(raw, delivery_refs=(alice_dr,)) is True
+        assert raw_copy_names_person(raw, delivery_refs=(bob_dr,)) is False
+
+    # Legacy 0.9 envelopes of all 6 moved form/setup/signup classes match delivery_ref / canonical_user_id
+    # and extract parent_task_id + class-specific request ids in extract_old_envelope_summary.
+    legacy_cases = [
+        (
+            "SecureCredentialCollectionRequest",
+            {"credential_request_id": "cred_req_9", "parent_task_id": "t_parent_1", "purpose": "Secret personal note"},
+            "t_parent_1",
+            "cred_req_9",
+        ),
+        (
+            "SecureCredentialCollectionResult",
+            {"credential_request_id": "cred_req_9", "parent_task_id": "t_parent_1", "status": "credential_stored"},
+            "t_parent_1",
+            "cred_req_9",
+        ),
+        (
+            "SignupAutomationRequest",
+            {"signup_request_id": "signup_req_9", "parent_task_id": "t_parent_2", "signup_url": "https://ex.test"},
+            "t_parent_2",
+            "signup_req_9",
+        ),
+        (
+            "SignupAutomationResult",
+            {"signup_request_id": "signup_req_9", "parent_task_id": "t_parent_2", "status": "signup_failed"},
+            "t_parent_2",
+            "signup_req_9",
+        ),
+        (
+            "ToolSetupRequestV1",
+            {"setup_request_id": "tool_setup_req_9", "parent_task_id": "t_parent_3", "reason": "Personal reason"},
+            "t_parent_3",
+            "tool_setup_req_9",
+        ),
+        (
+            "ToolSetupResultV1",
+            {"setup_request_id": "tool_setup_req_9", "parent_task_id": "t_parent_3", "status": "completed"},
+            "t_parent_3",
+            "tool_setup_req_9",
+        ),
+    ]
+    for msg_cls, content_fields, expected_task, expected_req in legacy_cases:
+        raw = json.dumps(
+            {
+                "msg_meta": {"gateway_context": {"delivery_ref": alice_dr, "canonical_user_id": "alice"}},
+                "msg_content": {"message_class": msg_cls, **content_fields},
+            }
+        ).encode("utf-8")
+        assert raw_copy_names_person(raw, delivery_refs=(alice_dr,)) is True
+        assert raw_copy_names_person(raw, person_id="alice") is True
+        assert raw_copy_names_person(raw, delivery_refs=(bob_dr,), person_id="bob") is False
+        summary = extract_old_envelope_summary(raw)
+        assert summary is not None
+        assert summary.message_class == msg_cls
+        assert summary.task_id == expected_task
+        assert summary.request_id == expected_req

@@ -8,6 +8,14 @@ from typing import TYPE_CHECKING, Any
 
 from assistant_gateway.application.ports import GatewayManagerEnvelopeHandler, GatewayMessageServerReconnecting
 from assistant_gateway.config import GatewayInstanceConfig
+from custom_messages.contracts.credentials_v1 import (
+    SecureCredentialCollectionRequest,
+    SecureCredentialCollectionResult,
+    SignupAutomationRequest,
+    SignupAutomationResult,
+    ToolSetupRequestV1,
+    ToolSetupResultV1,
+)
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import Task, TaskQuery
@@ -34,10 +42,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Gateway<->agent work kinds moved to protocol 1 in step 6a. The legacy gateway_response
-# consumer stays alive strictly for step 6b forms/setup and step 7/8 steering/control, and
-# must never send or accept moved kinds on the old wrapper (AGENTS.md section 1, A3).
-_PROTOCOL1_MOVED_GATEWAY_KINDS = (Task, TaskQuery, UserNotification)
+# Gateway<->agent work kinds moved to protocol 1 in steps 6a and 6b. The legacy
+# gateway_response consumer stays alive strictly for step 7/8 steering/control, and
+# must never send or accept moved kinds on the old wrapper (AGENTS.md section 1, A5).
+_PROTOCOL1_MOVED_GATEWAY_KINDS = (
+    Task,
+    TaskQuery,
+    UserNotification,
+    SecureCredentialCollectionRequest,
+    SecureCredentialCollectionResult,
+    SignupAutomationRequest,
+    SignupAutomationResult,
+    ToolSetupRequestV1,
+    ToolSetupResultV1,
+)
 
 # How long the response receiver waits before it offers again a message whose
 # handling failed. A message left on a closed reply wait is retried on the same
@@ -237,7 +255,11 @@ class NatsGatewayManagerRuntime:
             await self._adapter.subscribe_route(
                 name=f"{self.settings.instance_name}:gateway_response",
                 routing_key=response_route,
-                handler=self._delivery_handler(on_response, reject_moved_kinds=True),
+                handler=self._delivery_handler(
+                    on_response,
+                    reject_moved_kinds=True,
+                    subscription_label="gateway_response",
+                ),
                 durable_name=self._mapper.durable_name(
                     f"gateway_{response_route}"
                 ),
@@ -246,7 +268,11 @@ class NatsGatewayManagerRuntime:
             await self._adapter.subscribe_subject(
                 name=f"{self.settings.instance_name}:operational",
                 subject=self._mapper.operational_subject(),
-                handler=self._delivery_handler(on_operational),
+                handler=self._delivery_handler(
+                    on_operational,
+                    reject_moved_kinds=True,
+                    subscription_label="operational",
+                ),
                 logical_route=RoutingType.ALL_AGENTS_ROUTE.value,
                 delivery=SubscriptionDelivery.CORE,
             )
@@ -313,16 +339,19 @@ class NatsGatewayManagerRuntime:
         handler: GatewayManagerEnvelopeHandler,
         *,
         reject_moved_kinds: bool = False,
+        subscription_label: str = "gateway_response",
     ) -> DeliveryHandler:
         async def _handle(delivery: InboundDelivery) -> None:
             if reject_moved_kinds and isinstance(
                 delivery.envelope.msg_content, _PROTOCOL1_MOVED_GATEWAY_KINDS
             ):
                 logger.warning(
-                    "Refused an obsolete wrapper message on legacy gateway_response; "
+                    "Refused an obsolete wrapper message on legacy %s; "
                     "this message kind moved to protocol 1. "
-                    "event=gateway_legacy_response_moved_kind_refused message_class=%s "
+                    "event=gateway_legacy_response_moved_kind_refused subscription=%s message_class=%s "
                     "message_id=%s correlation_id=%s",
+                    subscription_label,
+                    subscription_label,
                     type(delivery.envelope.msg_content).__name__,
                     getattr(delivery.envelope.msg_header, "message_id", None),
                     getattr(delivery.envelope.msg_meta, "msg_correlation_id", None),

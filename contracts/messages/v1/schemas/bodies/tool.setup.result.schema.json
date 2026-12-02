@@ -11,6 +11,10 @@
     "task_id": {
       "$ref": "../common.schema.json#/$defs/record_id"
     },
+    "delivery_ref": {
+      "description": "Opaque reference to the person's session, included so departed-person dead-letter cleanup can remove stored copies; receivers ignore it for routing.",
+      "$ref": "../common.schema.json#/$defs/delivery_ref"
+    },
     "status": {
       "type": "string",
       "enum": [

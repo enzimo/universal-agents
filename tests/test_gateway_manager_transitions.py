@@ -152,3 +152,20 @@ async def test_a_confirmed_lead_sends_only_the_kept_setup_results(caplog) -> Non
     kept.resend_kept_results.side_effect = RuntimeError("store unavailable")
     await application.handle_lead_confirmed(_arrival(back=False))
     assert "event=gateway_manager_transition_step_failed step=resend_kept_results manager_id=lead_1" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_available_and_confirmed_transitions_wake_kept_credential_results_independently(caplog) -> None:
+    """C04: both handle_available and handle_lead_confirmed wake credential-form watchers even if tool_setups fails."""
+
+    wakes: list[str] = []
+    kept = SimpleNamespace(resend_kept_results=AsyncMock(side_effect=RuntimeError("tool setups store error")))
+    application, _ = transition_service(SimpleNamespace(pending_response_ids=()), kept_results=kept)
+    application._wake_credential_results = lambda: wakes.append("woken")
+    application.start()
+
+    await application.handle_available(_arrival(back=True))
+    await application.handle_lead_confirmed(_arrival(back=False))
+
+    assert wakes == ["woken", "woken"]
+    assert caplog.text.count("event=gateway_manager_transition_step_failed step=resend_kept_results") == 2

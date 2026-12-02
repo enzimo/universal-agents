@@ -377,7 +377,7 @@ async def test_the_person_marks_a_step_done_on_the_workflow_page(tmp_path: Path)
     result = await page.mark_setup_done(workflow_id, owner_id=OWNER.person_id, setup_request_id=github.setup_request_id)
 
     assert result == {"marked_done": github.setup_request_id}
-    # The stored title of the row the person clicked, never words from the browser.
+    # The stored title and step_id of the row the person clicked, never words from the browser.
     setups.external_step_done.assert_awaited_once_with(
-        github.setup_request_id, person_id=OWNER.person_id, step_title="Create a GitHub token"
+        github.setup_request_id, person_id=OWNER.person_id, step_title="Create a GitHub token", step_id="create_token"
     )
