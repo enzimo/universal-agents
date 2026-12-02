@@ -1018,8 +1018,12 @@ class ObjectiveWorkSessionCoordinator:
             return False
         if session.status != ObjectiveWorkSessionStatus.RUNNING:
             return False
-        if self.should_yield(session):
-            self.degraded_checkpoint(session, reason="The configured safe work-session boundary was reached between plan steps.")
+        if self.should_yield(session) or self.work_allowance_exhausted(session):
+            self.degraded_checkpoint(
+                session,
+                reason=self.work_allowance_exhausted_reason(session)
+                or "The configured safe work-session boundary was reached between plan steps.",
+            )
             return False
         return True
 
@@ -1031,18 +1035,36 @@ class ObjectiveWorkSessionCoordinator:
         return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
     def should_yield(self, session: ObjectiveWorkSession) -> bool:
+        """Whether a session has reached its full budget, safe deadline, or is no longer running."""
         if session.status != ObjectiveWorkSessionStatus.RUNNING:
             return True
         safe_deadline = self._parse_time(session.safe_deadline_at)
-        work_turns = max(1, session.budget.turns - session.budget.checkpoint_reserve_turns)
-        work_tokens = max(1, session.budget.total_tokens - session.budget.checkpoint_reserve_tokens)
-        work_tool_calls = max(1, session.budget.tool_calls - session.budget.checkpoint_reserve_tool_calls)
         return bool(
             (safe_deadline and datetime.now(timezone.utc) >= safe_deadline)
-            or session.turns_used >= work_turns
-            or session.total_tokens_used >= work_tokens
-            or session.tool_calls_used >= work_tool_calls
+            or session.turns_used >= session.budget.turns
+            or session.total_tokens_used >= session.budget.total_tokens
+            or session.tool_calls_used >= session.budget.tool_calls
         )
+
+    def work_allowance_exhausted_reason(self, session: ObjectiveWorkSession) -> Optional[str]:
+        """Return why no material-work allowance remains (budget minus checkpoint reserve, or safe deadline)."""
+        safe_deadline = self._parse_time(session.safe_deadline_at)
+        if safe_deadline and datetime.now(timezone.utc) >= safe_deadline:
+            return "The configured safe work-session deadline was reached."
+        work_turns = max(1, session.budget.turns - session.budget.checkpoint_reserve_turns)
+        if session.turns_used >= work_turns:
+            return f"The work-session turn allowance ({work_turns} turns) was exhausted."
+        work_tokens = max(1, session.budget.total_tokens - session.budget.checkpoint_reserve_tokens)
+        if session.total_tokens_used >= work_tokens:
+            return f"The work-session token allowance ({work_tokens} tokens) was exhausted."
+        work_tool_calls = max(1, session.budget.tool_calls - session.budget.checkpoint_reserve_tool_calls)
+        if session.tool_calls_used >= work_tool_calls:
+            return f"The work-session tool-call allowance ({work_tool_calls} tool calls) was exhausted."
+        return None
+
+    def work_allowance_exhausted(self, session: ObjectiveWorkSession) -> bool:
+        """Whether material-work capacity (excluding the checkpoint reserve) is exhausted."""
+        return self.work_allowance_exhausted_reason(session) is not None
 
     def invocation_limits(self, session: ObjectiveWorkSession) -> Dict[str, int]:
         """Return material-work limits with the checkpoint budget held back."""
@@ -1127,6 +1149,7 @@ class ObjectiveWorkSessionCoordinator:
         cache_read_input_tokens: int = 0,
         cache_write_input_tokens: int = 0,
         tool_calls: int = 0,
+        force_yield_reason: Optional[str] = None,
     ) -> ObjectiveWorkSession:
         persisted = self.objective_work_repository.get_session(
             session.session_id,
@@ -1143,9 +1166,18 @@ class ObjectiveWorkSessionCoordinator:
         session.cache_write_input_tokens_used += max(0, cache_write_input_tokens)
         session.tool_calls_used += max(0, tool_calls)
         if session.status not in _TERMINAL_SESSION_STATES:
-            if str(stop_reason or "").startswith("limit_") or self.should_yield(session):
+            if str(stop_reason or "").startswith("limit_"):
                 session.status = ObjectiveWorkSessionStatus.YIELD_REQUESTED
-                session.yield_reason = str(stop_reason or "safe boundary reached")
+                session.yield_reason = str(stop_reason)
+            elif force_yield_reason:
+                session.status = ObjectiveWorkSessionStatus.YIELD_REQUESTED
+                session.yield_reason = force_yield_reason
+            elif self.should_yield(session):
+                session.status = ObjectiveWorkSessionStatus.YIELD_REQUESTED
+                session.yield_reason = (
+                    self.work_allowance_exhausted_reason(session)
+                    or "safe boundary reached"
+                )
             hard_deadline = self._parse_time(session.hard_deadline_at)
             if hard_deadline and datetime.now(timezone.utc) > hard_deadline:
                 session.status = ObjectiveWorkSessionStatus.OVERRUN
@@ -1234,7 +1266,13 @@ class ObjectiveWorkSessionCoordinator:
         self._emit_snapshot(session.objective_id, "Objective work session checkpointed.", task_id=session.task_id)
         return checkpoint
 
-    def degraded_checkpoint(self, session: ObjectiveWorkSession, *, reason: str) -> ObjectiveWorkCheckpoint:
+    def degraded_checkpoint(
+        self,
+        session: ObjectiveWorkSession,
+        *,
+        reason: str,
+        unread_notes: Optional[str] = None,
+    ) -> ObjectiveWorkCheckpoint:
         objective = self.operations.get_objective(session.objective_id)
         plan = self.operations.get_plan(objective.current_plan_id) if objective and objective.current_plan_id else None
         completed = [
@@ -1246,15 +1284,19 @@ class ObjectiveWorkSessionCoordinator:
              if getattr(getattr(step, "status", None), "value", None) in {"planned", "in_progress", "blocked"}),
             None,
         )
+        unread_clean = (unread_notes or "").strip()
+        observe_text = f"{reason}\n\nUnread context preserved at boundary:\n{unread_clean}" if unread_clean else reason
+        evidence_delta = [f"Unread context preserved at boundary:\n{unread_clean}"] if unread_clean else []
         return self.checkpoint(
             session.session_id,
             health=ObjectiveHealthDisposition.NEEDS_HUMAN if self.missing_required_skills(session) else ObjectiveHealthDisposition.AT_RISK,
-            observe=reason,
+            observe=observe_text,
             orient="The runtime reached a safe session boundary before the agent supplied a complete OODA checkpoint.",
             decide="Preserve durable state and resume only in a later accepted work session.",
             act="Revalidate the Objective, evidence, authority, required skill, and in-flight effects before continuing.",
             completed_subgoals=completed,
             next_subgoal=next_step,
+            evidence_delta=evidence_delta,
             blockers=[f"Required skill not activated: {name}" for name in self.missing_required_skills(session)],
             degraded=True,
         )

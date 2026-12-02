@@ -228,7 +228,7 @@ async def _resume_waiting_task(agent: Any, request: AccessRequestV1) -> bool:
 
 
 async def resume_if_all_decided(agent: Any, *, task_id: str, request_ids: list[str]) -> bool:
-    """Check immediately after ``WAITING`` commits whether every waited request was already decided (C01)."""
+    """Check immediately after ``WAITING`` commits whether every waited request was already decided."""
 
     from custom_agents.access_runtime import AuthorizationOff
 

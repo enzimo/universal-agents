@@ -183,83 +183,6 @@ def record_blocker_with_history(
     return bool(host.get_task_info(task_id) is task_info)
 
 
-def transition_task_to_waiting(
-    manager: Any,
-    task_id: str,
-    timestamp: str,
-    *,
-    release_notes: TurnStartNotes | None = None,
-) -> bool:
-    """Atomically transition ``task_id`` to ``WAITING`` and release ``release_notes`` in one write.
-
-    Used when a turn gives way to an existing wait record (so no new blocker is
-    written, but the turn's start notes must still be released atomically with
-    the state change and rolled back if persistence fails).
-    """
-
-    task_info = manager.get_task_info(task_id)
-    if task_info is None:
-        return False
-    if not manager.can_transition_task_state(task_id, ProgressState.WAITING):
-        return False
-    previous_state = task_info.state
-    state_entry = build_task_history_entry(
-        manager,
-        task_id,
-        f"State changed from {previous_state.value} to {ProgressState.WAITING.value}.",
-        entry_type=TaskHistoryType.STATE_CHANGE,
-        importance=TaskHistoryImportance.NORMAL,
-        timestamp=timestamp,
-        details={"from_state": previous_state.value, "to_state": ProgressState.WAITING.value},
-    )
-    if state_entry is None:
-        return False
-
-    notes_task_id = release_notes.task_id if release_notes is not None else task_id
-    previous_notes = (
-        snapshot_turn_start_notes(manager.task_state, notes_task_id)
-        if release_notes is not None
-        else None
-    )
-    previous_states_count = len(task_info.task.task_state)
-    previous_history_count = len(task_info.task.execution_history)
-    previous_queue = deque(manager.task_state.task_queue)
-    previous_waiting = set(manager.task_state.waiting_top_level_task_ids)
-    previous_current = manager.task_state.current_in_progress_task_id
-    previous_final_review = set(manager.plan_state.final_review_pending_task_ids)
-
-    try:
-        if release_notes is not None:
-            release_turn_start_notes(manager.task_state, release_notes, manager._logger)
-        task_info.update_state(ProgressState.WAITING, timestamp)
-        task_info.task.execution_history.append(state_entry)
-        apply_task_state_tracking(manager, task_info, ProgressState.WAITING, timestamp)
-        manager._persist_runtime_state()
-    except Exception:
-        if manager.get_task_info(task_id) is task_info:
-            if previous_notes is not None:
-                restore_turn_start_notes(manager.task_state, notes_task_id, previous_notes)
-            task_info.state = previous_state
-            del task_info.task.task_state[previous_states_count:]
-            del task_info.task.execution_history[previous_history_count:]
-            manager.task_state.task_queue = previous_queue
-            manager.task_state.waiting_top_level_task_ids = previous_waiting
-            manager.task_state.current_in_progress_task_id = previous_current
-            manager.plan_state.final_review_pending_task_ids = previous_final_review
-        raise
-    if manager.get_task_info(task_id) is not task_info:
-        return False
-    try:
-        manager._sync_plan_from_task(task_id, create=False)
-    except Exception:
-        logger.warning(
-            "Task moved to WAITING, but plan sync failed. event=wait_transition_plan_sync_failed task_id=%s",
-            task_id,
-            exc_info=True,
-        )
-    return True
-
-
 def _commit_note_accept_and_enqueue(
     manager: Any,
     task_id: str,
@@ -498,5 +421,4 @@ __all__ = [
     "record_blocker_with_history",
     "requeue_task_with_note",
     "resume_wait_from_note",
-    "transition_task_to_waiting",
 ]

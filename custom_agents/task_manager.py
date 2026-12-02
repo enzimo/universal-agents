@@ -8,6 +8,8 @@ from custom_agents.task_runtime_state import (
     TurnStartNotes,
     add_runtime_resume_directive,
     release_turn_start_notes,
+    restore_turn_start_notes,
+    snapshot_turn_start_notes,
 )
 from custom_agents.task_state_transitions import (
     apply_task_state_tracking,
@@ -3636,7 +3638,12 @@ class TaskManager(
         self.task_state.current_in_progress_task_id = task_id
 
     def update_main_task_state(
-        self, task_id: str, new_state: ProgressState, timestamp: str
+        self,
+        task_id: str,
+        new_state: ProgressState,
+        timestamp: str,
+        *,
+        release_notes: Optional[TurnStartNotes] = None,
     ) -> bool:
         """
         Updates a task's state and manages local execution tracking.
@@ -3655,14 +3662,52 @@ class TaskManager(
         if not self.can_transition_task_state(task_id, new_state):
             return False
 
-        previous_state = self._save_task_state_change(task_info, new_state, timestamp)
-        if self.get_task_info(task_id) is not task_info:
-            return False
+        if release_notes is not None:
+            previous_state = task_info.state
+            checkpoint = self.runtime_snapshot_coordinator.state.checkpoint()
+            previous_states_count = len(task_info.task.task_state)
+            previous_history_count = len(task_info.task.execution_history)
+            notes_task_id = release_notes.task_id
+            previous_notes = snapshot_turn_start_notes(self.task_state, notes_task_id)
+            state_entry = build_task_history_entry(
+                self,
+                task_id,
+                f"State changed from {previous_state.value} to {new_state.value}.",
+                entry_type=TaskHistoryType.STATE_CHANGE,
+                importance=TaskHistoryImportance.NORMAL,
+                timestamp=timestamp,
+                details={"from_state": previous_state.value, "to_state": new_state.value},
+            )
+            if state_entry is None:
+                return False
+            try:
+                if not self.is_runnable_state(new_state):
+                    from custom_agents.task_queue_safety import remove_queue_entry
 
-        apply_task_state_tracking(self, task_info, new_state, timestamp)
+                    remove_queue_entry(self, task_id)
+                release_turn_start_notes(self.task_state, release_notes, self._logger)
+                task_info.update_state(new_state, timestamp)
+                task_info.task.execution_history.append(state_entry)
+                apply_task_state_tracking(self, task_info, new_state, timestamp)
+                self._sync_plan_from_task(task_id, create=False)
+                self._persist_runtime_state()
+            except Exception:
+                if self.get_task_info(task_id) is task_info:
+                    task_info.state = previous_state
+                    del task_info.task.task_state[previous_states_count:]
+                    del task_info.task.execution_history[previous_history_count:]
+                    self.runtime_snapshot_coordinator.state.restore(checkpoint)
+                    restore_turn_start_notes(self.task_state, notes_task_id, previous_notes)
+                raise
+        else:
+            previous_state = self._save_task_state_change(task_info, new_state, timestamp)
+            if self.get_task_info(task_id) is not task_info:
+                return False
 
-        self._sync_plan_from_task(task_id, create=False)
-        self._persist_runtime_state()
+            apply_task_state_tracking(self, task_info, new_state, timestamp)
+
+            self._sync_plan_from_task(task_id, create=False)
+            self._persist_runtime_state()
         # Saving may release just this task while successfully saving the rest.
         # Its old holder must then skip terminal effects and report no transition.
         if self.get_task_info(task_id) is not task_info:

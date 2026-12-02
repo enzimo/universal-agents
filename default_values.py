@@ -781,12 +781,10 @@ class AgentDefaultValues:
         {
             "enabled": True,
             "proactive_guidance_ttl_seconds": 1800.0,
-            "interrupt_response_timeout_seconds": 86400.0,
-            "allow_restart_fallback": True,
             "apply_proactive_guidance_before_tools": True,
             "apply_proactive_guidance_after_model": True,
         },
-        "Runtime policy for Strands mid-turn interrupts and proactive requester steering.",
+        "Runtime policy for proactive requester steering.",
         onboarding_overridable=False,
     )
     inner_loop_context: DefaultValue[dict[str, Any]] = default_value(

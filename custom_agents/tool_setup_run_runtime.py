@@ -82,6 +82,7 @@ from custom_agents.task_human_interaction_blockers import (
     get_human_interaction_blocker,
     is_setup_run_blocker,
 )
+from custom_agents.task_runtime_state import TurnStartNotes
 from custom_agents.task_state_transitions import record_blocker_with_history
 from custom_agents.tool_setup_runs import (
     ACCESS_APPROVED_CODE,
@@ -175,7 +176,7 @@ async def stage_run(
     task_id: str,
     reason: dict[str, Any],
     msg_meta: Any,
-    release_notes: Any = None,
+    release_notes: TurnStartNotes | None = None,
 ) -> tuple[str, bool]:
     """Persist the setup-run blocker, history entry, and optional start-note release before ``WAITING``.
 
@@ -223,7 +224,7 @@ async def stage_run(
 
 
 async def resume_if_settled(agent: Any, *, task_id: str, run_id: str) -> bool:
-    """Resume ``task_id`` if ``run_id`` already settled before ``WAITING`` committed (C01)."""
+    """Resume ``task_id`` if ``run_id`` already settled before ``WAITING`` committed."""
 
     if not run_id:
         return False

@@ -210,7 +210,7 @@ async def test_held_guidance_keeps_the_replied_message_without_starting_other_wo
     store.record_request(
         correlation_id="corr_active", session_key=session.session_key, request_kind="interactive", request_text="Long job",
         conversation_id=session.conversation_id, followup_to_task_id=None,
-        active_task_id="task_waiting_for_admission", run_state="running", status="waiting_for_steering",
+        active_task_id="task_waiting_for_admission", run_state="running", status="steering_status",
     )
     replied = RepliedMessage(author="assistant", text="Daily Gmail check: nothing urgent.")
 

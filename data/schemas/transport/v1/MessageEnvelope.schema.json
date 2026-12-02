@@ -8349,7 +8349,7 @@
       "type": "object"
     },
     "TaskSteering": {
-      "description": "Runtime-control message for steering an already active task.\n\nTaskSteering is intentionally distinct from TaskQuery. TaskQuery is\nsemantic agent-to-requester conversation content, while TaskSteering is a\nruntime input/control surface for an in-flight Strands turn.",
+      "description": "Runtime-control message for steering an already active task.\n\nTaskSteering is intentionally distinct from TaskQuery. TaskQuery is\nsemantic agent-to-requester conversation content, while TaskSteering is a\nruntime control message for delivering proactive requester guidance and\nsteering status updates to an active task.",
       "properties": {
         "attachments": {
           "description": "Requester-provided attachment references for this steering event.",
@@ -8413,22 +8413,6 @@
           "default": null,
           "title": "Idempotency Key"
         },
-        "interrupt_responses": {
-          "description": "List of {'interrupt_id': ..., 'response': ...} records.",
-          "items": {
-            "additionalProperties": true,
-            "type": "object"
-          },
-          "title": "Interrupt Responses",
-          "type": "array"
-        },
-        "interrupts": {
-          "items": {
-            "$ref": "#/$defs/TaskSteeringInterruptRecord"
-          },
-          "title": "Interrupts",
-          "type": "array"
-        },
         "message_class": {
           "const": "TaskSteering",
           "default": "TaskSteering",
@@ -8447,19 +8431,6 @@
           ],
           "default": null,
           "description": "The earlier chat message the person replied to with this guidance (custom_messages.contracts.replied_message_v1). Background; text from the assistant or another member is never the person's instructions."
-        },
-        "requesting_task_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Immediate sender's delegated task when relaying a descendant interruption.",
-          "title": "Requesting Task Id"
         },
         "status": {
           "$ref": "#/$defs/TaskSteeringStatus",
@@ -8557,102 +8528,6 @@
       "title": "TaskSteering",
       "type": "object"
     },
-    "TaskSteeringInterruptRecord": {
-      "description": "One pending Strands interrupt that requires requester input.",
-      "properties": {
-        "created_at": {
-          "title": "Created At",
-          "type": "string"
-        },
-        "expires_at": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional expiration timestamp for this interrupt.",
-          "title": "Expires At"
-        },
-        "interrupt_id": {
-          "description": "Strands interrupt identifier to resume.",
-          "title": "Interrupt Id",
-          "type": "string"
-        },
-        "name": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Hook/tool-defined interrupt name.",
-          "title": "Name"
-        },
-        "reason": {
-          "anyOf": [
-            {},
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "JSON-serializable reason supplied by Strands.",
-          "title": "Reason"
-        },
-        "response_schema": {
-          "anyOf": [
-            {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional response schema or UI hint.",
-          "title": "Response Schema"
-        },
-        "source": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Source of the interrupt, such as hook, tool, or runtime_policy.",
-          "title": "Source"
-        },
-        "tool_name": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Tool associated with the interrupt, when known.",
-          "title": "Tool Name"
-        }
-      },
-      "required": [
-        "interrupt_id"
-      ],
-      "title": "TaskSteeringInterruptRecord",
-      "type": "object"
-    },
     "TaskSteeringStatus": {
       "description": "Controlled state vocabulary for task steering events.",
       "enum": [
@@ -8678,8 +8553,6 @@
     "TaskSteeringType": {
       "description": "Runtime-control message kinds for active task steering.",
       "enum": [
-        "interrupt_request",
-        "interrupt_response",
         "proactive_guidance",
         "status"
       ],

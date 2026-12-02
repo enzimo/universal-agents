@@ -25,7 +25,7 @@ cleanly via ``AfterToolsEvent.end_turn``.
      and resume immediately if the run already settled.
 
 Rule when a wake-up turn asks to wait while the task already holds a wait
-record (C22):
+record:
 
 - **No existing record**: record the new wait.
 - **Access after access** (``(access_request, access_request)``): merge
@@ -66,7 +66,7 @@ from custom_agents.task_human_interaction_blockers import (
     get_human_interaction_blocker,
 )
 from custom_agents.task_runtime_state import TurnStartNotes
-from custom_agents.task_state_transitions import record_blocker_with_history, transition_task_to_waiting
+from custom_agents.task_state_transitions import record_blocker_with_history
 from custom_messages.contracts.routing_v1 import MessageMeta
 from custom_messages.contracts.task_v1 import (
     ACCESS_REQUEST_ID_KEY,
@@ -202,14 +202,15 @@ async def _pause_timed_wait(
         await finish_timed_wait(agent, decision)
         return DurableWaitPaused(task_id=task_id, kind=TIMED_WAIT_BLOCKER, wait_id=wait_request.wait_id)
     if decision.action == "defer" and decision.existing_blocker is not None:
-        # Keep the earlier wait record intact and atomically release start notes
-        # with the transition back to WAITING (C26).
+        # Keep the earlier wait record intact and release start notes atomically
+        # with the transition back to WAITING via update_main_task_state so queue
+        # removal, plan sync, and waiting activity stay consistent.
         moved = bool(
             await agent.task_manager.operations_runtime.run(
                 partial(
-                    transition_task_to_waiting,
-                    agent.task_manager,
+                    agent.task_manager.update_main_task_state,
                     task_id,
+                    ProgressState.WAITING,
                     datetime.now(timezone.utc).isoformat(),
                     release_notes=start_notes,
                 )
@@ -342,7 +343,7 @@ async def _pause_setup_run(
     if existing_blocker is not None:
         existing_kind = str(existing_blocker.get("kind") or "")
         # Idempotency guard: the same run_id may be re-staged on a retry, while any
-        # different setup run or an access wait must have been refused in-tool (C22).
+        # different setup run or an access wait must have been refused in-tool.
         if existing_kind == SETUP_RUN_BLOCKER and str(existing_blocker.get("run_id") or "") != run_id:
             raise RuntimeError(
                 f"Task {task_id} already holds setup run {existing_blocker.get('run_id')!r} and cannot start {run_id!r}."

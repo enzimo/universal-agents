@@ -94,13 +94,13 @@ def bind_turn_strands_agent(
 
 
 def replace_strands_agent_for_current_turn(agent: Any) -> None:
-    """Discard and replace the current lane's Strands agent for future turns (C06).
+    """Discard and replace the current lane's Strands agent for future turns.
 
     Called if a Strands invocation unexpectedly returns ``stop_reason ==
     "interrupt"`` so no later turn can reuse a paused SDK agent instance.
     Leaves ``work.strands`` on the failing turn intact so ``fail_task_after_turn_error``
     still archives the failing turn's transcript and parallel lanes never fall
-    back to the main lane's agent during error cleanup (C27).
+    back to the main lane's agent during error cleanup.
     """
 
     lane = current_lane()
@@ -523,11 +523,6 @@ GUIDANCE_FILES_NOT_OPENABLE_LINE = (
 )
 FORWARDED_GUIDANCE_FILES_LINE = "{count} file(s) came with this guidance; the team lead has them."
 
-WORKER_INTERRUPT_REFUSED = (
-    "Agents do not pass a worker's input requests on. A worker waits for access "
-    "decisions in its own process, so this request cannot be answered here."
-)
-
 
 async def handle_task_steering_message(
     agent: Any,
@@ -538,22 +533,6 @@ async def handle_task_steering_message(
     """Apply proactive guidance to one of this agent's tasks, or answer why it cannot."""
 
     if steering.steering_type == TaskSteeringType.STATUS:
-        return
-    if steering.steering_type == TaskSteeringType.INTERRUPT_REQUEST:
-        agent._logger.warning(
-            "Refused a worker's input request; agents do not pass them on. "
-            "event=worker_interrupt_refused task_id=%s sender=%s",
-            steering.target_task_id,
-            msg_header.from_agent_id,
-        )
-        await _send_steering_status_response(
-            agent,
-            steering,
-            msg_header,
-            msg_meta,
-            status=TaskSteeringStatus.REJECTED,
-            reason=WORKER_INTERRUPT_REFUSED,
-        )
         return
     if not mid_turn_steering_enabled(agent):
         await _refuse_steering(

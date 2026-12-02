@@ -329,13 +329,11 @@ agent:
     defer_task_responses_during_active_batch: true  # Defer task responses while an action batch owns the task tree.
     defer_recovery_events_during_active_batch: true  # Defer recovery events while an action batch owns the task tree.
 
-  # Strands mid-turn steering for active tasks.
+  # Mid-turn steering for active tasks.
   mid_turn_steering:
     enabled: true                               # Master switch for runtime steering.
     proactive_guidance_ttl_seconds: 1800.0      # Suggested expiry for proactive guidance.
-    interrupt_response_timeout_seconds: 86400.0 # Suggested expiry for interrupt responses.
-    allow_restart_fallback: true                # Record durable recovery guidance if the live Strands session is gone.
-    apply_proactive_guidance_before_tools: true # Cancel the next new tool call when fresh guidance arrives (never one resuming after its pause).
+    apply_proactive_guidance_before_tools: true # Cancel the next tool call when fresh guidance arrives.
     apply_proactive_guidance_after_model: true  # Retry a model call when guidance arrives at a safe checkpoint.
 
   # Active Strands transcript management before model calls.

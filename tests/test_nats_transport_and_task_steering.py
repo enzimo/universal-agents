@@ -358,3 +358,18 @@ async def test_terminal_task_response_is_deferred_when_pending_guidance_exists()
     )
     task_manager.enqueue_task.assert_called_once_with(task_id, front=True)
     assert agent._pending_proactive_task_steering == {}
+
+
+def test_task_steering_contract_and_defaults_exclude_removed_interrupt_paths() -> None:
+    """Dead INTERRUPT_REQUEST / INTERRUPT_RESPONSE transport, gateway, and config paths stay removed."""
+    import assistant_gateway.domain.request_state as request_state
+    import custom_messages.contracts.task_v1 as task_v1
+    from default_values import AGENT_DEFAULTS
+
+    assert {item.value for item in TaskSteeringType} == {"proactive_guidance", "status"}
+    assert not hasattr(task_v1, "TaskSteeringInterruptRecord")
+    assert not {"interrupts", "interrupt_responses", "requesting_task_id"} & set(TaskSteering.model_fields)
+    assert not hasattr(request_state, "REQUEST_STATUS_WAITING_FOR_STEERING")
+    mid_turn_defaults = AGENT_DEFAULTS.mid_turn_steering.value
+    assert "interrupt_response_timeout_seconds" not in mid_turn_defaults
+    assert "allow_restart_fallback" not in mid_turn_defaults

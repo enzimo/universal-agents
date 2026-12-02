@@ -51,6 +51,7 @@ from custom_agents.task_human_interaction_blockers import (
     get_human_interaction_blocker,
     is_timed_wait_blocker,
 )
+from custom_agents.task_runtime_state import TurnStartNotes
 from custom_agents.task_state_transitions import (
     record_blocker_with_history,
     requeue_task_with_note,
@@ -275,7 +276,7 @@ async def _refuse_at_start(
     task_id: str,
     wait_id: str,
     refusal: str,
-    release_notes: Any = None,
+    release_notes: TurnStartNotes | None = None,
 ) -> bool:
     """Atomically re-queue a task whose timed wait was refused at start time without charging budget."""
 
@@ -429,7 +430,7 @@ async def write_timed_wait(
     agent: Any,
     decision: TimedWaitDecision,
     *,
-    release_notes: Any = None,
+    release_notes: TurnStartNotes | None = None,
 ) -> bool:
     """Persist the charge, blocker record, and optional start-note release in one write (before WAITING).
 
@@ -472,7 +473,7 @@ async def stage_timed_wait(
     wait_id: str,
     reason: dict[str, Any],
     msg_meta: Any,
-    release_notes: Any = None,
+    release_notes: TurnStartNotes | None = None,
 ) -> TimedWaitDecision:
     """Decide and persist a timed wait's charge, blocker, and start-note release before ``WAITING``."""
 
@@ -494,7 +495,7 @@ async def finish_timed_wait(
     agent: Any,
     decision: TimedWaitDecision,
     *,
-    release_notes: Any = None,
+    release_notes: TurnStartNotes | None = None,
 ) -> bool:
     """Run post-``WAITING`` effects for a staged timed wait (wake scheduler, resume if already due, or refuse)."""
 

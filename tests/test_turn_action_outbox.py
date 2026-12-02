@@ -2772,11 +2772,13 @@ def test_c26_timed_wait_defer_and_refuse_branches_release_start_notes_atomically
     manager.record_partial_tool_call_limit(parent.task_id, 4)
     agent = _make_agent(tmp_path, task_manager=manager)
     if branch == "defer_existing_wait":
-        # Seed a real existing blocker so timed_wait gives way via transition_task_to_waiting.
+        # Seed a real existing blocker AND a queued entry so deferring via update_main_task_state
+        # removes the queue entry, emits WAITING_ON_AGENT, and releases start_notes atomically.
         manager.task_state.human_interaction_blockers[parent.task_id] = {
             "kind": "access_request",
             "access_request_id": "areq_existing",
         }
+        manager.enqueue_task(parent.task_id)
         manager._persist_runtime_state()
     else:
         # Force timed_wait to refuse at start (next scheduled run overlap) so it takes requeue_task_with_note.
@@ -2828,6 +2830,7 @@ def test_c26_timed_wait_defer_and_refuse_branches_release_start_notes_atomically
     reloaded.restore_runtime_state()
     if branch == "defer_existing_wait":
         assert reloaded.get_task_info(parent.task_id).state == ProgressState.WAITING
+        assert parent.task_id not in list(reloaded.task_state.task_queue)
         assert reloaded.read_runtime_resume_directive(parent.task_id) is None
     else:
         assert reloaded.get_task_info(parent.task_id).state == ProgressState.ACCEPTED

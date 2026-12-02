@@ -216,11 +216,6 @@ class GatewayDeliveryPresentation:
     @staticmethod
     def _render_task_steering(content: TaskSteering) -> str:
         reason = (content.status_reason or "").strip()
-        if content.steering_type == TaskSteeringType.INTERRUPT_REQUEST:
-            return GatewayDeliveryPresentation._render_interrupt_request(
-                content,
-                reason=reason,
-            )
         if content.steering_type == TaskSteeringType.STATUS:
             return GatewayDeliveryPresentation._render_steering_status(
                 content,
@@ -228,8 +223,6 @@ class GatewayDeliveryPresentation:
             )
         if content.steering_type == TaskSteeringType.PROACTIVE_GUIDANCE:
             return "Mid-turn guidance received."
-        if content.steering_type == TaskSteeringType.INTERRUPT_RESPONSE:
-            return "Interrupt response received."
         return reason or "Task steering update received."
 
     @staticmethod
@@ -299,18 +292,6 @@ class GatewayDeliveryPresentation:
         if content.answer is not None:
             return str(content.answer)
         return None
-
-    @staticmethod
-    def _render_interrupt_request(content: TaskSteering, *, reason: str) -> str:
-        if reason:
-            return reason
-        if content.interrupts:
-            details = "\n".join(
-                f"- {item.reason or item.name or item.interrupt_id}"
-                for item in content.interrupts
-            )
-            return f"The task needs input before it can continue:\n{details}"
-        return "The task needs input before it can continue."
 
     @staticmethod
     def _render_steering_status(content: TaskSteering, *, reason: str) -> str:

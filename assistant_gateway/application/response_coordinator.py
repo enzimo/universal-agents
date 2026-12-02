@@ -31,7 +31,6 @@ from assistant_gateway.application.pending_questions import (
 from assistant_gateway.application.reply_leftovers import ArrivalRoute
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_models import GatewayResponse
-from assistant_gateway.domain.request_state import REQUEST_STATUS_WAITING_FOR_STEERING
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.control_v1 import AgentStatus, SystemStatusMessage
 from custom_messages.contracts.credentials_v1 import (
@@ -46,7 +45,6 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
 from custom_messages.enums import MessageMetaType, RequesterType, RoutingType
 from custom_messages.presentation.task_query import render_task_query_text
-from custom_messages.enums import TaskSteeringType
 
 
 QueryHandler = Callable[[TaskQuery], Awaitable[str] | str]
@@ -61,12 +59,6 @@ class ResolveAttachments(Protocol):
 
 
 ManagerUnavailableText = Callable[[], str]
-
-
-def _task_steering_coordination_status(content: TaskSteering) -> str:
-    if content.steering_type == TaskSteeringType.INTERRUPT_REQUEST:
-        return REQUEST_STATUS_WAITING_FOR_STEERING
-    return "steering_status"
 
 
 @dataclass(frozen=True)
@@ -217,7 +209,7 @@ class GatewayResponseCoordinator:
                 continue
 
             if isinstance(content, TaskSteering):
-                status = _task_steering_coordination_status(content)
+                status = "steering_status"
                 if content.target_task_id:
                     self._request_service.update_coordination(
                         correlation_id,

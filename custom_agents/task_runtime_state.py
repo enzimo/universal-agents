@@ -43,13 +43,13 @@ class TaskRuntimeState:
 class TurnStartNotes:
     """What a turn read for itself at its start: its next-turn note and partial tool-call limit.
 
-    They are released when the turn's decision is recorded: in the same task
-    lane step and the same snapshot save as the decision's outbox batch
-    (``create_turn_action_batch``), or, for a result saved outside the outbox
-    (a budget pause, a work-session yield), when the turn returns. A turn that
-    pauses for an approval hands them to its interrupted session, and the
-    resumed turn's batch releases them. A cancel, failover or failure before
-    the decision is recorded keeps them for the task's next turn.
+    They are released when the turn's decision or pause is recorded: in the same
+    task lane step and the same snapshot save as the decision's outbox batch
+    (``create_turn_action_batch``) or durable wait record
+    (``pause_for_durable_wait``), or, for a result saved outside the outbox
+    (a budget pause, a work-session yield), when the turn returns. A cancel,
+    failover or failure before the decision or wait is recorded keeps them for
+    the task's next turn.
 
     Why at the decision and not later: a repeated delegation is not
     deduplicated across turns. Each turn's batch gets a new id, a delegation's

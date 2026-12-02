@@ -177,7 +177,7 @@ DEFAULT_CANNOT_PAUSE_REASON = (
 )
 
 # Incompatible (existing_wait_kind, new_wait_kind) pairs refused before a tool
-# creates external Inbox requests, runs, or workflows (C22).
+# creates external Inbox requests, runs, or workflows.
 _INCOMPATIBLE_WAIT_REASONS: dict[tuple[str, str], str] = {
     (
         TOOL_SETUP_RUN_KIND,

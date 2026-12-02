@@ -159,13 +159,22 @@ async def _apply_objective_work_invocation_limits(
     return min(explicit_tool_call_limit, remaining_tool_calls)
 
 
-def _objective_work_invocation_usage(result: Any) -> tuple[dict[str, Any], list[Any]]:
+def _objective_work_invocation_usage(
+    result: Any, *, model: Any = None
+) -> tuple[dict[str, Any], list[Any], bool]:
     latest_invocation = getattr(
         getattr(result, "metrics", None), "latest_agent_invocation", None
     )
+    if latest_invocation is None and model is not None:
+        latest_invocation = getattr(
+            getattr(model, "event_loop_metrics", None),
+            "latest_agent_invocation",
+            None,
+        )
     return (
         getattr(latest_invocation, "usage", {}) or {},
         getattr(latest_invocation, "cycles", []) or [],
+        latest_invocation is not None,
     )
 
 
@@ -193,10 +202,21 @@ async def _saved_work_checkpoint(
 
 
 def _objective_work_yield_response(
-    *, msg_content: ContentType, active_task_id: Optional[str], checkpoint: Any, reason: str
+    *,
+    msg_content: ContentType,
+    active_task_id: Optional[str],
+    checkpoint: Any,
+    reason: str,
+    unread_notes: str = "",
 ) -> Task:
     """The task's response when its work session stops at a boundary (a fresh or a resumed turn)."""
 
+    answer = (
+        "The bounded Objective work session yielded safely. "
+        f"Checkpoint {checkpoint.checkpoint_id} preserves the continuation state."
+    )
+    if unread_notes.strip():
+        answer = f"{answer}\n\nUnread context preserved at boundary:\n{unread_notes.strip()}"
     return Task(
         task_id=msg_content.task_id
         if isinstance(msg_content, Task)
@@ -208,10 +228,7 @@ def _objective_work_yield_response(
         problem_statement=msg_content.problem_statement
         if isinstance(msg_content, Task)
         else None,
-        answer=(
-            "The bounded Objective work session yielded safely. "
-            f"Checkpoint {checkpoint.checkpoint_id} preserves the continuation state."
-        ),
+        answer=answer,
         errors=["objective_work_session_yield", reason],
     )
 
@@ -229,11 +246,21 @@ async def _checkpoint_and_yield_objective_work_session(
     msg_content: ContentType,
     active_task_id: Optional[str],
     tool_stop: ToolStop,
-    extra_context: str = "",
+    task_context_prompt: str = "",
+    unread_notes: str = "",
 ) -> Task:
-    """Produce a saved, checkpoint-only, or degraded checkpoint and return the yield Task."""
+    """Produce a saved, checkpoint-only, or degraded checkpoint and return the yield Task.
+
+    When called at a pre-model stop (after the Strands conversation was reset),
+    ``task_context_prompt`` supplies the assembled task/Objective/plan/history
+    prompt so the checkpoint pass is not written blind. Whenever no model call
+    writes a new checkpoint (already checkpointed, missing required skills, or a
+    failed checkpoint call), ``unread_notes`` is preserved in the degraded
+    checkpoint (if written) and in the returned yield answer.
+    """
 
     checkpoint = None
+    model_wrote_checkpoint = False
     if session.checkpoint_id:
         checkpoint = await _saved_work_checkpoint(
             coordinator=coordinator, runtime=runtime, session=session
@@ -265,7 +292,7 @@ async def _checkpoint_and_yield_objective_work_session(
             RuntimeGuardrailsPlugin._TURN_DECISION_CONTEXT_KEY,
             None,
         )
-        checkpoint_prompt = (
+        checkpoint_instruction = (
             "CHECKPOINT-ONLY BOUNDED OBJECTIVE PASS\n"
             f"Session {session.session_id} reached this boundary: {reason}\n"
             "Do not begin or continue material work. Use the durable Objective, plan, "
@@ -273,8 +300,10 @@ async def _checkpoint_and_yield_objective_work_session(
             "Call record_objective_work_checkpoint exactly once with the most accurate "
             "OODA continuation state you can establish. Do not call any other tool."
         )
-        if extra_context.strip():
-            checkpoint_prompt = f"{checkpoint_prompt}\n\n{extra_context.strip()}"
+        if task_context_prompt.strip():
+            checkpoint_prompt = f"{task_context_prompt.strip()}\n\n{checkpoint_instruction}"
+        else:
+            checkpoint_prompt = checkpoint_instruction
         try:
             checkpoint_result = await invoke_with_tool_stop(
                 model,
@@ -284,8 +313,8 @@ async def _checkpoint_and_yield_objective_work_session(
                 callback_handler=checkpoint_callback,
                 logger=logger,
             )
-            checkpoint_usage, checkpoint_cycles = _objective_work_invocation_usage(
-                checkpoint_result
+            checkpoint_usage, checkpoint_cycles, _ = _objective_work_invocation_usage(
+                checkpoint_result, model=model
             )
             session = await runtime.run(
                 coordinator.account_invocation,
@@ -307,6 +336,7 @@ async def _checkpoint_and_yield_objective_work_session(
             checkpoint = await _saved_work_checkpoint(
                 coordinator=coordinator, runtime=runtime, session=session
             )
+            model_wrote_checkpoint = checkpoint is not None
         except Exception as exc:
             logger.warning(
                 "Checkpoint-only Objective invocation failed; using deterministic degraded checkpoint. "
@@ -317,12 +347,22 @@ async def _checkpoint_and_yield_objective_work_session(
                 type(exc).__name__,
                 exc,
             )
+    preserved_unread = "" if model_wrote_checkpoint else unread_notes.strip()
     if checkpoint is None:
         checkpoint = await runtime.run(
-            coordinator.degraded_checkpoint, session, reason=reason
+            partial(
+                coordinator.degraded_checkpoint,
+                session,
+                reason=reason,
+                unread_notes=preserved_unread or None,
+            )
         )
     return _objective_work_yield_response(
-        msg_content=msg_content, active_task_id=active_task_id, checkpoint=checkpoint, reason=reason
+        msg_content=msg_content,
+        active_task_id=active_task_id,
+        checkpoint=checkpoint,
+        reason=reason,
+        unread_notes=preserved_unread,
     )
 
 
@@ -344,11 +384,21 @@ async def _finalize_objective_work_invocation(
 ) -> Optional[Task]:
     """Account one bounded invocation and produce a durable-yield response if needed.
 
-    A call that requested a durable wait is accounted (even if the SDK raised
-    after setting ``pending_wait``, C15) and never yields here: its turn keeps
-    the pause and the boundary applies at the pre-model check on resume (C02).
+    A call that requested a durable wait is accounted (reading model metrics
+    when Strands raised after requesting the wait) and never yields here: its
+    turn keeps the pause and the boundary applies at the pre-model check on
+    resume.
     """
-    usage, cycles = _objective_work_invocation_usage(result)
+    usage, cycles, has_metrics = _objective_work_invocation_usage(result, model=model)
+    if result is None and not has_metrics:
+        logger.warning(
+            "Strands invocation raised after requesting a durable wait and exposed no "
+            "latest_agent_invocation metrics; tokens and turns could not be accounted for that call. "
+            "event=objective_work_invocation_metrics_unavailable session_id=%s objective_id=%s task_id=%s",
+            session.session_id,
+            session.objective_id,
+            active_task_id,
+        )
     session = await runtime.run(
         coordinator.account_invocation,
         session,
@@ -2152,34 +2202,97 @@ class LLMTurnExecutor:
     async def _yield_before_model_if_work_session_at_boundary(
         self, turn: _TurnState
     ) -> Optional[Task]:
-        """Enforce Objective work-session limits before invoking Strands (C02).
+        """Enforce Objective work-session limits before invoking Strands.
 
-        When an earlier turn paused at a budget boundary or the wall-clock safe
-        deadline elapsed during a durable wait, yield here before running any
-        more material work. Resume directives and mid-turn user guidance read in
-        ``_prepare_invocation`` are forwarded into the checkpoint-only prompt so
-        the saved OODA checkpoint captures them.
+        When an earlier turn exhausted material-work allowance or paused as the
+        wall-clock safe deadline elapsed, yield here before running any more
+        material work. The checkpoint-only pass receives the full assembled
+        prompt (task, Objective, plan, history, resume directives, and mid-turn
+        guidance) followed by the checkpoint instruction. Sessions that have
+        already reached an ended terminal status stop cleanly without writing a
+        new checkpoint or mutating their status.
         """
 
         session = turn.work_session
         coordinator = turn.work_coordinator
         if session is None or coordinator is None:
             return None
-        if not await self.tasks.runtime.run(coordinator.should_yield, session):
-            return None
+
+        note_parts = [
+            part
+            for part in (getattr(turn, "runtime_instruction_parts", None) or [])
+            if not part.lstrip().startswith("BOUNDED OBJECTIVE WORK SESSION")
+        ]
+        unread_notes = "\n\n".join(note_parts).strip()
+
+        ended_statuses = {
+            ObjectiveWorkSessionStatus.COMPLETED,
+            ObjectiveWorkSessionStatus.FAILED,
+            ObjectiveWorkSessionStatus.CANCELLED,
+        }
+        if session.status in ended_statuses:
+            status_value = session.status.value
+            reason = (
+                f"Objective work session {session.session_id} already ended with status "
+                f"{status_value}; stopping without starting new work."
+            )
+            self.logger.warning(
+                "An Objective work session already ended before this turn started; "
+                "stopping without writing a new checkpoint or changing its status. "
+                "event=objective_work_already_ended_before_model agent_id=%s task_id=%s "
+                "session_id=%s objective_id=%s status=%s",
+                self.settings.id,
+                turn.active_task_id,
+                session.session_id,
+                session.objective_id,
+                status_value,
+            )
+            answer = reason
+            if unread_notes:
+                answer = f"{answer}\n\nUnread context preserved at stop:\n{unread_notes}"
+            return Task(
+                task_id=turn.msg_content.task_id
+                if isinstance(turn.msg_content, Task)
+                else turn.active_task_id,
+                parent_task_id=turn.msg_content.parent_task_id
+                if isinstance(turn.msg_content, Task)
+                else None,
+                task_type=MessageMetaType.RESPONSE,
+                problem_statement=turn.msg_content.problem_statement
+                if isinstance(turn.msg_content, Task)
+                else None,
+                answer=answer,
+                errors=["objective_work_session_ended", f"session_{status_value}"],
+            )
+
         if session.status == ObjectiveWorkSessionStatus.RUNNING:
+            allowance_reason = await self.tasks.runtime.run(
+                coordinator.work_allowance_exhausted_reason, session
+            )
+            if allowance_reason is None:
+                return None
             session = await self.tasks.runtime.run(
-                coordinator.account_invocation,
-                session,
-                elapsed_seconds=0.0,
-                turns=0,
-                input_tokens=0,
-                output_tokens=0,
-                total_tokens=0,
-                tool_calls=0,
-                stop_reason=None,
+                partial(
+                    coordinator.account_invocation,
+                    session,
+                    elapsed_seconds=0.0,
+                    turns=0,
+                    input_tokens=0,
+                    output_tokens=0,
+                    total_tokens=0,
+                    tool_calls=0,
+                    stop_reason=None,
+                    force_yield_reason=allowance_reason,
+                )
             )
             turn.work_session = session
+        elif session.status not in {
+            ObjectiveWorkSessionStatus.YIELD_REQUESTED,
+            ObjectiveWorkSessionStatus.OVERRUN,
+            ObjectiveWorkSessionStatus.CHECKPOINTED,
+        }:
+            return None
+
         missing_skills = await self.tasks.runtime.run(
             coordinator.missing_required_skills, session
         )
@@ -2203,16 +2316,6 @@ class LLMTurnExecutor:
             getattr(session.status, "value", session.status),
             reason,
         )
-        # Forward any resume notes and mid-turn user guidance read at turn start
-        # (excluding the redundant BOUNDED OBJECTIVE WORK SESSION prompt context)
-        # so the checkpoint-only pass captures decisions and guidance that arrived
-        # during the wait.
-        note_parts = [
-            part
-            for part in (turn.runtime_instruction_parts or [])
-            if not part.lstrip().startswith("BOUNDED OBJECTIVE WORK SESSION")
-        ]
-        extra_context = "\n\n".join(note_parts)
         return await _checkpoint_and_yield_objective_work_session(
             model=self._require_model(),
             logger=self.logger,
@@ -2225,7 +2328,8 @@ class LLMTurnExecutor:
             msg_content=turn.msg_content,
             active_task_id=turn.active_task_id,
             tool_stop=self._require_tool_stop(turn),
-            extra_context=extra_context,
+            task_context_prompt=getattr(turn, "full_prompt", "") or "",
+            unread_notes=unread_notes,
         )
 
     async def _run_prepared_turn(self, turn: _TurnState) -> ContentType | DurableWaitPaused:
@@ -2772,7 +2876,7 @@ class LLMTurnExecutor:
                         logger=self.logger,
                     )
                     if getattr(turn.result, "stop_reason", None) == "interrupt":
-                        # C06: Strands interrupts are unsupported (all waiting
+                        # Strands interrupts are unsupported (all waiting
                         # tools use durable waits). Discard the interrupted
                         # Strands agent immediately so no later turn sees a
                         # TypeError on reuse, and fail this turn cleanly.
@@ -3084,11 +3188,7 @@ class LLMTurnExecutor:
         self, *, msg_content: ContentType, msg_header: MessageHeader, msg_meta: MessageMeta,
         task_id: Optional[str], decision: Any, strands_agent: Any, decision_tool_name: str = "",
     ) -> None:
-        """Check and save a completed invocation before either path sends actions.
-
-        Live SDK interrupt resumes use their retained model, which may differ
-        from the agent's current model after another task ran in between.
-        """
+        """Check wait limits and save a turn's work note before the outbox sends actions."""
 
         turn = _TurnState(msg_content=msg_content, msg_header=msg_header, msg_meta=msg_meta)
         turn.active_task_id = task_id
@@ -3259,7 +3359,7 @@ class LLMTurnExecutor:
         if wait_request is not None and isinstance(turn.msg_content, Task):
             # Record tool calls done before waiting (started_wait=False so max_waits_per_task
             # counts only outbound waits) and hand start_notes to pause_for_durable_wait so
-            # the wait record and start-note release commit in ONE atomic runtime-state write (C26).
+            # the wait record and start-note release commit in one atomic runtime-state write.
             await self._record_turn_work(turn, decision=None, ended_by=ENDED_BY_WAIT)
             paused = await self.effects.pause_for_durable_wait(
                 wait_request=wait_request,
