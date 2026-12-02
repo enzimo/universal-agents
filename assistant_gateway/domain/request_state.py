@@ -76,7 +76,7 @@ class HeldGuidanceRecord:
     """Guidance the running request has not confirmed yet, kept until it does.
 
     ``steering_json`` is the person's ``TaskSteering`` (text, attachments,
-    the message replied to, guidance or interrupt answer) without its target;
+    the message replied to, proactive guidance) without its target;
     the target is read from ``target_correlation_id``'s request each time the
     gateway sends it, under the guidance's own correlation id as its
     idempotency key, so a repeat is a duplicate the lead ignores.

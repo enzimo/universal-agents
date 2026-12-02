@@ -270,34 +270,24 @@ def request_access(
         if not str(reason or "").strip():
             raise ValueError("Give the reason people will read.")
         tool_use_id = str(tool_context.tool_use.get("toolUseId") or "") or None
-        request = (
-            requests.service.store.request_for_tool_use(
-                team_id=requests.service.team_id, agent_id=principal.agent_id, task_id=task_id, tool_use_id=tool_use_id
-            )
-            if tool_use_id
-            else None
-        )
         with durable_wait_reservation():
-            created_request = False
-            if request is None:
-                _meta_task, meta = _active_meta(agent)
-                outcome = requests.submit(
-                    requester=principal,
-                    person=person,
-                    target=_target(tool_id, "", folder),
-                    level=_level(level),
-                    reason=str(reason).strip(),
-                    lifetime=_lifetime(lifetime),
-                    hours=int(hours) or None,
-                    task_id=task_id,
-                    conversation_id=getattr(meta, "conversation_id", None),
-                    tool_use_id=tool_use_id,
-                    hand_on=bool(hand_on),
-                )
-                if outcome.request is None:
-                    return _json({"status": "already_held", "message": outcome.message})
-                request = outcome.request
-                created_request = True
+            _meta_task, meta = _active_meta(agent)
+            outcome = requests.submit(
+                requester=principal,
+                person=person,
+                target=_target(tool_id, "", folder),
+                level=_level(level),
+                reason=str(reason).strip(),
+                lifetime=_lifetime(lifetime),
+                hours=int(hours) or None,
+                task_id=task_id,
+                conversation_id=getattr(meta, "conversation_id", None),
+                tool_use_id=tool_use_id,
+                hand_on=bool(hand_on),
+            )
+            if outcome.request is None:
+                return _json({"status": "already_held", "message": outcome.message})
+            request = outcome.request
             if request.status is AccessRequestStatus.WAITING:
                 try:
                     request_durable_wait(
@@ -313,11 +303,10 @@ def request_access(
                         tool_use_id=tool_use_id or "",
                     )
                 except DurableWaitRefused as exc:
-                    if created_request:
-                        try:
-                            requests.withdraw(request.request_id, why=str(exc))
-                        except HandDownRefused:
-                            pass
+                    try:
+                        requests.withdraw(request.request_id, why=str(exc))
+                    except HandDownRefused:
+                        pass
                     raise
         return _request_result(request, requests)
 

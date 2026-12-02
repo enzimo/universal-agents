@@ -3569,6 +3569,42 @@ class TaskManager(
         task_info = self.get_task_info(parent_task_id)
         return task_info.meta if task_info else None
 
+    def _rollback_task_state_change(
+        self,
+        task_info: TaskInfo,
+        *,
+        previous_state: ProgressState,
+        attempted_state: ProgressState,
+        previous_states_count: int,
+        checkpoint: Any,
+        previous_queue: Optional[deque[str]] = None,
+        previous_waiting: Optional[set[str]] = None,
+        previous_final_review: Optional[set[str]] = None,
+        previous_history_count: Optional[int] = None,
+        notes_task_id: Optional[str] = None,
+        previous_notes: Any = None,
+    ) -> None:
+        task_id = task_info.task.task_id
+        if self.get_task_info(task_id) is task_info:
+            task_info.state = previous_state
+            del task_info.task.task_state[previous_states_count:]
+            if previous_history_count is not None:
+                del task_info.task.execution_history[previous_history_count:]
+            self.runtime_snapshot_coordinator.state.restore(checkpoint)
+            if previous_queue is not None:
+                self.task_state.task_queue = previous_queue
+            if previous_waiting is not None:
+                self.task_state.waiting_top_level_task_ids = previous_waiting
+            if previous_final_review is not None:
+                self.plan_state.final_review_pending_task_ids = previous_final_review
+            if notes_task_id is not None and previous_notes is not None:
+                restore_turn_start_notes(self.task_state, notes_task_id, previous_notes)
+            self._logger.warning(
+                "Task state change was not saved; retained its previous state. "
+                "event=task_state_change_rolled_back task_id=%s previous_state=%s attempted_state=%s",
+                task_id, previous_state.value, attempted_state.value,
+            )
+
     def _save_task_state_change(
         self, task_info: TaskInfo, new_state: ProgressState, timestamp: str
     ) -> ProgressState:
@@ -3600,15 +3636,13 @@ class TaskManager(
                 details={"from_state": previous_state.value, "to_state": new_state.value},
             )
         except Exception:
-            if self.get_task_info(task_id) is task_info:
-                task_info.state = previous_state
-                del task_info.task.task_state[previous_states_count:]
-                self.runtime_snapshot_coordinator.state.restore(checkpoint)
-                self._logger.warning(
-                    "Task state change was not saved; retained its previous state. "
-                    "event=task_state_change_rolled_back task_id=%s previous_state=%s attempted_state=%s",
-                    task_id, previous_state.value, new_state.value,
-                )
+            self._rollback_task_state_change(
+                task_info,
+                previous_state=previous_state,
+                attempted_state=new_state,
+                previous_states_count=previous_states_count,
+                checkpoint=checkpoint,
+            )
             raise
         return previous_state
 
@@ -3665,6 +3699,9 @@ class TaskManager(
         if release_notes is not None:
             previous_state = task_info.state
             checkpoint = self.runtime_snapshot_coordinator.state.checkpoint()
+            previous_queue = deque(self.task_state.task_queue)
+            previous_waiting = set(self.task_state.waiting_top_level_task_ids)
+            previous_final_review = set(self.plan_state.final_review_pending_task_ids)
             previous_states_count = len(task_info.task.task_state)
             previous_history_count = len(task_info.task.execution_history)
             notes_task_id = release_notes.task_id
@@ -3692,12 +3729,19 @@ class TaskManager(
                 self._sync_plan_from_task(task_id, create=False)
                 self._persist_runtime_state()
             except Exception:
-                if self.get_task_info(task_id) is task_info:
-                    task_info.state = previous_state
-                    del task_info.task.task_state[previous_states_count:]
-                    del task_info.task.execution_history[previous_history_count:]
-                    self.runtime_snapshot_coordinator.state.restore(checkpoint)
-                    restore_turn_start_notes(self.task_state, notes_task_id, previous_notes)
+                self._rollback_task_state_change(
+                    task_info,
+                    previous_state=previous_state,
+                    attempted_state=new_state,
+                    previous_states_count=previous_states_count,
+                    checkpoint=checkpoint,
+                    previous_queue=previous_queue,
+                    previous_waiting=previous_waiting,
+                    previous_final_review=previous_final_review,
+                    previous_history_count=previous_history_count,
+                    notes_task_id=notes_task_id,
+                    previous_notes=previous_notes,
+                )
                 raise
         else:
             previous_state = self._save_task_state_change(task_info, new_state, timestamp)

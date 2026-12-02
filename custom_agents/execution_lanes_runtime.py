@@ -306,7 +306,7 @@ async def run_parallel_lane(agent: Any, lane: str) -> None:
                 steps += 1
             _note_idle_start(agent, lane, idle=steps == 0)
     finally:
-        # Its Strands agent goes with it; an interrupted session keeps its own.
+        # Drop the parallel lane's Strands agent when its worker finishes.
         state.parts.pop(lane, None)
 
 
@@ -383,12 +383,11 @@ def release_lane(agent: Any, owner: asyncio.Task[Any], lane: str) -> None:
 def strands_parts_for_lane(agent: Any, lane: Optional[str]) -> StrandsParts:
     """The Strands agent a turn in ``lane`` calls: the agent's main one, or the parallel lane's own.
 
-    A parallel lane builds its own when it has none, when the model was rebuilt
-    since, or when its agent still holds an interrupt (a paused turn keeps it
-    for its resume). It is dropped when the lane's worker ends
+    A parallel lane builds its own when it has none or when the model was
+    rebuilt since. It is dropped when the lane's worker ends
     (``run_parallel_lane``), or when another holder releases the lane while no
-    worker runs for it (``release_lane``). The main agent is rotated at a turn's start
-    instead (``task_steering_runtime.bind_turn_strands_agent``).
+    worker runs for it (``release_lane``). The main agent is bound at a turn's
+    start instead (``task_steering_runtime.bind_turn_strands_agent``).
     """
 
     main: StrandsParts = agent._strands_parts

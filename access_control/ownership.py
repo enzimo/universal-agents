@@ -246,19 +246,18 @@ def sent_files_access(
     message as it arrived (``message_context_id``: ``request_context_id``,
     ``steering_context_id`` or ``answer_context_id``). The gateway signs
     ``root_task_id`` and ``conversation_id``, and an id derived the same way,
-    only on a new request's context, on the context of each guidance or
-    interrupt answer it sends to that request, and on the context of each
-    answer to a question, which names the task that asked: the request, a
-    plan step or isolated recovery task of it, or the team lead's record of
-    a worker's escalation (``assistant_gateway.application.request_context``,
+    only on a new request's context, on the context of each guidance message
+    it sends to that request, and on the context of each answer to a question,
+    which names the task that asked: the request, a plan step or isolated
+    recovery task of it, or the team lead's record of a worker's escalation
+    (``assistant_gateway.application.request_context``,
     ``assistant_gateway.application.clarification``). A gateway context that
     names no task is refused as ``CONTEXT_NAMES_NO_TASK`` rather than
     ``another_task``, because the gateway never signs one for a message with
     files: on a request it is the context a gateway from before this rule
     signed, for a request still queued when the instance was updated, whose
-    files the person must send again. Guidance and interrupt answers are
-    signed again each time they are sent, and that gateway sent no files with
-    answers to questions, so on those it is a context taken from another
+    files the person must send again. Guidance messages are signed again each
+    time they are sent, and that gateway sent no files with answers to questions, so on those it is a context taken from another
     message, such as the gateway's status check. This rule decides only
     whether the gateway vouches for the files; which tasks then keep them is
     the agent runtime's decision (``custom_agents.sent_files_runtime``).

@@ -1520,7 +1520,7 @@ def test_a_fired_work_session_opens_inside_one_task_operation(tmp_path: Path) ->
     assert manager.get_task_info("task_work_window_lane").meta.objective_work_session_id
 
 
-# -- C02 & C15: Objective work-session enforcement across durable waits ------------------------
+# -- Objective work-session enforcement across durable waits ------------------------------------
 
 
 def _work_session_executor(
@@ -1569,12 +1569,12 @@ def _work_session_executor(
     return executor
 
 
-def test_c02_objective_work_session_keeps_durable_pause_at_boundary_and_yields_before_model_on_resume(
+def test_objective_work_session_keeps_durable_pause_at_boundary_and_yields_before_model_on_resume(
     tmp_path: Path,
 ) -> None:
-    """C02: Turn 1 pauses at its budget boundary (keeping the pause and recording usage);
-    Turn 2 yields at the pre-model boundary without running material work and forwards
-    the resume directive + mid-turn guidance into the checkpoint-only pass."""
+    """Turn 1 pauses at its budget boundary (keeping the pause and recording usage);
+    Turn 2 yields at the pre-model boundary without running material work and passes
+    the full task prompt, resume directive, and mid-turn guidance to the checkpoint-only pass."""
 
     from custom_agents.durable_wait_runtime import DurableWaitPaused
     from custom_tools.runtime_context import request_durable_wait, task_work
@@ -1684,10 +1684,10 @@ def test_c02_objective_work_session_keeps_durable_pause_at_boundary_and_yields_b
     assert final_session.total_tokens_used == 41_500
 
 
-def test_c02_objective_work_session_deadline_elapsed_during_durable_wait_yields_before_model(
+def test_objective_work_session_deadline_elapsed_during_durable_wait_yields_before_model(
     tmp_path: Path,
 ) -> None:
-    """C02: when safe_deadline_at passes while a task sits in a durable wait, the resumed turn
+    """When safe_deadline_at passes while a task sits in a durable wait, the resumed turn
     yields at the pre-model boundary without running material work."""
 
     from datetime import datetime, timedelta, timezone
@@ -1887,19 +1887,22 @@ def test_objective_work_session_accounts_usage_when_invoke_raises_after_pending_
     assert persisted.active_seconds_used > 0.0
 
 
-def test_pre_model_checkpoint_failure_and_already_checkpointed_preserve_unread_notes_and_guidance(
+def test_pre_model_checkpoint_failure_and_already_checkpointed_preserve_unread_notes_in_flight_effects(
     tmp_path: Path,
 ) -> None:
     """When a pre-model boundary stop cannot write a model checkpoint (checkpoint call fails
-    or the session is already checkpointed), the unread approval note and mid-turn guidance are
-    preserved in the saved degraded checkpoint and/or returned yield answer."""
+    or the session is already checkpointed), the unread approval note and raw requester guidance
+    are stored in checkpoint.in_flight_effects — NOT in observe (person-facing closing message)
+    and NOT in evidence_delta (which would inflate progress)."""
 
+    from custom_agents.objective_work_completion import prepare_objective_work_completion
     from custom_tools.runtime_context import task_work
 
-    approval_note = "Access request req-preserve-1 was approved: use read-only scope."
+    approval_note = "Your staged change request was approved. Call apply_change again with change_id='chg_123'."
     guidance_text = "- Do not apply the change; open a ticket instead."
 
-    # Case 1: checkpoint-only model call fails -> degraded checkpoint + yield answer preserve both.
+    # Case 1: checkpoint-only model call fails -> degraded checkpoint stores unread notes in
+    # in_flight_effects while keeping observe, evidence_delta, and closing message clean.
     fail_dir = tmp_path / "fail_case"
     fail_dir.mkdir()
     manager = _manager(fail_dir, policy=True)
@@ -1938,18 +1941,34 @@ def test_pre_model_checkpoint_failure_and_already_checkpointed_preserve_unread_n
         out_fail = asyncio.run(exec_fail.process_llm_interaction(task, MessageHeader(), meta))
 
     assert isinstance(out_fail, Task) and "objective_work_session_yield" in (out_fail.errors or [])
-    assert approval_note in str(out_fail.answer)
-    assert guidance_text in str(out_fail.answer)
     checkpoints = manager.objective_work_repository.list_checkpoints(
         objective.objective_id, owner_agent_id=session.owner_agent_id, limit=5
     )
     assert len(checkpoints) == 1 and checkpoints[0].degraded is True
-    assert approval_note in checkpoints[0].observe
-    assert guidance_text in checkpoints[0].observe
-    assert any(approval_note in item and guidance_text in item for item in checkpoints[0].evidence_delta)
+    assert approval_note not in checkpoints[0].observe
+    assert guidance_text not in checkpoints[0].observe
+    assert checkpoints[0].evidence_delta == []
+    assert any(approval_note in item for item in checkpoints[0].in_flight_effects)
+    assert any(guidance_text in item for item in checkpoints[0].in_flight_effects)
+    assert not any("Runtime mid-turn requester steering" in item for item in checkpoints[0].in_flight_effects)
+
+    # Person-facing closing message must NOT expose internal model instructions or notes.
+    persisted_session = manager.objective_work_repository.get_session(
+        session.session_id, owner_agent_id=session.owner_agent_id
+    )
+    assert persisted_session is not None
+    completion_decision = prepare_objective_work_completion(
+        SimpleNamespace(task_manager=manager), task, meta, persisted_session
+    )
+    closing_answer = str(completion_decision.actions[0].task.answer)
+    assert approval_note not in closing_answer
+    assert guidance_text not in closing_answer
+    assert "Runtime mid-turn requester steering" not in closing_answer
 
     # Case 2: plan-step turn resumes when session is already CHECKPOINTED -> 0 model calls,
-    # yield answer still preserves both the approval note and the user guidance.
+    # unread approval note and guidance are saved onto the existing checkpoint's in_flight_effects.
+    step_note = "Access request req-step-2 was approved with note: read-only."
+    step_guidance = "- Skip apply_change and file a ticket."
     step_task = Task(
         task_id="step-task-already-ckpt",
         parent_task_id=task.task_id,
@@ -1957,7 +1976,7 @@ def test_pre_model_checkpoint_failure_and_already_checkpointed_preserve_unread_n
         problem_statement="Continue staged change step.",
     )
     assert manager.add_task(step_task, MessageHeader(), meta, owner_person_id="objective-user")
-    manager.append_runtime_resume_directive(step_task.task_id, approval_note)
+    manager.append_runtime_resume_directive(step_task.task_id, step_note)
     calls: list[Any] = []
 
     async def unexpected_invoke(prompt: Any, **_kwargs: Any):
@@ -1965,24 +1984,33 @@ def test_pre_model_checkpoint_failure_and_already_checkpointed_preserve_unread_n
         raise AssertionError("must not invoke model when session already has a checkpoint")
 
     exec_already = _work_session_executor(
-        manager, invoke=unexpected_invoke, guidance=[guidance_text]
+        manager, invoke=unexpected_invoke, guidance=[step_guidance]
     )
     with task_work(step_task.task_id):
         out_already = asyncio.run(exec_already.process_llm_interaction(step_task, MessageHeader(), meta))
 
     assert calls == []
     assert isinstance(out_already, Task) and "objective_work_session_yield" in (out_already.errors or [])
-    assert approval_note in str(out_already.answer)
-    assert guidance_text in str(out_already.answer)
+    reloaded_checkpoints = manager.objective_work_repository.list_checkpoints(
+        objective.objective_id, owner_agent_id=session.owner_agent_id, limit=5
+    )
+    assert len(reloaded_checkpoints) == 1
+    assert any(step_note in item for item in reloaded_checkpoints[0].in_flight_effects)
+    assert any(step_guidance in item for item in reloaded_checkpoints[0].in_flight_effects)
+    assert not any("Runtime mid-turn requester steering" in item for item in reloaded_checkpoints[0].in_flight_effects)
+    assert step_note not in reloaded_checkpoints[0].observe
+    assert reloaded_checkpoints[0].evidence_delta == []
 
 
-def test_non_paused_turn_finishing_inside_full_budget_keeps_decision_and_stops_between_steps(
+def test_non_paused_turn_finishing_inside_full_budget_keeps_decision_and_next_step_writes_normal_checkpoint(
     tmp_path: Path,
 ) -> None:
-    """A non-paused turn that finishes normally (end_turn) above work allowance (40k) but inside
-    the full budget (50k) keeps its decision instead of dropping it; the next plan step is then
-    stopped cleanly by work_allowance_exhausted."""
+    """A non-paused turn ending normally (end_turn) above work allowance (40k) but inside
+    the full budget (50k) keeps its decision; admits_plan_step still admits the next step so
+    its pre-model boundary check runs a single checkpoint-only model call and saves a normal
+    (non-degraded) checkpoint instead of closing with a degraded failure record."""
 
+    from datetime import datetime, timedelta, timezone
     from custom_agents.structured_llm_messages import (
         StructuredAgentTurnDecision,
         StructuredTaskPayload,
@@ -2016,7 +2044,7 @@ def test_non_paused_turn_finishing_inside_full_budget_keeps_decision_and_stops_b
             metrics=SimpleNamespace(
                 latest_agent_invocation=SimpleNamespace(
                     usage={"inputTokens": 38_000, "outputTokens": 5_000, "totalTokens": 43_000},
-                    cycles=[object()] * 8,
+                    cycles=[object()] * 6,
                 )
             ),
         )
@@ -2038,18 +2066,63 @@ def test_non_paused_turn_finishing_inside_full_budget_keeps_decision_and_stops_b
     assert manager.objective_work_coordinator.should_yield(persisted) is False
     assert manager.objective_work_coordinator.work_allowance_exhausted(persisted) is True
     reason = manager.objective_work_coordinator.work_allowance_exhausted_reason(persisted)
-    assert reason is not None and "end_turn" not in reason
+    assert reason is not None and "token allowance" in reason and "end_turn" not in reason
 
-    # Next plan step is not admitted once material-work allowance is exhausted.
+    # Verify work_allowance_exhausted_reason covers all four dimensions (turns, tokens, tool calls, deadline).
+    coord = manager.objective_work_coordinator
+    turns_hit = persisted.model_copy(update={"total_tokens_used": 0, "turns_used": 8, "tool_calls_used": 0})
+    assert "turn allowance" in (coord.work_allowance_exhausted_reason(turns_hit) or "")
+    tools_hit = persisted.model_copy(update={"total_tokens_used": 0, "turns_used": 0, "tool_calls_used": 19})
+    assert "tool-call allowance" in (coord.work_allowance_exhausted_reason(tools_hit) or "")
+    past = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    deadline_hit = persisted.model_copy(
+        update={"total_tokens_used": 0, "turns_used": 0, "tool_calls_used": 0, "safe_deadline_at": past}
+    )
+    assert "deadline" in (coord.work_allowance_exhausted_reason(deadline_hit) or "")
+
+    # Next plan step IS admitted (not short-circuited into a degraded checkpoint by admits_plan_step),
+    # and its turn runs exactly one checkpoint-only call that saves a non-degraded checkpoint.
     info = manager.get_task_info(task.task_id)
     assert info is not None
     info.meta.objective_work_session_id = session.session_id
     assert (
-        manager.objective_work_coordinator.admits_plan_step(
-            SimpleNamespace(objective_id=objective.objective_id), info
-        )
-        is False
+        coord.admits_plan_step(SimpleNamespace(objective_id=objective.objective_id), info) is True
     )
+    step2 = Task(
+        task_id="step-2-checkpoint-only",
+        parent_task_id=task.task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Execute step 2.",
+    )
+    assert manager.add_task(step2, MessageHeader(), meta, owner_person_id="objective-user")
+    step2_prompts: list[str] = []
+
+    async def step2_checkpoint_invoke(prompt: Any, **_kwargs: Any):
+        step2_prompts.append(str(prompt))
+        assert "CHECKPOINT-ONLY BOUNDED OBJECTIVE PASS" in str(prompt)
+        assert "Execute step 2." in str(prompt)
+        coord.checkpoint(
+            session.session_id,
+            observe="Step 1 completed; token allowance used.",
+            orient="Checkpoint cleanly before step 2.",
+            decide="Start step 2 in next session.",
+            act="Record normal checkpoint.",
+            health=ObjectiveHealthDisposition.ON_TRACK,
+            evidence_delta=["step 1 completed"],
+            next_subgoal="Execute step 2.",
+        )
+        return SimpleNamespace(stop_reason="end_turn", metrics=None)
+
+    exec_step2 = _work_session_executor(manager, invoke=step2_checkpoint_invoke, guidance=[""])
+    with task_work(step2.task_id):
+        out_step2 = asyncio.run(exec_step2.process_llm_interaction(step2, MessageHeader(), meta))
+
+    assert len(step2_prompts) == 1
+    assert isinstance(out_step2, Task) and "objective_work_session_yield" in (out_step2.errors or [])
+    ckpts = manager.objective_work_repository.list_checkpoints(
+        objective.objective_id, owner_agent_id=session.owner_agent_id, limit=5
+    )
+    assert len(ckpts) == 1 and ckpts[0].degraded is False
 
 
 @pytest.mark.parametrize(
@@ -2104,8 +2177,8 @@ def test_ended_objective_work_session_stops_before_model_without_checkpoint_or_s
     assert isinstance(out, Task)
     assert "objective_work_session_ended" in (out.errors or [])
     assert f"session_{ended_status.value}" in (out.errors or [])
-    assert "Late approval note." in str(out.answer)
-    assert "Late guidance." in str(out.answer)
+    assert session.session_id not in str(out.answer)
+    assert "Late approval note." not in str(out.answer)
     persisted = manager.objective_work_repository.get_session(
         session.session_id, owner_agent_id=session.owner_agent_id
     )

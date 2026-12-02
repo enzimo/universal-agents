@@ -115,7 +115,7 @@ class _Start:
 
     def run(self, tool_ids: list[str], extra_steps: list[dict[str, Any]]) -> Any:
         from custom_agents.tool_setup_run_runtime import complete_access_steps, run_repository
-        from custom_agents.tool_setup_runs import ToolSetupRunV1, needs_workflow, plan_run, run_id_for, settle
+        from custom_agents.tool_setup_runs import ToolSetupRunV1, needs_workflow, new_run_id, plan_run, settle
         from custom_tools.tool_setup_check import check_tools
 
         context, reports, problem = check_tools(tool_ids, self.level, self.worker)
@@ -142,7 +142,7 @@ class _Start:
             ),
         )
         run = ToolSetupRunV1(
-            run_id=run_id_for(person.team_id, str(context["task_id"]), self.tool_use_id),
+            run_id=new_run_id(),
             team_id=person.team_id,
             person_id=person.person_id,
             person_roles=tuple(person.roles),
@@ -240,9 +240,7 @@ class _Start:
         _task, meta = active_task_context(self.agent)
         for piece in [item for item in run.pieces if item.kind == PIECE_ACCESS and item.request_id is None]:
             call_id = f"{self.tool_use_id}:access:{piece.tool_id}"
-            request = requests.service.store.request_for_tool_use(
-                team_id=run.team_id, agent_id=principal.agent_id, task_id=run.task_id, tool_use_id=call_id
-            ) or requests.submit(
+            request = requests.submit(
                 requester=principal,
                 person=person,
                 target=TargetRefV1(kind=TargetKind.TOOL, id=piece.tool_id),
@@ -316,8 +314,8 @@ def _set_up(
     extra_steps: list[dict[str, Any]],
 ) -> dict[str, Any]:
     from custom_agents.access_runtime import task_person
-    from custom_agents.tool_setup_run_runtime import outcome_for, run_repository
-    from custom_agents.tool_setup_runs import RUN_WAITING, run_id_for
+    from custom_agents.tool_setup_run_runtime import outcome_for
+    from custom_agents.tool_setup_runs import RUN_WAITING
 
     agent = _team_lead()
     start = _Start(agent, tool_context, level=_level(level), worker=str(agent_type or "").strip(), purpose=str(purpose or "").strip())
@@ -326,13 +324,10 @@ def _set_up(
     if person is None or not task_id:
         raise IdentityRejected("This task works for no person, so there is nobody to set tools up for.")
     with durable_wait_reservation():
-        existing = run_repository(agent).get(run_id_for(person.team_id, task_id, start.tool_use_id))
-        run = existing
-        if run is None:
-            started = start.run(start.catalog.setup_order(wanted), list(extra_steps or []))
-            if isinstance(started, dict):
-                return started
-            run = started
+        started = start.run(start.catalog.setup_order(wanted), list(extra_steps or []))
+        if isinstance(started, dict):
+            return started
+        run = started
         if run.status == RUN_WAITING:
             return _wait(run, tool_context)
     return outcome_for(agent, run)

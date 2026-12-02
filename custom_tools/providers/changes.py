@@ -157,20 +157,59 @@ def _existing_request_for_call(
 
     principal, person, task_id = task_access(agent, runtime_access(agent))
     tool_use_id = str(tool_context.tool_use.get("toolUseId") or "") or None
-    if tool_use_id:
-        existing = requests.service.store.request_for_tool_use(
-            team_id=requests.service.team_id, agent_id=principal.agent_id, task_id=task_id, tool_use_id=tool_use_id
-        )
-        if existing is not None:
-            return principal, person, task_id, tool_use_id, existing
     found = _request_for_change(
         requests, principal.agent_id, task_id, proposal, agent_type=principal.agent_type
     )
     return principal, person, task_id, tool_use_id, found
 
 
+def _consume_changes_access(
+    requests: AccessRequests,
+    principal: Any,
+    person: Any,
+    *,
+    note: str | None = None,
+) -> dict[str, Any] | None:
+    """Atomically consume one-time ``fn:changes`` access right before applying a change.
+
+    ``AccessDecisionHook`` checks ``fn:changes`` with ``consume=False`` so an
+    ``apply_change`` call that only pauses for Inbox approval preserves its
+    one-time grant across the durable wait and restarts. Consuming here right
+    before claiming the approval and calling ``adapter.apply`` enforces
+    single-use atomicity against concurrent calls, revocations during the wait,
+    and later retries.
+    """
+
+    resolution = requests.service.catalog.resolve_function("apply_change", {})
+    decision = requests.service.decide(
+        agent=principal,
+        person=person,
+        resolution=resolution,
+        task_id=principal.work_id,
+        consume=True,
+        hand_on_for_task=True,
+    )
+    if decision.allowed:
+        return None
+    refusal: dict[str, Any] = {
+        "status": "access_denied",
+        "reason": decision.reason,
+        "next_step": decision.next_step,
+    }
+    if note:
+        refusal["note"] = note
+    return refusal
+
+
 def _apply_approved(
-    agent: Any, adapter: ChangeAdapter, requests: AccessRequests, request: AccessRequestV1, proposal: ChangeProposalV1
+    agent: Any,
+    adapter: ChangeAdapter,
+    requests: AccessRequests,
+    request: AccessRequestV1,
+    proposal: ChangeProposalV1,
+    *,
+    principal: Any,
+    person: Any,
 ) -> dict[str, Any] | _Applied:
     change = request.change
     assert change is not None
@@ -181,6 +220,9 @@ def _apply_approved(
             "reason": "The plan changed after it was approved. Stage it again and call apply_change for the new change_id.",
             "note": note,
         }
+    denied = _consume_changes_access(requests, principal, person, note=note)
+    if denied is not None:
+        return denied
     claimed = requests.claim_change(request.request_id)
     approval = ChangeApproval(
         ChangeApprovalMode.PERSON_APPROVAL,
@@ -231,7 +273,6 @@ def _close_stale_request(agent: Any, tool_context: ToolContext, change_id: str, 
 
     from custom_agents.access_runtime import agent_principal, runtime_access, runtime_requests, task_person
 
-    tool_use_id = str(tool_context.tool_use.get("toolUseId") or "")
     try:
         access = runtime_access(agent)
         if not access.enabled:
@@ -240,14 +281,8 @@ def _close_stale_request(agent: Any, tool_context: ToolContext, change_id: str, 
         _person, task_id = task_person(agent, access)
         principal = agent_principal(agent)
         agent_id = principal.agent_id
-        request = (
-            requests.service.store.request_for_tool_use(
-                team_id=requests.service.team_id, agent_id=agent_id, task_id=task_id, tool_use_id=tool_use_id
-            )
-            if tool_use_id
-            else None
-        )
-        if request is None and task_id:
+        request = None
+        if task_id:
             batch = requests.service.store.change_requests_for_task(
                 team_id=requests.service.team_id,
                 agent_id=agent_id,
@@ -300,7 +335,9 @@ def _decide_and_apply(
         agent, requests, proposal, tool_context
     )
     if request is not None and request.status is AccessRequestStatus.GRANTED:
-        return _apply_approved(agent, adapter, requests, request, proposal)
+        return _apply_approved(
+            agent, adapter, requests, request, proposal, principal=principal, person=person
+        )
     if request is not None and request.status is not AccessRequestStatus.WAITING:
         return _decided(request)
     with durable_wait_reservation():
@@ -317,6 +354,9 @@ def _decide_and_apply(
                 tool_use_id=tool_use_id,
             )
             if outcome.already_held or outcome.request is None:
+                denied = _consume_changes_access(requests, principal, person)
+                if denied is not None:
+                    return denied
                 approval = ChangeApproval(
                     ChangeApprovalMode.HELD_ACCESS, principal.agent_type, datetime.now(timezone.utc)
                 )
@@ -345,7 +385,9 @@ def _decide_and_apply(
                 raise
             return _Waiting(_decided(request))
     if request.status is AccessRequestStatus.GRANTED:
-        return _apply_approved(agent, adapter, requests, request, proposal)
+        return _apply_approved(
+            agent, adapter, requests, request, proposal, principal=principal, person=person
+        )
     return _decided(request)
 
 

@@ -51,7 +51,7 @@ is decided again when it is made.
 
 from __future__ import annotations
 
-import hashlib
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Literal
@@ -164,11 +164,10 @@ class ToolSetupRunV1(BaseModel):
         return self.model_copy(update={"pieces": pieces})
 
 
-def run_id_for(team_id: str, task_id: str, tool_use_id: str) -> str:
-    """A stable id for one tool call, so a resumed call finds its run."""
+def new_run_id() -> str:
+    """Fresh unique id for one tool setup run."""
 
-    digest = hashlib.sha256(f"{team_id}\n{task_id}\n{tool_use_id}".encode("utf-8")).hexdigest()
-    return f"tool_setup_run_{digest[:24]}"
+    return f"tool_setup_run_{uuid.uuid4().hex[:24]}"
 
 
 def service_name(tool_id: str, catalog_name: str = "") -> str:
@@ -615,7 +614,7 @@ __all__ = [
     "record_page_result",
     "result_applied",
     "result_handled",
-    "run_id_for",
+    "new_run_id",
     "service_name",
     "settle",
     "still_waits",

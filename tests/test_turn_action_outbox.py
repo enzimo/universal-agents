@@ -2624,8 +2624,8 @@ def test_a_recorded_batch_and_its_released_note_are_saved_together(tmp_path) -> 
     assert reloaded.read_runtime_resume_directive(parent.task_id) is None
 
 
-def test_c26_durable_wait_pause_cancelled_before_save_keeps_start_note_on_disk(tmp_path) -> None:
-    """C26 (Probe P): if a turn is cancelled before pause_for_durable_wait saves the wait record,
+def test_durable_wait_pause_cancelled_before_save_keeps_start_note_on_disk(tmp_path) -> None:
+    """If a turn is cancelled before pause_for_durable_wait saves the wait record,
     the resume note and partial limit it started from stay intact on disk for the restarted turn."""
     import dataclasses
     from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
@@ -2665,10 +2665,10 @@ def test_c26_durable_wait_pause_cancelled_before_save_keeps_start_note_on_disk(t
 
 
 @pytest.mark.parametrize("wait_kind", ["access_request", "tool_setup_run", "timed_wait"])
-def test_c26_durable_wait_failed_persist_rolls_back_note_release_and_success_commits_both(
+def test_durable_wait_failed_persist_rolls_back_note_release_and_success_commits_both(
     tmp_path, monkeypatch, wait_kind: str
 ) -> None:
-    """C26: across all three wait kinds, a failed save rolls back both the blocker and the start-note
+    """Across all three wait kinds, a failed save rolls back both the blocker and the start-note
     release, and a successful save persists both together atomically."""
     from custom_agents import durable_wait_runtime
     from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
@@ -2756,11 +2756,12 @@ def test_c26_durable_wait_failed_persist_rolls_back_note_release_and_success_com
 
 
 @pytest.mark.parametrize("branch", ["defer_existing_wait", "refuse_at_start"])
-def test_c26_timed_wait_defer_and_refuse_branches_release_start_notes_atomically(
+def test_timed_wait_defer_and_refuse_branches_release_start_notes_atomically(
     tmp_path, monkeypatch, branch: str
 ) -> None:
-    """C26: timed_wait defer (transition_task_to_waiting) and start-time refuse
-    (requeue_task_with_note) both roll back on persist failure and release start_notes atomically."""
+    """Timed-wait defer (update_main_task_state with release_notes) and start-time refuse
+    (requeue_task_with_note) both roll back on persist failure (including restoring queue entries)
+    and release start_notes atomically."""
     from custom_agents import durable_wait_runtime
     from custom_agents.task_runtime_state import TurnStartNotes
     from custom_tools.runtime_context import DurableWaitRequest
@@ -2778,8 +2779,9 @@ def test_c26_timed_wait_defer_and_refuse_branches_release_start_notes_atomically
             "kind": "access_request",
             "access_request_id": "areq_existing",
         }
-        manager.enqueue_task(parent.task_id)
+        manager.task_state.task_queue.append(parent.task_id)
         manager._persist_runtime_state()
+        assert parent.task_id in list(manager.task_state.task_queue)
     else:
         # Force timed_wait to refuse at start (next scheduled run overlap) so it takes requeue_task_with_note.
         from custom_agents import timed_wait_runtime
@@ -2813,6 +2815,8 @@ def test_c26_timed_wait_defer_and_refuse_branches_release_start_notes_atomically
             )
         )
     assert manager.get_task_info(parent.task_id).state == ProgressState.IN_PROGRESS
+    if branch == "defer_existing_wait":
+        assert parent.task_id in list(manager.task_state.task_queue)
     assert manager.read_runtime_resume_directive(parent.task_id) == note
     assert manager.read_partial_tool_call_limit(parent.task_id) == 4
 

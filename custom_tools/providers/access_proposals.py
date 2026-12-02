@@ -768,24 +768,6 @@ def apply_by_agreement(
     return applied
 
 
-def _existing_request(agent: Any, tool_context: ToolContext) -> AccessRequestV1 | None:
-    """The request this tool call already made (a resumed call finds it by its tool-use id)."""
-
-    from custom_agents.access_runtime import agent_principal, runtime_access, runtime_requests, task_person
-
-    tool_use_id = str(tool_context.tool_use.get("toolUseId") or "") or None
-    if not tool_use_id:
-        return None
-    requests = runtime_requests(agent)
-    _person, task_id = task_person(agent, runtime_access(agent))
-    return requests.service.store.request_for_tool_use(
-        team_id=requests.service.team_id,
-        agent_id=agent_principal(agent).agent_id,
-        task_id=task_id,
-        tool_use_id=tool_use_id,
-    )
-
-
 def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -> AccessRequestV1:
     from custom_agents.access_runtime import runtime_access, runtime_requests, task_access
     from custom_tools.workspace_scope import _protected, runtime_layout
@@ -872,8 +854,7 @@ def submit_and_wait(agent: Any, build: Callable[[], AccessProposalV1], tool_cont
     tool_use_id = str(tool_context.tool_use.get("toolUseId") or "")
     tool_name = str(tool_context.tool_use.get("name") or "propose_access_change")
     with durable_wait_reservation():
-        existing = _existing_request(agent, tool_context)
-        request = existing or _submit(agent, build(), tool_context)
+        request = _submit(agent, build(), tool_context)
         if request.status is AccessRequestStatus.WAITING:
             try:
                 request_durable_wait(
@@ -889,11 +870,10 @@ def submit_and_wait(agent: Any, build: Callable[[], AccessProposalV1], tool_cont
                     tool_use_id=tool_use_id,
                 )
             except DurableWaitRefused as exc:
-                if existing is None:
-                    try:
-                        runtime_requests(agent).withdraw(request.request_id, why=str(exc))
-                    except HandDownRefused:
-                        pass
+                try:
+                    runtime_requests(agent).withdraw(request.request_id, why=str(exc))
+                except HandDownRefused:
+                    pass
                 raise
     service = runtime_requests(agent).service
     return _result(request, service.store, service.catalog)

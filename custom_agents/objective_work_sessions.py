@@ -1018,11 +1018,10 @@ class ObjectiveWorkSessionCoordinator:
             return False
         if session.status != ObjectiveWorkSessionStatus.RUNNING:
             return False
-        if self.should_yield(session) or self.work_allowance_exhausted(session):
+        if self.should_yield(session):
             self.degraded_checkpoint(
                 session,
-                reason=self.work_allowance_exhausted_reason(session)
-                or "The configured safe work-session boundary was reached between plan steps.",
+                reason="The configured safe work-session boundary was reached between plan steps.",
             )
             return False
         return True
@@ -1266,12 +1265,50 @@ class ObjectiveWorkSessionCoordinator:
         self._emit_snapshot(session.objective_id, "Objective work session checkpointed.", task_id=session.task_id)
         return checkpoint
 
+    def record_in_flight_effects(
+        self,
+        session: ObjectiveWorkSession,
+        items: List[str],
+    ) -> Optional[ObjectiveWorkCheckpoint]:
+        """Append unread continuation notes to a session's existing checkpoint in_flight_effects.
+
+        Used when a plan step resumes after its session already has a saved
+        checkpoint (so no checkpoint-only model call runs): storing unread
+        decisions and requester guidance in ``in_flight_effects`` preserves them
+        for the next work session without leaking internal notes into the
+        person's closing message (``observe``) or inflating ``evidence_delta``.
+        """
+
+        cleaned = [item.strip() for item in items if item and item.strip()]
+        repo = self.objective_work_repository
+        if not cleaned or not session.checkpoint_id or repo is None:
+            return None
+        owner = self._require_owner()
+        checkpoints = repo.list_checkpoints(
+            session.objective_id,
+            owner_agent_id=owner,
+            limit=500,
+        )
+        checkpoint = next(
+            (item for item in checkpoints if item.checkpoint_id == session.checkpoint_id),
+            None,
+        )
+        if checkpoint is None:
+            return None
+        existing = list(checkpoint.in_flight_effects)
+        added = [item for item in cleaned if item not in existing]
+        if not added:
+            return checkpoint
+        updated = checkpoint.model_copy(update={"in_flight_effects": [*existing, *added]})
+        repo.save_checkpoint(updated)
+        return updated
+
     def degraded_checkpoint(
         self,
         session: ObjectiveWorkSession,
         *,
         reason: str,
-        unread_notes: Optional[str] = None,
+        in_flight_effects: Optional[List[str]] = None,
     ) -> ObjectiveWorkCheckpoint:
         objective = self.operations.get_objective(session.objective_id)
         plan = self.operations.get_plan(objective.current_plan_id) if objective and objective.current_plan_id else None
@@ -1284,19 +1321,17 @@ class ObjectiveWorkSessionCoordinator:
              if getattr(getattr(step, "status", None), "value", None) in {"planned", "in_progress", "blocked"}),
             None,
         )
-        unread_clean = (unread_notes or "").strip()
-        observe_text = f"{reason}\n\nUnread context preserved at boundary:\n{unread_clean}" if unread_clean else reason
-        evidence_delta = [f"Unread context preserved at boundary:\n{unread_clean}"] if unread_clean else []
+        cleaned_effects = [item.strip() for item in (in_flight_effects or []) if item and item.strip()]
         return self.checkpoint(
             session.session_id,
             health=ObjectiveHealthDisposition.NEEDS_HUMAN if self.missing_required_skills(session) else ObjectiveHealthDisposition.AT_RISK,
-            observe=observe_text,
+            observe=reason,
             orient="The runtime reached a safe session boundary before the agent supplied a complete OODA checkpoint.",
             decide="Preserve durable state and resume only in a later accepted work session.",
             act="Revalidate the Objective, evidence, authority, required skill, and in-flight effects before continuing.",
             completed_subgoals=completed,
             next_subgoal=next_step,
-            evidence_delta=evidence_delta,
+            in_flight_effects=cleaned_effects,
             blockers=[f"Required skill not activated: {name}" for name in self.missing_required_skills(session)],
             degraded=True,
         )
