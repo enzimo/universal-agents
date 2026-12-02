@@ -16,6 +16,7 @@ from id_generation import new_id
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
+    MEMORY_REVIEW_WRITE_LOCK_KEY,
     PostgresConnection,
     connect_postgres,
     ensure_storage_parent_dir,
@@ -66,6 +67,17 @@ class MemoryReviewRepository(Protocol):
         turn_index: int,
         source_payload: dict[str, Any],
     ) -> MemoryReviewJobRow: ...
+
+    def enqueue_review_job_if_no_pending(
+        self,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        task_id: str,
+        conversation_id: str,
+        turn_index: int,
+        source_payload: dict[str, Any],
+    ) -> Optional[MemoryReviewJobRow]: ...
 
     def get_review_job(self, review_job_id: str) -> Optional[MemoryReviewJobRow]: ...
 
@@ -143,8 +155,51 @@ class _RelationalMemoryReviewRepository:
                 ON memory_review_jobs(owner_team_id, owner_named_agent_type, status, created_at)
                 """
             )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_memory_review_jobs_role_conversation_status
+                ON memory_review_jobs(owner_team_id, owner_named_agent_type, conversation_id, status, created_at)
+                """
+            )
             conn.commit()
 
+    def _insert_review_job(
+        self,
+        conn: Any,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        task_id: str,
+        conversation_id: str,
+        turn_index: int,
+        source_payload: dict[str, Any],
+    ) -> str:
+        now = utc_now_iso()
+        review_job_id = new_id("memory_review")
+        b = self._dialect.bind
+        conn.execute(
+            f"""
+            INSERT INTO memory_review_jobs (
+                review_job_id, owner_team_id, owner_named_agent_type, task_id,
+                conversation_id, turn_index, agent_subject_id, user_subject_id,
+                team_subject_id, source_payload_json, status,
+                claim_owner_agent_id, claim_expires_at, error_text,
+                created_at, updated_at
+            ) VALUES ({b}, {b}, {b}, {b}, {b}, {b}, NULL, NULL, NULL, {b}, 'queued', NULL, NULL, NULL, {b}, {b})
+            """,
+            (
+                review_job_id,
+                owner_team_id,
+                owner_named_agent_type,
+                task_id,
+                conversation_id,
+                turn_index,
+                json.dumps(source_payload or {}, sort_keys=True),
+                now,
+                now,
+            ),
+        )
+        return review_job_id
 
     def enqueue_review_job(
         self,
@@ -156,30 +211,64 @@ class _RelationalMemoryReviewRepository:
         turn_index: int,
         source_payload: dict[str, Any],
     ) -> MemoryReviewJobRow:
-        now = utc_now_iso()
-        review_job_id = new_id("memory_review")
         with self._connect() as conn:
-            conn.execute(
+            review_job_id = self._insert_review_job(
+                conn,
+                owner_team_id=owner_team_id,
+                owner_named_agent_type=owner_named_agent_type,
+                task_id=task_id,
+                conversation_id=conversation_id,
+                turn_index=turn_index,
+                source_payload=source_payload,
+            )
+            conn.commit()
+        row = self.get_review_job(review_job_id)
+        if row is None:
+            raise RuntimeError(f"Review job {review_job_id} was not readable after insert.")
+        return row
+
+    def enqueue_review_job_if_no_pending(
+        self,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        task_id: str,
+        conversation_id: str,
+        turn_index: int,
+        source_payload: dict[str, Any],
+    ) -> Optional[MemoryReviewJobRow]:
+        """Insert a queued job only when no queued or claimed job exists for the same role and conversation_id.
+
+        Runs under ``conn.begin_write()`` (``BEGIN IMMEDIATE`` on SQLite,
+        ``MEMORY_REVIEW_WRITE_LOCK_KEY`` advisory lock on PostgreSQL) so two
+        concurrent callers cannot both observe no pending job and both insert.
+        """
+        b = self._dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            existing = conn.execute(
                 f"""
-                INSERT INTO memory_review_jobs (
-                    review_job_id, owner_team_id, owner_named_agent_type, task_id,
-                    conversation_id, turn_index, agent_subject_id, user_subject_id,
-                    team_subject_id, source_payload_json, status,
-                    claim_owner_agent_id, claim_expires_at, error_text,
-                    created_at, updated_at
-                ) VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, NULL, NULL, NULL, {self._dialect.bind}, 'queued', NULL, NULL, NULL, {self._dialect.bind}, {self._dialect.bind})
+                SELECT review_job_id
+                FROM memory_review_jobs
+                WHERE owner_team_id = {b}
+                  AND owner_named_agent_type = {b}
+                  AND conversation_id = {b}
+                  AND status IN ('queued', 'claimed')
+                LIMIT 1
                 """,
-                (
-                    review_job_id,
-                    owner_team_id,
-                    owner_named_agent_type,
-                    task_id,
-                    conversation_id,
-                    turn_index,
-                    json.dumps(source_payload or {}, sort_keys=True),
-                    now,
-                    now,
-                ),
+                (owner_team_id, owner_named_agent_type, conversation_id),
+            ).fetchone()
+            if existing is not None:
+                conn.commit()
+                return None
+            review_job_id = self._insert_review_job(
+                conn,
+                owner_team_id=owner_team_id,
+                owner_named_agent_type=owner_named_agent_type,
+                task_id=task_id,
+                conversation_id=conversation_id,
+                turn_index=turn_index,
+                source_payload=source_payload,
             )
             conn.commit()
         row = self.get_review_job(review_job_id)
@@ -435,7 +524,7 @@ class PostgresMemoryReviewRepository(_RelationalMemoryReviewRepository):
         self._init_schema()
 
     def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
+        return connect_postgres(self._dsn, write_lock_key=MEMORY_REVIEW_WRITE_LOCK_KEY)
 
     def claim_review_jobs_for_role(
         self,
