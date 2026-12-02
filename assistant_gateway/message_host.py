@@ -190,6 +190,8 @@ class GatewayMessageHost:
     _task: Optional[asyncio.Task[None]] = None
     # Who is live and who leads, read once joined (assistant_gateway.team_view).
     team_view: Optional[Any] = None
+    # Open task custody entries in UA1_TEAM_VIEW_<team>, read once joined (assistant_gateway.team_view_tasks).
+    team_view_tasks: Optional[Any] = None
     # Protocol 1 durable work bridge (edge queue receiver + outbox drainer), started once joined.
     work_bridge: Optional[Any] = None
     _joined: bool = False
@@ -213,6 +215,11 @@ class GatewayMessageHost:
         """Read the team's agent records into ``view`` once joined (``GatewayTeamView.run``)."""
 
         self.team_view = view
+
+    def observe_team_tasks(self, view: Any) -> None:
+        """Read the team's ``UA1_TEAM_VIEW_<team>`` task entries into ``view`` once joined."""
+
+        self.team_view_tasks = view
 
     def attach_work_bridge(self, bridge: Any) -> None:
         """Run the gateway's protocol 1 durable work bridge once joined (``bridge.run(host, stop)``)."""
@@ -295,6 +302,8 @@ class GatewayMessageHost:
         tasks: list[Any] = [self.host.keep_up(self._stop)]
         if self.team_view is not None:
             tasks.append(self.team_view.run(self.host, self._stop))
+        if self.team_view_tasks is not None:
+            tasks.append(self.team_view_tasks.run(self.host, self._stop))
         if self.work_bridge is not None:
             tasks.append(self._supervise_work_bridge(self.work_bridge))
         if len(tasks) == 1:

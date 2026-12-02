@@ -1065,7 +1065,7 @@ class TeamViewStateTask(WireModel):
     request_id: RecordId
     number: Count
     holder: Union[AgentId, MISSING] = Field(default=MISSING)
-    requester: AgentId
+    requester: TokenId
     state: ProgressState
     custody_token: Union[CustodyToken, MISSING] = Field(default=MISSING)
     custody_window: Union[CustodyWindow, MISSING] = Field(default=MISSING)
@@ -6135,7 +6135,9 @@ class RunContextSignBody(WireModel):
 
     request_id: RecordId
     schedule_id: RecordId
-    claim_token: RecordId
+    claim_token: Union[RecordId, MISSING] = Field(default=MISSING)
+    claim_purpose: Union[Literal['claim', 'lead_memory_review', 'lead_owner_escalation'], MISSING] = Field(default=MISSING)
+    root_task_id: Union[RecordId, MISSING] = Field(default=MISSING)
     scheduled_job_id: RecordId
     conversation_id: RecordId
     heartbeat_item_id: Union[RecordId, MISSING] = Field(default=MISSING)
@@ -8207,7 +8209,7 @@ class TaskHandbackBody(WireModel):
 
     handback_id: RecordId
     task_id: RecordId
-    custody_token: CustodyToken
+    custody_token: Union[CustodyToken, MISSING] = Field(default=MISSING)
     disposition: Literal['not_started', 'interrupted']
     launch_id: RecordId
     interrupted_at: Union[Timestamp, MISSING] = Field(default=MISSING)
@@ -8360,6 +8362,21 @@ class TaskReportBody(WireModel):
     kind: Annotated[Union[TaskReportBodyKindLessons, TaskReportBodyKindWorkerResult, TaskReportBodyKindRecordChanged, TaskReportBodyKindNotice], Field(discriminator='type')]
 
 
+class TaskRequestBodyTargetAgent(WireModel):
+    kind: Literal['agent']
+    id: AgentId
+
+
+class TaskRequestBodyTargetPool(WireModel):
+    kind: Literal['pool']
+    id: AgentType
+
+
+class TaskRequestBodyTargetEdge(WireModel):
+    kind: Literal['edge']
+    id: TokenId
+
+
 class TaskRequestBodyReassignment(WireModel):
     handback_id: Union[RecordId, MISSING] = Field(default=MISSING)
     prior_holder: AgentId
@@ -8375,6 +8392,7 @@ class TaskRequestBody(WireModel):
     "Give a task to an agent or a pool."
 
     task_id: RecordId
+    target: Union[Annotated[Union[TaskRequestBodyTargetAgent, TaskRequestBodyTargetPool, TaskRequestBodyTargetEdge], Field(discriminator='kind')], MISSING] = Field(default=MISSING)
     work: WorkContext
     instructions: LongText
     replied_message: Union[RepliedMessage, MISSING] = Field(default=MISSING)

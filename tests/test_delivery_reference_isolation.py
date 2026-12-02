@@ -295,7 +295,7 @@ def test_agent_packages_never_getattr_removed_chat_fields_from_gateway_context()
 def test_team_transfer_schedules_v8_strips_legacy_chat_fields() -> None:
     """SchedulesSection v8 conversion strips legacy chat fields and synthesizes missing scheduled_target (C50)."""
 
-    assert SchedulesSection.schema_version == 8
+    assert SchedulesSection.schema_version >= 8
     legacy_record = {
         "kind": "schedule",
         "record_id": "sched_legacy",

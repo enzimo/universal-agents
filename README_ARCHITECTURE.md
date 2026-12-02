@@ -290,10 +290,43 @@ each. They run in parallel on as many workers as the team allows:
   no outbox action is still trying to publish it
   (`event=delegated_record_never_published`); the record's age alone misjudged a
   busy or restarted requester.
-- **One holder per task.** NATS hands a task out again when its acknowledgement
-  does not arrive in time: the worker that took it stopped after saving it, or
-  NATS was unreachable for longer than the wait. Each task an agent executes has
-  one team-wide custody row (`runtime_task_custody`,
+- **One holder per task (protocol 1 team-services custody, Step 7a).**
+  Delegated tasks to named agents (`work.agent.<agent>`) and worker pools
+  (`work.pool.<type>` on `UA1_POOL_WORK_<team>`, with no authority token on the
+  pool frame and the signed root-task token on its copy-first `work.team` copy,
+  Decision 43), along with delegated outcomes, reports, questions, and answers
+  (`task.result`, `task.report`, `task.question`, `task.answer`, `task.progress`,
+  `task.account`), travel exclusively on signed protocol 1 frames
+  (`custom_agents/protocol1_delegation.py`, `custom_agents/protocol1_work.py`).
+  `team_services` is the single authority for protocol 1 task custody in
+  `team_services_task_custody` (`storage/team_custody_repository.py`,
+  `team_services/custody.py`, with row locking via `BEGIN IMMEDIATE` /
+  `SELECT ... FOR UPDATE` and an idempotent forward migration from
+  `runtime_task_custody`), and mirrors open tasks into signed
+  `UA1_TEAM_VIEW_<team>` entries (`team_services/team_view.py`). Hosts admit
+  protocol 1 tasks locally with `awaiting_custody=True` (zero writes to
+  `runtime_task_custody`), emit `task.claimed`, wait for `custody.confirmed`
+  (carrying `custody_token`, `custody_window`, and for pool work the verified
+  `AuthorityToken`) before starting the first model turn, drop losing pool
+  claims on `custody.moved` (`reason="claimed_elsewhere"`), and emit
+  `task.handback` (`disposition="not_started"`, omitting `custody_token`) if
+  confirmation never arrives within `ack_wait_seconds`
+  (`custom_agents/protocol1_custody_runtime.py`). `team_services`, hosts, and
+  the gateway (`assistant_gateway/team_view_tasks.py`,
+  `assistant_gateway/protocol1_work.py`) enforce holder and `custody_token`
+  checks and refuse non-holders with signed `delivery.refused`.
+  `custom_agents/worker_pool_controller.py` inspects `UA1_POOL_WORK_<team>`
+  solely through generated `CONSUMER.INFO` grants (`protocol1_pool_queue_state`)
+  and tracks backlog wait age across passes without `STREAM.MSG.GET` or
+  consumer creation. Legacy `runtime_task_custody` rows
+  (`storage/task_custody_repository.py`) remain only for not-yet-migrated Step
+  7b flows (lease-loss/drain handbacks and gone-holder runtime snapshot
+  takeovers) until Step 7b completes.
+- **Legacy 7b runtime custody (remaining until Step 7b).** NATS hands a task out
+  again when its acknowledgement does not arrive in time: the worker that took
+  it stopped after saving it, or NATS was unreachable for longer than the wait.
+  Each legacy non-protocol-1 task an agent executes has one team-wide custody
+  row (`runtime_task_custody`,
   `storage/task_custody_repository.py`), claimed in the transaction that saves
   the task and released when it leaves the agent's saved work. A worker that
   receives a copy another agent holds drops it while that agent is alive, and
@@ -3890,13 +3923,12 @@ A specialist that needs a credential, sign-in or account escalates
 (`manager_escalation`, `needs_user_input`); TeamLead sets it up with
 `set_up_tools` or its credential form and answers. TeamLead's credential forms
 and signups go to the person's chat even while it works on an escalation
-(`message_routing.requester_bound_primary_route`), like setup pages. A request
-that still reaches an agent (another release, a legacy output path) is answered
-with a non-terminal `SecureCredentialCollectionResult` telling the specialist to
-escalate (`task_message_runtime.refuse_credential_request_from_delegate`,
-`event=delegate_credential_request_refused`). Before, specialists were offered
-these actions, their requests reached the delegating agent, which dropped them as
-an unhandled type, and the specialist waited until the watchdog failed its task.
+(`message_routing.requester_bound_primary_route`), like setup pages. Worker
+credential and signup escalations routed to an agent travel as signed protocol 1
+`task.question` frames with `purpose.type="setup"` and `can_answer="lead"`
+(`custom_agents/protocol1_delegation.py`); legacy agent-to-agent
+`SecureCredentialCollectionRequest`, `SignupAutomationRequest`, and
+`SecureCredentialCollectionResult` wrapper paths were removed in Step 7a.
 
 **Effortless tool setup (owner's decision 2026-09-28).** TeamLead sets up the
 tools a request needs itself, in one trusted call, instead of telling the
@@ -5901,9 +5933,10 @@ Limits:
   clean-up and person removal cover only `state/uploads`, and the adapter
   host's own prune deletes its rows, not their files. Follow-up: delete each
   expired row's transfer file.
-- Protocol 1's `task.answer` message has no files field. Answers still travel
-  in the older message, which carries `TaskQuery.attachments`; moving answers
-  to protocol 1 needs that field.
+- Protocol 1's `task.answer` carries `attachments` (the same blob-backed attachment
+  records as `task.request` and `task.result`, offloaded to `UA1_BLOBS` when oversized).
+  Both gateway-to-lead answers and lead-to-worker escalation answers travel over protocol 1
+  `task.answer` with their file attachments preserved.
 - Only the same conversation and person: no task lists or opens another
   conversation's or another person's files, and the team transfer carries no
   conversations or their files.
@@ -7447,27 +7480,36 @@ The message contract (`contracts/messages/v1`, protocol 1) has every process tha
 its messages sign them as a host, with a key of its own, and every receiver check who
 signed against records that chain to the installation's authority keys.
 
-**Where each kind of traffic runs (through message contract phase 3, step 5).** Phase 2 moved to
+**Where each kind of traffic runs (through message contract phase 3, step 7a).** Phase 2 moved to
 protocol 1 what the team services answer from shared stores, what an agent answers about
-itself, and who is live; phase 3 steps 1–5 added partitions, blobs, dead letters, and
+itself, and who is live; phase 3 steps 1–7a added partitions, blobs, dead letters, and
 protocol 1 authority tokens, moved the scheduler role (`run_context.sign` on `svc.scheduler`
 and standing schedule permits) and `schedules.install` (`svc.team`) into `team-services`,
-and removed the old `team.env` signing keys. Remaining work traffic stays until steps 6–10
-in the 0.9 message format (`MessageEnvelope` on `<PREFIX>_WORK` and plain NATS subjects),
-carrying the protocol 1 authority token unchanged in `GatewayContext.task_context` (or
-`GatewayContext.schedule_run.permit`). Who a task or command works for is verified only from
-those protocol 1 authority tokens (`access_control.authority_verifier`,
-`access_control.task_identity`). The lead acts on gateway durable commands only with a
-gateway-signed authority token (`manager_control_runtime.verified_command_person`); custody
-holder checks move to team services in step 7a.
+removed the old `team.env` signing keys, moved gateway-to-lead requests, answers, results,
+notifications, credential/tool-setup handoffs, agent/pool delegation (`task.request` with
+Decision 43 pool token withholding), delegated replies (`task.result`, `task.report`,
+`task.question`, `task.answer`), claims and team-services task custody
+(`team_services_task_custody`, `custody.confirmed`, `custody.moved`), `UA1_TEAM_VIEW_<team>`
+task entries with gateway/host/team-services holder checks, and the worker pool controller
+(`UA1_POOL_WORK_<team>` `CONSUMER.INFO`) onto signed protocol 1 frames. Only Step 7b
+(stops, withdrawal, steering, lease-loss/drain handback redispatch, gone-holder takeover),
+Step 8 (gateway durable commands and `.operational`), Step 9 (`access.resolved`/`access.decision`),
+and Step 10 (retiring legacy `<PREFIX>_WORK` / `<PREFIX>_DEAD_LETTER` streams) remain in the
+0.9 format. Who a task or command works for is verified only from protocol 1 authority tokens
+(`access_control.authority_verifier`, `access_control.task_identity`). The lead acts on
+gateway durable commands only with a gateway-signed authority token
+(`manager_control_runtime.verified_command_person`), and task custody holder checks run
+against `team_services_task_custody` and `UA1_TEAM_VIEW_<team>`.
 
-| On protocol 1 (signed messages and records) | In the 0.9 message format until phase 3 steps 6–10 |
+| On protocol 1 (signed messages and records) | In the 0.9 message format until phase 3 steps 7b–10 |
 | --- | --- |
-| Joining, certificates, revocations (the installation authority) | Work on the work stream: people's requests, delegated tasks and what is sent about them (claims, handbacks, questions, stops, results), and notices to people and agents (carrying protocol 1 authority tokens) |
-| Agent sessions and placement (`sessions.*`) | The gateway's task cancel and inventory, Objectives and a person's standing, as durable commands to the lead's control mailbox (decision 67) |
-| People's memory, knowledge, topics and schedule lists, creation (`schedules.install`) and controls (`svc.team`) | The other three commands of decision 67, the gateway's task progress, parent-task probe and thread guidance, on `.operational` (decision 68) |
-| Scheduler role (`run_context.sign` on `svc.scheduler` and scheduler-signed standing schedule permits, decision 66) | A lead's guidance for delegated work, through the holder's control mailbox (decision 59) |
-| Authority tokens for root tasks, commands, and scheduled runs (signed by `gateway` and `team-services` host certificates; no signing keys in `team.env`, decision 58) | Queued 0.9 dead letters (`<PREFIX>_DEAD_LETTER` and `custom_agents/dead_letter_watch.py`, kept until step 10 retires 0.9 queues) |
+| Joining, certificates, revocations (the installation authority) | Step 7b work controls: stops, withdrawal, steering, lease-loss/drain handback redispatch, and gone-holder takeover |
+| Agent sessions and placement (`sessions.*`) | Step 8: gateway durable commands on running work (cancel, inventory, Objectives, person standing) and `.operational` probes/guidance (decisions 67–68) |
+| People's memory, knowledge, topics and schedule lists, creation (`schedules.install`) and controls (`svc.team`) | Step 9: access request decisions and resolution notices (`access.resolved`, `access.decision`) |
+| Scheduler role (`run_context.sign` on `svc.scheduler` and scheduler-signed standing schedule permits, decision 66) | Step 10: queued 0.9 dead letters (`<PREFIX>_DEAD_LETTER` and `custom_agents/dead_letter_watch.py`) and legacy `<PREFIX>_WORK` retirement |
+| Authority tokens for root tasks, commands, and scheduled runs (signed by `gateway` and `team-services` host certificates; no signing keys in `team.env`, decision 58) | |
+| Gateway-to-lead work (`task.request`, `task.result`, `task.question`, `task.answer`, `person.notify`, `credential.form.*`, `tool.setup.*`) with `UA1_BLOBS` offloading | |
+| Agent and worker-pool delegation (`task.request` + `work.team` copy with Decision 43), delegated replies (`task.result`, `task.report`, `task.question`, `task.answer`), claims, team-services custody (`custody.confirmed`, `custody.moved`), `UA1_TEAM_VIEW_<team>` task entries and holder checks, and `worker_pool_controller` (`UA1_POOL_WORK_<team>`) | |
 | The Tasks page's lists and removals and the context dump setting, relayed to the agent | |
 | Asking an agent (`agent.status`, `.pause`, `.resume`, `.exit`, `task.probe`): other agents, and the gateway for `agent.status` | |
 | The `skills.changed` team event | |

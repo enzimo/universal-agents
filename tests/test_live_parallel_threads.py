@@ -63,7 +63,12 @@ async def test_new_thread_is_listed_while_busy_and_finishes_while_other_thread_w
     )
     worker_turn = _Turn("WORKER-REQUEST", _answer("Research finished."), release=release_worker)
     worker_model = _ScriptedLead(worker_turn)
-    async with _team(tmp_path, *turns) as team:
+    async with _team(tmp_path, *turns, pool_types=("WebResearchAgent",), enable_custody=True) as team:
+        from tests.live_protocol1_work_support import (
+            ensure_live_protocol1_streams,
+            start_live_agent_protocol1_work,
+        )
+
         with patch("custom_agents.strands_agent.Agent", return_value=worker_model):
             worker = _agent(
                 agent_id=new_id("worker"), name="researcher", team_id=team.lead.team_id,
@@ -73,6 +78,18 @@ async def test_new_thread_is_listed_while_busy_and_finishes_while_other_thread_w
         team.lead.named_agent_type_queue_map["WebResearchAgent"] = f"{worker.team_id}_WebResearchAgent"
         worker.named_agent_type_queue_map["TeamArchitect"] = f"{worker.team_id}_TeamArchitect"
         workers = [(worker, await _start_agent(worker))]
+        await ensure_live_protocol1_streams(
+            team.js, team.lead.team_id, agent_ids=[worker.id], pool_types=("WebResearchAgent",)
+        )
+        worker_p1 = await start_live_agent_protocol1_work(
+            worker,
+            js=team.js,
+            tmp_path=tmp_path / "worker_p1",
+            default_edge="web",
+            subscribe_inbox=True,
+            subscribe_pool=True,
+            enable_custody=True,
+        )
         sends = []
         try:
             first_session = team.gateway.application.start_new_session().session_key
@@ -127,6 +144,7 @@ async def test_new_thread_is_listed_while_busy_and_finishes_while_other_thread_w
             for send in sends:
                 send.cancel()
             await asyncio.gather(*sends, return_exceptions=True)
+            await worker_p1.stop()
             await _stop_agents(workers)
 
 

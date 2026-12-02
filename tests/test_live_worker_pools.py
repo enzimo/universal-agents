@@ -299,7 +299,7 @@ async def test_live_a_started_worker_leaves_no_consumers_and_a_configured_agent_
 
 @pytest.fixture()
 def controller_world(tmp_path, monkeypatch):
-    team_id = new_id("team_poolctl")
+    team_id = new_id("tpool")
     mapper = NatsSubjectMapper(team_id=team_id, named_agent_type_queue_map={WORKER_TYPE: f"{team_id}_{WORKER_TYPE}"})
     adapter = NatsTransportAdapter(config=nats_transport_config_from_env(), mapper=mapper)
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "ctl.db")}})
@@ -312,7 +312,8 @@ def controller_world(tmp_path, monkeypatch):
         # the agent itself fails here as in the runtime (2026-11-20: every pool pass).
         task_manager=SimpleNamespace(storage_settings=storage, operations_runtime=TaskOperationRuntime()),
         _local_team_runtime=_LocalRuntime([WORKER_TYPE, "TeamArchitect"]),
-        _ensured_worker_queues=set(),
+        _pool_wait_started_at={},
+        _pool_missing_consumers_in_row={},
         _pool_rate_limited_types=set(),
         _pool_refusals_in_row={},
         _worker_pool_snapshot={},
@@ -345,16 +346,70 @@ def controller_world(tmp_path, monkeypatch):
 
 
 async def _publish_tasks(adapter, mapper, count, agent_type=WORKER_TYPE):
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+
     for index in range(count):
         await adapter.publish(
             envelope=MessageEnvelope(
-                msg_content=Task(task_id=new_id("queued"), task_type=MessageMetaType.REQUEST, problem_statement=f"t{index}"),
+                msg_content=ScheduledMessage(
+                    schedule_id=new_id("sched"),
+                    payload=Task(
+                        task_id=new_id("queued"),
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement=f"t{index}",
+                    ),
+                ),
                 msg_header=MessageHeader(from_agent_id="lead_ctl", to_routing_path=f"{mapper.team_id}_{agent_type}"),
                 msg_meta=MessageMeta(to_named_agent_type=agent_type),
             ),
             routing_key=f"{mapper.team_id}_{agent_type}",
             options=TransportPublishOptions(durable=True),
         )
+
+
+async def _ensure_protocol1_pool_queue(
+    adapter: NatsTransportAdapter, team_id: str, agent_type: str = WORKER_TYPE
+) -> tuple[str, str]:
+    """Provision protocol 1 ``UA1_POOL_WORK_<team>`` stream and ``pool~<team>~<agent_type>`` consumer."""
+    from nats.js.api import ConsumerConfig, StreamConfig
+    from nats.js.errors import NotFoundError
+
+    from custom_messages.wire.queues import pool_consumer, pool_stream_name
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+
+    transport = contract_transport()
+    stream_name = pool_stream_name(transport, team_id)
+    consumer = pool_consumer(transport, team_id, agent_type)
+    js = adapter._js
+    assert js is not None
+    try:
+        await js.stream_info(stream_name)
+    except NotFoundError:
+        await js.add_stream(
+            StreamConfig(
+                name=stream_name,
+                subjects=[f"ua.v1.{team_id}.*.work.pool.*"],
+            )
+        )
+    try:
+        await js.consumer_info(stream_name, consumer.name)
+    except NotFoundError:
+        await js.add_consumer(
+            stream_name,
+            ConsumerConfig(**consumer.config),
+        )
+    return stream_name, f"ua.v1.{team_id}.lead_ctl.work.pool.{agent_type}"
+
+
+async def _publish_protocol1_pool_tasks(
+    adapter: NatsTransportAdapter, team_id: str, count: int, agent_type: str = WORKER_TYPE
+) -> None:
+    """Publish ``count`` protocol 1 pool work messages into ``UA1_POOL_WORK_<team>``."""
+    _, subject = await _ensure_protocol1_pool_queue(adapter, team_id, agent_type)
+    js = adapter._js
+    assert js is not None
+    for index in range(count):
+        await js.publish(subject, f'{{"task_index":{index}}}'.encode("utf-8"))
 
 
 async def test_live_controller_starts_workers_from_the_real_queue(controller_world) -> None:
@@ -371,8 +426,8 @@ async def test_live_controller_starts_workers_from_the_real_queue(controller_wor
     try:
         with patch("custom_agents.worker_pool_controller.WorkerPoolController._launch", fake_launch):
             controller = WorkerPoolController(world.agent)
-            # The queue exists before any worker runs, so waiting tasks are counted.
-            await _publish_tasks(world.adapter, world.mapper, 3)
+            # The protocol 1 pool consumer exists before any worker runs, so waiting tasks are counted.
+            await _publish_protocol1_pool_tasks(world.adapter, world.mapper.team_id, 3)
             await controller.reconcile()
             assert launches == [WORKER_TYPE]  # no worker yet: one at once
             pool = world.agent._worker_pool_snapshot["pools"][WORKER_TYPE]
@@ -468,7 +523,7 @@ async def test_live_workers_that_crash_at_start_are_retried_ever_later_and_revie
     try:
         with patch("custom_agents.worker_pool_controller.WorkerPoolController._launch", launch):
             controller = WorkerPoolController(world.agent)
-            await _publish_tasks(world.adapter, world.mapper, 1)
+            await _publish_protocol1_pool_tasks(world.adapter, world.mapper.team_id, 1)
             assert await pass_and_count() == 1  # no worker: one at once; it crashes
             assert await pass_and_count() == 0  # waits 1 s after one failure
             pool = world.agent._worker_pool_snapshot["pools"][WORKER_TYPE]
@@ -519,6 +574,7 @@ async def test_live_controller_drains_workers_above_a_lowered_size(controller_wo
     world = controller_world
     await world.adapter.connect(reconcile_topology=True)
     try:
+        await _ensure_protocol1_pool_queue(world.adapter, world.mapper.team_id, WORKER_TYPE)
         set_pool_limit(
             world.agent,
             scope=WORKER_TYPE,
@@ -581,7 +637,7 @@ async def test_live_an_old_push_consumer_is_replaced_and_its_tasks_kept(controll
         received: list[str] = []
 
         async def handler(delivery):
-            received.append(delivery.envelope.msg_content.problem_statement)
+            received.append(delivery.envelope.msg_content.payload.problem_statement)
             await delivery.ack()
 
         from custom_transport.base import FetchPolicy
@@ -631,11 +687,12 @@ async def test_live_controller_starts_workers_for_a_type_created_while_the_team_
     try:
         with patch("custom_agents.worker_pool_controller.WorkerPoolController._launch", fake_launch):
             controller = WorkerPoolController(world.agent)
+            await _ensure_protocol1_pool_queue(world.adapter, world.mapper.team_id, WORKER_TYPE)
             await controller.reconcile()
             assert new_type not in world.agent._worker_pool_snapshot.get("pools", {})
 
             world.agent._local_team_runtime.types.append(new_type)
-            await _publish_tasks(world.adapter, world.mapper, 2, agent_type=new_type)
+            await _publish_protocol1_pool_tasks(world.adapter, world.mapper.team_id, 2, agent_type=new_type)
             await controller.reconcile()
             assert launches == [new_type]
             assert world.agent._worker_pool_snapshot["pools"][new_type]["tasks_waiting"] == 2
@@ -698,10 +755,40 @@ async def test_live_a_named_worker_gets_the_task_while_another_worker_is_free() 
             connection = await _connect_nats(team_id)
             # As under the launcher: the lead learns who is live from the team's agent records.
             protocol1 = AsyncExitStack()
-            await protocol1.enter_async_context(protocol1_team(tmp_path, team_id, ("TeamArchitect", WORKER_TYPE)))
+            p1_host = await protocol1.enter_async_context(
+                protocol1_team(
+                    tmp_path,
+                    team_id,
+                    ("TeamArchitect", WORKER_TYPE),
+                    enable_work=True,
+                    storage_settings=manager.task_manager.storage_settings,
+                )
+            )
             try:
+                import json
+                from assistant_gateway.protocol1_work import build_task_request_body
+                from custom_messages.contracts.access_v2 import TeamPersonV1
+                from custom_messages.wire.queues import edge_consumer
+                from custom_transport.protocol1.authority_tokens import root_task_token
+                from custom_transport.protocol1.contract_files import transport as contract_transport
+                from custom_transport.protocol1.durable_outbox import sign_durable_frame
+                from custom_transport.protocol1.live import utc_now
+                from storage.access_repository import AccessRepository
+
+                owner_ref = "p-" + "A" * 22
+                owner_person = TeamPersonV1(
+                    team_id=team_id,
+                    person_id="owner",
+                    person_ref=owner_ref,
+                    standing="active",
+                    roles=("owner",),
+                    changed_at_utc=utc_now(),
+                )
+                for participant in (manager, *workers):
+                    AccessRepository(participant.task_manager.storage_settings).record_person(owner_person)
+
                 channel = await connection.channel()
-                user_queue = await channel.declare_queue(new_id("usr_direct"), durable=False, auto_delete=True)
+                await channel.declare_queue(new_id("usr_direct"), durable=False, auto_delete=True)
                 started = asyncio.get_running_loop().time()
                 for worker in workers:
                     agent_tasks.append((worker, await _start_agent(worker)))
@@ -717,14 +804,77 @@ async def test_live_a_named_worker_gets_the_task_while_another_worker_is_free() 
                 logging.getLogger(__name__).warning("A started worker took work in the lead's view after %.2f s. "
                                                     "event=live_named_worker_appeared", appeared_after)
                 assert appeared_after < NAMED_AGENT_START_SECONDS
-                await _publish_envelope(channel, manager.id, _user_request(root_task_id, manager.id, user_queue.name))
+
+                gw_host = p1_host._test_gateway_host  # type: ignore[attr-defined]
+                gw_identity = gw_host.live.identity
+                gw_js = gw_host.nc.jetstream()
+                tr = contract_transport()
+                edge_cons = edge_consumer(tr, team_id, "web")
+                edge_sub = await gw_js.pull_subscribe_bind(
+                    edge_cons.config["durable_name"], stream=edge_cons.stream
+                )
+                now = utc_now()
+                authority = root_task_token(
+                    gw_identity,
+                    team=team_id,
+                    root_task_id=root_task_id,
+                    request_id=f"req_{root_task_id}",
+                    person_ref="p-" + "A" * 22,
+                    issued=now,
+                )
+                req_body = build_task_request_body(
+                    task_id=root_task_id,
+                    instructions="Do the work.",
+                    reply_edge="web",
+                    delivery_ref="dr_" + "D" * 43,
+                    conversation_id=f"conversation_{root_task_id}",
+                    delivery_mode="interactive",
+                    origin="person_request",
+                    time_zone="America/Chicago",
+                )
+                req_body["target"] = {"kind": "agent", "id": manager.id}
+                copy_frame = sign_durable_frame(
+                    identity=gw_identity,
+                    kind="task.request",
+                    body=req_body,
+                    audience={"installation": gw_identity.installation, "team": team_id, "target": "team_services", "id": team_id},
+                    team=team_id,
+                    authority=authority,
+                    issued_at=now,
+                )
+                await gw_js.publish(copy_frame.subject, copy_frame.frame_bytes, headers=copy_frame.headers)
+                primary_frame = sign_durable_frame(
+                    identity=gw_identity,
+                    kind="task.request",
+                    body=req_body,
+                    audience={"installation": gw_identity.installation, "team": team_id, "target": "agent", "id": manager.id},
+                    team=team_id,
+                    authority=authority,
+                    issued_at=now,
+                )
+                await gw_js.publish(primary_frame.subject, primary_frame.frame_bytes, headers=primary_frame.headers)
 
                 answer = None
                 deadline = asyncio.get_running_loop().time() + 30
                 while asyncio.get_running_loop().time() < deadline:
-                    message = await user_queue.get(timeout=0.5, fail=False)
-                    if message is not None and isinstance(message.msg_content, Task):
-                        answer = message.msg_content
+                    try:
+                        msgs = await edge_sub.fetch(1, timeout=0.5)
+                    except Exception:
+                        continue
+                    for msg in msgs:
+                        await msg.ack()
+                        frame = json.loads(msg.data.decode("utf-8"))
+                        body = frame.get("body") or {}
+                        if frame.get("kind") == "task.result" and body.get("task_id") == root_task_id:
+                            outcome = body.get("outcome") or {}
+                            ans_block = outcome.get("answer") or {}
+                            answer = Task(
+                                task_id=root_task_id,
+                                task_type=MessageMetaType.RESPONSE,
+                                answer=ans_block.get("text") if isinstance(ans_block, dict) else None,
+                            )
+                            break
+                    if answer is not None:
                         break
                 assert answer is not None and answer.answer == "LEAD_FINAL"
                 # Published to the named worker's own mailbox, not the shared queue.

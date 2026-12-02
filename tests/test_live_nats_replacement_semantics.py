@@ -25,6 +25,7 @@ from custom_messages.contracts.control_v1 import (
 )
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import ControlType, MessageMetaType, RoutingType
 from custom_messages.enums import TaskSteeringStatus, TaskSteeringType
@@ -61,11 +62,15 @@ def _team(prefix: str) -> str:
 def _task(
     route: str, text: str, *, task_id: str | None = None, named_type: str | None = None
 ) -> MessageEnvelope:
+    resolved_id = task_id or new_id("task")
     return MessageEnvelope(
-        msg_content=Task(
-            task_id=task_id or new_id("task"),
-            task_type=MessageMetaType.REQUEST,
-            problem_statement=text,
+        msg_content=ScheduledMessage(
+            schedule_id=f"sched_{resolved_id}",
+            payload=Task(
+                task_id=resolved_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=text,
+            ),
         ),
         msg_meta=MessageMeta(
             from_agent_name="live-nats-semantics",
@@ -326,7 +331,7 @@ async def test_live_redelivery_moves_unacked_pool_work_to_another_worker() -> No
                 and second_delivery.redelivery_count >= 1
             )
             assert (
-                second_delivery.envelope.msg_content.problem_statement == "redeliver me"
+                second_delivery.envelope.msg_content.payload.problem_statement == "redeliver me"
             )
         finally:
             await second.close()
@@ -385,7 +390,7 @@ async def test_live_duplicate_nats_message_id_suppresses_duplicate_work() -> Non
         await _publish(adapter, route, envelope, idempotency_key=idempotency_key)
         delivered = await asyncio.wait_for(queue.get(), timeout=5)
         await delivered.ack()
-        assert delivered.envelope.msg_content.problem_statement == "dedupe me"
+        assert delivered.envelope.msg_content.payload.problem_statement == "dedupe me"
         await _wait_no_delivery(queue, timeout=1.0)
     finally:
         await adapter.close()
@@ -652,7 +657,7 @@ async def test_live_multi_team_subjects_are_isolated_on_same_nats_server() -> No
         await _publish(adapter_a, route, _task(route, "team a only"))
         delivered_a = await asyncio.wait_for(queue_a.get(), timeout=5)
         await delivered_a.ack()
-        assert delivered_a.envelope.msg_content.problem_statement == "team a only"
+        assert delivered_a.envelope.msg_content.payload.problem_statement == "team a only"
         await _wait_no_delivery(queue_b, timeout=0.5)
     finally:
         await adapter_a.close()
@@ -778,7 +783,7 @@ async def test_live_unacked_work_redelivers_after_nats_server_restart() -> None:
             await redelivered.ack()
             assert redelivered.redelivery_count and redelivered.redelivery_count >= 1
             assert (
-                redelivered.envelope.msg_content.problem_statement
+                redelivered.envelope.msg_content.payload.problem_statement
                 == "survive nats restart"
             )
         finally:
@@ -947,7 +952,7 @@ async def test_live_a_gone_workers_lasting_consumers_are_removed_and_its_mail_ke
             owner_agent_id=worker_id,
         )
         delivery = await asyncio.wait_for(queue.get(), timeout=10)
-        assert delivery.envelope.msg_content.problem_statement == "left in the mailbox"
+        assert delivery.envelope.msg_content.payload.problem_statement == "left in the mailbox"
     finally:
         await again.close()
         await inspector.close()

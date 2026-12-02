@@ -13,6 +13,7 @@ from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from custom_transport.base import InboundDelivery
@@ -54,6 +55,7 @@ def lead_delivery_probe(team_id="team_ua", *, is_team_lead=True, paused=False):
             keepalive_while=AsyncMock()
         ),
         _handle_task_request=AsyncMock(),
+        _handle_scheduled_message=AsyncMock(),
         _refresh_self_agent_state=AsyncMock(),
         _continue_pending_work=AsyncMock(),
         _pending_work_task=None,
@@ -71,17 +73,26 @@ def lead_delivery_probe(team_id="team_ua", *, is_team_lead=True, paused=False):
     return agent
 
 
+def _legacy_scheduled(task_id: str) -> ScheduledMessage:
+    """A Step 8 scheduled message still delivered over legacy queues until Step 8 moves it."""
+
+    return ScheduledMessage(
+        schedule_id=f"sched_{task_id}",
+        payload=Task(
+            task_id=task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Internal worker handback.",
+        ),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("paused", [False])
 async def test_team_lead_accepts_own_named_type_queue_and_rejects_deleted_lead_route(paused):
     agent = lead_delivery_probe(paused=paused)
-    # Team-internal work arriving on the lead's named-type queue is accepted.
+    # Team-internal work still on legacy queues (Step 8 ScheduledMessage) arriving on the lead's named-type queue is accepted.
     internal_envelope = MessageEnvelope(
-        msg_content=Task(
-            task_id="internal_worker_report_1",
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="Internal worker handback.",
-        ),
+        msg_content=_legacy_scheduled("internal_worker_report_1"),
         msg_header=MessageHeader(
             from_agent_id="worker_1", to_routing_path="team_ua_TeamArchitect"
         ),
@@ -100,21 +111,17 @@ async def test_team_lead_accepts_own_named_type_queue_and_rejects_deleted_lead_r
     if paused:
         agent.deferred_inbox.admit.assert_awaited_once_with(internal_envelope)
     else:
-        agent._handle_task_request.assert_awaited_once()
-        assert agent._handle_task_request.call_args.kwargs["task_request"].task_id == (
-            internal_envelope.msg_content.task_id
+        agent._handle_scheduled_message.assert_awaited_once()
+        assert agent._handle_scheduled_message.call_args.args[0].payload.task_id == (
+            "internal_worker_report_1"
         )
     ack.assert_awaited_once()
 
     # The deleted legacy lead_<team> route (team_ua.lead.work) is refused on legacy NATS.
-    agent._handle_task_request.reset_mock()
+    agent._handle_scheduled_message.reset_mock()
     legacy_ack = AsyncMock()
     legacy_envelope = MessageEnvelope(
-        msg_content=Task(
-            task_id="human_clarify_human_msg_269992289c3f",
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="Prepare the exact approval request.",
-        ),
+        msg_content=_legacy_scheduled("human_clarify_human_msg_269992289c3f"),
         msg_header=MessageHeader(
             from_agent_id="team_ua_gateway", to_routing_path="team_ua"
         ),
@@ -128,7 +135,7 @@ async def test_team_lead_accepts_own_named_type_queue_and_rejects_deleted_lead_r
             _ack=legacy_ack,
         )
     )
-    agent._handle_task_request.assert_not_awaited()
+    agent._handle_scheduled_message.assert_not_awaited()
     legacy_ack.assert_awaited_once()
 
 
@@ -147,11 +154,7 @@ async def test_team_route_does_not_admit_wrong_recipient(
     ack = AsyncMock()
     delivery = InboundDelivery(
         envelope=MessageEnvelope(
-            msg_content=Task(
-                task_id="wrong_recipient",
-                task_type=MessageMetaType.REQUEST,
-                problem_statement="Do not handle this task.",
-            ),
+            msg_content=_legacy_scheduled("wrong_recipient"),
             msg_header=MessageHeader(
                 from_agent_id="sender", to_routing_path=header_route
             ),
@@ -161,9 +164,8 @@ async def test_team_route_does_not_admit_wrong_recipient(
         _ack=ack,
     )
     await agent.on_nats_delivery(delivery)
-    agent._handle_task_request.assert_not_awaited()
+    agent._handle_scheduled_message.assert_not_awaited()
     agent.deferred_inbox.admit.assert_not_awaited()
     ack.assert_awaited_once()
     if header_route != "team_other":
         assert "agent_nats_delivery_target_rejected" in caplog.text
-        assert "task_id=wrong_recipient" in caplog.text

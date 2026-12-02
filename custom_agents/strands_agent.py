@@ -307,7 +307,6 @@ from custom_messages.contracts.credentials_v1 import (
     SignupAutomationResult,
     ToolSetupRequestV1,
     ToolSetupResultV1,
-    is_legacy_delegate_credential_refusal,
 )
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import (
@@ -395,43 +394,31 @@ def _is_legacy_moved_gateway_delivery(
     *,
     is_team_lead: bool = False,
 ) -> bool:
-    """True when a legacy NATS wrapper carries a gateway<->agent kind moved to protocol 1 (steps 6a + 6b)."""
+    """True when a legacy NATS wrapper carries a message kind moved to protocol 1 (steps 6a, 6b, and 7a).
 
-    if isinstance(
-        msg_content,
-        (UserNotification, ToolSetupRequestV1, ToolSetupResultV1, SignupAutomationResult),
-    ):
-        return True
-    requester_type = getattr(msg_meta, "requester_type", None)
-    from_agent_id = getattr(msg_header, "from_agent_id", None)
-    if (
-        isinstance(msg_content, Task)
-        and msg_content.task_type == MessageMetaType.REQUEST
-        and msg_content.parent_task_id is None
-        and requester_type == RequesterType.USER_REQUESTER
-    ):
-        return True
-    if (
-        isinstance(msg_content, TaskQuery)
-        and msg_content.query_type == MessageMetaType.RESPONSE
-        and requester_type == RequesterType.USER_REQUESTER
-    ):
-        return True
-    if isinstance(msg_content, SecureCredentialCollectionResult):
-        # TeamLead only accepts credential form results from the gateway via protocol 1;
-        # non-lead workers only accept the exact legacy delegate-refusal reply until step 7a (C12).
-        if is_team_lead:
-            return True
-        return not is_legacy_delegate_credential_refusal(msg_content, msg_meta, msg_header)
-    if isinstance(
+    All gateway<->agent kinds (steps 6a + 6b) and all agent-to-agent delegation, claim,
+    report, question/answer, and credential/signup escalation kinds (step 7a) are refused
+    on legacy agent subjects. Step 7b (TaskSteering, WorkerTaskHandbackV1, control stops),
+    Step 8 (.operational / ScheduledMessage), and Step 9 (AccessRequestResolvedV1) remain.
+    """
+
+    _ = (msg_meta, msg_header, is_team_lead)
+    return isinstance(
         msg_content,
         (
+            Task,
+            TaskQuery,
+            AfterActionReport,
+            DelegatedTaskClaimedV1,
+            UserNotification,
+            ToolSetupRequestV1,
+            ToolSetupResultV1,
             SecureCredentialCollectionRequest,
+            SecureCredentialCollectionResult,
             SignupAutomationRequest,
+            SignupAutomationResult,
         ),
-    ) and (requester_type == RequesterType.USER_REQUESTER or from_agent_id == "gateway"):
-        return True
-    return False
+    )
 MARKDOWN_BOLD_PATTERN = re.compile(r"(?<!\\)\*\*")
 MARKDOWN_SINGLE_STAR_PATTERN = re.compile(r"(?<!\\)\*")
 MARKDOWN_BULLET_PATTERN = re.compile(r"(?m)^\s*\*\s+")
@@ -1276,9 +1263,11 @@ class UniversalAgent(BaseModel):
     # Set by the worker pool controller when the pool is above its limit: the
     # worker stops asking for work and exits once it holds none.
     _pool_draining: bool = PrivateAttr(default=False)
-    # Worker queues the pool controller made sure exist, and its latest view of
-    # every pool (custom_agents.worker_pool_controller; read by inspect_worker_pools).
-    _ensured_worker_queues: set[str] = PrivateAttr(default_factory=set)
+    # When the pool controller first saw waiting/unacknowledged work per type, and
+    # consecutive passes a type's protocol 1 pool consumer was missing
+    # (custom_agents.worker_pool_controller; read by inspect_worker_pools).
+    _pool_wait_started_at: Dict[str, datetime] = PrivateAttr(default_factory=dict)
+    _pool_missing_consumers_in_row: Dict[str, int] = PrivateAttr(default_factory=dict)
     # Worker types whose starts the hourly start limit refuses right now; the
     # controller logs when a type enters and leaves this set.
     _pool_rate_limited_types: set[str] = PrivateAttr(default_factory=set)
@@ -3126,7 +3115,10 @@ class UniversalAgent(BaseModel):
             agent_id=self.id,
             repair_recorder=self._record_runtime_repair_anomaly,
         )
-        await self.team_comms.send_message(
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        await send_agent_outbound(
+            self,
             message=MessageEnvelope(
                 msg_content=paused_task, msg_meta=outgoing_meta, msg_header=header
             ),
@@ -3220,7 +3212,10 @@ class UniversalAgent(BaseModel):
             )
             return False
 
-        await self.team_comms.send_message(
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        await send_agent_outbound(
+            self,
             message=MessageEnvelope(
                 msg_content=report, msg_meta=meta, msg_header=header
             ),
@@ -3942,23 +3937,35 @@ class UniversalAgent(BaseModel):
         # The turn's own signed context names the person's request, which has
         # usually ended; the review works for their conversation review
         # schedule instead, or waits for its next run (task_context_runtime).
-        # Signing reads the schedule and people stores, so it runs off the loop.
-        review_meta = await asyncio.to_thread(
-            sign_memory_review,
-            self,
-            MessageMeta(
-                from_agent_name=self.name,
-                to_named_agent_type=MEM_REVIEW_AGENT_TYPE,
-                msg_correlation_id=new_id("memory_review"),
-                conversation_id=payload.get("conversation_id"),
-                followup_to_task_id=payload.get("task_id"),
-                requester_type=RequesterType.AGENT_REQUESTER,
-                is_response_requested=False,
-                gateway_context=gateway_context,
-            ),
-            person_id=str(payload.get("canonical_user_id") or ""),
-            review_job_id=review_job_id,
+        base_review_meta = MessageMeta(
+            from_agent_name=self.name,
+            to_named_agent_type=MEM_REVIEW_AGENT_TYPE,
+            msg_correlation_id=new_id("memory_review"),
+            conversation_id=payload.get("conversation_id"),
+            followup_to_task_id=payload.get("task_id"),
+            requester_type=RequesterType.AGENT_REQUESTER,
+            is_response_requested=False,
+            gateway_context=gateway_context,
         )
+        if getattr(self, "_protocol1_work_bridge", None) is not None:
+            from custom_agents.scheduled_run_contexts import sign_memory_review_for_protocol1
+
+            review_meta = await sign_memory_review_for_protocol1(
+                self,
+                base_review_meta,
+                person_id=str(payload.get("canonical_user_id") or ""),
+                review_job_id=review_job_id,
+                root_task_id=task.task_id,
+            )
+        else:
+            # Signing reads the schedule and people stores, so it runs off the loop.
+            review_meta = await asyncio.to_thread(
+                sign_memory_review,
+                self,
+                base_review_meta,
+                person_id=str(payload.get("canonical_user_id") or ""),
+                review_job_id=review_job_id,
+            )
         if review_meta is None:
             return
         envelope = MessageEnvelope(
@@ -3972,7 +3979,10 @@ class UniversalAgent(BaseModel):
         )
         try:
             ttl_seconds = self._memory_review_task_ttl_seconds()
-            await self.team_comms.send_message(
+            from custom_agents.protocol1_work import send_agent_outbound
+
+            await send_agent_outbound(
+                self,
                 message=envelope,
                 routing_key=routing_key,
                 ttl_seconds=ttl_seconds,
@@ -4179,6 +4189,17 @@ class UniversalAgent(BaseModel):
                     msg_meta=msg_meta,
                 )
             elif msg_content.task_type == MessageMetaType.REQUEST:
+                # Synthetic protocol 1 report/escalation Task(REQUEST) envelopes admitted via
+                # deferred_inbox run with protocol1_custody=True, awaiting_custody=False so
+                # they never touch legacy runtime_task_custody or emit bogus task.claimed frames (C31).
+                is_protocol1_synthetic = getattr(self, "_protocol1_work_bridge", None) is not None and (
+                    source_queue_name == "deferred"
+                    or getattr(msg_meta, "manager_escalation", None) is not None
+                )
+                req_kwargs: dict[str, Any] = {}
+                if is_protocol1_synthetic:
+                    req_kwargs["protocol1_custody"] = True
+                    req_kwargs["awaiting_custody"] = False
                 await self._handle_task_request(
                     task_request=msg_content,
                     msg_header=msg_header,
@@ -4186,6 +4207,7 @@ class UniversalAgent(BaseModel):
                     message_handled_at=message_handled_at,
                     source_queue_name=source_queue_name,
                     message_stored_at=message_stored_at,
+                    **req_kwargs,
                 )
             else:
                 self._logger.warning(
@@ -4213,14 +4235,6 @@ class UniversalAgent(BaseModel):
         elif isinstance(msg_content, ScheduledMessage):
             await self._handle_scheduled_message(
                 msg_content, msg_header=msg_header, msg_meta=msg_meta
-            )
-        elif isinstance(
-            msg_content, (SecureCredentialCollectionRequest, SignupAutomationRequest)
-        ):
-            # Only the gateway opens forms; a request reaching an agent comes
-            # from a delegated agent and is answered with a refusal.
-            await task_message_runtime.refuse_credential_request_from_delegate(
-                self, msg_content, msg_header, msg_meta
             )
         else:
             self._logger.warning(
@@ -5052,6 +5066,12 @@ class UniversalAgent(BaseModel):
             register_delegated_task_endings(self)
             install_custody_listeners(self, interrupt_turn=_interrupt_active_execution)
             await self._recover_runtime_after_restart()
+            work_bridge = getattr(self, "_protocol1_work_bridge", None)
+            if work_bridge is not None and callable(getattr(work_bridge, "rearm_awaiting_tasks_if_ready", None)):
+                # F10 (FA-1/CON-6): Only re-arm here if the protocol 1 host has already joined and
+                # opened this agent's session; otherwise AgentProtocol1WorkBridge.run() re-arms
+                # awaiting_custody tasks right after join/session open and receiver bind.
+                await work_bridge.rearm_awaiting_tasks_if_ready()
             # Delegated tasks this agent holds after a restart, or took over
             # from a worker that is gone: tell each requester who holds them.
             await report_held_delegated_tasks(self)
@@ -5062,9 +5082,13 @@ class UniversalAgent(BaseModel):
 
             update_runtime_launch(self, state=AgentLaunchState.READY)
             self._worker_ready = True
-            if not self.is_team_lead and self.named_agent_type:
-                # Only now, after recovery: a worker asks its type's shared
-                # queue for one task at a time, and only while it is free.
+            if (
+                not self.is_team_lead
+                and self.named_agent_type
+                and getattr(self, "_protocol1_work_bridge", None) is None
+            ):
+                # Legacy <P>_WORK pool intake is only used when no protocol 1 bridge is attached;
+                # protocol 1 workers pull exclusively from UA1_POOL_WORK_<team> (pool~<team>~<type>).
                 await self._subscribe_type_queue(
                     adapter, policy=FetchPolicy.WHEN_READY, ready=lambda: may_take_pool_task(self)
                 )
@@ -5174,6 +5198,15 @@ class UniversalAgent(BaseModel):
 
     async def connect(self):
         """Connect to NATS/JetStream and consume messages until exit."""
+        from custom_agents.delegated_work_runtime import register_expired_delegation_hook
+        from custom_agents.pool_intake import register_pool_ready_hook
+        from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
+        from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+
+        register_expired_delegation_hook()
+        register_pool_ready_hook()
+        register_pool_root_finalizer_hook()
+        register_confirmation_timeout_handback_hook()
         await self._connect_nats()
 
     async def on_nats_delivery(self, delivery: InboundDelivery) -> None:

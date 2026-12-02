@@ -28,6 +28,11 @@ import custom_agents.lease_loss_wind_down as wind_down
 import custom_agents.task_message_runtime as task_message_runtime
 import custom_agents.worker_handback_runtime as handback_runtime
 from custom_agents.agent_instantiation_service import PROCESS_HOST_ID
+from custom_agents.structured_llm_messages import (
+    DelegateTaskAction,
+    StructuredAgentTurnDecision,
+    StructuredTaskPayload,
+)
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_worker_v1 import (
@@ -182,9 +187,22 @@ async def test_lost_lease_hands_the_running_task_to_another_worker(monkeypatch, 
 
     monkeypatch.setattr(wind_down, "_publish_handback", record_handback)
 
-    team_id = new_id("team_handback")
+    team_id = new_id("handback")
     task_id = new_id("handback_task")
-    lead_llm = FakeStrandsAgent()
+    lead_llm = FakeStrandsAgent(
+        StructuredAgentTurnDecision(
+            actions=[
+                DelegateTaskAction(
+                    task=StructuredTaskPayload(
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement="Compile the weekly report.",
+                    ),
+                    target_named_agent_type=WORKER_TYPE,
+                )
+            ]
+        ),
+        _task_response("Worker B finished the report."),
+    )
     shell_run = _ShellRun() if runs_shell_command else None
     blocking_model = None if shell_run is not None else _BlockingModel()
     worker_a_llm = shell_run.agent if shell_run is not None else blocking_model
@@ -261,24 +279,27 @@ async def test_lost_lease_hands_the_running_task_to_another_worker(monkeypatch, 
                     ),
                     msg_header=MessageHeader(
                         from_agent_id="live-test-user",
-                        to_routing_path=f"{team_id}_{WORKER_TYPE}",
+                        to_routing_path=lead.id,
                         response_routing_key=user_queue.name,
                     ),
                     msg_meta=MessageMeta(
                         from_agent_name="live-test-user",
-                        to_named_agent_type=WORKER_TYPE,
-                        requester_type=RequesterType.AGENT_REQUESTER,
+                        requester_type=RequesterType.USER_REQUESTER,
                         is_response_requested=True,
                         msg_correlation_id=f"corr_{task_id}",
                         conversation_id=f"conversation_{task_id}",
                         request_timezone="America/Chicago",
                     ),
                 )
-                await _publish_envelope(channel, f"{team_id}_{WORKER_TYPE}", request)
+                await _publish_envelope(channel, lead.id, request)
                 if shell_run is not None:
                     await shell_run.wait_until(alive=True, timeout=20)
                 else:
                     await asyncio.wait_for(blocking_model.started.wait(), timeout=20)
+
+                worker_task_id = next(
+                    admitted for agent_id, admitted, _ in admissions if agent_id == worker_a.id
+                )
 
                 # Worker B joins while A is alive, so it does not adopt A's tasks.
                 worker_b = _agent(
@@ -306,7 +327,7 @@ async def test_lost_lease_hands_the_running_task_to_another_worker(monkeypatch, 
                 assert response.msg_content.task_id == task_id
                 assert response.msg_content.answer == "Worker B finished the report."
                 handback_id = handback_identity(
-                    worker_agent_id=worker_a.id, launch_id=launch.launch_id, task_id=task_id
+                    worker_agent_id=worker_a.id, launch_id=launch.launch_id, task_id=worker_task_id
                 )
                 assert (
                     WorkerHandbackRepository(lead.task_manager.storage_settings).status(
@@ -316,7 +337,7 @@ async def test_lost_lease_hands_the_running_task_to_another_worker(monkeypatch, 
                 )
                 redispatched = [entry for entry in admissions if entry[2] is not None]
                 assert [(agent_id, admitted) for agent_id, admitted, _ in redispatched] == [
-                    (worker_b.id, task_id)
+                    (worker_b.id, worker_task_id)
                 ]
                 notice = redispatched[0][2]
                 assert notice.prior_disposition == "interrupted"
@@ -325,7 +346,7 @@ async def test_lost_lease_hands_the_running_task_to_another_worker(monkeypatch, 
                 # The original delivery on A was settled; B ran the task only once.
                 await asyncio.sleep(2)
                 assert [admitted for agent_id, admitted, _ in admissions if agent_id == worker_b.id] == [
-                    task_id
+                    worker_task_id
                 ]
                 assert await user_queue.get(timeout=1) is None
                 if shell_run is not None:

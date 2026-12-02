@@ -1438,6 +1438,72 @@ class AgentProcessHost:
     def _catalog_types(self) -> Iterable[str]:
         return self.catalog_types() if self.catalog_types is not None else self.profile.agent_types
 
+    async def ensure_pool_type_granted(self, agent_type: str) -> bool:
+        """Ensure ``agent_type`` is in this host's certificate and pool consumers via ``rejoin`` (C10).
+
+        Safe to call from any event loop (runs on the host loop when called from an agent loop).
+        Returns True when ``agent_type`` is already granted or was granted by ``rejoin``, False otherwise.
+        """
+
+        cleaned = str(agent_type or "").strip()
+        if not cleaned or not AGENT_TYPE_PATTERN.fullmatch(cleaned):
+            return False
+        host_loop = self.loop
+        if host_loop is None or host_loop.is_closed():
+            return False
+
+        async def _ensure_on_host_loop() -> bool:
+            msg_host = self.host
+            if (
+                msg_host is None
+                or self._joined is None
+                or not self._joined.is_set()
+                or (hasattr(msg_host, "live") and msg_host.live is None)
+            ):
+                return False
+            identity = (
+                getattr(msg_host.live, "identity", None)
+                if hasattr(msg_host, "live")
+                else getattr(msg_host, "identity", None)
+            )
+            if identity is None:
+                return False
+            certified = frozenset(getattr(identity.certificate, "agent_types", ()) or ())
+            if cleaned in certified:
+                return True
+            try:
+                catalog = frozenset(await asyncio.to_thread(self._catalog_types))
+            except Exception:
+                self.logger.exception(
+                    "The team's agent catalog could not be read while checking pool type. "
+                    "event=agent_host_catalog_unreadable runtime=%s agent_type=%s",
+                    self.profile.runtime,
+                    cleaned,
+                )
+                return False
+            if cleaned not in catalog:
+                return False
+            try:
+                rejoined = await msg_host.rejoin([cleaned])
+            except Exception as error:  # noqa: BLE001
+                self.logger.warning(
+                    "Host rejoin for catalog pool type did not succeed yet. "
+                    "event=agent_host_pool_rejoin_failed runtime=%s agent_type=%s error=%s",
+                    self.profile.runtime,
+                    cleaned,
+                    error,
+                )
+                return False
+            return cleaned in rejoined.granted
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is host_loop:
+            return await _ensure_on_host_loop()
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_ensure_on_host_loop(), host_loop))
+
     def _refused(self, hosted: _HostedAgent, code: str, message: str, *, retry_in: Optional[float]) -> None:
         """Note why the agent has no session: logged once per change, listed in the host record (module docstring)."""
 
@@ -2326,7 +2392,7 @@ def report_agent_state(agent: Any) -> None:
     from custom_agents.working_requests import working_request_ids
 
     host = process_host()
-    if host is None:
+    if host is None or not callable(getattr(host, "report", None)):
         return
     try:
         requests = working_request_ids(agent)
@@ -2352,7 +2418,7 @@ def report_restored_work(agent: Any) -> Optional[asyncio.Task[None]]:
     """
 
     host = process_host()
-    if host is None:
+    if not isinstance(host, AgentProcessHost):
         return None
     from custom_agents.team_directory import check_departed_targets
 
@@ -2406,7 +2472,7 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
     """
 
     host = process_host()
-    if host is None or host.team != getattr(agent, "team_id", None):
+    if not isinstance(host, AgentProcessHost) or host.team != getattr(agent, "team_id", None):
         return
     if "id" in getattr(agent, "model_fields_set", set()) or getattr(agent, "_worker_launch", None) is not None:
         return
@@ -2439,22 +2505,31 @@ def attach_agent(agent: Any, adapter: Any) -> None:
     """After the agent's connection opens: join this process's host with it (returns at once)."""
 
     host = process_host()
-    if host is None:
+    if not isinstance(host, AgentProcessHost):
         return
     try:
         work_bridge = getattr(agent, "_protocol1_work_bridge", None)
         if work_bridge is None and getattr(agent, "task_manager", None) is not None and getattr(agent, "deferred_inbox", None) is not None:
             from custom_agents.contract_drain_state import is_contract_draining
+            from custom_agents.delegated_work_runtime import register_expired_delegation_hook
             from custom_agents.pending_work_runtime import schedule_pending_work
-            from custom_agents.pool_intake import mailbox_has_room
+            from custom_agents.pool_intake import mailbox_has_room, register_pool_ready_hook
             from custom_agents.protocol1_work import (
                 build_agent_protocol1_work_bridge,
                 default_reply_edge_for_team,
-                dispatch_gateway_protocol1_outbound,
+                dispatch_protocol1_outbound,
             )
+            from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
             from custom_agents.tool_setup_run_runtime import register_outbox_expiry_hook
+            from custom_agents.worker_handback_runtime import (
+                register_confirmation_timeout_handback_hook,
+            )
 
             register_outbox_expiry_hook()
+            register_expired_delegation_hook()
+            register_pool_root_finalizer_hook()
+            register_confirmation_timeout_handback_hook()
+            register_pool_ready_hook()
 
             gone_ids = tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
             work_bridge = build_agent_protocol1_work_bridge(
@@ -2474,7 +2549,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
             )
             if callable(set_dispatcher):
                 set_dispatcher(
-                    lambda env, route: dispatch_gateway_protocol1_outbound(
+                    lambda env, route: dispatch_protocol1_outbound(
                         agent, envelope=env, routing_key=route
                     )
                 )
@@ -2489,7 +2564,7 @@ async def detach_agent(agent: Any, *, timeout_seconds: float = 5.0) -> None:
     """Before the agent's connection closes: close its session; the host's own agent stops the host."""
 
     host = process_host()
-    if host is None or host.loop is None:
+    if not isinstance(host, AgentProcessHost) or host.loop is None:
         return
     try:
         if host.loop is asyncio.get_running_loop():

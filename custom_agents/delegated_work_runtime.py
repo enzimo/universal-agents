@@ -33,6 +33,7 @@ execution slot.
 from __future__ import annotations
 
 import logging
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -211,6 +212,13 @@ def _persisted_result_holder(agent: Any, task_id: str, parent_id: str | None) ->
     custody = manager.runtime_state_store.get_task_custody(str(agent.team_id), [task_id]).get(task_id)
     if custody is not None:
         return True, custody.holder_agent_id
+    storage_settings = getattr(manager, "storage_settings", None)
+    if storage_settings is not None:
+        from storage.team_custody_repository import TeamCustodyRepository
+
+        team_custody = TeamCustodyRepository(storage_settings).get(str(agent.team_id), task_id)
+        if team_custody is not None and team_custody.holder_agent_id:
+            return True, team_custody.holder_agent_id
     archived = manager.get_task_from_db(task_id, include_all_agents=True)
     if archived is not None:
         matches = (
@@ -455,7 +463,9 @@ async def send_task_claim(
         ),
     )
     try:
-        await agent.team_comms.send_message(message=envelope, routing_key=route)
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        await send_agent_outbound(agent, message=envelope, routing_key=route)
     except Exception:
         # Admitted work has transactional custody even if its announcement
         # fails. A pre-admission rejection has no such record: its claim must
@@ -490,6 +500,14 @@ async def report_held_delegated_tasks(agent: Any) -> int:
     sent = 0
     for info in infos:
         if manager.is_terminal_state(info.state) or not info.task.parent_task_id:
+            continue
+        if getattr(info.meta, "manager_escalation", None) is not None:
+            # Synthetic lead turns admitted from protocol 1 task.report / task.question have no
+            # team_services task.request custody row and must never emit task.claimed (C31).
+            continue
+        if getattr(info, "protocol1_custody", False) and getattr(info, "awaiting_custody", False):
+            # Protocol1CustodyCoordinator.rearm_awaiting_tasks_on_startup handles awaiting tasks
+            # (emitting recovered task.claimed only when remaining ack_wait > 0, else timing out).
             continue
         if await send_task_claim(
             agent,
@@ -858,6 +876,18 @@ async def stop_delegated_task(
     return False
 
 
+def register_expired_delegation_hook() -> None:
+    """Register the expired delegated ``task.request`` handler (one-way import into ``protocol1_work``)."""
+
+    from custom_agents.protocol1_work import register_expired_delegation_handler
+
+    register_expired_delegation_handler(end_unpublished_delegation)
+
+
+if "custom_agents.protocol1_work" in sys.modules:
+    register_expired_delegation_hook()
+
+
 __all__ = [
     "NEVER_PUBLISHED_REASON",
     "TASK_ALREADY_ENDED_REASON",
@@ -872,6 +902,7 @@ __all__ = [
     "record_publication",
     "record_publish_sequence",
     "register_delegated_task_endings",
+    "register_expired_delegation_hook",
     "report_held_delegated_tasks",
     "send_task_claim",
     "send_worker_stop",

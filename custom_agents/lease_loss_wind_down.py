@@ -310,6 +310,11 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
 async def _leave_shared_queue(agent: Any) -> None:
     adapter = agent._ensure_nats_transport_adapter()
     stopped = await adapter.unsubscribe_consumer_role(NAMED_WORKER_CONSUMER_ROLE)
+    work_bridge = getattr(agent, "_protocol1_work_bridge", None)
+    stop_pool = getattr(work_bridge, "stop_pool_receiver", None)
+    if callable(stop_pool):
+        if await stop_pool():
+            stopped += 1
     agent._logger.info(
         "Winding-down worker left its shared work queue. "
         "event=worker_left_shared_queue agent_id=%s subscriptions_stopped=%s",
@@ -800,6 +805,17 @@ def _handed_back(
     dispatched_actions: tuple[DispatchedActionNoteV1, ...] = (),
 ) -> HandedBackTaskV1:
     gateway_context = getattr(meta, "gateway_context", None)
+    raw_schedule_id = getattr(gateway_context, "scheduled_job_id", None)
+    schedule_id = (
+        raw_schedule_id.strip()
+        if isinstance(raw_schedule_id, str) and raw_schedule_id.strip()
+        else None
+    )
+    if schedule_id is None:
+        task_context = getattr(gateway_context, "task_context", None)
+        raw_token_sched = getattr(task_context, "schedule_id", None)
+        if isinstance(raw_token_sched, str) and raw_token_sched.strip():
+            schedule_id = raw_token_sched.strip()
     return HandedBackTaskV1(
         task_id=task.task_id,
         disposition=disposition,
@@ -807,7 +823,7 @@ def _handed_back(
         task=Task.model_validate(task.model_dump(include=_REQUEST_FIELDS)),
         header=header,
         meta=meta,
-        schedule_id=getattr(gateway_context, "scheduled_job_id", None),
+        schedule_id=schedule_id,
         dispatched_actions=dispatched_actions,
     )
 
@@ -845,8 +861,57 @@ async def _publish_handback(
             agent_signature="",
         ),
     )
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    send_p1_handback = getattr(bridge, "send_task_handback", None)
+    ops_runtime = getattr(agent.task_manager, "operations_runtime", None)
+    if ops_runtime is not None:
+        task_info = await ops_runtime.run(agent.task_manager.get_task_info, handed_back.task_id)
+    else:
+        task_info = agent.task_manager.get_task_info(handed_back.task_id)
+    is_p1_custody = task_info is not None and bool(getattr(task_info, "protocol1_custody", False))
+    raw_token = getattr(task_info, "custody_token", None) if is_p1_custody else None
+    custody_token = (
+        int(raw_token)
+        if isinstance(raw_token, int) and not isinstance(raw_token, bool) and raw_token > 0
+        else None
+    )
+    need_p1_handback = is_p1_custody and callable(send_p1_handback)
+    if need_p1_handback and handed_back.disposition == HANDBACK_INTERRUPTED and custody_token is None:
+        agent._logger.error(
+            "Protocol 1 task handback skipped because interrupted task has no custody token; "
+            "delivering TeamLead handback only. event=worker_p1_handback_missing_custody_token "
+            "agent_id=%s task_id=%s handback_id=%s",
+            agent.id,
+            handed_back.task_id,
+            handback.handback_id,
+        )
+        need_p1_handback = False
+    p1_handback_sent = not need_p1_handback
     while True:
         try:
+            if not p1_handback_sent and callable(send_p1_handback):
+                # Release authoritative team_services custody BEFORE TeamLead redispatches to the pool
+                # so the replacement worker's task.claim is not refused as claimed_elsewhere.
+                p1_result = await send_p1_handback(
+                    task_id=handed_back.task_id,
+                    disposition=handed_back.disposition,
+                    reason=state.evidence.reason or "lease_lost",
+                    reply_target="team_services",
+                    reply_id=str(agent.team_id),
+                    launch_id=state.evidence.launch_id,
+                    custody_token=custody_token,
+                    handback_id=handback.handback_id,
+                    interrupted_at=state.evidence.lease_lost_at_utc,
+                    actions=handed_back.dispatched_actions,
+                    deduplicate_unsent=True,
+                )
+                if hasattr(p1_result, "published") and not bool(p1_result.published):
+                    raise RuntimeError(
+                        "Protocol 1 task.handback was not published to work.team "
+                        f"(status={getattr(p1_result, 'status', None)!r}, "
+                        f"reason={getattr(p1_result, 'reason', None)!r})"
+                    )
+                p1_handback_sent = True
             await agent.team_comms.send_message(message=envelope, routing_key=routing_key)
         except asyncio.CancelledError:
             raise
@@ -893,6 +958,10 @@ async def _release_task(agent: Any, task_id: str) -> None:
     await agent.task_manager.operations_runtime.run(
         partial(agent.task_manager.remove_task, task_id)
     )
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    coordinator = getattr(bridge, "_custody_coordinator", None)
+    if coordinator is not None:
+        coordinator.record_task_closed(task_id)
 
 
 def _lead_routing_key(agent: Any) -> str:

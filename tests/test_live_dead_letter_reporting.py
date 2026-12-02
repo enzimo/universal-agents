@@ -21,6 +21,7 @@ from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
 from custom_messages.transport_codec import encode_envelope
@@ -183,7 +184,7 @@ async def test_actual_agent_failure_is_preserved_before_ending(adapter):
     agent = lead_delivery_probe(team_id=adapter.mapper.team_id)
     agent._should_exit.set()  # No model or pending-work turn is started.
     agent._ensure_nats_transport_adapter = lambda: adapter
-    agent._handle_task_request.side_effect = RuntimeError("task storage failed")
+    agent._handle_scheduled_message.side_effect = RuntimeError("task storage failed")
     durable = adapter.mapper.durable_name("actual_agent")
     type_queue = f"{agent.team_id}_TeamArchitect"
     agent.named_agent_type_queue_map = {"TeamArchitect": type_queue}
@@ -195,14 +196,17 @@ async def test_actual_agent_failure_is_preserved_before_ending(adapter):
     payload = encode_envelope(MessageEnvelope(
         msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path=type_queue),
         msg_meta=MessageMeta(to_named_agent_type="TeamArchitect", requester_type=RequesterType.AGENT_REQUESTER),
-        msg_content=Task(task_type=MessageMetaType.REQUEST, problem_statement="failed request"),
+        msg_content=ScheduledMessage(
+            schedule_id="sched_failed_request",
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="failed request"),
+        ),
     ))
     await adapter._js.publish(adapter.mapper.named_type_work_subject("TeamArchitect"), payload)
     assert await _wait_until(
         lambda: _consumer_settled(adapter._js, adapter.mapper.work_stream_name(), durable),
         timeout=10,
     )
-    assert agent._handle_task_request.await_count == 3
+    assert agent._handle_scheduled_message.await_count == 3
     [record] = await adapter.fetch_dead_letters(consumer_route=WATCH_CONSUMER_ROUTE)
     assert record.reason == REASON_HANDLER_FAILED
     raw = await adapter._js.get_last_msg(adapter.mapper.dead_letter_stream_name(), record.raw_subject)
@@ -211,13 +215,13 @@ async def test_actual_agent_failure_is_preserved_before_ending(adapter):
     assert (await adapter._js.stream_info(adapter.mapper.work_stream_name())).state.messages == 0
 
     # The same production callback still handles ordinary subsequent work.
-    agent._handle_task_request.side_effect = None
+    agent._handle_scheduled_message.side_effect = None
     await adapter._js.publish(adapter.mapper.named_type_work_subject("TeamArchitect"), payload)
     assert await _wait_until(
         lambda: _consumer_settled(adapter._js, adapter.mapper.work_stream_name(), durable),
         timeout=10,
     )
-    assert agent._handle_task_request.await_count == 4
+    assert agent._handle_scheduled_message.await_count == 4
     assert adapter.stopped_receivers() == ()
 
 

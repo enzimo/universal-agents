@@ -71,7 +71,7 @@
           "$ref": "../common.schema.json#/$defs/agent_id"
         },
         "requester": {
-          "$ref": "../common.schema.json#/$defs/agent_id"
+          "$ref": "../common.schema.json#/$defs/token_id"
         },
         "state": {
           "$ref": "../common.schema.json#/$defs/progress_state"

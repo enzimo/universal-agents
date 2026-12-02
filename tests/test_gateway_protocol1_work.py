@@ -3180,7 +3180,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     administrator person.notify, and authority-less person.notify outside gateway_scheduled_targets;
     legitimate worker scheduled-target result/notify and lead/team_services admin notices succeed."""
 
-    from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
+    from custom_transport.protocol1.authority_tokens import root_task_token
     from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
     from tests.test_protocol1_trust_kernel import example_identity
@@ -3596,12 +3596,14 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
 
     # C71: worker_host presenting a personless scheduler system-work AuthorityToken (person_ref=None)
     #      is still restricted to gateway_scheduled_targets and refused on interactive chats or gateway requests.
-    system_work_permit = schedule_permit_token(
+    system_work_permit = root_task_token(
         scheduler_id,
         team=TEAM,
+        root_task_id="run_system_1",
+        request_id="task_context_sys_1",
+        person_ref=None,
         schedule_id="sched_system_1",
         issued=clock.now,
-        person_ref=None,
     )
     delivered_before_c71 = len(received)
     worker_sys_token_spoof = sign_durable_frame(

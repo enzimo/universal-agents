@@ -25,6 +25,10 @@
   "algorithm": "ed25519",
   "body": {
     "task_id": "task_sub_1",
+    "target": {
+      "kind": "agent",
+      "id": "researcher-2"
+    },
     "work": {
       "origin": "delegation",
       "reply_to": {
@@ -103,6 +107,6 @@
       }
     }
   },
-  "body_digest": "ChtAn5XBnCEWOL16jsfC5MAHe2o2J1ZuXeQ5wTRMhZw",
-  "signature": "U1lKGyCUra3kqPiSZFsI-PeeeSGQJ6rbRqUcVkoanqd1B97cLz0ORHYl1WDZNZ79LdHkRJ7gvXlsxGse4WDWDQ"
+  "body_digest": "O4MsMTnzAe5WlccHAwrtlg_rKips6H_CrZDQXmaCgMs",
+  "signature": "P6kz3laCQtM9GtzYYvwV9NTNOOifNpVRnA_TjOCo1ts9uIc6kdhnNOCxQ4SA02d2uXVS2a2H7xgyjzgcqez7Bw"
 }

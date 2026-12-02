@@ -1128,6 +1128,7 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
             task_manager=SimpleNamespace(
                 db_path=str(tmp_path / "shared.db"),
                 storage_settings=h["storage"],
+                get_task_info=lambda _tid: None,
             ),
             _runtime_storage_settings=h["storage"],
         )

@@ -17,7 +17,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import custom_agents.task_message_runtime as task_message_runtime
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -83,26 +82,31 @@ async def test_live_a_copy_delivered_after_its_holder_stopped_runs_once() -> Non
     NATS sends again (A is gone); replacement C takes over A's saved work but
     leaves that task out because B now holds it."""
 
-    team_id = new_id("team_custody")
+    team_id = new_id("custody")
     with tempfile.TemporaryDirectory() as tmp:
+        from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+        from custom_messages.wire.queues import pool_consumer
+        from custom_transport.protocol1.contract_files import transport as contract_transport
+        from nats.js.api import ConsumerConfig
+
         tmp_path = Path(tmp)
         workspace = tmp_path / "ws"
         workspace.mkdir()
         db_path = tmp_path / "instance.db"
         llms = [DelayedFakeStrandsAgent(0.1, _task_response(f"{name}_RESULT")) for name in ("A", "B", "C")]
         saved = asyncio.Event()
-        real_claim = task_message_runtime.send_task_claim
+        real_claim = AgentProtocol1WorkBridge.send_task_claimed
 
-        async def claim(agent, **kwargs):
-            if str(agent.name).startswith("worker-a"):
+        async def claim(self_bridge, **kwargs):
+            if self_bridge.agent_id == a.id:
                 saved.set()
                 await asyncio.Event().wait()  # A stops here: the task is saved, not acknowledged
-            return await real_claim(agent, **kwargs)
+            return await real_claim(self_bridge, **kwargs)
 
         with (
             patch("custom_agents.strands_agent.Agent", side_effect=llms),
             patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
-            patch.object(task_message_runtime, "send_task_claim", claim),
+            patch.object(AgentProtocol1WorkBridge, "send_task_claimed", claim),
         ):
             a, b, c = (_worker(f"worker-{n}", team_id, db_path, workspace) for n in "abc")
             connection = await _connect_nats(team_id)
@@ -110,6 +114,18 @@ async def test_live_a_copy_delivered_after_its_holder_stopped_runs_once() -> Non
             try:
                 channel = await connection.channel()
                 reply = await channel.declare_queue(new_id("reply"), durable=False, auto_delete=True)
+                # Pre-create the pool consumer with shortened ack_wait so NATS redelivers quickly after A stops.
+                from tests.live_protocol1_work_support import ensure_live_protocol1_streams
+
+                js = channel.adapter._js
+                assert js is not None
+                created = await ensure_live_protocol1_streams(js, team_id)
+                channel._p1_streams.update(created)
+                p_cons = pool_consumer(contract_transport(), team_id, WORKER_TYPE)
+                cfg_dict = dict(p_cons.config)
+                cfg_dict["ack_wait"] = ACK_WAIT_SECONDS
+                await js.add_consumer(p_cons.stream, config=ConsumerConfig(**cfg_dict))
+
                 running.append((a, await _start_agent(a)))
                 envelope = _delegated_task(team_id, reply.name)
                 await _publish_envelope(channel, envelope.msg_header.to_routing_path, envelope)
@@ -131,7 +147,7 @@ async def test_live_a_copy_delivered_while_its_holder_runs_is_dropped() -> None:
     """A's acknowledgement is lost, so NATS sends the task again while A runs it;
     B finds A holding it and drops the copy."""
 
-    team_id = new_id("team_custody")
+    team_id = new_id("custody")
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         workspace = tmp_path / "ws"

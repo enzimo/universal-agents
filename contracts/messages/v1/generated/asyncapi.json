@@ -4035,7 +4035,7 @@
             }
           ]
         },
-        "summary": "A worker running a scheduled job asks the scheduler for the run's authority token."
+        "summary": "A host running a scheduled job or authorized lead review/escalation asks the scheduler for the run's authority token."
       },
       "run_context_sign_reply": {
         "name": "run_context.sign.reply",

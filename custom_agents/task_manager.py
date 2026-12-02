@@ -30,7 +30,7 @@ import logging
 from collections import deque
 from functools import partial
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from runtime_hosting.agent_execution import MAIN_LANE
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
@@ -2948,6 +2948,14 @@ class TaskManager(
         custody_takeover_from: Optional[str] = None,
         replay_admission: Any = None,
         _replay_status_out: Optional[list[Any]] = None,
+        protocol1_custody: bool = False,
+        protocol1_root_task_id: Optional[str] = None,
+        protocol1_origin: Optional[str] = None,
+        awaiting_custody: bool = False,
+        awaiting_custody_since: Optional[str] = None,
+        custody_token: Optional[int] = None,
+        custody_sequence: int = 0,
+        custody_window: Optional[Mapping[str, Any]] = None,
     ) -> bool:
         """
         Adds a new task to be managed.
@@ -2989,7 +2997,20 @@ class TaskManager(
             )
             return False
 
-        task_info = TaskInfo(task, header, meta, owner_person_id=owner_person_id)
+        task_info = TaskInfo(
+            task,
+            header,
+            meta,
+            owner_person_id=owner_person_id,
+            protocol1_custody=protocol1_custody,
+            protocol1_root_task_id=protocol1_root_task_id,
+            protocol1_origin=protocol1_origin,
+            awaiting_custody=awaiting_custody,
+            awaiting_custody_since=awaiting_custody_since,
+            custody_token=custody_token,
+            custody_sequence=custody_sequence,
+            custody_window=custody_window,
+        )
         self.task_state.tasks[task.task_id] = task_info
         self.task_state.task_queue.append(task.task_id)
         self.task_state.task_to_taskquery_list[task.task_id] = list(
@@ -4196,6 +4217,137 @@ class TaskManager(
         return md
 
 
+def confirm_protocol1_custody(
+    task_manager: TaskManager,
+    task_id: str,
+    *,
+    custody_token: int,
+    sequence: int,
+    custody_window: Mapping[str, Any],
+    owner_person_id: Optional[str] = None,
+    task_context: Any = None,
+    clear_awaiting: bool = True,
+    advance_sequence: bool = True,
+) -> bool:
+    """Apply a verified ``custody.confirmed`` update to a protocol 1 task and persist its snapshot.
+
+    Enforces strictly monotonic ``sequence > info.custody_sequence``. For pool tasks
+    that were admitted without an authority token (Decision 43), attaches the verified
+    ``task_context`` and ``owner_person_id`` before clearing ``awaiting_custody`` so
+    the first model turn can start with verified person identity.
+    """
+    from custom_messages.contracts.routing_v1 import GatewayContext
+
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None or not info.protocol1_custody:
+        return False
+    seq = int(sequence)
+    if seq <= int(getattr(info, "custody_sequence", 0) or 0):
+        return False
+
+    prev_state = (
+        info.awaiting_custody,
+        info.awaiting_custody_since,
+        info.custody_token,
+        info.custody_sequence,
+        dict(info.custody_window) if info.custody_window is not None else None,
+        info.owner_person_id,
+        info.meta.gateway_context.model_copy(deep=True) if info.meta.gateway_context is not None else None,
+    )
+    if clear_awaiting:
+        info.awaiting_custody = False
+        info.awaiting_custody_since = None
+    info.custody_token = int(custody_token)
+    if advance_sequence:
+        info.custody_sequence = seq
+    info.custody_window = dict(custody_window)
+    if owner_person_id is not None and info.owner_person_id is None:
+        info.owner_person_id = owner_person_id
+    if task_context is not None:
+        raw_schedule_id = getattr(task_context, "schedule_id", None)
+        schedule_id = str(raw_schedule_id).strip() if isinstance(raw_schedule_id, str) and raw_schedule_id.strip() else None
+        gw = info.meta.gateway_context
+        if gw is None:
+            info.meta.gateway_context = GatewayContext(
+                task_context=task_context,
+                canonical_user_id=info.owner_person_id,
+                scheduled_job_id=schedule_id,
+            )
+        else:
+            update: dict[str, Any] = {}
+            if gw.task_context is None:
+                update["task_context"] = task_context
+            if info.owner_person_id is not None and not gw.canonical_user_id:
+                update["canonical_user_id"] = info.owner_person_id
+            if schedule_id is not None and not gw.scheduled_job_id:
+                update["scheduled_job_id"] = schedule_id
+            if update:
+                info.meta.gateway_context = gw.model_copy(update=update)
+    try:
+        task_manager._persist_runtime_state()
+    except Exception:
+        (
+            info.awaiting_custody,
+            info.awaiting_custody_since,
+            info.custody_token,
+            info.custody_sequence,
+            info.custody_window,
+            info.owner_person_id,
+            info.meta.gateway_context,
+        ) = prev_state
+        raise
+    return True
+
+
+def advance_protocol1_custody_sequence(
+    task_manager: TaskManager,
+    task_id: str,
+    *,
+    sequence: int,
+) -> bool:
+    """Persist ``info.custody_sequence`` after post-confirmation callbacks finish cleanly (F22)."""
+
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None or not info.protocol1_custody:
+        return False
+    seq = int(sequence)
+    prev_seq = int(getattr(info, "custody_sequence", 0) or 0)
+    if seq <= prev_seq:
+        return False
+    info.custody_sequence = seq
+    try:
+        task_manager._persist_runtime_state()
+    except Exception:
+        info.custody_sequence = prev_seq
+        raise
+    return True
+
+
+def drop_unconfirmed_protocol1_task(
+    task_manager: TaskManager,
+    task_id: str,
+    *,
+    sequence: Optional[int] = None,
+    require_unconfirmed: bool = True,
+) -> bool:
+    """Drop a local protocol 1 task on ``custody.moved`` or confirmation timeout without archiving it.
+
+    When ``require_unconfirmed`` is true or ``sequence`` is ``None`` (the confirmation-wait
+    timeout path), only tasks still ``awaiting_custody`` are dropped so a racing timeout
+    never removes an already-confirmed or running task. Callers handling ``custody.moved``
+    for an already-confirmed task pass ``sequence=<int>`` with ``require_unconfirmed=False``.
+    """
+
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None or not info.protocol1_custody:
+        return False
+    if (require_unconfirmed or sequence is None) and not info.awaiting_custody:
+        return False
+    if sequence is not None and int(sequence) <= int(getattr(info, "custody_sequence", 0) or 0):
+        return False
+    return task_manager.remove_task(task_id)
+
+
 def admit_task_with_replay(
     task_manager: TaskManager,
     task: Task,
@@ -4208,6 +4360,14 @@ def admit_task_with_replay(
     schedule_admission: "ScheduleOccurrenceV1 | None" = None,
     custody_takeover_from: Optional[str] = None,
     replay_admission: Any = None,
+    protocol1_custody: bool = False,
+    protocol1_root_task_id: Optional[str] = None,
+    protocol1_origin: Optional[str] = None,
+    awaiting_custody: bool = False,
+    awaiting_custody_since: Optional[str] = None,
+    custody_token: Optional[int] = None,
+    custody_sequence: int = 0,
+    custody_window: Optional[Mapping[str, Any]] = None,
 ) -> tuple[bool, Any]:
     """Run ``TaskManager.add_task`` and return ``(admitted, ReplayStatus)`` by value across the operations lane (C41)."""
 
@@ -4223,5 +4383,13 @@ def admit_task_with_replay(
         custody_takeover_from=custody_takeover_from,
         replay_admission=replay_admission,
         _replay_status_out=box,
+        protocol1_custody=protocol1_custody,
+        protocol1_root_task_id=protocol1_root_task_id,
+        protocol1_origin=protocol1_origin,
+        awaiting_custody=awaiting_custody,
+        awaiting_custody_since=awaiting_custody_since,
+        custody_token=custody_token,
+        custody_sequence=custody_sequence,
+        custody_window=custody_window,
     )
     return admitted, (box[-1] if box else None)

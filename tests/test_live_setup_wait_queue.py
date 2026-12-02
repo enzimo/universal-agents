@@ -148,25 +148,14 @@ async def test_queue_keeps_moving_after_a_task_resumes_from_a_setup_wait(resumed
             )
             agent_tasks = []
             connection = await _connect_nats(team_id)
-            p1_streams: list[str] = []
-            lead_p1 = None
             try:
-                from tests.live_protocol1_work_support import (
-                    delete_live_protocol1_streams,
-                    ensure_live_protocol1_streams,
-                    publish_live_protocol1_tool_setup_result,
-                    start_live_agent_protocol1_work,
-                )
+                from tests.live_protocol1_work_support import publish_live_protocol1_tool_setup_result
 
                 channel = await connection.channel()
                 replies = await channel.declare_queue(new_id("person_chat"), durable=False, auto_delete=True)
                 agent_tasks.append((manager, await _start_agent(manager)))
                 js = manager._ensure_nats_transport_adapter()._js
                 assert js is not None
-                p1_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=(manager_id,))
-                lead_p1 = await start_live_agent_protocol1_work(
-                    manager, js=js, tmp_path=tmp_path, default_edge="web"
-                )
                 tasks = manager.task_manager
 
                 # A asks about Gmail and pauses on the Google sign-in.
@@ -205,14 +194,6 @@ async def test_queue_keeps_moving_after_a_task_resumes_from_a_setup_wait(resumed
                 await _wait_for(lambda: not tasks.task_state.task_queue and tasks.can_start_new_task())
             finally:
                 logging.getLogger(__name__).info("model prompts: %s", [str(p)[:60] for p in script.prompts])
-                if lead_p1 is not None:
-                    with contextlib.suppress(Exception):
-                        await lead_p1.stop()
-                if p1_streams:
-                    with contextlib.suppress(Exception):
-                        js = manager._ensure_nats_transport_adapter()._js
-                        if js is not None:
-                            await delete_live_protocol1_streams(js, p1_streams)
                 with contextlib.suppress(Exception):
                     await _stop_agents(agent_tasks)
                 await connection.close()

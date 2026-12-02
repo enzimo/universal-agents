@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskHistoryEntry
@@ -47,6 +47,14 @@ class TaskInfo:
         meta: MessageMeta,
         *,
         owner_person_id: Optional[str],
+        protocol1_custody: bool = False,
+        protocol1_root_task_id: Optional[str] = None,
+        protocol1_origin: Optional[str] = None,
+        awaiting_custody: bool = False,
+        awaiting_custody_since: Optional[str] = None,
+        custody_token: Optional[int] = None,
+        custody_sequence: int = 0,
+        custody_window: Optional[Mapping[str, Any]] = None,
     ):
         self.task = task
         self.header = header
@@ -54,6 +62,18 @@ class TaskInfo:
         self.owner_person_id = owner_person_id
         self.state = ProgressState.ACCEPTED
         self.restored_runtime_updated_at: Optional[str] = None
+        self.protocol1_custody: bool = bool(protocol1_custody)
+        self.protocol1_root_task_id: Optional[str] = (
+            str(protocol1_root_task_id).strip() or None if protocol1_root_task_id is not None else None
+        )
+        self.protocol1_origin: Optional[str] = (
+            str(protocol1_origin).strip() or None if protocol1_origin is not None else None
+        )
+        self.awaiting_custody: bool = bool(awaiting_custody)
+        self.awaiting_custody_since: Optional[str] = awaiting_custody_since
+        self.custody_token: Optional[int] = int(custody_token) if custody_token is not None else None
+        self.custody_sequence: int = max(0, int(custody_sequence))
+        self.custody_window: Optional[dict[str, Any]] = dict(custody_window) if custody_window is not None else None
         if not self.task.task_state:
             self.task.task_state = []
         self.task.task_state.append((self.state, datetime.now(timezone.utc).isoformat()))
@@ -70,6 +90,15 @@ class TaskInfo:
         state: ProgressState,
         owner_person_id: Optional[str],
         restored_runtime_updated_at: Optional[str] = None,
+        *,
+        protocol1_custody: bool = False,
+        protocol1_root_task_id: Optional[str] = None,
+        protocol1_origin: Optional[str] = None,
+        awaiting_custody: bool = False,
+        awaiting_custody_since: Optional[str] = None,
+        custody_token: Optional[int] = None,
+        custody_sequence: int = 0,
+        custody_window: Optional[Mapping[str, Any]] = None,
     ) -> "TaskInfo":
         """Rebuild TaskInfo without mutating the restored task history/state.
 
@@ -83,6 +112,18 @@ class TaskInfo:
         instance.owner_person_id = owner_person_id
         instance.state = state
         instance.restored_runtime_updated_at = restored_runtime_updated_at
+        instance.protocol1_custody = bool(protocol1_custody)
+        instance.protocol1_root_task_id = (
+            str(protocol1_root_task_id).strip() or None if protocol1_root_task_id is not None else None
+        )
+        instance.protocol1_origin = (
+            str(protocol1_origin).strip() or None if protocol1_origin is not None else None
+        )
+        instance.awaiting_custody = bool(awaiting_custody)
+        instance.awaiting_custody_since = awaiting_custody_since
+        instance.custody_token = int(custody_token) if custody_token is not None else None
+        instance.custody_sequence = max(0, int(custody_sequence))
+        instance.custody_window = dict(custody_window) if custody_window is not None else None
         if not instance.task.task_state:
             instance.task.task_state = []
         if not instance.task.execution_history:

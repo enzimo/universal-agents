@@ -36,6 +36,7 @@ from pydantic import MISSING, ValidationError
 from custom_messages.wire.authority_bindings import (
     AUTHORITY_ISSUER_ROLES,
     SCHEDULER_ISSUER_ROLE as SCHEDULE_ISSUER_ROLE,
+    is_schedule_permit_binding,
 )
 from custom_messages.wire.canonical import CanonicalJsonError, canonical_bytes, parse
 from custom_messages.wire.encoding import b64url, b64url_decode, body_digest, format_timestamp, signed_bytes
@@ -929,6 +930,16 @@ def _verify_binding(raw: Mapping[str, Any], frame: Frame, spec: KindSpec, sender
     binding = next((item for item in spec.authority_binding if item.type == bound.type), None)
     if binding is None:
         raise FrameRefused("bad_authority", f"{spec.name} takes no token bound to a {bound.type}", at="/authority/bound_to/type")
+    bound_request_id = getattr(bound, "request_id", None)
+    if spec.name != "schedules.install" and (
+        is_schedule_permit_binding(bound.id)
+        or (isinstance(bound_request_id, str) and is_schedule_permit_binding(bound_request_id))
+    ):
+        raise FrameRefused(
+            "bad_authority",
+            f"a schedule permit token is not accepted on {spec.name}",
+            at="/authority/bound_to/id" if is_schedule_permit_binding(bound.id) else "/authority/bound_to/request_id",
+        )
     if binding.senders is not None:
         presenters = set(binding.senders) & set(spec.senders_by_target.get(frame.audience.target, spec.senders))
         if not sender.roles & presenters:
