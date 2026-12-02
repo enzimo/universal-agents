@@ -385,7 +385,6 @@ class PinnedMemoryService:
             "memory_id": row.memory_id,
             "summary_text": row.current_summary_text,
             "record_digest": pinned_memory_record_digest(row),
-            "fact": public_pinned_memory_fact(row),
             "message": f"{_bank_label(normalized_bank)} summary saved: {normalized_bank} #{row.memory_id}",
         }
 

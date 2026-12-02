@@ -159,6 +159,12 @@ _SUMMARY_COLUMNS_DDL: tuple[tuple[str, str], ...] = (
     ("summary_attempt_job_id", "TEXT"),
     ("summary_declined_sha256", "TEXT"),
 )
+_SUMMARY_COLUMN_NAMES: frozenset[str] = frozenset(name for name, _ in _SUMMARY_COLUMNS_DDL)
+
+
+def _strip_summary_columns(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Omit derived summary and tracking columns from event archive snapshots."""
+    return {key: value for key, value in snapshot.items() if key not in _SUMMARY_COLUMN_NAMES}
 # Who removes expired facts, in their expiry events.
 _PRUNER_ACTOR = {"kind": "system", "id": "pinned_memory_pruner", "display_name": "Pinned Memory Pruner"}
 
@@ -1631,8 +1637,8 @@ class _RelationalPinnedMemoryRepository:
                 row.get("canonical_user_id", ""),
                 row.get("memory_id", 0),
                 row.get("fact_uuid"),
-                _json_dumps(before, default={}),
-                _json_dumps(after, default={}),
+                _json_dumps(_strip_summary_columns(before), default={}),
+                _json_dumps(_strip_summary_columns(after), default={}),
                 source.get("conversation_id"),
                 source.get("task_id"),
                 source.get("gateway_session_key"),

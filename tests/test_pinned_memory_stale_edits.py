@@ -447,8 +447,7 @@ def test_summarize_stores_version_bound_summary_without_changing_digest_undo_or_
     assert summarized["ok"] is True
     assert summarized["summary_text"] == SHORT_SUMMARY
     assert summarized["record_digest"] == digest_before
-    assert summarized["fact"]["record_digest"] == digest_before
-    assert summarized["fact"]["updated_at_utc"] == updated_before
+    assert "fact" not in summarized
 
     # Audit log names structured metadata and never prints fact or summary text.
     saved_logs = [record.getMessage() for record in caplog.records if "event=pinned_memory_summary_saved" in record.getMessage()]
@@ -477,6 +476,8 @@ def test_summarize_stores_version_bound_summary_without_changing_digest_undo_or_
     assert [fact["memory_id"] for fact in read_result["facts"]] == [1]
     assert read_result["facts"][0]["fact_text"] == LONG_FACT
     assert read_result["facts"][0]["summary_text"] == SHORT_SUMMARY
+    assert read_result["facts"][0]["record_digest"] == digest_before
+    assert read_result["facts"][0]["updated_at_utc"] == updated_before
     assert read_result["not_found"] == [
         {"memory_id": 99, "error_code": "not_found", "message": f"{bank} #99 was not found."}
     ]
@@ -611,10 +612,24 @@ def test_replace_undo_and_attempt_decline_tracking_on_summaries(storage, bank: s
         bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}
     ) == []
 
-    # Tag-only replace keeps the summary intact.
+    # Tag-only replace keeps the summary intact, and the recorded event omits derived summary columns.
     tag_replaced = _change(service, bank, "replace", created, fact_text=LONG_FACT, tags=["ops"])
     row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
     assert row.has_current_summary() and row.current_summary_text == SHORT_SUMMARY
+    replace_event = repo.get_event(tag_replaced["event_id"])
+    assert replace_event is not None
+    import json
+    for snapshot_json in (replace_event.before_json, replace_event.after_json):
+        snapshot = json.loads(snapshot_json)
+        for derived_column in (
+            "summary_text",
+            "summary_source_sha256",
+            "summary_attempt_sha256",
+            "summary_attempt_count",
+            "summary_attempt_job_id",
+            "summary_declined_sha256",
+        ):
+            assert derived_column not in snapshot
 
     # Undo of replace resets all summary columns to empty.
     _run(service, bank, "undo", event_id=tag_replaced["event_id"])

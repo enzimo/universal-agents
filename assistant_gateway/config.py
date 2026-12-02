@@ -60,7 +60,7 @@ from runtime_settings.legacy_layout import (
     present_removed_location_settings,
 )
 from runtime_settings.appearance import UISettings
-from runtime_settings.common import _merge_missing_defaults, _normalized_optional_string
+from runtime_settings.common import _normalized_optional_string
 from runtime_settings.memory import validate_agent_type_memory_config
 from runtime_settings.execution import ExecutionControlSettings
 from runtime_settings.worker_pools import move_worker_capacity_settings
