@@ -29,7 +29,7 @@ def format_user_timestamp(
     if parsed is None:
         return "Unavailable"
 
-    display_timezone = _resolve_timezone(timezone_name)
+    display_timezone = resolve_user_timezone(timezone_name)
     local_value = parsed.astimezone(display_timezone)
     timezone_label = local_value.tzname() or display_timezone.key
     hour = local_value.hour % 12 or 12
@@ -100,6 +100,3 @@ def resolve_user_timezone(timezone_name: str | None) -> ZoneInfo:
             normalized,
         )
         return ZoneInfo("UTC")
-
-
-_resolve_timezone = resolve_user_timezone

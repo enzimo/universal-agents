@@ -502,6 +502,35 @@ def test_read_memory_facts_refuses_when_agent_ref_is_missing(caplog) -> None:
     assert "reason=agent_ref_missing" in caplog.text
 
 
+def test_read_memory_facts_logs_store_fault_at_error_level_with_exc_info(storage, tmp_path: Path, caplog) -> None:
+    class _BrokenRepo:
+        def list_coremem(self, **_kwargs):
+            raise RuntimeError("database is locked")
+
+    agent = make_agent(storage, tmp_path, agent_type="WebResearchAgent", request=a_request(OWNER))
+    agent._pinned_memory_repository = _BrokenRepo()
+    agent.memory_config = {}
+    set_agent_ref(agent)
+    try:
+        with caplog.at_level(logging.WARNING, logger="custom_tools.providers.memory_read"):
+            raw = _call_raw(bank="coremem", memory_ids=[1])
+
+        assert isinstance(raw, dict) and raw["status"] == FAILED
+        payload = json.loads(result_text(raw))
+        assert payload["ok"] is False
+        assert payload["error_code"] == "pinned_memory_error"
+        assert "database is locked" in payload["message"]
+
+        error_records = [rec for rec in caplog.records if rec.levelno == logging.ERROR]
+        assert len(error_records) == 1
+        assert "event=read_memory_facts_failed" in error_records[0].message
+        assert "error_type=RuntimeError" in error_records[0].message
+        assert error_records[0].exc_info is not None and error_records[0].exc_info[0] is RuntimeError
+        assert "event=read_memory_facts_refused" not in caplog.text
+    finally:
+        access_runtime._runtime_access.cache_clear()
+
+
 def test_builtin_agent_definitions_include_read_memory_facts_without_authorization() -> None:
     from custom_agents.agent_catalog import load_agent_catalog
 
@@ -509,3 +538,7 @@ def test_builtin_agent_definitions_include_read_memory_facts_without_authorizati
     for agent_type in ("TeamArchitect", "WebResearchAgent", "MemReviewAgent"):
         names = {tool_name(tool) for tool in catalog.agent_types[agent_type].tools}
         assert "read_memory_facts" in names, agent_type
+    spec = read_memory_facts.tool_spec
+    assert "``" not in spec["description"]
+    for prop in spec["inputSchema"]["json"]["properties"].values():
+        assert "``" not in prop.get("description", "")

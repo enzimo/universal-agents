@@ -87,12 +87,12 @@ def read_memory_facts(
     """Read the full text, dates, tags, metadata, summary, and record_digest of specific pinned memory facts.
 
     Use this tool when a compact memory line in your prompt is marked
-    ``[summary]`` or when you need a fact's tags, public metadata, exact
-    timestamps, or ``record_digest``. Unknown or expired IDs are reported per
-    ID in ``not_found`` alongside any found facts.
+    `[summary]` or when you need a fact's tags, public metadata, exact
+    timestamps, or `record_digest`. Unknown or expired IDs are reported per
+    ID in `not_found` alongside any found facts.
 
     Args:
-        bank: ``coremem`` for the team's facts, or ``usermem`` for the facts of
+        bank: `coremem` for the team's facts, or `usermem` for the facts of
             the verified person this task works for.
         memory_ids: Non-empty list of positive numeric fact IDs to look up
             (up to 100 per call).
@@ -124,15 +124,7 @@ def read_memory_facts(
         resolved, denial = _private_user_scope(agent, resource_name="User memory")
         if denial is not None:
             payload = _pinned_memory_scope_denial_payload(denial)
-            logger.warning(
-                "Refused read_memory_facts request. event=read_memory_facts_refused "
-                "reason=%s bank=%s agent_id=%s team_id=%s",
-                payload["error_code"],
-                bank,
-                getattr(agent, "id", None),
-                getattr(agent, "team_id", None),
-            )
-            return failed(payload)
+            return _refuse(payload["error_code"], payload["message"], bank=bank, agent=agent)
         person = resolved or ""
     try:
         result = _pinned_memory_service_for_agent(agent).read_facts(
@@ -144,7 +136,16 @@ def read_memory_facts(
     except PinnedMemoryInputError as exc:
         return _refuse("invalid_input", str(exc), bank=bank, agent=agent)
     except Exception as exc:  # noqa: BLE001 - the model gets the reason and may try again
-        return _refuse("pinned_memory_error", str(exc), bank=bank, agent=agent)
+        logger.error(
+            "Failed read_memory_facts request. event=read_memory_facts_failed "
+            "error_type=%s bank=%s agent_id=%s team_id=%s",
+            type(exc).__name__,
+            bank,
+            getattr(agent, "id", None),
+            getattr(agent, "team_id", None),
+            exc_info=True,
+        )
+        return _memory_read_error("pinned_memory_error", str(exc))
 
 
 PROVIDER = ToolProvider("memory_read", (read_memory_facts,))
