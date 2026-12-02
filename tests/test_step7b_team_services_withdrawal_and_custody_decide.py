@@ -39,13 +39,13 @@ from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.identity import HostIdentity, HostKeys
 from custom_transport.protocol1.live import build_frame
-from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 from storage.team_custody_repository import (
+    EDGE_TERMINAL_VIEW_TTL_SECONDS,
     SCHEDULE_OCCURRENCE_REQUESTER,
     STATE_CANCELLED,
     STATE_CLAIMED,
@@ -54,7 +54,7 @@ from storage.team_custody_repository import (
     STATE_WITHDRAWN,
     TeamCustodyRepository,
 )
-from team_services.custody import CLOCK_SKEW_SECONDS, TeamCustodyService
+from team_services.custody import CLOCK_SKEW_SECONDS, TeamCustodyService, forwarded_stop_id
 from team_services.custody_operations import CustodyOperations
 from team_services.sessions import AGENT_SESSION, PLACEMENT, placement_key, session_key
 from team_services.stream_withdrawal import StreamWithdrawalService, targets_for_withdrawal
@@ -62,7 +62,7 @@ from team_services.team_view import TeamViewTaskWriter, team_view_task_key
 from team_services.work_inbox import TeamWorkInbox
 from tests.message_contract_support import NOW as FIXTURE_NOW
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
-from tests.test_step7a_custody_and_team_view import _InMemoryKVJetStream
+from tests.test_step7a_gateway_team_view import _WatchableJetStream, _WatchableStateRecords
 
 NOW = FIXTURE_NOW
 PARTITIONS = 16
@@ -225,6 +225,10 @@ def _make_full_trust_env(tmp_path: Path, clock: _FakeClock) -> dict[str, Any]:
         agent_types: list[str],
         connection_class: str = "connected",
         epoch: int = 1,
+        issued_at: Optional[datetime] = None,
+        expires_at: Optional[datetime] = None,
+        replaces: Optional[str] = None,
+        add_to_store: bool = True,
     ) -> tuple[HostIdentity, dict[str, Any]]:
         priv = Ed25519PrivateKey.generate()
         keys = HostKeys(
@@ -233,9 +237,30 @@ def _make_full_trust_env(tmp_path: Path, clock: _FakeClock) -> dict[str, Any]:
             application_key=priv,
             nats_seed=secrets.token_bytes(32),
         )
-        issued = clock.now - timedelta(hours=1)
-        expires = clock.now + timedelta(days=30)
+        issued = issued_at or (clock.now - timedelta(hours=1))
+        expires = expires_at or (clock.now + timedelta(days=30))
         key = f"host.{INSTALLATION}.{runtime}.{epoch}"
+        body: dict[str, Any] = {
+            "certificate_id": f"cert.{runtime}.{epoch}",
+            "installation": INSTALLATION,
+            "runtime": runtime,
+            "membership_epoch": epoch,
+            "revocation_epoch": 1,
+            "teams": [TEAM],
+            "roles": list(roles),
+            "agent_types": list(agent_types),
+            "session_limit": 8,
+            "connection_class": connection_class,
+            "protocol": PROTOCOL,
+            "deployment": "local",
+            "application_key": {"key_id": keys.key_id, "public_key": keys.public_key_text},
+            "nats_public_key": keys.nats_public_key,
+            "profile_sha256": DEFINITION_SHA,
+            "issued_at": format_timestamp(issued),
+            "expires_at": format_timestamp(expires),
+        }
+        if replaces is not None:
+            body["replaces"] = replaces
         doc = sign_state(
             {
                 "record": "certificate",
@@ -245,30 +270,22 @@ def _make_full_trust_env(tmp_path: Path, clock: _FakeClock) -> dict[str, Any]:
                 "sequence": epoch,
                 "issued_at": format_timestamp(issued),
                 "expires_at": format_timestamp(expires),
-                "body": {
-                    "certificate_id": f"cert.{runtime}.{epoch}",
-                    "installation": INSTALLATION,
-                    "runtime": runtime,
-                    "membership_epoch": epoch,
-                    "revocation_epoch": 1,
-                    "teams": [TEAM],
-                    "roles": list(roles),
-                    "agent_types": list(agent_types),
-                    "session_limit": 8,
-                    "connection_class": connection_class,
-                    "protocol": PROTOCOL,
-                    "deployment": "local",
-                    "application_key": {"key_id": keys.key_id, "public_key": keys.public_key_text},
-                    "nats_public_key": keys.nats_public_key,
-                    "profile_sha256": DEFINITION_SHA,
-                    "issued_at": format_timestamp(issued),
-                    "expires_at": format_timestamp(expires),
-                },
+                "body": body,
             },
             auth_priv,
         )
-        store.add(json.dumps(doc).encode("utf-8"), now=clock.now)
-        cert = store.host_certificate(INSTALLATION, runtime, epoch)
+        raw_doc = json.dumps(doc).encode("utf-8")
+        if add_to_store:
+            store.add(raw_doc, now=clock.now)
+            cert = store.host_certificate(INSTALLATION, runtime, epoch)
+        else:
+            tmp_store = TrustStore(
+                INSTALLATION,
+                [AuthorityKey(INSTALLATION, "auth-key-1", auth_pub)],
+                partition_count=PARTITIONS,
+            )
+            tmp_store.add(raw_doc, now=clock.now)
+            cert = tmp_store.host_certificate(INSTALLATION, runtime, epoch)
         assert cert is not None
         ident = HostIdentity(keys, cert)
         return ident, doc
@@ -306,10 +323,11 @@ def _make_full_trust_env(tmp_path: Path, clock: _FakeClock) -> dict[str, Any]:
     )
 
     persistent = PersistentTrustStore(store, tmp_path / "trust.json")
-    js = _InMemoryKVJetStream()
+    js = _WatchableJetStream()
 
     async def _seed_kv_certs() -> None:
         bucket = await js.key_value("UA1_CERTS")
+        await bucket.put(rev_doc["key"], json.dumps(rev_doc).encode("utf-8"))
         for _ident, doc in (
             (ts_id, ts_cert_doc),
             (gw_id, gw_cert_doc),
@@ -322,7 +340,7 @@ def _make_full_trust_env(tmp_path: Path, clock: _FakeClock) -> dict[str, Any]:
 
     asyncio.run(_seed_kv_certs())
 
-    records = StateRecords(js, lambda: ts_id, persistent)
+    records = _WatchableStateRecords(js, lambda: ts_id, persistent)
     storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "custody.db")))
     access_repo = AccessRepository(storage)
     alice_ref = "p-alice7b000000000000001"
@@ -439,7 +457,7 @@ def _make_full_trust_env(tmp_path: Path, clock: _FakeClock) -> dict[str, Any]:
         return s_doc
 
     async def write_host_record(host_identity: Any, *, issued_at: datetime) -> None:
-        h_records = StateRecords(js, lambda: host_identity, persistent)
+        h_records = _WatchableStateRecords(js, lambda: host_identity, persistent)
         cert = host_identity.certificate
         held = store.held_record(
             "certificate",
@@ -600,6 +618,9 @@ def _make_full_trust_env(tmp_path: Path, clock: _FakeClock) -> dict[str, Any]:
         )
 
     return {
+        "auth_priv": auth_priv,
+        "auth_pub": auth_pub,
+        "issue_host": _issue_host,
         "store": store,
         "persistent": persistent,
         "js": js,
@@ -941,7 +962,7 @@ def test_c01_task_stop_on_claimed_task_keeps_holder_until_cancelled_result(tmp_p
             if f["kind"] == "task.stop" and f["audience"]["target"] == "agent" and f["audience"]["id"] == "worker_1"
         ]
         assert len(forwarded) == 1
-        assert forwarded[0]["body"]["stop_id"] == "stop_c01"
+        assert forwarded[0]["body"]["stop_id"] == forwarded_stop_id("stop_c01", "worker_1")
 
         # Racing claim while stop_requested is refused with custody.moved(reason='cancelled').
         await env["work_inbox"].handle_delivery(
@@ -1646,5 +1667,733 @@ def test_custody_decide_host_revocation_bypasses_window_and_carries_live_authori
         confirmed = [f for f in frames if f["kind"] == "custody.confirmed"]
         assert len(confirmed) == 1
         assert confirmed[0]["authority"]["token_id"] == live_auth["token_id"]
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 6. C10-C13 Checkpoint 1 critique fixes
+# ---------------------------------------------------------------------------
+
+
+def test_c10_host_watch_survives_30s_ttl_restart_and_prevents_window_revival(tmp_path: Path) -> None:
+    """C10: UA1_HOSTS watcher preserves host_record windows past 30s KV TTL, restarts keep a
+    conservative lower bound, and a gap > seconds is never revived by a later heartbeat."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        await env["place_and_open_session"](
+            "worker_2", host_identity=env["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
+        )
+        # Start the background UA1_HOSTS watcher wired into CustodyOperations.family(run=...).
+        family = env["custody_ops"].family()
+        assert family.prepare is not None and family.run is not None
+        await family.prepare()
+        stop_watch = asyncio.Event()
+        watch_task = asyncio.create_task(family.run(stop_watch))
+        await asyncio.sleep(0)
+
+        try:
+            # Claim task_long at T=0 and heartbeat every 30s up to T=600s (> 330s!).
+            await env["work_inbox"].handle_delivery(
+                env["verify_to_team_work"](
+                    env["lead_id"],
+                    kind="task.request",
+                    body={
+                        "task_id": "task_long",
+                        "target": {"kind": "pool", "id": "Researcher"},
+                        "work": {
+                            "origin": "delegation",
+                            "root_task_id": "root_c10",
+                            "parent_task_id": "root_c10",
+                            "reply_to": {"target": "agent", "id": "lead_1"},
+                            "topology": "hub_and_spoke",
+                        },
+                        "instructions": "long work",
+                    },
+                    agent="lead_1",
+                    session="s-lead",
+                )
+            )
+            await env["work_inbox"].handle_delivery(
+                env["verify_to_team_work"](
+                    env["w1_id"],
+                    kind="task.claimed",
+                    body={"claim_id": "clm_long", "task_id": "task_long", "recovered": False},
+                    agent="worker_1",
+                    session="s-w1",
+                )
+            )
+            for step in range(0, 601, 30):
+                clock.now = NOW + timedelta(seconds=step)
+                await env["write_host_record"](env["w1_id"], issued_at=clock.now)
+                await asyncio.sleep(0)
+
+            # Host loses connectivity after T=600s; 30s UA1_HOSTS entry expires at T=630s.
+            hosts_bucket = await env["js"].key_value("UA1_HOSTS")
+            await hosts_bucket.delete(env["w1_id"].runtime)
+            await asyncio.sleep(0)
+            clock.now = NOW + timedelta(seconds=635)
+            assert await env["records"].read_report("host", env["w1_id"].runtime, now=clock.now) is None
+
+            # At T=635s, 295s remain on worker_1's window (ends at T=600+330=930s) -> MUST refuse!
+            reply_still_open = await env["custody_ops"].handle(
+                env["verify_svc_team_frame"](
+                    env["w2_id"],
+                    kind="custody.decide",
+                    body={
+                        "request_id": "dec_c10_open",
+                        "task_id": "task_long",
+                        "seen_custody_token": 1,
+                        "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+                    },
+                    agent="worker_2",
+                    session="s-w2",
+                )
+            )
+            assert reply_still_open["outcome"] == "custody_window_open"
+            assert reply_still_open["window_ends_at"] == format_timestamp(NOW + timedelta(seconds=930))
+
+            # (2) Cold restart of team_services at T=635s (before T=930s): conservative startup lower bound
+            # prevents collapsing an active task's custody window back to claimed_at (T=0)!
+            restarted_ops = CustodyOperations(
+                team_id=TEAM,
+                custody_service=env["custody_svc"],
+                people=env["people"],
+                records_fn=lambda: env["records"],
+                trust_fn=lambda: env["persistent"],
+                clock=lambda: clock.now,
+            )
+            await restarted_ops.prepare()
+            reply_after_restart = await restarted_ops.handle(
+                env["verify_svc_team_frame"](
+                    env["w2_id"],
+                    kind="custody.decide",
+                    body={
+                        "request_id": "dec_c10_restart",
+                        "task_id": "task_long",
+                        "seen_custody_token": 1,
+                        "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+                    },
+                    agent="worker_2",
+                    session="s-w2",
+                )
+            )
+            assert reply_after_restart["outcome"] == "custody_window_open"
+            assert reply_after_restart["window_ends_at"] == format_timestamp(NOW + timedelta(seconds=635 + 330))
+
+            # (3) Gap > seconds (T=600 -> T=950, 350s > 300s) followed by a fresh host record at T=950
+            # MUST NOT revive the already-ended host_record window (README lines 621-624)!
+            clock.now = NOW + timedelta(seconds=950)
+            await env["write_host_record"](env["w1_id"], issued_at=clock.now)
+            await asyncio.sleep(0)
+            clock.now = NOW + timedelta(seconds=955)
+            reply_no_revival = await env["custody_ops"].handle(
+                env["verify_svc_team_frame"](
+                    env["w2_id"],
+                    kind="custody.decide",
+                    body={
+                        "request_id": "dec_c10_after_gap",
+                        "task_id": "task_long",
+                        "seen_custody_token": 1,
+                        "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+                    },
+                    agent="worker_2",
+                    session="s-w2",
+                )
+            )
+            assert reply_no_revival == {"outcome": "ok", "custody_token": 2, "holder": "worker_2"}
+        finally:
+            stop_watch.set()
+            watch_task.cancel()
+            await asyncio.gather(watch_task, return_exceptions=True)
+
+    asyncio.run(_run())
+
+
+def test_c11_forwarded_task_stop_distinct_idempotency_keys_and_loopback(tmp_path: Path) -> None:
+    """C11: team_services-forwarded task.stop derives a deterministic distinct stop_id so primary
+    and work.team loopback copies never collide with the requester's Nats-Msg-Id or replay ledger."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        await env["place_and_open_session"](
+            "worker_2", host_identity=env["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
+        )
+        assert forwarded_stop_id("stop_1", "worker_1") == forwarded_stop_id("stop_1", "worker_1")
+        assert forwarded_stop_id("stop_1", "worker_1") != forwarded_stop_id("stop_1", "worker_2")
+        assert forwarded_stop_id("stop_1", "worker_1") != "stop_1"
+
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.request",
+                body={
+                    "task_id": "sub_c11",
+                    "target": {"kind": "pool", "id": "Researcher"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_c11",
+                        "parent_task_id": "root_c11",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "work",
+                },
+                agent="lead_1",
+                session="s-lead",
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w2_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_c11", "task_id": "sub_c11", "recovered": False},
+                agent="worker_2",
+                session="s-w2",
+            )
+        )
+
+        # Lead sends primary task.stop to former holder worker_1 + work.team copy with stop_id='stop_c11'.
+        lead_primary_frame = sign_frame(
+            build_frame(
+                "task.stop",
+                {"task_id": "sub_c11", "stop_id": "stop_c11", "reason": "cancel", "cascade_to_subtasks": True},
+                {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+                issuer={**env["lead_id"].issuer(TEAM), "agent": "lead_1", "session": "s-lead"},
+                issued=clock.now,
+                subject=f"ua.v1.{TEAM}.{env['lead_id'].runtime}.work.control.worker_1.{agent_partition(TEAM, 'worker_1', PARTITIONS)}",
+            ),
+            env["lead_id"].keys.application_key,
+        )
+        lead_copy_delivery = env["verify_to_team_work"](
+            env["lead_id"],
+            kind="task.stop",
+            body={"task_id": "sub_c11", "stop_id": "stop_c11", "reason": "cancel", "cascade_to_subtasks": True},
+            agent="lead_1",
+            session="s-lead",
+        )
+        env["js"].published.clear()
+        await env["work_inbox"].handle_delivery(lead_copy_delivery)
+
+        published = [(subj, json.loads(data.decode("utf-8")), hdrs) for subj, data, hdrs in env["js"].published]
+        fwd_primaries = [
+            (subj, frame, hdrs)
+            for subj, frame, hdrs in published
+            if frame["kind"] == "task.stop" and frame["audience"]["target"] == "agent"
+        ]
+        fwd_copies = [
+            (subj, frame, hdrs)
+            for subj, frame, hdrs in published
+            if frame["kind"] == "task.stop" and frame["audience"]["target"] == "team_services"
+        ]
+        assert len(fwd_primaries) == 1 and len(fwd_copies) == 1
+        _p_subj, fwd_primary, fwd_primary_hdrs = fwd_primaries[0]
+        _c_subj, fwd_copy, fwd_copy_hdrs = fwd_copies[0]
+
+        # Primary idempotency_key (Nats-Msg-Id) is distinct from lead_host's primary!
+        assert fwd_primary["body"]["stop_id"] == forwarded_stop_id("stop_c11", "worker_2")
+        assert fwd_primary["idempotency_key"] != lead_primary_frame["idempotency_key"]
+        assert fwd_primary_hdrs.get("Nats-Msg-Id") == fwd_primary["idempotency_key"]
+
+        # work.team loopback copy idempotency_key is distinct from lead_host's work.team copy!
+        assert fwd_copy["idempotency_key"] != lead_copy_delivery.verified.raw["idempotency_key"]
+        assert fwd_copy_hdrs.get("Nats-Msg-Id") == fwd_copy["idempotency_key"]
+
+        # Delivering team_services's loopback work.team copy into work_inbox succeeds as ReplayStatus.NEW
+        # (no ReplayStatus.CONFLICT dead-lettering!).
+        loopback_raw = json.dumps(fwd_copy, separators=(",", ":")).encode("utf-8")
+        loopback_subj = f"ua.v1.{TEAM}.{env['ts_id'].runtime}.work.team"
+        receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, env["ts_id"].runtime)
+        loopback_verified = verify_frame(
+            loopback_raw,
+            arrived_on=loopback_subj,
+            receiver=receiver,
+            trust=env["store"],
+            now=clock.now,
+            replay=lambda _k: None,
+            stored_at=clock.now,
+        )
+        loopback_delivery = DurableDelivery(
+            verified=loopback_verified,
+            admission=ReplayAdmission.from_verified(f"team~{TEAM}", loopback_verified, now=clock.now),
+            message=SimpleNamespace(is_acked=False),
+            stored_at=clock.now,
+            arrived_on=loopback_subj,
+        )
+        status = await env["work_inbox"].handle_delivery(loopback_delivery)
+        assert status is ReplayStatus.NEW
+
+    asyncio.run(_run())
+
+
+def test_c12_handback_after_stop_and_claim_retry_on_stop_requested(tmp_path: Path) -> None:
+    """C12: Handback after stop transitions to STATE_WITHDRAWN + withdraws stream + refuses late
+    claims; holder claim retry on stop_requested atomically transitions to STATE_CANCELLED."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        await env["place_and_open_session"](
+            "worker_2", host_identity=env["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
+        )
+
+        # --- Path 1: Handback after stop -> STATE_WITHDRAWN, stream withdrawal, no later confirmation ---
+        pool_stream = f"UA1_POOL_WORK_{TEAM}"
+        env["fake_nc"].add_message(
+            pool_stream,
+            seq=20,
+            subject=f"ua.v1.{TEAM}.lead-host-1.work.pool.Researcher",
+            frame={"kind": "task.request", "body": {"task_id": "sub_c12_hb"}},
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.request",
+                body={
+                    "task_id": "sub_c12_hb",
+                    "target": {"kind": "pool", "id": "Researcher"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_c12",
+                        "parent_task_id": "root_c12",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "work",
+                },
+                agent="lead_1",
+                session="s-lead",
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w1_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_c12_1", "task_id": "sub_c12_hb", "recovered": False},
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.stop",
+                body={"task_id": "sub_c12_hb", "stop_id": "stop_c12_hb", "reason": "stop", "cascade_to_subtasks": True},
+                agent="lead_1",
+                session="s-lead",
+            )
+        )
+        # worker_1 hands the task back (e.g. lease loss) before receiving task.stop.
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w1_id"],
+                kind="task.handback",
+                body={
+                    "handback_id": "hb_c12_after_stop",
+                    "task_id": "sub_c12_hb",
+                    "disposition": "interrupted",
+                    "custody_token": 1,
+                    "launch_id": "launch-w1",
+                    "reason": "lease_lost",
+                    "actions": [],
+                },
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+        row_hb = env["custody_repo"].get(TEAM, "sub_c12_hb")
+        assert row_hb is not None
+        assert row_hb.state == STATE_WITHDRAWN
+        assert row_hb.holder_agent_id is None
+        assert row_hb.authority_token_json is None
+        assert env["fake_nc"].streams[pool_stream] == []
+        assert await env["records"].read_report("team_view", team_view_task_key(TEAM, "sub_c12_hb"), now=clock.now) is None
+
+        # A redelivered claim by worker_2 MUST get custody.moved(reason='withdrawn'), never custody.confirmed!
+        env["js"].published.clear()
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w2_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_c12_late", "task_id": "sub_c12_hb", "recovered": False},
+                agent="worker_2",
+                session="s-w2",
+            )
+        )
+        frames = [json.loads(data.decode("utf-8")) for _, data, _ in env["js"].published]
+        assert not any(f["kind"] == "custody.confirmed" for f in frames)
+        moved = [f for f in frames if f["kind"] == "custody.moved" and f["audience"]["id"] == "worker_2"]
+        assert len(moved) == 1 and moved[0]["body"]["reason"] == "withdrawn"
+
+        # --- Path 2: Current holder retries task.claimed while stop_requested (edge-bound) ---
+        auth_edge = root_task_token(
+            env["gw_id"],
+            team=TEAM,
+            root_task_id="root_c12_edge",
+            request_id="req_c12_edge",
+            person_ref=env["alice_ref"],
+            issued=clock.now,
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["gw_id"],
+                kind="task.request",
+                body={
+                    "task_id": "root_c12_edge",
+                    "target": {"kind": "agent", "id": "lead_1"},
+                    "work": {
+                        "origin": "person_request",
+                        "root_task_id": "root_c12_edge",
+                        "reply_to": {"target": "edge", "id": "gateway-1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "edge task",
+                },
+                authority=auth_edge,
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_edge_1", "task_id": "root_c12_edge", "recovered": False},
+                agent="lead_1",
+                session="s-lead",
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.stop",
+                body={"task_id": "root_c12_edge", "stop_id": "stop_edge", "reason": "stop", "cascade_to_subtasks": True},
+                agent="lead_1",
+                session="s-lead",
+            )
+        )
+        # Holder retries task.claimed -> atomically transitions to STATE_CANCELLED with EDGE_TERMINAL_VIEW_TTL_SECONDS!
+        env["js"].published.clear()
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_edge_retry", "task_id": "root_c12_edge", "recovered": False},
+                agent="lead_1",
+                session="s-lead",
+            )
+        )
+        row_edge = env["custody_repo"].get(TEAM, "root_c12_edge")
+        assert row_edge is not None
+        assert row_edge.state == STATE_CANCELLED
+        assert row_edge.holder_agent_id is None
+        assert row_edge.prior_holder_agent_id == "lead_1"
+        assert row_edge.authority_token_json is None
+        assert row_edge.team_view_delete_after is not None
+        assert row_edge.team_view_delete_after == clock.now + timedelta(seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS)
+        frames = [json.loads(data.decode("utf-8")) for _, data, _ in env["js"].published]
+        moved_holder = [f for f in frames if f["kind"] == "custody.moved" and f["audience"]["id"] == "lead_1"]
+        assert len(moved_holder) == 1 and moved_holder[0]["body"]["reason"] == "cancelled"
+
+        # If lead_1 still sends a racing cancelled task.result with matching custody_token, it is accepted idempotently!
+        status_res = await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.result",
+                body={
+                    "task_id": "root_c12_edge",
+                    "sequence": 1,
+                    "outcome": {"state": "cancelled", "custody_token": 1, "reason": "stopped"},
+                },
+                agent="lead_1",
+                session="s-lead",
+            )
+        )
+        assert status_res is ReplayStatus.NEW
+
+        # --- Path 3: Defensive guard: STATE_HANDED_BACK row with stop_requested_at set can never be confirmed ---
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.request",
+                body={
+                    "task_id": "sub_c12_def",
+                    "target": {"kind": "pool", "id": "Researcher"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_c12",
+                        "parent_task_id": "root_c12",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "work",
+                },
+                agent="lead_1",
+                session="s-lead",
+            )
+        )
+        with env["custody_repo"]._connect() as conn:
+            conn.execute(
+                "UPDATE team_services_task_custody SET state = ?, stop_requested_at = ? "
+                "WHERE team_id = ? AND task_id = ?",
+                (STATE_HANDED_BACK, format_timestamp(clock.now), TEAM, "sub_c12_def"),
+            )
+            conn.commit()
+        env["js"].published.clear()
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w2_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_c12_def", "task_id": "sub_c12_def", "recovered": False},
+                agent="worker_2",
+                session="s-w2",
+            )
+        )
+        row_def = env["custody_repo"].get(TEAM, "sub_c12_def")
+        assert row_def is not None and row_def.state == STATE_WITHDRAWN
+        frames = [json.loads(data.decode("utf-8")) for _, data, _ in env["js"].published]
+        assert not any(f["kind"] == "custody.confirmed" for f in frames)
+        moved_def = [f for f in frames if f["kind"] == "custody.moved" and f["audience"]["id"] == "worker_2"]
+        assert len(moved_def) == 1 and moved_def[0]["body"]["reason"] == "withdrawn"
+
+    asyncio.run(_run())
+
+
+def test_c13_fresh_revocations_renewed_target_cert_and_public_session_lookup(tmp_path: Path) -> None:
+    """C13: CustodyOperations refreshes revocations.<installation> and missing holder certs from
+    UA1_CERTS, resolves renewed target host certs at epoch >= host_epoch, and uses public TrustStore API."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        await env["place_and_open_session"](
+            "worker_2", host_identity=env["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
+        )
+
+        # Public TrustStore.agent_sessions_of_agent helper check.
+        w2_sessions = env["store"].agent_sessions_of_agent(INSTALLATION, TEAM, "worker_2")
+        assert [s.session for s in w2_sessions] == ["s-w2"]
+
+        await env["write_host_record"](env["w1_id"], issued_at=clock.now)
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.request",
+                body={
+                    "task_id": "sub_c13",
+                    "target": {"kind": "pool", "id": "Researcher"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_c13",
+                        "parent_task_id": "root_c13",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "work",
+                },
+                agent="lead_1",
+                session="s-lead",
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w1_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_c13", "task_id": "sub_c13", "recovered": False},
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+
+        # (1) Write a fresh revocations.<installation> listing worker-host-1 ONLY to UA1_CERTS (NOT in memory!),
+        # and build a cold TrustStore missing worker-host-1's cert (simulating a fresh team_services restart).
+        certs_bucket = await env["js"].key_value("UA1_CERTS")
+        rev_fresh = sign_state(
+            {
+                "record": "revocations",
+                "protocol": PROTOCOL,
+                "key": f"revocations.{INSTALLATION}",
+                "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "auth-key-1"},
+                "sequence": int(clock.now.timestamp() * 1000) + 200,
+                "issued_at": format_timestamp(clock.now),
+                "expires_at": format_timestamp(clock.now + timedelta(hours=23)),
+                "body": {
+                    "installation": INSTALLATION,
+                    "revocation_epoch": 2,
+                    "expires_at": format_timestamp(clock.now + timedelta(hours=23)),
+                    "entries": [
+                        {
+                            "certificate_id": env["w1_id"].certificate.certificate_id,
+                            "runtime": env["w1_id"].runtime,
+                            "key_id": env["w1_id"].keys.key_id,
+                            "membership_epoch": env["w1_id"].certificate.membership_epoch,
+                            "revoked_at": format_timestamp(clock.now),
+                            "key_expires_at": format_timestamp(env["w1_id"].certificate.expires_at),
+                            "reason": "decommissioned",
+                        }
+                    ],
+                },
+            },
+            env["auth_priv"],
+        )
+        await certs_bucket.put(f"revocations.{INSTALLATION}", json.dumps(rev_fresh).encode("utf-8"))
+
+        # (2) Renew worker-host-2 from epoch 1 to epoch 2 (replacing epoch 1) and advance past epoch-1 overlap
+        # while keeping epoch-2 ONLY in UA1_CERTS (not yet loaded in cold_trust)!
+        w2_e2_id, w2_e2_doc = env["issue_host"](
+            env["w2_id"].runtime,
+            roles=["worker_host"],
+            agent_types=["Researcher"],
+            epoch=2,
+            issued_at=clock.now,
+            expires_at=clock.now + timedelta(days=30),
+            replaces=env["w2_id"].certificate.certificate_id,
+            add_to_store=False,
+        )
+        await certs_bucket.put(w2_e2_doc["key"], json.dumps(w2_e2_doc).encode("utf-8"))
+
+        # Construct a cold TrustStore holding only team_services + worker-host-2 epoch 1 + old revocations
+        # (neither worker-host-1 cert nor fresh revocations nor worker-host-2 epoch 2!).
+        cold_store = TrustStore(
+            INSTALLATION,
+            [AuthorityKey(INSTALLATION, "auth-key-1", env["auth_pub"])],
+            partition_count=PARTITIONS,
+        )
+        for key_name in (
+            f"host.{INSTALLATION}.{env['ts_id'].runtime}.1",
+            f"host.{INSTALLATION}.{env['w2_id'].runtime}.1",
+        ):
+            entry = await certs_bucket.get(key_name)
+            cold_store.add(entry.value, now=clock.now)
+        # Also simulate epoch-1 cert already expired in cold_store by loading a short-lived epoch-1 cert?
+        # Even better: advance clock 31 days? No, session ends in 7 days; instead load epoch-2 replacement
+        # into cold_store OR advance clock 31 minutes past OVERLAP (30 min) after adding epoch-2 in UA1_CERTS!
+        # Wait: let's test BOTH:
+        # (a) cold_store has epoch-1 (valid), fresh revocations only in UA1_CERTS, worker-host-1 cert only in UA1_CERTS ->
+        #     first advance clock by 40 minutes after adding epoch-2 replacement to env['store'] so epoch-1 is
+        #     retained in env['store'] with replaced_at set and cert.valid_at(now) == False!
+        env["store"].add(json.dumps(w2_e2_doc).encode("utf-8"), now=clock.now)
+        # Advance 40 minutes (> 30m OVERLAP + 30s SKEW): worker-host-2 epoch 1 is retained in store, NOT revoked,
+        # and valid_at(now) is False; epoch 2 is valid!
+        clock.advance(40 * 60.0)
+        w2_e1_in_store = env["store"].host_certificate(INSTALLATION, env["w2_id"].runtime, 1)
+        assert w2_e1_in_store is not None and not w2_e1_in_store.valid_at(clock.now)
+
+        # Verify worker-host-1 is NOT yet marked revoked in env['store'] before custody.decide runs!
+        assert not env["store"].revoked(env["w1_id"].certificate)
+
+        # Call custody.decide signed with worker-host-2's renewed epoch-2 identity -> MUST:
+        # 1. Refresh revocations.<installation> from UA1_CERTS and recognize worker-host-1 is retired!
+        # 2. Fall back from expired/replaced worker-host-2 epoch-1 cert (from placement) to valid epoch-2 cert!
+        reply_ok = await env["custody_ops"].handle(
+            env["verify_svc_team_frame"](
+                w2_e2_id,
+                kind="custody.decide",
+                body={
+                    "request_id": "dec_c13_renewed_and_revoked",
+                    "task_id": "sub_c13",
+                    "seen_custody_token": 1,
+                    "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+                },
+                agent="worker_2",
+                session="s-w2",
+            )
+        )
+        assert reply_ok == {"outcome": "ok", "custody_token": 2, "holder": "worker_2"}
+
+        # (3) Also verify cold_store missing holder cert fetches host.<inst>.<runtime>.* from UA1_CERTS!
+        cold_persistent = PersistentTrustStore(cold_store, tmp_path / "cold-trust.json")
+        cold_records = _WatchableStateRecords(env["js"], lambda: env["ts_id"], cold_persistent)
+        cold_ops = CustodyOperations(
+            team_id=TEAM,
+            custody_service=env["custody_svc"],
+            people=env["people"],
+            records_fn=lambda: cold_records,
+            trust_fn=lambda: cold_persistent,
+            clock=lambda: clock.now,
+        )
+        row_for_w1 = env["custody_repo"].get(TEAM, "sub_c13")
+        assert row_for_w1 is not None
+        fake_w1_row = SimpleNamespace(holder_runtime_id=env["w1_id"].runtime)
+        assert await cold_ops._holder_host_retired(
+            fake_w1_row,  # type: ignore[arg-type]
+            installation=INSTALLATION,
+            records=cold_records,
+            trust=cold_persistent,
+            now=clock.now,
+        )
+        # (4) Cold store resolving target host certificate with placement host_epoch=1 when epoch-1 is
+        # expired in memory and epoch-2 exists ONLY in UA1_CERTS fetches epoch-2 from UA1_CERTS;
+        # revoked epoch-1 returns None.
+        w_short_e1, w_short_e1_doc = env["issue_host"](
+            "worker-host-short",
+            roles=["worker_host"],
+            agent_types=["Researcher"],
+            epoch=1,
+            issued_at=NOW - timedelta(hours=1),
+            expires_at=NOW + timedelta(minutes=10),
+            add_to_store=False,
+        )
+        _w_short_e2, w_short_e2_doc = env["issue_host"](
+            "worker-host-short",
+            roles=["worker_host"],
+            agent_types=["Researcher"],
+            epoch=2,
+            issued_at=NOW,
+            expires_at=NOW + timedelta(days=30),
+            replaces=w_short_e1.certificate.certificate_id,
+            add_to_store=False,
+        )
+        await certs_bucket.put(w_short_e1_doc["key"], json.dumps(w_short_e1_doc).encode("utf-8"))
+        await certs_bucket.put(w_short_e2_doc["key"], json.dumps(w_short_e2_doc).encode("utf-8"))
+        cold_store.add(json.dumps(w_short_e1_doc).encode("utf-8"), now=NOW)
+        assert cold_store.host_certificate(INSTALLATION, "worker-host-short", 2) is None
+        resolved_short = await cold_ops._resolve_host_certificate(
+            installation=INSTALLATION,
+            runtime="worker-host-short",
+            host_epoch=1,
+            records=cold_records,
+            trust=cold_persistent,
+            now=clock.now,
+        )
+        assert resolved_short is not None and resolved_short.membership_epoch == 2
+        resolved_revoked_w1 = await cold_ops._resolve_host_certificate(
+            installation=INSTALLATION,
+            runtime=env["w1_id"].runtime,
+            host_epoch=1,
+            records=cold_records,
+            trust=cold_persistent,
+            now=clock.now,
+        )
+        assert resolved_revoked_w1 is None
 
     asyncio.run(_run())

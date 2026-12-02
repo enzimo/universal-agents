@@ -22,6 +22,7 @@ Processes durable frames on ``UA1_TEAM_WORK_<team>``:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional
@@ -41,6 +42,7 @@ from storage.protocol1_replay_ledger import ReplayStatus
 from storage.team_custody_repository import (
     CustodyRequestRefused,
     NewTaskCustodyRequest,
+    STATE_WITHDRAWN,
     ScheduleOccurrenceHandbackSeed,
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
@@ -65,6 +67,22 @@ def custody_window_for_host(connection_class: str, now: datetime) -> dict[str, A
         ends_at = now.astimezone(timezone.utc) + timedelta(days=INTERMITTENT_CUSTODY_WINDOW_DAYS)
         return {"renewed_by": "reconnection", "ends_at": format_timestamp(ends_at)}
     return {"renewed_by": "host_record", "seconds": CONNECTED_CUSTODY_WINDOW_SECONDS}
+
+
+def forwarded_stop_id(stop_id: str, holder_agent_id: str) -> str:
+    """Derive a deterministic, ``record_id``-valid ``stop_id`` for ``team_services``-forwarded ``task.stop`` (C11).
+
+    Distinct from the requester's ``stop_id`` so:
+    - JetStream's stream-wide ``Nats-Msg-Id`` dedup window on ``UA1_PART_<team>~<p>`` never drops a
+      forwarded stop aimed at a different holder on the same partition;
+    - a holder receiving both the requester's primary and ``team_services``'s forwarded stop never
+      hits ``ReplayStatus.CONFLICT`` (different issuer/frame_digest under the same idempotency key);
+    - ``team_services``'s own ``work.team`` loopback copy carries a distinct idempotency key from the
+      requester's ``work.team`` copy, avoiding ``ReplayStatus.CONFLICT`` outside the 2-minute dedup window.
+    """
+
+    digest = hashlib.sha256(f"{stop_id}\0{holder_agent_id}".encode("utf-8")).hexdigest()[:32]
+    return f"fwd:{digest}"
 
 
 def live_authority_token(
@@ -586,15 +604,41 @@ class TeamCustodyService:
         elif outcome.decision == "withdrawn" and outcome.record is not None:
             await self._sync_view_best_effort(outcome.record, now)
             await self._publish_entry_best_effort(outcome.outbox_entry)
+            if (
+                outcome.record.is_terminal
+                and self._blobs is not None
+                and task_id
+                and outcome.record.task_id == outcome.record.root_task_id
+            ):
+                await self._blobs.mark_request_ended_for_task(
+                    task_id,
+                    ended_at=delivery.stored_at,
+                    sender_is_lead=False,
+                    sender_is_team_services=True,
+                )
             self._logger.info(
-                "Withdrew expired task copy on late claim. event=team_custody_claim_withdrawn "
+                "Withdrew expired or stopped task copy on late claim. event=team_custody_claim_withdrawn "
                 "team=%s task_id=%s claimant=%s",
                 self._team_id,
                 task_id,
                 claimant_agent_id,
             )
         elif outcome.decision == "claimed_elsewhere" and outcome.record is not None:
+            if outcome.record.team_view_dirty:
+                await self._sync_view_best_effort(outcome.record, now)
             await self._publish_entry_best_effort(outcome.outbox_entry)
+            if (
+                outcome.record.is_terminal
+                and self._blobs is not None
+                and task_id
+                and outcome.record.task_id == outcome.record.root_task_id
+            ):
+                await self._blobs.mark_request_ended_for_task(
+                    task_id,
+                    ended_at=delivery.stored_at,
+                    sender_is_lead=False,
+                    sender_is_team_services=True,
+                )
             self._logger.info(
                 "Rejected racing claim for already-held task. event=team_custody_claimed_elsewhere "
                 "team=%s task_id=%s claimant=%s holder=%s custody_token=%d",
@@ -832,6 +876,8 @@ class TeamCustodyService:
 
         if result.applied and result.record is not None:
             await self._sync_view_best_effort(result.record, now)
+            if result.record.state == STATE_WITHDRAWN and self._stream_withdrawal is not None:
+                await self._stream_withdrawal.withdraw_task(task_id, record=result.record)
         await self._publish_entry_best_effort(result.outbox_entry)
         if result.applied and result.record is not None:
             self._logger.info(
@@ -881,9 +927,10 @@ class TeamCustodyService:
             if outbox is None or not installation:
                 raise DeferDelivery(delay_seconds=0.25, reason="team_services_outbox_not_ready")
             assert rec.holder_agent_id is not None
+            fwd_id = forwarded_stop_id(stop_id, rec.holder_agent_id)
             stop_body: dict[str, Any] = {
                 "task_id": rec.task_id,
-                "stop_id": stop_id,
+                "stop_id": fwd_id,
                 "cascade_to_subtasks": cascade,
             }
             if reason is not None:
@@ -898,7 +945,12 @@ class TeamCustodyService:
                     "target": "agent",
                     "id": rec.holder_agent_id,
                 },
-                correlation={"task_id": rec.task_id, "stop_id": stop_id, "holder": rec.holder_agent_id},
+                correlation={
+                    "task_id": rec.task_id,
+                    "stop_id": fwd_id,
+                    "origin_stop_id": stop_id,
+                    "holder": rec.holder_agent_id,
+                },
             )
 
         result = await asyncio.to_thread(
@@ -1127,5 +1179,6 @@ __all__ = [
     "INTERMITTENT_CUSTODY_WINDOW_DAYS",
     "TeamCustodyService",
     "custody_window_for_host",
+    "forwarded_stop_id",
     "live_authority_token",
 ]

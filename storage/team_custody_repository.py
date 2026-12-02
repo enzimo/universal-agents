@@ -1550,6 +1550,115 @@ class TeamCustodyRepository:
                 conn.commit()
                 return CustodyClaimOutcome("claimed_elsewhere", updated, outbox_entry, status, row.state)
 
+            if row.stop_requested:
+                # C12: Never confirm custody for any task with stop_requested set (even if in
+                # STATE_QUEUED or STATE_HANDED_BACK). Unclaimed stopped tasks transition to
+                # STATE_WITHDRAWN with custody.moved(reason='withdrawn'); when the active holder
+                # itself retries task.claimed while stop_requested, atomically transition to
+                # STATE_CANCELLED alongside custody.moved(reason='cancelled') so the row never
+                # stalls in STATE_CLAIMED if custody.moved is processed before task.stop (and a
+                # racing cancelled task.result still matches prior_holder_agent_id + custody_token).
+                new_seq = row.custody_sequence + 1
+                if row.state in (STATE_QUEUED, STATE_HANDED_BACK):
+                    conn.execute(
+                        f"""UPDATE {TEAM_CUSTODY_TABLE}
+                            SET state = {p},
+                                progress_state = 'cancelled',
+                                holder_agent_id = NULL,
+                                holder_runtime_id = NULL,
+                                holder_agent_type = NULL,
+                                holder_session_id = NULL,
+                                custody_window_json = NULL,
+                                authority_token_json = NULL,
+                                custody_sequence = {p},
+                                team_view_sequence = team_view_sequence + 1,
+                                team_view_dirty = 1,
+                                team_view_delete_after = {p},
+                                ended_at = {p},
+                                updated_at = {p}
+                            WHERE team_id = {p} AND task_id = {p}""",
+                        (STATE_WITHDRAWN, new_seq, now_text, now_text, now_text, team_id, task_id),
+                    )
+                    updated = self._select_one(conn, team_id, task_id)
+                    assert updated is not None
+                    outbox_entry = (
+                        insert_outbox_entry_in_tx(conn, self.dialect, build_moved_outbox(updated, "withdrawn"))
+                        if build_moved_outbox is not None
+                        else None
+                    )
+                    conn.commit()
+                    return CustodyClaimOutcome("withdrawn", updated, outbox_entry, status, "stop_requested")
+
+                if row.holder_agent_id == claimant_agent_id:
+                    delete_after = (
+                        now_utc + timedelta(seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS)
+                        if row.requester_target == "edge"
+                        else now_utc
+                    )
+                    conn.execute(
+                        f"""UPDATE {TEAM_CUSTODY_TABLE}
+                            SET state = {p},
+                                progress_state = 'cancelled',
+                                prior_holder_agent_id = {p},
+                                holder_agent_id = NULL,
+                                holder_runtime_id = NULL,
+                                holder_agent_type = NULL,
+                                holder_session_id = NULL,
+                                custody_window_json = NULL,
+                                authority_token_json = NULL,
+                                custody_sequence = {p},
+                                team_view_sequence = team_view_sequence + 1,
+                                team_view_dirty = 1,
+                                team_view_delete_after = {p},
+                                ended_at = {p},
+                                updated_at = {p}
+                            WHERE team_id = {p} AND task_id = {p}""",
+                        (
+                            STATE_CANCELLED,
+                            row.holder_agent_id,
+                            new_seq,
+                            _iso_utc(delete_after),
+                            now_text,
+                            now_text,
+                            team_id,
+                            task_id,
+                        ),
+                    )
+                    updated = self._select_one(conn, team_id, task_id)
+                    assert updated is not None
+                    outbox_entry = (
+                        insert_outbox_entry_in_tx(conn, self.dialect, build_moved_outbox(updated, "cancelled"))
+                        if build_moved_outbox is not None
+                        else None
+                    )
+                    conn.commit()
+                    return CustodyClaimOutcome(
+                        "claimed_elsewhere",
+                        updated,
+                        outbox_entry,
+                        status,
+                        "holder_claim_retry_cancelled",
+                    )
+
+                # Different racing claimant while active holder is stopping: keep STATE_CLAIMED
+                # for the active holder's cancelled task.result and reject the racing claimant.
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET custody_sequence = {p},
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (new_seq, now_text, team_id, task_id),
+                )
+                updated = self._select_one(conn, team_id, task_id)
+                assert updated is not None
+                outbox_entry = (
+                    insert_outbox_entry_in_tx(conn, self.dialect, build_moved_outbox(updated, "cancelled"))
+                    if build_moved_outbox is not None
+                    else None
+                )
+                conn.commit()
+                return CustodyClaimOutcome("claimed_elsewhere", updated, outbox_entry, status, "stop_requested")
+
             if row.state == STATE_HANDED_BACK and row.prior_holder_agent_id == claimant_agent_id:
                 # F12 (CON-5): Reject a delayed task.claimed from the exact worker that already
                 # handed this dispatch back (before any new task.request copy re-queues it to
@@ -1626,26 +1735,6 @@ class TeamCustodyRepository:
                 return CustodyClaimOutcome("confirmed", updated, outbox_entry, status)
 
             # row.state == STATE_CLAIMED
-            if row.stop_requested:
-                # C01: Refuse new or retried claims once task.stop has been requested on this task.
-                new_seq = row.custody_sequence + 1
-                conn.execute(
-                    f"""UPDATE {TEAM_CUSTODY_TABLE}
-                        SET custody_sequence = {p},
-                            updated_at = {p}
-                        WHERE team_id = {p} AND task_id = {p}""",
-                    (new_seq, now_text, team_id, task_id),
-                )
-                updated = self._select_one(conn, team_id, task_id)
-                assert updated is not None
-                outbox_entry = (
-                    insert_outbox_entry_in_tx(conn, self.dialect, build_moved_outbox(updated, "cancelled"))
-                    if build_moved_outbox is not None
-                    else None
-                )
-                conn.commit()
-                return CustodyClaimOutcome("claimed_elsewhere", updated, outbox_entry, status, "stop_requested")
-
             if row.holder_agent_id == claimant_agent_id:
                 new_seq = row.custody_sequence + 1
                 view_changed = (
@@ -2104,6 +2193,46 @@ class TeamCustodyRepository:
             # consumes an epoch matching the worker's post-timeout min_custody_token floor (max(2, token+1)),
             # ensuring attempt 2 on the same worker receives custody_token = 2 instead of stale token 1.
             next_custody_token = row.custody_token + 1 if early_queued_handback else row.custody_token
+
+            if row.stop_requested:
+                # C12: Once task.stop has been recorded on a claimed task, a handback from the
+                # active holder (lease loss or contract drain before receiving task.stop) transitions
+                # directly to STATE_WITHDRAWN so no replacement worker can claim a stopped task and
+                # UA1_TEAM_VIEW_<team> is deleted immediately.
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET state = {p},
+                            progress_state = 'cancelled',
+                            prior_holder_agent_id = {p},
+                            last_handback_id = {p},
+                            custody_token = {p},
+                            holder_agent_id = NULL,
+                            holder_runtime_id = NULL,
+                            holder_agent_type = NULL,
+                            holder_session_id = NULL,
+                            custody_window_json = NULL,
+                            authority_token_json = NULL,
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            team_view_delete_after = {p},
+                            ended_at = {p},
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (
+                        STATE_WITHDRAWN,
+                        prior_holder,
+                        normalized_handback_id,
+                        next_custody_token,
+                        now_text,
+                        now_text,
+                        now_text,
+                        team_id,
+                        task_id,
+                    ),
+                )
+                updated = self._select_one(conn, team_id, task_id)
+                conn.commit()
+                return CustodyTransitionResult(True, updated, None, status)
 
             # F13: Only terminally fail an edge-bound task on not_started handback when
             # reason=='custody_confirmation_timeout' and target_kind=='agent' (no agent requester or

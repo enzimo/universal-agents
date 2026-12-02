@@ -36,7 +36,7 @@ from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import AgentSession, HostCertificate, VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
-from custom_transport.protocol1.state_records import StateRecords
+from custom_transport.protocol1.state_records import StateRecords, require_record_key
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.operation_outcomes import CommandOutcome, OutcomeAlreadyStored, OutcomeKeyTaken
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
@@ -60,6 +60,27 @@ _LOGGER = logging.getLogger(__name__)
 
 CUSTODY_DECIDE_KIND = "custody.decide"
 _MESSAGE_MAX = 500
+# Contract minimum host_record custody window (README "Custody windows": 60..3600s); consecutive
+# host heartbeats within this bound cannot contain a window-ending gap, so they merge into one span.
+_HOST_SPAN_MERGE_SECONDS = 60
+_MAX_HOST_SPANS_PER_RUNTIME = 256
+_WATCH_RETRY_SECONDS = 1.0
+
+
+async def _stopped_within(stop: asyncio.Event, seconds: float) -> bool:
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
+        return True
+    except asyncio.TimeoutError:
+        return stop.is_set()
+
+
+def _epoch_from_certificate_key(key: str) -> Optional[int]:
+    suffix = key.rsplit(".", 1)[-1]
+    try:
+        return int(suffix)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -155,14 +176,149 @@ class CustodyOperations:
         self._trust_fn = trust_fn
         self._clock = clock
         self._logger = logger
-        self._last_host_issued_at: dict[str, datetime] = {}
+        # Conservative startup lower bound (refreshed in prepare() on lock acquisition) so a
+        # team_services restart never collapses an active host_record custody window while
+        # in-memory heartbeat history is cold (C10).
+        self._started_at: datetime = _utc(clock())
+        # runtime_id -> chronological list of contiguous verified host_record issued_at spans
+        # (span_start, span_end) where consecutive heartbeats within _HOST_SPAN_MERGE_SECONDS
+        # extend the active span, preserving gaps > seconds so an ended window is never revived (C10).
+        self._host_spans: dict[str, list[tuple[datetime, datetime]]] = {}
 
     def family(self) -> OperationFamily:
         return OperationFamily(
             handlers={CUSTODY_DECIDE_KIND: self.handle},
             side_by_side=frozenset({CUSTODY_DECIDE_KIND}),
+            prepare=self.prepare,
+            run=self.run,
             upkeep=self.purge_outcomes,
         )
+
+    def observe_host_issued_at(self, runtime: str, issued_at: datetime) -> None:
+        """Record one verified ``UA1_HOSTS`` ``issued_at`` timestamp into the runtime's span history."""
+
+        if not runtime:
+            return
+        issued = _utc(issued_at)
+        spans = self._host_spans.setdefault(runtime, [])
+        if not spans:
+            spans.append((issued, issued))
+            return
+        last_start, last_end = spans[-1]
+        if issued <= last_end:
+            return
+        if issued - last_end <= timedelta(seconds=_HOST_SPAN_MERGE_SECONDS):
+            spans[-1] = (last_start, issued)
+        else:
+            spans.append((issued, issued))
+            if len(spans) > _MAX_HOST_SPANS_PER_RUNTIME:
+                del spans[:-_MAX_HOST_SPANS_PER_RUNTIME]
+
+    def _effective_last_host_issued_at(
+        self,
+        runtime: Optional[str],
+        *,
+        claimed_at: datetime,
+        seconds: int,
+    ) -> datetime:
+        """Compute the last continuous host_record timestamp without reviving an ended window (C10)."""
+
+        effective = max(_utc(claimed_at), self._started_at)
+        if not runtime:
+            return effective
+        max_gap = timedelta(seconds=max(1, int(seconds)))
+        for span_start, span_end in self._host_spans.get(runtime, ()):
+            if span_end <= effective:
+                continue
+            if span_start - effective > max_gap:
+                # README "Custody windows": once a host has had no acknowledged host record for
+                # ``seconds``, the window ended and later heartbeats must never revive it.
+                break
+            effective = max(effective, span_end)
+        return effective
+
+    async def prepare(self) -> None:
+        """Reset startup lower bound on lock acquisition and seed any currently live UA1_HOSTS entries."""
+
+        now = _utc(self._clock())
+        self._started_at = now
+        records = self._records_fn()
+        if records is None:
+            return
+        try:
+            host_keys = await records.keys("host", "")
+        except Exception:
+            self._logger.debug(
+                "Could not seed UA1_HOSTS keys during CustodyOperations.prepare; watcher will catch up. "
+                "event=custody_prepare_host_seed_skipped team=%s",
+                self._team_id,
+                exc_info=True,
+            )
+            return
+        for key in host_keys:
+            try:
+                stored = await records.read_report("host", key, now=now)
+            except FrameRefused:
+                continue
+            except Exception:
+                continue
+            if stored is not None:
+                self.observe_host_issued_at(key, parse_timestamp(stored.record.document.issued_at))
+
+    async def _observe_raw_host_record(
+        self,
+        key: str,
+        raw: Optional[bytes],
+        *,
+        records: StateRecords,
+        trust: PersistentTrustStore,
+    ) -> None:
+        if raw is None:
+            return
+        now = _utc(self._clock())
+        verified: Optional[VerifiedRecord] = None
+        try:
+            with trust.lock:
+                candidate = trust.store.verify(raw, record="host", now=now)
+            require_record_key(candidate, key)
+            verified = candidate
+        except FrameRefused as refused:
+            if refused.code != "unknown_key":
+                return
+            try:
+                stored = await records.read_report("host", key, now=now)
+            except FrameRefused:
+                return
+            verified = stored.record if stored is not None else None
+        if verified is not None:
+            self.observe_host_issued_at(key, parse_timestamp(verified.document.issued_at))
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Continuously watch ``UA1_HOSTS`` so host_record custody windows survive the 30s KV TTL (C10)."""
+
+        while not stop.is_set():
+            records = self._records_fn()
+            trust = self._trust_fn()
+            if records is None or trust is None:
+                if await _stopped_within(stop, 0.25):
+                    return
+                continue
+            try:
+                async for key, raw in records.watch("host", ">"):
+                    if stop.is_set():
+                        return
+                    await self._observe_raw_host_record(key, raw, records=records, trust=trust)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._logger.warning(
+                    "UA1_HOSTS watcher for custody windows stopped; reopening. "
+                    "event=custody_host_watch_failed team=%s",
+                    self._team_id,
+                    exc_info=True,
+                )
+            if await _stopped_within(stop, _WATCH_RETRY_SECONDS):
+                return
 
     async def purge_outcomes(self) -> None:
         purged = await asyncio.to_thread(self._repository.purge_command_outcomes, self._clock())
@@ -300,18 +456,45 @@ class CustodyOperations:
 
         return None
 
+    async def _refresh_revocations(
+        self,
+        *,
+        installation: str,
+        records: Optional[StateRecords],
+        now: datetime,
+    ) -> None:
+        """Pull the latest ``revocations.<installation>`` from ``UA1_CERTS`` before revocation checks (C13)."""
+
+        if records is None:
+            return
+        with contextlib.suppress(FrameRefused):
+            await records.take_trust_record("revocations", f"revocations.{installation}", now=now)
+
     async def _holder_host_retired(
         self,
         row: TeamTaskCustodyRecord,
         *,
         installation: str,
+        records: Optional[StateRecords],
         trust: PersistentTrustStore,
+        now: datetime,
     ) -> bool:
         runtime = row.holder_runtime_id
         if not runtime:
             return False
-        certs = trust.store.certificates_of_runtime(installation, runtime)
-        return bool(certs) and trust.store.revoked(certs[-1])
+        await self._refresh_revocations(installation=installation, records=records, now=now)
+        with trust.lock:
+            certs = trust.store.certificates_of_runtime(installation, runtime)
+            if certs and trust.store.revoked(certs[-1]):
+                return True
+        if records is not None:
+            prefix = f"host.{installation}.{runtime}."
+            for key in await records.keys("certificate", prefix):
+                with contextlib.suppress(FrameRefused):
+                    await records.take_trust_record("certificate", key, now=now)
+        with trust.lock:
+            certs = trust.store.certificates_of_runtime(installation, runtime)
+            return bool(certs) and trust.store.revoked(certs[-1])
 
     async def _holder_session_ended(
         self,
@@ -332,7 +515,8 @@ class CustodyOperations:
                     session_key(installation, self._team_id, sess_id),
                     now=now,
                 )
-        sess = trust.store.agent_session(installation, self._team_id, sess_id)
+        with trust.lock:
+            sess = trust.store.agent_session(installation, self._team_id, sess_id)
         return sess is not None and sess.ends_at <= now
 
     async def _check_custody_window_open(
@@ -350,7 +534,13 @@ class CustodyOperations:
             return None
 
         if trust is not None:
-            if await self._holder_host_retired(row, installation=installation, trust=trust):
+            if await self._holder_host_retired(
+                row,
+                installation=installation,
+                records=records,
+                trust=trust,
+                now=now,
+            ):
                 return None
             if await self._holder_session_ended(
                 row,
@@ -386,15 +576,16 @@ class CustodyOperations:
                     return None
                 stored_host = None
             if stored_host is not None:
-                issued = parse_timestamp(stored_host.record.document.issued_at)
-                prev = self._last_host_issued_at.get(holder_runtime)
-                if prev is None or issued > prev:
-                    self._last_host_issued_at[holder_runtime] = issued
+                self.observe_host_issued_at(
+                    holder_runtime,
+                    parse_timestamp(stored_host.record.document.issued_at),
+                )
 
-        candidates = [row.claimed_at or row.updated_at]
-        if holder_runtime and holder_runtime in self._last_host_issued_at:
-            candidates.append(self._last_host_issued_at[holder_runtime])
-        latest_issued = max(candidates)
+        latest_issued = self._effective_last_host_issued_at(
+            holder_runtime,
+            claimed_at=row.claimed_at or row.updated_at,
+            seconds=seconds,
+        )
         window_end = latest_issued + timedelta(seconds=seconds + CLOCK_SKEW_SECONDS)
         if now < window_end:
             return _message(
@@ -425,18 +616,14 @@ class CustodyOperations:
             return verified.session
 
         def _search_loaded() -> Optional[AgentSession]:
+            with trust.lock:
+                sessions = trust.store.agent_sessions_of_agent(installation, self._team_id, target_agent)
             matching = [
                 sess
-                for sess in trust.store._sessions.values()
-                if sess.installation == installation
-                and sess.team == self._team_id
-                and sess.agent == target_agent
-                and sess.ends_at > now
-                and _places_session(placement, sess)
+                for sess in sessions
+                if sess.ends_at > now and _places_session(placement, sess)
             ]
-            if not matching:
-                return None
-            return max(matching, key=lambda item: item.started_at)
+            return matching[-1] if matching else None
 
         found = _search_loaded()
         if found is not None:
@@ -458,21 +645,48 @@ class CustodyOperations:
         trust: PersistentTrustStore,
         now: datetime,
     ) -> Optional[HostCertificate]:
-        cert = trust.store.host_certificate(installation, runtime, host_epoch)
+        await self._refresh_revocations(installation=installation, records=records, now=now)
+
+        def _newest_valid_at_or_above() -> Optional[HostCertificate]:
+            with trust.lock:
+                for candidate in reversed(trust.store.certificates_of_runtime(installation, runtime)):
+                    if (
+                        candidate.membership_epoch >= host_epoch
+                        and not trust.store.revoked(candidate)
+                        and candidate.valid_at(now)
+                    ):
+                        return candidate
+            return None
+
+        with trust.lock:
+            cert = trust.store.host_certificate(installation, runtime, host_epoch)
         if cert is None:
             cert_key = f"host.{installation}.{runtime}.{host_epoch}"
             with contextlib.suppress(FrameRefused):
                 await records.take_trust_record("certificate", cert_key, now=now)
-            cert = trust.store.host_certificate(installation, runtime, host_epoch)
-        if cert is None:
-            # Fall back to newest valid certificate for runtime if renewed since placement.
-            for candidate in reversed(trust.store.certificates_of_runtime(installation, runtime)):
-                if candidate.membership_epoch >= host_epoch and candidate.valid_at(now):
-                    cert = candidate
-                    break
-        if cert is None or trust.store.revoked(cert) or not cert.valid_at(now):
-            return None
-        return cert
+            with trust.lock:
+                cert = trust.store.host_certificate(installation, runtime, host_epoch)
+        if cert is not None:
+            with trust.lock:
+                if trust.store.revoked(cert):
+                    return None
+                if cert.valid_at(now):
+                    return cert
+
+        # C13: cert is either missing or an older unrevoked epoch superseded/expired by a renewal;
+        # resolve the newest non-revoked, currently valid certificate at epoch >= host_epoch.
+        renewed = _newest_valid_at_or_above()
+        if renewed is not None:
+            return renewed
+
+        prefix = f"host.{installation}.{runtime}."
+        for key in await records.keys("certificate", prefix):
+            key_epoch = _epoch_from_certificate_key(key)
+            if key_epoch is None or key_epoch < host_epoch:
+                continue
+            with contextlib.suppress(FrameRefused):
+                await records.take_trust_record("certificate", key, now=now)
+        return _newest_valid_at_or_above()
 
     async def _resolve_target_agent(
         self,
