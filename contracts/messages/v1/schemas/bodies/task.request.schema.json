@@ -8,6 +8,59 @@
     "task_id": {
       "$ref": "../common.schema.json#/$defs/record_id"
     },
+    "target": {
+      "description": "The agent, worker pool or edge this task is addressed to, carried in the body so the team-services copy can enforce Claims rule 2.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "agent"
+            },
+            "id": {
+              "$ref": "../common.schema.json#/$defs/agent_id"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "pool"
+            },
+            "id": {
+              "$ref": "../common.schema.json#/$defs/agent_type"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "edge"
+            },
+            "id": {
+              "$ref": "../common.schema.json#/$defs/token_id"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
     "work": {
       "$ref": "../common.schema.json#/$defs/work_context"
     },

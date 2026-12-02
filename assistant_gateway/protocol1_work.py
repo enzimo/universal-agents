@@ -314,6 +314,7 @@ def build_task_request_body(
     instructions: str,
     delivery_ref: str,
     reply_edge: str,
+    target_agent_id: Optional[str] = None,
     delivery_mode: str = DELIVERY_MODE_INTERACTIVE,
     origin: Optional[str] = None,
     conversation_id: Optional[str] = None,
@@ -357,6 +358,8 @@ def build_task_request_body(
         "work": work,
         "instructions": instructions,
     }
+    if target_agent_id:
+        body["target"] = {"kind": "agent", "id": target_agent_id}
     if replied_message is not None:
         body["replied_message"] = _encode_replied_message(replied_message)
     if attachments:
@@ -1629,6 +1632,7 @@ class GatewayProtocol1WorkBridge:
             instructions=instructions,
             delivery_ref=dispatch.delivery_ref,
             reply_edge=reply_edge,
+            target_agent_id=dispatch.manager_id,
             delivery_mode=dispatch.delivery_mode,
             origin=dispatch.origin,
             conversation_id=dispatch.conversation_id,

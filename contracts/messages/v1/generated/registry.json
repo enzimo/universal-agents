@@ -3866,8 +3866,43 @@
       },
       "authority": "none",
       "body": "bodies/run_context.sign.schema.json",
+      "body_rules": [
+        {
+          "any_of": [
+            "/body/claim_token",
+            "/body/claim_purpose"
+          ]
+        },
+        {
+          "requires": "/body/claim_token",
+          "when": [
+            {
+              "at": "/body/claim_purpose",
+              "is": "claim"
+            }
+          ]
+        },
+        {
+          "forbids": "/body/claim_token",
+          "when": [
+            {
+              "at": "/body/claim_purpose",
+              "is": "lead_memory_review"
+            }
+          ]
+        },
+        {
+          "forbids": "/body/claim_token",
+          "when": [
+            {
+              "at": "/body/claim_purpose",
+              "is": "lead_owner_escalation"
+            }
+          ]
+        }
+      ],
       "class": "request_reply",
-      "description": "A worker running a scheduled job asks the scheduler for the run's authority token.",
+      "description": "A host running a scheduled job or authorized lead review/escalation asks the scheduler for the run's authority token.",
       "expiry_seconds": 30,
       "idempotency": [
         "/body/request_id"
@@ -3892,6 +3927,7 @@
       },
       "routing": "team",
       "senders": [
+        "lead_host",
         "worker_host"
       ],
       "topology_edge": "none",
@@ -5272,6 +5308,17 @@
       },
       "authority": "none",
       "body": "bodies/task.handback.schema.json",
+      "body_rules": [
+        {
+          "requires": "/body/custody_token",
+          "when": [
+            {
+              "at": "/body/disposition",
+              "is": "interrupted"
+            }
+          ]
+        }
+      ],
       "class": "durable",
       "copy_to": [
         "work.team"

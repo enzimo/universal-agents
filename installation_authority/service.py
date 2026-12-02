@@ -368,6 +368,7 @@ class InstallationAuthority:
         expected_hosts = read_expected_hosts(self.layout.trust_expected_hosts_path)
         teams = sorted(set(teams))
         edges_by_team = self._validated_edges_by_team(expected_hosts, teams=teams)
+        pools_by_team = self._initial_pools_by_team(expected_hosts, teams=teams)
         try:
             await check_partition_mapping(nc, sender=AUTHORITY_RUNTIME, count=self.partitions)
         except PartitionMappingError as error:
@@ -376,7 +377,7 @@ class InstallationAuthority:
         self._js = nc.jetstream()
         self._teams = tuple(teams)
         self._started = True
-        await self.ensure_topology(teams, edges_by_team=edges_by_team)
+        await self.ensure_topology(teams, edges_by_team=edges_by_team, pools_by_team=pools_by_team)
         self._ledger = IssueLedger.open(self.layout.host_trust_dir(AUTHORITY_RUNTIME), self.installation,
                                         logger=self.logger)
         now = self.clock()
@@ -443,6 +444,27 @@ class InstallationAuthority:
             )
             raise EdgeConfigurationError(f"{error} Nothing was changed.") from error
 
+    def _initial_pools_by_team(
+        self,
+        expected_hosts: Mapping[str, ExpectedHost],
+        *,
+        teams: Iterable[str],
+    ) -> dict[str, tuple[str, ...]]:
+        """Collect initial worker pool types per team from expected lead/worker hosts."""
+
+        served_teams = set(teams)
+        collected: dict[str, set[str]] = {}
+        for expected in expected_hosts.values():
+            if not (set(expected.roles) & _PARTITION_OWNING_ROLES):
+                continue
+            allowed_types = self._allowed_agent_types(expected)
+            if not allowed_types:
+                continue
+            for team in expected.teams:
+                if team in served_teams:
+                    collected.setdefault(team, set()).update(allowed_types)
+        return {team: tuple(sorted(pools)) for team, pools in collected.items() if pools}
+
     async def _ensure_gateway_edges(self, expected: Optional[ExpectedHost], teams: Iterable[str]) -> None:
         """Ensure declared edge consumers exist for ``expected`` when it joins or renews (decision 102, C06)."""
 
@@ -453,13 +475,30 @@ class InstallationAuthority:
             if edges:
                 await self._topology.ensure_edge_consumers(team, edges)
 
+    async def _ensure_pool_consumers(
+        self,
+        roles: Iterable[str],
+        teams: Iterable[str],
+        agent_types: Iterable[str],
+    ) -> None:
+        """Ensure worker pool consumers exist for every granted agent type when a lead/worker host joins or renews."""
+
+        if self._topology is None or not (set(roles) & _PARTITION_OWNING_ROLES):
+            return
+        pools = tuple(sorted(set(agent_types)))
+        if not pools:
+            return
+        for team in sorted(set(teams)):
+            await self._topology.ensure_pool_consumers(team, pools)
+
     async def ensure_topology(
         self,
         teams: Iterable[str],
         *,
         edges_by_team: Optional[Mapping[str, Iterable[str]]] = None,
+        pools_by_team: Optional[Mapping[str, Iterable[str]]] = None,
     ) -> None:
-        """Create what the contract's topology owner owns: every team's streams, the buckets, team consumers and declared edge consumers.
+        """Create what the contract's topology owner owns: every team's streams, the buckets, team consumers, declared edge consumers and pool consumers.
 
         One plan for all of them (``queues.QueueTopology``): its checks refuse a start before
         anything changes, and a stream whose settings already match is not sent to NATS.
@@ -467,7 +506,7 @@ class InstallationAuthority:
 
         self._topology = QueueTopology(self._nc, self._js, transport=transport(), limits=self.queues,
                                        partitions=self.partitions, logger=self.logger)
-        await self._topology.ensure(teams, edges_by_team=edges_by_team)
+        await self._topology.ensure(teams, edges_by_team=edges_by_team, pools_by_team=pools_by_team)
 
     async def follow_placements(
         self,
@@ -1950,6 +1989,11 @@ class InstallationAuthority:
                 }
 
             await self._ensure_gateway_edges(expected, tuple(body["teams"]))
+            await self._ensure_pool_consumers(
+                tuple(body["roles"]),
+                tuple(body["teams"]),
+                tuple(body["agent_types"]),
+            )
 
             bootstrap_revoke_until: Optional[int] = None
             if bootstrap_key:
@@ -2421,6 +2465,11 @@ class InstallationAuthority:
 
         if not give_up:
             await self._ensure_gateway_edges(expected, tuple(sorted(certificate.teams)))
+            await self._ensure_pool_consumers(
+                certificate.roles,
+                tuple(sorted(certificate.teams)),
+                agent_types,
+            )
 
         request = CertificateRequest(runtime=certificate.runtime, teams=tuple(sorted(certificate.teams)),
                                      roles=tuple(sorted(certificate.roles)), agent_types=agent_types,

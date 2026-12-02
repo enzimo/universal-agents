@@ -14,6 +14,19 @@
     "claim_token": {
       "$ref": "../common.schema.json#/$defs/record_id"
     },
+    "claim_purpose": {
+      "description": "Why the caller asks the scheduler for a per-run authority token: a held schedule claim (default when omitted), a lead post-turn memory review, or a lead maintenance owner escalation.",
+      "type": "string",
+      "enum": [
+        "claim",
+        "lead_memory_review",
+        "lead_owner_escalation"
+      ]
+    },
+    "root_task_id": {
+      "description": "Optional root task id to bind the issued authority token to; when omitted, the scheduler generates a fresh run_<hex> id.",
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
     "scheduled_job_id": {
       "$ref": "../common.schema.json#/$defs/record_id"
     },
@@ -27,7 +40,6 @@
   "required": [
     "request_id",
     "schedule_id",
-    "claim_token",
     "scheduled_job_id",
     "conversation_id"
   ],

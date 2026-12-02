@@ -139,6 +139,15 @@ class DeliveryRefused(Exception):
         self.detail = detail
 
 
+class DeferDelivery(Exception):
+    """Typed short-delay NAK raised by a handler when a prerequisite has not yet committed."""
+
+    def __init__(self, delay_seconds: float = 0.25, *, reason: str = "") -> None:
+        super().__init__(reason or f"defer delivery {delay_seconds}s")
+        self.delay_seconds = max(0.01, float(delay_seconds))
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class DurableConsumerSpec:
     """Authority-owned durable consumer bound by ``Protocol1DurableReceiver`` (C21).
@@ -674,6 +683,9 @@ class Protocol1DurableReceiver:
             except DeliveryRefused as refused:
                 await self._handle_delivery_refused(delivery, refused)
                 return
+            except DeferDelivery as deferred:
+                await self._handle_deferred_delivery(delivery, deferred)
+                return
         finally:
             stop_wpi.set()
             wpi_task.cancel()
@@ -814,6 +826,53 @@ class Protocol1DurableReceiver:
             run_before_send=True,
         )
 
+    async def _handle_deferred_delivery(
+        self,
+        delivery: DurableDelivery,
+        deferred: DeferDelivery,
+    ) -> None:
+        """Short-delay NAK for expected ordering races without unhandled-exception noise (C06)."""
+
+        delivered = delivery_count(delivery.message)
+        if (
+            self.spec.max_deliver > 0
+            and delivered is not None
+            and delivered >= self.spec.max_deliver
+        ):
+            self._logger.warning(
+                "Deferred protocol 1 durable delivery reached max_deliver; setting aside as delivery_limit. "
+                "event=protocol1_durable_receiver_defer_exhausted consumer=%s kind=%s message_id=%s "
+                "delivered=%s max_deliver=%s reason=%s",
+                self.spec.consumer,
+                delivery.verified.frame.kind,
+                delivery.verified.frame.message_id,
+                delivered,
+                self.spec.max_deliver,
+                deferred.reason or "-",
+            )
+            self._hold_tracker.hold(
+                delivery.message,
+                reason="delivery_limit",
+                team=self._receiver.team,
+                stop=self._stop,
+                ack_wait_seconds=self.spec.ack_wait_seconds,
+            )
+            return
+        self._logger.info(
+            "Deferred protocol 1 durable delivery for short retry. "
+            "event=protocol1_durable_receiver_deferred consumer=%s kind=%s message_id=%s "
+            "delivered=%s delay_seconds=%.3f reason=%s",
+            self.spec.consumer,
+            delivery.verified.frame.kind,
+            delivery.verified.frame.message_id,
+            delivered if delivered is not None else "-",
+            deferred.delay_seconds,
+            deferred.reason or "-",
+        )
+        if self._is_connection_connected() and not getattr(delivery.message, "is_acked", False):
+            with contextlib.suppress(Exception):
+                await delivery.message.nak(delay=deferred.delay_seconds)
+
     async def _on_handler_error(self, message: Any, exc: Exception) -> str:
         """Protocol 1 handler-error containment for ``PullRunner`` (delayed nak, DLQ hold on last delivery)."""
 
@@ -858,6 +917,7 @@ class Protocol1DurableReceiver:
 
 __all__ = [
     "DEFAULT_REVOCATIONS_PAUSE_SECONDS",
+    "DeferDelivery",
     "DeliveryRefusalReason",
     "DeliveryRefused",
     "DurableConsumerSpec",

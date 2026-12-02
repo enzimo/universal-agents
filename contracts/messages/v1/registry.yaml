@@ -525,6 +525,8 @@ kinds:
     address: work.control.{agent}
     copy_to: [work.team]
     body: bodies/task.handback.schema.json
+    body_rules:
+      - {requires: /body/custody_token, when: [{at: /body/disposition, is: interrupted}]}
     senders: [worker_host, lead_host]
     receivers: [lead_host]
     expiry_seconds: 604800
@@ -1482,14 +1484,19 @@ kinds:
     rendering: none
 
   run_context.sign:
-    description: A worker running a scheduled job asks the scheduler for the run's authority token.
+    description: A host running a scheduled job or authorized lead review/escalation asks the scheduler for the run's authority token.
     class: request_reply
     address: svc.scheduler
     body: bodies/run_context.sign.schema.json
+    body_rules:
+      - {any_of: [/body/claim_token, /body/claim_purpose]}
+      - {requires: /body/claim_token, when: [{at: /body/claim_purpose, is: claim}]}
+      - {forbids: /body/claim_token, when: [{at: /body/claim_purpose, is: lead_memory_review}]}
+      - {forbids: /body/claim_token, when: [{at: /body/claim_purpose, is: lead_owner_escalation}]}
     reply:
       body: bodies/run_context.sign.reply.schema.json
       errors: [signer_missing, not_found, claim_not_held, schedule_stopped, scheduled_job_mismatch, heartbeat_item_not_found, owner_inactive, check_failed]
-    senders: [worker_host]
+    senders: [lead_host, worker_host]
     receivers: [scheduler]
     expiry_seconds: 30
     authority: none
