@@ -1,0 +1,3442 @@
+{
+  "compat_lead_credential_collection": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "automation_steps": [],
+          "continue_task": false,
+          "credential_key": "acme_key",
+          "credential_request_id": "<gen:cred_req>",
+          "display_name": null,
+          "expires_at": null,
+          "fields": [],
+          "flow": "credential_collection",
+          "message_class": "SecureCredentialCollectionRequest",
+          "parent_task_id": "task_in_top",
+          "purpose": "Read Acme data.",
+          "request_type": "request",
+          "save_template_variant_on_approval": false,
+          "service_name": "Acme",
+          "signup_url": null,
+          "source": null,
+          "source_item_id": null,
+          "source_item_name": null,
+          "store_target": "default",
+          "template_reference": null,
+          "template_variant": null,
+          "user_approved": false
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "secure_credential_collection_request",
+        "secure_credential_collection_request": {
+          "automation_steps": [],
+          "continue_task": false,
+          "credential_key": "acme_key",
+          "credential_request_id": "<gen:cred_req>",
+          "fields": [],
+          "flow": "credential_collection",
+          "message_class": "SecureCredentialCollectionRequest",
+          "purpose": "Read Acme data.",
+          "request_type": "request",
+          "save_template_variant_on_approval": false,
+          "service_name": "Acme",
+          "store_target": "default",
+          "user_approved": false
+        }
+      }
+    ],
+    "repairs": [
+      "secure_credential_request_parent_task_id_filled"
+    ],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "secure_credential_collection_request",
+          "secure_credential_collection_request": {
+            "automation_steps": [],
+            "continue_task": false,
+            "credential_key": "acme_key",
+            "credential_request_id": "<gen:cred_req>",
+            "display_name": null,
+            "expires_at": null,
+            "fields": [],
+            "flow": "credential_collection",
+            "message_class": "SecureCredentialCollectionRequest",
+            "parent_task_id": "task_in_top",
+            "purpose": "Read Acme data.",
+            "request_type": "request",
+            "save_template_variant_on_approval": false,
+            "service_name": "Acme",
+            "signup_url": null,
+            "source": null,
+            "source_item_id": null,
+            "source_item_name": null,
+            "store_target": "default",
+            "template_reference": null,
+            "template_variant": null,
+            "user_approved": false
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "compat_lead_delegate_task": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": null,
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": "Investigate issue.",
+          "replied_message": null,
+          "task_id": "<gen:task_id>",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "request",
+          "thoughts_info": null
+        },
+        "msg_meta": {
+          "conversation_id": null,
+          "followup_to_task_id": null,
+          "from_agent_name": null,
+          "gateway_context": null,
+          "is_response_requested": false,
+          "manager_escalation": null,
+          "message_class": "MessageMeta",
+          "msg_correlation_id": null,
+          "objective_id": null,
+          "objective_work_session_id": null,
+          "redispatch_notice": null,
+          "request_timezone": null,
+          "requester_type": null,
+          "to_agent_name": null,
+          "to_named_agent_type": "CodeWritingAgent"
+        }
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "delegate_task",
+        "attachment_ids": [],
+        "target_named_agent_type": "CodeWritingAgent",
+        "task": {
+          "message_class": "Task",
+          "problem_statement": "Investigate issue.",
+          "task_type": "request"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "delegate_task",
+          "attachment_ids": [],
+          "check_back_after_minutes": null,
+          "manager_escalation": null,
+          "requester_type": null,
+          "target_agent_name": null,
+          "target_named_agent_type": "CodeWritingAgent",
+          "task": {
+            "answer": null,
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Investigate issue.",
+            "task_id": null,
+            "task_plan": null,
+            "task_type": "request",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "compat_lead_noop": {
+    "comms_messages": [
+      null
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "noop",
+        "reason": "Nothing to do."
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "noop",
+          "reason": "Nothing to do."
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "compat_lead_schedule_message": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "claim_agent_id": null,
+          "claim_named_agent_type": null,
+          "claim_team_id": null,
+          "created_at": "<gen:created_at>",
+          "cron_expression": null,
+          "cron_timezone": null,
+          "enabled": true,
+          "expires_at_utc": null,
+          "install_mode": "replace",
+          "interval_ms": 60000,
+          "management_class": "user",
+          "message_class": "ScheduledMessage",
+          "next_fire_at": null,
+          "objective_id": null,
+          "paused_until": null,
+          "payload": {
+            "answer": null,
+            "attachments": [],
+            "errors": null,
+            "execution_digest": null,
+            "execution_history": [],
+            "failure": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Check status.",
+            "replied_message": null,
+            "task_id": "<gen:task_id>",
+            "task_plan": null,
+            "task_state": [],
+            "task_type": "request",
+            "thoughts_info": null
+          },
+          "payload_header": null,
+          "payload_meta": null,
+          "repeat_count": 1,
+          "schedule_id": "<gen:sched>",
+          "schedule_memory": null,
+          "schedule_name": null,
+          "system_schedule_kind": null,
+          "timing_revision": 0
+        },
+        "msg_meta": null
+      },
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": "Scheduled.",
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_top",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "schedule_message",
+        "scheduled_message": {
+          "enabled": true,
+          "interval_ms": 60000,
+          "message_class": "ScheduledMessage",
+          "payload": {
+            "message_class": "Task",
+            "problem_statement": "Check status.",
+            "task_type": "request"
+          },
+          "repeat_count": 1,
+          "schedule_id": "<gen:sched>"
+        }
+      },
+      {
+        "action_type": "task_response",
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": "Scheduled.",
+          "message_class": "Task",
+          "task_id": "task_in_top",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "schedule_message",
+          "scheduled_message": {
+            "created_at": null,
+            "cron_expression": null,
+            "enabled": true,
+            "interval_ms": 60000,
+            "message_class": "ScheduledMessage",
+            "next_fire_at": null,
+            "payload": {
+              "answer": null,
+              "errors": null,
+              "message_class": "Task",
+              "parent_task_id": null,
+              "problem_statement": "Check status.",
+              "task_id": null,
+              "task_plan": null,
+              "task_type": "request",
+              "thoughts_info": null
+            },
+            "repeat_count": 1,
+            "schedule_id": "<gen:sched>"
+          }
+        },
+        {
+          "action_type": "task_response",
+          "after_action_report": null,
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": "Scheduled.",
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": null,
+            "task_id": "task_in_top",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    },
+    "schedule_timings": [
+      {
+        "enabled": true,
+        "timing": {
+          "interval_ms": 60000,
+          "kind": "interval"
+        }
+      }
+    ]
+  },
+  "compat_lead_signup_automation": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "automation_steps": [],
+          "credential_key": "acme_signup",
+          "desired_username": null,
+          "message_class": "SignupAutomationRequest",
+          "parent_task_id": "task_in_top",
+          "password_field_name": "password",
+          "request_type": "request",
+          "service_name": "Acme",
+          "signup_request_id": "<gen:signup_req>",
+          "signup_url": "https://acme.example.com/signup",
+          "store_target": "default",
+          "user_approved": true
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "signup_automation_request",
+        "signup_automation_request": {
+          "automation_steps": [],
+          "credential_key": "acme_signup",
+          "message_class": "SignupAutomationRequest",
+          "password_field_name": "password",
+          "request_type": "request",
+          "service_name": "Acme",
+          "signup_request_id": "<gen:signup_req>",
+          "signup_url": "https://acme.example.com/signup",
+          "store_target": "default",
+          "user_approved": true
+        }
+      }
+    ],
+    "repairs": [
+      "signup_automation_request_parent_task_id_filled"
+    ],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "signup_automation_request",
+          "signup_automation_request": {
+            "automation_steps": [],
+            "credential_key": "acme_signup",
+            "desired_username": null,
+            "message_class": "SignupAutomationRequest",
+            "parent_task_id": "task_in_top",
+            "password_field_name": "password",
+            "request_type": "request",
+            "service_name": "Acme",
+            "signup_request_id": "<gen:signup_req>",
+            "signup_url": "https://acme.example.com/signup",
+            "store_target": "default",
+            "user_approved": true
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "compat_lead_task_query": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "allow_free_text": true,
+          "allowed_decisions": [],
+          "attachments": [],
+          "choice_mode": null,
+          "choices": [],
+          "message": "Proceed?",
+          "message_class": "TaskQuery",
+          "parent_task_id": "task_in_top",
+          "query_reason": "clarification",
+          "query_type": "request",
+          "recoverable_pause_trigger": null,
+          "replied_message": null,
+          "selected_choice_ids": [],
+          "task_query_id": "<gen:task_query_id>"
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "task_query",
+        "task_query": {
+          "allow_free_text": true,
+          "allowed_decisions": [],
+          "attachments": [],
+          "choices": [],
+          "message": "Proceed?",
+          "message_class": "TaskQuery",
+          "parent_task_id": "task_in_top",
+          "query_reason": "clarification",
+          "query_type": "request",
+          "selected_choice_ids": [],
+          "task_query_id": "<gen:task_query_id>"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "task_query",
+          "task_query": {
+            "allow_free_text": true,
+            "allowed_decisions": [],
+            "attachments": [],
+            "choice_mode": null,
+            "choices": [],
+            "message": "Proceed?",
+            "message_class": "TaskQuery",
+            "parent_task_id": "task_in_top",
+            "query_reason": "clarification",
+            "query_type": "request",
+            "recoverable_pause_trigger": null,
+            "replied_message": null,
+            "selected_choice_ids": [],
+            "task_query_id": "<gen:task_query_id>"
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "compat_lead_task_response_with_aar": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": "Done via compatible schema.",
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_child",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "task_response",
+        "after_action_report": {
+          "durable_context_candidates": [],
+          "evidence_refs": [],
+          "message_class": "AfterActionReport",
+          "recommended_importance": "normal",
+          "report_id": "<gen:aar>",
+          "risks_or_followups": [],
+          "summary": "Lead AAR via compatible schema."
+        },
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": "Done via compatible schema.",
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "task_id": "task_in_child",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "task_response",
+          "after_action_report": {
+            "durable_context_candidates": [],
+            "evidence_refs": [],
+            "message_class": "AfterActionReport",
+            "parent_task_id": null,
+            "recommended_importance": "normal",
+            "report_id": "<gen:aar>",
+            "risks_or_followups": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_task_id": null,
+            "summary": "Lead AAR via compatible schema."
+          },
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": "Done via compatible schema.",
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": "task_in_parent",
+            "problem_statement": null,
+            "task_id": "task_in_child",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "compat_worker_delegate_task_escalation_attachments": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": null,
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": "Escalate with explicit files.",
+          "replied_message": null,
+          "task_id": "<gen:task_id>",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "request",
+          "thoughts_info": null
+        },
+        "msg_meta": {
+          "conversation_id": null,
+          "followup_to_task_id": null,
+          "from_agent_name": null,
+          "gateway_context": null,
+          "is_response_requested": false,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "needs_user_input",
+            "original_requester": "worker_schedule",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": "sched_42",
+            "source_task_id": null,
+            "target_specialist_type": null
+          },
+          "message_class": "MessageMeta",
+          "msg_correlation_id": null,
+          "objective_id": null,
+          "objective_work_session_id": null,
+          "redispatch_notice": null,
+          "request_timezone": null,
+          "requester_type": null,
+          "to_agent_name": null,
+          "to_named_agent_type": "TeamArchitect"
+        }
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "delegate_task",
+        "attachment_ids": [
+          "att_1"
+        ],
+        "manager_escalation": {
+          "choices": [],
+          "escalation_id": "<gen:mgr_escalate>",
+          "escalation_type": "needs_user_input",
+          "original_requester": "worker_schedule",
+          "proposed_config_changes": [],
+          "source_schedule_id": "sched_42"
+        },
+        "target_named_agent_type": "TeamArchitect",
+        "task": {
+          "message_class": "Task",
+          "problem_statement": "Escalate with explicit files.",
+          "task_type": "request"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "delegate_task",
+          "attachment_ids": [
+            "att_1"
+          ],
+          "check_back_after_minutes": null,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "needs_user_input",
+            "original_requester": "worker_schedule",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": "sched_42",
+            "source_task_id": null,
+            "target_specialist_type": null
+          },
+          "requester_type": null,
+          "target_agent_name": null,
+          "target_named_agent_type": "TeamArchitect",
+          "task": {
+            "answer": null,
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Escalate with explicit files.",
+            "task_id": null,
+            "task_plan": null,
+            "task_type": "request",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "compat_worker_manager_escalation_scheduled": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": null,
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": "Scheduled worker needs help.",
+          "replied_message": null,
+          "task_id": "<gen:task_id>",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "request",
+          "thoughts_info": null
+        },
+        "msg_meta": {
+          "conversation_id": null,
+          "followup_to_task_id": null,
+          "from_agent_name": null,
+          "gateway_context": null,
+          "is_response_requested": false,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "needs_user_input",
+            "original_requester": "worker_schedule",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": "sched_42",
+            "source_task_id": null,
+            "target_specialist_type": null
+          },
+          "message_class": "MessageMeta",
+          "msg_correlation_id": null,
+          "objective_id": null,
+          "objective_work_session_id": null,
+          "redispatch_notice": null,
+          "request_timezone": null,
+          "requester_type": "agent_req",
+          "to_agent_name": null,
+          "to_named_agent_type": "TeamArchitect"
+        }
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "delegate_task",
+        "manager_escalation": {
+          "choices": [],
+          "escalation_id": "<gen:mgr_escalate>",
+          "escalation_type": "needs_user_input",
+          "original_requester": "worker_schedule",
+          "proposed_config_changes": [],
+          "source_schedule_id": "sched_42"
+        },
+        "requester_type": "agent_req",
+        "target_named_agent_type": "TeamArchitect",
+        "task": {
+          "message_class": "Task",
+          "problem_statement": "Scheduled worker needs help.",
+          "task_type": "request"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "delegate_task",
+          "attachment_ids": null,
+          "check_back_after_minutes": null,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "needs_user_input",
+            "original_requester": "worker_schedule",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": "sched_42",
+            "source_task_id": null,
+            "target_specialist_type": null
+          },
+          "requester_type": "agent_req",
+          "target_agent_name": null,
+          "target_named_agent_type": "TeamArchitect",
+          "task": {
+            "answer": null,
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Scheduled worker needs help.",
+            "task_id": null,
+            "task_plan": null,
+            "task_type": "request",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "compat_worker_task_response_with_aar": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": "Worker compatible answer.",
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_child",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "task_response",
+        "after_action_report": {
+          "durable_context_candidates": [
+            "Cache key expires hourly."
+          ],
+          "evidence_refs": [],
+          "message_class": "AfterActionReport",
+          "recommended_importance": "normal",
+          "report_id": "<gen:aar>",
+          "risks_or_followups": [],
+          "summary": "Worker compatible AAR."
+        },
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": "Worker compatible answer.",
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "task_id": "task_in_child",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "task_response",
+          "after_action_report": {
+            "durable_context_candidates": [
+              "Cache key expires hourly."
+            ],
+            "evidence_refs": [],
+            "message_class": "AfterActionReport",
+            "parent_task_id": null,
+            "recommended_importance": "normal",
+            "report_id": "<gen:aar>",
+            "risks_or_followups": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_task_id": null,
+            "summary": "Worker compatible AAR."
+          },
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": "Worker compatible answer.",
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": "task_in_parent",
+            "problem_statement": null,
+            "task_id": "task_in_child",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "fireworks_lead_task_response": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": "Fireworks response.",
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_top",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "task_response",
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": "Fireworks response.",
+          "message_class": "Task",
+          "task_id": "task_in_top",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "task_response",
+          "after_action_report": null,
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": "Fireworks response.",
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": null,
+            "task_id": "task_in_top",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "lead_delegate_task": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": null,
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": "Research recent release notes.",
+          "replied_message": null,
+          "task_id": "<gen:task_id>",
+          "task_plan": "Search and summarize.",
+          "task_state": [],
+          "task_type": "request",
+          "thoughts_info": null
+        },
+        "msg_meta": {
+          "conversation_id": null,
+          "followup_to_task_id": null,
+          "from_agent_name": null,
+          "gateway_context": null,
+          "is_response_requested": false,
+          "manager_escalation": null,
+          "message_class": "MessageMeta",
+          "msg_correlation_id": null,
+          "objective_id": null,
+          "objective_work_session_id": null,
+          "redispatch_notice": null,
+          "request_timezone": null,
+          "requester_type": null,
+          "to_agent_name": null,
+          "to_named_agent_type": "WebResearchAgent"
+        }
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "delegate_task",
+        "attachment_ids": [
+          "att_1",
+          "att_2"
+        ],
+        "check_back_after_minutes": 15.0,
+        "target_named_agent_type": "WebResearchAgent",
+        "task": {
+          "message_class": "Task",
+          "problem_statement": "Research recent release notes.",
+          "task_plan": "Search and summarize.",
+          "task_type": "request"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "delegate_task",
+          "attachment_ids": [
+            "att_1",
+            "att_2"
+          ],
+          "check_back_after_minutes": 15.0,
+          "manager_escalation": null,
+          "requester_type": null,
+          "target_agent_name": null,
+          "target_named_agent_type": "WebResearchAgent",
+          "task": {
+            "answer": null,
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Research recent release notes.",
+            "task_id": null,
+            "task_plan": "Search and summarize.",
+            "task_type": "request",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": "Delegated research."
+    }
+  },
+  "lead_manager_escalation": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": null,
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": "Escalate for manager review.",
+          "replied_message": null,
+          "task_id": "<gen:task_id>",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "request",
+          "thoughts_info": null
+        },
+        "msg_meta": {
+          "conversation_id": null,
+          "followup_to_task_id": null,
+          "from_agent_name": null,
+          "gateway_context": null,
+          "is_response_requested": false,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "manager_review",
+            "original_requester": "worker_task",
+            "proposed_config_changes": [
+              {
+                "key": "value"
+              }
+            ],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": null,
+            "source_task_id": null,
+            "target_specialist_type": null
+          },
+          "message_class": "MessageMeta",
+          "msg_correlation_id": null,
+          "objective_id": null,
+          "objective_work_session_id": null,
+          "redispatch_notice": null,
+          "request_timezone": null,
+          "requester_type": "agent_req",
+          "to_agent_name": null,
+          "to_named_agent_type": "TeamArchitect"
+        }
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "delegate_task",
+        "manager_escalation": {
+          "choices": [],
+          "escalation_id": "<gen:mgr_escalate>",
+          "escalation_type": "manager_review",
+          "original_requester": "worker_task",
+          "proposed_config_changes": [
+            {
+              "key": "value"
+            }
+          ]
+        },
+        "requester_type": "agent_req",
+        "target_named_agent_type": "TeamArchitect",
+        "task": {
+          "message_class": "Task",
+          "problem_statement": "Escalate for manager review.",
+          "task_type": "request"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "delegate_task",
+          "attachment_ids": null,
+          "check_back_after_minutes": null,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "manager_review",
+            "original_requester": "worker_task",
+            "proposed_config_changes": [
+              {
+                "key": "value"
+              }
+            ],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": null,
+            "source_task_id": null,
+            "target_specialist_type": null
+          },
+          "requester_type": "agent_req",
+          "target_agent_name": null,
+          "target_named_agent_type": "TeamArchitect",
+          "task": {
+            "answer": null,
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Escalate for manager review.",
+            "task_id": null,
+            "task_plan": null,
+            "task_type": "request",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "lead_noop": {
+    "comms_messages": [
+      null
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "noop",
+        "reason": "Waiting on external event."
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "noop",
+          "reason": "Waiting on external event."
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "lead_schedule_message_interval_with_response": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "claim_agent_id": null,
+          "claim_named_agent_type": null,
+          "claim_team_id": null,
+          "created_at": "<gen:created_at>",
+          "cron_expression": null,
+          "cron_timezone": null,
+          "enabled": true,
+          "expires_at_utc": null,
+          "install_mode": "replace",
+          "interval_ms": 3600000,
+          "management_class": "user",
+          "message_class": "ScheduledMessage",
+          "next_fire_at": null,
+          "objective_id": null,
+          "paused_until": null,
+          "payload": {
+            "answer": null,
+            "attachments": [],
+            "errors": null,
+            "execution_digest": null,
+            "execution_history": [],
+            "failure": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Check queue health.",
+            "replied_message": null,
+            "task_id": "<gen:task_id>",
+            "task_plan": null,
+            "task_state": [],
+            "task_type": "request",
+            "thoughts_info": null
+          },
+          "payload_header": null,
+          "payload_meta": null,
+          "repeat_count": 5,
+          "schedule_id": "<gen:sched>",
+          "schedule_memory": null,
+          "schedule_name": null,
+          "system_schedule_kind": null,
+          "timing_revision": 0
+        },
+        "msg_meta": null
+      },
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": "Created the hourly check.",
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_top",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "schedule_message",
+        "scheduled_message": {
+          "enabled": true,
+          "interval_ms": 3600000,
+          "message_class": "ScheduledMessage",
+          "payload": {
+            "message_class": "Task",
+            "problem_statement": "Check queue health.",
+            "task_type": "request"
+          },
+          "repeat_count": 5,
+          "schedule_id": "<gen:sched>"
+        }
+      },
+      {
+        "action_type": "task_response",
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": "Created the hourly check.",
+          "message_class": "Task",
+          "task_id": "task_in_top",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "schedule_message",
+          "scheduled_message": {
+            "created_at": null,
+            "cron_expression": null,
+            "enabled": true,
+            "interval_ms": 3600000,
+            "message_class": "ScheduledMessage",
+            "next_fire_at": null,
+            "payload": {
+              "answer": null,
+              "errors": null,
+              "message_class": "Task",
+              "parent_task_id": null,
+              "problem_statement": "Check queue health.",
+              "task_id": null,
+              "task_plan": null,
+              "task_type": "request",
+              "thoughts_info": null
+            },
+            "repeat_count": 5,
+            "schedule_id": "<gen:sched>"
+          }
+        },
+        {
+          "action_type": "task_response",
+          "after_action_report": null,
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": "Created the hourly check.",
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": null,
+            "task_id": "task_in_top",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    },
+    "schedule_timings": [
+      {
+        "enabled": true,
+        "timing": {
+          "interval_ms": 3600000,
+          "kind": "interval"
+        }
+      }
+    ]
+  },
+  "lead_schedule_message_once_next_fire_disabled": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "claim_agent_id": null,
+          "claim_named_agent_type": null,
+          "claim_team_id": null,
+          "created_at": "<gen:created_at>",
+          "cron_expression": null,
+          "cron_timezone": null,
+          "enabled": false,
+          "expires_at_utc": null,
+          "install_mode": "replace",
+          "interval_ms": null,
+          "management_class": "user",
+          "message_class": "ScheduledMessage",
+          "next_fire_at": "2026-12-25T09:00:00Z",
+          "objective_id": null,
+          "paused_until": null,
+          "payload": {
+            "answer": null,
+            "attachments": [],
+            "errors": null,
+            "execution_digest": null,
+            "execution_history": [],
+            "failure": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Send release reminder.",
+            "replied_message": null,
+            "task_id": "<gen:task_id>",
+            "task_plan": null,
+            "task_state": [],
+            "task_type": "request",
+            "thoughts_info": null
+          },
+          "payload_header": null,
+          "payload_meta": null,
+          "repeat_count": 1,
+          "schedule_id": "<gen:sched>",
+          "schedule_memory": null,
+          "schedule_name": null,
+          "system_schedule_kind": null,
+          "timing_revision": 0
+        },
+        "msg_meta": null
+      },
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": "Scheduled (initially disabled).",
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_top",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "schedule_message",
+        "scheduled_message": {
+          "enabled": false,
+          "message_class": "ScheduledMessage",
+          "next_fire_at": "2026-12-25T09:00:00Z",
+          "payload": {
+            "message_class": "Task",
+            "problem_statement": "Send release reminder.",
+            "task_type": "request"
+          },
+          "repeat_count": 1,
+          "schedule_id": "<gen:sched>"
+        }
+      },
+      {
+        "action_type": "task_response",
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": "Scheduled (initially disabled).",
+          "message_class": "Task",
+          "task_id": "task_in_top",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "schedule_message",
+          "scheduled_message": {
+            "created_at": null,
+            "cron_expression": null,
+            "enabled": false,
+            "interval_ms": null,
+            "message_class": "ScheduledMessage",
+            "next_fire_at": "2026-12-25T09:00:00Z",
+            "payload": {
+              "answer": null,
+              "errors": null,
+              "message_class": "Task",
+              "parent_task_id": null,
+              "problem_statement": "Send release reminder.",
+              "task_id": null,
+              "task_plan": null,
+              "task_type": "request",
+              "thoughts_info": null
+            },
+            "repeat_count": 1,
+            "schedule_id": "<gen:sched>"
+          }
+        },
+        {
+          "action_type": "task_response",
+          "after_action_report": null,
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": "Scheduled (initially disabled).",
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": null,
+            "task_id": "task_in_top",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    },
+    "schedule_timings": [
+      {
+        "enabled": false,
+        "timing": {
+          "at": "2026-12-25T09:00:00.000Z",
+          "kind": "once"
+        }
+      }
+    ]
+  },
+  "lead_secure_credential_collection": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "automation_steps": [],
+          "continue_task": true,
+          "credential_key": "acme_api_token",
+          "credential_request_id": "<gen:cred_req>",
+          "display_name": "Acme API Token",
+          "expires_at": "2026-12-31T23:59:00Z",
+          "fields": [
+            {
+              "description": null,
+              "form": null,
+              "generation_policy": null,
+              "kind": "custom",
+              "label": "API Token",
+              "name": "api_token",
+              "placeholder": null,
+              "required": true,
+              "value": null,
+              "value_source": "user_input",
+              "visibility": "secret"
+            }
+          ],
+          "flow": "credential_collection",
+          "message_class": "SecureCredentialCollectionRequest",
+          "parent_task_id": "task_in_top",
+          "purpose": "Query Acme Cloud status.",
+          "request_type": "request",
+          "save_template_variant_on_approval": false,
+          "service_name": "Acme Cloud",
+          "signup_url": "https://acme.example.com",
+          "source": null,
+          "source_item_id": null,
+          "source_item_name": null,
+          "store_target": "default",
+          "template_reference": null,
+          "template_variant": null,
+          "user_approved": false
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "secure_credential_collection_request",
+        "secure_credential_collection_request": {
+          "automation_steps": [],
+          "continue_task": true,
+          "credential_key": "acme_api_token",
+          "credential_request_id": "<gen:cred_req>",
+          "display_name": "Acme API Token",
+          "expires_at": "2026-12-31T23:59:00Z",
+          "fields": [
+            {
+              "kind": "custom",
+              "label": "API Token",
+              "name": "api_token",
+              "required": true,
+              "value_source": "user_input",
+              "visibility": "secret"
+            }
+          ],
+          "flow": "credential_collection",
+          "message_class": "SecureCredentialCollectionRequest",
+          "purpose": "Query Acme Cloud status.",
+          "request_type": "request",
+          "save_template_variant_on_approval": false,
+          "service_name": "Acme Cloud",
+          "signup_url": "https://acme.example.com",
+          "store_target": "default",
+          "user_approved": false
+        }
+      }
+    ],
+    "repairs": [
+      "secure_credential_request_parent_task_id_filled"
+    ],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "secure_credential_collection_request",
+          "secure_credential_collection_request": {
+            "automation_steps": [],
+            "continue_task": true,
+            "credential_key": "acme_api_token",
+            "credential_request_id": "<gen:cred_req>",
+            "display_name": "Acme API Token",
+            "expires_at": "2026-12-31T23:59:00Z",
+            "fields": [
+              {
+                "description": null,
+                "form": null,
+                "generation_policy": null,
+                "kind": "custom",
+                "label": "API Token",
+                "name": "api_token",
+                "placeholder": null,
+                "required": true,
+                "value": null,
+                "value_source": "user_input",
+                "visibility": "secret"
+              }
+            ],
+            "flow": "credential_collection",
+            "message_class": "SecureCredentialCollectionRequest",
+            "parent_task_id": "task_in_top",
+            "purpose": "Query Acme Cloud status.",
+            "request_type": "request",
+            "save_template_variant_on_approval": false,
+            "service_name": "Acme Cloud",
+            "signup_url": "https://acme.example.com",
+            "source": null,
+            "source_item_id": null,
+            "source_item_name": null,
+            "store_target": "default",
+            "template_reference": null,
+            "template_variant": null,
+            "user_approved": false
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "lead_signup_automation": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "automation_steps": [
+            "Open signup page",
+            "Submit approved form"
+          ],
+          "credential_key": "acme_account",
+          "desired_username": "acme-bot",
+          "message_class": "SignupAutomationRequest",
+          "parent_task_id": "task_in_top",
+          "password_field_name": "password",
+          "request_type": "request",
+          "service_name": "Acme Cloud",
+          "signup_request_id": "<gen:signup_req>",
+          "signup_url": "https://acme.example.com/signup",
+          "store_target": "default",
+          "user_approved": true
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "signup_automation_request",
+        "signup_automation_request": {
+          "automation_steps": [
+            "Open signup page",
+            "Submit approved form"
+          ],
+          "credential_key": "acme_account",
+          "desired_username": "acme-bot",
+          "message_class": "SignupAutomationRequest",
+          "password_field_name": "password",
+          "request_type": "request",
+          "service_name": "Acme Cloud",
+          "signup_request_id": "<gen:signup_req>",
+          "signup_url": "https://acme.example.com/signup",
+          "store_target": "default",
+          "user_approved": true
+        }
+      }
+    ],
+    "repairs": [
+      "signup_automation_request_parent_task_id_filled"
+    ],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "signup_automation_request",
+          "signup_automation_request": {
+            "automation_steps": [
+              "Open signup page",
+              "Submit approved form"
+            ],
+            "credential_key": "acme_account",
+            "desired_username": "acme-bot",
+            "message_class": "SignupAutomationRequest",
+            "parent_task_id": "task_in_top",
+            "password_field_name": "password",
+            "request_type": "request",
+            "service_name": "Acme Cloud",
+            "signup_request_id": "<gen:signup_req>",
+            "signup_url": "https://acme.example.com/signup",
+            "store_target": "default",
+            "user_approved": true
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "lead_task_query_request": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "allow_free_text": true,
+          "allowed_decisions": [],
+          "attachments": [],
+          "choice_mode": "single",
+          "choices": [
+            {
+              "description": "Safe test target",
+              "label": "Staging",
+              "option_id": "staging",
+              "recommended": false,
+              "selected_by_default": false
+            },
+            {
+              "description": null,
+              "label": "Production",
+              "option_id": "prod",
+              "recommended": false,
+              "selected_by_default": false
+            }
+          ],
+          "message": "Which environment should I use?",
+          "message_class": "TaskQuery",
+          "parent_task_id": "task_in_top",
+          "query_reason": "clarification",
+          "query_type": "request",
+          "recoverable_pause_trigger": null,
+          "replied_message": null,
+          "selected_choice_ids": [],
+          "task_query_id": "<gen:task_query_id>"
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "task_query",
+        "task_query": {
+          "allow_free_text": true,
+          "allowed_decisions": [],
+          "attachments": [],
+          "choice_mode": "single",
+          "choices": [
+            {
+              "description": "Safe test target",
+              "label": "Staging",
+              "option_id": "staging",
+              "recommended": false,
+              "selected_by_default": false
+            },
+            {
+              "label": "Production",
+              "option_id": "prod",
+              "recommended": false,
+              "selected_by_default": false
+            }
+          ],
+          "message": "Which environment should I use?",
+          "message_class": "TaskQuery",
+          "parent_task_id": "task_in_top",
+          "query_reason": "clarification",
+          "query_type": "request",
+          "selected_choice_ids": [],
+          "task_query_id": "<gen:task_query_id>"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "task_query",
+          "task_query": {
+            "allow_free_text": true,
+            "allowed_decisions": [],
+            "attachments": [],
+            "choice_mode": "single",
+            "choices": [
+              {
+                "description": "Safe test target",
+                "label": "Staging",
+                "option_id": "staging",
+                "recommended": false,
+                "selected_by_default": false
+              },
+              {
+                "description": null,
+                "label": "Production",
+                "option_id": "prod",
+                "recommended": false,
+                "selected_by_default": false
+              }
+            ],
+            "message": "Which environment should I use?",
+            "message_class": "TaskQuery",
+            "parent_task_id": "task_in_top",
+            "query_reason": "clarification",
+            "query_type": "request",
+            "recoverable_pause_trigger": null,
+            "replied_message": null,
+            "selected_choice_ids": [],
+            "task_query_id": "<gen:task_query_id>"
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "lead_task_query_response": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "allow_free_text": true,
+          "allowed_decisions": [],
+          "attachments": [],
+          "choice_mode": null,
+          "choices": [],
+          "message": "Use staging.",
+          "message_class": "TaskQuery",
+          "parent_task_id": "task_in_parent",
+          "query_reason": "clarification",
+          "query_type": "response",
+          "recoverable_pause_trigger": null,
+          "replied_message": null,
+          "selected_choice_ids": [
+            "staging"
+          ],
+          "task_query_id": "query_in_1"
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "task_query",
+        "task_query": {
+          "allow_free_text": true,
+          "allowed_decisions": [],
+          "attachments": [],
+          "choices": [],
+          "message": "Use staging.",
+          "message_class": "TaskQuery",
+          "parent_task_id": "task_in_parent",
+          "query_reason": "clarification",
+          "query_type": "response",
+          "selected_choice_ids": [
+            "staging"
+          ],
+          "task_query_id": "query_in_1"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "task_query",
+          "task_query": {
+            "allow_free_text": true,
+            "allowed_decisions": [],
+            "attachments": [],
+            "choice_mode": null,
+            "choices": [],
+            "message": "Use staging.",
+            "message_class": "TaskQuery",
+            "parent_task_id": "task_in_parent",
+            "query_reason": "clarification",
+            "query_type": "response",
+            "recoverable_pause_trigger": null,
+            "replied_message": null,
+            "selected_choice_ids": [
+              "staging"
+            ],
+            "task_query_id": "query_in_1"
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "lead_task_response_str": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": "All set.",
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_top",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "task_response",
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": "All set.",
+          "message_class": "Task",
+          "task_id": "task_in_top",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "task_response",
+          "after_action_report": null,
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": "All set.",
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": null,
+            "task_id": "task_in_top",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "lead_task_response_structured_answer_and_aar": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": {
+            "answer": "Escalation answered.",
+            "attachments": [],
+            "message_class": "TaskAnswer",
+            "tools_used": [
+              "set_up_tools"
+            ]
+          },
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_child",
+          "task_plan": "Resolved worker escalation.",
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "task_response",
+        "after_action_report": {
+          "durable_context_candidates": [
+            "Use account link first."
+          ],
+          "evidence_refs": [
+            "task_in_child"
+          ],
+          "message_class": "AfterActionReport",
+          "recommended_importance": "high",
+          "report_id": "<gen:aar>",
+          "risks_or_followups": [
+            "Verify token expiry."
+          ],
+          "summary": "Reusable lesson from escalation."
+        },
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": {
+            "answer": "Escalation answered.",
+            "attachments": [],
+            "message_class": "TaskAnswer",
+            "tools_used": [
+              "set_up_tools"
+            ]
+          },
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "task_id": "task_in_child",
+          "task_plan": "Resolved worker escalation.",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "task_response",
+          "after_action_report": {
+            "durable_context_candidates": [
+              "Use account link first."
+            ],
+            "evidence_refs": [
+              "task_in_child"
+            ],
+            "message_class": "AfterActionReport",
+            "parent_task_id": null,
+            "recommended_importance": "high",
+            "report_id": "<gen:aar>",
+            "risks_or_followups": [
+              "Verify token expiry."
+            ],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_task_id": null,
+            "summary": "Reusable lesson from escalation."
+          },
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": {
+              "answer": "Escalation answered.",
+              "attachments": [],
+              "message_class": "TaskAnswer",
+              "tools_used": [
+                "set_up_tools"
+              ]
+            },
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": "task_in_parent",
+            "problem_statement": null,
+            "task_id": "task_in_child",
+            "task_plan": "Resolved worker escalation.",
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "supplied_aar_runtime_fields": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": "Done.",
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_child",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "task_response",
+        "after_action_report": {
+          "durable_context_candidates": [],
+          "evidence_refs": [],
+          "message_class": "AfterActionReport",
+          "parent_task_id": "task_in_parent",
+          "recommended_importance": "normal",
+          "report_id": "aar_custom_1",
+          "risks_or_followups": [],
+          "source_agent_id": "worker_custom_id",
+          "source_agent_name": "WorkerCustomName",
+          "source_named_agent_type": "WebResearchAgent",
+          "source_task_id": "task_in_child",
+          "summary": "Supplied AAR metadata."
+        },
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": "Done.",
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "task_id": "task_in_child",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "task_response",
+          "after_action_report": {
+            "durable_context_candidates": [],
+            "evidence_refs": [],
+            "message_class": "AfterActionReport",
+            "parent_task_id": "task_in_parent",
+            "recommended_importance": "normal",
+            "report_id": "aar_custom_1",
+            "risks_or_followups": [],
+            "source_agent_id": "worker_custom_id",
+            "source_agent_name": "WorkerCustomName",
+            "source_named_agent_type": "WebResearchAgent",
+            "source_task_id": "task_in_child",
+            "summary": "Supplied AAR metadata."
+          },
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": "Done.",
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": "task_in_parent",
+            "problem_statement": null,
+            "task_id": "task_in_child",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "supplied_credential_runtime_fields_and_extra_compat": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "automation_steps": [],
+          "continue_task": false,
+          "credential_key": "acme_key",
+          "credential_request_id": "cred_custom_1",
+          "display_name": null,
+          "expires_at": null,
+          "fields": [],
+          "flow": "credential_collection",
+          "message_class": "SecureCredentialCollectionRequest",
+          "parent_task_id": "task_custom_parent",
+          "purpose": "Read Acme.",
+          "request_type": "request",
+          "save_template_variant_on_approval": false,
+          "service_name": "Acme",
+          "signup_url": null,
+          "source": null,
+          "source_item_id": null,
+          "source_item_name": null,
+          "store_target": "default",
+          "template_reference": null,
+          "template_variant": null,
+          "user_approved": false
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "secure_credential_collection_request",
+        "secure_credential_collection_request": {
+          "automation_steps": [],
+          "continue_task": false,
+          "credential_key": "acme_key",
+          "credential_request_id": "cred_custom_1",
+          "fields": [],
+          "flow": "credential_collection",
+          "message_class": "SecureCredentialCollectionRequest",
+          "parent_task_id": "task_custom_parent",
+          "purpose": "Read Acme.",
+          "request_type": "request",
+          "save_template_variant_on_approval": false,
+          "service_name": "Acme",
+          "store_target": "default",
+          "user_approved": false
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "secure_credential_collection_request",
+          "secure_credential_collection_request": {
+            "automation_steps": [],
+            "continue_task": false,
+            "credential_key": "acme_key",
+            "credential_request_id": "cred_custom_1",
+            "display_name": null,
+            "expires_at": null,
+            "fields": [],
+            "flow": "credential_collection",
+            "message_class": "SecureCredentialCollectionRequest",
+            "parent_task_id": "task_custom_parent",
+            "purpose": "Read Acme.",
+            "request_type": "request",
+            "save_template_variant_on_approval": false,
+            "service_name": "Acme",
+            "signup_url": null,
+            "source": null,
+            "source_item_id": null,
+            "source_item_name": null,
+            "store_target": "default",
+            "template_reference": null,
+            "template_variant": null,
+            "user_approved": false
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "supplied_escalation_id_and_extra_compat": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": null,
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": "Need clarification.",
+          "replied_message": null,
+          "task_id": "<gen:task_id>",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "request",
+          "thoughts_info": null
+        },
+        "msg_meta": {
+          "conversation_id": null,
+          "followup_to_task_id": null,
+          "from_agent_name": null,
+          "gateway_context": null,
+          "is_response_requested": false,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "mgr_custom_1",
+            "escalation_type": "needs_user_input",
+            "original_requester": "worker_task",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": "WorkerOne",
+            "source_named_agent_type": null,
+            "source_schedule_id": null,
+            "source_task_id": null,
+            "target_specialist_type": null
+          },
+          "message_class": "MessageMeta",
+          "msg_correlation_id": null,
+          "objective_id": null,
+          "objective_work_session_id": null,
+          "redispatch_notice": null,
+          "request_timezone": null,
+          "requester_type": "agent_req",
+          "to_agent_name": null,
+          "to_named_agent_type": "TeamArchitect"
+        }
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "delegate_task",
+        "manager_escalation": {
+          "choices": [],
+          "escalation_id": "mgr_custom_1",
+          "escalation_type": "needs_user_input",
+          "original_requester": "worker_task",
+          "proposed_config_changes": [],
+          "source_agent_name": "WorkerOne"
+        },
+        "requester_type": "agent_req",
+        "target_named_agent_type": "TeamArchitect",
+        "task": {
+          "message_class": "Task",
+          "problem_statement": "Need clarification.",
+          "task_type": "request"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "delegate_task",
+          "attachment_ids": null,
+          "check_back_after_minutes": null,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "mgr_custom_1",
+            "escalation_type": "needs_user_input",
+            "original_requester": "worker_task",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": "WorkerOne",
+            "source_named_agent_type": null,
+            "source_schedule_id": null,
+            "source_task_id": null,
+            "target_specialist_type": null
+          },
+          "requester_type": "agent_req",
+          "target_agent_name": null,
+          "target_named_agent_type": "TeamArchitect",
+          "task": {
+            "answer": null,
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Need clarification.",
+            "task_id": null,
+            "task_plan": null,
+            "task_type": "request",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "supplied_schedule_created_at_only": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "claim_agent_id": null,
+          "claim_named_agent_type": null,
+          "claim_team_id": null,
+          "created_at": "2026-12-25T09:00:00Z",
+          "cron_expression": null,
+          "cron_timezone": null,
+          "enabled": true,
+          "expires_at_utc": null,
+          "install_mode": "replace",
+          "interval_ms": null,
+          "management_class": "user",
+          "message_class": "ScheduledMessage",
+          "next_fire_at": null,
+          "objective_id": null,
+          "paused_until": null,
+          "payload": {
+            "answer": null,
+            "attachments": [],
+            "errors": null,
+            "execution_digest": null,
+            "execution_history": [],
+            "failure": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Fire at created_at.",
+            "replied_message": null,
+            "task_id": "<gen:task_id>",
+            "task_plan": null,
+            "task_state": [],
+            "task_type": "request",
+            "thoughts_info": null
+          },
+          "payload_header": null,
+          "payload_meta": null,
+          "repeat_count": 1,
+          "schedule_id": "<gen:sched>",
+          "schedule_memory": null,
+          "schedule_name": null,
+          "system_schedule_kind": null,
+          "timing_revision": 0
+        },
+        "msg_meta": null
+      },
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": "Scheduled.",
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_top",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "schedule_message",
+        "scheduled_message": {
+          "created_at": "2026-12-25T09:00:00Z",
+          "enabled": true,
+          "message_class": "ScheduledMessage",
+          "payload": {
+            "message_class": "Task",
+            "problem_statement": "Fire at created_at.",
+            "task_type": "request"
+          },
+          "repeat_count": 1,
+          "schedule_id": "<gen:sched>"
+        }
+      },
+      {
+        "action_type": "task_response",
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": "Scheduled.",
+          "message_class": "Task",
+          "task_id": "task_in_top",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "schedule_message",
+          "scheduled_message": {
+            "created_at": "2026-12-25T09:00:00Z",
+            "cron_expression": null,
+            "enabled": true,
+            "interval_ms": null,
+            "message_class": "ScheduledMessage",
+            "next_fire_at": null,
+            "payload": {
+              "answer": null,
+              "errors": null,
+              "message_class": "Task",
+              "parent_task_id": null,
+              "problem_statement": "Fire at created_at.",
+              "task_id": null,
+              "task_plan": null,
+              "task_type": "request",
+              "thoughts_info": null
+            },
+            "repeat_count": 1,
+            "schedule_id": "<gen:sched>"
+          }
+        },
+        {
+          "action_type": "task_response",
+          "after_action_report": null,
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": "Scheduled.",
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": null,
+            "task_id": "task_in_top",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    },
+    "schedule_timings": [
+      {
+        "enabled": true,
+        "timing": {
+          "at": "2026-12-25T09:00:00.000Z",
+          "kind": "once"
+        }
+      }
+    ]
+  },
+  "supplied_signup_runtime_fields_and_extra_compat": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "automation_steps": [],
+          "credential_key": "acme_signup",
+          "desired_username": null,
+          "message_class": "SignupAutomationRequest",
+          "parent_task_id": "task_custom_parent",
+          "password_field_name": "password",
+          "request_type": "request",
+          "service_name": "Acme",
+          "signup_request_id": "signup_custom_1",
+          "signup_url": "https://acme.example.com/signup",
+          "store_target": "default",
+          "user_approved": false
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "signup_automation_request",
+        "signup_automation_request": {
+          "automation_steps": [],
+          "credential_key": "acme_signup",
+          "message_class": "SignupAutomationRequest",
+          "parent_task_id": "task_custom_parent",
+          "password_field_name": "password",
+          "request_type": "request",
+          "service_name": "Acme",
+          "signup_request_id": "signup_custom_1",
+          "signup_url": "https://acme.example.com/signup",
+          "store_target": "default",
+          "user_approved": false
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "signup_automation_request",
+          "signup_automation_request": {
+            "automation_steps": [],
+            "credential_key": "acme_signup",
+            "desired_username": null,
+            "message_class": "SignupAutomationRequest",
+            "parent_task_id": "task_custom_parent",
+            "password_field_name": "password",
+            "request_type": "request",
+            "service_name": "Acme",
+            "signup_request_id": "signup_custom_1",
+            "signup_url": "https://acme.example.com/signup",
+            "store_target": "default",
+            "user_approved": false
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "supplied_task_answer_message_class": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": {
+            "answer": "Explicit message_class accepted.",
+            "attachments": [],
+            "message_class": "TaskAnswer",
+            "tools_used": [
+              "search"
+            ]
+          },
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_top",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "task_response",
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": {
+            "answer": "Explicit message_class accepted.",
+            "attachments": [],
+            "message_class": "TaskAnswer",
+            "tools_used": [
+              "search"
+            ]
+          },
+          "message_class": "Task",
+          "task_id": "task_in_top",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "task_response",
+          "after_action_report": null,
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": {
+              "answer": "Explicit message_class accepted.",
+              "attachments": [],
+              "message_class": "TaskAnswer",
+              "tools_used": [
+                "search"
+              ]
+            },
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": null,
+            "task_id": "task_in_top",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "worker_delegate_task_with_escalation_and_attachments": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": null,
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": "Need specialist with attached file.",
+          "replied_message": null,
+          "task_id": "<gen:task_id>",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "request",
+          "thoughts_info": null
+        },
+        "msg_meta": {
+          "conversation_id": null,
+          "followup_to_task_id": null,
+          "from_agent_name": null,
+          "gateway_context": null,
+          "is_response_requested": false,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "needs_specialist_support",
+            "original_requester": "worker_task",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": null,
+            "source_task_id": null,
+            "target_specialist_type": "CodeWritingAgent"
+          },
+          "message_class": "MessageMeta",
+          "msg_correlation_id": null,
+          "objective_id": null,
+          "objective_work_session_id": null,
+          "redispatch_notice": null,
+          "request_timezone": null,
+          "requester_type": null,
+          "to_agent_name": null,
+          "to_named_agent_type": "TeamArchitect"
+        }
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "delegate_task",
+        "attachment_ids": [
+          "att_report"
+        ],
+        "manager_escalation": {
+          "choices": [],
+          "escalation_id": "<gen:mgr_escalate>",
+          "escalation_type": "needs_specialist_support",
+          "original_requester": "worker_task",
+          "proposed_config_changes": [],
+          "target_specialist_type": "CodeWritingAgent"
+        },
+        "target_named_agent_type": "TeamArchitect",
+        "task": {
+          "message_class": "Task",
+          "problem_statement": "Need specialist with attached file.",
+          "task_type": "request"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "delegate_task",
+          "attachment_ids": [
+            "att_report"
+          ],
+          "check_back_after_minutes": null,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "needs_specialist_support",
+            "original_requester": "worker_task",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": null,
+            "source_task_id": null,
+            "target_specialist_type": "CodeWritingAgent"
+          },
+          "requester_type": null,
+          "target_agent_name": null,
+          "target_named_agent_type": "TeamArchitect",
+          "task": {
+            "answer": null,
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Need specialist with attached file.",
+            "task_id": null,
+            "task_plan": null,
+            "task_type": "request",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "worker_manager_escalation_scheduled": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": null,
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": "Scheduled job needs user decision.",
+          "replied_message": null,
+          "task_id": "<gen:task_id>",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "request",
+          "thoughts_info": null
+        },
+        "msg_meta": {
+          "conversation_id": null,
+          "followup_to_task_id": null,
+          "from_agent_name": null,
+          "gateway_context": null,
+          "is_response_requested": false,
+          "manager_escalation": {
+            "choice_mode": "single",
+            "choices": [
+              {
+                "description": null,
+                "label": "Retry now",
+                "option_id": "retry",
+                "recommended": false,
+                "selected_by_default": false
+              },
+              {
+                "description": null,
+                "label": "Skip today",
+                "option_id": "skip",
+                "recommended": false,
+                "selected_by_default": false
+              }
+            ],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "needs_user_input",
+            "original_requester": "worker_schedule",
+            "proposed_config_changes": [],
+            "source_agent_id": "agent_worker_1",
+            "source_agent_name": "WebWorker",
+            "source_named_agent_type": "WebResearchAgent",
+            "source_schedule_id": "sched_daily_1",
+            "source_task_id": "task_in_top",
+            "target_specialist_type": null
+          },
+          "message_class": "MessageMeta",
+          "msg_correlation_id": null,
+          "objective_id": null,
+          "objective_work_session_id": null,
+          "redispatch_notice": null,
+          "request_timezone": null,
+          "requester_type": "agent_req",
+          "to_agent_name": null,
+          "to_named_agent_type": "TeamArchitect"
+        }
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "delegate_task",
+        "manager_escalation": {
+          "choice_mode": "single",
+          "choices": [
+            {
+              "label": "Retry now",
+              "option_id": "retry",
+              "recommended": false,
+              "selected_by_default": false
+            },
+            {
+              "label": "Skip today",
+              "option_id": "skip",
+              "recommended": false,
+              "selected_by_default": false
+            }
+          ],
+          "escalation_id": "<gen:mgr_escalate>",
+          "escalation_type": "needs_user_input",
+          "original_requester": "worker_schedule",
+          "proposed_config_changes": [],
+          "source_agent_id": "agent_worker_1",
+          "source_agent_name": "WebWorker",
+          "source_named_agent_type": "WebResearchAgent",
+          "source_schedule_id": "sched_daily_1",
+          "source_task_id": "task_in_top"
+        },
+        "requester_type": "agent_req",
+        "target_named_agent_type": "TeamArchitect",
+        "task": {
+          "message_class": "Task",
+          "problem_statement": "Scheduled job needs user decision.",
+          "task_type": "request"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "delegate_task",
+          "attachment_ids": null,
+          "check_back_after_minutes": null,
+          "manager_escalation": {
+            "choice_mode": "single",
+            "choices": [
+              {
+                "description": null,
+                "label": "Retry now",
+                "option_id": "retry",
+                "recommended": false,
+                "selected_by_default": false
+              },
+              {
+                "description": null,
+                "label": "Skip today",
+                "option_id": "skip",
+                "recommended": false,
+                "selected_by_default": false
+              }
+            ],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "needs_user_input",
+            "original_requester": "worker_schedule",
+            "proposed_config_changes": [],
+            "source_agent_id": "agent_worker_1",
+            "source_agent_name": "WebWorker",
+            "source_named_agent_type": "WebResearchAgent",
+            "source_schedule_id": "sched_daily_1",
+            "source_task_id": "task_in_top",
+            "target_specialist_type": null
+          },
+          "requester_type": "agent_req",
+          "target_agent_name": null,
+          "target_named_agent_type": "TeamArchitect",
+          "task": {
+            "answer": null,
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Scheduled job needs user decision.",
+            "task_id": null,
+            "task_plan": null,
+            "task_type": "request",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "worker_manager_escalation_worker_result_batch": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": null,
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": "Daily monitor found 1 change.",
+          "replied_message": null,
+          "task_id": "<gen:task_id>",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "request",
+          "thoughts_info": null
+        },
+        "msg_meta": {
+          "conversation_id": null,
+          "followup_to_task_id": null,
+          "from_agent_name": null,
+          "gateway_context": null,
+          "is_response_requested": false,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "worker_result",
+            "original_requester": "worker_schedule",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": "sched_daily_1",
+            "source_task_id": null,
+            "target_specialist_type": null
+          },
+          "message_class": "MessageMeta",
+          "msg_correlation_id": null,
+          "objective_id": null,
+          "objective_work_session_id": null,
+          "redispatch_notice": null,
+          "request_timezone": null,
+          "requester_type": "agent_req",
+          "to_agent_name": null,
+          "to_named_agent_type": "TeamArchitect"
+        }
+      },
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": "Reported change to TeamArchitect.",
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_top",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "delegate_task",
+        "manager_escalation": {
+          "choices": [],
+          "escalation_id": "<gen:mgr_escalate>",
+          "escalation_type": "worker_result",
+          "original_requester": "worker_schedule",
+          "proposed_config_changes": [],
+          "source_schedule_id": "sched_daily_1"
+        },
+        "requester_type": "agent_req",
+        "target_named_agent_type": "TeamArchitect",
+        "task": {
+          "message_class": "Task",
+          "problem_statement": "Daily monitor found 1 change.",
+          "task_type": "request"
+        }
+      },
+      {
+        "action_type": "task_response",
+        "suppress_outbound_dispatch": true,
+        "task": {
+          "answer": "Reported change to TeamArchitect.",
+          "message_class": "Task",
+          "task_id": "task_in_top",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "delegate_task",
+          "attachment_ids": null,
+          "check_back_after_minutes": null,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "worker_result",
+            "original_requester": "worker_schedule",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": "sched_daily_1",
+            "source_task_id": null,
+            "target_specialist_type": null
+          },
+          "requester_type": "agent_req",
+          "target_agent_name": null,
+          "target_named_agent_type": "TeamArchitect",
+          "task": {
+            "answer": null,
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Daily monitor found 1 change.",
+            "task_id": null,
+            "task_plan": null,
+            "task_type": "request",
+            "thoughts_info": null
+          }
+        },
+        {
+          "action_type": "task_response",
+          "after_action_report": null,
+          "suppress_outbound_dispatch": true,
+          "task": {
+            "answer": "Reported change to TeamArchitect.",
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": null,
+            "task_id": "task_in_top",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "worker_noop": {
+    "comms_messages": [
+      null
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "noop",
+        "reason": "No action needed."
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "noop",
+          "reason": "No action needed."
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "worker_schedule_message_cron_with_response": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "claim_agent_id": null,
+          "claim_named_agent_type": null,
+          "claim_team_id": null,
+          "created_at": "<gen:created_at>",
+          "cron_expression": "0 9 * * 1-5",
+          "cron_timezone": null,
+          "enabled": true,
+          "expires_at_utc": null,
+          "install_mode": "replace",
+          "interval_ms": null,
+          "management_class": "user",
+          "message_class": "ScheduledMessage",
+          "next_fire_at": null,
+          "objective_id": null,
+          "paused_until": null,
+          "payload": {
+            "answer": null,
+            "attachments": [],
+            "errors": null,
+            "execution_digest": null,
+            "execution_history": [],
+            "failure": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Build weekday digest.",
+            "replied_message": null,
+            "task_id": "<gen:task_id>",
+            "task_plan": null,
+            "task_state": [],
+            "task_type": "request",
+            "thoughts_info": null
+          },
+          "payload_header": null,
+          "payload_meta": null,
+          "repeat_count": 1,
+          "schedule_id": "<gen:sched>",
+          "schedule_memory": null,
+          "schedule_name": null,
+          "system_schedule_kind": null,
+          "timing_revision": 0
+        },
+        "msg_meta": null
+      },
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": "Digest schedule installed.",
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_child",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "schedule_message",
+        "scheduled_message": {
+          "cron_expression": "0 9 * * 1-5",
+          "enabled": true,
+          "message_class": "ScheduledMessage",
+          "payload": {
+            "message_class": "Task",
+            "problem_statement": "Build weekday digest.",
+            "task_type": "request"
+          },
+          "repeat_count": 1,
+          "schedule_id": "<gen:sched>"
+        }
+      },
+      {
+        "action_type": "task_response",
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": "Digest schedule installed.",
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "task_id": "task_in_child",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "schedule_message",
+          "scheduled_message": {
+            "created_at": null,
+            "cron_expression": "0 9 * * 1-5",
+            "enabled": true,
+            "interval_ms": null,
+            "message_class": "ScheduledMessage",
+            "next_fire_at": null,
+            "payload": {
+              "answer": null,
+              "errors": null,
+              "message_class": "Task",
+              "parent_task_id": null,
+              "problem_statement": "Build weekday digest.",
+              "task_id": null,
+              "task_plan": null,
+              "task_type": "request",
+              "thoughts_info": null
+            },
+            "repeat_count": 1,
+            "schedule_id": "<gen:sched>"
+          }
+        },
+        {
+          "action_type": "task_response",
+          "after_action_report": null,
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": "Digest schedule installed.",
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": "task_in_parent",
+            "problem_statement": null,
+            "task_id": "task_in_child",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    },
+    "schedule_timings": [
+      {
+        "enabled": true,
+        "timing": {
+          "expression": "0 9 * * 1-5",
+          "kind": "cron",
+          "time_zone": "UTC"
+        }
+      }
+    ]
+  },
+  "worker_task_query_request": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "allow_free_text": true,
+          "allowed_decisions": [],
+          "attachments": [],
+          "choice_mode": null,
+          "choices": [],
+          "message": "Confirm target repository branch.",
+          "message_class": "TaskQuery",
+          "parent_task_id": "task_in_child",
+          "query_reason": "clarification",
+          "query_type": "request",
+          "recoverable_pause_trigger": null,
+          "replied_message": null,
+          "selected_choice_ids": [],
+          "task_query_id": "<gen:task_query_id>"
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "task_query",
+        "task_query": {
+          "allow_free_text": true,
+          "allowed_decisions": [],
+          "attachments": [],
+          "choices": [],
+          "message": "Confirm target repository branch.",
+          "message_class": "TaskQuery",
+          "parent_task_id": "task_in_child",
+          "query_reason": "clarification",
+          "query_type": "request",
+          "selected_choice_ids": [],
+          "task_query_id": "<gen:task_query_id>"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "task_query",
+          "task_query": {
+            "allow_free_text": true,
+            "allowed_decisions": [],
+            "attachments": [],
+            "choice_mode": null,
+            "choices": [],
+            "message": "Confirm target repository branch.",
+            "message_class": "TaskQuery",
+            "parent_task_id": "task_in_child",
+            "query_reason": "clarification",
+            "query_type": "request",
+            "recoverable_pause_trigger": null,
+            "replied_message": null,
+            "selected_choice_ids": [],
+            "task_query_id": "<gen:task_query_id>"
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "worker_task_response_with_aar": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": {
+            "answer": "Completed the research.",
+            "attachments": [],
+            "message_class": "TaskAnswer",
+            "tools_used": [
+              "web_search"
+            ]
+          },
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_child",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "task_response",
+        "after_action_report": {
+          "durable_context_candidates": [
+            "Use cursor param, not offset."
+          ],
+          "evidence_refs": [
+            "https://docs.example.com/api"
+          ],
+          "message_class": "AfterActionReport",
+          "recommended_importance": "normal",
+          "report_id": "<gen:aar>",
+          "risks_or_followups": [
+            "Rate limit is 60/min."
+          ],
+          "summary": "API requires pagination cursor."
+        },
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": {
+            "answer": "Completed the research.",
+            "attachments": [],
+            "message_class": "TaskAnswer",
+            "tools_used": [
+              "web_search"
+            ]
+          },
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "task_id": "task_in_child",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "task_response",
+          "after_action_report": {
+            "durable_context_candidates": [
+              "Use cursor param, not offset."
+            ],
+            "evidence_refs": [
+              "https://docs.example.com/api"
+            ],
+            "message_class": "AfterActionReport",
+            "parent_task_id": null,
+            "recommended_importance": "normal",
+            "report_id": "<gen:aar>",
+            "risks_or_followups": [
+              "Rate limit is 60/min."
+            ],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_task_id": null,
+            "summary": "API requires pagination cursor."
+          },
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": {
+              "answer": "Completed the research.",
+              "attachments": [],
+              "message_class": "TaskAnswer",
+              "tools_used": [
+                "web_search"
+              ]
+            },
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": "task_in_parent",
+            "problem_statement": null,
+            "task_id": "task_in_child",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  }
+}
