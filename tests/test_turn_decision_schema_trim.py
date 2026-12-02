@@ -13,19 +13,50 @@ golden case exercises the full path from model-facing structured output through:
 Masking hides only newly generated random IDs and auto-generated default
 timestamps when omitted from input; ``parent_task_id``, ``source_*`` fields,
 ``original_requester``, and explicitly supplied IDs or timestamps are never masked.
+
+Refreshing the golden fixture after intentional contract changes
+----------------------------------------------------------------
+When a future change intentionally adds an optional field to ``Task``,
+``MessageMeta``, ``ScheduledMessage``, or another serialized contract model,
+refresh ``tests/fixtures/turn_decision_schema_trim_golden.json`` with::
+
+    PATH="$PWD/.venv/bin:$PATH" python3 tests/test_turn_decision_schema_trim.py --update-golden
+
+Review the resulting fixture diff carefully before committing:
+- Only expected additions (for example a new optional field defaulting to
+  ``null``/``[]``) or deliberate behavior changes should appear.
+- Verify ``action_type``, ``parent_task_id``, ``source_*``,
+  ``original_requester``, ``repairs``, ``schedule_timings``, ``msg_meta``,
+  and existing ``msg_content`` values have not drifted unexpectedly.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import pytest
+from strands.models._strict_schema import ensure_strict_json_schema
+from strands.models.anthropic import AnthropicModel
+from strands.models.bedrock import BedrockModel
+from strands.models.gemini import GeminiModel
+from strands.models.litellm import LiteLLMModel
+from strands.models.openai import OpenAIModel
+from strands.models.openai_responses import OpenAIResponsesModel
+from strands.tools.structured_output._structured_output_context import (
+    StructuredOutputContext,
+)
+from strands.tools.structured_output.structured_output_tool import StructuredOutputTool
 from strands.tools.structured_output.structured_output_utils import (
     convert_pydantic_to_tool_spec,
 )
@@ -44,12 +75,18 @@ from custom_agents.structured_llm_messages import (
     ModelAgentTurnDecision,
     ModelWorkerTurnDecision,
     ScheduleMessageAction,
+    StructuredAgentTurnDecision,
+    _strip_schema_titles,
 )
 from custom_agents import turn_action_outbox_runtime
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType
-from scripts.measure_turn_decision_schemas import format_report, measure_all
+from scripts.measure_turn_decision_schemas import (
+    count_schema_titles,
+    format_report,
+    measure_all,
+)
 
 GOLDEN_FIXTURE_PATH = (
     Path(__file__).resolve().parent / "fixtures" / "turn_decision_schema_trim_golden.json"
@@ -180,6 +217,28 @@ GOLDEN_CASES: tuple[GoldenCase, ...] = (
                 }
             ],
             "summary_for_history": "Delegated research.",
+        },
+    ),
+    GoldenCase(
+        case_id="lead_delegate_task_with_manager_escalation",
+        model_cls=ModelAgentTurnDecision,
+        is_team_lead=True,
+        incoming_kind="top_level_task",
+        payload={
+            "selected_message_type": "AgentTurnDecision",
+            "actions": [
+                {
+                    "action_type": "delegate_task",
+                    "task": {
+                        "problem_statement": "Delegate to specialist with escalation metadata.",
+                    },
+                    "target_named_agent_type": "WebResearchAgent",
+                    "manager_escalation": {
+                        "escalation_type": "needs_specialist_support",
+                        "target_specialist_type": "WebResearchAgent",
+                    },
+                }
+            ],
         },
     ),
     GoldenCase(
@@ -569,6 +628,47 @@ GOLDEN_CASES: tuple[GoldenCase, ...] = (
         },
     ),
     GoldenCase(
+        case_id="compat_lead_delegate_task_with_manager_escalation",
+        model_cls=CompatibleModelAgentTurnDecision,
+        is_team_lead=True,
+        incoming_kind="top_level_task",
+        payload={
+            "selected_message_type": "AgentTurnDecision",
+            "actions": [
+                {
+                    "action_type": "delegate_task",
+                    "task": {
+                        "problem_statement": "Delegate to specialist with escalation metadata.",
+                    },
+                    "target_named_agent_type": "WebResearchAgent",
+                    "manager_escalation": {
+                        "escalation_type": "needs_specialist_support",
+                        "target_specialist_type": "WebResearchAgent",
+                    },
+                }
+            ],
+        },
+    ),
+    GoldenCase(
+        case_id="compat_lead_manager_escalation",
+        model_cls=CompatibleModelAgentTurnDecision,
+        is_team_lead=True,
+        incoming_kind="top_level_task",
+        payload={
+            "selected_message_type": "AgentTurnDecision",
+            "actions": [
+                {
+                    "action_type": "manager_escalation",
+                    "task": {"problem_statement": "Escalate for manager review."},
+                    "escalation": {
+                        "escalation_type": "manager_review",
+                        "proposed_config_changes": [{"key": "value"}],
+                    },
+                }
+            ],
+        },
+    ),
+    GoldenCase(
         case_id="compat_lead_task_response_with_aar",
         model_cls=CompatibleModelAgentTurnDecision,
         is_team_lead=True,
@@ -728,6 +828,102 @@ GOLDEN_CASES: tuple[GoldenCase, ...] = (
                         "durable_context_candidates": ["Cache key expires hourly."],
                     },
                 }
+            ],
+        },
+    ),
+    GoldenCase(
+        case_id="compat_worker_task_query",
+        model_cls=CompatibleWorkerTurnDecision,
+        is_team_lead=False,
+        incoming_kind="delegated_task",
+        payload={
+            "selected_message_type": "AgentTurnDecision",
+            "actions": [
+                {
+                    "action_type": "task_query",
+                    "task_query": {
+                        "query_type": "request",
+                        "message": "Confirm branch for compatible worker.",
+                    },
+                }
+            ],
+        },
+    ),
+    GoldenCase(
+        case_id="compat_worker_schedule_message_with_response",
+        model_cls=CompatibleWorkerTurnDecision,
+        is_team_lead=False,
+        incoming_kind="delegated_task",
+        payload={
+            "selected_message_type": "AgentTurnDecision",
+            "actions": [
+                {
+                    "action_type": "schedule_message",
+                    "scheduled_message": {
+                        "payload": {"problem_statement": "Build compatible weekday digest."},
+                        "cron_expression": "0 9 * * 1-5",
+                    },
+                },
+                {
+                    "action_type": "task_response",
+                    "task": {"answer": "Compatible digest schedule installed."},
+                },
+            ],
+        },
+    ),
+    GoldenCase(
+        case_id="compat_worker_noop",
+        model_cls=CompatibleWorkerTurnDecision,
+        is_team_lead=False,
+        incoming_kind="delegated_task",
+        payload={
+            "selected_message_type": "AgentTurnDecision",
+            "actions": [
+                {
+                    "action_type": "noop",
+                    "reason": "No worker action needed.",
+                }
+            ],
+        },
+    ),
+    # FireworksModelAgentTurnDecision is not selected directly by turn.py (which selects
+    # Compatible*), but it is the base class for both Compatible turn-decision models.
+    GoldenCase(
+        case_id="fireworks_lead_delegate_task",
+        model_cls=FireworksModelAgentTurnDecision,
+        is_team_lead=True,
+        incoming_kind="top_level_task",
+        payload={
+            "selected_message_type": "AgentTurnDecision",
+            "actions": [
+                {
+                    "action_type": "delegate_task",
+                    "task": {"problem_statement": "Fireworks delegated task."},
+                    "target_named_agent_type": "WebResearchAgent",
+                    "attachment_ids": ["att_1"],
+                }
+            ],
+        },
+    ),
+    GoldenCase(
+        case_id="fireworks_lead_schedule_message",
+        model_cls=FireworksModelAgentTurnDecision,
+        is_team_lead=True,
+        incoming_kind="top_level_task",
+        payload={
+            "selected_message_type": "AgentTurnDecision",
+            "actions": [
+                {
+                    "action_type": "schedule_message",
+                    "scheduled_message": {
+                        "payload": {"problem_statement": "Fireworks scheduled check."},
+                        "interval_ms": 60000,
+                    },
+                },
+                {
+                    "action_type": "task_response",
+                    "task": {"answer": "Fireworks schedule created."},
+                },
             ],
         },
     ),
@@ -1041,6 +1237,43 @@ def test_dict_branch_accepts_worker_and_lead_turn_decisions() -> None:
     assert lead_cred.actions[0].secure_credential_collection_request.credential_key == "acme_dict"
 
 
+def _action_properties_by_type(schema_json: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Map each ``action_type`` value to that action's schema ``properties`` dict."""
+
+    items_schema = schema_json["properties"]["actions"]["items"]
+    variants = items_schema.get("oneOf")
+    if isinstance(variants, list):
+        by_type: dict[str, dict[str, Any]] = {}
+        for variant in variants:
+            props = variant["properties"]
+            action_type = props["action_type"]["const"]
+            by_type[action_type] = props
+        return by_type
+    props = items_schema["properties"]
+    return {action_type: props for action_type in props["action_type"]["enum"]}
+
+
+def _schema_has_property_path(
+    action_props: dict[str, Any], path: tuple[str, ...]
+) -> bool:
+    """Return True if every dotted segment exists in nested ``properties`` dicts."""
+
+    current_props: dict[str, Any] = action_props
+    for index, segment in enumerate(path):
+        if segment not in current_props:
+            return False
+        if index == len(path) - 1:
+            return True
+        node = current_props[segment]
+        if not isinstance(node, dict):
+            return False
+        nested = node.get("properties")
+        if not isinstance(nested, dict):
+            return False
+        current_props = nested
+    return False
+
+
 @pytest.mark.parametrize(
     ("model_cls", "prompt", "is_team_lead"),
     [
@@ -1066,42 +1299,303 @@ def test_dict_branch_accepts_worker_and_lead_turn_decisions() -> None:
 def test_force_prompts_align_with_model_schema_fields(
     model_cls: type[Any], prompt: str, is_team_lead: bool
 ) -> None:
-    schema_text = json.dumps(convert_pydantic_to_tool_spec(model_cls)["inputSchema"]["json"])
-    assert model_cls.__name__ in prompt
-    assert "selected_message_type" in schema_text
-    for shared_name in (
-        "actions",
-        "action_type",
-        "task_response",
-        "suppress_outbound_dispatch",
-        "task_query",
-        "query_type",
-        "choice_mode",
-        "choices",
-        "delegate_task",
-        "problem_statement",
-        "attachment_ids",
-        "manager_escalation",
-        "escalation",
-        "schedule_message",
-        "scheduled_message",
-        "noop",
-    ):
-        assert shared_name in prompt
-        assert shared_name in schema_text
+    schema_json = convert_pydantic_to_tool_spec(model_cls)["inputSchema"]["json"]
+    root_props = schema_json["properties"]
+    by_action = _action_properties_by_type(schema_json)
+    is_compatible = issubclass(model_cls, FireworksModelAgentTurnDecision)
 
-    if not issubclass(model_cls, FireworksModelAgentTurnDecision):
-        assert "escalation_type" in prompt
-        assert "escalation_type" in schema_text
+    assert model_cls.__name__ in prompt
+    assert "selected_message_type" in root_props
+    assert "actions" in root_props
+
+    # Check every action type and nested field path named in the force prompt against
+    # the matching action's schema properties (not substring matches across the schema).
+    required_prompt_and_schema_paths: tuple[tuple[str, tuple[str, ...], str], ...] = (
+        ("task_response", ("task", "answer"), "`actions[].task.answer`"),
+        ("task_response", ("suppress_outbound_dispatch",), "`suppress_outbound_dispatch=true`"),
+        ("task_query", ("task_query", "query_type"), '`query_type="request"`'),
+        ("task_query", ("task_query", "query_type"), '`query_type="response"`'),
+        ("task_query", ("task_query", "message"), "`actions[].task_query.message`"),
+        ("task_query", ("task_query", "choice_mode"), "`choice_mode`"),
+        ("task_query", ("task_query", "choices"), "`choices`"),
+        ("delegate_task", ("task", "problem_statement"), "`actions[].task.problem_statement`"),
+        ("delegate_task", ("attachment_ids",), "`actions[].attachment_ids`"),
+        ("manager_escalation", ("task", "problem_statement"), 'action_type="manager_escalation"'),
+        ("manager_escalation", ("escalation",), "`escalation`"),
+        ("schedule_message", ("scheduled_message",), "`actions[].scheduled_message`"),
+        ("noop", ("reason",), 'action_type="noop"'),
+    )
+    for action_type, field_path, prompt_phrase in required_prompt_and_schema_paths:
+        assert prompt_phrase in prompt
+        assert action_type in by_action, f"{action_type} missing from {model_cls.__name__}"
+        assert _schema_has_property_path(by_action[action_type], field_path), (
+            f"Path {'.'.join(field_path)} missing on {model_cls.__name__}.{action_type}"
+        )
+
+    assert 'escalation.escalation_type="worker_result"' in prompt
+    if not is_compatible:
+        assert _schema_has_property_path(
+            by_action["manager_escalation"], ("escalation", "escalation_type")
+        )
+        assert _schema_has_property_path(
+            by_action["schedule_message"],
+            ("scheduled_message", "payload", "problem_statement"),
+        )
+    else:
+        assert "never use `actions[].task.response`" in prompt
+        assert "response" not in by_action["task_response"]["task"]["properties"]
 
     if is_team_lead:
-        assert "secure_credential_collection_request" in prompt
-        assert "signup_automation_request" in prompt
-        assert "secure_credential_collection_request" in schema_text
-        assert "signup_automation_request" in schema_text
+        assert "`actions[].secure_credential_collection_request`" in prompt
+        assert "`actions[].signup_automation_request`" in prompt
+        assert _schema_has_property_path(
+            by_action["secure_credential_collection_request"],
+            ("secure_credential_collection_request",),
+        )
+        assert _schema_has_property_path(
+            by_action["signup_automation_request"],
+            ("signup_automation_request",),
+        )
     else:
-        assert "secure_credential_collection_request" not in schema_text
-        assert "signup_automation_request" not in schema_text
+        assert '`actions[].escalation.escalation_type="needs_user_input"`' in prompt
+        assert "secure_credential_collection_request" not in by_action
+        assert "signup_automation_request" not in by_action
+        for props in by_action.values():
+            assert "secure_credential_collection_request" not in props
+            assert "signup_automation_request" not in props
+
+
+ALL_MODEL_DECISION_CLASSES: tuple[type[Any], ...] = (
+    ModelAgentTurnDecision,
+    ModelWorkerTurnDecision,
+    CompatibleModelAgentTurnDecision,
+    CompatibleWorkerTurnDecision,
+    FireworksModelAgentTurnDecision,
+)
+
+
+@pytest.mark.parametrize("model_cls", ALL_MODEL_DECISION_CLASSES)
+def test_turn_decision_schemas_strip_automatic_titles_only(model_cls: type[Any]) -> None:
+    raw_schema = model_cls.model_json_schema()
+    tool_schema = convert_pydantic_to_tool_spec(model_cls)["inputSchema"]["json"]
+
+    assert count_schema_titles(raw_schema) == 0
+    assert count_schema_titles(tool_schema) == 0
+
+
+def test_strip_schema_titles_preserves_property_named_title_and_leaves_runtime_schema_untouched() -> None:
+    sample = {
+        "title": "RootTitle",
+        "type": "object",
+        "properties": {
+            "title": {"title": "FieldTitle", "type": "string", "description": "Keep field."},
+            "nested": {
+                "title": "NestedTitle",
+                "type": "object",
+                "properties": {"name": {"title": "Name", "type": "string"}},
+            },
+        },
+    }
+    stripped = _strip_schema_titles(sample)
+    assert "title" not in stripped
+    assert "title" in stripped["properties"]
+    assert stripped["properties"]["title"] == {
+        "type": "string",
+        "description": "Keep field.",
+    }
+    assert stripped["properties"]["nested"]["properties"]["name"] == {"type": "string"}
+    # Internal runtime decision models must not be modified by model-facing schema trimming.
+    assert count_schema_titles(StructuredAgentTurnDecision.model_json_schema()) > 0
+
+
+def test_discriminated_union_and_compatible_action_types_intact() -> None:
+    lead_spec = convert_pydantic_to_tool_spec(ModelAgentTurnDecision)["inputSchema"]["json"]
+    worker_spec = convert_pydantic_to_tool_spec(ModelWorkerTurnDecision)["inputSchema"]["json"]
+
+    for spec, expected_types in (
+        (
+            lead_spec,
+            {
+                "delegate_task",
+                "manager_escalation",
+                "task_response",
+                "task_query",
+                "schedule_message",
+                "secure_credential_collection_request",
+                "signup_automation_request",
+                "noop",
+            },
+        ),
+        (
+            worker_spec,
+            {
+                "delegate_task",
+                "manager_escalation",
+                "task_response",
+                "task_query",
+                "schedule_message",
+                "noop",
+            },
+        ),
+    ):
+        variants = spec["properties"]["actions"]["items"]["oneOf"]
+        assert isinstance(variants, list)
+        seen = {variant["properties"]["action_type"]["const"] for variant in variants}
+        assert seen == expected_types
+
+    for compat_cls, expected_types in (
+        (
+            CompatibleModelAgentTurnDecision,
+            {
+                "delegate_task",
+                "manager_escalation",
+                "task_response",
+                "task_query",
+                "schedule_message",
+                "secure_credential_collection_request",
+                "signup_automation_request",
+                "noop",
+            },
+        ),
+        (
+            FireworksModelAgentTurnDecision,
+            {
+                "delegate_task",
+                "manager_escalation",
+                "task_response",
+                "task_query",
+                "schedule_message",
+                "secure_credential_collection_request",
+                "signup_automation_request",
+                "noop",
+            },
+        ),
+        (
+            CompatibleWorkerTurnDecision,
+            {
+                "delegate_task",
+                "manager_escalation",
+                "task_response",
+                "task_query",
+                "schedule_message",
+                "noop",
+            },
+        ),
+    ):
+        items = convert_pydantic_to_tool_spec(compat_cls)["inputSchema"]["json"]["properties"][
+            "actions"
+        ]["items"]
+        assert "oneOf" not in items
+        assert set(items["properties"]["action_type"]["enum"]) == expected_types
+
+
+@pytest.mark.parametrize(
+    "case",
+    GOLDEN_CASES,
+    ids=[case.case_id for case in GOLDEN_CASES],
+)
+def test_strands_structured_output_tool_validates_all_golden_cases(
+    case: GoldenCase,
+) -> None:
+    """Every golden payload validates end-to-end through Strands StructuredOutputTool."""
+
+    async def _run() -> tuple[dict[str, Any], Any]:
+        tool = StructuredOutputTool(case.model_cls)
+        context = StructuredOutputContext(case.model_cls)
+        events = [
+            event
+            async for event in tool.stream(
+                {
+                    "toolUseId": f"tu_{case.case_id}",
+                    "name": tool.tool_name,
+                    "input": case.payload,
+                },
+                {},
+                structured_output_context=context,
+            )
+        ]
+        return events[-1].tool_result, context.get_result(f"tu_{case.case_id}")
+
+    tool_result, stored = asyncio.run(_run())
+    assert tool_result["status"] == "success", tool_result
+    assert isinstance(stored, case.model_cls)
+
+
+@pytest.mark.parametrize("model_cls", ALL_MODEL_DECISION_CLASSES)
+def test_provider_tool_spec_formatting_accepts_trimmed_schemas(
+    model_cls: type[Any],
+) -> None:
+    """Anthropic, Bedrock, OpenAI, OpenAI Responses, LiteLLM, Gemini, and strict helpers accept the trimmed tool spec."""
+
+    spec = convert_pydantic_to_tool_spec(model_cls)
+    messages = [{"role": "user", "content": [{"text": "Finish the turn."}]}]
+    tool_choice = {"tool": {"name": spec["name"]}}
+
+    anthropic_model = AnthropicModel(
+        client_args={"api_key": "test-key"},
+        model_id="claude-sonnet-4-5",
+        max_tokens=1024,
+    )
+    anthropic_req = anthropic_model.format_request(
+        messages, [spec], tool_choice=tool_choice
+    )
+    assert anthropic_req["tools"][0]["name"] == model_cls.__name__
+    assert count_schema_titles(anthropic_req["tools"][0]["input_schema"]) == 0
+
+    bedrock_model = BedrockModel(
+        model_id="us.anthropic.claude-sonnet-4-5-v1:0",
+        region_name="us-east-1",
+    )
+    bedrock_req = bedrock_model.format_request(
+        messages, [spec], tool_choice=tool_choice
+    )
+    bedrock_spec = bedrock_req["toolConfig"]["tools"][0]["toolSpec"]
+    assert bedrock_spec["name"] == model_cls.__name__
+    assert count_schema_titles(bedrock_spec["inputSchema"]["json"]) == 0
+
+    openai_model = OpenAIModel(
+        client_args={"api_key": "test-key"},
+        model_id="gpt-4o",
+    )
+    openai_req = openai_model.format_request(
+        messages, [spec], tool_choice=tool_choice
+    )
+    assert openai_req["tools"][0]["function"]["name"] == model_cls.__name__
+    assert count_schema_titles(openai_req["tools"][0]["function"]["parameters"]) == 0
+
+    openai_responses_model = OpenAIResponsesModel(
+        client_args={"api_key": "test-key"},
+        model_id="gpt-5",
+    )
+    openai_responses_req = openai_responses_model._format_request(
+        messages, [spec], tool_choice=tool_choice
+    )
+    assert openai_responses_req["tools"][0]["name"] == model_cls.__name__
+    assert count_schema_titles(openai_responses_req["tools"][0]["parameters"]) == 0
+
+    litellm_model = LiteLLMModel(model_id="openai/gpt-4o")
+    litellm_req = litellm_model.format_request(
+        messages, [spec], tool_choice=tool_choice
+    )
+    assert litellm_req["tools"][0]["function"]["name"] == model_cls.__name__
+    assert count_schema_titles(litellm_req["tools"][0]["function"]["parameters"]) == 0
+
+    gemini_model = GeminiModel(
+        client_args={"api_key": "test-key"},
+        model_id="gemini-2.5-flash",
+    )
+    gemini_tools = gemini_model._format_request_tools([spec])
+    assert gemini_tools and len(gemini_tools) == 1
+
+    strict_bedrock = ensure_strict_json_schema(
+        spec["inputSchema"]["json"], require_all_properties=False
+    )
+    strict_openai = ensure_strict_json_schema(
+        spec["inputSchema"]["json"], require_all_properties=True
+    )
+    assert strict_bedrock["additionalProperties"] is False
+    assert strict_openai["additionalProperties"] is False
+    assert set(strict_openai["required"]) == set(strict_openai["properties"].keys())
 
 
 def test_measurement_script_reports_all_five_models() -> None:
@@ -1133,6 +1627,32 @@ def test_measurement_script_reports_all_five_models() -> None:
         "schedule_message",
         "noop",
     }
+    for row in rows:
+        assert row.title_count == 0
     report = format_report(rows)
     assert "ModelAgentTurnDecision" in report
     assert "ModelWorkerTurnDecision" in report
+
+
+def _write_golden_fixture() -> None:
+    expectations = {case.case_id: _run_golden_case(case) for case in GOLDEN_CASES}
+    GOLDEN_FIXTURE_PATH.write_text(
+        json.dumps(expectations, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Refresh tests/fixtures/turn_decision_schema_trim_golden.json after an intentional contract change."
+    )
+    parser.add_argument(
+        "--update-golden",
+        action="store_true",
+        required=True,
+        help="Re-record all golden expectations from current code.",
+    )
+    args = parser.parse_args()
+    if args.update_golden:
+        _write_golden_fixture()
+        print(f"Updated {len(GOLDEN_CASES)} golden expectations in {GOLDEN_FIXTURE_PATH}")

@@ -7,7 +7,14 @@ from __future__ import annotations
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
-from pydantic.json_schema import SkipJsonSchema
+from pydantic.json_schema import (
+    DEFAULT_REF_TEMPLATE,
+    GenerateJsonSchema,
+    JsonSchemaMode,
+    JsonSchemaValue,
+    SkipJsonSchema,
+)
+from pydantic_core import CoreSchema
 
 from custom_messages.enums import (
     RecoverablePauseTrigger,
@@ -232,6 +239,69 @@ COMPATIBLE_WORKER_TURN_DECISION_FORCE_PROMPT = _turn_decision_force_prompt(
 )
 
 
+_SCHEMA_IDENTIFIER_MAP_KEYS = frozenset(
+    {"properties", "$defs", "definitions", "patternProperties"}
+)
+
+
+def _strip_schema_titles(node: Any, *, in_identifier_map: bool = False) -> Any:
+    """Remove JSON Schema ``title`` annotations without touching identifier map keys."""
+
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for key, value in node.items():
+            if not in_identifier_map and key == "title":
+                continue
+            out[key] = _strip_schema_titles(
+                value,
+                in_identifier_map=(
+                    not in_identifier_map and key in _SCHEMA_IDENTIFIER_MAP_KEYS
+                ),
+            )
+        return out
+    if isinstance(node, list):
+        return [_strip_schema_titles(item, in_identifier_map=False) for item in node]
+    return node
+
+
+class _TurnDecisionJsonSchema(GenerateJsonSchema):
+    """Presentation-only JSON Schema generator for model-facing turn decisions.
+
+    Strips Pydantic's automatic ``title`` annotations from the generated schema
+    while leaving internal message contracts and Pydantic validation unchanged.
+    """
+
+    def generate(
+        self,
+        schema: CoreSchema,
+        mode: JsonSchemaMode = "validation",
+    ) -> JsonSchemaValue:
+        json_schema = super().generate(schema, mode=mode)
+        return _strip_schema_titles(json_schema)
+
+
+class _ModelTurnSchemaBase(BaseModel):
+    """Base class for model-facing turn-decision models using ``_TurnDecisionJsonSchema``."""
+
+    @classmethod
+    def model_json_schema(
+        cls,
+        by_alias: bool = True,
+        ref_template: str = DEFAULT_REF_TEMPLATE,
+        schema_generator: type[GenerateJsonSchema] = _TurnDecisionJsonSchema,
+        mode: JsonSchemaMode = "validation",
+        *,
+        union_format: Literal["any_of", "primitive_type_array"] = "any_of",
+    ) -> Dict[str, Any]:
+        return super().model_json_schema(
+            by_alias=by_alias,
+            ref_template=ref_template,
+            schema_generator=schema_generator,
+            mode=mode,
+            union_format=union_format,
+        )
+
+
 def _require_agent_turn_decision_selector(schema: Dict[str, Any]) -> None:
     """Keep the compatibility selector required and provider-constrained."""
 
@@ -249,7 +319,7 @@ def _require_agent_turn_decision_selector(schema: Dict[str, Any]) -> None:
         required.append("selected_message_type")
 
 
-class ModelTaskRequestPayload(BaseModel):
+class ModelTaskRequestPayload(_ModelTurnSchemaBase):
     """Slim model-facing task request payload."""
 
     model_config = ConfigDict(extra="forbid")
@@ -270,7 +340,7 @@ class ModelTaskRequestPayload(BaseModel):
         )
 
 
-class ModelTaskAnswer(BaseModel):
+class ModelTaskAnswer(_ModelTurnSchemaBase):
     """Model-facing task answer without runtime-only attachment fields."""
 
     model_config = ConfigDict(extra="forbid")
@@ -287,7 +357,7 @@ class ModelTaskAnswer(BaseModel):
         return TaskAnswer(answer=self.answer, tools_used=list(self.tools_used))
 
 
-class ModelTaskResponsePayload(BaseModel):
+class ModelTaskResponsePayload(_ModelTurnSchemaBase):
     """Slim model-facing task response payload."""
 
     model_config = ConfigDict(extra="forbid")
@@ -320,7 +390,7 @@ class ModelTaskResponsePayload(BaseModel):
         )
 
 
-class ModelTaskQueryPayload(BaseModel):
+class ModelTaskQueryPayload(_ModelTurnSchemaBase):
     """Slim model-facing TaskQuery payload."""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -364,7 +434,7 @@ class ModelTaskQueryPayload(BaseModel):
         return TaskQuery(**query_kwargs)
 
 
-class ModelScheduledMessagePayload(BaseModel):
+class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
     """Slim model-facing ScheduledMessage payload: a new schedule.
 
     It has no schedule id, so the action can only create. Before 2026-10-20 it
@@ -695,7 +765,7 @@ DELEGATION_ATTACHMENT_IDS_DESCRIPTION = (
 DelegatedAttachmentId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
-class ModelDelegateTaskAction(BaseModel):
+class ModelDelegateTaskAction(_ModelTurnSchemaBase):
     """Slim model-facing runtime action for delegated Task requests."""
 
     model_config = ConfigDict(extra="forbid")
@@ -734,7 +804,7 @@ class ModelDelegateTaskAction(BaseModel):
         )
 
 
-class ModelManagerEscalationAction(BaseModel):
+class ModelManagerEscalationAction(_ModelTurnSchemaBase):
     """Worker-facing shortcut for manager-mediated escalation."""
 
     model_config = ConfigDict(extra="forbid")
@@ -754,7 +824,7 @@ class ModelManagerEscalationAction(BaseModel):
         )
 
 
-class ModelTaskResponseAction(BaseModel):
+class ModelTaskResponseAction(_ModelTurnSchemaBase):
     """Slim model-facing runtime action for terminal Task responses."""
 
     model_config = ConfigDict(extra="forbid")
@@ -808,7 +878,7 @@ class ModelTaskResponseAction(BaseModel):
         )
 
 
-class ModelTaskQueryAction(BaseModel):
+class ModelTaskQueryAction(_ModelTurnSchemaBase):
     """Slim model-facing runtime action for TaskQuery traffic."""
 
     model_config = ConfigDict(extra="forbid")
@@ -820,7 +890,7 @@ class ModelTaskQueryAction(BaseModel):
         return TaskQueryAction(task_query=self.task_query.to_task_query())
 
 
-class ModelScheduleMessageAction(BaseModel):
+class ModelScheduleMessageAction(_ModelTurnSchemaBase):
     """Slim model-facing runtime action that creates a new schedule (never changes one)."""
 
     model_config = ConfigDict(extra="forbid")
@@ -834,7 +904,7 @@ class ModelScheduleMessageAction(BaseModel):
         )
 
 
-class ModelSecureCredentialCollectionAction(BaseModel):
+class ModelSecureCredentialCollectionAction(_ModelTurnSchemaBase):
     """Model-facing action for gateway-assisted credential collection or deletion forms."""
 
     model_config = ConfigDict(extra="forbid")
@@ -854,7 +924,7 @@ class ModelSecureCredentialCollectionAction(BaseModel):
         )
 
 
-class ModelSignupAutomationAction(BaseModel):
+class ModelSignupAutomationAction(_ModelTurnSchemaBase):
     """Model-facing action for approved signup automation or manual fallback."""
 
     model_config = ConfigDict(extra="forbid")
@@ -866,7 +936,7 @@ class ModelSignupAutomationAction(BaseModel):
         return SignupAutomationAction(signup_automation_request=self.signup_automation_request)
 
 
-class ModelNoOpAction(BaseModel):
+class ModelNoOpAction(_ModelTurnSchemaBase):
     """Model-facing action that records no outbound effect is required."""
 
     model_config = ConfigDict(extra="forbid")
@@ -893,7 +963,7 @@ ModelTurnAction = Annotated[
 ]
 
 
-class ModelAgentTurnDecision(BaseModel):
+class ModelAgentTurnDecision(_ModelTurnSchemaBase):
     """Slim model-facing structured-output contract for one ordered runtime action batch."""
 
     model_config = ConfigDict(extra="forbid")
@@ -964,7 +1034,7 @@ class ModelWorkerTurnDecision(ModelAgentTurnDecision):
     )
 
 
-class FireworksModelTaskPayload(BaseModel):
+class FireworksModelTaskPayload(_ModelTurnSchemaBase):
     """Simple Fireworks-facing task payload without unions or discriminators."""
 
     model_config = ConfigDict(extra="forbid")
@@ -976,7 +1046,7 @@ class FireworksModelTaskPayload(BaseModel):
     thoughts_info: Optional[str] = Field(default=None, description="Optional concise notes relevant to the task.")
 
 
-class FireworksModelTaskQueryPayload(BaseModel):
+class FireworksModelTaskQueryPayload(_ModelTurnSchemaBase):
     """Simple Fireworks-facing TaskQuery payload with required semantic fields."""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -1036,7 +1106,7 @@ CompatibleTurnActionType = Literal[
 ]
 
 
-class FireworksModelTurnAction(BaseModel):
+class FireworksModelTurnAction(_ModelTurnSchemaBase):
     """Fireworks-compatible schema wrapper for one model-facing runtime action.
 
     Fireworks rejects `oneOf` and also rejects schema properties that lose their
@@ -1135,7 +1205,7 @@ class CompatibleModelTurnAction(FireworksModelTurnAction):
     )
 
 
-class FireworksModelAgentTurnDecision(BaseModel):
+class FireworksModelAgentTurnDecision(_ModelTurnSchemaBase):
     """Fireworks-compatible wrapper for `ModelAgentTurnDecision`.
 
     This is not a relaxed transport contract. It only avoids provider-unsupported

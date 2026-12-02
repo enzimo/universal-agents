@@ -182,7 +182,6 @@ def test_compatible_turn_decision_schema_retains_safe_scalar_constraints() -> No
     assert flattened_tool_schema["properties"]["selected_message_type"] == {
         "description": "Always `AgentTurnDecision` for runtime action decisions.",
         "enum": ["AgentTurnDecision"],
-        "title": "Selected Message Type",
         "type": "string",
     }
     assert action_properties["action_type"]["enum"] == [

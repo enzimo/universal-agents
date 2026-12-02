@@ -167,6 +167,244 @@
       "summary_for_history": null
     }
   },
+  "compat_lead_delegate_task_with_manager_escalation": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": null,
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": "Delegate to specialist with escalation metadata.",
+          "replied_message": null,
+          "task_id": "<gen:task_id>",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "request",
+          "thoughts_info": null
+        },
+        "msg_meta": {
+          "conversation_id": null,
+          "followup_to_task_id": null,
+          "from_agent_name": null,
+          "gateway_context": null,
+          "is_response_requested": false,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "needs_specialist_support",
+            "original_requester": "worker_task",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": null,
+            "source_task_id": null,
+            "target_specialist_type": "WebResearchAgent"
+          },
+          "message_class": "MessageMeta",
+          "msg_correlation_id": null,
+          "objective_id": null,
+          "objective_work_session_id": null,
+          "redispatch_notice": null,
+          "request_timezone": null,
+          "requester_type": null,
+          "to_agent_name": null,
+          "to_named_agent_type": "WebResearchAgent"
+        }
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "delegate_task",
+        "manager_escalation": {
+          "choices": [],
+          "escalation_id": "<gen:mgr_escalate>",
+          "escalation_type": "needs_specialist_support",
+          "original_requester": "worker_task",
+          "proposed_config_changes": [],
+          "target_specialist_type": "WebResearchAgent"
+        },
+        "target_named_agent_type": "WebResearchAgent",
+        "task": {
+          "message_class": "Task",
+          "problem_statement": "Delegate to specialist with escalation metadata.",
+          "task_type": "request"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "delegate_task",
+          "attachment_ids": null,
+          "check_back_after_minutes": null,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "needs_specialist_support",
+            "original_requester": "worker_task",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": null,
+            "source_task_id": null,
+            "target_specialist_type": "WebResearchAgent"
+          },
+          "requester_type": null,
+          "target_agent_name": null,
+          "target_named_agent_type": "WebResearchAgent",
+          "task": {
+            "answer": null,
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Delegate to specialist with escalation metadata.",
+            "task_id": null,
+            "task_plan": null,
+            "task_type": "request",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "compat_lead_manager_escalation": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": null,
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": "Escalate for manager review.",
+          "replied_message": null,
+          "task_id": "<gen:task_id>",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "request",
+          "thoughts_info": null
+        },
+        "msg_meta": {
+          "conversation_id": null,
+          "followup_to_task_id": null,
+          "from_agent_name": null,
+          "gateway_context": null,
+          "is_response_requested": false,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "manager_review",
+            "original_requester": "worker_task",
+            "proposed_config_changes": [
+              {
+                "key": "value"
+              }
+            ],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": null,
+            "source_task_id": null,
+            "target_specialist_type": null
+          },
+          "message_class": "MessageMeta",
+          "msg_correlation_id": null,
+          "objective_id": null,
+          "objective_work_session_id": null,
+          "redispatch_notice": null,
+          "request_timezone": null,
+          "requester_type": "agent_req",
+          "to_agent_name": null,
+          "to_named_agent_type": "TeamArchitect"
+        }
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "delegate_task",
+        "manager_escalation": {
+          "choices": [],
+          "escalation_id": "<gen:mgr_escalate>",
+          "escalation_type": "manager_review",
+          "original_requester": "worker_task",
+          "proposed_config_changes": [
+            {
+              "key": "value"
+            }
+          ]
+        },
+        "requester_type": "agent_req",
+        "target_named_agent_type": "TeamArchitect",
+        "task": {
+          "message_class": "Task",
+          "problem_statement": "Escalate for manager review.",
+          "task_type": "request"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "delegate_task",
+          "attachment_ids": null,
+          "check_back_after_minutes": null,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "manager_review",
+            "original_requester": "worker_task",
+            "proposed_config_changes": [
+              {
+                "key": "value"
+              }
+            ],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": null,
+            "source_task_id": null,
+            "target_specialist_type": null
+          },
+          "requester_type": "agent_req",
+          "target_agent_name": null,
+          "target_named_agent_type": "TeamArchitect",
+          "task": {
+            "answer": null,
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Escalate for manager review.",
+            "task_id": null,
+            "task_plan": null,
+            "task_type": "request",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
   "compat_lead_noop": {
     "comms_messages": [
       null
@@ -791,6 +1029,252 @@
       "summary_for_history": null
     }
   },
+  "compat_worker_noop": {
+    "comms_messages": [
+      null
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "noop",
+        "reason": "No worker action needed."
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "noop",
+          "reason": "No worker action needed."
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "compat_worker_schedule_message_with_response": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "claim_agent_id": null,
+          "claim_named_agent_type": null,
+          "claim_team_id": null,
+          "created_at": "<gen:created_at>",
+          "cron_expression": "0 9 * * 1-5",
+          "cron_timezone": null,
+          "enabled": true,
+          "expires_at_utc": null,
+          "install_mode": "replace",
+          "interval_ms": null,
+          "management_class": "user",
+          "message_class": "ScheduledMessage",
+          "next_fire_at": null,
+          "objective_id": null,
+          "paused_until": null,
+          "payload": {
+            "answer": null,
+            "attachments": [],
+            "errors": null,
+            "execution_digest": null,
+            "execution_history": [],
+            "failure": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Build compatible weekday digest.",
+            "replied_message": null,
+            "task_id": "<gen:task_id>",
+            "task_plan": null,
+            "task_state": [],
+            "task_type": "request",
+            "thoughts_info": null
+          },
+          "payload_header": null,
+          "payload_meta": null,
+          "repeat_count": 1,
+          "schedule_id": "<gen:sched>",
+          "schedule_memory": null,
+          "schedule_name": null,
+          "system_schedule_kind": null,
+          "timing_revision": 0
+        },
+        "msg_meta": null
+      },
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": "Compatible digest schedule installed.",
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_child",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "schedule_message",
+        "scheduled_message": {
+          "cron_expression": "0 9 * * 1-5",
+          "enabled": true,
+          "message_class": "ScheduledMessage",
+          "payload": {
+            "message_class": "Task",
+            "problem_statement": "Build compatible weekday digest.",
+            "task_type": "request"
+          },
+          "repeat_count": 1,
+          "schedule_id": "<gen:sched>"
+        }
+      },
+      {
+        "action_type": "task_response",
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": "Compatible digest schedule installed.",
+          "message_class": "Task",
+          "parent_task_id": "task_in_parent",
+          "task_id": "task_in_child",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "schedule_message",
+          "scheduled_message": {
+            "created_at": null,
+            "cron_expression": "0 9 * * 1-5",
+            "enabled": true,
+            "interval_ms": null,
+            "message_class": "ScheduledMessage",
+            "next_fire_at": null,
+            "payload": {
+              "answer": null,
+              "errors": null,
+              "message_class": "Task",
+              "parent_task_id": null,
+              "problem_statement": "Build compatible weekday digest.",
+              "task_id": null,
+              "task_plan": null,
+              "task_type": "request",
+              "thoughts_info": null
+            },
+            "repeat_count": 1,
+            "schedule_id": "<gen:sched>"
+          }
+        },
+        {
+          "action_type": "task_response",
+          "after_action_report": null,
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": "Compatible digest schedule installed.",
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": "task_in_parent",
+            "problem_statement": null,
+            "task_id": "task_in_child",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    },
+    "schedule_timings": [
+      {
+        "enabled": true,
+        "timing": {
+          "expression": "0 9 * * 1-5",
+          "kind": "cron",
+          "time_zone": "UTC"
+        }
+      }
+    ]
+  },
+  "compat_worker_task_query": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "allow_free_text": true,
+          "allowed_decisions": [],
+          "attachments": [],
+          "choice_mode": null,
+          "choices": [],
+          "message": "Confirm branch for compatible worker.",
+          "message_class": "TaskQuery",
+          "parent_task_id": "task_in_child",
+          "query_reason": "clarification",
+          "query_type": "request",
+          "recoverable_pause_trigger": null,
+          "replied_message": null,
+          "selected_choice_ids": [],
+          "task_query_id": "<gen:task_query_id>"
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "task_query",
+        "task_query": {
+          "allow_free_text": true,
+          "allowed_decisions": [],
+          "attachments": [],
+          "choices": [],
+          "message": "Confirm branch for compatible worker.",
+          "message_class": "TaskQuery",
+          "parent_task_id": "task_in_child",
+          "query_reason": "clarification",
+          "query_type": "request",
+          "selected_choice_ids": [],
+          "task_query_id": "<gen:task_query_id>"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "task_query",
+          "task_query": {
+            "allow_free_text": true,
+            "allowed_decisions": [],
+            "attachments": [],
+            "choice_mode": null,
+            "choices": [],
+            "message": "Confirm branch for compatible worker.",
+            "message_class": "TaskQuery",
+            "parent_task_id": "task_in_child",
+            "query_reason": "clarification",
+            "query_type": "request",
+            "recoverable_pause_trigger": null,
+            "replied_message": null,
+            "selected_choice_ids": [],
+            "task_query_id": "<gen:task_query_id>"
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
   "compat_worker_task_response_with_aar": {
     "comms_messages": [
       {
@@ -877,6 +1361,244 @@
       "selected_message_type": "AgentTurnDecision",
       "summary_for_history": null
     }
+  },
+  "fireworks_lead_delegate_task": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": null,
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": "Fireworks delegated task.",
+          "replied_message": null,
+          "task_id": "<gen:task_id>",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "request",
+          "thoughts_info": null
+        },
+        "msg_meta": {
+          "conversation_id": null,
+          "followup_to_task_id": null,
+          "from_agent_name": null,
+          "gateway_context": null,
+          "is_response_requested": false,
+          "manager_escalation": null,
+          "message_class": "MessageMeta",
+          "msg_correlation_id": null,
+          "objective_id": null,
+          "objective_work_session_id": null,
+          "redispatch_notice": null,
+          "request_timezone": null,
+          "requester_type": null,
+          "to_agent_name": null,
+          "to_named_agent_type": "WebResearchAgent"
+        }
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "delegate_task",
+        "attachment_ids": [
+          "att_1"
+        ],
+        "target_named_agent_type": "WebResearchAgent",
+        "task": {
+          "message_class": "Task",
+          "problem_statement": "Fireworks delegated task.",
+          "task_type": "request"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "delegate_task",
+          "attachment_ids": [
+            "att_1"
+          ],
+          "check_back_after_minutes": null,
+          "manager_escalation": null,
+          "requester_type": null,
+          "target_agent_name": null,
+          "target_named_agent_type": "WebResearchAgent",
+          "task": {
+            "answer": null,
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Fireworks delegated task.",
+            "task_id": null,
+            "task_plan": null,
+            "task_type": "request",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "fireworks_lead_schedule_message": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "claim_agent_id": null,
+          "claim_named_agent_type": null,
+          "claim_team_id": null,
+          "created_at": "<gen:created_at>",
+          "cron_expression": null,
+          "cron_timezone": null,
+          "enabled": true,
+          "expires_at_utc": null,
+          "install_mode": "replace",
+          "interval_ms": 60000,
+          "management_class": "user",
+          "message_class": "ScheduledMessage",
+          "next_fire_at": null,
+          "objective_id": null,
+          "paused_until": null,
+          "payload": {
+            "answer": null,
+            "attachments": [],
+            "errors": null,
+            "execution_digest": null,
+            "execution_history": [],
+            "failure": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Fireworks scheduled check.",
+            "replied_message": null,
+            "task_id": "<gen:task_id>",
+            "task_plan": null,
+            "task_state": [],
+            "task_type": "request",
+            "thoughts_info": null
+          },
+          "payload_header": null,
+          "payload_meta": null,
+          "repeat_count": 1,
+          "schedule_id": "<gen:sched>",
+          "schedule_memory": null,
+          "schedule_name": null,
+          "system_schedule_kind": null,
+          "timing_revision": 0
+        },
+        "msg_meta": null
+      },
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": "Fireworks schedule created.",
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": null,
+          "replied_message": null,
+          "task_id": "task_in_top",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "response",
+          "thoughts_info": null
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "schedule_message",
+        "scheduled_message": {
+          "enabled": true,
+          "interval_ms": 60000,
+          "message_class": "ScheduledMessage",
+          "payload": {
+            "message_class": "Task",
+            "problem_statement": "Fireworks scheduled check.",
+            "task_type": "request"
+          },
+          "repeat_count": 1,
+          "schedule_id": "<gen:sched>"
+        }
+      },
+      {
+        "action_type": "task_response",
+        "suppress_outbound_dispatch": false,
+        "task": {
+          "answer": "Fireworks schedule created.",
+          "message_class": "Task",
+          "task_id": "task_in_top",
+          "task_type": "response"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "schedule_message",
+          "scheduled_message": {
+            "created_at": null,
+            "cron_expression": null,
+            "enabled": true,
+            "interval_ms": 60000,
+            "message_class": "ScheduledMessage",
+            "next_fire_at": null,
+            "payload": {
+              "answer": null,
+              "errors": null,
+              "message_class": "Task",
+              "parent_task_id": null,
+              "problem_statement": "Fireworks scheduled check.",
+              "task_id": null,
+              "task_plan": null,
+              "task_type": "request",
+              "thoughts_info": null
+            },
+            "repeat_count": 1,
+            "schedule_id": "<gen:sched>"
+          }
+        },
+        {
+          "action_type": "task_response",
+          "after_action_report": null,
+          "suppress_outbound_dispatch": false,
+          "task": {
+            "answer": "Fireworks schedule created.",
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": null,
+            "task_id": "task_in_top",
+            "task_plan": null,
+            "task_type": "response",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    },
+    "schedule_timings": [
+      {
+        "enabled": true,
+        "timing": {
+          "interval_ms": 60000,
+          "kind": "interval"
+        }
+      }
+    ]
   },
   "fireworks_lead_task_response": {
     "comms_messages": [
@@ -1024,6 +1746,119 @@
       ],
       "selected_message_type": "AgentTurnDecision",
       "summary_for_history": "Delegated research."
+    }
+  },
+  "lead_delegate_task_with_manager_escalation": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "answer": null,
+          "attachments": [],
+          "errors": null,
+          "execution_digest": null,
+          "execution_history": [],
+          "failure": null,
+          "message_class": "Task",
+          "parent_task_id": null,
+          "problem_statement": "Delegate to specialist with escalation metadata.",
+          "replied_message": null,
+          "task_id": "<gen:task_id>",
+          "task_plan": null,
+          "task_state": [],
+          "task_type": "request",
+          "thoughts_info": null
+        },
+        "msg_meta": {
+          "conversation_id": null,
+          "followup_to_task_id": null,
+          "from_agent_name": null,
+          "gateway_context": null,
+          "is_response_requested": false,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "needs_specialist_support",
+            "original_requester": "worker_task",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": null,
+            "source_task_id": null,
+            "target_specialist_type": "WebResearchAgent"
+          },
+          "message_class": "MessageMeta",
+          "msg_correlation_id": null,
+          "objective_id": null,
+          "objective_work_session_id": null,
+          "redispatch_notice": null,
+          "request_timezone": null,
+          "requester_type": null,
+          "to_agent_name": null,
+          "to_named_agent_type": "WebResearchAgent"
+        }
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "delegate_task",
+        "manager_escalation": {
+          "choices": [],
+          "escalation_id": "<gen:mgr_escalate>",
+          "escalation_type": "needs_specialist_support",
+          "original_requester": "worker_task",
+          "proposed_config_changes": [],
+          "target_specialist_type": "WebResearchAgent"
+        },
+        "target_named_agent_type": "WebResearchAgent",
+        "task": {
+          "message_class": "Task",
+          "problem_statement": "Delegate to specialist with escalation metadata.",
+          "task_type": "request"
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "delegate_task",
+          "attachment_ids": null,
+          "check_back_after_minutes": null,
+          "manager_escalation": {
+            "choice_mode": null,
+            "choices": [],
+            "escalation_id": "<gen:mgr_escalate>",
+            "escalation_type": "needs_specialist_support",
+            "original_requester": "worker_task",
+            "proposed_config_changes": [],
+            "source_agent_id": null,
+            "source_agent_name": null,
+            "source_named_agent_type": null,
+            "source_schedule_id": null,
+            "source_task_id": null,
+            "target_specialist_type": "WebResearchAgent"
+          },
+          "requester_type": null,
+          "target_agent_name": null,
+          "target_named_agent_type": "WebResearchAgent",
+          "task": {
+            "answer": null,
+            "errors": null,
+            "message_class": "Task",
+            "parent_task_id": null,
+            "problem_statement": "Delegate to specialist with escalation metadata.",
+            "task_id": null,
+            "task_plan": null,
+            "task_type": "request",
+            "thoughts_info": null
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
     }
   },
   "lead_manager_escalation": {
