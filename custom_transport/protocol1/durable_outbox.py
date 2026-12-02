@@ -785,6 +785,16 @@ class Protocol1DurableOutbox:
             tracestate=tracestate,
         )
 
+    def cancel_unsent_for_task(self, *, team_id: str, kind: str, task_id: str) -> int:
+        """Cancel unsent outbox entries for ``(team_id, kind, task_id)`` in this owner scope (F12)."""
+
+        return self._repo.cancel_unsent_for_task(
+            self.owner_scope,
+            team_id=team_id,
+            kind=kind,
+            task_id=task_id,
+        )
+
     async def enqueue_and_publish(
         self,
         *,

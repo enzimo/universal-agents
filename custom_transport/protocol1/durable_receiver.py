@@ -142,10 +142,27 @@ class DeliveryRefused(Exception):
 class DeferDelivery(Exception):
     """Typed short-delay NAK raised by a handler when a prerequisite has not yet committed."""
 
-    def __init__(self, delay_seconds: float = 0.25, *, reason: str = "") -> None:
+    def __init__(
+        self,
+        delay_seconds: float = 0.25,
+        *,
+        reason: str = "",
+        progressive: bool = True,
+        max_delay_seconds: float = 30.0,
+    ) -> None:
         super().__init__(reason or f"defer delivery {delay_seconds}s")
         self.delay_seconds = max(0.01, float(delay_seconds))
         self.reason = reason
+        self.progressive = bool(progressive)
+        self.max_delay_seconds = max(self.delay_seconds, float(max_delay_seconds))
+
+    def delay_for_delivery(self, delivered: Optional[int]) -> float:
+        """Compute the NAK delay for attempt ``delivered`` (1-indexed), scaling exponentially when enabled (F12)."""
+
+        if not self.progressive or delivered is None or delivered <= 1:
+            return self.delay_seconds
+        exponent = min(16, int(delivered) - 1)
+        return min(self.max_delay_seconds, self.delay_seconds * (2.0**exponent))
 
 
 @dataclass(frozen=True)
@@ -865,6 +882,7 @@ class Protocol1DurableReceiver:
                 ack_wait_seconds=self.spec.ack_wait_seconds,
             )
             return
+        delay_seconds = deferred.delay_for_delivery(delivered)
         self._logger.info(
             "Deferred protocol 1 durable delivery for short retry. "
             "event=protocol1_durable_receiver_deferred consumer=%s kind=%s message_id=%s "
@@ -873,12 +891,12 @@ class Protocol1DurableReceiver:
             delivery.verified.frame.kind,
             delivery.verified.frame.message_id,
             delivered if delivered is not None else "-",
-            deferred.delay_seconds,
+            delay_seconds,
             deferred.reason or "-",
         )
         if self._is_connection_connected() and not getattr(delivery.message, "is_acked", False):
             with contextlib.suppress(Exception):
-                await delivery.message.nak(delay=deferred.delay_seconds)
+                await delivery.message.nak(delay=delay_seconds)
 
     async def _on_handler_error(self, message: Any, exc: Exception) -> str:
         """Protocol 1 handler-error containment for ``PullRunner`` (delayed nak, DLQ hold on last delivery)."""

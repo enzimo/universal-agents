@@ -835,6 +835,35 @@ class Protocol1DurableOutboxRepository:
             ).fetchall()
         return [str(row["owner_scope"]) for row in rows]
 
+    def cancel_unsent_for_task(
+        self,
+        owner_scope: str,
+        *,
+        team_id: str,
+        kind: str,
+        task_id: str,
+    ) -> int:
+        """Delete unsent outbox rows for ``(owner_scope, team_id, kind, task_id)`` (F12).
+
+        Used when a confirmation-timeout handback supersedes a backed-off ``task.claimed``
+        entry so the stale claim cannot be published after the task has been dropped.
+        """
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"""DELETE FROM protocol1_durable_outbox
+                    WHERE owner_scope = {p}
+                      AND team_id = {p}
+                      AND kind = {p}
+                      AND task_id = {p}
+                      AND status IN ({p}, {p})""",
+                (owner_scope, team_id, kind, task_id, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1]),
+            )
+            conn.commit()
+        return int(cursor.rowcount or 0)
+
     def prune_completed(self, *, older_than_utc: datetime) -> int:
         """Delete published entries and reported expired entries last updated before ``older_than_utc``."""
 

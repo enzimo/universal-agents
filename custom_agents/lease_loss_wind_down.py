@@ -310,6 +310,11 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
 async def _leave_shared_queue(agent: Any) -> None:
     adapter = agent._ensure_nats_transport_adapter()
     stopped = await adapter.unsubscribe_consumer_role(NAMED_WORKER_CONSUMER_ROLE)
+    work_bridge = getattr(agent, "_protocol1_work_bridge", None)
+    stop_pool = getattr(work_bridge, "stop_pool_receiver", None)
+    if callable(stop_pool):
+        if await stop_pool():
+            stopped += 1
     agent._logger.info(
         "Winding-down worker left its shared work queue. "
         "event=worker_left_shared_queue agent_id=%s subscriptions_stopped=%s",
@@ -800,6 +805,17 @@ def _handed_back(
     dispatched_actions: tuple[DispatchedActionNoteV1, ...] = (),
 ) -> HandedBackTaskV1:
     gateway_context = getattr(meta, "gateway_context", None)
+    raw_schedule_id = getattr(gateway_context, "scheduled_job_id", None)
+    schedule_id = (
+        raw_schedule_id.strip()
+        if isinstance(raw_schedule_id, str) and raw_schedule_id.strip()
+        else None
+    )
+    if schedule_id is None:
+        task_context = getattr(gateway_context, "task_context", None)
+        raw_token_sched = getattr(task_context, "schedule_id", None)
+        if isinstance(raw_token_sched, str) and raw_token_sched.strip():
+            schedule_id = raw_token_sched.strip()
     return HandedBackTaskV1(
         task_id=task.task_id,
         disposition=disposition,
@@ -807,7 +823,7 @@ def _handed_back(
         task=Task.model_validate(task.model_dump(include=_REQUEST_FIELDS)),
         header=header,
         meta=meta,
-        schedule_id=getattr(gateway_context, "scheduled_job_id", None),
+        schedule_id=schedule_id,
         dispatched_actions=dispatched_actions,
     )
 

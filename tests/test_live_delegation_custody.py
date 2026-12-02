@@ -173,11 +173,13 @@ ALICE_REF = "p-alicelive7a00000000001"
 ALICE_SESSION = "web:chat-alice-7a"
 
 LEAD_AGENT_ID = "lead"
+LEAD2_AGENT_ID = "lead-2"
 WORKER1_AGENT_ID = "researcher-2"
 WORKER2_AGENT_ID = "researcher-3"
 POOL_TYPE = "researcher"
 
 LEAD_SESSION_ID = "s-lead-7a"
+LEAD2_SESSION_ID = "s-lead2-7a"
 WORKER1_SESSION_ID = "s-worker1-7a"
 WORKER2_SESSION_ID = "s-worker2-7a"
 
@@ -250,6 +252,7 @@ def _issue_live_trust(tmp_path: Path, now: datetime) -> dict[str, Any]:
     auth_keys, _ = host_keys.ensure_authority_keys(layout, INSTALLATION)
     gw_keys, _ = host_keys.ensure_host_keys(layout, "gateway-1")
     lead_keys, _ = host_keys.ensure_host_keys(layout, "lead-host-1")
+    lead2_keys, _ = host_keys.ensure_host_keys(layout, "lead-host-2")
     w1_keys, _ = host_keys.ensure_host_keys(layout, "worker-host-1")
     w2_keys, _ = host_keys.ensure_host_keys(layout, "worker-host-2")
     ts_keys, _ = host_keys.ensure_host_keys(layout, "team-services-1")
@@ -350,6 +353,9 @@ def _issue_live_trust(tmp_path: Path, now: datetime) -> dict[str, Any]:
     lead_cert_doc = _cert_doc(
         lead_keys, roles=["lead_host"], agent_types=["manager", POOL_TYPE], session_limit=4
     )
+    lead2_cert_doc = _cert_doc(
+        lead2_keys, roles=["lead_host"], agent_types=["manager", POOL_TYPE], session_limit=4
+    )
     w1_cert_doc = _cert_doc(
         w1_keys, roles=["worker_host"], agent_types=[POOL_TYPE], session_limit=4
     )
@@ -387,6 +393,13 @@ def _issue_live_trust(tmp_path: Path, now: datetime) -> dict[str, Any]:
         agent_role="lead",
         runtime="lead-host-1",
     )
+    lead2_sess = _session_doc(
+        LEAD2_SESSION_ID,
+        agent_id=LEAD2_AGENT_ID,
+        agent_type="manager",
+        agent_role="lead",
+        runtime="lead-host-2",
+    )
     w1_sess = _session_doc(
         WORKER1_SESSION_ID,
         agent_id=WORKER1_AGENT_ID,
@@ -407,11 +420,13 @@ def _issue_live_trust(tmp_path: Path, now: datetime) -> dict[str, Any]:
         for doc in (
             gw_cert_doc,
             lead_cert_doc,
+            lead2_cert_doc,
             w1_cert_doc,
             w2_cert_doc,
             ts_cert_doc,
             rev_doc,
             lead_sess,
+            lead2_sess,
             w1_sess,
             w2_sess,
         )
@@ -426,15 +441,17 @@ def _issue_live_trust(tmp_path: Path, now: datetime) -> dict[str, Any]:
     base = _make_store("base").store
     gw_cert = base.host_certificate(INSTALLATION, "gateway-1", 1)
     lead_cert = base.host_certificate(INSTALLATION, "lead-host-1", 1)
+    lead2_cert = base.host_certificate(INSTALLATION, "lead-host-2", 1)
     w1_cert = base.host_certificate(INSTALLATION, "worker-host-1", 1)
     w2_cert = base.host_certificate(INSTALLATION, "worker-host-2", 1)
     ts_cert = base.host_certificate(INSTALLATION, "team-services-1", 1)
-    assert gw_cert and lead_cert and w1_cert and w2_cert and ts_cert
+    assert gw_cert and lead_cert and lead2_cert and w1_cert and w2_cert and ts_cert
 
     return {
         "make_store": _make_store,
         "gw_id": HostIdentity(gw_keys, gw_cert),
         "lead_id": HostIdentity(lead_keys, lead_cert, sessions={LEAD_AGENT_ID: LEAD_SESSION_ID}),
+        "lead2_id": HostIdentity(lead2_keys, lead2_cert, sessions={LEAD2_AGENT_ID: LEAD2_SESSION_ID}),
         "worker1_id": HostIdentity(w1_keys, w1_cert, sessions={WORKER1_AGENT_ID: WORKER1_SESSION_ID}),
         "worker2_id": HostIdentity(w2_keys, w2_cert, sessions={WORKER2_AGENT_ID: WORKER2_SESSION_ID}),
         "ts_id": HostIdentity(ts_keys, ts_cert),
@@ -480,6 +497,24 @@ async def _provision_step7a_topology(
             config=ConsumerConfig(**spec.config),
         )
     await admin_js.create_key_value(KeyValueConfig(bucket=f"UA1_TEAM_VIEW_{TEAM}", direct=True))
+
+
+async def _connect_lead2(stack: AsyncExitStack, broker: Any) -> Any:
+    """Connect a second lead host (``lead-host-2``, owning ``lead-2``) with a real generated ``lead_host`` JWT."""
+
+    placement = HostPlacement(
+        "lead-host-2",
+        (TEAM,),
+        partitions={TEAM: (part(LEAD2_AGENT_ID, TEAM),)},
+        pools={TEAM: ()},
+        edges={TEAM: ()},
+        installation=INSTALLATION,
+    )
+    user = broker.account.user(
+        "lead2",
+        host_permissions(role_document("lead_host"), placement),
+    )
+    return await connect(stack, broker, "lead-host-2", login=user)
 
 
 async def _connect_worker2(stack: AsyncExitStack, broker: Any) -> Any:
@@ -1196,9 +1231,12 @@ async def test_live_operator_two_workers_race_to_claim_pool_task(
 async def test_live_operator_team_view_and_gateway_refuses_non_holder_with_delivery_refused(
     isolated_broker: Any,  # noqa: F811
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A6: UA1_TEAM_VIEW_<team> task entries update across lifecycle and the gateway refuses non-holder
-    output (and stale custody_token) with signed delivery.refused sent back to the sender's control queue."""
+    """A6 + F18 (EVA-2): UA1_TEAM_VIEW_<team> task entries update across lifecycle and the gateway
+    refuses non-holder lead output (task.result, task.question, person.notify) inside
+    _enforce_team_view_holder (as well as stale custody_token) with signed delivery.refused sent
+    back to the sender's control queue."""
 
     now = utc_now()
     trust_env = _issue_live_trust(tmp_path, now)
@@ -1209,13 +1247,13 @@ async def test_live_operator_team_view_and_gateway_refuses_non_holder_with_deliv
         admin = await connect(stack, isolated_broker, "admin")
         gw_conn = await connect(stack, isolated_broker, "gateway")
         lead_conn = await connect(stack, isolated_broker, "lead")
-        worker_conn = await connect(stack, isolated_broker, "worker")
+        lead2_conn = await _connect_lead2(stack, isolated_broker)
         services_conn = await connect(stack, isolated_broker, "services")
-        await _provision_step7a_topology(admin, agents=(LEAD_AGENT_ID, WORKER1_AGENT_ID))
+        await _provision_step7a_topology(admin, agents=(LEAD_AGENT_ID, LEAD2_AGENT_ID))
 
         gw_trust = trust_env["make_store"]("gw")
         lead_trust = trust_env["make_store"]("lead")
-        w1_trust = trust_env["make_store"]("w1")
+        lead2_trust = trust_env["make_store"]("lead2")
         ts_trust = trust_env["make_store"]("ts")
         access_repo_main = AccessRepository(shared_storage)
         stack.enter_context(
@@ -1229,7 +1267,7 @@ async def test_live_operator_team_view_and_gateway_refuses_non_holder_with_deliv
 
         gw_live = LiveHost(gw_conn.nc, trust_env["gw_id"], gw_trust, clock=utc_now)
         lead_live = LiveHost(lead_conn.nc, trust_env["lead_id"], lead_trust, clock=utc_now)
-        w1_live = LiveHost(worker_conn.nc, trust_env["worker1_id"], w1_trust, clock=utc_now)
+        lead2_live = LiveHost(lead2_conn.nc, trust_env["lead2_id"], lead2_trust, clock=utc_now)
         ts_live = LiveHost(services_conn.nc, trust_env["ts_id"], ts_trust, clock=utc_now)
 
         inbox, _custody_svc, custody_repo, ts_records = _start_team_services_custody(
@@ -1374,11 +1412,11 @@ async def test_live_operator_team_view_and_gateway_refuses_non_holder_with_deliv
         )
         await _run_in_stack(stack, lambda stop: gw_bridge.run(gw_host_box, stop))
 
-        # -- Lead bridge (claims root task) and Worker bridge (captures delivery.refused on control~researcher-2) --
+        # -- Lead 1 bridge (claims root task) and Lead 2 bridge (valid lead_host role, non-holder!) --
         lead_tm = _make_task_manager(tmp_path, "lead_tm", LEAD_AGENT_ID, "manager")
         lead_confirmed: list[str] = []
         lead_refused: list[dict[str, Any]] = []
-        worker_refused: list[dict[str, Any]] = []
+        lead2_refused: list[dict[str, Any]] = []
 
         lead_coord = Protocol1CustodyCoordinator(
             agent_id=LEAD_AGENT_ID,
@@ -1391,9 +1429,9 @@ async def test_live_operator_team_view_and_gateway_refuses_non_holder_with_deliv
             StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "lead_r.db"))),
             receiver_scope=f"lead:{TEAM}",
         )
-        w1_replay = Protocol1ReplayLedger(
-            StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "w1_r.db"))),
-            receiver_scope=f"agent:{TEAM}:{WORKER1_AGENT_ID}",
+        lead2_replay = Protocol1ReplayLedger(
+            StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "lead2_r.db"))),
+            receiver_scope=f"agent:{TEAM}:{LEAD2_AGENT_ID}",
         )
         access_repo = AccessRepository(shared_storage)
 
@@ -1433,25 +1471,25 @@ async def test_live_operator_team_view_and_gateway_refuses_non_holder_with_deliv
             return await _orig_lead_control(delivery, **kwargs)
 
         lead_bridge.handle_control_delivery = _lead_control_tap  # type: ignore[method-assign]
-        worker_bridge = create_agent_protocol1_work_bridge(
+        lead2_bridge = create_agent_protocol1_work_bridge(
             team_id=TEAM,
-            agent_id=WORKER1_AGENT_ID,
+            agent_id=LEAD2_AGENT_ID,
             outbox_repository=Protocol1DurableOutboxRepository(
-                StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "w1_o.db")))
+                StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "lead2_o.db")))
             ),
-            replay_ledger=w1_replay,
-            js=worker_conn.nc.jetstream(),
-            owner_scope=f"host:{TEAM}:worker-host-1",
-            identity_provider=lambda: trust_env["worker1_id"],
-            on_task_request=lambda _d, adm: w1_replay.record_standalone(adm),
-            on_control_delivery=lambda d: _record_refusal(worker_refused, d, w1_replay),
-            agent_role="worker",
+            replay_ledger=lead2_replay,
+            js=lead2_conn.nc.jetstream(),
+            owner_scope=f"host:{TEAM}:lead-host-2",
+            identity_provider=lambda: trust_env["lead2_id"],
+            on_task_request=lambda _d, adm: lead2_replay.record_standalone(adm),
+            on_control_delivery=lambda d: _record_refusal(lead2_refused, d, lead2_replay),
+            agent_role="lead",
             person_resolver=_resolve_person,
         )
         lead_host_box = SimpleNamespace(live=lead_live, identity=trust_env["lead_id"], nc=lead_conn.nc)
-        w1_host_box = SimpleNamespace(live=w1_live, identity=trust_env["worker1_id"], nc=worker_conn.nc)
+        lead2_host_box = SimpleNamespace(live=lead2_live, identity=trust_env["lead2_id"], nc=lead2_conn.nc)
         await _run_in_stack(stack, lambda stop: lead_bridge.run(lead_host_box, stop))
-        await _run_in_stack(stack, lambda stop: worker_bridge.run(w1_host_box, stop))
+        await _run_in_stack(stack, lambda stop: lead2_bridge.run(lead2_host_box, stop))
 
         # 1. Gateway dispatches root task -> lead claims -> custody.confirmed -> UA1_TEAM_VIEW shows holder=lead.
         request_service.record(
@@ -1488,37 +1526,85 @@ async def test_live_operator_team_view_and_gateway_refuses_non_holder_with_deliv
         entry = team_view_tasks.cached_task(task_id)
         assert entry is not None and entry.custody_token == 1
 
-        # 2. Non-holder worker sends forged task.result and person.notify to gateway -> refused with delivery.refused!
+        # 2. F18 (EVA-2): Second lead session (lead-2 on lead_host with valid lead role and Alice's root
+        # authority token) sends non-holder task.result, task.question, and person.notify -> passes Step 6a
+        # role checks and is refused INSIDE _enforce_team_view_holder with delivery.refused('not_holder')!
+        alice_root_auth = root_task_token(
+            trust_env["gw_id"],
+            team=TEAM,
+            person_ref=ALICE_REF,
+            root_task_id=task_id,
+            request_id="req_holder_1",
+            issued=now,
+        )
         forged_result = Task(
             task_id=task_id,
             task_type=MessageMetaType.RESPONSE,
             problem_statement="Prepare the board summary.",
-            answer=TaskAnswer(answer="SPOOFED RESULT FROM NON-HOLDER"),
+            answer=TaskAnswer(answer="SPOOFED RESULT FROM NON-HOLDER LEAD"),
             progress=ProgressState.COMPLETED,
         )
-        await worker_bridge.send_task_result(
-            task=forged_result,
-            reply_edge="web",
-            delivery_ref=alice_ref,
-            custody_version=1,
-            conversation_id=conversation_id,
+        forged_question = TaskQuery(
+            task_query_id="q_spoof_holder_1",
+            parent_task_id=task_id,
+            query_type=MessageMetaType.REQUEST,
+            query_reason=TaskQueryReason.CLARIFICATION,
+            message="SPOOFED QUESTION FROM NON-HOLDER LEAD",
         )
-        await worker_bridge.send_person_notify(
-            notification=UserNotification(
-                notification_id="notif_spoof_1",
-                source_task_id=task_id,
-                text="SPOOFED NOTIFY",
-            ),
-            reply_edge="web",
-            delivery_ref=alice_ref,
-            conversation_id=conversation_id,
-        )
-        await _wait_until(
-            lambda: len(worker_refused) >= 2,
-            message="worker received delivery.refused from gateway for non-holder result & notify",
-        )
-        assert all(item.get("reason") == "not_holder" for item in worker_refused[:2])
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="assistant_gateway.protocol1_work"):
+            await lead2_bridge.send_task_result(
+                task=forged_result,
+                reply_edge="web",
+                delivery_ref=alice_ref,
+                custody_version=1,
+                conversation_id=conversation_id,
+            )
+            await lead2_bridge.send_task_question(
+                query=forged_question,
+                reply_edge="web",
+                delivery_ref=alice_ref,
+                task_id=task_id,
+                conversation_id=conversation_id,
+            )
+            await lead2_bridge.send_person_notify(
+                notification=UserNotification(
+                    notification_id="notif_spoof_1",
+                    source_task_id=task_id,
+                    text="SPOOFED NOTIFY FROM NON-HOLDER LEAD",
+                ),
+                reply_edge="web",
+                delivery_ref=alice_ref,
+                conversation_id=conversation_id,
+                authority=alice_root_auth,
+            )
+            def _all_three_gateway_refusals_seen() -> bool:
+                msgs = [
+                    rec.getMessage()
+                    for rec in caplog.records
+                    if "event=gateway_edge_holder_refused" in rec.getMessage()
+                ]
+                return (
+                    len(lead2_refused) >= 4
+                    and any("kind=task.result" in msg for msg in msgs)
+                    and any("kind=task.question" in msg for msg in msgs)
+                    and any("kind=person.notify" in msg for msg in msgs)
+                )
+
+            await _wait_until(
+                _all_three_gateway_refusals_seen,
+                message="lead-2 received delivery.refused from gateway for non-holder result, question, and notify",
+            )
+        assert all(item.get("reason") == "not_holder" for item in lead2_refused)
         assert delivered_events == []
+        holder_refusal_logs = [
+            rec.getMessage()
+            for rec in caplog.records
+            if "event=gateway_edge_holder_refused" in rec.getMessage()
+        ]
+        assert any("kind=task.result" in msg for msg in holder_refusal_logs)
+        assert any("kind=task.question" in msg for msg in holder_refusal_logs)
+        assert any("kind=person.notify" in msg for msg in holder_refusal_logs)
 
         # 3. Lead sends task.result with STALE custody_token=99 -> gateway refuses with stale_custody!
         stale_result = Task(

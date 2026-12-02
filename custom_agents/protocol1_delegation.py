@@ -26,10 +26,12 @@ from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
     SignupAutomationRequest,
 )
+from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory, TaskFailureV1
 from custom_messages.contracts.redispatch_v1 import (
     DispatchedActionNoteV1,
     TaskRedispatchNoticeV1,
 )
+from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import (
     ManagerEscalationContext,
     MessageHeader,
@@ -299,6 +301,26 @@ def decode_reassignment_notice(raw: Mapping[str, Any]) -> TaskRedispatchNoticeV1
     )
 
 
+def _encode_replied_message_for_request(replied: RepliedMessage | Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(replied, Mapping):
+        return dict(replied)
+    encoded: dict[str, Any] = {
+        "author": replied.author,
+        "text": replied.text,
+        "shortened": bool(replied.shortened),
+    }
+    if replied.author_name:
+        encoded["author_name"] = replied.author_name
+    if replied.quoted_text:
+        encoded["quoted_text"] = replied.quoted_text
+    if replied.sent_at:
+        parsed = datetime.fromisoformat(replied.sent_at.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        encoded["sent_at"] = format_timestamp(parsed.astimezone(timezone.utc))
+    return encoded
+
+
 def build_delegated_task_request_body(
     *,
     task_id: str,
@@ -318,6 +340,7 @@ def build_delegated_task_request_body(
     delivery_mode: Optional[str] = None,
     topology: str = "hub_and_spoke",
     instructions_blob_ref: Optional[Mapping[str, Any]] = None,
+    replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
     attachments: Sequence[Mapping[str, Any]] = (),
     reassignment: Optional[TaskRedispatchNoticeV1] = None,
 ) -> dict[str, Any]:
@@ -373,6 +396,8 @@ def build_delegated_task_request_body(
         "work": work,
         "instructions": inline_instructions,
     }
+    if replied_message is not None:
+        body["replied_message"] = _encode_replied_message_for_request(replied_message)
     if attachments:
         body["attachments"] = [dict(item) for item in attachments[:MAX_LIST_ITEMS]]
     if reassignment is not None:
@@ -673,6 +698,7 @@ def decode_delegated_task_result(
     answer_text_file: Optional[dict[str, Any]] = None
     answer_text = ""
     errors: Optional[list[str]] = None
+    task_failure: Optional[TaskFailureV1] = None
 
     if outcome_state in {"completed", "partial"}:
         ans = outcome.get("answer")
@@ -693,6 +719,26 @@ def decode_delegated_task_result(
                 errors = [missing_text]
     elif outcome_state == "failed":
         failure = outcome.get("failure")
+        if isinstance(failure, Mapping):
+            raw_cat = _optional_str(failure, "category")
+            if raw_cat in {cat.value for cat in TaskFailureCategory}:
+                raw_status = failure.get("status_code")
+                raw_attempts = failure.get("attempts")
+                task_failure = TaskFailureV1(
+                    category=TaskFailureCategory(raw_cat),
+                    provider=_optional_str(failure, "provider"),
+                    model_id=_optional_str(failure, "model_id"),
+                    status_code=(
+                        int(raw_status)
+                        if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+                        else None
+                    ),
+                    attempts=(
+                        int(raw_attempts)
+                        if isinstance(raw_attempts, int) and not isinstance(raw_attempts, bool)
+                        else None
+                    ),
+                )
         failure_text = (
             (_optional_str(failure, "message") or _optional_str(failure, "category") or "Task failed.")
             if isinstance(failure, Mapping)
@@ -736,6 +782,7 @@ def decode_delegated_task_result(
         task_state=[(progress_state, timestamp)],
         answer=TaskAnswer(answer=answer_text, summary=_optional_str(body, "summary") or ""),
         errors=errors,
+        failure=task_failure,
         attachments=decoded_attachments,
     )
     envelope = MessageEnvelope(
@@ -1310,6 +1357,10 @@ def build_task_answer_body(
             "from": passed_on_from,
             "original_message_id": passed_on_message_id.strip(),
         }
+    if not any(field in body for field in ("text", "text_file", "selected_choice_ids", "decision", "attachments")):
+        raise ValueError(
+            "task.answer body requires at least one of text, text_file, selected_choice_ids, decision, or attachments"
+        )
     return body
 
 

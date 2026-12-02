@@ -4226,6 +4226,8 @@ def confirm_protocol1_custody(
     custody_window: Mapping[str, Any],
     owner_person_id: Optional[str] = None,
     task_context: Any = None,
+    clear_awaiting: bool = True,
+    advance_sequence: bool = True,
 ) -> bool:
     """Apply a verified ``custody.confirmed`` update to a protocol 1 task and persist its snapshot.
 
@@ -4252,25 +4254,35 @@ def confirm_protocol1_custody(
         info.owner_person_id,
         info.meta.gateway_context.model_copy(deep=True) if info.meta.gateway_context is not None else None,
     )
-    info.awaiting_custody = False
-    info.awaiting_custody_since = None
+    if clear_awaiting:
+        info.awaiting_custody = False
+        info.awaiting_custody_since = None
     info.custody_token = int(custody_token)
-    info.custody_sequence = seq
+    if advance_sequence:
+        info.custody_sequence = seq
     info.custody_window = dict(custody_window)
     if owner_person_id is not None and info.owner_person_id is None:
         info.owner_person_id = owner_person_id
     if task_context is not None:
+        raw_schedule_id = getattr(task_context, "schedule_id", None)
+        schedule_id = str(raw_schedule_id).strip() if isinstance(raw_schedule_id, str) and raw_schedule_id.strip() else None
         gw = info.meta.gateway_context
         if gw is None:
             info.meta.gateway_context = GatewayContext(
                 task_context=task_context,
                 canonical_user_id=info.owner_person_id,
+                scheduled_job_id=schedule_id,
             )
-        elif gw.task_context is None:
-            update: dict[str, Any] = {"task_context": task_context}
+        else:
+            update: dict[str, Any] = {}
+            if gw.task_context is None:
+                update["task_context"] = task_context
             if info.owner_person_id is not None and not gw.canonical_user_id:
                 update["canonical_user_id"] = info.owner_person_id
-            info.meta.gateway_context = gw.model_copy(update=update)
+            if schedule_id is not None and not gw.scheduled_job_id:
+                update["scheduled_job_id"] = schedule_id
+            if update:
+                info.meta.gateway_context = gw.model_copy(update=update)
     try:
         task_manager._persist_runtime_state()
     except Exception:
@@ -4283,6 +4295,30 @@ def confirm_protocol1_custody(
             info.owner_person_id,
             info.meta.gateway_context,
         ) = prev_state
+        raise
+    return True
+
+
+def advance_protocol1_custody_sequence(
+    task_manager: TaskManager,
+    task_id: str,
+    *,
+    sequence: int,
+) -> bool:
+    """Persist ``info.custody_sequence`` after post-confirmation callbacks finish cleanly (F22)."""
+
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None or not info.protocol1_custody:
+        return False
+    seq = int(sequence)
+    prev_seq = int(getattr(info, "custody_sequence", 0) or 0)
+    if seq <= prev_seq:
+        return False
+    info.custody_sequence = seq
+    try:
+        task_manager._persist_runtime_state()
+    except Exception:
+        info.custody_sequence = prev_seq
         raise
     return True
 

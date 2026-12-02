@@ -2570,3 +2570,257 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
     )
     assert await inbox._handle_delivery_receipt(receipt_delivery) is ReplayStatus.NEW
     assert cleaned_tasks == ["hb_task_1"]
+
+
+@pytest.mark.asyncio
+async def test_f20_empty_escalation_answer_produces_schema_valid_frame_and_di8_metadata_preserved(
+    tmp_path: Path,
+) -> None:
+    """F20 (GEN-5) & F28 (DI-8): Empty escalation responses supply fallback text passing verify_frame;
+    build_task_answer_body rejects empty any_of bodies; scheduled_job_id and inline replied_message
+    are preserved across protocol 1 decode, confirm_protocol1_custody, handback, and delegated request."""
+
+    import logging
+    from unittest.mock import AsyncMock
+
+    from custom_agents.lease_loss_wind_down import HANDBACK_NOT_STARTED, _handed_back
+    from custom_agents.protocol1_delegation import build_task_answer_body
+    from custom_agents.protocol1_work import (
+        AgentProtocol1WorkBridge,
+        decode_task_request_envelope,
+        dispatch_agent_protocol1_outbound,
+    )
+    from custom_agents.task_manager import confirm_protocol1_custody
+    from custom_messages.contracts.replied_message_v1 import RepliedMessage
+    from custom_messages.wire.encoding import format_timestamp
+    from custom_messages.wire.frame import Receiver, verify_frame
+    from custom_transport.protocol1.authority_tokens import root_task_token
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+
+    from tests.message_contract_support import NOW as FIXTURE_NOW
+
+    clock = _FakeClock(FIXTURE_NOW)
+    env = _build_identities(tmp_path / "trust", clock)
+    trust, gw_id, lead_id, lead_agent, w1_id = (
+        env["trust"],
+        env["gw"],
+        env["lead"],
+        env["lead_agent"],
+        env["worker"],
+    )
+    storage = _sqlite(tmp_path, "f20_di8.db")
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    published: list[tuple[str, bytes, dict[str, str]]] = []
+
+    class _CaptureJS:
+        async def publish(
+            self,
+            subject: str,
+            payload: bytes,
+            *,
+            headers: dict[str, str] | None = None,
+            timeout: float | None = None,
+        ) -> SimpleNamespace:
+            _ = timeout
+            published.append((subject, payload, dict(headers or {})))
+            return SimpleNamespace(stream="UA1_TEST", seq=len(published))
+
+    outbox = Protocol1DurableOutbox(
+        repository=outbox_repo,
+        js=_CaptureJS(),
+        identity_provider=lambda: lead_id,
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        clock=clock,
+    )
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id=lead_agent,
+        agent_role="lead",
+        outbox=outbox,
+        replay_ledger=Protocol1ReplayLedger(storage, receiver_scope=f"lead:{TEAM}"),
+        identity_provider=lambda: lead_id,
+        on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
+        owns_outbox_drainer=False,
+        clock=clock,
+    )
+
+    # 1. F20: build_task_answer_body fails fast when all any_of fields are absent.
+    with pytest.raises(ValueError, match="at least one of"):
+        build_task_answer_body(question_id="q_empty", task_id="t_empty", text="")
+
+    # 2. F20: dispatch_agent_protocol1_outbound with empty escalation Task(RESPONSE) produces schema-valid task.answer!
+    lead_tm = TaskManager(storage_settings=storage)
+    lead_tm.set_owner_identity(lead_agent, "TeamLead", TEAM, "TeamArchitect")
+    esc_ctx = ManagerEscalationContext(
+        escalation_id="q_esc_empty_1",
+        escalation_type="needs_user_input",
+        source_task_id="work_esc_1",
+        source_agent_id="worker_1",
+        source_agent_name="Worker 1",
+        original_requester="worker_task",
+        reply_question_id="q_esc_empty_1",
+        reply_worker_agent_id="worker_1",
+        reply_worker_task_id="work_esc_1",
+    )
+    lead_tm.add_task(
+        Task(task_id="q_esc_empty_1", parent_task_id="work_esc_1", task_type=MessageMetaType.REQUEST, problem_statement="Ask user"),
+        MessageHeader(from_agent_id="worker_1", to_routing_path=lead_agent, response_routing_key="worker_1"),
+        MessageMeta(from_agent_name="worker_1", manager_escalation=esc_ctx),
+        owner_person_id="usr_alice",
+    )
+    lead_stub = SimpleNamespace(
+        id=lead_agent,
+        team_id=TEAM,
+        is_team_lead=True,
+        task_manager=lead_tm,
+        _protocol1_work_bridge=bridge,
+        _protocol1_custody_coordinator=None,
+        _logger=logging.getLogger("test.f20"),
+    )
+    empty_resp = Task(
+        task_id="q_esc_empty_1",
+        parent_task_id="work_esc_1",
+        task_type=MessageMetaType.RESPONSE,
+        problem_statement="Ask user",
+        task_state=[(ProgressState.CANCELLED, format_timestamp(clock.now))],
+        answer=None,
+        errors=None,
+        attachments=[],
+    )
+    sent = await dispatch_agent_protocol1_outbound(
+        lead_stub,
+        envelope=MessageEnvelope(
+            msg_content=empty_resp,
+            msg_header=MessageHeader(from_agent_id=lead_agent, to_routing_path="worker_1", response_routing_key=lead_agent),
+            msg_meta=MessageMeta(from_agent_name=lead_agent, manager_escalation=esc_ctx),
+        ),
+        routing_key="worker_1",
+    )
+    assert sent is True
+    assert len(published) == 1
+    subj, raw_bytes, hdrs = published[0]
+    verified_ans = verify_frame(
+        raw_bytes,
+        arrived_on=subj,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", w1_id.runtime, agent_role="worker"),
+        trust=trust,
+        now=clock.now,
+        replay=lambda _k: None,
+        headers=hdrs,
+        stored_at=clock.now,
+    )
+    assert verified_ans.frame.kind == "task.answer"
+    assert verified_ans.raw["body"]["text"] == "Escalation ended (cancelled)."
+
+    # 3. F28 (DI-8): Inline replied_message preserved on send_delegated_task_request -> decode_task_request_envelope,
+    # and scheduled_job_id populated from task_context.schedule_id on decode, confirm_protocol1_custody, and _handed_back.
+    published.clear()
+    sched_auth = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref="p-alice11111111111111111",
+        root_task_id="task_di8_1",
+        request_id="req_di8_1",
+        issued=clock.now,
+    )
+    sched_auth_record = AuthorityTokenRecord.model_validate({**sched_auth, "schedule_id": "sched_di8_42"})
+    replied = RepliedMessage(
+        author="requester",
+        author_name="Alice",
+        text="Prior context message",
+        quoted_text="Prior context",
+        sent_at=format_timestamp(clock.now),
+        shortened=False,
+    )
+    req_task = Task(
+        task_id="task_di8_1",
+        parent_task_id="root_di8",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Summarize prior context",
+        replied_message=replied,
+    )
+    await bridge.send_delegated_task_request(
+        task=req_task,
+        target_kind="agent",
+        target_id="worker_1",
+        root_task_id="task_di8_1",
+        origin="delegation",
+        reply_target="agent",
+        reply_id=lead_agent,
+        authority=sched_auth,
+    )
+    primary_pub = [item for item in published if ".work.agent." in item[0]][-1]
+    verified_req = verify_frame(
+        primary_pub[1],
+        arrived_on=primary_pub[0],
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", w1_id.runtime, agent_role="worker"),
+        trust=trust,
+        now=clock.now,
+        replay=lambda _k: None,
+        headers=primary_pub[2],
+        stored_at=clock.now,
+    )
+    decoded_req = decode_task_request_envelope(verified_req, receiver_agent_id="worker_1")
+    decoded_task = decoded_req.envelope.msg_content
+    assert isinstance(decoded_task, Task)
+    assert decoded_task.replied_message is not None
+    assert decoded_task.replied_message.text == "Prior context message"
+    assert decoded_task.replied_message.author_name == "Alice"
+
+    # confirm_protocol1_custody copies task_context.schedule_id into GatewayContext.scheduled_job_id,
+    # and _handed_back preserves it on HandedBackTaskV1.schedule_id.
+    worker_tm = TaskManager(storage_settings=_sqlite(tmp_path, "di8_worker.db"))
+    worker_tm.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
+    worker_tm.add_task(
+        Task(
+            task_id="pool_di8_sched",
+            parent_task_id="root_di8",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Run scheduled job",
+        ),
+        MessageHeader(from_agent_id=lead_agent, to_routing_path="worker_1", response_routing_key=lead_agent),
+        MessageMeta(from_agent_name=lead_agent),
+        owner_person_id=None,
+        protocol1_custody=True,
+        awaiting_custody=True,
+    )
+    assert confirm_protocol1_custody(
+        worker_tm,
+        "pool_di8_sched",
+        custody_token=1,
+        sequence=1,
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        owner_person_id="usr_alice",
+        task_context=sched_auth_record,
+    )
+    confirmed_info = worker_tm.get_task_info("pool_di8_sched")
+    assert confirmed_info is not None
+    assert confirmed_info.meta.gateway_context is not None
+    assert confirmed_info.meta.gateway_context.scheduled_job_id == "sched_di8_42"
+    hb_record = _handed_back(
+        confirmed_info.task,
+        confirmed_info.header,
+        confirmed_info.meta,
+        disposition=HANDBACK_NOT_STARTED,
+        prior_state=ProgressState.ACCEPTED.value,
+    )
+    assert hb_record.schedule_id == "sched_di8_42"
+
+    # When task_context has no schedule_id (MISSING sentinel), _handed_back produces schedule_id=None cleanly.
+    unscheduled_meta = MessageMeta(
+        from_agent_name=lead_agent,
+        gateway_context=GatewayContext(
+            task_context=AuthorityTokenRecord.model_validate(sched_auth),
+            canonical_user_id="usr_alice",
+        ),
+    )
+    hb_unscheduled = _handed_back(
+        confirmed_info.task,
+        confirmed_info.header,
+        unscheduled_meta,
+        disposition=HANDBACK_NOT_STARTED,
+        prior_state=ProgressState.ACCEPTED.value,
+    )
+    assert hb_unscheduled.schedule_id is None

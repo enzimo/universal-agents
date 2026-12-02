@@ -1181,9 +1181,35 @@ class _RelationalRuntimeStateRepository:
                         # TeamCustodyRepository.holds_root_task / holds_schedule_task (with person_ref and
                         # schedule_id matching); never fall back to local snapshots or legacy rows.
                         return False
-                legacy = custody.read_rows(conn, self._dialect, team_id, [root_task_id]).get(root_task_id)
-                if legacy is not None and legacy.holder_agent_id == agent_id:
-                    return True
+                # C41: runtime_task_custody does not store schedule_id or person_ref, so only short-circuit
+                # from it when no schedule_id constraint was provided. When schedule_id is provided, verify
+                # the RuntimeSnapshotV3 task entry below so a different schedule's local task cannot match.
+                if not schedule_id:
+                    legacy = custody.read_rows(conn, self._dialect, team_id, [root_task_id]).get(root_task_id)
+                    if legacy is not None and legacy.holder_agent_id == agent_id:
+                        return True
+        non_permit_root_task_id = (
+            root_task_id
+            if root_task_id and not str(root_task_id).startswith("schedule_permit:")
+            else None
+        )
+
+        def _matches_root_task(
+            tid_val: str,
+            task_ctx_val: Any,
+            gw_task_ctx_val: Any,
+            expected_root_id: str,
+        ) -> bool:
+            if tid_val == expected_root_id:
+                return True
+            for ctx in (task_ctx_val, gw_task_ctx_val):
+                if isinstance(ctx, dict):
+                    bound = ctx.get("bound_to")
+                    if isinstance(bound, dict) and bound.get("id") == expected_root_id:
+                        return True
+                    if ctx.get("task_context_id") == expected_root_id:
+                        return True
+            return False
         terminal = {"completed", "partial", "failed", "cancelled", "rejected", "abandoned"}
         for snapshot in self.load_task_runtime_by_owner(agent_id):
             if snapshot.team_id != team_id:
@@ -1232,6 +1258,7 @@ class _RelationalRuntimeStateRepository:
                 gw_dict = gw_ctx if isinstance(gw_ctx, dict) else {}
                 run_id = meta_dict.get("schedule_run_identity")
                 task_ctx = meta_dict.get("task_context")
+                gw_task_ctx = gw_dict.get("task_context")
                 schedule_matched = False
                 if schedule_id:
                     if gw_dict.get("schedule_id") == schedule_id or gw_dict.get("scheduled_job_id") == schedule_id:
@@ -1241,7 +1268,6 @@ class _RelationalRuntimeStateRepository:
                         permit = sched_run.get("permit")
                         if isinstance(permit, dict) and permit.get("schedule_id") == schedule_id:
                             schedule_matched = True
-                    gw_task_ctx = gw_dict.get("task_context")
                     if isinstance(gw_task_ctx, dict) and gw_task_ctx.get("schedule_id") == schedule_id:
                         schedule_matched = True
                     if isinstance(run_id, dict) and run_id.get("schedule_id") == schedule_id:
@@ -1249,17 +1275,13 @@ class _RelationalRuntimeStateRepository:
                     if isinstance(task_ctx, dict) and task_ctx.get("schedule_id") == schedule_id:
                         schedule_matched = True
                     if schedule_matched:
-                        return True
+                        if non_permit_root_task_id is None or _matches_root_task(
+                            tid, task_ctx, gw_task_ctx, non_permit_root_task_id
+                        ):
+                            return True
                     continue
-                if root_task_id:
-                    if tid == root_task_id:
-                        return True
-                    if isinstance(task_ctx, dict):
-                        bound = task_ctx.get("bound_to")
-                        if isinstance(bound, dict) and bound.get("id") == root_task_id:
-                            return True
-                        if task_ctx.get("task_context_id") == root_task_id:
-                            return True
+                if root_task_id and _matches_root_task(tid, task_ctx, gw_task_ctx, root_task_id):
+                    return True
         return False
 
     def get_task_runtime_team_id(self, owner_agent_id: str) -> Optional[str]:

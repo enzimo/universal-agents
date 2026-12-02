@@ -36,8 +36,11 @@ from custom_agents.protocol1_delegation import (
     DecodedTaskProgress,
     DecodedTaskReport,
     build_delegated_task_request_body,
+    decode_custody_confirmed,
+    decode_custody_moved,
 )
 from custom_agents.protocol1_work import (
+    AgentProtocol1WorkBridge,
     DecodedProtocol1TaskRequest,
     create_agent_protocol1_work_bridge,
     handle_agent_outbox_expired,
@@ -57,7 +60,8 @@ from custom_messages.wire.frame import Receiver, verify_frame
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import TrustStore, sign_state
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.durable_outbox import sign_durable_frame
+from custom_transport.protocol1.blobs import sha256_unpadded
+from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from custom_transport.protocol1.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
@@ -65,14 +69,21 @@ from custom_transport.protocol1.durable_receiver import (
 )
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost
+from unittest.mock import AsyncMock
+
 from storage.config import SqliteStorageSettings, StorageSettings
-from storage.delegated_task_repository import DELEGATED_FAILED, DELEGATED_QUEUED, DELEGATED_RUNNING
+from storage.delegated_task_repository import (
+    DELEGATED_FAILED,
+    DELEGATED_QUEUED,
+    DELEGATED_RUNNING,
+    DelegatedTaskRepository,
+)
 from storage.protocol1_durable_repository import (
     DurableOutboxEntry,
     Protocol1DurableOutboxRepository,
 )
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
-from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+from storage.team_custody_repository import STATE_HANDED_BACK, NewTaskCustodyRequest, TeamCustodyRepository
 from tests.message_contract_support import NOW as FIXTURE_NOW
 from tests.test_protocol1_durable_receiver import (
     INSTALLATION,
@@ -820,7 +831,29 @@ async def test_requester_holder_verification_helpers_and_bridge_routing(tmp_path
     assert verify_requester_task_handback(custody_repo, del_repo, team_id=TEAM, decoded=hb_w1) is True
     assert del_repo.get(TEAM, "sub_h1").status == DELEGATED_QUEUED
 
-    # Re-claim and complete so we verify post-task.result report provenance check (C03).
+    # Redispatch (transitions handed_back -> queued), re-claim, and complete so we verify post-task.result report provenance check (C03).
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="sub_h1",
+            root_task_id="root_h1",
+            parent_task_id="root_h1",
+            request_id="req_h1",
+            task_number=1,
+            origin="delegation",
+            requester_id=lead_agent,
+            requester_target="agent",
+            target_kind="pool",
+            target_id=worker_type,
+            dispatch_message_id="msg_req_h2",
+            authority_token=None,
+            person_ref="p-alice11111111111111111",
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        ),
+    )
     custody_repo.process_claim(
         team_id=TEAM,
         task_id="sub_h1",
@@ -1910,6 +1943,7 @@ async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_st
         sender_agent_id="worker_1",
         disposition="not_started",
         handback_custody_token=None,
+        handback_id="hb_worker_1_None",
         now=clock.now,
     )
     custody_repo.record_task_request_copy(
@@ -2523,3 +2557,963 @@ async def test_c29_late_attempt1_custody_after_seq0_timeout_ignored_once_attempt
     assert info2 is not None and info2.awaiting_custody is False and info2.custody_token == 2
     assert confirmed == ["sub_c29"]
     await coordinator.close()
+
+
+@pytest.mark.asyncio
+async def test_f7_custody_coordinator_routes_task_manager_mutations_through_operations_runtime(
+    tmp_path: Path,
+) -> None:
+    """F7 (CON-1/GEN-6/FA-11): Protocol1CustodyCoordinator runs all TaskManager reads and mutations
+    inside task_manager.operations_runtime (BlockingIOLane), never directly on the event loop."""
+
+    clock = _FakeClock(NOW)
+    env = _build_identities(tmp_path / "trust", clock)
+    trust, ts_id, gw_id, worker_id = env["trust"], env["ts"], env["gw"], env["worker"]
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f7.db")))
+    manager = TaskManager(storage_settings=storage)
+    manager.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
+    manager.add_task(
+        Task(task_id="task_f7_1", parent_task_id="root_f7", task_type=MessageMetaType.REQUEST, problem_statement="Work 1"),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1"),
+        MessageMeta(from_agent_name="lead_1"),
+        owner_person_id="usr_alice",
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(clock.now),
+        protocol1_root_task_id="root_f7",
+        protocol1_origin="delegation",
+    )
+
+    inside_flags: list[bool] = []
+    orig_persist = manager._persist_runtime_state
+
+    def _spy_persist() -> None:
+        inside_flags.append(manager.operations_runtime.inside_operation())
+        orig_persist()
+
+    manager._persist_runtime_state = _spy_persist  # type: ignore[method-assign]
+
+    coordinator = Protocol1CustodyCoordinator(
+        agent_id="worker_1",
+        task_manager=manager,
+        on_timeout_handback=AsyncMock(),
+        ack_wait_seconds=60.0,
+        clock=lambda: clock.now,
+    )
+    root_tok = root_task_token(
+        gw_id, team=TEAM, person_ref="p-alice11111111111111111", root_task_id="root_f7", request_id="req_f7", issued=clock.now
+    )
+    conf_signed = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.confirmed",
+        team=TEAM,
+        body={
+            "task_id": "task_f7_1",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        authority=root_tok,
+        issued_at=clock.now,
+    )
+    conf_v = _make_delivery(
+        trust,
+        conf_signed,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+        receiver_scope=f"agent:{TEAM}:worker_1",
+        now=clock.now,
+    ).verified
+    res = await coordinator.handle_custody_confirmed(
+        decode_custody_confirmed(conf_v, connection_class="connected"),
+        conf_v,
+        host_connection_class="connected",
+        person_resolver=lambda _ref: "usr_alice",
+    )
+    assert res == "confirmed"
+    assert inside_flags and all(inside_flags)
+
+    # Moved drop also executes inside operations_runtime.
+    inside_flags.clear()
+    moved_signed = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.moved",
+        team=TEAM,
+        body={"task_id": "task_f7_1", "custody_token": 1, "sequence": 2, "reason": "claimed_elsewhere"},
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        issued_at=clock.now,
+    )
+    moved_v = _make_delivery(
+        trust,
+        moved_signed,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+        receiver_scope=f"agent:{TEAM}:worker_1",
+        now=clock.now,
+    ).verified
+    assert await coordinator.handle_custody_moved(decode_custody_moved(moved_v)) == "dropped"
+    assert inside_flags and all(inside_flags)
+    await coordinator.close()
+
+
+@pytest.mark.asyncio
+async def test_f8_pool_receiver_uses_when_ready_and_wind_down_stops_pool_rx(tmp_path: Path) -> None:
+    """F8 (CON-3): build_pool_receiver configures FetchPolicy.WHEN_READY and
+    lease_loss_wind_down._leave_shared_queue stops pool_rx immediately."""
+
+    from custom_agents.lease_loss_wind_down import _leave_shared_queue
+    from custom_transport.base import FetchPolicy
+
+    clock = _FakeClock(NOW)
+    env = _build_identities(tmp_path / "trust", clock)
+    worker_id = env["worker"]
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f8.db")))
+    outbox = Protocol1DurableOutbox(
+        repository=Protocol1DurableOutboxRepository(storage),
+        js=SimpleNamespace(),
+        identity_provider=lambda: worker_id,
+        owner_scope=f"host:{TEAM}:worker-host-1",
+        clock=clock,
+    )
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="worker_1",
+        agent_role="worker",
+        pool_agent_type="Researcher",
+        outbox=outbox,
+        replay_ledger=Protocol1ReplayLedger(storage, receiver_scope=f"agent:{TEAM}:worker_1"),
+        identity_provider=lambda: worker_id,
+        on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
+        owns_outbox_drainer=False,
+        clock=clock,
+    )
+    pool_rx = bridge.build_pool_receiver(
+        js=SimpleNamespace(),
+        live=SimpleNamespace(),
+        dead_letter_setter=SimpleNamespace(),  # type: ignore[arg-type]
+        installation=INSTALLATION,
+        runtime_id=worker_id.runtime,
+    )
+    assert pool_rx is not None
+    assert pool_rx.spec.policy is FetchPolicy.WHEN_READY
+
+    stopped_pool = []
+
+    class _FakePoolRx:
+        async def stop(self) -> None:
+            stopped_pool.append(True)
+
+    bridge._active_pool_rx = _FakePoolRx()  # type: ignore[assignment]
+    bridge._active_pool_loop = asyncio.get_running_loop()
+
+    fake_adapter = SimpleNamespace(unsubscribe_consumer_role=AsyncMock(return_value=0))
+    worker_stub = SimpleNamespace(
+        id="worker_1",
+        _ensure_nats_transport_adapter=lambda: fake_adapter,
+        _protocol1_work_bridge=bridge,
+        _logger=logging.getLogger("test.f8"),
+    )
+    await _leave_shared_queue(worker_stub)
+    assert stopped_pool == [True]
+    assert bridge._active_pool_rx is None
+    assert bridge._pool_stopped is True
+
+
+@pytest.mark.asyncio
+async def test_f10_f21_startup_rearm_timestamps_timeout_order_and_transient_bind_retry(
+    tmp_path: Path,
+) -> None:
+    """F10 (FA-1/FA-6/CON-6) & F21 (FA-7):
+    - awaiting_custody_since parses both Z and +00:00 ISO-8601 timestamps without resetting deadlines;
+    - _on_confirmation_timeout enqueues task.handback BEFORE dropping local task so failures keep disk state;
+    - rearm_awaiting_tasks_if_ready is safe before host join and runs cleanly once bridge binds;
+    - transient bind errors in AgentProtocol1WorkBridge.run() while stop is unset preserve armed timers."""
+
+    clock = _FakeClock(NOW)
+    env = _build_identities(tmp_path / "trust", clock)
+    worker_id = env["worker"]
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f10_f21.db")))
+    manager = TaskManager(storage_settings=storage)
+    manager.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
+
+    # 1. Expired +00:00 timestamp (120s old vs 60s ack_wait) times out instead of resetting to 60s.
+    expired_plus00 = (clock.now - timedelta(seconds=120)).isoformat()
+    assert "+00:00" in expired_plus00
+    manager.add_task(
+        Task(task_id="task_f10_exp", parent_task_id="root_f10", task_type=MessageMetaType.REQUEST, problem_statement="Expired"),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1"),
+        MessageMeta(from_agent_name="lead_1"),
+        owner_person_id="usr_alice",
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=expired_plus00,
+        protocol1_root_task_id="root_f10",
+        protocol1_origin="delegation",
+    )
+
+    # First: if send_task_handback fails, the task MUST remain in TaskManager and active_task_runtime!
+    fail_once = [True]
+    handback_calls: list[tuple[str, str, str]] = []
+
+    async def _flaky_handback(tid: str, r_target: str, r_id: str) -> None:
+        if fail_once[0]:
+            fail_once[0] = False
+            raise RuntimeError("host not joined yet")
+        handback_calls.append((tid, r_target, r_id))
+
+    coord = Protocol1CustodyCoordinator(
+        agent_id="worker_1",
+        task_manager=manager,
+        on_timeout_handback=_flaky_handback,
+        ack_wait_seconds=60.0,
+        clock=lambda: clock.now,
+    )
+    with pytest.raises(RuntimeError, match="host not joined yet"):
+        await coord.rearm_awaiting_tasks_on_startup()
+    assert manager.get_task_info("task_f10_exp") is not None
+    assert len(manager.runtime_state_store.load_task_runtime_by_owner("worker_1")) == 1
+
+    # Second attempt succeeds: handback sent and task dropped.
+    rearmed = await coord.rearm_awaiting_tasks_on_startup()
+    assert rearmed == 0
+    assert handback_calls == [("task_f10_exp", "agent", "lead_1")]
+    assert manager.get_task_info("task_f10_exp") is None
+
+    # 2. F21 (FA-7): Transient bind failure while stop is unset keeps armed confirmation timer alive.
+    manager.add_task(
+        Task(task_id="task_f21", parent_task_id="root_f21", task_type=MessageMetaType.REQUEST, problem_statement="Active wait"),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1"),
+        MessageMeta(from_agent_name="lead_1"),
+        owner_person_id="usr_alice",
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(clock.now),
+        protocol1_root_task_id="root_f21",
+        protocol1_origin="delegation",
+    )
+    await coord.register_awaiting_task("task_f21", reply_target="agent", reply_id="lead_1", arm_timer=True)
+    assert coord.active_timer_count == 1
+
+    outbox = Protocol1DurableOutbox(
+        repository=Protocol1DurableOutboxRepository(storage),
+        js=SimpleNamespace(),
+        identity_provider=lambda: worker_id,
+        owner_scope=f"host:{TEAM}:worker-host-1",
+        clock=clock,
+    )
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="worker_1",
+        agent_role="worker",
+        outbox=outbox,
+        replay_ledger=Protocol1ReplayLedger(storage, receiver_scope=f"agent:{TEAM}:worker_1"),
+        identity_provider=lambda: worker_id,
+        on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
+        custody_coordinator=coord,
+        owns_outbox_drainer=False,
+        clock=clock,
+    )
+    # Before bridge.run() sets _session_ready, rearm_awaiting_tasks_if_ready is a safe no-op.
+    assert await bridge.rearm_awaiting_tasks_if_ready() == 0
+
+    class _FailingRx:
+        async def start(self) -> None:
+            raise RuntimeError("transient JetStream consumer NotFoundError")
+
+        async def stop(self) -> None:
+            return None
+
+    bridge.build_receivers = lambda **_kw: (_FailingRx(), _FailingRx())  # type: ignore[method-assign]
+    bridge.build_pool_receiver = lambda **_kw: None  # type: ignore[method-assign]
+    fake_host = SimpleNamespace(
+        nc=SimpleNamespace(jetstream=lambda: SimpleNamespace()),
+        live=SimpleNamespace(identity=worker_id),
+        identity=worker_id,
+        trust=SimpleNamespace(partition_count=8),
+        dead_letter_setter=lambda: SimpleNamespace(),
+        refresh_trust=lambda: None,
+    )
+    stop = asyncio.Event()
+    with pytest.raises(RuntimeError, match="transient JetStream"):
+        await bridge.run(fake_host, stop)
+    assert stop.is_set() is False
+    assert coord.active_timer_count == 1
+    await coord.close()
+
+
+@pytest.mark.asyncio
+async def test_f12_f24_timeout_handback_cancels_claim_handles_early_queued_compensates_and_fixes_con7(
+    tmp_path: Path,
+) -> None:
+    """F12 (GEN-3/FA-4/CON-5) & F24 (CON-7):
+    - send_task_handback(not_started, custody_token=None) cancels unsent task.claimed outbox rows;
+    - team_services accepts early not_started handback on STATE_QUEUED from an eligible claimant so
+      a delayed task.claimed is rejected with claimed_elsewhere;
+    - late custody.confirmed after local timeout emits a compensating task.handback with custody_token;
+    - DeferDelivery scales exponentially across retries so 20 deliveries span >5 minutes;
+    - attempt-2 fresh handback from same worker raises DeferDelivery instead of being silently dropped."""
+
+    clock = _FakeClock(NOW)
+    env = _build_identities(tmp_path / "trust", clock)
+    trust, ts_id, gw_id, worker_id = env["trust"], env["ts"], env["gw"], env["worker"]
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f12_f24.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    custody_repo = TeamCustodyRepository(storage)
+    del_repo = DelegatedTaskRepository(storage)
+
+    # 1. Backed-off task.claimed in outbox is cancelled when timeout send_task_handback runs.
+    fail_publish = [True]
+    published_kinds: list[str] = []
+
+    class _ToggleJS:
+        async def publish(self, subject: str, payload: bytes, *, headers: Any = None, timeout: Any = None) -> SimpleNamespace:
+            _ = (subject, headers, timeout)
+            if fail_publish[0]:
+                raise RuntimeError("brief NATS outage")
+            doc = json.loads(payload.decode("utf-8"))
+            published_kinds.append(doc["kind"])
+            return SimpleNamespace(stream="UA1_TEST", seq=len(published_kinds))
+
+    worker_outbox = Protocol1DurableOutbox(
+        repository=outbox_repo,
+        js=_ToggleJS(),
+        identity_provider=lambda: worker_id,
+        owner_scope=f"host:{TEAM}:worker-host-1",
+        clock=clock,
+    )
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="worker_1",
+        agent_role="worker",
+        outbox=worker_outbox,
+        replay_ledger=Protocol1ReplayLedger(storage, receiver_scope=f"agent:{TEAM}:worker_1"),
+        identity_provider=lambda: worker_id,
+        on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
+        owns_outbox_drainer=False,
+        clock=clock,
+    )
+    claim_res = await bridge.send_task_claimed(task_id="task_f12_1", reply_target="agent", reply_id="lead_1")
+    assert claim_res.published is False
+    assert outbox_repo.count_pending(worker_outbox.owner_scope) == 1
+
+    fail_publish[0] = False
+    hb_res = await bridge.send_task_handback(
+        task_id="task_f12_1",
+        disposition="not_started",
+        reason=CONFIRMATION_TIMEOUT_REASON,
+        reply_target="agent",
+        reply_id="lead_1",
+    )
+    assert hb_res.published is True
+    assert published_kinds == ["task.handback", "task.handback"]
+    # The backed-off task.claimed was cancelled and never published!
+    assert outbox_repo.count_pending(worker_outbox.owner_scope) == 0
+
+    # 2. Early not_started handback on STATE_QUEUED transitions row -> STATE_HANDED_BACK and blocks late claim.
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_f12_2",
+            root_task_id="root_f12",
+            parent_task_id="root_f12",
+            request_id="req_f12",
+            task_number=1,
+            origin="delegation",
+            requester_id="lead_1",
+            requester_target="agent",
+            target_kind="pool",
+            target_id="Researcher",
+            dispatch_message_id="msg_f12_1",
+            authority_token=None,
+            person_ref="p-alice11111111111111111",
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
+    )
+    early_hb = custody_repo.record_task_handback_copy(
+        team_id=TEAM,
+        task_id="task_f12_2",
+        sender_agent_id="worker_1",
+        disposition="not_started",
+        handback_custody_token=None,
+        reason=CONFIRMATION_TIMEOUT_REASON,
+        handback_id="hb_f12_1",
+        sender_roles=frozenset({"worker_host"}),
+        sender_agent_types=frozenset({"Researcher"}),
+        sender_agent_type="Researcher",
+        sender_session_role="worker",
+        now=clock.now + timedelta(seconds=60),
+    )
+    assert early_hb.applied is True and early_hb.record is not None
+    assert early_hb.record.state == STATE_HANDED_BACK
+    assert early_hb.record.prior_holder_agent_id == "worker_1"
+    assert early_hb.record.last_handback_id == "hb_f12_1"
+
+    delayed_claim = custody_repo.process_claim(
+        team_id=TEAM,
+        task_id="task_f12_2",
+        claimant_agent_id="worker_1",
+        claimant_runtime_id=worker_id.runtime,
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=clock.now + timedelta(seconds=61),
+    )
+    assert delayed_claim.decision == "claimed_elsewhere"
+
+    # 3. F24 (CON-7): Redispatch attempt 2 -> same worker_1 sends fresh attempt-2 handback H2 while STATE_QUEUED ->
+    # verify_requester_task_handback raises DeferDelivery (NOT False), while redelivered H1 returns False!
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_f12_2",
+            root_task_id="root_f12",
+            parent_task_id="root_f12",
+            request_id="req_f12",
+            task_number=1,
+            origin="delegation",
+            requester_id="lead_1",
+            requester_target="agent",
+            target_kind="pool",
+            target_id="Researcher",
+            dispatch_message_id="msg_f12_2",
+            authority_token=None,
+            person_ref="p-alice11111111111111111",
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(minutes=20),
+            now=clock.now + timedelta(seconds=62),
+        )
+    )
+    dup_h1 = DecodedTaskHandback(
+        handback_id="hb_f12_1",
+        task_id="task_f12_2",
+        disposition="not_started",
+        launch_id="host-worker_1",
+        reason=CONFIRMATION_TIMEOUT_REASON,
+        custody_token=None,
+        interrupted_at=None,
+        scheduler_errors=(),
+        actions=(),
+        sender_agent_id="worker_1",
+        sender_runtime_id=worker_id.runtime,
+    )
+    assert verify_requester_task_handback(custody_repo, del_repo, team_id=TEAM, decoded=dup_h1) is False
+
+    fresh_h2 = DecodedTaskHandback(
+        handback_id="hb_f12_2_fresh",
+        task_id="task_f12_2",
+        disposition="not_started",
+        launch_id="host-worker_1",
+        reason=CONFIRMATION_TIMEOUT_REASON,
+        custody_token=None,
+        interrupted_at=None,
+        scheduler_errors=(),
+        actions=(),
+        sender_agent_id="worker_1",
+        sender_runtime_id=worker_id.runtime,
+    )
+    with pytest.raises(DeferDelivery):
+        verify_requester_task_handback(custody_repo, del_repo, team_id=TEAM, decoded=fresh_h2)
+
+    # 4. Late custody.confirmed arriving after local timeout emits compensating task.handback(custody_token=1).
+    manager = TaskManager(storage_settings=storage)
+    manager.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
+    manager.add_task(
+        Task(task_id="task_f12_comp", parent_task_id="root_f12", task_type=MessageMetaType.REQUEST, problem_statement="Comp"),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1"),
+        MessageMeta(from_agent_name="lead_1"),
+        owner_person_id="usr_alice",
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(clock.now),
+        protocol1_root_task_id="root_f12",
+        protocol1_origin="delegation",
+    )
+    comp_calls: list[tuple[str, str, str, int]] = []
+
+    async def _on_comp(tid: str, r_target: str, r_id: str, token: int) -> None:
+        comp_calls.append((tid, r_target, r_id, token))
+
+    coord = Protocol1CustodyCoordinator(
+        agent_id="worker_1",
+        task_manager=manager,
+        on_timeout_handback=AsyncMock(),
+        on_compensating_handback=_on_comp,
+        ack_wait_seconds=60.0,
+        clock=lambda: clock.now,
+    )
+    await coord.register_awaiting_task("task_f12_comp", reply_target="agent", reply_id="lead_1", arm_timer=False)
+    assert await coord._on_confirmation_timeout("task_f12_comp") is True
+
+    root_tok = root_task_token(
+        gw_id, team=TEAM, person_ref="p-alice11111111111111111", root_task_id="root_f12", request_id="req_f12", issued=clock.now
+    )
+    late_conf = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.confirmed",
+        team=TEAM,
+        body={
+            "task_id": "task_f12_comp",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        authority=root_tok,
+        issued_at=clock.now,
+    )
+    late_v = _make_delivery(
+        trust,
+        late_conf,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+        receiver_scope=f"agent:{TEAM}:worker_1",
+        now=clock.now,
+    ).verified
+    assert (
+        await coord.handle_custody_confirmed(
+            decode_custody_confirmed(late_v, connection_class="connected"),
+            late_v,
+            host_connection_class="connected",
+            person_resolver=lambda _ref: "usr_alice",
+        )
+        == "stale"
+    )
+    assert comp_calls == [("task_f12_comp", "agent", "lead_1", 1)]
+
+    # 5. Progressive DeferDelivery delay spans > 5 minutes across 19 deferrals (max_deliveries=20).
+    defer_err = DeferDelivery(0.25, reason="waiting")
+    delays = [defer_err.delay_for_delivery(attempt) for attempt in range(1, 20)]
+    assert delays[0] == pytest.approx(0.25)
+    assert delays[1] == pytest.approx(0.50)
+    assert delays[2] == pytest.approx(1.00)
+    assert delays[-1] == pytest.approx(30.0)
+    assert sum(delays) > 300.0
+    await coord.close()
+
+
+@pytest.mark.asyncio
+async def test_f19_delegated_blob_offloading_respects_utf8_byte_budget_on_request_result_and_answer(
+    tmp_path: Path,
+) -> None:
+    """F19 (EVA-4): Delegated task.request, task.result, and task.answer offload to UA1_BLOBS
+    when either >32,768 chars OR multi-byte UTF-8 JSON bytes exceed the inline byte budget."""
+
+    from custom_transport.protocol1.work_blobs import (
+        decode_long_text_blob,
+        decode_root_request_blob,
+    )
+
+    clock = _FakeClock(NOW)
+    env = _build_identities(tmp_path / "trust", clock)
+    gw_id, lead_id, lead_agent = env["gw"], env["lead"], env["lead_agent"]
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f19.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    published: list[tuple[str, dict[str, Any]]] = []
+    blobs: dict[str, bytes] = {}
+
+    class _FakeBlobStore:
+        async def put(self, data: bytes, *, media_type: str, owner: Any, name: str) -> dict[str, Any]:
+            _ = owner
+            digest = sha256_unpadded(data)
+            blobs[digest] = data
+            return {
+                "sha256": digest,
+                "size": len(data),
+                "media_type": media_type,
+                "name": name,
+            }
+
+        async def get(self, ref: Any, *, max_bytes: int = 0) -> bytes:
+            _ = max_bytes
+            return blobs[ref["sha256"]]
+
+    class _CaptureJS:
+        async def publish(self, subject: str, payload: bytes, *, headers: Any = None, timeout: Any = None) -> SimpleNamespace:
+            _ = (headers, timeout)
+            published.append((subject, json.loads(payload.decode("utf-8"))))
+            return SimpleNamespace(stream="UA1_TEST", seq=len(published))
+
+    blob_store = _FakeBlobStore()
+    outbox = Protocol1DurableOutbox(
+        repository=outbox_repo,
+        js=_CaptureJS(),
+        identity_provider=lambda: lead_id,
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        clock=clock,
+    )
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id=lead_agent,
+        agent_role="lead",
+        outbox=outbox,
+        replay_ledger=Protocol1ReplayLedger(storage, receiver_scope=f"lead:{TEAM}"),
+        identity_provider=lambda: lead_id,
+        on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
+        blob_store=blob_store,  # type: ignore[arg-type]
+        owns_outbox_drainer=False,
+        clock=clock,
+    )
+    auth = root_task_token(
+        gw_id, team=TEAM, person_ref="p-alice11111111111111111", root_task_id="root_f19", request_id="req_f19", issued=clock.now
+    )
+
+    # Construct multi-byte UTF-8 text whose char length is <= 32,768 (32,000 chars)
+    # but whose UTF-8 JSON bytes exceed 180,000 (32,000 * 6 bytes for escaped/4-byte chars or \uXXXX -> >190KB)!
+    # Note: 32,000 control-char-escaped or emoji (4 UTF-8 bytes = 128KB, + 20K escaped '\n' or '\x00' -> 6 bytes each).
+    # Use 31,000 control characters '\x01' (each encodes in JSON as '\u0001' = 6 bytes -> 186,000 bytes > 180,000!)
+    # while len(text) == 31,000 <= 32,768!
+    heavy_utf8_text = ("\x01" * 31_000) + "END"
+    assert len(heavy_utf8_text) <= 32_768
+
+    # 1. Delegated task.request offloads to work.root_request blob and round-trips!
+    req_task = Task(
+        task_id="task_f19_req",
+        parent_task_id="root_f19",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=heavy_utf8_text,
+    )
+    await bridge.send_delegated_task_request(
+        task=req_task,
+        target_kind="agent",
+        target_id="worker_1",
+        root_task_id="root_f19",
+        origin="delegation",
+        reply_target="agent",
+        reply_id=lead_agent,
+        authority=auth,
+    )
+    req_frame = [doc for subj, doc in published if ".work.agent." in subj][-1]
+    req_blob_ref = req_frame["body"]["work"].get("root_request")
+    assert req_blob_ref is not None
+    restored_instr, _ = await decode_root_request_blob(blob_store, req_blob_ref)  # type: ignore[arg-type]
+    assert restored_instr == heavy_utf8_text
+
+    # 2. Delegated task.result offloads to outcome.answer.text_file blob and round-trips!
+    published.clear()
+    res_task = Task(
+        task_id="task_f19_res",
+        parent_task_id="root_f19",
+        task_type=MessageMetaType.RESPONSE,
+        problem_statement="Work",
+        task_state=[(ProgressState.COMPLETED, format_timestamp(clock.now))],
+        answer=TaskAnswer(answer=heavy_utf8_text),
+    )
+    await bridge.send_delegated_task_result(
+        task=res_task,
+        requester_agent_id="worker_1",
+        custody_version=1,
+        authority=auth,
+    )
+    res_frame = [doc for _subj, doc in published if doc.get("kind") == "task.result"][-1]
+    res_ans = res_frame["body"]["outcome"]["answer"]
+    assert res_ans["form"] == "file" and "text_file" in res_ans
+    restored_res = await decode_long_text_blob(blob_store, res_ans["text_file"])  # type: ignore[arg-type]
+    assert restored_res == heavy_utf8_text
+
+    # 3. Agent-to-agent task.answer offloads to body.text_file blob and round-trips!
+    published.clear()
+    await bridge.send_task_answer(
+        recipient_agent_id="worker_1",
+        question_id="q_f19_1",
+        task_id="task_f19_res",
+        text=heavy_utf8_text,
+        authority=auth,
+    )
+    ans_frame = published[-1][1]
+    assert "text_file" in ans_frame["body"] and "text" not in ans_frame["body"]
+    restored_ans = await decode_long_text_blob(blob_store, ans_frame["body"]["text_file"])  # type: ignore[arg-type]
+    assert restored_ans == heavy_utf8_text
+
+
+@pytest.mark.asyncio
+async def test_f22_confirmation_keeps_pool_root_gated_during_finalization_and_retries_on_error(
+    tmp_path: Path,
+) -> None:
+    """F22 (FA-8/CON-8): on_before_confirm runs while awaiting_custody is still True (so
+    next_ready_task cannot pick up an unfinalized pool root task), and transient failures in
+    on_before_confirm or on_confirmed do not advance custody_sequence/_high_water_sequence."""
+
+    from access_control.authority_verifier import AuthorityTokenVerifier
+    from access_control.people import PERSON_ROLE_MEMBER
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+    from custom_agents.task_queue_safety import next_ready_task
+    from storage.access_repository import AccessRepository
+
+    clock = _FakeClock(NOW)
+    env = _build_identities(tmp_path / "trust", clock)
+    trust, ts_id, gw_id, worker_id = env["trust"], env["ts"], env["gw"], env["worker"]
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f22.db")))
+    access_repo = AccessRepository(storage)
+    access_repo.record_person(
+        TeamPersonV1(
+            team_id=TEAM,
+            person_id="usr_alice",
+            person_ref="p-alice11111111111111111",
+            standing=PersonStanding.ACTIVE,
+            roles=(PERSON_ROLE_MEMBER,),
+            changed_at_utc=clock.now,
+        )
+    )
+    manager = TaskManager(storage_settings=storage)
+    manager.runtime_state_store._repository._authority_verifier = AuthorityTokenVerifier(
+        trust,
+        people=access_repo,
+        installation=INSTALLATION,
+        clock=lambda: clock.now,
+    )
+    manager.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
+    manager.add_task(
+        Task(task_id="pool_root_f22", parent_task_id=None, task_type=MessageMetaType.REQUEST, problem_statement="Review"),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1"),
+        MessageMeta(from_agent_name="lead_1"),
+        owner_person_id=None,
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(clock.now),
+        protocol1_root_task_id="pool_root_f22",
+        protocol1_origin="schedule_run",
+    )
+
+    entered_before = asyncio.Event()
+    release_before = asyncio.Event()
+    before_calls = 0
+    confirmed_calls = 0
+
+    async def _before_confirm(tid: str) -> bool:
+        nonlocal before_calls
+        _ = tid
+        before_calls += 1
+        if before_calls == 1:
+            entered_before.set()
+            await release_before.wait()
+            raise RuntimeError("transient finalizer failure")
+        return True
+
+    async def _on_confirmed(tid: str) -> None:
+        nonlocal confirmed_calls
+        _ = tid
+        confirmed_calls += 1
+        if confirmed_calls == 1:
+            raise RuntimeError("transient post-confirm wakeup failure")
+
+    coord = Protocol1CustodyCoordinator(
+        agent_id="worker_1",
+        task_manager=manager,
+        on_timeout_handback=AsyncMock(),
+        on_before_confirm=_before_confirm,
+        on_confirmed=_on_confirmed,
+        ack_wait_seconds=60.0,
+        clock=lambda: clock.now,
+    )
+    root_tok = root_task_token(
+        gw_id, team=TEAM, person_ref="p-alice11111111111111111", root_task_id="pool_root_f22", request_id="req_f22", issued=clock.now
+    )
+    conf_signed = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.confirmed",
+        team=TEAM,
+        body={
+            "task_id": "pool_root_f22",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        authority=root_tok,
+        issued_at=clock.now,
+    )
+    conf_v = _make_delivery(
+        trust,
+        conf_signed,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+        receiver_scope=f"agent:{TEAM}:worker_1",
+        now=clock.now,
+    ).verified
+    decoded = decode_custody_confirmed(conf_v, connection_class="connected")
+
+    # Attempt 1: while on_before_confirm is suspended, next_ready_task MUST return None!
+    t1 = asyncio.create_task(
+        coord.handle_custody_confirmed(
+            decoded, conf_v, host_connection_class="connected", person_resolver=lambda _r: "usr_alice"
+        )
+    )
+    await asyncio.wait_for(entered_before.wait(), timeout=2.0)
+    assert next_ready_task(manager) is None
+    release_before.set()
+    with pytest.raises(RuntimeError, match="transient finalizer failure"):
+        await t1
+    # Task is still awaiting_custody and sequence is still 0.
+    assert manager.get_task_info("pool_root_f22").awaiting_custody is True
+    assert manager.get_task_info("pool_root_f22").custody_sequence == 0
+
+    # Attempt 2: on_before_confirm succeeds, awaiting_custody becomes False, then on_confirmed raises transiently.
+    with pytest.raises(RuntimeError, match="transient post-confirm wakeup failure"):
+        await coord.handle_custody_confirmed(
+            decoded, conf_v, host_connection_class="connected", person_resolver=lambda _r: "usr_alice"
+        )
+    assert manager.get_task_info("pool_root_f22").custody_sequence == 0
+
+    # Attempt 3 (redelivery): retries cleanly instead of returning 'stale', succeeds, and advances sequence=1!
+    res3 = await coord.handle_custody_confirmed(
+        decoded, conf_v, host_connection_class="connected", person_resolver=lambda _r: "usr_alice"
+    )
+    assert res3 == "confirmed"
+    assert confirmed_calls == 2
+    assert manager.get_task_info("pool_root_f22").awaiting_custody is False
+    assert manager.get_task_info("pool_root_f22").custody_sequence == 1
+    assert next_ready_task(manager) == "pool_root_f22"
+
+    # Attempt 4 (duplicate after success): now returns 'stale'.
+    assert (
+        await coord.handle_custody_confirmed(
+            decoded, conf_v, host_connection_class="connected", person_resolver=lambda _r: "usr_alice"
+        )
+        == "stale"
+    )
+    await coord.close()
+
+
+def test_f26_sec4_sec5_recipient_role_and_cancelled_custody_refusal(tmp_path: Path) -> None:
+    """F26 (SEC-4) & SEC-5 item 2: Non-lead unrelated specialist workers refuse task.report(worker_result),
+    blocking escalation task.question, and delegated task.result; cancelled custody rows are refused."""
+
+    clock = _FakeClock(NOW)
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f26.db")))
+    custody_repo = TeamCustodyRepository(storage)
+    del_repo = DelegatedTaskRepository(storage)
+
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="sub_f26",
+            root_task_id="root_f26",
+            parent_task_id="root_f26",
+            request_id="req_f26",
+            task_number=1,
+            origin="delegation",
+            requester_id="lead_1",
+            requester_target="agent",
+            target_kind="agent",
+            target_id="researcher_2",
+            dispatch_message_id="msg_f26_1",
+            authority_token=None,
+            person_ref="p-victim111111111111111",
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
+    )
+    custody_repo.process_claim(
+        team_id=TEAM,
+        task_id="sub_f26",
+        claimant_agent_id="researcher_2",
+        claimant_runtime_id="worker-host-1",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=clock.now,
+    )
+
+    # Unrelated non-lead specialist 'surveyor_1' refuses worker_result report, escalation question, and task.result!
+    with pytest.raises(DeliveryRefused) as exc_rep:
+        verify_report_or_question_holder(
+            custody_repo,
+            None,
+            team_id=TEAM,
+            task_id="sub_f26",
+            sender_agent_id="researcher_2",
+            receiver_agent_id="surveyor_1",
+            receiver_is_lead=False,
+            require_lead_receiver=True,
+        )
+    assert exc_rep.value.reason == "not_holder"
+
+    with pytest.raises(DeliveryRefused) as exc_direct_q:
+        verify_report_or_question_holder(
+            custody_repo,
+            None,
+            team_id=TEAM,
+            task_id="sub_f26",
+            sender_agent_id="researcher_2",
+            receiver_agent_id="surveyor_1",
+            receiver_is_lead=False,
+            require_lead_receiver=False,
+        )
+    assert exc_direct_q.value.reason == "not_holder"
+
+    with pytest.raises(DeliveryRefused) as exc_res:
+        verify_requester_task_result_holder(
+            custody_repo,
+            del_repo,
+            team_id=TEAM,
+            task_id="sub_f26",
+            sender_agent_id="researcher_2",
+            custody_token=1,
+            receiver_agent_id="surveyor_1",
+            receiver_is_lead=False,
+        )
+    assert exc_res.value.reason == "not_holder"
+
+    # TeamLead ('lead_1', receiver_is_lead=True) is accepted cleanly.
+    prov = verify_report_or_question_holder(
+        custody_repo,
+        None,
+        team_id=TEAM,
+        task_id="sub_f26",
+        sender_agent_id="researcher_2",
+        receiver_agent_id="lead_1",
+        receiver_is_lead=True,
+        require_lead_receiver=True,
+    )
+    assert prov.holder_agent_id == "researcher_2"
+    assert (
+        verify_requester_task_result_holder(
+            custody_repo,
+            del_repo,
+            team_id=TEAM,
+            task_id="sub_f26",
+            sender_agent_id="researcher_2",
+            custody_token=1,
+            receiver_agent_id="lead_1",
+            receiver_is_lead=True,
+        )
+        == "researcher_2"
+    )
+
+    # SEC-5 item 2: After departure cancels the row, even TeamLead refuses reports & results from former holder.
+    custody_repo.depart_person_tasks(
+        team_id=TEAM, person_ref="p-victim111111111111111", now=clock.now + timedelta(seconds=5)
+    )
+    with pytest.raises(DeliveryRefused) as exc_dep_rep:
+        verify_report_or_question_holder(
+            custody_repo,
+            None,
+            team_id=TEAM,
+            task_id="sub_f26",
+            sender_agent_id="researcher_2",
+            receiver_agent_id="lead_1",
+            receiver_is_lead=True,
+        )
+    assert exc_dep_rep.value.reason == "not_holder"
+    with pytest.raises(DeliveryRefused) as exc_dep_res:
+        verify_requester_task_result_holder(
+            custody_repo,
+            del_repo,
+            team_id=TEAM,
+            task_id="sub_f26",
+            sender_agent_id="researcher_2",
+            custody_token=1,
+            receiver_agent_id="lead_1",
+            receiver_is_lead=True,
+        )
+    assert exc_dep_res.value.reason == "not_holder"

@@ -930,7 +930,15 @@ class LiveNatsChannel:
                     if is_timer
                     else None
                 )
-                sender_agent_id = None if is_timer else str(getattr(header, "from_agent_id", None) or "requester_lead")
+                raw_sender = str(getattr(header, "from_agent_id", None) or "requester_lead")
+                reply_id = reply_route or raw_sender
+                # SEC-2 requires issuer_agent == reply_to.id for agent-bound task.request copies;
+                # when a live test declares a synthetic reply queue, sign as that reply agent id.
+                sender_agent_id = (
+                    None
+                    if is_timer
+                    else (reply_id if reply_id in self._p1_reply_queues else raw_sender)
+                )
                 sender_identity = (
                     broker_scheduler_identity(self.team_id)
                     if is_timer
@@ -938,7 +946,6 @@ class LiveNatsChannel:
                         self.team_id, str(sender_agent_id), is_lead=True, agent_type="TeamArchitect"
                     )
                 )
-                reply_id = reply_route or (sender_agent_id or "web")
                 if reply_id in self._p1_reply_queues:
                     await self._ensure_p1_agent_reply(reply_id, self._p1_reply_queues[reply_id])
                 await publish_live_protocol1_task_request(
@@ -977,7 +984,15 @@ class LiveNatsChannel:
                     if is_timer
                     else None
                 )
-                sender_agent_id = None if is_timer else str(getattr(header, "from_agent_id", None) or "requester_lead")
+                raw_sender = str(getattr(header, "from_agent_id", None) or "requester_lead")
+                reply_id = reply_route or raw_sender
+                # SEC-2 requires issuer_agent == reply_to.id for agent-bound task.request copies;
+                # when a live test declares a synthetic reply queue, sign as that reply agent id.
+                sender_agent_id = (
+                    None
+                    if is_timer
+                    else (reply_id if reply_id in self._p1_reply_queues else raw_sender)
+                )
                 sender_identity = (
                     broker_scheduler_identity(self.team_id)
                     if is_timer
@@ -985,7 +1000,6 @@ class LiveNatsChannel:
                         self.team_id, str(sender_agent_id), is_lead=True, agent_type="TeamArchitect"
                     )
                 )
-                reply_id = reply_route or (sender_agent_id or "web")
                 if reply_id in self._p1_reply_queues:
                     await self._ensure_p1_agent_reply(reply_id, self._p1_reply_queues[reply_id])
                 await publish_live_protocol1_task_request(

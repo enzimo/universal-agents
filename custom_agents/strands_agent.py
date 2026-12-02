@@ -5066,18 +5066,12 @@ class UniversalAgent(BaseModel):
             register_delegated_task_endings(self)
             install_custody_listeners(self, interrupt_turn=_interrupt_active_execution)
             await self._recover_runtime_after_restart()
-            custody_coordinator = getattr(self, "_protocol1_custody_coordinator", None)
             work_bridge = getattr(self, "_protocol1_work_bridge", None)
-            if custody_coordinator is not None and work_bridge is not None:
-                await custody_coordinator.rearm_awaiting_tasks_on_startup(
-                    send_recovered_claim=lambda tid, r_target, r_id, p_tid: work_bridge.send_task_claimed(
-                        task_id=tid,
-                        reply_target=r_target,
-                        reply_id=r_id,
-                        parent_task_id=p_tid,
-                        recovered=True,
-                    )
-                )
+            if work_bridge is not None and callable(getattr(work_bridge, "rearm_awaiting_tasks_if_ready", None)):
+                # F10 (FA-1/CON-6): Only re-arm here if the protocol 1 host has already joined and
+                # opened this agent's session; otherwise AgentProtocol1WorkBridge.run() re-arms
+                # awaiting_custody tasks right after join/session open and receiver bind.
+                await work_bridge.rearm_awaiting_tasks_if_ready()
             # Delegated tasks this agent holds after a restart, or took over
             # from a worker that is gone: tell each requester who holds them.
             await report_held_delegated_tasks(self)

@@ -33,9 +33,11 @@ import logging
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any, Awaitable, Callable, Optional
 
 from custom_agents.task_manager import (
+    advance_protocol1_custody_sequence,
     confirm_protocol1_custody,
     drop_unconfirmed_protocol1_task,
 )
@@ -53,6 +55,7 @@ from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryR
 from custom_transport.protocol1.live import utc_now
 from storage.delegated_task_repository import ClaimOutcome, DelegatedTaskRepository
 from storage.team_custody_repository import (
+    STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_EXPIRED_UNSENT,
     STATE_HANDED_BACK,
@@ -109,7 +112,52 @@ class VerifiedTaskProvenance:
 
 
 TimeoutHandbackCallback = Callable[[str, str, str], Awaitable[None]]
+CompensatingHandbackCallback = Callable[[str, str, str, int], Awaitable[None]]
+BeforeConfirmCallback = Callable[[str], Any]
 RecoveredClaimCallback = Callable[[str, str, str, Optional[str]], Awaitable[None]]
+
+
+async def _run_tm_op(
+    task_manager: Any,
+    fn: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Run one ``TaskManager`` read or write through ``operations_runtime`` (``BlockingIOLane``) when available (F7)."""
+
+    ops_runtime = getattr(task_manager, "operations_runtime", None)
+    run_op = getattr(ops_runtime, "run", None)
+    if callable(run_op):
+        inside = getattr(ops_runtime, "inside_operation", None)
+        if not (callable(inside) and inside()):
+            return await run_op(fn, *args, **kwargs)
+    return fn(*args, **kwargs)
+
+
+def _parse_awaiting_since(raw_since: str, *, logger: logging.Logger, agent_id: str, task_id: str) -> Optional[datetime]:
+    """Parse ``awaiting_custody_since`` in either canonical ``Z`` or ``+00:00`` ISO-8601 format (F10/FA-6)."""
+
+    cleaned = raw_since.strip()
+    if not cleaned:
+        return None
+    try:
+        return parse_timestamp(cleaned)
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except ValueError:
+        logger.warning(
+            "Could not parse awaiting_custody_since timestamp; falling back to full ack_wait_seconds. "
+            "event=protocol1_awaiting_since_parse_failed agent_id=%s task_id=%s raw_since=%r",
+            agent_id,
+            task_id,
+            cleaned,
+        )
+        return None
 
 
 def _resolve_root_task_id(task_manager: Any, info: Any, meta: Optional[_AwaitingTaskMeta]) -> Optional[str]:
@@ -182,6 +230,8 @@ class Protocol1CustodyCoordinator:
         agent_id: str,
         task_manager: Any,
         on_timeout_handback: TimeoutHandbackCallback,
+        on_compensating_handback: Optional[CompensatingHandbackCallback] = None,
+        on_before_confirm: Optional[BeforeConfirmCallback] = None,
         on_confirmed: Optional[Callable[[str], Any]] = None,
         on_dropped: Optional[Callable[[str, str], Any]] = None,
         ack_wait_seconds: float = DEFAULT_CUSTODY_ACK_WAIT_SECONDS,
@@ -192,6 +242,8 @@ class Protocol1CustodyCoordinator:
         self._agent_id = agent_id
         self._task_manager = task_manager
         self._on_timeout_handback = on_timeout_handback
+        self._on_compensating_handback = on_compensating_handback
+        self._on_before_confirm = on_before_confirm
         self._on_confirmed = on_confirmed
         self._on_dropped = on_dropped
         self._ack_wait_seconds = max(0.01, float(ack_wait_seconds))
@@ -203,8 +255,35 @@ class Protocol1CustodyCoordinator:
         self._high_water_sequence: OrderedDict[str, int] = OrderedDict()
         self._min_custody_token: OrderedDict[str, int] = OrderedDict()
         self._dropped_at: OrderedDict[str, datetime] = OrderedDict()
+        self._timed_out_meta: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._awaiting_meta: dict[str, _AwaitingTaskMeta] = {}
         self._awaiting_timers: dict[str, asyncio.Task[None]] = {}
+        self._task_locks: dict[str, asyncio.Lock] = {}
+        self._task_lock_refs: dict[str, int] = {}
+
+    @contextlib.asynccontextmanager
+    async def _task_lock(self, task_id: str) -> Any:
+        lock = self._task_locks.get(task_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._task_locks[task_id] = lock
+        self._task_lock_refs[task_id] = self._task_lock_refs.get(task_id, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._task_lock_refs.get(task_id, 1) - 1
+            if remaining <= 0:
+                self._task_lock_refs.pop(task_id, None)
+                self._task_locks.pop(task_id, None)
+            else:
+                self._task_lock_refs[task_id] = remaining
+
+    def _record_timed_out_meta(self, task_id: str, reply_target: str, reply_id: str) -> None:
+        self._timed_out_meta[task_id] = (reply_target, reply_id)
+        self._timed_out_meta.move_to_end(task_id)
+        while len(self._timed_out_meta) > self._max_watermark_entries:
+            self._timed_out_meta.popitem(last=False)
 
     @property
     def buffered_event_count(self) -> int:
@@ -263,13 +342,24 @@ class Protocol1CustodyCoordinator:
         self._cancel_timer(task_id)
         self._awaiting_meta.pop(task_id, None)
         self._pending_custody.pop(task_id, None)
+        self._timed_out_meta.pop(task_id, None)
         if sequence is not None:
             self._record_high_water_sequence(task_id, sequence)
         else:
-            info = self._task_manager.get_task_info(task_id)
-            info_seq = int(getattr(info, "custody_sequence", 0) or 0) if info is not None else 0
-            if info_seq > 0:
-                self._record_high_water_sequence(task_id, info_seq)
+            ops_runtime = getattr(self._task_manager, "operations_runtime", None)
+            loop = getattr(ops_runtime, "loop", None)
+            inside = getattr(ops_runtime, "inside_operation", None)
+            safe_direct = (
+                ops_runtime is None
+                or loop is None
+                or not loop.is_running()
+                or (callable(inside) and inside())
+            )
+            if safe_direct:
+                info = self._task_manager.get_task_info(task_id)
+                info_seq = int(getattr(info, "custody_sequence", 0) or 0) if info is not None else 0
+                if info_seq > 0:
+                    self._record_high_water_sequence(task_id, info_seq)
 
     def _buffer_event(self, event: _BufferedCustodyEvent) -> None:
         existing = self._pending_custody.get(event.task_id)
@@ -297,23 +387,38 @@ class Protocol1CustodyCoordinator:
         if timer is not None and timer is not current and not timer.done():
             timer.cancel()
 
-    async def _invoke_callback(self, callback: Optional[Callable[..., Any]], *args: Any) -> None:
+    async def _invoke_callback(self, callback: Optional[Callable[..., Any]], *args: Any) -> Any:
         if callback is None:
-            return
+            return None
         result = callback(*args)
         if inspect.isawaitable(result):
-            await result
+            return await result
+        return result
+
+    async def _read_task_info_and_root(
+        self,
+        task_id: str,
+        meta: Optional[_AwaitingTaskMeta],
+    ) -> tuple[Any, Optional[str]]:
+        def _read() -> tuple[Any, Optional[str]]:
+            info = self._task_manager.get_task_info(task_id)
+            if info is None:
+                return None, None
+            return info, _resolve_root_task_id(self._task_manager, info, meta)
+
+        info_and_root: tuple[Any, Optional[str]] = await _run_tm_op(self._task_manager, _read)
+        return info_and_root
 
     def _validate_confirmed_authority(
         self,
         *,
         info: Any,
         meta: Optional[_AwaitingTaskMeta],
+        expected_root: Optional[str],
         authority_record: Optional[AuthorityTokenRecord],
         authority_bound_type: Optional[str],
         authority_root_task_id: Optional[str],
     ) -> None:
-        expected_root = _resolve_root_task_id(self._task_manager, info, meta)
         if authority_record is not None:
             if authority_bound_type != "root_task" or not authority_root_task_id:
                 self._logger.warning(
@@ -350,6 +455,93 @@ class Protocol1CustodyCoordinator:
                 )
                 raise DeliveryRefused("not_holder", task_id=info.task.task_id)
 
+    async def _apply_confirmed_custody(
+        self,
+        *,
+        task_id: str,
+        custody_token: int,
+        sequence: int,
+        custody_window: dict[str, Any],
+        owner_person_id: Optional[str],
+        authority_record: Optional[AuthorityTokenRecord],
+    ) -> str:
+        """Apply confirmation through ``operations_runtime`` with pre-clear finalization and atomic sequence advance (F7/F22)."""
+
+        if self._on_before_confirm is not None:
+            staged = await _run_tm_op(
+                self._task_manager,
+                partial(confirm_protocol1_custody, self._task_manager),
+                task_id,
+                custody_token=custody_token,
+                sequence=sequence,
+                custody_window=custody_window,
+                owner_person_id=owner_person_id,
+                task_context=authority_record,
+                clear_awaiting=False,
+                advance_sequence=False,
+            )
+            if not staged:
+                return "stale"
+            before_ok = await self._invoke_callback(self._on_before_confirm, task_id)
+            if before_ok is False:
+                self._cancel_timer(task_id)
+                self._awaiting_meta.pop(task_id, None)
+                self._pending_custody.pop(task_id, None)
+                self._record_high_water_sequence(task_id, sequence)
+                return "dropped"
+
+        applied = await _run_tm_op(
+            self._task_manager,
+            partial(confirm_protocol1_custody, self._task_manager),
+            task_id,
+            custody_token=custody_token,
+            sequence=sequence,
+            custody_window=custody_window,
+            owner_person_id=owner_person_id,
+            task_context=authority_record,
+            clear_awaiting=True,
+            advance_sequence=(self._on_confirmed is None),
+        )
+        if not applied:
+            return "stale"
+
+        self._dropped_at.pop(task_id, None)
+        self._timed_out_meta.pop(task_id, None)
+        self._pending_custody.pop(task_id, None)
+        self._cancel_timer(task_id)
+        self._awaiting_meta.pop(task_id, None)
+
+        if self._on_confirmed is not None:
+            await self._invoke_callback(self._on_confirmed, task_id)
+            await _run_tm_op(
+                self._task_manager,
+                partial(advance_protocol1_custody_sequence, self._task_manager),
+                task_id,
+                sequence=sequence,
+            )
+        self._record_high_water_sequence(task_id, sequence)
+        return "confirmed"
+
+    async def _emit_compensating_handback(self, task_id: str, custody_token: int) -> None:
+        meta = self._timed_out_meta.get(task_id)
+        if meta is None:
+            return
+        reply_target, reply_id = meta
+        self._logger.warning(
+            "Received late custody.confirmed after local confirmation timeout; emitting compensating not_started handback. "
+            "event=protocol1_custody_compensating_handback agent_id=%s task_id=%s custody_token=%d "
+            "reply_target=%s reply_id=%s",
+            self._agent_id,
+            task_id,
+            custody_token,
+            reply_target,
+            reply_id or "-",
+        )
+        if self._on_compensating_handback is not None:
+            await self._on_compensating_handback(task_id, reply_target, reply_id, custody_token)
+        else:
+            await self._on_timeout_handback(task_id, reply_target, reply_id)
+
     async def register_awaiting_task(
         self,
         task_id: str,
@@ -366,117 +558,114 @@ class Protocol1CustodyCoordinator:
     ) -> str:
         """Record an admitted ``awaiting_custody`` task, apply any buffered custody frame, or arm its timer."""
 
-        info = self._task_manager.get_task_info(task_id)
-        if info is None:
-            self._cancel_timer(task_id)
-            self._awaiting_meta.pop(task_id, None)
-            self._pending_custody.pop(task_id, None)
-            return "dropped"
-        if not info.protocol1_custody:
-            self._cancel_timer(task_id)
-            self._awaiting_meta.pop(task_id, None)
-            return "ignored"
-        if not info.awaiting_custody:
-            self._cancel_timer(task_id)
-            self._awaiting_meta.pop(task_id, None)
-            self._pending_custody.pop(task_id, None)
-            self._dropped_at.pop(task_id, None)
-            return "confirmed"
-
-        self._dropped_at.pop(task_id, None)
-        normalized_root = (
-            root_task_id.strip() if isinstance(root_task_id, str) and root_task_id.strip() else None
-        ) or _resolve_root_task_id(self._task_manager, info, None)
-        meta = _AwaitingTaskMeta(
-            task_id=task_id,
-            reply_target=reply_target,
-            reply_id=reply_id,
-            root_task_id=normalized_root,
-            parent_task_id=parent_task_id,
-            origin=origin,
-        )
-        self._awaiting_meta[task_id] = meta
-
-        buffered = self._pending_custody.pop(task_id, None)
-        if buffered is not None:
-            high_water = self._high_water_sequence.get(task_id, 0)
-            min_token = self._min_custody_token.get(task_id, 0)
-            if (
-                fresh_admission
-                or buffered.sequence <= high_water
-                or buffered.custody_token < min_token
-                or (admitted_at is not None and buffered.received_at < admitted_at)
-            ):
-                self._record_high_water_sequence(task_id, buffered.sequence)
-                self._logger.info(
-                    "Discarded stale buffered custody frame during awaiting-task registration. "
-                    "event=protocol1_stale_buffered_custody_discarded agent_id=%s task_id=%s "
-                    "kind=%s sequence=%d high_water=%d custody_token=%d min_custody_token=%d fresh_admission=%s",
-                    self._agent_id,
-                    task_id,
-                    buffered.kind,
-                    buffered.sequence,
-                    high_water,
-                    buffered.custody_token,
-                    min_token,
-                    fresh_admission,
-                )
-                buffered = None
-
-        if buffered is not None:
-            if buffered.kind == "moved":
-                dropped = drop_unconfirmed_protocol1_task(
-                    self._task_manager,
-                    task_id,
-                    sequence=buffered.sequence,
-                    require_unconfirmed=False,
-                )
+        async with self._task_lock(task_id):
+            info, resolved_root = await self._read_task_info_and_root(task_id, None)
+            if info is None:
                 self._cancel_timer(task_id)
                 self._awaiting_meta.pop(task_id, None)
-                if dropped:
-                    self._record_dropped(
+                self._pending_custody.pop(task_id, None)
+                return "dropped"
+            if not info.protocol1_custody:
+                self._cancel_timer(task_id)
+                self._awaiting_meta.pop(task_id, None)
+                return "ignored"
+            if not info.awaiting_custody:
+                self._cancel_timer(task_id)
+                self._awaiting_meta.pop(task_id, None)
+                self._pending_custody.pop(task_id, None)
+                self._dropped_at.pop(task_id, None)
+                self._timed_out_meta.pop(task_id, None)
+                return "confirmed"
+
+            self._dropped_at.pop(task_id, None)
+            self._timed_out_meta.pop(task_id, None)
+            normalized_root = (
+                root_task_id.strip() if isinstance(root_task_id, str) and root_task_id.strip() else None
+            ) or resolved_root
+            meta = _AwaitingTaskMeta(
+                task_id=task_id,
+                reply_target=reply_target,
+                reply_id=reply_id,
+                root_task_id=normalized_root,
+                parent_task_id=parent_task_id,
+                origin=origin,
+            )
+            self._awaiting_meta[task_id] = meta
+
+            buffered = self._pending_custody.pop(task_id, None)
+            if buffered is not None:
+                high_water = self._high_water_sequence.get(task_id, 0)
+                min_token = self._min_custody_token.get(task_id, 0)
+                if (
+                    fresh_admission
+                    or buffered.sequence <= high_water
+                    or buffered.custody_token < min_token
+                    or (admitted_at is not None and buffered.received_at < admitted_at)
+                ):
+                    self._record_high_water_sequence(task_id, buffered.sequence)
+                    self._logger.info(
+                        "Discarded stale buffered custody frame during awaiting-task registration. "
+                        "event=protocol1_stale_buffered_custody_discarded agent_id=%s task_id=%s "
+                        "kind=%s sequence=%d high_water=%d custody_token=%d min_custody_token=%d fresh_admission=%s",
+                        self._agent_id,
+                        task_id,
+                        buffered.kind,
+                        buffered.sequence,
+                        high_water,
+                        buffered.custody_token,
+                        min_token,
+                        fresh_admission,
+                    )
+                    buffered = None
+
+            if buffered is not None:
+                if buffered.kind == "moved":
+                    dropped = await _run_tm_op(
+                        self._task_manager,
+                        partial(drop_unconfirmed_protocol1_task, self._task_manager),
                         task_id,
                         sequence=buffered.sequence,
-                        min_custody_token=max(2, buffered.custody_token + 1),
+                        require_unconfirmed=False,
                     )
-                    await self._invoke_callback(self._on_dropped, task_id, buffered.reason)
-                    return "dropped"
-                self._record_high_water_sequence(task_id, buffered.sequence)
-                return "stale"
+                    self._cancel_timer(task_id)
+                    self._awaiting_meta.pop(task_id, None)
+                    if dropped:
+                        self._record_dropped(
+                            task_id,
+                            sequence=buffered.sequence,
+                            min_custody_token=max(2, buffered.custody_token + 1),
+                        )
+                        await self._invoke_callback(self._on_dropped, task_id, buffered.reason)
+                        return "dropped"
+                    self._record_high_water_sequence(task_id, buffered.sequence)
+                    return "stale"
 
-            try:
-                self._validate_confirmed_authority(
-                    info=info,
-                    meta=meta,
+                try:
+                    self._validate_confirmed_authority(
+                        info=info,
+                        meta=meta,
+                        expected_root=normalized_root,
+                        authority_record=buffered.authority_record,
+                        authority_bound_type=buffered.authority_bound_type,
+                        authority_root_task_id=buffered.authority_root_task_id,
+                    )
+                except DeliveryRefused:
+                    # Never allow an unauthorized pool task to start from a buffered confirmation.
+                    if arm_timer:
+                        self.arm_confirmation_timer(task_id, delay_seconds=initial_delay_seconds)
+                    return "awaiting"
+                return await self._apply_confirmed_custody(
+                    task_id=task_id,
+                    custody_token=buffered.custody_token,
+                    sequence=buffered.sequence,
+                    custody_window=dict(buffered.custody_window or {}),
+                    owner_person_id=buffered.owner_person_id,
                     authority_record=buffered.authority_record,
-                    authority_bound_type=buffered.authority_bound_type,
-                    authority_root_task_id=buffered.authority_root_task_id,
                 )
-            except DeliveryRefused:
-                # Never allow an unauthorized pool task to start from a buffered confirmation.
-                if arm_timer:
-                    self.arm_confirmation_timer(task_id, delay_seconds=initial_delay_seconds)
-                return "awaiting"
-            applied = confirm_protocol1_custody(
-                self._task_manager,
-                task_id,
-                custody_token=buffered.custody_token,
-                sequence=buffered.sequence,
-                custody_window=buffered.custody_window or {},
-                owner_person_id=buffered.owner_person_id,
-                task_context=buffered.authority_record,
-            )
-            self._cancel_timer(task_id)
-            self._awaiting_meta.pop(task_id, None)
-            if applied:
-                self._record_high_water_sequence(task_id, buffered.sequence)
-                await self._invoke_callback(self._on_confirmed, task_id)
-                return "confirmed"
-            return "stale"
 
-        if arm_timer:
-            self.arm_confirmation_timer(task_id, delay_seconds=initial_delay_seconds)
-        return "awaiting"
+            if arm_timer:
+                self.arm_confirmation_timer(task_id, delay_seconds=initial_delay_seconds)
+            return "awaiting"
 
     def arm_confirmation_timer(self, task_id: str, *, delay_seconds: Optional[float] = None) -> None:
         """Arm (or replace) the confirmation-wait timeout timer for ``task_id``."""
@@ -508,49 +697,56 @@ class Protocol1CustodyCoordinator:
                 self._awaiting_timers.pop(task_id, None)
 
     async def _on_confirmation_timeout(self, task_id: str) -> bool:
-        """Drop an unconfirmed task after ``ack_wait_seconds`` and emit ``not_started`` handback."""
+        """Persist/enqueue ``not_started`` handback BEFORE dropping an unconfirmed task (F7/F10/F12)."""
 
-        info = self._task_manager.get_task_info(task_id)
-        info_seq = int(getattr(info, "custody_sequence", 0) or 0) if info is not None else 0
-        info_token = int(getattr(info, "custody_token", 0) or 0) if info is not None else 0
-        meta = self._awaiting_meta.get(task_id)
-        dropped = drop_unconfirmed_protocol1_task(
-            self._task_manager,
-            task_id,
-            sequence=None,
-            require_unconfirmed=True,
-        )
-        if not dropped:
+        async with self._task_lock(task_id):
+            info = await _run_tm_op(self._task_manager, self._task_manager.get_task_info, task_id)
+            if info is None or not getattr(info, "protocol1_custody", False) or not getattr(info, "awaiting_custody", False):
+                self._awaiting_meta.pop(task_id, None)
+                return False
+            info_seq = int(getattr(info, "custody_sequence", 0) or 0)
+            info_token = int(getattr(info, "custody_token", 0) or 0)
+            meta = self._awaiting_meta.get(task_id)
+            if meta is not None:
+                reply_target, reply_id = meta.reply_target, meta.reply_id
+            else:
+                reply_target, reply_id = _reply_target_from_task_info(info)
+
+            self._logger.warning(
+                "Protocol 1 task confirmation timed out before custody.confirmed; handing back not_started and dropping. "
+                "event=protocol1_custody_confirmation_timeout agent_id=%s task_id=%s reply_target=%s "
+                "reply_id=%s ack_wait_seconds=%.2f",
+                self._agent_id,
+                task_id,
+                reply_target,
+                reply_id or "-",
+                self._ack_wait_seconds,
+            )
+            # F10 (FA-1/CON-6): Persist/enqueue task.handback BEFORE dropping the local task so a
+            # failure or crash before durable handback enqueue leaves the task recoverable on restart.
+            await self._on_timeout_handback(task_id, reply_target, reply_id)
+
+            dropped = await _run_tm_op(
+                self._task_manager,
+                partial(drop_unconfirmed_protocol1_task, self._task_manager),
+                task_id,
+                sequence=None,
+                require_unconfirmed=True,
+            )
+            if not dropped:
+                self._awaiting_meta.pop(task_id, None)
+                return False
+
+            self._cancel_timer(task_id)
             self._awaiting_meta.pop(task_id, None)
-            return False
-
-        self._cancel_timer(task_id)
-        self._awaiting_meta.pop(task_id, None)
-        self._record_dropped(
-            task_id,
-            sequence=info_seq if info_seq > 0 else None,
-            min_custody_token=max(2, info_token + 1),
-        )
-        if meta is not None:
-            reply_target, reply_id = meta.reply_target, meta.reply_id
-        elif info is not None:
-            reply_target, reply_id = _reply_target_from_task_info(info)
-        else:
-            reply_target, reply_id = "edge", ""
-
-        self._logger.warning(
-            "Protocol 1 task confirmation timed out before custody.confirmed; dropping and handing back not_started. "
-            "event=protocol1_custody_confirmation_timeout agent_id=%s task_id=%s reply_target=%s "
-            "reply_id=%s ack_wait_seconds=%.2f",
-            self._agent_id,
-            task_id,
-            reply_target,
-            reply_id or "-",
-            self._ack_wait_seconds,
-        )
-        await self._on_timeout_handback(task_id, reply_target, reply_id)
-        await self._invoke_callback(self._on_dropped, task_id, CONFIRMATION_TIMEOUT_REASON)
-        return True
+            self._record_dropped(
+                task_id,
+                sequence=info_seq if info_seq > 0 else None,
+                min_custody_token=max(2, info_token + 1),
+            )
+            self._record_timed_out_meta(task_id, reply_target, reply_id)
+            await self._invoke_callback(self._on_dropped, task_id, CONFIRMATION_TIMEOUT_REASON)
+            return True
 
     async def handle_custody_confirmed(
         self,
@@ -586,167 +782,167 @@ class Protocol1CustodyCoordinator:
                     )
                     raise DeliveryRefused("task_unknown", task_id=decoded.task_id)
 
-        high_water = self._high_water_sequence.get(decoded.task_id, 0)
-        if decoded.sequence <= high_water:
-            return "stale"
-        min_token = self._min_custody_token.get(decoded.task_id, 0)
-        if decoded.custody_token < min_token:
-            self._record_high_water_sequence(decoded.task_id, decoded.sequence)
-            self._logger.info(
-                "Discarded late custody.confirmed whose custody_token is below the post-drop floor. "
-                "event=protocol1_stale_custody_token_discarded agent_id=%s task_id=%s "
-                "kind=custody.confirmed custody_token=%d min_custody_token=%d sequence=%d",
-                self._agent_id,
-                decoded.task_id,
-                decoded.custody_token,
-                min_token,
-                decoded.sequence,
-            )
-            return "stale"
-
-        info = self._task_manager.get_task_info(decoded.task_id)
-        if info is None:
-            if decoded.task_id in self._dropped_at:
+        async with self._task_lock(decoded.task_id):
+            high_water = self._high_water_sequence.get(decoded.task_id, 0)
+            if decoded.sequence <= high_water:
+                return "stale"
+            min_token = self._min_custody_token.get(decoded.task_id, 0)
+            if decoded.custody_token < min_token:
+                if decoded.task_id in self._timed_out_meta:
+                    await self._emit_compensating_handback(decoded.task_id, decoded.custody_token)
                 self._record_high_water_sequence(decoded.task_id, decoded.sequence)
+                self._record_min_custody_token(decoded.task_id, max(min_token, decoded.custody_token + 1))
                 self._logger.info(
-                    "Discarded late custody.confirmed for a task already dropped on this worker. "
-                    "event=protocol1_late_custody_confirmed_discarded_after_drop agent_id=%s "
-                    "task_id=%s sequence=%d custody_token=%d",
+                    "Discarded late custody.confirmed whose custody_token is below the post-drop floor. "
+                    "event=protocol1_stale_custody_token_discarded agent_id=%s task_id=%s "
+                    "kind=custody.confirmed custody_token=%d min_custody_token=%d sequence=%d",
                     self._agent_id,
                     decoded.task_id,
-                    decoded.sequence,
                     decoded.custody_token,
+                    min_token,
+                    decoded.sequence,
                 )
                 return "stale"
-            self._buffer_event(
-                _BufferedCustodyEvent(
-                    kind="confirmed",
-                    task_id=decoded.task_id,
-                    custody_token=decoded.custody_token,
-                    sequence=decoded.sequence,
-                    reason=decoded.reason,
-                    custody_window=dict(decoded.custody_window),
-                    authority_record=decoded.authority_token_record,
-                    authority_root_task_id=authority_root_task_id,
-                    authority_bound_type=authority_bound_type,
-                    owner_person_id=owner_person_id,
-                    received_at=self._clock(),
+
+            meta = self._awaiting_meta.get(decoded.task_id)
+            info, expected_root = await self._read_task_info_and_root(decoded.task_id, meta)
+            if info is None:
+                if decoded.task_id in self._dropped_at:
+                    if decoded.task_id in self._timed_out_meta:
+                        await self._emit_compensating_handback(decoded.task_id, decoded.custody_token)
+                    self._record_high_water_sequence(decoded.task_id, decoded.sequence)
+                    self._record_min_custody_token(decoded.task_id, max(2, decoded.custody_token + 1))
+                    self._logger.info(
+                        "Discarded late custody.confirmed for a task already dropped on this worker. "
+                        "event=protocol1_late_custody_confirmed_discarded_after_drop agent_id=%s "
+                        "task_id=%s sequence=%d custody_token=%d",
+                        self._agent_id,
+                        decoded.task_id,
+                        decoded.sequence,
+                        decoded.custody_token,
+                    )
+                    return "stale"
+                self._buffer_event(
+                    _BufferedCustodyEvent(
+                        kind="confirmed",
+                        task_id=decoded.task_id,
+                        custody_token=decoded.custody_token,
+                        sequence=decoded.sequence,
+                        reason=decoded.reason,
+                        custody_window=dict(decoded.custody_window),
+                        authority_record=decoded.authority_token_record,
+                        authority_root_task_id=authority_root_task_id,
+                        authority_bound_type=authority_bound_type,
+                        owner_person_id=owner_person_id,
+                        received_at=self._clock(),
+                    )
                 )
+                return "buffered"
+
+            if not info.protocol1_custody:
+                self._logger.warning(
+                    "Ignored custody.confirmed for non-protocol-1 local task. "
+                    "event=protocol1_custody_confirmed_legacy_ignored agent_id=%s task_id=%s",
+                    self._agent_id,
+                    decoded.task_id,
+                )
+                return "ignored"
+
+            self._validate_confirmed_authority(
+                info=info,
+                meta=meta,
+                expected_root=expected_root,
+                authority_record=decoded.authority_token_record,
+                authority_bound_type=authority_bound_type,
+                authority_root_task_id=authority_root_task_id,
             )
-            return "buffered"
-
-        if not info.protocol1_custody:
-            self._logger.warning(
-                "Ignored custody.confirmed for non-protocol-1 local task. "
-                "event=protocol1_custody_confirmed_legacy_ignored agent_id=%s task_id=%s",
-                self._agent_id,
-                decoded.task_id,
+            return await self._apply_confirmed_custody(
+                task_id=decoded.task_id,
+                custody_token=decoded.custody_token,
+                sequence=decoded.sequence,
+                custody_window=dict(decoded.custody_window),
+                owner_person_id=owner_person_id,
+                authority_record=decoded.authority_token_record,
             )
-            return "ignored"
-
-        meta = self._awaiting_meta.get(decoded.task_id)
-        self._validate_confirmed_authority(
-            info=info,
-            meta=meta,
-            authority_record=decoded.authority_token_record,
-            authority_bound_type=authority_bound_type,
-            authority_root_task_id=authority_root_task_id,
-        )
-        applied = confirm_protocol1_custody(
-            self._task_manager,
-            decoded.task_id,
-            custody_token=decoded.custody_token,
-            sequence=decoded.sequence,
-            custody_window=decoded.custody_window,
-            owner_person_id=owner_person_id,
-            task_context=decoded.authority_token_record,
-        )
-        if not applied:
-            return "stale"
-
-        self._record_high_water_sequence(decoded.task_id, decoded.sequence)
-        self._dropped_at.pop(decoded.task_id, None)
-        self._pending_custody.pop(decoded.task_id, None)
-        self._cancel_timer(decoded.task_id)
-        self._awaiting_meta.pop(decoded.task_id, None)
-        await self._invoke_callback(self._on_confirmed, decoded.task_id)
-        return "confirmed"
 
     async def handle_custody_moved(self, decoded: DecodedCustodyMoved) -> str:
         """Apply (or buffer) a verified ``custody.moved`` frame from ``team_services``."""
 
-        high_water = self._high_water_sequence.get(decoded.task_id, 0)
-        if decoded.sequence <= high_water:
-            return "stale"
-        min_token = self._min_custody_token.get(decoded.task_id, 0)
-        if decoded.custody_token < min_token:
-            self._record_high_water_sequence(decoded.task_id, decoded.sequence)
-            self._logger.info(
-                "Discarded late custody.moved whose custody_token is below the post-drop floor. "
-                "event=protocol1_stale_custody_token_discarded agent_id=%s task_id=%s "
-                "kind=custody.moved custody_token=%d min_custody_token=%d sequence=%d reason=%s",
-                self._agent_id,
-                decoded.task_id,
-                decoded.custody_token,
-                min_token,
-                decoded.sequence,
-                decoded.reason,
-            )
-            return "stale"
-
-        info = self._task_manager.get_task_info(decoded.task_id)
-        if info is None:
-            if decoded.task_id in self._dropped_at:
+        async with self._task_lock(decoded.task_id):
+            high_water = self._high_water_sequence.get(decoded.task_id, 0)
+            if decoded.sequence <= high_water:
+                return "stale"
+            min_token = self._min_custody_token.get(decoded.task_id, 0)
+            if decoded.custody_token < min_token:
                 self._record_high_water_sequence(decoded.task_id, decoded.sequence)
-                self._record_min_custody_token(decoded.task_id, max(2, decoded.custody_token + 1))
                 self._logger.info(
-                    "Discarded late custody.moved for a task already dropped on this worker. "
-                    "event=protocol1_late_custody_moved_discarded_after_drop agent_id=%s "
-                    "task_id=%s sequence=%d reason=%s",
+                    "Discarded late custody.moved whose custody_token is below the post-drop floor. "
+                    "event=protocol1_stale_custody_token_discarded agent_id=%s task_id=%s "
+                    "kind=custody.moved custody_token=%d min_custody_token=%d sequence=%d reason=%s",
                     self._agent_id,
                     decoded.task_id,
+                    decoded.custody_token,
+                    min_token,
                     decoded.sequence,
                     decoded.reason,
                 )
                 return "stale"
-            self._buffer_event(
-                _BufferedCustodyEvent(
-                    kind="moved",
-                    task_id=decoded.task_id,
-                    custody_token=decoded.custody_token,
-                    sequence=decoded.sequence,
-                    reason=decoded.reason,
-                    custody_window=None,
-                    authority_record=None,
-                    authority_root_task_id=None,
-                    authority_bound_type=None,
-                    owner_person_id=None,
-                    received_at=self._clock(),
+
+            info = await _run_tm_op(self._task_manager, self._task_manager.get_task_info, decoded.task_id)
+            if info is None:
+                if decoded.task_id in self._dropped_at:
+                    self._record_high_water_sequence(decoded.task_id, decoded.sequence)
+                    self._record_min_custody_token(decoded.task_id, max(2, decoded.custody_token + 1))
+                    self._logger.info(
+                        "Discarded late custody.moved for a task already dropped on this worker. "
+                        "event=protocol1_late_custody_moved_discarded_after_drop agent_id=%s "
+                        "task_id=%s sequence=%d reason=%s",
+                        self._agent_id,
+                        decoded.task_id,
+                        decoded.sequence,
+                        decoded.reason,
+                    )
+                    return "stale"
+                self._buffer_event(
+                    _BufferedCustodyEvent(
+                        kind="moved",
+                        task_id=decoded.task_id,
+                        custody_token=decoded.custody_token,
+                        sequence=decoded.sequence,
+                        reason=decoded.reason,
+                        custody_window=None,
+                        authority_record=None,
+                        authority_root_task_id=None,
+                        authority_bound_type=None,
+                        owner_person_id=None,
+                        received_at=self._clock(),
+                    )
                 )
+                return "buffered"
+
+            if not info.protocol1_custody:
+                return "ignored"
+
+            dropped = await _run_tm_op(
+                self._task_manager,
+                partial(drop_unconfirmed_protocol1_task, self._task_manager),
+                decoded.task_id,
+                sequence=decoded.sequence,
+                require_unconfirmed=False,
             )
-            return "buffered"
+            if not dropped:
+                return "stale"
 
-        if not info.protocol1_custody:
-            return "ignored"
-
-        dropped = drop_unconfirmed_protocol1_task(
-            self._task_manager,
-            decoded.task_id,
-            sequence=decoded.sequence,
-            require_unconfirmed=False,
-        )
-        if not dropped:
-            return "stale"
-
-        self._cancel_timer(decoded.task_id)
-        self._awaiting_meta.pop(decoded.task_id, None)
-        self._record_dropped(
-            decoded.task_id,
-            sequence=decoded.sequence,
-            min_custody_token=max(2, decoded.custody_token + 1),
-        )
-        await self._invoke_callback(self._on_dropped, decoded.task_id, decoded.reason)
-        return "dropped"
+            self._cancel_timer(decoded.task_id)
+            self._awaiting_meta.pop(decoded.task_id, None)
+            self._timed_out_meta.pop(decoded.task_id, None)
+            self._record_dropped(
+                decoded.task_id,
+                sequence=decoded.sequence,
+                min_custody_token=max(2, decoded.custody_token + 1),
+            )
+            await self._invoke_callback(self._on_dropped, decoded.task_id, decoded.reason)
+            return "dropped"
 
     async def rearm_awaiting_tasks_on_startup(
         self,
@@ -758,19 +954,45 @@ class Protocol1CustodyCoordinator:
         now = self._clock()
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
+
+        def _snapshot_awaiting_tasks() -> list[tuple[str, str, str, Optional[str], Optional[str], str, Optional[str]]]:
+            items: list[tuple[str, str, str, Optional[str], Optional[str], str, Optional[str]]] = []
+            for task_id, info in list(self._task_manager.task_state.tasks.items()):
+                if not getattr(info, "protocol1_custody", False) or not getattr(info, "awaiting_custody", False):
+                    continue
+                reply_target, reply_id = _reply_target_from_task_info(info)
+                root_task_id = _resolve_root_task_id(self._task_manager, info, None)
+                parent_task_id = getattr(info.task, "parent_task_id", None)
+                origin = _origin_for_task(info, None)
+                raw_since = getattr(info, "awaiting_custody_since", None)
+                items.append(
+                    (
+                        task_id,
+                        reply_target,
+                        reply_id,
+                        root_task_id,
+                        parent_task_id,
+                        origin,
+                        raw_since if isinstance(raw_since, str) else None,
+                    )
+                )
+            return items
+
+        awaiting_entries = await _run_tm_op(self._task_manager, _snapshot_awaiting_tasks)
         rearmed = 0
-        for task_id, info in list(self._task_manager.task_state.tasks.items()):
-            if not getattr(info, "protocol1_custody", False) or not getattr(info, "awaiting_custody", False):
+        for task_id, reply_target, reply_id, root_task_id, parent_task_id, origin, raw_since in awaiting_entries:
+            existing_timer = self._awaiting_timers.get(task_id)
+            if existing_timer is not None and not existing_timer.done():
                 continue
-            reply_target, reply_id = _reply_target_from_task_info(info)
-            root_task_id = _resolve_root_task_id(self._task_manager, info, None)
-            parent_task_id = getattr(info.task, "parent_task_id", None)
-            origin = _origin_for_task(info, None)
             remaining = self._ack_wait_seconds
-            raw_since = getattr(info, "awaiting_custody_since", None)
             if isinstance(raw_since, str) and raw_since.strip():
-                with contextlib.suppress(Exception):
-                    since = parse_timestamp(raw_since)
+                since = _parse_awaiting_since(
+                    raw_since,
+                    logger=self._logger,
+                    agent_id=self._agent_id,
+                    task_id=task_id,
+                )
+                if since is not None:
                     elapsed = max(0.0, (now - since).total_seconds())
                     remaining = max(0.0, self._ack_wait_seconds - elapsed)
             if remaining <= 0.0:
@@ -873,20 +1095,46 @@ def verify_requester_task_result_holder(
     task_id: str,
     sender_agent_id: str,
     custody_token: Optional[int],
+    receiver_agent_id: Optional[str] = None,
+    receiver_is_lead: bool = False,
     logger: logging.Logger = _LOGGER,
 ) -> str:
-    """Verify sender and ``custody_token`` on a delegated ``task.result`` (raises ``DeliveryRefused``)."""
+    """Verify sender, recipient, and ``custody_token`` on a delegated ``task.result`` (raises ``DeliveryRefused``)."""
 
     row = team_custody_repo.get(team_id, task_id)
     if row is not None:
-        if not sender_agent_id or row.holder_agent_id != sender_agent_id:
+        if (
+            not sender_agent_id
+            or row.holder_agent_id != sender_agent_id
+            or row.state in {STATE_QUEUED, STATE_HANDED_BACK, STATE_EXPIRED_UNSENT, STATE_CANCELLED}
+        ):
             logger.warning(
                 "Requester refused delegated task.result from non-holder agent. "
-                "event=requester_task_result_not_holder team_id=%s task_id=%s sender=%s expected_holder=%s",
+                "event=requester_task_result_not_holder team_id=%s task_id=%s sender=%s expected_holder=%s state=%s",
                 team_id,
                 task_id,
                 sender_agent_id or "-",
                 row.holder_agent_id or "-",
+                row.state,
+            )
+            raise DeliveryRefused(
+                "not_holder",
+                task_id=task_id,
+                current_custody_token=row.custody_token if row.custody_token >= 1 else None,
+            )
+        if receiver_agent_id is not None and not receiver_is_lead and (
+            row.requester_target != "agent" or row.requester_id != receiver_agent_id
+        ):
+            logger.warning(
+                "Non-requester agent refused delegated task.result/progress/account. "
+                "event=requester_task_result_wrong_recipient team_id=%s task_id=%s sender=%s "
+                "receiver=%s expected_requester=%s:%s",
+                team_id,
+                task_id,
+                sender_agent_id,
+                receiver_agent_id,
+                row.requester_target,
+                row.requester_id,
             )
             raise DeliveryRefused(
                 "not_holder",
@@ -914,6 +1162,18 @@ def verify_requester_task_result_holder(
     if delegated_repo is not None:
         record = delegated_repo.get(team_id, task_id)
         if record is not None and sender_agent_id and record.holder_agent_id == sender_agent_id:
+            if receiver_agent_id is not None and not receiver_is_lead and record.requester_agent_id != receiver_agent_id:
+                logger.warning(
+                    "Non-requester agent refused delegated task.result against delegated record. "
+                    "event=requester_task_result_wrong_recipient team_id=%s task_id=%s sender=%s "
+                    "receiver=%s expected_requester=%s",
+                    team_id,
+                    task_id,
+                    sender_agent_id,
+                    receiver_agent_id,
+                    record.requester_agent_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=task_id)
             return sender_agent_id
 
     logger.warning(
@@ -933,22 +1193,37 @@ def verify_report_or_question_holder(
     team_id: str,
     task_id: str,
     sender_agent_id: str,
+    receiver_agent_id: Optional[str] = None,
+    receiver_is_lead: bool = False,
+    require_lead_receiver: bool = False,
     logger: logging.Logger = _LOGGER,
 ) -> VerifiedTaskProvenance:
-    """Verify holder and provenance for a worker ``task.report`` or ``task.question`` (C03).
+    """Verify holder, recipient role/requester, and provenance for a worker ``task.report`` or ``task.question`` (C03/F26).
 
     Accepts ``sender_agent_id == row.holder_agent_id`` on both ``claimed`` and terminal
-    ``team_services_task_custody`` rows (so post-``task.result`` reports still verify using
-    immutable provenance columns after ``authority_token_json`` is scrubbed), and falls back
-    to ``ScheduleStore.worker_records.for_task`` for local permit-backed scheduled worker runs.
+    non-cancelled ``team_services_task_custody`` rows (so post-``task.result`` reports still
+    verify using immutable provenance columns after ``authority_token_json`` is scrubbed),
+    and falls back to ``ScheduleStore.worker_records.for_task`` for local permit-backed
+    scheduled worker runs.
     """
+
+    if require_lead_receiver and not receiver_is_lead:
+        logger.warning(
+            "Non-lead agent refused worker report/escalation question requiring TeamLead recipient. "
+            "event=requester_report_question_lead_required team_id=%s task_id=%s sender=%s receiver=%s",
+            team_id,
+            task_id,
+            sender_agent_id or "-",
+            receiver_agent_id or "-",
+        )
+        raise DeliveryRefused("not_holder", task_id=task_id)
 
     row: Optional[TeamTaskCustodyRecord] = team_custody_repo.get(team_id, task_id)
     if row is not None:
         if (
             not sender_agent_id
             or row.holder_agent_id != sender_agent_id
-            or row.state in {STATE_QUEUED, STATE_HANDED_BACK, STATE_EXPIRED_UNSENT}
+            or row.state in {STATE_QUEUED, STATE_HANDED_BACK, STATE_EXPIRED_UNSENT, STATE_CANCELLED}
         ):
             logger.warning(
                 "Requester refused worker report/question from non-holder agent. "
@@ -959,6 +1234,21 @@ def verify_report_or_question_holder(
                 sender_agent_id or "-",
                 row.state,
                 row.holder_agent_id or "-",
+            )
+            raise DeliveryRefused("not_holder", task_id=task_id)
+        if receiver_agent_id is not None and not receiver_is_lead and (
+            row.requester_target != "agent" or row.requester_id != receiver_agent_id
+        ):
+            logger.warning(
+                "Non-requester agent refused worker report/question. "
+                "event=requester_report_question_wrong_recipient team_id=%s task_id=%s sender=%s "
+                "receiver=%s expected_requester=%s:%s",
+                team_id,
+                task_id,
+                sender_agent_id,
+                receiver_agent_id,
+                row.requester_target,
+                row.requester_id,
             )
             raise DeliveryRefused("not_holder", task_id=task_id)
         return VerifiedTaskProvenance(
@@ -976,6 +1266,16 @@ def verify_report_or_question_holder(
     if worker_records is not None:
         occurrence = worker_records.for_task(task_id, team_id)
         if occurrence is not None and sender_agent_id and occurrence.agent_id == sender_agent_id:
+            if receiver_agent_id is not None and not receiver_is_lead:
+                logger.warning(
+                    "Non-lead agent refused scheduled worker report/question. "
+                    "event=requester_report_question_lead_required team_id=%s task_id=%s sender=%s receiver=%s",
+                    team_id,
+                    task_id,
+                    sender_agent_id,
+                    receiver_agent_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=task_id)
             return VerifiedTaskProvenance(
                 holder_agent_id=sender_agent_id,
                 root_task_id=task_id,
@@ -1068,8 +1368,23 @@ def verify_requester_task_handback(
         return False
     current_token = row.custody_token if row.custody_token >= 1 else None
     if row.state == STATE_QUEUED:
-        if decoded.sender_agent_id and row.prior_holder_agent_id == decoded.sender_agent_id:
-            # Already handed back by this worker and redispatched back to STATE_QUEUED.
+        # F24 (CON-7): Only treat a queued-state handback as an already-processed redelivery when
+        # it matches the recorded last_handback_id (or carries an older custody_token from the prior
+        # holder). Never short-circuit a fresh attempt-2 not_started handback from the same worker
+        # solely because prior_holder_agent_id stayed set across redispatch.
+        if (
+            row.last_handback_id
+            and decoded.handback_id
+            and row.last_handback_id == decoded.handback_id
+        ):
+            return False
+        if (
+            decoded.sender_agent_id
+            and row.prior_holder_agent_id == decoded.sender_agent_id
+            and decoded.custody_token is not None
+            and row.custody_token >= 1
+            and int(decoded.custody_token) <= row.custody_token
+        ):
             return False
         if decoded.disposition == "not_started" and decoded.custody_token is None:
             # team_services may have lagged past ack_wait_seconds before committing claim + handback copies.

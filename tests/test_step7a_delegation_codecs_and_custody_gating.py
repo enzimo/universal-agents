@@ -1102,3 +1102,162 @@ def test_c23_is_protocol1_custody_payload_ignores_nested_dict_true(tmp_path: Pat
             (TEAM,),
         ).fetchall()
     assert rows == [("task_legacy_nested_p1", "worker_1")]
+
+
+def test_f16_task_failure_v1_round_trips_through_protocol1_task_result(tmp_path: Path) -> None:
+    """F16 (DI-5): _failed_outcome and decode_delegated_task_result preserve TaskFailureV1 across
+    provider_limited and worker_lost categories and validate against TaskResultBodyAdapter."""
+
+    from custom_agents.protocol1_work import build_task_result_body
+    from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory, TaskFailureV1
+    from custom_messages.wire.models import TaskResultBodyAdapter
+    from custom_messages.wire.trust import sign_state
+
+    clock = _FakeClock(NOW)
+    trust, _gw_id, lead_id, _, _, _ = _build_trust_and_hosts(tmp_path, clock)
+    services_id = example_identity("team-services-1", "test-services-key-1", 2)
+    worker_id = example_identity("worker-host-1", "test-worker-key-1", 3)
+    worker_agent_type = next(iter(sorted(worker_id.certificate.agent_types)))
+    worker_session = sign_state(
+        {
+            "record": "agent_session",
+            "protocol": "1.0-pre",
+            "key": f"session.{INSTALLATION}.{TEAM}.s-worker-1",
+            "writer": {
+                "type": "host",
+                "installation": INSTALLATION,
+                "runtime": services_id.certificate.runtime,
+                "membership_epoch": services_id.certificate.membership_epoch,
+                "key_id": services_id.keys.key_id,
+            },
+            "sequence": 1,
+            "issued_at": format_timestamp(clock.now),
+            "expires_at": format_timestamp(clock.now + timedelta(days=7)),
+            "body": {
+                "session": "s-worker-1",
+                "installation": INSTALLATION,
+                "team": TEAM,
+                "agent": "worker_1",
+                "agent_type": worker_agent_type,
+                "agent_role": "worker",
+                "runtime": worker_id.certificate.runtime,
+                "placement_revision": 1,
+                "started_at": format_timestamp(clock.now),
+                "ends_at": format_timestamp(clock.now + timedelta(days=7)),
+            },
+        },
+        services_id.keys.application_key,
+    )
+    trust.add(json.dumps(worker_session, separators=(",", ":")).encode("utf-8"), now=clock.now)
+    worker_id = worker_id.with_session("worker_1", "s-worker-1")
+    worker_agent = "worker_1"
+
+    # 1. PROVIDER_LIMITED with provider, model_id, status_code, attempts
+    failed_provider = Task(
+        task_id="sub_f16_rate_limit",
+        parent_task_id="root_f16",
+        task_type=MessageMetaType.RESPONSE,
+        problem_statement="Work",
+        task_state=[(ProgressState.FAILED, format_timestamp(clock.now))],
+        errors=["HTTP 429 rate limit exceeded"],
+        failure=TaskFailureV1(
+            category=TaskFailureCategory.PROVIDER_LIMITED,
+            provider="openai",
+            model_id="gpt-5",
+            status_code=429,
+            attempts=4,
+        ),
+    )
+    body_pl = build_task_result_body(
+        task=failed_provider,
+        delivery_ref=None,
+        custody_version=2,
+        require_delivery_ref=False,
+    )
+    TaskResultBodyAdapter.validate_python(body_pl)
+    assert body_pl["outcome"]["failure"]["category"] == "provider_limited"
+    assert body_pl["outcome"]["failure"]["provider"] == "openai"
+    assert body_pl["outcome"]["failure"]["model_id"] == "gpt-5"
+    assert body_pl["outcome"]["failure"]["status_code"] == 429
+    assert body_pl["outcome"]["failure"]["attempts"] == 4
+
+    signed_pl = sign_durable_frame(
+        identity=worker_id,
+        kind="task.result",
+        team=TEAM,
+        body=body_pl,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead_1"},
+        issued_at=clock.now,
+        agent=worker_agent,
+    )
+    verified_pl = verify_frame(
+        signed_pl.frame_bytes,
+        arrived_on=signed_pl.subject,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "lead_1", lead_id.runtime, agent_role="lead"),
+        trust=trust,
+        now=clock.now,
+        replay=lambda _k: None,
+        headers=signed_pl.headers,
+        stored_at=clock.now,
+    )
+    decoded_pl = decode_delegated_task_result(verified_pl, receiver_agent_id="lead_1")
+    decoded_task_pl = decoded_pl.envelope.msg_content
+    assert isinstance(decoded_task_pl, Task)
+    assert decoded_task_pl.failure == TaskFailureV1(
+        category=TaskFailureCategory.PROVIDER_LIMITED,
+        provider="openai",
+        model_id="gpt-5",
+        status_code=429,
+        attempts=4,
+    )
+    assert decoded_task_pl.errors == ["HTTP 429 rate limit exceeded"]
+
+    # 2. WORKER_LOST with attempts
+    failed_lost = Task(
+        task_id="sub_f16_worker_lost",
+        parent_task_id="root_f16",
+        task_type=MessageMetaType.RESPONSE,
+        problem_statement="Work",
+        task_state=[(ProgressState.FAILED, format_timestamp(clock.now))],
+        errors=["Worker lost 3 times"],
+        failure=TaskFailureV1(
+            category=TaskFailureCategory.WORKER_LOST,
+            attempts=3,
+        ),
+    )
+    body_wl = build_task_result_body(
+        task=failed_lost,
+        delivery_ref=None,
+        custody_version=1,
+        require_delivery_ref=False,
+    )
+    TaskResultBodyAdapter.validate_python(body_wl)
+    assert body_wl["outcome"]["failure"]["category"] == "worker_lost"
+    assert body_wl["outcome"]["failure"]["attempts"] == 3
+
+    signed_wl = sign_durable_frame(
+        identity=worker_id,
+        kind="task.result",
+        team=TEAM,
+        body=body_wl,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead_1"},
+        issued_at=clock.now,
+        agent=worker_agent,
+    )
+    verified_wl = verify_frame(
+        signed_wl.frame_bytes,
+        arrived_on=signed_wl.subject,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "lead_1", lead_id.runtime, agent_role="lead"),
+        trust=trust,
+        now=clock.now,
+        replay=lambda _k: None,
+        headers=signed_wl.headers,
+        stored_at=clock.now,
+    )
+    decoded_wl = decode_delegated_task_result(verified_wl, receiver_agent_id="lead_1")
+    decoded_task_wl = decoded_wl.envelope.msg_content
+    assert isinstance(decoded_task_wl, Task)
+    assert decoded_task_wl.failure == TaskFailureV1(
+        category=TaskFailureCategory.WORKER_LOST,
+        attempts=3,
+    )

@@ -148,6 +148,28 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         sender_is_gateway or sender_is_lead_host or sender_is_team_services or sender_is_scheduler
     )
 
+    auth_cert = getattr(verified.authority, "certificate", None) if verified.authority is not None else None
+    auth_issuer_roles = (
+        frozenset(getattr(auth_cert, "roles", ()) or ())
+        if auth_cert is not None
+        else frozenset()
+    )
+    auth_bound = (
+        getattr(getattr(verified.authority, "token", None), "bound_to", None)
+        if verified.authority is not None
+        else None
+    )
+    raw_auth_bound_type = getattr(auth_bound, "type", None) if auth_bound is not None else None
+    auth_bound_type = str(raw_auth_bound_type) if isinstance(raw_auth_bound_type, str) and raw_auth_bound_type else None
+    lead_scheduled_edge_pool = (
+        sender_is_lead_host
+        and session_role == "lead"
+        and origin in {"schedule_run", "system_work"}
+        and target_kind == "pool"
+        and "scheduler" in auth_issuer_roles
+        and auth_bound_type == "root_task"
+    )
+
     if origin == "person_request" and not sender_is_gateway:
         _LOGGER.warning(
             "Refused non-gateway task.request copy claiming origin='person_request'. "
@@ -158,7 +180,7 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
             sorted(cert_roles),
         )
         raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
-    if requester_target == "edge" and not sender_is_gateway:
+    if requester_target == "edge" and not (sender_is_gateway or lead_scheduled_edge_pool):
         _LOGGER.warning(
             "Refused non-gateway task.request copy claiming reply_to.target='edge'. "
             "event=team_custody_request_role_refused team=%s task_id=%s runtime=%s roles=%s",
@@ -240,6 +262,8 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         sender_roles=cert_roles,
         sender_agent_id=issuer_agent,
         sender_session_role=session_role,
+        authority_issuer_roles=auth_issuer_roles,
+        authority_bound_type=auth_bound_type,
     )
 
 
@@ -612,7 +636,27 @@ class TeamCustodyService:
         reason = str(body.get("reason") or "handback")
         raw_token = body.get("custody_token")
         handback_token = int(raw_token) if isinstance(raw_token, int) else None
+        raw_handback_id = body.get("handback_id")
+        handback_id = (
+            str(raw_handback_id).strip()
+            if isinstance(raw_handback_id, str) and raw_handback_id.strip()
+            else verified.frame.message_id
+        )
         sender_agent = str(verified.frame.issuer.agent or "").strip() or None
+        cert = verified.certificate
+        session = verified.session
+        sender_roles = frozenset(cert.roles) if cert is not None else frozenset()
+        sender_agent_types = frozenset(cert.agent_types) if cert is not None else frozenset()
+        sender_agent_type = (
+            str(session.agent_type)
+            if session is not None and isinstance(getattr(session, "agent_type", None), str)
+            else None
+        )
+        sender_session_role = (
+            str(session.agent_role)
+            if session is not None and isinstance(getattr(session, "agent_role", None), str)
+            else None
+        )
         now = self._clock()
 
         outbox = self._outbox_fn()
@@ -659,6 +703,11 @@ class TeamCustodyService:
             handback_custody_token=handback_token,
             now=now,
             reason=reason,
+            handback_id=handback_id,
+            sender_roles=sender_roles,
+            sender_agent_types=sender_agent_types,
+            sender_agent_type=sender_agent_type,
+            sender_session_role=sender_session_role,
             replay_admission=delivery.admission,
             build_edge_failure_outbox=_build_edge_failure,
         )

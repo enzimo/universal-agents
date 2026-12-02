@@ -1760,11 +1760,12 @@ async def _handle_task_request(
         task_request, normalized_meta = admitted_request
 
     replay_status_box: list[Any] = []
-    awaiting_since = (
-        datetime.now(timezone.utc).isoformat()
-        if (protocol1_custody and awaiting_custody)
-        else None
-    )
+    if protocol1_custody and awaiting_custody:
+        from custom_messages.wire.encoding import format_timestamp
+
+        awaiting_since: Optional[str] = format_timestamp(datetime.now(timezone.utc))
+    else:
+        awaiting_since = None
 
     async def admit(takeover_from: Optional[str]) -> bool:
         if replay_admission is not None:
@@ -1865,6 +1866,7 @@ async def finalize_confirmed_pool_root_task(self: Any, task_id: str) -> bool:
         info.meta,
         info.meta,
         info.owner_person_id,
+        message_stored_at=getattr(info.header, "stored_at", None),
     )
     if admitted is None:
         await self.task_manager.operations_runtime.run(self.task_manager.remove_task, task_id)

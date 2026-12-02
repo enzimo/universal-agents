@@ -2692,12 +2692,23 @@ class TeamPersonDepartureService:
 
             keep_registered = True
             run.continuation_task = asyncio.create_task(self._run_continuation(run))
-            outcome = "runtime_error" if run.blob_failed else "retry_later"
-            msg = (
-                f"{run.blob_error} Dead-letter raw-copy scan reached its time budget and continues in the background."
-                if run.blob_failed and run.blob_error
-                else "Dead-letter raw-copy scan reached its time budget and continues in the background."
-            )
+            error_parts = [
+                part
+                for part in (
+                    run.blob_error if run.blob_failed else None,
+                    run.custody_error if run.custody_failed else None,
+                )
+                if part
+            ]
+            has_failure = run.blob_failed or run.custody_failed
+            outcome = "runtime_error" if has_failure else "retry_later"
+            budget_suffix = "Dead-letter raw-copy scan reached its time budget and continues in the background."
+            if has_failure and error_parts:
+                msg = _short_message(f"{'; '.join(error_parts)} {budget_suffix}")
+            elif has_failure:
+                msg = f"Departed-person cleanup failed and remains queued for retry. {budget_suffix}"
+            else:
+                msg = budget_suffix
             reply = PersonDataDeleteReply(
                 outcome=outcome,
                 owners_removed=run.owners_removed,

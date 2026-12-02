@@ -48,6 +48,7 @@ from storage.protocol1_replay_ledger import (
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
+from storage.table_columns import ensure_column
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -136,6 +137,7 @@ _SELECT_COLUMNS = """
     holder_runtime_id,
     holder_agent_type,
     prior_holder_agent_id,
+    last_handback_id,
     custody_token,
     custody_sequence,
     custody_window_json,
@@ -223,6 +225,7 @@ class TeamTaskCustodyRecord:
     claimed_at: Optional[datetime]
     updated_at: datetime
     ended_at: Optional[datetime]
+    last_handback_id: Optional[str] = None
 
     @property
     def custody_window(self) -> Optional[dict[str, Any]]:
@@ -289,6 +292,8 @@ class NewTaskCustodyRequest:
     sender_roles: frozenset[str] = frozenset()
     sender_agent_id: Optional[str] = None
     sender_session_role: Optional[str] = None
+    authority_issuer_roles: frozenset[str] = frozenset()
+    authority_bound_type: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -357,6 +362,7 @@ def _row_to_record(row: Any) -> TeamTaskCustodyRecord:
         claimed_at=_opt_parse_utc(row["claimed_at"]),
         updated_at=_parse_utc(row["updated_at"]),
         ended_at=_opt_parse_utc(row["ended_at"]),
+        last_handback_id=None if row["last_handback_id"] is None else str(row["last_handback_id"]),
     )
 
 
@@ -492,6 +498,7 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
             holder_runtime_id TEXT,
             holder_agent_type TEXT,
             prior_holder_agent_id TEXT,
+            last_handback_id TEXT,
             custody_token INTEGER NOT NULL DEFAULT 0,
             custody_sequence INTEGER NOT NULL DEFAULT 0,
             custody_window_json TEXT,
@@ -512,6 +519,7 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
             PRIMARY KEY (team_id, task_id)
         )"""
     )
+    ensure_column(conn, TEAM_CUSTODY_TABLE, "last_handback_id", "TEXT")
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_CUSTODY_TABLE}_holder "
         f"ON {TEAM_CUSTODY_TABLE}(team_id, holder_agent_id)"
@@ -593,11 +601,31 @@ def _authorize_requeue(
                     "not_holder",
                     "only the original edge requester may re-queue an edge-bound task",
                 )
-            if req.sender_roles and "gateway" not in req.sender_roles:
-                raise CustodyRequestRefused(
-                    "edge_not_allowed",
-                    "only a gateway host may re-queue an edge-bound task",
+            if req.sender_roles:
+                lead_scheduled_pool_requeue = (
+                    "lead_host" in req.sender_roles
+                    and req.sender_session_role == "lead"
+                    and existing.origin in {"schedule_run", "system_work"}
+                    and existing.target_kind == "pool"
+                    and req.origin == existing.origin
+                    and req.target_kind == "pool"
+                    and "scheduler" in req.authority_issuer_roles
+                    and req.authority_bound_type == "root_task"
                 )
+                if "gateway" not in req.sender_roles and not lead_scheduled_pool_requeue:
+                    raise CustodyRequestRefused(
+                        "edge_not_allowed",
+                        "only a gateway host or verified lead_host redispatching a scheduled pool task may re-queue an edge-bound task",
+                    )
+                if lead_scheduled_pool_requeue and (
+                    req.person_ref != existing.person_ref
+                    or req.root_task_id != existing.root_task_id
+                    or (existing.schedule_id is not None and req.schedule_id != existing.schedule_id)
+                ):
+                    raise CustodyRequestRefused(
+                        "not_holder",
+                        "scheduled pool re-queue authority does not match existing task person, root_task_id, or schedule_id",
+                    )
         else:
             if req.requester_target != "agent":
                 raise CustodyRequestRefused(
@@ -1277,6 +1305,37 @@ class TeamCustodyRepository:
                 conn.commit()
                 return CustodyClaimOutcome("claimed_elsewhere", updated, outbox_entry, status, row.state)
 
+            if row.state == STATE_HANDED_BACK and row.prior_holder_agent_id == claimant_agent_id:
+                # F12 (CON-5): Reject a delayed task.claimed from the exact worker that already
+                # handed this dispatch back (before any new task.request copy re-queues it to
+                # STATE_QUEUED). A replacement worker (or a redispatch that transitions the row
+                # back to STATE_QUEUED first) can still claim normally.
+                new_seq = row.custody_sequence + 1
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET custody_sequence = {p},
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (new_seq, now_text, team_id, task_id),
+                )
+                updated = self._select_one(conn, team_id, task_id)
+                assert updated is not None
+                outbox_entry = (
+                    insert_outbox_entry_in_tx(
+                        conn, self.dialect, build_moved_outbox(updated, "claimed_elsewhere")
+                    )
+                    if build_moved_outbox is not None
+                    else None
+                )
+                conn.commit()
+                return CustodyClaimOutcome(
+                    "claimed_elsewhere",
+                    updated,
+                    outbox_entry,
+                    status,
+                    "handed_back_by_claimant",
+                )
+
             if row.state in (STATE_QUEUED, STATE_HANDED_BACK):
                 new_token = row.custody_token + 1
                 new_seq = row.custody_sequence + 1
@@ -1555,6 +1614,11 @@ class TeamCustodyRepository:
         handback_custody_token: Optional[int],
         now: datetime,
         reason: Optional[str] = None,
+        handback_id: Optional[str] = None,
+        sender_roles: frozenset[str] = frozenset(),
+        sender_agent_types: frozenset[str] = frozenset(),
+        sender_agent_type: Optional[str] = None,
+        sender_session_role: Optional[str] = None,
         replay_admission: Optional[ReplayAdmission] = None,
         build_edge_failure_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
     ) -> CustodyTransitionResult:
@@ -1563,6 +1627,9 @@ class TeamCustodyRepository:
         p = self.dialect.bind
         now_utc = _utc(now)
         now_text = _iso_utc(now_utc)
+        normalized_handback_id = (
+            str(handback_id).strip() if isinstance(handback_id, str) and handback_id.strip() else None
+        )
 
         with self._connect() as conn:
             conn.begin_write()
@@ -1588,7 +1655,35 @@ class TeamCustodyRepository:
                     refusal_code="task_closed",
                     refusal_reason=f"task {task_id!r} is already closed in state {row.state!r}",
                 )
-            if row.state != STATE_CLAIMED or not sender_agent_id or row.holder_agent_id != sender_agent_id:
+            early_queued_handback = False
+            if (
+                row.state == STATE_QUEUED
+                and disposition == "not_started"
+                and handback_custody_token is None
+                and sender_agent_id
+            ):
+                # F12 (GEN-3/FA-4/CON-5): An unconfirmed confirmation-timeout handback can arrive
+                # while the row is still STATE_QUEUED (either because task.claimed was cancelled in
+                # the local outbox, delayed in transit, or absent after restart). Accept it only
+                # from an eligible target claimant so the row transitions out of STATE_QUEUED and
+                # any delayed task.claimed can never confirm the timed-out worker.
+                if sender_roles:
+                    early_queued_handback = _claimant_matches_target(
+                        row,
+                        claimant_agent_id=sender_agent_id,
+                        claimant_agent_type=sender_agent_type,
+                        claimant_roles=sender_roles,
+                        claimant_agent_types=sender_agent_types,
+                        claimant_session_role=sender_session_role,
+                    )
+                else:
+                    early_queued_handback = (
+                        (row.target_kind == "agent" and row.target_id == sender_agent_id)
+                        or row.target_kind == "pool"
+                    )
+            if not early_queued_handback and (
+                row.state != STATE_CLAIMED or not sender_agent_id or row.holder_agent_id != sender_agent_id
+            ):
                 conn.rollback()
                 return CustodyTransitionResult(
                     False,
@@ -1603,10 +1698,11 @@ class TeamCustodyRepository:
                 )
             if handback_custody_token is None:
                 # C01/C34: omitted custody_token is valid ONLY for unconfirmed not_started handbacks
-                # while the active holder has not advanced progress past initial claim ('accepted').
+                # while the active holder has not advanced progress past initial claim ('accepted'),
+                # or for an early unconfirmed queued not_started handback from an eligible claimant (F12).
                 if not (
                     disposition == "not_started"
-                    and row.state == STATE_CLAIMED
+                    and (early_queued_handback or row.state == STATE_CLAIMED)
                     and row.progress_state in {"not_started", "accepted"}
                 ):
                     conn.rollback()
@@ -1639,6 +1735,8 @@ class TeamCustodyRepository:
             else:
                 status = ReplayStatus.NEW
 
+            prior_holder = row.holder_agent_id or sender_agent_id
+
             # F13: Only terminally fail an edge-bound task on not_started handback when
             # reason=='custody_confirmation_timeout' and target_kind=='agent' (no agent requester or
             # pool redispatch path). Pool tasks and lease-loss/drain handbacks transition cleanly to
@@ -1656,7 +1754,8 @@ class TeamCustodyRepository:
                     f"""UPDATE {TEAM_CUSTODY_TABLE}
                         SET state = {p},
                             progress_state = 'failed',
-                            prior_holder_agent_id = holder_agent_id,
+                            prior_holder_agent_id = {p},
+                            last_handback_id = {p},
                             holder_agent_id = NULL,
                             holder_runtime_id = NULL,
                             holder_agent_type = NULL,
@@ -1668,7 +1767,16 @@ class TeamCustodyRepository:
                             ended_at = {p},
                             updated_at = {p}
                         WHERE team_id = {p} AND task_id = {p}""",
-                    (STATE_FAILED, now_text, now_text, now_text, team_id, task_id),
+                    (
+                        STATE_FAILED,
+                        prior_holder,
+                        normalized_handback_id,
+                        now_text,
+                        now_text,
+                        now_text,
+                        team_id,
+                        task_id,
+                    ),
                 )
                 updated = self._select_one(conn, team_id, task_id)
                 assert updated is not None
@@ -1684,7 +1792,8 @@ class TeamCustodyRepository:
                 f"""UPDATE {TEAM_CUSTODY_TABLE}
                     SET state = {p},
                         progress_state = 'not_started',
-                        prior_holder_agent_id = holder_agent_id,
+                        prior_holder_agent_id = {p},
+                        last_handback_id = {p},
                         holder_agent_id = NULL,
                         holder_runtime_id = NULL,
                         holder_agent_type = NULL,
@@ -1693,7 +1802,7 @@ class TeamCustodyRepository:
                         team_view_dirty = 1,
                         updated_at = {p}
                     WHERE team_id = {p} AND task_id = {p}""",
-                (STATE_HANDED_BACK, now_text, team_id, task_id),
+                (STATE_HANDED_BACK, prior_holder, normalized_handback_id, now_text, team_id, task_id),
             )
             updated = self._select_one(conn, team_id, task_id)
             conn.commit()

@@ -52,6 +52,7 @@ from custom_messages.contracts.credentials_v1 import (
     ToolSetupRequestV1,
     ToolSetupResultV1,
 )
+from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.redispatch_v1 import TaskRedispatchNoticeV1
@@ -151,6 +152,7 @@ from custom_transport.protocol1.work_blobs import (
     encode_protocol1_notify_attachment,
     encode_root_request_text,
     encode_template_variant_blob,
+    needs_answer_text_blob,
     normalize_blob_name,
     validate_protocol1_media_type,
 )
@@ -428,12 +430,19 @@ def decode_task_request_envelope(
         replied_message=_decode_replied_message(raw_replied),
         attachments=decoded_attachments,
     )
+    raw_schedule_id = getattr(task_context, "schedule_id", None) if task_context is not None else None
+    scheduled_job_id = (
+        str(raw_schedule_id).strip()
+        if isinstance(raw_schedule_id, str) and raw_schedule_id.strip()
+        else None
+    )
     gateway_context = GatewayContext(
         delivery_ref=delivery_ref,
         delivery_mode=delivery_mode,
         parallel_thread=parallel_thread,
         task_context=task_context,
         canonical_user_id=canonical_user_id,
+        scheduled_job_id=scheduled_job_id,
     )
     issuer_agent = verified.frame.issuer.agent
     sender_id = issuer_agent if isinstance(issuer_agent, str) and issuer_agent else verified.frame.issuer.runtime
@@ -565,9 +574,28 @@ def _partial_outcome(
 
 
 def _failed_outcome(task: Task, text: str, custody_token: int, failure_category: str) -> dict[str, Any]:
-    category = failure_category if failure_category in _SIMPLE_FAILURE_CATEGORIES else "error"
     message = "; ".join(str(e) for e in (task.errors or []) if str(e).strip()) or text.strip()
-    failure: dict[str, Any] = {"category": category}
+    task_failure = getattr(task, "failure", None)
+    failure: dict[str, Any]
+    if task_failure is not None and task_failure.category == TaskFailureCategory.PROVIDER_LIMITED:
+        provider = (task_failure.provider or "").strip()[:120] or "unknown"
+        model_id = (task_failure.model_id or "").strip()[:240] or "unknown"
+        failure = {
+            "category": TaskFailureCategory.PROVIDER_LIMITED.value,
+            "provider": provider,
+            "model_id": model_id,
+            "attempts": max(0, int(task_failure.attempts or 0)),
+        }
+        if task_failure.status_code is not None and 100 <= int(task_failure.status_code) <= 599:
+            failure["status_code"] = int(task_failure.status_code)
+    elif task_failure is not None and task_failure.category == TaskFailureCategory.WORKER_LOST:
+        failure = {
+            "category": TaskFailureCategory.WORKER_LOST.value,
+            "attempts": max(0, int(task_failure.attempts or 0)),
+        }
+    else:
+        category = failure_category if failure_category in _SIMPLE_FAILURE_CATEGORIES else "error"
+        failure = {"category": category}
     if message:
         failure["message"] = message[:_NOTE_TEXT_MAX]
     return {"state": "failed", "custody_token": custody_token, "failure": failure}
@@ -1611,6 +1639,10 @@ class AgentProtocol1WorkBridge:
         self._active_gone_drains: set[str] = set()
         self._completed_gone_drains: set[str] = set()
         self._active_drain_ctx: Optional[dict[str, Any]] = None
+        self._active_pool_rx: Optional[Protocol1DurableReceiver] = None
+        self._active_pool_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._pool_stopped: bool = False
+        self._session_ready: bool = False
         self._partition_count_provider = partition_count_provider
         self._run_on_agent_loop = run_on_agent_loop
         self._host_accepting_work = host_accepting_work
@@ -2333,20 +2365,6 @@ class AgentProtocol1WorkBridge:
         resolved_artifacts: Sequence[Mapping[str, Any]] = artifacts
         state = _latest_progress_state(task)
         if state in {ProgressState.COMPLETED, ProgressState.PARTIAL}:
-            if resolved_answer_blob is None:
-                raw_answer = _answer_text_from_task(task).strip()
-                if len(raw_answer) > _LONG_TEXT_MAX:
-                    owner = blob_owner or blob_owner_from_authority(
-                        authority,
-                        schedule_run=schedule_run,
-                        fallback_agent_id=self.agent_id,
-                    )
-                    resolved_answer_blob = await encode_long_text_blob(
-                        self._blob_store,
-                        raw_answer,
-                        owner=owner,
-                        name="answer.txt",
-                    )
             if (
                 not resolved_artifacts
                 and isinstance(task.answer, TaskAnswer)
@@ -2359,6 +2377,20 @@ class AgentProtocol1WorkBridge:
                     blob_owner=blob_owner,
                     person_id=person_id,
                 )
+            if resolved_answer_blob is None:
+                raw_answer = _answer_text_from_task(task).strip()
+                if needs_answer_text_blob(raw_answer, attachments=resolved_artifacts):
+                    owner = blob_owner or blob_owner_from_authority(
+                        authority,
+                        schedule_run=schedule_run,
+                        fallback_agent_id=self.agent_id,
+                    )
+                    resolved_answer_blob = await encode_long_text_blob(
+                        self._blob_store,
+                        raw_answer,
+                        owner=owner,
+                        name="answer.txt",
+                    )
         body = build_task_result_body(
             task=task,
             delivery_ref=delivery_ref,
@@ -2757,7 +2789,7 @@ class AgentProtocol1WorkBridge:
             schedule_run=schedule_run,
             fallback_agent_id=self.agent_id,
         )
-        inline_instructions, _, root_request_blob = await encode_root_request_text(
+        inline_instructions, inline_replied, root_request_blob = await encode_root_request_text(
             self._blob_store,
             owner=owner,
             instructions=str(task.problem_statement or ""),
@@ -2780,6 +2812,7 @@ class AgentProtocol1WorkBridge:
             delivery_mode=delivery_mode,
             time_zone=time_zone,
             instructions_blob_ref=root_request_blob,
+            replied_message=inline_replied,
             attachments=resolved_attachments,
             reassignment=reassignment_notice,
         )
@@ -2844,20 +2877,6 @@ class AgentProtocol1WorkBridge:
         resolved_artifacts: Sequence[Mapping[str, Any]] = artifacts
         state = _latest_progress_state(task)
         if state in {ProgressState.COMPLETED, ProgressState.PARTIAL}:
-            if resolved_answer_blob is None:
-                raw_answer = _answer_text_from_task(task).strip()
-                if len(raw_answer) > _LONG_TEXT_MAX:
-                    owner = blob_owner or blob_owner_from_authority(
-                        authority,
-                        schedule_run=schedule_run,
-                        fallback_agent_id=self.agent_id,
-                    )
-                    resolved_answer_blob = await encode_long_text_blob(
-                        self._blob_store,
-                        raw_answer,
-                        owner=owner,
-                        name="answer.txt",
-                    )
             if not resolved_artifacts:
                 encoded_artifacts: list[dict[str, Any]] = []
                 if task.attachments:
@@ -2873,6 +2892,20 @@ class AgentProtocol1WorkBridge:
                         )
                     )
                 resolved_artifacts = encoded_artifacts
+            if resolved_answer_blob is None:
+                raw_answer = _answer_text_from_task(task).strip()
+                if needs_answer_text_blob(raw_answer, attachments=resolved_artifacts):
+                    owner = blob_owner or blob_owner_from_authority(
+                        authority,
+                        schedule_run=schedule_run,
+                        fallback_agent_id=self.agent_id,
+                    )
+                    resolved_answer_blob = await encode_long_text_blob(
+                        self._blob_store,
+                        raw_answer,
+                        owner=owner,
+                        name="answer.txt",
+                    )
         body = build_task_result_body(
             task=task,
             delivery_ref=None,
@@ -3003,6 +3036,18 @@ class AgentProtocol1WorkBridge:
                 "target": "team_services",
                 "id": self.team_id,
             }
+        if disposition == "not_started" and custody_token is None:
+            # F12 (GEN-3/FA-4/CON-5): Cancel any backed-off/unsent task.claimed outbox entry for
+            # this task before enqueueing timeout task.handback so the stale claim cannot overtake
+            # or confirm custody after this worker drops the task.
+            cancel_unsent = getattr(self._outbox, "cancel_unsent_for_task", None)
+            if callable(cancel_unsent):
+                await asyncio.to_thread(
+                    cancel_unsent,
+                    team_id=self.team_id,
+                    kind="task.claimed",
+                    task_id=task_id,
+                )
         return await self._outbox.enqueue_and_publish(
             kind="task.handback",
             team=self.team_id,
@@ -3166,8 +3211,9 @@ class AgentProtocol1WorkBridge:
         if not cleaned_recipient:
             raise ValueError("send_task_answer requires a non-empty recipient_agent_id")
         resolved_text = str(text or "")
+        encoded_attachments = self._encode_task_attachments(attachments)
         text_file_blob: Optional[dict[str, Any]] = None
-        if len(resolved_text) > _LONG_TEXT_MAX:
+        if needs_answer_text_blob(resolved_text, attachments=encoded_attachments):
             owner = blob_owner or blob_owner_from_authority(
                 authority,
                 schedule_run=schedule_run,
@@ -3179,7 +3225,6 @@ class AgentProtocol1WorkBridge:
                 owner=owner,
                 name="answer.txt",
             )
-        encoded_attachments = self._encode_task_attachments(attachments)
         body = build_task_answer_body(
             question_id=question_id,
             task_id=task_id,
@@ -3390,6 +3435,60 @@ class AgentProtocol1WorkBridge:
             refresh_trust_fn=refresh_trust_fn,
         )
 
+    async def stop_pool_receiver(self) -> bool:
+        """Stop the active protocol 1 pool pull receiver immediately (F8 / CON-3)."""
+
+        self._pool_stopped = True
+        pool_rx = self._active_pool_rx
+        pool_loop = self._active_pool_loop
+        if pool_rx is None:
+            return False
+        self._active_pool_rx = None
+        self._active_pool_loop = None
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if pool_loop is not None and pool_loop.is_running() and pool_loop is not running:
+            fut = asyncio.run_coroutine_threadsafe(pool_rx.stop(), pool_loop)
+            await asyncio.wrap_future(fut)
+            return True
+        await pool_rx.stop()
+        return True
+
+    async def rearm_awaiting_tasks_if_ready(self) -> int:
+        """Re-arm recovered ``awaiting_custody`` tasks only once the host joined and opened this agent's session (F10)."""
+
+        coordinator = self._custody_coordinator
+        if coordinator is None or not self._session_ready:
+            return 0
+        try:
+            identity = self._identity_provider()
+        except Exception:
+            return 0
+        if self.agent_id not in getattr(identity, "sessions", ()):
+            return 0
+
+        async def _send_recovered_claim(
+            tid: str,
+            r_target: str,
+            r_id: str,
+            p_tid: Optional[str],
+        ) -> None:
+            await self.send_task_claimed(
+                task_id=tid,
+                reply_target=r_target,
+                reply_id=r_id,
+                parent_task_id=p_tid,
+                recovered=True,
+            )
+
+        return await self._invoke_on_agent_loop(
+            lambda: coordinator.rearm_awaiting_tasks_on_startup(
+                send_recovered_claim=_send_recovered_claim,
+            )
+        )
+
     def build_pool_receiver(
         self,
         *,
@@ -3417,7 +3516,7 @@ class AgentProtocol1WorkBridge:
         pool_spec = DurableConsumerSpec.from_queue_consumer(
             pool_qc,
             name=f"p1:pool:{self.team_id}:{self._pool_agent_type}:{self.agent_id}",
-            policy=FetchPolicy.CONTINUOUS,
+            policy=FetchPolicy.WHEN_READY,
             ready=self._check_pool_ready,
         )
         return Protocol1DurableReceiver(
@@ -3688,9 +3787,23 @@ class AgentProtocol1WorkBridge:
                 started_control = True
                 await inbox_rx.start()
                 started_inbox = True
-                if pool_rx is not None:
+                if pool_rx is not None and not self._pool_stopped:
                     await pool_rx.start()
                     started_pool = True
+                    self._active_pool_rx = pool_rx
+                    self._active_pool_loop = asyncio.get_running_loop()
+                self._session_ready = True
+                # F10 (FA-1/CON-6): Re-arm recovered awaiting_custody tasks after host join/session open
+                # and receiver bind so recovered claims and timeout handbacks have a live identity.
+                try:
+                    await self.rearm_awaiting_tasks_if_ready()
+                except Exception:
+                    self._logger.exception(
+                        "Failed to re-arm awaiting_custody protocol 1 tasks after bridge start. "
+                        "event=agent_p1_startup_rearm_failed team_id=%s agent_id=%s",
+                        self.team_id,
+                        self.agent_id,
+                    )
                 self._active_drain_ctx = {
                     "loop": asyncio.get_running_loop(),
                     "js": js,
@@ -3717,18 +3830,24 @@ class AgentProtocol1WorkBridge:
                 )
                 await stop.wait()
         finally:
+            self._session_ready = False
             self._active_drain_ctx = None
             if gone_tasks:
                 for task in gone_tasks:
                     task.cancel()
                 await asyncio.gather(*gone_tasks, return_exceptions=True)
-            if started_pool and pool_rx is not None:
-                await pool_rx.stop()
+            active_pool = self._active_pool_rx
+            self._active_pool_rx = None
+            self._active_pool_loop = None
+            if started_pool and active_pool is not None:
+                await active_pool.stop()
             if started_inbox:
                 await inbox_rx.stop()
             if started_control:
                 await control_rx.stop()
-            if self._custody_coordinator is not None:
+            # F21 (FA-7): Only close the custody coordinator (cancelling armed confirmation timers)
+            # on true shutdown, never on transient receiver bind errors that _supervise will retry.
+            if stop.is_set() and self._custody_coordinator is not None:
                 coordinator = self._custody_coordinator
                 with contextlib.suppress(Exception):
                     await self._invoke_on_agent_loop(coordinator.close)
@@ -5217,7 +5336,10 @@ async def dispatch_agent_protocol1_outbound(
             reply_id = reply_edge or str(getattr(agent, "id", ""))
         else:
             reply_target = "agent"
-            reply_id = reply_route or str(getattr(agent, "id", ""))
+            # Protocol 1 (SEC-2) requires reply_to.id == issuer_agent for agent-bound
+            # requests, so replacement leads redispatching a dead lead's delegated task
+            # must address replies to themselves rather than the gone agent.
+            reply_id = str(getattr(agent, "id", "") or "").strip() or reply_route
         lifetime_seconds = int(ttl_seconds) if isinstance(ttl_seconds, (int, float)) and ttl_seconds >= 1 else None
         await bridge.send_delegated_task_request(
             task=content,
@@ -5257,7 +5379,18 @@ async def dispatch_agent_protocol1_outbound(
             answer_text = _answer_text_from_task(content)
             if not answer_text.strip() and content.errors:
                 answer_text = "; ".join(str(err) for err in content.errors if str(err).strip())
+            if not answer_text.strip() and getattr(content, "failure", None) is not None:
+                failure_cat = getattr(content.failure, "category", None)
+                cat_label = (
+                    failure_cat.value
+                    if failure_cat is not None and hasattr(failure_cat, "value")
+                    else str(failure_cat or "error")
+                )
+                answer_text = f"Escalation failed ({cat_label})."
             answer_attachments = list(content.attachments or ())
+            if not answer_text.strip() and not answer_attachments:
+                answer_state = _latest_progress_state(content)
+                answer_text = f"Escalation ended ({answer_state.value})."
             await bridge.send_task_answer(
                 recipient_agent_id=str(reply_worker_id),
                 question_id=str(reply_q_id),
@@ -5601,6 +5734,8 @@ def build_agent_protocol1_work_bridge(
 
     def _identity_provider() -> HostIdentity:
         msg_host = getattr(host, "host", None)
+        if msg_host is None or (hasattr(msg_host, "live") and msg_host.live is None):
+            raise RuntimeError(f"Agent process host {host.profile.runtime!r} has not joined yet.")
         identity = getattr(msg_host, "identity", None)
         if not isinstance(identity, HostIdentity):
             raise RuntimeError(f"Agent process host {host.profile.runtime!r} has not joined yet.")
@@ -5627,9 +5762,22 @@ def build_agent_protocol1_work_bridge(
                 launch_id=getattr(getattr(agent, "_worker_launch", None), "launch_id", None),
             )
 
-    async def _on_custody_confirmed(tid: str) -> None:
+    async def _send_compensating_handback(tid: str, r_target: str, r_id: str, token: int) -> None:
+        if bridge_holder:
+            await bridge_holder[0].send_task_handback(
+                task_id=tid,
+                disposition="not_started",
+                reason=CONFIRMATION_TIMEOUT_REASON,
+                reply_target=r_target,
+                reply_id=r_id,
+                custody_token=token,
+                launch_id=getattr(getattr(agent, "_worker_launch", None), "launch_id", None),
+            )
+
+    async def _on_before_custody_confirmed(tid: str) -> bool:
+        """Finalize Decision 43 pool root tasks while ``awaiting_custody`` is still True (F22 / CON-8)."""
+
         needs_root_finalize = tid in deferred_pool_root_tasks
-        deferred_pool_root_tasks.discard(tid)
         if not needs_root_finalize:
             info = await _run_task_manager_op(agent.task_manager, agent.task_manager.get_task_info, tid)
             if (
@@ -5645,10 +5793,14 @@ def build_agent_protocol1_work_bridge(
                         needs_root_finalize = True
         if needs_root_finalize:
             finalize_confirmed_pool_root_task = _resolve_pool_root_finalizer()
-
             ok = await finalize_confirmed_pool_root_task(agent, tid)
+            deferred_pool_root_tasks.discard(tid)
             if not ok:
-                return
+                return False
+        return True
+
+    async def _on_custody_confirmed(tid: str) -> None:
+        deferred_pool_root_tasks.discard(tid)
         refresh = getattr(agent, "_refresh_self_agent_state", None)
         if callable(refresh):
             should_exit = getattr(agent, "_should_exit", None)
@@ -5667,6 +5819,8 @@ def build_agent_protocol1_work_bridge(
         agent_id=agent_id,
         task_manager=agent.task_manager,
         on_timeout_handback=_send_timeout_handback,
+        on_compensating_handback=_send_compensating_handback,
+        on_before_confirm=_on_before_custody_confirmed,
         on_confirmed=_on_custody_confirmed,
         on_dropped=_on_custody_dropped,
         ack_wait_seconds=ack_wait,
@@ -5940,15 +6094,13 @@ def build_agent_protocol1_work_bridge(
             assert isinstance(query_msg, TaskQuery)
             answer_text = str(query_msg.message or "")
             attachments = list(query_msg.attachments or ())
-            answer_payload: Any = (
-                TaskAnswer(answer=answer_text, attachments=attachments) if attachments else answer_text
-            )
             sub_response = Task(
                 task_id=decoded.question_id,
                 parent_task_id=decoded.task_id,
                 task_type=MessageMetaType.RESPONSE,
                 problem_statement=escalation_sub.task.problem_statement,
-                answer=answer_payload,
+                answer=answer_text,
+                attachments=attachments,
             )
             synth_envelope = MessageEnvelope(
                 msg_content=sub_response,
@@ -6010,18 +6162,23 @@ def build_agent_protocol1_work_bridge(
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
         _ = verified
-        verify_requester_task_result_holder(
+        await asyncio.to_thread(
+            verify_requester_task_result_holder,
             team_custody_repo,
             delegated_repo,
             team_id=team_id,
             task_id=decoded.task_id,
             sender_agent_id=decoded.sender_agent_id,
             custody_token=decoded.custody_token,
+            receiver_agent_id=agent_id,
+            receiver_is_lead=is_lead,
             logger=agent_logger,
         )
         envelope = decoded.envelope
         if isinstance(envelope.msg_content, Task) and not envelope.msg_content.parent_task_id:
-            parent_task_id = agent.task_manager.get_parent_task_id(decoded.task_id)
+            parent_task_id = await _run_task_manager_op(
+                agent.task_manager, agent.task_manager.get_parent_task_id, decoded.task_id
+            )
             if not parent_task_id and delegated_repo is not None:
                 delegated_rec = await asyncio.to_thread(delegated_repo.get, team_id, decoded.task_id)
                 if delegated_rec is not None and delegated_rec.parent_task_id:
@@ -6052,7 +6209,8 @@ def build_agent_protocol1_work_bridge(
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
         _ = verified
-        outcome = verify_requester_task_claimed(
+        outcome = await asyncio.to_thread(
+            verify_requester_task_claimed,
             team_custody_repo,
             delegated_repo,
             team_id=team_id,
@@ -6077,7 +6235,8 @@ def build_agent_protocol1_work_bridge(
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
         _ = verified
-        should_redispatch = verify_requester_task_handback(
+        should_redispatch = await asyncio.to_thread(
+            verify_requester_task_handback,
             team_custody_repo,
             delegated_repo,
             team_id=team_id,
@@ -6104,20 +6263,27 @@ def build_agent_protocol1_work_bridge(
         verified: VerifiedFrame,
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
-        provenance = verify_report_or_question_holder(
+        is_lessons_report = decoded.kind_type == "lessons" and decoded.lessons_envelope is not None
+        provenance = await asyncio.to_thread(
+            verify_report_or_question_holder,
             team_custody_repo,
             getattr(agent, "_schedule_store", None),
             team_id=team_id,
             task_id=decoded.task_id,
             sender_agent_id=decoded.sender_agent_id,
+            receiver_agent_id=agent_id,
+            receiver_is_lead=is_lead,
+            require_lead_receiver=not is_lessons_report,
             logger=agent_logger,
         )
-        if decoded.kind_type == "lessons" and decoded.lessons_envelope is not None:
+        if is_lessons_report and decoded.lessons_envelope is not None:
             handler = getattr(agent, "_handle_after_action_report", None)
             lessons_content = decoded.lessons_envelope.msg_content
             if callable(handler) and isinstance(lessons_content, AfterActionReport):
                 if not lessons_content.parent_task_id:
-                    parent_id = agent.task_manager.get_parent_task_id(decoded.task_id)
+                    parent_id = await _run_task_manager_op(
+                        agent.task_manager, agent.task_manager.get_parent_task_id, decoded.task_id
+                    )
                     if not parent_id and getattr(provenance, "parent_task_id", None):
                         parent_id = str(provenance.parent_task_id)
                     if not parent_id and delegated_repo is not None:
@@ -6204,17 +6370,39 @@ def build_agent_protocol1_work_bridge(
         verified: VerifiedFrame,
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
-        provenance = verify_report_or_question_holder(
+        # TaskQuery clarification / runtime_pause / recovery_checkpoint from a delegated worker:
+        # Real TaskQuery ids default to 'task_query_id_<hex>' (plus 'query_' in tests, C32).
+        task_info_for_query = (
+            await _run_task_manager_op(agent.task_manager, agent.task_manager.get_task_info, decoded.task_id)
+            if (
+                decoded.purpose_type == "input"
+                and decoded.task_query_envelope is not None
+                and decoded.question_id.startswith(("task_query_id_", "query_"))
+            )
+            else None
+        )
+        is_direct_task_query = decoded.purpose_type in {"runtime_pause", "recovery_checkpoint"} or (
+            decoded.purpose_type == "input"
+            and decoded.task_query_envelope is not None
+            and decoded.question_id.startswith(("task_query_id_", "query_"))
+            and task_info_for_query is not None
+        )
+        is_setup_question = decoded.purpose_type == "setup"
+        provenance = await asyncio.to_thread(
+            verify_report_or_question_holder,
             team_custody_repo,
             getattr(agent, "_schedule_store", None),
             team_id=team_id,
             task_id=decoded.task_id,
             sender_agent_id=decoded.sender_agent_id,
+            receiver_agent_id=agent_id,
+            receiver_is_lead=is_lead,
+            require_lead_receiver=not (is_setup_question or is_direct_task_query),
             logger=agent_logger,
         )
         # Worker credential/signup setup requests are refused directly per message_routing.py
         # with DELEGATE_CREDENTIAL_REQUEST_REFUSAL instead of admitting a lead turn (C32).
-        if decoded.purpose_type == "setup":
+        if is_setup_question:
             existing_digest = await asyncio.to_thread(replay_ledger.lookup, replay_admission.replay_key)
             if existing_digest is not None:
                 return (
@@ -6239,14 +6427,6 @@ def build_agent_protocol1_work_bridge(
             )
             return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
-        # TaskQuery clarification / runtime_pause / recovery_checkpoint from a delegated worker:
-        # Real TaskQuery ids default to 'task_query_id_<hex>' (plus 'query_' in tests, C32).
-        is_direct_task_query = decoded.purpose_type in {"runtime_pause", "recovery_checkpoint"} or (
-            decoded.purpose_type == "input"
-            and decoded.task_query_envelope is not None
-            and decoded.question_id.startswith(("task_query_id_", "query_"))
-            and agent.task_manager.get_task_info(decoded.task_id) is not None
-        )
         if is_direct_task_query and decoded.task_query_envelope is not None:
             status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
                 decoded.task_query_envelope,
@@ -6258,7 +6438,10 @@ def build_agent_protocol1_work_bridge(
 
         # Blocking manager_escalation / setup question: check question_id idempotency and admit a
         # lead model turn carrying reply_question_id so its terminal response emits task.answer (C03).
-        if agent.task_manager.get_task_info(decoded.question_id) is not None:
+        existing_q = await _run_task_manager_op(
+            agent.task_manager, agent.task_manager.get_task_info, decoded.question_id
+        )
+        if existing_q is not None:
             return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
         esc_ctx = (
@@ -6334,13 +6517,16 @@ def build_agent_protocol1_work_bridge(
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
         _ = verified
-        verify_requester_task_result_holder(
+        await asyncio.to_thread(
+            verify_requester_task_result_holder,
             team_custody_repo,
             delegated_repo,
             team_id=team_id,
             task_id=decoded.task_id,
             sender_agent_id=decoded.sender_agent_id,
             custody_token=decoded.custody_token,
+            receiver_agent_id=agent_id,
+            receiver_is_lead=is_lead,
             logger=agent_logger,
         )
         agent_logger.debug(
@@ -6359,13 +6545,16 @@ def build_agent_protocol1_work_bridge(
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
         _ = verified
-        verify_requester_task_result_holder(
+        await asyncio.to_thread(
+            verify_requester_task_result_holder,
             team_custody_repo,
             delegated_repo,
             team_id=team_id,
             task_id=decoded.task_id,
             sender_agent_id=decoded.sender_agent_id,
             custody_token=None,
+            receiver_agent_id=agent_id,
+            receiver_is_lead=is_lead,
             logger=agent_logger,
         )
         agent_logger.debug(

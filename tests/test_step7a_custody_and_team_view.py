@@ -2387,6 +2387,40 @@ def test_c16_migrated_closed_custody_not_resurrected_from_legacy_runtime_table(
         assert "task_c16_legacy_only" in active
         assert active["task_c16_legacy_only"].holder_agent_id == "worker_only_legacy"
 
+        # Persist a matching RuntimeSnapshotV3 for worker_only_legacy's local scheduled run (C41).
+        from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+        from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
+        from custom_messages.contracts.task_v1 import Task
+        from custom_messages.enums import MessageMetaType, ProgressState
+
+        legacy_snap = RuntimeSnapshotV3(
+            schema_version=3,
+            tasks=[
+                TaskSnapshotRecord(
+                    task_id="task_c16_legacy_only",
+                    state=ProgressState.IN_PROGRESS.value,
+                    task=Task(
+                        task_id="task_c16_legacy_only",
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement="legacy scheduled run",
+                    ),
+                    header=MessageHeader(from_agent_id="scheduler", to_routing_path="worker_only_legacy"),
+                    meta=MessageMeta(gateway_context=GatewayContext(scheduled_job_id="sched_1")),
+                    owner_person_id="usr_alice",
+                    protocol1_custody=False,
+                    awaiting_custody=False,
+                )
+            ],
+        )
+        runtime_repo.save_task_runtime(
+            owner_agent_id="worker_only_legacy",
+            owner_agent_name="Worker Only Legacy",
+            team_id=TEAM,
+            owner_named_agent_type="Researcher",
+            runtime_state_json=legacy_snap.model_dump_json(),
+            expect_existing=False,
+        )
+
         # holds_local_scheduled_run also respects team_services_task_custody ownership over stale legacy rows.
         assert not runtime_repo.holds_local_scheduled_run(
             TEAM, "worker_legacy", schedule_id="sched_1", root_task_id="task_c16_done"
@@ -2396,6 +2430,10 @@ def test_c16_migrated_closed_custody_not_resurrected_from_legacy_runtime_table(
         )
         assert runtime_repo.holds_local_scheduled_run(
             TEAM, "worker_only_legacy", schedule_id="sched_1", root_task_id="task_c16_legacy_only"
+        )
+        # C41: A local task belonging to sched_1 must NOT satisfy holds_local_scheduled_run for sched_other.
+        assert not runtime_repo.holds_local_scheduled_run(
+            TEAM, "worker_only_legacy", schedule_id="sched_other", root_task_id="task_c16_legacy_only"
         )
 
 
@@ -3867,5 +3905,427 @@ def test_f27_person_departure_propagates_error_clears_holder_and_rejects_late_co
         reply = await dep_svc.delete_person_data(departed_ref)
         assert reply.outcome == "runtime_error"
         assert "Task custody cleanup failed" in (reply.message or "")
+
+    asyncio.run(_run())
+
+
+def test_c40_lead_host_dispatches_and_redispatches_edge_scheduled_pool_task(tmp_path: Path) -> None:
+    """C40: TeamLead (lead_host, session_role='lead') with a scheduler-signed root_task AuthorityToken
+    can register and re-queue reply_to.target='edge' scheduled/system pool tasks while forged
+    person_request, target_kind='agent', non-scheduler authority, or mismatched re-queues remain refused."""
+
+    clock = _FakeClock(NOW)
+    persistent_trust, services_id, gw_id, lead_id = _make_identities(tmp_path / "trust", clock)
+    lead_id = lead_id.with_session("lead_1", "s-lead-1")
+    worker1_id = lead_id.with_session("worker_1", "s-worker-1")
+    worker2_id = lead_id.with_session("worker_2", "s-worker-2")
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c40.db")))
+    repo = TeamCustodyRepository(storage)
+    js = _InMemoryKVJetStream()
+    records = _InMemoryStateRecords(js, lambda: services_id, persistent_trust)
+    writer = TeamViewTaskWriter(team_id=TEAM, records_fn=lambda: records, repository=repo, clock=lambda: clock.now)
+    _, outbox = _make_outbox(storage, services_id, js, clock)
+    service = TeamCustodyService(
+        team_id=TEAM,
+        repository=repo,
+        team_view=writer,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALLATION,
+        clock=lambda: clock.now,
+    )
+
+    def _deliv(
+        *,
+        identity: Any,
+        kind: str,
+        body: dict[str, Any],
+        cert_roles: tuple[str, ...],
+        agent: Optional[str] = None,
+        session_role: Optional[str] = None,
+        session_agent_type: Optional[str] = None,
+        cert_agent_types: tuple[str, ...] = (),
+        authority: Optional[dict[str, Any]] = None,
+        auth_roles: tuple[str, ...] = ("scheduler",),
+    ) -> DurableDelivery:
+        signed = sign_durable_frame(
+            identity=identity,
+            kind=kind,
+            team=TEAM,
+            body=body,
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+            issued_at=clock.now,
+            agent=agent,
+            authority=authority,
+        )
+        raw_doc = json.loads(signed.frame_text)
+        auth_obj = None
+        if authority is not None:
+            auth_obj = SimpleNamespace(
+                token=SimpleNamespace(
+                    person=authority.get("person"),
+                    schedule_id=authority.get("schedule_id"),
+                    bound_to=SimpleNamespace(
+                        type=authority["bound_to"]["type"],
+                        id=authority["bound_to"]["id"],
+                        request_id=authority["bound_to"].get("request_id"),
+                    ),
+                ),
+                certificate=SimpleNamespace(roles=auth_roles),
+            )
+        verified = SimpleNamespace(
+            raw=raw_doc,
+            frame=SimpleNamespace(
+                kind=kind,
+                team=TEAM,
+                issuer=SimpleNamespace(runtime=identity.runtime, agent=agent),
+                issued_at=format_timestamp(clock.now),
+                expires_at=format_timestamp(clock.now + timedelta(minutes=10)),
+                message_id=signed.message_id,
+                idempotency_key=f"{kind}:{signed.message_id}",
+            ),
+            replay_key=SimpleNamespace(
+                installation=INSTALLATION,
+                runtime=identity.runtime,
+                membership_epoch=1,
+                message_id=signed.message_id,
+            ),
+            frame_digest=signed.message_id,
+            authority=auth_obj,
+            certificate=SimpleNamespace(roles=cert_roles, agent_types=cert_agent_types, connection_class="connected"),
+            session=(
+                SimpleNamespace(agent_role=session_role, agent_type=session_agent_type)
+                if session_role is not None
+                else None
+            ),
+        )
+        return _delivery_from_signed(verified=verified, now=clock.now)
+
+    def _sched_auth(root_tid: str, *, person_ref: str = "p-alice11111111111111111", sched_id: str = "sched_hb_1") -> dict[str, Any]:
+        return {
+            "person": person_ref,
+            "schedule_id": sched_id,
+            "bound_to": {"type": "root_task", "id": root_tid, "request_id": f"schedule_run_{root_tid}"},
+        }
+
+    async def _run() -> None:
+        # 1. Legitimate TeamLead scheduled pool dispatch with reply_to.target='edge' succeeds.
+        task_id = "task_c40_sched_pool"
+        req_body = {
+            "task_id": task_id,
+            "target": {"kind": "pool", "id": "Researcher"},
+            "work": {
+                "origin": "schedule_run",
+                "root_task_id": task_id,
+                "reply_to": {"target": "edge", "id": "web"},
+                "topology": "hub_and_spoke",
+                "delivery_ref": "dr_alice_hb00000000000001",
+            },
+            "instructions": "Run scheduled research heartbeat",
+        }
+        status = await service.handle_task_request_copy(
+            _deliv(
+                identity=lead_id,
+                kind="task.request",
+                body=req_body,
+                cert_roles=("lead_host",),
+                agent="lead_1",
+                session_role="lead",
+                authority=_sched_auth(task_id),
+                auth_roles=("scheduler",),
+            )
+        )
+        assert status is ReplayStatus.NEW
+        row = repo.get(TEAM, task_id)
+        assert row is not None and row.state == STATE_QUEUED and row.requester_target == "edge"
+
+        # 2. Worker 1 claims -> drains/hands back not_started -> row is STATE_HANDED_BACK (F13).
+        await service.handle_task_claimed(
+            _deliv(
+                identity=worker1_id,
+                kind="task.claimed",
+                body={"claim_id": "cl_c40_1", "task_id": task_id, "recovered": False},
+                cert_roles=("worker_host",),
+                agent="worker_1",
+                session_role="worker",
+                session_agent_type="Researcher",
+                cert_agent_types=("Researcher",),
+            )
+        )
+        await service.handle_task_handback_copy(
+            _deliv(
+                identity=worker1_id,
+                kind="task.handback",
+                body={
+                    "handback_id": "hb_c40_1",
+                    "task_id": task_id,
+                    "disposition": "not_started",
+                    "launch_id": "launch-w1",
+                    "reason": "contract_drain",
+                    "actions": [],
+                    "custody_token": 1,
+                },
+                cert_roles=("worker_host",),
+                agent="worker_1",
+                session_role="worker",
+                session_agent_type="Researcher",
+                cert_agent_types=("Researcher",),
+            )
+        )
+        row_hb = repo.get(TEAM, task_id)
+        assert row_hb is not None and row_hb.state == STATE_HANDED_BACK
+
+        # 3. TeamLead redispatches the handed-back edge-bound scheduled pool task through handle_task_request_copy!
+        clock.advance(5.0)
+        redispatch_status = await service.handle_task_request_copy(
+            _deliv(
+                identity=lead_id,
+                kind="task.request",
+                body=req_body,
+                cert_roles=("lead_host",),
+                agent="lead_1",
+                session_role="lead",
+                authority=_sched_auth(task_id),
+                auth_roles=("scheduler",),
+            )
+        )
+        assert redispatch_status is ReplayStatus.NEW
+        row_requeued = repo.get(TEAM, task_id)
+        assert row_requeued is not None and row_requeued.state == STATE_QUEUED
+
+        # 4. Replacement worker 2 claims and receives custody_token=2.
+        await service.handle_task_claimed(
+            _deliv(
+                identity=worker2_id,
+                kind="task.claimed",
+                body={"claim_id": "cl_c40_2", "task_id": task_id, "recovered": False},
+                cert_roles=("worker_host",),
+                agent="worker_2",
+                session_role="worker",
+                session_agent_type="Researcher",
+                cert_agent_types=("Researcher",),
+            )
+        )
+        row_w2 = repo.get(TEAM, task_id)
+        assert row_w2 is not None and row_w2.state == STATE_CLAIMED and row_w2.holder_agent_id == "worker_2"
+        assert row_w2.custody_token == 2
+
+        # 5. Negative guards remain strict:
+        # (a) lead_host with origin='person_request' and reply_to.target='edge' is refused.
+        with pytest.raises(DeliveryRefused) as exc_pr:
+            await service.handle_task_request_copy(
+                _deliv(
+                    identity=lead_id,
+                    kind="task.request",
+                    body={
+                        **req_body,
+                        "task_id": "task_c40_bad_origin",
+                        "work": {**req_body["work"], "origin": "person_request", "root_task_id": "task_c40_bad_origin"},
+                    },
+                    cert_roles=("lead_host",),
+                    agent="lead_1",
+                    session_role="lead",
+                    authority=_sched_auth("task_c40_bad_origin"),
+                    auth_roles=("scheduler",),
+                )
+            )
+        assert exc_pr.value.reason == "edge_not_allowed"
+
+        # (b) lead_host with target.kind='agent' and reply_to.target='edge' is refused.
+        with pytest.raises(DeliveryRefused) as exc_agent:
+            await service.handle_task_request_copy(
+                _deliv(
+                    identity=lead_id,
+                    kind="task.request",
+                    body={
+                        **req_body,
+                        "task_id": "task_c40_bad_target",
+                        "target": {"kind": "agent", "id": "worker_1"},
+                        "work": {**req_body["work"], "root_task_id": "task_c40_bad_target"},
+                    },
+                    cert_roles=("lead_host",),
+                    agent="lead_1",
+                    session_role="lead",
+                    authority=_sched_auth("task_c40_bad_target"),
+                    auth_roles=("scheduler",),
+                )
+            )
+        assert exc_agent.value.reason == "edge_not_allowed"
+
+        # (c) lead_host with non-scheduler (gateway) authority or missing authority is refused for edge pool.
+        with pytest.raises(DeliveryRefused) as exc_no_sched:
+            await service.handle_task_request_copy(
+                _deliv(
+                    identity=lead_id,
+                    kind="task.request",
+                    body={
+                        **req_body,
+                        "task_id": "task_c40_bad_auth",
+                        "work": {**req_body["work"], "root_task_id": "task_c40_bad_auth"},
+                    },
+                    cert_roles=("lead_host",),
+                    agent="lead_1",
+                    session_role="lead",
+                    authority=_sched_auth("task_c40_bad_auth"),
+                    auth_roles=("gateway",),
+                )
+            )
+        assert exc_no_sched.value.reason == "edge_not_allowed"
+
+        # (d) system_work edge pool dispatch from lead_host with scheduler authority succeeds too.
+        sys_tid = "task_c40_sys_pool"
+        sys_status = await service.handle_task_request_copy(
+            _deliv(
+                identity=lead_id,
+                kind="task.request",
+                body={
+                    **req_body,
+                    "task_id": sys_tid,
+                    "work": {**req_body["work"], "origin": "system_work", "root_task_id": sys_tid},
+                },
+                cert_roles=("lead_host",),
+                agent="lead_1",
+                session_role="lead",
+                authority=_sched_auth(sys_tid, person_ref="p-admin11111111111111111", sched_id="sched_sys_1"),
+                auth_roles=("scheduler",),
+            )
+        )
+        assert sys_status is ReplayStatus.NEW
+
+    asyncio.run(_run())
+
+
+def test_c41_holds_local_scheduled_run_rejects_cross_schedule_local_task(tmp_path: Path) -> None:
+    """C41: holds_local_scheduled_run never short-circuits from runtime_task_custody when schedule_id
+    is given and requires a matching RuntimeSnapshotV3 task entry to satisfy both schedule_id and any
+    non-permit root_task_id."""
+
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
+
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c41.db")))
+    runtime_repo = create_runtime_state_repository(storage)
+
+    # Lead holds user A's local scheduled run (sched_user_a) AND an unrelated admin run (sched_maint_admin).
+    snap = RuntimeSnapshotV3(
+        schema_version=3,
+        tasks=[
+            TaskSnapshotRecord(
+                task_id="task_local_user_a",
+                state=ProgressState.IN_PROGRESS.value,
+                task=Task(
+                    task_id="task_local_user_a",
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement="User A scheduled run",
+                ),
+                header=MessageHeader(from_agent_id="scheduler", to_routing_path="lead_1"),
+                meta=MessageMeta(gateway_context=GatewayContext(scheduled_job_id="sched_user_a")),
+                owner_person_id="usr_a",
+                protocol1_custody=False,
+                awaiting_custody=False,
+            ),
+            TaskSnapshotRecord(
+                task_id="task_maint_real",
+                state=ProgressState.IN_PROGRESS.value,
+                task=Task(
+                    task_id="task_maint_real",
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement="Admin maintenance run",
+                ),
+                header=MessageHeader(from_agent_id="scheduler", to_routing_path="lead_1"),
+                meta=MessageMeta(gateway_context=GatewayContext(scheduled_job_id="sched_maint_admin")),
+                owner_person_id="usr_admin",
+                protocol1_custody=False,
+                awaiting_custody=False,
+            ),
+        ],
+    )
+    runtime_repo.save_task_runtime(
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamLead",
+        team_id=TEAM,
+        owner_named_agent_type="TeamArchitect",
+        runtime_state_json=snap.model_dump_json(),
+        expect_existing=False,
+    )
+
+    # Presenting sched_maint_admin bound to user A's local task_local_user_a MUST be refused!
+    assert not runtime_repo.holds_local_scheduled_run(
+        TEAM, "lead_1", schedule_id="sched_maint_admin", root_task_id="task_local_user_a"
+    )
+    # Matching both schedule_id and root_task_id succeeds.
+    assert runtime_repo.holds_local_scheduled_run(
+        TEAM, "lead_1", schedule_id="sched_maint_admin", root_task_id="task_maint_real"
+    )
+    assert runtime_repo.holds_local_scheduled_run(
+        TEAM, "lead_1", schedule_id="sched_user_a", root_task_id="task_local_user_a"
+    )
+    # Standing permit bound_root_task_id ('schedule_permit:...') matches by schedule_id alone.
+    assert runtime_repo.holds_local_scheduled_run(
+        TEAM,
+        "lead_1",
+        schedule_id="sched_maint_admin",
+        root_task_id="schedule_permit:sched_maint_admin",
+    )
+
+
+def test_c42_budget_exhausted_departure_reports_custody_failure_as_runtime_error(tmp_path: Path) -> None:
+    """C42: When the dead-letter scan hits its time budget while custody.depart_person failed,
+    TeamPersonDepartureService returns outcome='runtime_error' including custody_error."""
+
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+    from storage.access_repository import AccessRepository
+    from team_services.dead_letters import TeamPersonDepartureService
+    from team_services.people import PeopleDirectory
+
+    clock = _FakeClock(NOW)
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c42.db")))
+    access_repo = AccessRepository(storage)
+    departed_ref = "p-c42departed00000000001"
+    access_repo.record_person(
+        TeamPersonV1(
+            team_id=TEAM,
+            person_id="usr_c42",
+            person_ref=departed_ref,
+            standing=PersonStanding.REMOVED,
+            roles=(),
+            changed_at_utc=clock.now,
+        )
+    )
+    people = PeopleDirectory(access_repo, TEAM)
+
+    class _FailingCustody:
+        async def depart_person(self, person_ref: str) -> int:
+            _ = person_ref
+            raise RuntimeError("custody db timeout")
+
+    async def _run() -> None:
+        dep_svc = TeamPersonDepartureService(
+            team_id=TEAM,
+            live_fn=lambda: SimpleNamespace(nc=None),  # type: ignore[arg-type,return-value]
+            people=people,
+            blobs=None,
+            custody=_FailingCustody(),
+            access_repository=access_repo,
+            clock=lambda: clock.now,
+        )
+
+        # Simulate DLQ scan exhausting budget (returns False) so the continuation branch runs.
+        async def _budget_exhausted(_run_obj: Any, *, budget_seconds: float) -> bool:
+            _ = budget_seconds
+            return False
+
+        async def _noop_cont(_run_obj: Any) -> None:
+            return None
+
+        dep_svc._scan_dlq_segment = _budget_exhausted  # type: ignore[method-assign]
+        dep_svc._run_continuation = _noop_cont  # type: ignore[method-assign]
+
+        reply = await dep_svc.delete_person_data(departed_ref)
+        assert reply.outcome == "runtime_error"
+        assert "Task custody cleanup failed" in (reply.message or "")
+        assert "time budget" in (reply.message or "")
+        await asyncio.sleep(0)
 
     asyncio.run(_run())
