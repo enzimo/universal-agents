@@ -27,18 +27,19 @@ from custom_agents.task_human_interaction_blockers import (
     record_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
+from custom_agents.protocol1_delegation import DecodedTaskHandback
 from custom_agents.timed_waits import WAIT_TOOL_NAME, timed_wait_record
-from custom_agents.worker_handback_runtime import handle_worker_task_handback
+from custom_agents.worker_handback_runtime import handle_protocol1_task_handback
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_snapshot_v3 import TurnActionOutboxRecord
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.worker_handback_v1 import (
-    HandedBackTaskV1,
     WorkerLeaseLossEvidenceV1,
-    WorkerTaskHandbackV1,
     handback_identity,
+    parse_handback_wire_reason,
 )
+from custom_transport.protocol1.durable_receiver import DeliveryRefused
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.contracts.access_v2 import AccessRequestStatus
 from custom_tools.providers import access as access_tools
@@ -51,19 +52,30 @@ from storage.worker_handback_repository import WorkerHandbackRepository
 NOW = lambda: datetime.now(timezone.utc).isoformat()  # noqa: E731
 
 
-class _Comms:
+class _HandbackBridge:
+    """In-memory protocol 1 bridge recording signed ``task.handback`` sends (Step 7b, A3)."""
+
     def __init__(self, failures: int = 0) -> None:
-        self.sent: list[tuple[str, MessageEnvelope]] = []
+        self.sent: list[dict[str, object]] = []
         self.failures = failures
 
-    async def send_message(self, *, message, routing_key):
+    async def send_task_handback(self, **kwargs):
         if self.failures:
             self.failures -= 1
             raise RuntimeError("nats unavailable")
-        self.sent.append((routing_key, message))
+        self.sent.append(dict(kwargs))
+        return SimpleNamespace(published=True, status="published")
 
-    def handbacks(self) -> list[WorkerTaskHandbackV1]:
-        return [envelope.msg_content for _key, envelope in self.sent]
+    def handbacks(self) -> list[dict[str, object]]:
+        return list(self.sent)
+
+
+class _Comms:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, MessageEnvelope]] = []
+
+    async def send_message(self, *, message, routing_key):
+        self.sent.append((routing_key, message))
 
 
 class _Adapter:
@@ -89,14 +101,19 @@ def fast_wind_down(monkeypatch):
 
 
 def _worker(manager, *, inbox=None, wait_seconds=1800.0, monkeypatch=None):
+    bridge = _HandbackBridge()
     agent = TurnHost(
         id="worker_1",
         name="Worker",
         team_id="team",
         named_agent_type="WebResearchAgent",
         named_agent_type_queue_map={"TeamArchitect": "team_TeamArchitect"},
+        known_agents=SimpleNamespace(
+            agent_map={"lead": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
+        ),
         task_manager=manager,
         team_comms=_Comms(),
+        _protocol1_work_bridge=bridge,
         deferred_inbox=inbox,
         _logger=logging.getLogger("test.wind_down"),
         _stop_reasons_by_task_id={},
@@ -148,7 +165,11 @@ def _add(manager, task_id, state=None):
             )
         ),
         owner_person_id="alice",
+        protocol1_custody=True,
     )
+    info = manager.get_task_info(task_id)
+    if info is not None and state is not None:
+        info.custody_token = 1
     if state is not None:
         manager.update_main_task_state(task_id, state, NOW())
     return task
@@ -253,7 +274,8 @@ async def test_a_running_command_ends_before_its_task_is_handed_back(
     assert alive_at_handback == {"running": False}
     assert not process_alive(pid)
     assert turn_stop.reason == HANDBACK_REASON
-    assert [item.handed_back.task_id for item in agent.team_comms.handbacks()] == ["running"]
+    assert [item["task_id"] for item in agent._protocol1_work_bridge.handbacks()] == ["running"]
+    assert agent.team_comms.sent == []
     assert not manager.is_execution_cancelled("running")
 
 
@@ -296,18 +318,17 @@ async def test_wind_down_hands_back_running_and_unstarted_work_then_exits(
     assert agent.adapter.roles == ["named_worker"]
     assert turn_cancelled.is_set()
     agent._cancel_task_tree_locally.assert_not_awaited()
-    handbacks = {item.handed_back.task_id: item for item in agent.team_comms.handbacks()}
+    assert agent.team_comms.sent == []
+    handbacks = {item["task_id"]: item for item in agent._protocol1_work_bridge.handbacks()}
     assert set(handbacks) == {"running", "queued"}
-    running = handbacks["running"].handed_back
-    assert running.disposition == "interrupted"
-    assert running.schedule_id == "sched_1"
-    assert [note.summary for note in running.dispatched_actions] == ["Sent the weekly summary."]
-    assert running.task.task_state == []
-    assert handbacks["queued"].handed_back.disposition == "not_started"
-    assert handbacks["queued"].evidence.recent_scheduler_errors == ("db locked",)
-    assert {key for key, _ in agent.team_comms.sent} == {"team_TeamArchitect"}
-    for _key, envelope in agent.team_comms.sent:
-        assert envelope.msg_header.idempotency_key == envelope.msg_content.handback_id
+    running = handbacks["running"]
+    assert running["disposition"] == "interrupted"
+    assert running["custody_token"] == 1
+    assert [note.summary for note in running["actions"]] == ["Sent the weekly summary."]
+    assert handbacks["queued"]["disposition"] == "not_started"
+    assert tuple(handbacks["queued"]["scheduler_errors"]) == ("db locked",)
+    assert {item["reply_target"] for item in handbacks.values()} == {"agent"}
+    assert {item["reply_id"] for item in handbacks.values()} == {"lead"}
     # Handed-back tasks leave local custody without a cancellation record.
     assert manager.get_task_info("running") is None
     assert manager.get_task_info("queued") is None
@@ -410,7 +431,7 @@ async def test_a_running_task_whose_answer_was_held_back_is_handed_back(manager,
     wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
     await _wait_for_exit(agent)
     assert finished == []
-    assert [item.handed_back.task_id for item in agent.team_comms.handbacks()] == ["reviewing"]
+    assert [item["task_id"] for item in agent._protocol1_work_bridge.handbacks()] == ["reviewing"]
 
 
 @pytest.mark.asyncio
@@ -461,7 +482,7 @@ async def test_a_running_task_whose_answer_was_sent_is_finished_not_handed_back(
     assert turn_cancelled.is_set()
     agent._cancel_task_tree_locally.assert_not_awaited()
     # Only the task that has not started goes back to the lead.
-    assert [item.handed_back.task_id for item in agent.team_comms.handbacks()] == ["unanswered"]
+    assert [item["task_id"] for item in agent._protocol1_work_bridge.handbacks()] == ["unanswered"]
     archived = manager.get_task_from_db("answered")
     assert archived is not None and archived["status"] == ProgressState.COMPLETED.value
     assert not manager.is_execution_cancelled("answered")
@@ -486,7 +507,7 @@ async def test_diverted_delivery_is_acked_when_handed_back_and_refused_on_failur
     )
     agent._lease_loss_wind_down = _wind_down_state()
     agent._lease_loss_wind_down.deadline = datetime.now(timezone.utc)
-    agent.team_comms = _Comms(failures=1)
+    agent._protocol1_work_bridge = _HandbackBridge(failures=1)
     assert await wind_down.divert_request_during_wind_down(agent, failing)
     failing.nak.assert_awaited_once()
     failing.ack.assert_not_awaited()
@@ -495,25 +516,20 @@ async def test_diverted_delivery_is_acked_when_handed_back_and_refused_on_failur
 # --- lead receipt -----------------------------------------------------------
 
 
-def _handback(worker="worker_1", launch="launch_1", team="team") -> WorkerTaskHandbackV1:
-    return WorkerTaskHandbackV1(
+def _decoded_handback(worker="worker_1", launch="launch_1") -> DecodedTaskHandback:
+    return DecodedTaskHandback(
         handback_id=handback_identity(worker_agent_id=worker, launch_id=launch, task_id="t1"),
-        team_id=team,
-        worker_agent_id=worker,
-        worker_named_agent_type="WebResearchAgent",
-        evidence=WorkerLeaseLossEvidenceV1(
-            launch_id=launch,
-            lease_lost_at_utc=datetime.now(timezone.utc),
-            reason="stale_launch_lease",
-        ),
-        handed_back=HandedBackTaskV1(
-            task_id="t1",
-            disposition="interrupted",
-            prior_state="in_progress",
-            task=Task(task_id="t1", task_type=MessageMetaType.REQUEST),
-            header=MessageHeader(),
-            meta=MessageMeta(),
-        ),
+        task_id="t1",
+        disposition="interrupted",
+        custody_token=1,
+        launch_id=launch,
+        reason="stale_launch_lease",
+        interrupted_at=datetime.now(timezone.utc),
+        scheduler_errors=(),
+        actions=(),
+        sender_agent_id=worker,
+        sender_runtime_id="worker-host-1",
+        sender_agent_type="WebResearchAgent",
     )
 
 
@@ -540,27 +556,24 @@ def lead(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("handback", "sender", "is_lead"),
-    [
-        (_handback(team="other"), "worker_1", True),
-        (_handback(), "impostor", True),
-        (_handback(launch="launch_unknown"), "worker_1", True),
-        (_handback(), "worker_1", False),
-    ],
-    ids=["other_team", "sender_mismatch", "unowned_launch", "not_lead"],
-)
-async def test_lead_rejects_handbacks_it_cannot_attribute(lead, handback, sender, is_lead):
-    lead.is_team_lead = is_lead
-    saved = await handle_worker_task_handback(
+async def test_lead_rejects_handbacks_it_cannot_attribute(lead):
+    # (1) Launch owned by another worker -> DeliveryRefused("not_holder").
+    with pytest.raises(DeliveryRefused) as exc_info:
+        await handle_protocol1_task_handback(
+            lead,
+            decoded=_decoded_handback(worker="impostor", launch="launch_1"),
+        )
+    assert exc_info.value.reason == "not_holder"
+
+    # (2) Non-lead agent that is not the task's requester -> ignored without recording.
+    lead.is_team_lead = False
+    saved = await handle_protocol1_task_handback(
         lead,
-        handback=handback,
-        msg_header=MessageHeader(from_agent_id=sender),
-        msg_meta=MessageMeta(),
+        decoded=_decoded_handback(worker="worker_1", launch="launch_1"),
     )
     assert saved is False
     assert WorkerHandbackRepository(lead.task_manager.storage_settings).list_for_task(
-        handback.team_id, "t1"
+        "team", "t1"
     ) == ()
 
 
@@ -665,7 +678,7 @@ async def test_shutdown_during_a_handback_keeps_the_tasks_not_yet_handed_back(ma
 
     await asyncio.wait_for(close_pending_work(agent), 5)
     assert state.task.done() and agent.exited
-    assert agent.team_comms.handbacks() == []
+    assert agent._protocol1_work_bridge.handbacks() == []
     assert manager.get_task_info("running") is not None
     assert manager.get_task_info("queued") is not None
 
@@ -708,9 +721,10 @@ async def test_a_wind_down_for_another_contract_names_that_reason_not_a_lost_lea
             cause=WIND_DOWN_OTHER_CONTRACT)
         await _wait_for_exit(agent)
 
-    handbacks = agent.team_comms.handbacks()
-    assert [item.handed_back.task_id for item in handbacks] == ["queued"]
-    assert handbacks[0].evidence.cause == WIND_DOWN_OTHER_CONTRACT
+    handbacks = agent._protocol1_work_bridge.handbacks()
+    assert [item["task_id"] for item in handbacks] == ["queued"]
+    cause, _detail = parse_handback_wire_reason(str(handbacks[0]["reason"]))
+    assert cause == WIND_DOWN_OTHER_CONTRACT
     failure = agent._send_task_error_response.await_args.args[3]
     assert "another message contract" in failure and "lease" not in failure
     logged = "\n".join(record.getMessage() for record in caplog.records)
@@ -754,7 +768,7 @@ async def test_wind_down_keeps_and_resumes_a_timed_wait_before_the_deadline(mana
     await asyncio.sleep(0.03)
     # While the timer is still in the future, the task stays resumable on this worker (not handed back).
     assert "waiting" in state.resumable_task_ids
-    assert agent.team_comms.handbacks() == []
+    assert agent._protocol1_work_bridge.handbacks() == []
     assert not resumed_called.is_set()
     assert not agent.exited
 
@@ -764,7 +778,7 @@ async def test_wind_down_keeps_and_resumes_a_timed_wait_before_the_deadline(mana
 
     assert resumed_called.is_set()
     assert agent.exited
-    assert agent.team_comms.handbacks() == []
+    assert agent._protocol1_work_bridge.handbacks() == []
     agent._send_task_error_response.assert_not_awaited()
     assert get_human_interaction_blocker(manager, "waiting") is None
     archived = manager.get_task_from_db("waiting")
@@ -816,7 +830,7 @@ async def test_wind_down_fails_hopeless_timed_wait_immediately_on_wind_down_star
         await _wait_for_exit(agent, timeout=2.0)
 
     assert agent.exited
-    assert agent.team_comms.handbacks() == []
+    assert agent._protocol1_work_bridge.handbacks() == []
     agent._send_task_error_response.assert_awaited_once()
     sent_message = agent._send_task_error_response.await_args.args[3]
     assert sent_message == (
@@ -1062,7 +1076,7 @@ async def test_wind_down_isolates_hopeless_timed_wait_error_from_handbacks_and_r
 
     assert attempts[0] == 2
     assert agent.exited
-    assert [item.handed_back.task_id for item in agent.team_comms.handbacks()] == ["queued"]
+    assert [item["task_id"] for item in agent._protocol1_work_bridge.handbacks()] == ["queued"]
     assert "event=worker_wind_down_timed_wait_fail_error" in caplog.text
     assert "event=worker_wind_down_timed_wait_outlasts_deadline" in caplog.text
     agent._send_task_error_response.assert_awaited_once()

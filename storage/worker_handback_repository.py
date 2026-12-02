@@ -15,7 +15,10 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
-from custom_messages.contracts.worker_handback_v1 import WorkerTaskHandbackV1
+from custom_messages.contracts.worker_handback_v1 import (
+    WorkerHandbackRecord,
+    decode_worker_handback_record,
+)
 from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
 from storage.schema_setup import begin_schema_setup
@@ -77,7 +80,7 @@ class WorkerHandbackRepository:
             return connect_postgres(self.settings.postgres_dsn)
         return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
 
-    def record(self, handback: WorkerTaskHandbackV1) -> bool:
+    def record(self, handback: WorkerHandbackRecord) -> bool:
         """Save a received handback; return False if it was already saved."""
 
         p = self.dialect.bind
@@ -102,7 +105,7 @@ class WorkerHandbackRepository:
             conn.commit()
             return bool(cursor.rowcount)
 
-    def list_for_task(self, team_id: str, task_id: str) -> tuple[WorkerTaskHandbackV1, ...]:
+    def list_for_task(self, team_id: str, task_id: str) -> tuple[WorkerHandbackRecord, ...]:
         p = self.dialect.bind
         with self._connect() as conn:
             rows = conn.execute(
@@ -110,11 +113,11 @@ class WorkerHandbackRepository:
                 f"WHERE team_id={p} AND task_id={p} ORDER BY received_at,handback_id",
                 (team_id, task_id),
             ).fetchall()
-        return tuple(WorkerTaskHandbackV1.model_validate_json(row[0]) for row in rows)
+        return tuple(decode_worker_handback_record(row[0]) for row in rows)
 
     def list_pending(
         self, team_id: str, *, updated_before: datetime
-    ) -> tuple[WorkerTaskHandbackV1, ...]:
+    ) -> tuple[WorkerHandbackRecord, ...]:
         """Received handbacks not touched since ``updated_before`` (retry pacing)."""
 
         p = self.dialect.bind
@@ -125,11 +128,11 @@ class WorkerHandbackRepository:
                 "ORDER BY received_at,handback_id",
                 (team_id, HANDBACK_STATUS_RECEIVED, updated_before.isoformat()),
             ).fetchall()
-        return tuple(WorkerTaskHandbackV1.model_validate_json(row[0]) for row in rows)
+        return tuple(decode_worker_handback_record(row[0]) for row in rows)
 
     def list_redispatched(
         self, team_id: str, *, updated_before: datetime
-    ) -> tuple[tuple[WorkerTaskHandbackV1, datetime], ...]:
+    ) -> tuple[tuple[WorkerHandbackRecord, datetime], ...]:
         """Handbacks sent out again but not touched since ``updated_before``, with that time.
 
         The stuck-task check (``custom_agents.stuck_tasks``) reports one whose
@@ -145,7 +148,7 @@ class WorkerHandbackRepository:
                 (team_id, HANDBACK_STATUS_REDISPATCHED, updated_before.isoformat()),
             ).fetchall()
         return tuple(
-            (WorkerTaskHandbackV1.model_validate_json(row[0]), datetime.fromisoformat(str(row[1])))
+            (decode_worker_handback_record(row[0]), datetime.fromisoformat(str(row[1])))
             for row in rows
         )
 
@@ -206,7 +209,7 @@ class WorkerHandbackRepository:
 
     def interrupted_for_tasks(
         self, team_id: str, task_ids: frozenset[str]
-    ) -> tuple[WorkerTaskHandbackV1, ...]:
+    ) -> tuple[WorkerHandbackRecord, ...]:
         """Interrupted handbacks for any of these tasks, oldest first, whatever the cause."""
 
         if not task_ids:
@@ -221,4 +224,4 @@ class WorkerHandbackRepository:
                 "ORDER BY received_at,handback_id",
                 (team_id, "interrupted", *ordered),
             ).fetchall()
-        return tuple(WorkerTaskHandbackV1.model_validate_json(row[0]) for row in rows)
+        return tuple(decode_worker_handback_record(row[0]) for row in rows)

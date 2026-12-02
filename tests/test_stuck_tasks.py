@@ -89,7 +89,7 @@ from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskQuery,
 from custom_messages.contracts.worker_handback_v1 import (
     HandedBackTaskV1,
     WorkerLeaseLossEvidenceV1,
-    WorkerTaskHandbackV1,
+    WorkerHandbackRecord,
 )
 from custom_messages.enums import (
     ControlType,
@@ -327,7 +327,7 @@ async def test_an_undecided_access_request_reminds_the_person_and_administrators
 async def test_a_handed_back_task_nobody_picked_up_is_reported(lead):
     now = datetime.now(timezone.utc)
     held = record("root")
-    handback = WorkerTaskHandbackV1(
+    handback = WorkerHandbackRecord(
         handback_id="hb-1", team_id="team", worker_agent_id="worker-1", worker_named_agent_type="WebResearchAgent",
         evidence=WorkerLeaseLossEvidenceV1(lease_lost_at_utc=now - timedelta(hours=1), reason="lease lost"),
         handed_back=HandedBackTaskV1(

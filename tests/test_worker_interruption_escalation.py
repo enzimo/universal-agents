@@ -19,7 +19,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.worker_handback_v1 import (
     HandedBackTaskV1,
     WorkerLeaseLossEvidenceV1,
-    WorkerTaskHandbackV1,
+    WorkerHandbackRecord,
     handback_identity,
 )
 from custom_messages.enums import MessageMetaType
@@ -35,9 +35,9 @@ TEAM = "team"
 WORKER_TYPE = "WebResearchAgent"
 
 
-def _handback(task_id: str, attempt: int, *, parent_task_id=None, **cause: str) -> WorkerTaskHandbackV1:
+def _handback(task_id: str, attempt: int, *, parent_task_id=None, **cause: str) -> WorkerHandbackRecord:
     launch_id = f"launch_{attempt}"
-    return WorkerTaskHandbackV1(
+    return WorkerHandbackRecord(
         handback_id=handback_identity(
             worker_agent_id=f"worker_{attempt}", launch_id=launch_id, task_id=task_id
         ),
@@ -113,12 +113,7 @@ def lead(tmp_path, monkeypatch):
 
 
 async def _receive(lead, handback):
-    await runtime.handle_worker_task_handback(
-        lead,
-        handback=handback,
-        msg_header=MessageHeader(from_agent_id=handback.worker_agent_id),
-        msg_meta=MessageMeta(),
-    )
+    await runtime.record_and_process_handback(lead, handback)
     return WorkerHandbackRepository(lead.task_manager.storage_settings).status(
         handback.handback_id, TEAM
     )

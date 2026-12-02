@@ -82,7 +82,7 @@ from custom_messages.contracts.worker_handback_v1 import (
     WIND_DOWN_OTHER_CONTRACT,
     WindDownCause,
     WorkerLeaseLossEvidenceV1,
-    WorkerTaskHandbackV1,
+    encode_handback_wire_reason,
     handback_identity,
 )
 from custom_messages.enums import MessageMetaType, ProgressState
@@ -828,38 +828,76 @@ def _handed_back(
     )
 
 
+def _resolve_handback_target(agent: Any, handed_back: HandedBackTaskV1) -> tuple[str, str]:
+    """Resolve ``(reply_target, reply_id)`` for a signed protocol 1 ``task.handback`` (Step 7b, A3)."""
+
+    from custom_agents.protocol1_work import _is_pool_queue_route, _resolve_team_lead_agent_id
+
+    self_id = str(getattr(agent, "id", "") or "").strip()
+    if handed_back.task.parent_task_id and not handed_back.schedule_id:
+        for candidate in (
+            getattr(handed_back.header, "response_routing_key", None),
+            getattr(handed_back.header, "from_agent_id", None),
+        ):
+            cleaned = str(candidate or "").strip()
+            if (
+                cleaned
+                and cleaned != self_id
+                and not cleaned.startswith("edge:")
+                and _is_pool_queue_route(agent, cleaned) is None
+            ):
+                return "agent", cleaned
+    try:
+        lead_id = _resolve_team_lead_agent_id(
+            agent,
+            routing_key=_lead_routing_key(agent),
+            fallback_task_id=handed_back.task_id,
+        )
+        if lead_id and lead_id != self_id:
+            return "agent", lead_id
+    except RuntimeError:
+        pass
+    return "team_services", str(agent.team_id)
+
+
+def _lookup_handback_custody_token_from_repo(agent: Any, task_id: str) -> Optional[int]:
+    """Return the worker's positive custody token from cached team custody."""
+
+    from custom_agents.protocol1_control_work import get_team_custody_repository
+
+    repo = get_team_custody_repository(agent)
+    if repo is not None:
+        row = repo.get(str(agent.team_id), task_id)
+        if (
+            row is not None
+            and row.holder_agent_id == str(getattr(agent, "id", ""))
+            and isinstance(row.custody_token, int)
+            and row.custody_token >= 1
+        ):
+            return int(row.custody_token)
+    return None
+
+
+def _resolve_handback_custody_token(agent: Any, task_info: Any, task_id: str) -> Optional[int]:
+    """Return the worker's positive custody token from local task info or cached team custody."""
+
+    if task_info is not None:
+        for attr in ("custody_token", "custody_version"):
+            raw = getattr(task_info, attr, None)
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+                return raw
+    return _lookup_handback_custody_token_from_repo(agent, task_id)
+
+
 async def _publish_handback(
     agent: Any, state: LeaseLossWindDown, handed_back: HandedBackTaskV1
 ) -> bool:
-    """Publish until NATS stores the handback or the wait deadline passes."""
+    """Publish signed protocol 1 ``task.handback`` until NATS stores it or the wait deadline passes (A3)."""
 
-    handback = WorkerTaskHandbackV1(
-        handback_id=handback_identity(
-            worker_agent_id=agent.id,
-            launch_id=state.evidence.launch_id,
-            task_id=handed_back.task_id,
-        ),
-        team_id=agent.team_id,
+    hb_id = handback_identity(
         worker_agent_id=agent.id,
-        worker_named_agent_type=agent.named_agent_type,
-        evidence=state.evidence,
-        handed_back=handed_back,
-    )
-    routing_key = _lead_routing_key(agent)
-    envelope = MessageEnvelope(
-        msg_content=handback,
-        msg_meta=MessageMeta(
-            from_agent_name=agent.name,
-            to_named_agent_type=TEAM_ARCHITECT_AGENT_TYPE,
-            is_response_requested=False,
-        ),
-        msg_header=MessageHeader(
-            from_agent_id=agent.id,
-            to_routing_path=routing_key,
-            response_routing_key=agent.id,
-            idempotency_key=handback.handback_id,
-            agent_signature="",
-        ),
+        launch_id=state.evidence.launch_id,
+        task_id=handed_back.task_id,
     )
     bridge = getattr(agent, "_protocol1_work_bridge", None)
     send_p1_handback = getattr(bridge, "send_task_handback", None)
@@ -868,63 +906,74 @@ async def _publish_handback(
         task_info = await ops_runtime.run(agent.task_manager.get_task_info, handed_back.task_id)
     else:
         task_info = agent.task_manager.get_task_info(handed_back.task_id)
-    is_p1_custody = task_info is not None and bool(getattr(task_info, "protocol1_custody", False))
-    raw_token = getattr(task_info, "custody_token", None) if is_p1_custody else None
-    custody_token = (
-        int(raw_token)
-        if isinstance(raw_token, int) and not isinstance(raw_token, bool) and raw_token > 0
-        else None
-    )
-    need_p1_handback = is_p1_custody and callable(send_p1_handback)
-    if need_p1_handback and handed_back.disposition == HANDBACK_INTERRUPTED and custody_token is None:
+
+    custody_token: Optional[int] = None
+    if task_info is not None:
+        for attr in ("custody_token", "custody_version"):
+            raw = getattr(task_info, attr, None)
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+                custody_token = raw
+                break
+    if custody_token is None:
+        if ops_runtime is not None:
+            custody_token = await ops_runtime.run(
+                partial(_lookup_handback_custody_token_from_repo, agent), handed_back.task_id
+            )
+        else:
+            custody_token = _lookup_handback_custody_token_from_repo(agent, handed_back.task_id)
+
+    if handed_back.disposition == HANDBACK_INTERRUPTED and custody_token is None:
         agent._logger.error(
-            "Protocol 1 task handback skipped because interrupted task has no custody token; "
-            "delivering TeamLead handback only. event=worker_p1_handback_missing_custody_token "
-            "agent_id=%s task_id=%s handback_id=%s",
+            "Protocol 1 task.handback aborted because interrupted task has no custody token; "
+            "the task stays in saved state for same-role recovery. "
+            "event=worker_p1_handback_missing_custody_token agent_id=%s task_id=%s handback_id=%s",
             agent.id,
             handed_back.task_id,
-            handback.handback_id,
+            hb_id,
         )
-        need_p1_handback = False
-    p1_handback_sent = not need_p1_handback
+        return False
+
+    reply_target, reply_id = _resolve_handback_target(agent, handed_back)
+    wire_reason = encode_handback_wire_reason(state.evidence.cause, state.evidence.reason)
     while True:
         try:
-            if not p1_handback_sent and callable(send_p1_handback):
-                # Release authoritative team_services custody BEFORE TeamLead redispatches to the pool
-                # so the replacement worker's task.claim is not refused as claimed_elsewhere.
-                p1_result = await send_p1_handback(
-                    task_id=handed_back.task_id,
-                    disposition=handed_back.disposition,
-                    reason=state.evidence.reason or "lease_lost",
-                    reply_target="team_services",
-                    reply_id=str(agent.team_id),
-                    launch_id=state.evidence.launch_id,
-                    custody_token=custody_token,
-                    handback_id=handback.handback_id,
-                    interrupted_at=state.evidence.lease_lost_at_utc,
-                    actions=handed_back.dispatched_actions,
-                    deduplicate_unsent=True,
+            if not callable(send_p1_handback):
+                raise RuntimeError(
+                    f"Cannot send protocol 1 task.handback for agent {agent.id} "
+                    "without an attached protocol 1 work bridge."
                 )
-                if hasattr(p1_result, "published") and not bool(p1_result.published):
-                    raise RuntimeError(
-                        "Protocol 1 task.handback was not published to work.team "
-                        f"(status={getattr(p1_result, 'status', None)!r}, "
-                        f"reason={getattr(p1_result, 'reason', None)!r})"
-                    )
-                p1_handback_sent = True
-            await agent.team_comms.send_message(message=envelope, routing_key=routing_key)
+            p1_result = await send_p1_handback(
+                task_id=handed_back.task_id,
+                disposition=handed_back.disposition,
+                reason=wire_reason,
+                reply_target=reply_target,
+                reply_id=reply_id,
+                launch_id=state.evidence.launch_id,
+                custody_token=custody_token,
+                handback_id=hb_id,
+                interrupted_at=state.evidence.lease_lost_at_utc,
+                actions=handed_back.dispatched_actions,
+                scheduler_errors=state.evidence.recent_scheduler_errors,
+                deduplicate_unsent=True,
+            )
+            if hasattr(p1_result, "published") and not bool(p1_result.published):
+                raise RuntimeError(
+                    "Protocol 1 task.handback was not published "
+                    f"(status={getattr(p1_result, 'status', None)!r}, "
+                    f"reason={getattr(p1_result, 'reason', None)!r})"
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
             if datetime.now(timezone.utc) >= state.deadline:
                 agent._logger.error(
-                    "Task handback could not be delivered to the TeamLead; the "
+                    "Task handback could not be delivered via protocol 1; the "
                     "task stays in this worker's saved state for same-role "
                     "recovery. event=worker_task_handback_undelivered agent_id=%s "
                     "task_id=%s handback_id=%s",
                     agent.id,
                     handed_back.task_id,
-                    handback.handback_id,
+                    hb_id,
                     exc_info=True,
                 )
                 return False
@@ -938,12 +987,14 @@ async def _publish_handback(
             await asyncio.sleep(HANDBACK_PUBLISH_RETRY_SECONDS)
             continue
         agent._logger.info(
-            "Task handed back to the TeamLead. event=worker_task_handed_back "
-            "agent_id=%s task_id=%s disposition=%s handback_id=%s",
+            "Task handed back via protocol 1 task.handback. event=worker_task_handed_back "
+            "agent_id=%s task_id=%s disposition=%s handback_id=%s reply_target=%s reply_id=%s",
             agent.id,
             handed_back.task_id,
             handed_back.disposition,
-            handback.handback_id,
+            hb_id,
+            reply_target,
+            reply_id,
         )
         return True
 

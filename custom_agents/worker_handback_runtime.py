@@ -1,32 +1,28 @@
-"""TeamLead handling of tasks returned by workers that lost their launch lease.
+"""TeamLead and requester handling of tasks returned via protocol 1 ``task.handback`` (Step 7b, A3).
 
-A worker whose process runs another message contract than its installation returns
-its tasks the same way (``custom_agents.contract_drain``); its handbacks say so in
-their evidence's ``cause``, the lead's log names that cause, and they are sent out
-again without counting toward the interruption limit, since nothing failed.
+A worker that lost its launch lease or drains on another message contract returns
+unfinished/unstarted work exclusively via signed protocol 1 ``task.handback`` frames
+(copy-first to ``work.team`` + primary to ``work.control.<requester>`` or
+``work.control.<lead>``). The wire ``reason`` encodes ``other_message_contract`` vs
+``launch_lease_lost`` so contract-drain handbacks never count toward the lost-lease
+interruption limit.
 
-The lead accepts a handback only from the worker that owns the stated launch:
-the envelope sender must be the handback's worker, and the stored launch
-record must name that worker for this team. Accepted handbacks are saved
-before any further action so redelivery and restarts are safe.
+Accepted handbacks are reconstructed from authoritative TeamLead/requester state
+(local ``task_manager`` for delegated subtasks, ``schedule_store`` + ``team_services``
+custody for scheduled worker runs, or stored records/snapshots) and persisted as
+``WorkerHandbackRecord`` before any further action so redelivery and restarts are safe.
 
-The lead then sends each returned task out again, unchanged, on the shared
-queue for the worker's agent type so a free worker of the type takes it
-(ADR-019); the worker pool controller starts a worker if none is free. The
-original reply route is kept, so the result still reaches the original
-requester. For a task the lead delegated itself, its subtask record goes back
-to "waiting in the queue" before the task is sent again, so it is not probed
-until a worker claims it and that claim is never overwritten.
-
-Processing runs right after receipt and on every lead scheduler pass, so a
-publish failure or a lead restart only delays the re-dispatch.
+The lead then sends each returned task out again on the worker type's protocol 1 pool
+with ``body.reassignment`` (``TaskRedispatchNoticeV1``) so ``team_services`` verifies
+the prior-holder redispatch rule and a replacement worker knows what already ran.
 """
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Any
+from typing import Any, Optional
 
 from custom_agents.worker_interruption_escalation import (
     escalate_interruptions,
@@ -38,15 +34,23 @@ from custom_messages.contracts.redispatch_v1 import (
     TaskRedispatchNoticeV1,
     render_redispatch_directive,
 )
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
+from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.worker_handback_v1 import (
+    HandedBackTaskV1,
     WIND_DOWN_LEASE_LOST,
     WIND_DOWN_OTHER_CONTRACT,
-    WorkerTaskHandbackV1,
+    WorkerHandbackRecord,
+    WorkerLeaseLossEvidenceV1,
+    parse_handback_wire_reason,
 )
-from custom_messages.enums import ProgressState
+from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+from custom_transport.protocol1.durable_receiver import DeliveryRefused
 from id_generation import new_id
 from storage.agent_launch_repository import AgentLaunchRepository
+from storage.team_custody_repository import SCHEDULE_OCCURRENCE_REQUESTER
 from storage.worker_handback_repository import (
     HANDBACK_STATUS_CLOSED_CANCELLED,
     HANDBACK_STATUS_CLOSED_FINISHED,
@@ -61,6 +65,8 @@ from storage.worker_handback_repository import (
 # Pending handbacks retried by the scheduler pass wait this long between
 # attempts, so one handback that keeps failing cannot flood the log.
 HANDBACK_RETRY_INTERVAL_SECONDS = 30.0
+# Request fields preserved when reconstructing a handed-back Task.
+_REQUEST_FIELDS = {"message_class", "task_id", "parent_task_id", "task_type", "problem_statement", "attachments"}
 # Why a worker returned a task, by its evidence's cause (module docstring).
 _WHY_RETURNED: dict[str, str] = {
     WIND_DOWN_LEASE_LOST: "after losing its launch lease",
@@ -68,42 +74,336 @@ _WHY_RETURNED: dict[str, str] = {
 }
 
 
-async def handle_worker_task_handback(
+def _run_tm_op_sync_or_async(agent: Any, fn: Any, *args: Any) -> Any:
+    ops = getattr(getattr(agent, "task_manager", None), "operations_runtime", None)
+    if ops is not None and callable(getattr(ops, "run", None)):
+        return ops.run(fn, *args)
+    return _ImmediateAwaitable(fn(*args))
+
+
+class _ImmediateAwaitable:
+    def __init__(self, value: Any) -> None:
+        self._value = value
+
+    def __await__(self) -> Any:
+        async def _inner() -> Any:
+            return self._value
+
+        return _inner().__await__()
+
+
+def _parse_authority_token_json(raw_json: Optional[str]) -> Optional[AuthorityTokenRecord]:
+    if not raw_json or not isinstance(raw_json, str):
+        return None
+    try:
+        return AuthorityTokenRecord.model_validate_json(raw_json)
+    except Exception:  # noqa: BLE001 - fall back to fresh signing / parent token
+        return None
+
+
+def _reconstruct_from_local_task(
     agent: Any,
     *,
-    handback: WorkerTaskHandbackV1,
-    msg_header: MessageHeader,
-    msg_meta: MessageMeta,
-) -> bool:
-    """Validate, save, and process one handback; True when newly saved."""
+    task_id: str,
+    decoded: Any,
+    custody_row: Any,
+    launch: Any,
+) -> Optional[tuple[Task, MessageHeader, MessageMeta, str, Optional[str], str]]:
+    """Reconstruct handed-back task payload from local ``task_manager`` (delegated subtasks)."""
 
-    _ = msg_meta
-    if not getattr(agent, "is_team_lead", False):
-        agent._logger.warning(
-            "A task handback reached an agent that is not the TeamLead; ignored. "
-            "event=worker_handback_misrouted agent_id=%s handback_id=%s",
-            agent.id,
-            handback.handback_id,
-        )
-        return False
-    rejection = await agent.task_manager.operations_runtime.run(
-        partial(_rejection_reason, agent), handback, msg_header
+    task_manager = agent.task_manager
+    info = task_manager.get_task_info(task_id)
+    if info is None:
+        return None
+    clean_task = Task.model_validate(info.task.model_dump(include=_REQUEST_FIELDS))
+    meta = info.meta.model_copy(deep=True)
+    gw_ctx = getattr(meta, "gateway_context", None)
+    if gw_ctx is None or getattr(gw_ctx, "task_context", None) is None:
+        token = _parse_authority_token_json(getattr(custody_row, "authority_token_json", None))
+        if token is None:
+            parent_id = task_manager.get_parent_task_id(task_id) or clean_task.parent_task_id
+            parent_info = task_manager.get_task_info(parent_id) if parent_id else None
+            parent_gw = getattr(getattr(parent_info, "meta", None), "gateway_context", None)
+            if parent_gw is not None:
+                gw_ctx = parent_gw.model_copy(deep=True)
+                meta = meta.model_copy(update={"gateway_context": gw_ctx})
+        if token is not None:
+            updated_gw = (
+                gw_ctx.model_copy(update={"task_context": token}, deep=True)
+                if gw_ctx is not None
+                else GatewayContext(task_context=token)
+            )
+            meta = meta.model_copy(update={"gateway_context": updated_gw})
+
+    delegated_type: Optional[str] = None
+    try:
+        from custom_agents.delegated_work_runtime import delegated_tasks
+
+        drec = delegated_tasks(agent).get(str(agent.team_id), task_id)
+        if drec is not None and drec.named_agent_type:
+            delegated_type = str(drec.named_agent_type)
+    except Exception:  # noqa: BLE001 - lightweight test stubs
+        pass
+    custody_pool = (
+        str(custody_row.target_id)
+        if custody_row is not None and getattr(custody_row, "target_kind", None) == "pool" and getattr(custody_row, "target_id", None)
+        else None
     )
-    if rejection:
-        agent._logger.warning(
-            "Task handback rejected. event=worker_handback_rejected agent_id=%s "
-            "handback_id=%s worker_agent_id=%s task_id=%s reason=%s",
-            agent.id,
-            handback.handback_id,
-            handback.worker_agent_id,
-            handback.handed_back.task_id,
-            rejection,
+    agent_type = (
+        getattr(meta, "to_named_agent_type", None)
+        or delegated_type
+        or getattr(decoded, "sender_agent_type", None)
+        or custody_pool
+        or getattr(launch, "named_agent_type", None)
+        or "Worker"
+    )
+    raw_sched = getattr(getattr(meta, "gateway_context", None), "scheduled_job_id", None)
+    schedule_id = str(raw_sched).strip() if isinstance(raw_sched, str) and raw_sched.strip() else None
+    prior_state = info.state.value if hasattr(info.state, "value") else str(info.state)
+    return clean_task, info.header, meta, str(agent_type), schedule_id, prior_state
+
+
+def _reconstruct_from_schedule_store(
+    agent: Any,
+    *,
+    task_id: str,
+    decoded: Any,
+    custody_row: Any,
+    launch: Any,
+) -> Optional[tuple[Task, MessageHeader, MessageMeta, str, Optional[str], str]]:
+    """Reconstruct handed-back task payload from ``_schedule_store`` + ``team_services`` custody."""
+
+    store = getattr(agent, "_schedule_store", None)
+    records = getattr(store, "worker_records", None)
+    if store is None or records is None:
+        return None
+    occurrence = records.for_task(task_id, str(agent.team_id))
+    if occurrence is None:
+        return None
+
+    schedule_id = str(occurrence.schedule_id)
+    row = store.get_row(schedule_id)
+    prompt = f"Run scheduled job {schedule_id} (due {occurrence.due_at})."
+    conversation_id: Optional[str] = getattr(custody_row, "conversation_id", None)
+    delivery_ref: Optional[str] = getattr(custody_row, "delivery_ref", None)
+    canonical_user_id: Optional[str] = None
+    request_tz: Optional[str] = None
+    existing_gw: Optional[GatewayContext] = None
+    payload_task: Optional[Task] = None
+    if row is not None:
+        try:
+            from storage.schedule_worker_repository import schedule_from_row
+
+            sched = schedule_from_row(row)
+            payload_task = sched.payload.model_copy(deep=True)
+            if payload_task.problem_statement:
+                prompt = str(payload_task.problem_statement)
+            pmeta = sched.payload_meta
+            if pmeta is not None:
+                conversation_id = conversation_id or getattr(pmeta, "conversation_id", None)
+                request_tz = getattr(pmeta, "request_timezone", None)
+                existing_gw = getattr(pmeta, "gateway_context", None)
+                if existing_gw is not None:
+                    delivery_ref = delivery_ref or getattr(existing_gw, "delivery_ref", None)
+                    canonical_user_id = getattr(existing_gw, "canonical_user_id", None)
+            if not canonical_user_id and row.get("owner_canonical_user_id"):
+                canonical_user_id = str(row["owner_canonical_user_id"])
+            if not delivery_ref and row.get("delivery_ref"):
+                delivery_ref = str(row["delivery_ref"])
+        except Exception:  # noqa: BLE001 - fall back to row columns
+            if row.get("delivery_ref") and not delivery_ref:
+                delivery_ref = str(row["delivery_ref"])
+            if row.get("owner_canonical_user_id") and not canonical_user_id:
+                canonical_user_id = str(row["owner_canonical_user_id"])
+
+    token = _parse_authority_token_json(getattr(custody_row, "authority_token_json", None))
+    if existing_gw is not None:
+        gw_ctx = existing_gw.model_copy(
+            update={
+                "scheduled_job_id": schedule_id,
+                **({"delivery_ref": delivery_ref} if delivery_ref else {}),
+                **({"canonical_user_id": canonical_user_id} if canonical_user_id else {}),
+                **({"task_context": token} if token is not None else {}),
+            },
+            deep=True,
         )
-        return False
+    else:
+        gw_ctx = GatewayContext(
+            scheduled_job_id=schedule_id,
+            delivery_ref=delivery_ref,
+            canonical_user_id=canonical_user_id,
+            task_context=token,
+        )
+
+    agent_type = (
+        getattr(occurrence, "named_agent_type", None)
+        or getattr(decoded, "sender_agent_type", None)
+        or getattr(launch, "named_agent_type", None)
+        or "Worker"
+    )
+    if (
+        custody_row is not None
+        and getattr(custody_row, "requester_target", None) == "edge"
+        and getattr(custody_row, "requester_id", None)
+        and custody_row.requester_id != SCHEDULE_OCCURRENCE_REQUESTER
+    ):
+        reply_route = f"edge:{custody_row.requester_id}"
+    else:
+        reply_route = str(agent.id)
+
+    if payload_task is not None:
+        task = Task.model_validate(
+            payload_task.model_dump(include=_REQUEST_FIELDS)
+            | {"task_id": task_id, "problem_statement": prompt}
+        )
+    else:
+        task = Task(
+            task_id=task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=prompt,
+        )
+    header = MessageHeader(
+        from_agent_id=str(agent.id),
+        to_routing_path=f"{agent.team_id}_{agent_type}",
+        response_routing_key=reply_route,
+        agent_signature="",
+    )
+    meta = MessageMeta(
+        from_agent_name=getattr(agent, "name", None) or str(agent.id),
+        to_named_agent_type=str(agent_type),
+        requester_type=RequesterType.TIMER_REQUESTER,
+        is_response_requested=False,
+        conversation_id=conversation_id,
+        request_timezone=request_tz,
+        gateway_context=gw_ctx,
+    )
+    prior_state = (
+        ProgressState.IN_PROGRESS.value
+        if getattr(decoded, "disposition", None) == "interrupted"
+        else ProgressState.ACCEPTED.value
+    )
+    return task, header, meta, str(agent_type), schedule_id, prior_state
+
+
+def _reconstruct_from_stored_or_snapshot(
+    agent: Any,
+    repository: WorkerHandbackRepository,
+    *,
+    task_id: str,
+    decoded: Any,
+    custody_row: Any,
+    launch: Any,
+) -> Optional[tuple[Task, MessageHeader, MessageMeta, str, Optional[str], str]]:
+    """Fallback reconstruction from prior handback rows or the worker's saved runtime snapshot."""
+
+    prior = repository.list_for_task(str(agent.team_id), task_id)
+    if prior:
+        last = prior[-1]
+        hb = last.handed_back
+        return (
+            hb.task,
+            hb.header,
+            hb.meta,
+            last.worker_named_agent_type,
+            hb.schedule_id,
+            hb.prior_state,
+        )
+
+    store = getattr(getattr(agent, "task_manager", None), "runtime_state_store", None)
+    peek = getattr(store, "peek_task_runtime_by_team", None)
+    if callable(peek):
+        for snap_row in peek(str(agent.team_id)):
+            if snap_row.owner_agent_id != decoded.sender_agent_id:
+                continue
+            try:
+                snap = decode_runtime_snapshot(snap_row.runtime_state_json)
+            except Exception:  # noqa: BLE001
+                continue
+            for rec in snap.tasks:
+                if rec.task.task_id == task_id:
+                    clean_task = Task.model_validate(rec.task.model_dump(include=_REQUEST_FIELDS))
+                    agent_type = (
+                        snap_row.owner_named_agent_type
+                        or getattr(decoded, "sender_agent_type", None)
+                        or getattr(launch, "named_agent_type", None)
+                        or (
+                            str(custody_row.target_id)
+                            if custody_row is not None and custody_row.target_kind == "pool" and custody_row.target_id
+                            else None
+                        )
+                        or "Worker"
+                    )
+                    raw_sched = getattr(getattr(rec.meta, "gateway_context", None), "scheduled_job_id", None)
+                    sched_id = str(raw_sched).strip() if isinstance(raw_sched, str) and raw_sched.strip() else None
+                    return (
+                        clean_task,
+                        rec.header,
+                        rec.meta,
+                        str(agent_type),
+                        sched_id,
+                        rec.state.value if hasattr(rec.state, "value") else str(rec.state),
+                    )
+    return None
+
+
+async def _ensure_scheduled_redispatch_authority(
+    agent: Any,
+    *,
+    task_id: str,
+    schedule_id: str,
+    meta: MessageMeta,
+) -> MessageMeta:
+    """Attach a per-run ``root_task`` token for a scheduled pool redispatch if none is present yet (C02)."""
+
+    gw_ctx = getattr(meta, "gateway_context", None)
+    if gw_ctx is not None and getattr(gw_ctx, "task_context", None) is not None:
+        return meta
+    store = getattr(agent, "_schedule_store", None)
+    if store is None:
+        return meta
+    row = await _run_tm_op_sync_or_async(agent, store.get_row, schedule_id)
+    if row is None:
+        return meta
+    try:
+        from custom_agents.scheduled_run_contexts import ScheduledRun, sign_scheduled_run
+        from custom_agents.task_context_runtime import run_owner
+        from storage.schedule_worker_repository import schedule_from_row
+
+        sched = schedule_from_row(row)
+        updated_meta = meta.model_copy(deep=True)
+        owner = await asyncio.to_thread(run_owner, agent, updated_meta)
+        run = ScheduledRun(
+            schedule=sched,
+            scheduled_job_id=schedule_id,
+            owner=owner,
+            claim_token=None,
+            from_runtime_mailbox=False,
+            require_wire_token=True,
+            root_task_id=task_id,
+        )
+        ok = await sign_scheduled_run(agent, updated_meta, run)
+        if ok:
+            return updated_meta
+    except Exception:  # noqa: BLE001 - let outbound check handle missing token
+        agent._logger.debug(
+            "Could not sign fresh scheduled redispatch authority token for task %s (schedule %s).",
+            task_id,
+            schedule_id,
+            exc_info=True,
+        )
+    return meta
+
+
+async def record_and_process_handback(
+    agent: Any,
+    handback: WorkerHandbackRecord,
+    *,
+    delegated_already_requeued: bool = False,
+) -> bool:
+    """Persist one verified ``WorkerHandbackRecord`` and run escalation/redispatch; True when newly saved."""
+
     repository = _handback_repository(agent)
-    saved: bool = await agent.task_manager.operations_runtime.run(
-        repository.record, handback
-    )
+    saved: bool = await _run_tm_op_sync_or_async(agent, repository.record, handback)
     agent._logger.warning(
         "Worker returned a task %s. "
         "event=worker_task_handback_received agent_id=%s handback_id=%s "
@@ -120,12 +420,122 @@ async def handle_worker_task_handback(
         handback.evidence.cause,
         not saved,
     )
-    status = await agent.task_manager.operations_runtime.run(
-        repository.status, handback.handback_id, agent.team_id
-    )
+    status = await _run_tm_op_sync_or_async(agent, repository.status, handback.handback_id, agent.team_id)
     if status == HANDBACK_STATUS_RECEIVED:
-        await _process_safely(agent, repository, handback)
+        await _process_safely(
+            agent,
+            repository,
+            handback,
+            delegated_already_requeued=delegated_already_requeued,
+        )
     return saved
+
+
+async def handle_protocol1_task_handback(
+    agent: Any,
+    *,
+    decoded: Any,
+    custody_row: Any = None,
+    delegated_already_requeued: bool = False,
+) -> bool:
+    """Validate, reconstruct, save, and process a verified protocol 1 ``task.handback`` (Step 7b, A3)."""
+
+    task_id = str(decoded.task_id)
+    team_id = str(agent.team_id)
+    parent_id = await _run_tm_op_sync_or_async(agent, agent.task_manager.get_parent_task_id, task_id)
+    if not getattr(agent, "is_team_lead", False) and parent_id is None:
+        agent._logger.warning(
+            "A protocol 1 task.handback reached an agent that is neither the TeamLead nor the task's requester; ignored. "
+            "event=worker_handback_misrouted agent_id=%s handback_id=%s task_id=%s",
+            agent.id,
+            decoded.handback_id,
+            task_id,
+        )
+        return False
+
+    launch: Any = None
+    storage_settings = getattr(agent.task_manager, "storage_settings", None)
+    if decoded.launch_id and storage_settings is not None:
+        launch = await _run_tm_op_sync_or_async(
+            agent,
+            lambda: AgentLaunchRepository(storage_settings).get(decoded.launch_id, team_id),
+        )
+        if launch is not None and launch.agent_id != decoded.sender_agent_id:
+            agent._logger.warning(
+                "Protocol 1 task.handback rejected because launch_id belongs to another worker. "
+                "event=worker_handback_rejected agent_id=%s handback_id=%s worker_agent_id=%s "
+                "task_id=%s reason=launch_not_owned_by_worker",
+                agent.id,
+                decoded.handback_id,
+                decoded.sender_agent_id,
+                task_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=task_id)
+
+    repository = _handback_repository(agent)
+
+    def _reconstruct() -> Optional[tuple[Task, MessageHeader, MessageMeta, str, Optional[str], str]]:
+        return (
+            _reconstruct_from_local_task(agent, task_id=task_id, decoded=decoded, custody_row=custody_row, launch=launch)
+            or _reconstruct_from_schedule_store(agent, task_id=task_id, decoded=decoded, custody_row=custody_row, launch=launch)
+            or _reconstruct_from_stored_or_snapshot(
+                agent, repository, task_id=task_id, decoded=decoded, custody_row=custody_row, launch=launch
+            )
+        )
+
+    reconstructed = await _run_tm_op_sync_or_async(agent, _reconstruct)
+    if reconstructed is None:
+        agent._logger.warning(
+            "Could not reconstruct original task payload for protocol 1 task.handback; skipping redispatch. "
+            "event=worker_handback_task_unreconstructable agent_id=%s handback_id=%s task_id=%s sender=%s",
+            agent.id,
+            decoded.handback_id,
+            task_id,
+            decoded.sender_agent_id,
+        )
+        return False
+
+    task_obj, header_obj, meta_obj, agent_type, schedule_id, prior_state = reconstructed
+    if schedule_id is not None:
+        meta_obj = await _ensure_scheduled_redispatch_authority(
+            agent,
+            task_id=task_id,
+            schedule_id=schedule_id,
+            meta=meta_obj,
+        )
+
+    cause, clean_reason = parse_handback_wire_reason(decoded.reason)
+    evidence = WorkerLeaseLossEvidenceV1(
+        launch_id=decoded.launch_id or None,
+        lease_lost_at_utc=decoded.interrupted_at or datetime.now(timezone.utc),
+        lease_expires_at_utc=getattr(launch, "lease_expires_at_utc", None),
+        reason=clean_reason,
+        recent_scheduler_errors=tuple(decoded.scheduler_errors),
+        cause=cause,
+    )
+    handed_back = HandedBackTaskV1(
+        task_id=task_id,
+        disposition=decoded.disposition,
+        prior_state=prior_state,
+        task=task_obj,
+        header=header_obj,
+        meta=meta_obj,
+        schedule_id=schedule_id,
+        dispatched_actions=tuple(decoded.actions),
+    )
+    record = WorkerHandbackRecord(
+        handback_id=decoded.handback_id,
+        team_id=team_id,
+        worker_agent_id=decoded.sender_agent_id,
+        worker_named_agent_type=agent_type,
+        evidence=evidence,
+        handed_back=handed_back,
+    )
+    return await record_and_process_handback(
+        agent,
+        record,
+        delegated_already_requeued=delegated_already_requeued,
+    )
 
 
 async def process_pending_handbacks(agent: Any) -> None:
@@ -155,14 +565,21 @@ async def process_pending_handbacks(agent: Any) -> None:
 
 
 async def _process_safely(
-    agent: Any, repository: WorkerHandbackRepository, handback: WorkerTaskHandbackV1
+    agent: Any,
+    repository: WorkerHandbackRepository,
+    handback: WorkerHandbackRecord,
+    *,
+    delegated_already_requeued: bool = False,
 ) -> None:
     try:
-        await _process_handback(agent, repository, handback)
-    except Exception:
-        await agent.task_manager.operations_runtime.run(
-            repository.touch, handback.handback_id, agent.team_id
+        await _process_handback(
+            agent,
+            repository,
+            handback,
+            delegated_already_requeued=delegated_already_requeued,
         )
+    except Exception:
+        await _run_tm_op_sync_or_async(agent, repository.touch, handback.handback_id, agent.team_id)
         agent._logger.exception(
             "Returned task could not be sent out again; the lead will retry. "
             "event=worker_handback_redispatch_failed agent_id=%s handback_id=%s "
@@ -174,11 +591,15 @@ async def _process_safely(
 
 
 async def _process_handback(
-    agent: Any, repository: WorkerHandbackRepository, handback: WorkerTaskHandbackV1
+    agent: Any,
+    repository: WorkerHandbackRepository,
+    handback: WorkerHandbackRecord,
+    *,
+    delegated_already_requeued: bool = False,
 ) -> None:
     task_id = handback.handed_back.task_id
-    skip_status = await agent.task_manager.operations_runtime.run(
-        partial(_settled_status, agent.task_manager), task_id
+    skip_status = await _run_tm_op_sync_or_async(
+        agent, partial(_settled_status, agent.task_manager), task_id
     )
     if (
         skip_status is None
@@ -193,7 +614,8 @@ async def _process_handback(
     ):
         # Counted before the schedule rules: a run that is not rerun still
         # belongs to the streak of interruptions.
-        streak = await agent.task_manager.operations_runtime.run(
+        streak = await _run_tm_op_sync_or_async(
+            agent,
             partial(interruption_streak, agent, repository),
             handback,
             interruption_limit(agent),
@@ -206,21 +628,34 @@ async def _process_handback(
     if skip_status is not None:
         await _settle(agent, repository, handback, skip_status)
         return
-    interruptions = await agent.task_manager.operations_runtime.run(
-        repository.interruption_count, agent.team_id, task_id
+    interruptions = await _run_tm_op_sync_or_async(
+        agent, repository.interruption_count, agent.team_id, task_id
     )
     # Requeue before publishing, as delegated tasks are recorded before they
     # are published: the worker that takes the re-sent task may claim it
     # before the publish call returns, and that claim must stay recorded.
-    requeued = await agent.task_manager.operations_runtime.run(
-        partial(_requeue_lead_subtask, agent, handback.worker_agent_id), task_id
-    )
+    if delegated_already_requeued:
+        requeued = True
+        update_state_fn = getattr(agent.task_manager, "update_main_task_state", None)
+        if callable(update_state_fn):
+            await _run_tm_op_sync_or_async(
+                agent,
+                update_state_fn,
+                task_id,
+                ProgressState.ACCEPTED,
+                datetime.now(timezone.utc).isoformat(),
+            )
+    else:
+        requeued = await _run_tm_op_sync_or_async(
+            agent, partial(_requeue_lead_subtask, agent, handback.worker_agent_id), task_id
+        )
     sequence = await _publish_redispatch(agent, handback, interruptions)
     if requeued:
         from custom_agents.delegated_work_runtime import record_publish_sequence
 
-        await agent.task_manager.operations_runtime.run(
-            partial(record_publish_sequence, agent, subtask_id=task_id, publish_sequence=sequence)
+        await _run_tm_op_sync_or_async(
+            agent,
+            partial(record_publish_sequence, agent, subtask_id=task_id, publish_sequence=sequence),
         )
     await _settle(agent, repository, handback, HANDBACK_STATUS_REDISPATCHED)
 
@@ -250,22 +685,22 @@ async def _scheduled_run_status(agent: Any, task_id: str) -> str | None:
     records = getattr(store, "worker_records", None)
     if records is None:
         return None
-    occurrence = await agent.task_manager.operations_runtime.run(
-        records.for_task, task_id, agent.team_id
+    occurrence = await _run_tm_op_sync_or_async(
+        agent, records.for_task, task_id, agent.team_id
     )
     if occurrence is None:
         return None
     if occurrence.finished_at_utc is not None:
         return HANDBACK_STATUS_CLOSED_FINISHED
-    blocked = await agent.task_manager.operations_runtime.run(
-        partial(_rerun_blocker, agent, store), occurrence
+    blocked = await _run_tm_op_sync_or_async(
+        agent, partial(_rerun_blocker, agent, store), occurrence
     )
     if blocked is None:
         return None
     status: str = blocked[0]
     reason: str = blocked[1]
-    await agent.task_manager.operations_runtime.run(
-        partial(records.supersede_run, task_id, agent.team_id), reason=reason
+    await _run_tm_op_sync_or_async(
+        agent, partial(records.supersede_run, task_id, agent.team_id, reason=reason)
     )
     agent._logger.warning(
         "Interrupted scheduled run will not run again. "
@@ -327,7 +762,7 @@ def _as_time(value: Any) -> datetime | None:
 
 
 async def _publish_redispatch(
-    agent: Any, handback: WorkerTaskHandbackV1, interruptions: int
+    agent: Any, handback: WorkerHandbackRecord, interruptions: int
 ) -> int | None:
     handed_back = handback.handed_back
     agent_type = handback.worker_named_agent_type
@@ -423,11 +858,11 @@ def _requeue_lead_subtask(agent: Any, from_worker_agent_id: str, task_id: str) -
 async def _settle(
     agent: Any,
     repository: WorkerHandbackRepository,
-    handback: WorkerTaskHandbackV1,
+    handback: WorkerHandbackRecord,
     status: str,
 ) -> None:
-    await agent.task_manager.operations_runtime.run(
-        repository.set_status, handback.handback_id, agent.team_id, status
+    await _run_tm_op_sync_or_async(
+        agent, repository.set_status, handback.handback_id, agent.team_id, status
     )
     if status != HANDBACK_STATUS_REDISPATCHED:
         agent._logger.warning(
@@ -528,25 +963,16 @@ async def _take_over_scheduled_run(
     return True
 
 
-def _rejection_reason(
-    agent: Any, handback: WorkerTaskHandbackV1, msg_header: MessageHeader
-) -> str | None:
-    if handback.team_id != agent.team_id:
-        return "team_mismatch"
-    if msg_header.from_agent_id != handback.worker_agent_id:
-        return "sender_is_not_the_worker"
-    if not handback.evidence.launch_id:
-        return "missing_launch_id"
-    launch = AgentLaunchRepository(agent.task_manager.storage_settings).get(
-        handback.evidence.launch_id, agent.team_id
-    )
-    if launch is None or launch.agent_id != handback.worker_agent_id:
-        return "launch_not_owned_by_worker"
-    return None
-
-
 def _handback_repository(agent: Any) -> WorkerHandbackRepository:
-    return WorkerHandbackRepository(agent.task_manager.storage_settings)
+    cached = getattr(agent, "_worker_handback_repository", None)
+    if isinstance(cached, WorkerHandbackRepository):
+        return cached
+    repo = WorkerHandbackRepository(agent.task_manager.storage_settings)
+    try:
+        agent._worker_handback_repository = repo
+    except Exception:  # noqa: BLE001 - read-only stub
+        pass
+    return repo
 
 
 async def handle_protocol1_confirmation_timeout_handback(
@@ -757,11 +1183,15 @@ async def handle_protocol1_confirmation_timeout_handback(
 
 
 def register_confirmation_timeout_handback_hook() -> None:
-    """Register the protocol 1 confirmation-timeout handback handler (one-way import into ``protocol1_work``)."""
+    """Register protocol 1 handback handlers (one-way import into ``protocol1_work``)."""
 
-    from custom_agents.protocol1_work import register_confirmation_timeout_handback_handler
+    from custom_agents.protocol1_work import (
+        register_confirmation_timeout_handback_handler,
+        register_protocol1_task_handback_handler,
+    )
 
     register_confirmation_timeout_handback_handler(handle_protocol1_confirmation_timeout_handback)
+    register_protocol1_task_handback_handler(handle_protocol1_task_handback)
 
 
 import sys as _sys  # noqa: E402

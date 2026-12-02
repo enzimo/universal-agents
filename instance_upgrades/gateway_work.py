@@ -217,6 +217,7 @@ class GatewayWorkUpgradeCounts:
     attachments_converted: int = 0
     attachments_unconvertible: int = 0
     deferred_messages_removed: int = 0
+    worker_handbacks_converted: int = 0
     queued_messages_set_aside: int = 0
     obsolete_consumers_deleted: int = 0
 
@@ -230,6 +231,7 @@ class GatewayWorkUpgradeCounts:
             "attachments_converted": self.attachments_converted,
             "attachments_unconvertible": self.attachments_unconvertible,
             "deferred_messages_removed": self.deferred_messages_removed,
+            "worker_handbacks_converted": self.worker_handbacks_converted,
             "queued_messages_set_aside": self.queued_messages_set_aside,
             "obsolete_consumers_deleted": self.obsolete_consumers_deleted,
         }
@@ -2144,6 +2146,76 @@ def _ensure_gateway_scheduled_targets_table(conn: Any, dialect: SqlDialect) -> N
         )
 
 
+def _convert_worker_task_handbacks(conn: Any, dialect: SqlDialect, ctx: _UpgradeContext) -> None:
+    """Convert ``worker_task_handbacks`` rows from legacy ``WorkerTaskHandbackV1`` to ``WorkerHandbackRecord``.
+
+    Converts legacy attachment/chat fields, removes obsolete ``message_class``, and explicitly
+    accepts settled handbacks (``status != 'received'``) whose ``worker_agent_id`` exceeds 32
+    characters (Decision 105). Idempotent across repeated runs on SQLite and PostgreSQL.
+    """
+
+    from custom_messages.contracts.worker_handback_v1 import WorkerHandbackRecord
+
+    if not _table_exists(conn, dialect, "worker_task_handbacks"):
+        return
+    existing_cols = _table_columns(conn, dialect, "worker_task_handbacks")
+    if "payload_json" not in existing_cols:
+        return
+    p = dialect.bind
+    where = ""
+    params: tuple[Any, ...] = ()
+    if "team_id" in existing_cols:
+        where = f" WHERE (team_id = {p} OR team_id IS NULL)"
+        params = (ctx.team_id,)
+    rows = conn.execute(
+        f"SELECT handback_id, payload_json FROM worker_task_handbacks{where}",
+        params,
+    ).fetchall()
+    has_team = "team_id" in existing_cols
+    for row in rows:
+        handback_id, raw = _row_values(row)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        doc = json.loads(raw)
+        if not isinstance(doc, dict):
+            continue
+        changed = False
+        had_legacy_class = False
+        if _raw_may_contain_legacy_data(raw):
+            doc, tree_changed = _convert_json_tree(
+                doc,
+                ctx=ctx,
+                table="worker_task_handbacks.payload_json",
+                record_id=str(handback_id),
+                convert_chat_fields=True,
+            )
+            changed = changed or tree_changed
+        if doc.get("message_class") == "WorkerTaskHandbackV1":
+            doc = {k: v for k, v in doc.items() if k != "message_class"}
+            changed = True
+            had_legacy_class = True
+        if changed:
+            if had_legacy_class or "handed_back" in doc:
+                # Validate converted durable record (allows settled >32-char worker_agent_id, Decision 105).
+                validated = WorkerHandbackRecord.model_validate(doc)
+                serialized = validated.model_dump_json()
+            else:
+                serialized = canonical_json(doc)
+            if has_team:
+                conn.execute(
+                    f"UPDATE worker_task_handbacks SET payload_json = {p} "
+                    f"WHERE handback_id = {p} AND (team_id = {p} OR team_id IS NULL)",
+                    (serialized, handback_id, ctx.team_id),
+                )
+            else:
+                conn.execute(
+                    f"UPDATE worker_task_handbacks SET payload_json = {p} WHERE handback_id = {p}",
+                    (serialized, handback_id),
+                )
+            if had_legacy_class:
+                ctx.counts.worker_handbacks_converted += 1
+
+
 def _convert_manager_database(conn: Any, dialect: SqlDialect, ctx: _UpgradeContext) -> None:
     """Convert all agent-side tables on the manager connection inside one uncommitted transaction."""
 
@@ -2155,15 +2227,7 @@ def _convert_manager_database(conn: Any, dialect: SqlDialect, ctx: _UpgradeConte
     _convert_active_task_runtime(conn, dialect, ctx)
     _convert_retired_task_runtime(conn, dialect, ctx)
     _convert_agent_deferred_messages(conn, dialect, ctx)
-    _convert_simple_json_columns(
-        conn,
-        dialect,
-        ctx,
-        table="worker_task_handbacks",
-        pk_column="handback_id",
-        json_columns=("payload_json",),
-        team_column="team_id",
-    )
+    _convert_worker_task_handbacks(conn, dialect, ctx)
     _convert_scheduled_messages(conn, dialect, ctx)
     _convert_simple_json_columns(
         conn,

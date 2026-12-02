@@ -30,7 +30,7 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.contracts.worker_handback_v1 import WorkerTaskHandbackV1
+from custom_messages.contracts.worker_handback_v1 import decode_worker_handback_record
 from custom_messages.enums import ProgressState
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import verify_authority_token
@@ -694,7 +694,7 @@ def test_09_sqlite_first_start_conversion_end_to_end(tmp_path: Path, caplog: pyt
         # 3. Handback validates against WorkerTaskHandbackV1 and carries a verified token.
         with sqlite3.connect(str(manager_db)) as conn:
             hb_raw = conn.execute("SELECT payload_json FROM worker_task_handbacks WHERE handback_id = 'hb_1'").fetchone()[0]
-        hb = WorkerTaskHandbackV1.model_validate_json(hb_raw)
+        hb = decode_worker_handback_record(hb_raw)
         assert hb.handed_back.meta.gateway_context is not None
         hb_identity = resolve_task_identity(
             verifier=verifier,
@@ -2669,7 +2669,7 @@ def test_09_postgres_first_start_conversion_end_to_end(tmp_path: Path) -> None:
         assert def_ident.person_id == "ada" and def_ident.context_id == "task_context_pg_deferred"
 
         # 4. Handback.
-        hb_after = WorkerTaskHandbackV1.model_validate_json(after_first["handback"])
+        hb_after = decode_worker_handback_record(after_first["handback"])
         assert hb_after.handed_back.meta.gateway_context is not None
         hb_ident = resolve_task_identity(
             verifier=verifier,

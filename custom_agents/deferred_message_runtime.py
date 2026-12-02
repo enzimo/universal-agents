@@ -27,7 +27,6 @@ from custom_messages.contracts.task_v1 import (
     TaskSteering,
 )
 from custom_messages.enums import MessageMetaType
-from custom_messages.contracts.worker_handback_v1 import WorkerTaskHandbackV1
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 from storage.runtime_state_repository import DeferredMessageSnapshotRow, RuntimeStateRepository
@@ -604,7 +603,6 @@ def requires_execution_slot(envelope: MessageEnvelope) -> bool:
             TaskStatus,
             TaskSteering,
             AfterActionReport,
-            WorkerTaskHandbackV1,
             AccessRequestResolvedV1,
             # Bookkeeping only: records which worker holds a delegated task.
             DelegatedTaskClaimedV1,

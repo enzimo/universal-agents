@@ -203,7 +203,7 @@ async def test_a_move_after_a_drain_hand_back_does_not_count_as_a_lost_worker(tm
         WIND_DOWN_OTHER_CONTRACT,
         HandedBackTaskV1,
         WorkerLeaseLossEvidenceV1,
-        WorkerTaskHandbackV1,
+        WorkerHandbackRecord,
         handback_identity,
     )
     from storage.worker_handback_repository import WorkerHandbackRepository
@@ -212,7 +212,7 @@ async def test_a_move_after_a_drain_hand_back_does_not_count_as_a_lost_worker(tm
     history: list[str] = []
     agent.task_manager.append_history_entry = lambda task_id, summary, **kwargs: history.append(summary)
     await handle_delegated_task_claimed(agent, claim=_claim("w1"), msg_header=MessageHeader(from_agent_id="w1"), msg_meta=None)
-    WorkerHandbackRepository(agent.task_manager.storage_settings).record(WorkerTaskHandbackV1(
+    WorkerHandbackRepository(agent.task_manager.storage_settings).record(WorkerHandbackRecord(
         handback_id=handback_identity(worker_agent_id="w1", launch_id="launch_w1", task_id="sub_1"),
         team_id="team_t", worker_agent_id="w1", worker_named_agent_type="WebResearchAgent",
         evidence=WorkerLeaseLossEvidenceV1(launch_id="launch_w1", lease_lost_at_utc=datetime.now(timezone.utc),

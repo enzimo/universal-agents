@@ -1087,7 +1087,8 @@ the worker winds down (`custom_agents/lease_loss_wind_down.py`):
 
 1. It leaves the shared queue for its agent type, so no new delegated work arrives.
 2. It returns each task it has not started, and the task it is executing, to the
-   TeamLead as a `WorkerTaskHandbackV1` message, one task per message with a
+   requester or TeamLead as a signed protocol 1 `task.handback` message (copy-first to
+   `work.team` and primary to `work.control.<requester|lead>`), one task per message with a
    deterministic handback id. The running turn is interrupted without a
    cancellation record, so the task can run elsewhere, and its running shell
    and Python commands end before the handback is sent, so the rerun never

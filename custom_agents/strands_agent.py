@@ -10,7 +10,6 @@ This module provides the UniversalAgent class, which:
 
 from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.lease_loss_wind_down import divert_request_during_wind_down, is_winding_down
-from custom_agents.worker_handback_runtime import handle_worker_task_handback
 from custom_agents.task_queue_notifications import QueuePressureNotifications
 from custom_agents.dead_letter_watch import DeadLetterWatchState
 from custom_agents.task_admission_runtime import handle_busy_delivery
@@ -357,7 +356,6 @@ from custom_messages.system_schedules import (
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
 from custom_agents.access_request_runtime import handle_access_request_resolved
-from custom_messages.contracts.worker_handback_v1 import WorkerTaskHandbackV1
 from custom_tools.comms_tools import TeamComms
 from custom_tools.tool_stop import ToolStop
 from custom_tools.runtime_context import TaskWork, current_task_work, task_work
@@ -4157,13 +4155,6 @@ class UniversalAgent(BaseModel):
         elif isinstance(msg_content, AfterActionReport):
             await self._handle_after_action_report(
                 report=msg_content, msg_header=msg_header, msg_meta=msg_meta
-            )
-        elif isinstance(msg_content, WorkerTaskHandbackV1):
-            await handle_worker_task_handback(
-                self,
-                handback=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
             )
         elif isinstance(msg_content, DelegatedTaskClaimedV1):
             from custom_agents.delegated_work_runtime import handle_delegated_task_claimed

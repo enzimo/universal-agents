@@ -37,7 +37,10 @@ from custom_messages.contracts.routing_v1 import (
     MessageMeta,
 )
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.contracts.worker_handback_v1 import WIND_DOWN_LEASE_LOST, WorkerTaskHandbackV1
+from custom_messages.contracts.worker_handback_v1 import (
+    WIND_DOWN_LEASE_LOST,
+    WorkerHandbackRecord,
+)
 from custom_messages.enums import MessageMetaType, RequesterType
 from storage.worker_handback_repository import WorkerHandbackRepository
 
@@ -53,7 +56,7 @@ class InterruptionStreak:
     scope_id: str
     count: int
     limit: int
-    handbacks: tuple[WorkerTaskHandbackV1, ...]
+    handbacks: tuple[WorkerHandbackRecord, ...]
     occurrence: Any = None
 
     @property
@@ -64,7 +67,7 @@ class InterruptionStreak:
 def interruption_streak(
     agent: Any,
     repository: WorkerHandbackRepository,
-    handback: WorkerTaskHandbackV1,
+    handback: WorkerHandbackRecord,
     limit: int,
 ) -> InterruptionStreak:
     """Count the unbroken streak this interrupted handback belongs to."""
@@ -93,14 +96,14 @@ def interruption_streak(
     )
 
 
-def _lost_leases(handbacks: tuple[WorkerTaskHandbackV1, ...]) -> tuple[WorkerTaskHandbackV1, ...]:
+def _lost_leases(handbacks: tuple[WorkerHandbackRecord, ...]) -> tuple[WorkerHandbackRecord, ...]:
     """The interruptions that count (module docstring): those of workers that lost their launch lease."""
 
     return tuple(item for item in handbacks if item.evidence.cause == WIND_DOWN_LEASE_LOST)
 
 
 async def escalate_interruptions(
-    agent: Any, handback: WorkerTaskHandbackV1, streak: InterruptionStreak
+    agent: Any, handback: WorkerHandbackRecord, streak: InterruptionStreak
 ) -> None:
     """Stop retrying the interrupted work and give the TeamLead an investigation."""
 
@@ -131,7 +134,7 @@ async def escalate_interruptions(
     )
 
 
-async def _cancel_task(agent: Any, handback: WorkerTaskHandbackV1, reason: str) -> None:
+async def _cancel_task(agent: Any, handback: WorkerHandbackRecord, reason: str) -> None:
     handed_back = handback.handed_back
     task_id = handed_back.task_id
     manager = agent.task_manager
@@ -164,7 +167,7 @@ async def _cancel_task(agent: Any, handback: WorkerTaskHandbackV1, reason: str) 
 
 
 async def _open_investigation(
-    agent: Any, handback: WorkerTaskHandbackV1, streak: InterruptionStreak
+    agent: Any, handback: WorkerHandbackRecord, streak: InterruptionStreak
 ) -> None:
     handed_back = handback.handed_back
     evidence = _evidence(agent, handback, streak)
@@ -232,7 +235,7 @@ def _instructions(streak: InterruptionStreak) -> str:
 
 
 def _evidence(
-    agent: Any, handback: WorkerTaskHandbackV1, streak: InterruptionStreak
+    agent: Any, handback: WorkerHandbackRecord, streak: InterruptionStreak
 ) -> dict[str, Any]:
     occurrence = streak.occurrence
     return {
@@ -254,7 +257,7 @@ def _evidence(
     }
 
 
-def _interruption_entry(item: WorkerTaskHandbackV1) -> dict[str, Any]:
+def _interruption_entry(item: WorkerHandbackRecord) -> dict[str, Any]:
     evidence = item.evidence
     return {
         "task_id": item.handed_back.task_id,

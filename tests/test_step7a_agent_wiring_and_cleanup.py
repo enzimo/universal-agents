@@ -2423,8 +2423,8 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
     meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, to_named_agent_type="WebResearchAgent")
 
     # (a) & (b) protocol1_custody=True task with custody_token=3:
-    # attempt 1 returns PublishAttemptResult(published=False) -> retried before notifying TeamLead;
-    # attempt 2 publishes task.handback with custody_token=3 -> then WorkerTaskHandbackV1 is sent.
+    # attempt 1 returns PublishAttemptResult(published=False) -> retried;
+    # attempt 2 publishes signed task.handback with custody_token=3 exclusively (zero legacy team_comms sends).
     p1_task = Task(task_id="hb_task_1", task_type=MessageMetaType.REQUEST, problem_statement="Run report")
     tm.add_task(p1_task, header, meta, owner_person_id="usr_alice", protocol1_custody=True)
     p1_info = tm.get_task_info("hb_task_1")
@@ -2459,9 +2459,11 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
     assert events_order == [
         f"p1_fail:ua.v1.{TEAM}.{w1_id.runtime}.work.team",
         "p1_ok:task.handback:hb_task_1:interrupted",
-        f"lead:{TEAM}_TeamArchitect:hb_task_1",
+        "p1_ok:task.handback:hb_task_1:interrupted",
     ]
-    assert len(published_frames) == 1
+    worker_stub.team_comms.send_message.assert_not_awaited()
+    assert len(published_frames) == 2
+    assert published_frames[0][0].endswith(".work.team")
     assert published_frames[0][1]["body"]["custody_token"] == 3
     assert published_frames[0][1]["body"]["disposition"] == "interrupted"
 
@@ -2469,31 +2471,8 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
     assert tm.get_task_info("hb_task_1") is None
     assert closed_tasks == ["hb_task_1"]
 
-    # (c1) Legacy interrupted task (protocol1_custody=False, custody_token=None):
-    # skips send_task_handback (no ValueError spin) and delivers WorkerTaskHandbackV1.
-    events_order.clear()
-    legacy_task = Task(task_id="hb_legacy_1", task_type=MessageMetaType.REQUEST, problem_statement="Legacy job")
-    tm.add_task(legacy_task, header, meta, owner_person_id="usr_alice", protocol1_custody=False)
-    handed_legacy = _handed_back(
-        legacy_task, header, meta, disposition=HANDBACK_INTERRUPTED, prior_state=ProgressState.IN_PROGRESS.value
-    )
-    assert await _publish_handback(worker_stub, state, handed_legacy) is True
-    assert events_order == [f"lead:{TEAM}_TeamArchitect:hb_legacy_1"]
-    assert len(published_frames) == 1
-
-    # (c2) Unheld task (task_info=None, e.g. hand_back_new_request / deferred inbox):
-    # skips send_task_handback (no spurious work.team frame) and delivers WorkerTaskHandbackV1.
-    events_order.clear()
-    unheld_task = Task(task_id="hb_unheld_1", task_type=MessageMetaType.REQUEST, problem_statement="Unheld job")
-    handed_unheld = _handed_back(
-        unheld_task, header, meta, disposition=HANDBACK_NOT_STARTED, prior_state=ProgressState.ACCEPTED.value
-    )
-    assert await _publish_handback(worker_stub, state, handed_unheld) is True
-    assert events_order == [f"lead:{TEAM}_TeamArchitect:hb_unheld_1"]
-    assert len(published_frames) == 1
-
-    # (c3) Anomalous protocol1_custody=True interrupted task with missing custody_token:
-    # logs error and skips send_task_handback rather than spinning until deadline on ValueError.
+    # (c) Interrupted task with missing custody_token: logs error and returns False (keeps task in saved state)
+    # without emitting an invalid interrupted frame or spinning on ValueError.
     events_order.clear()
     caplog.clear()
     missing_tok_task = Task(
@@ -2508,12 +2487,11 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
         prior_state=ProgressState.IN_PROGRESS.value,
     )
     with caplog.at_level(logging.ERROR, logger="test.reg.wind_down"):
-        assert await _publish_handback(worker_stub, state, handed_missing_tok) is True
-    assert events_order == [f"lead:{TEAM}_TeamArchitect:hb_p1_missing_tok"]
+        assert await _publish_handback(worker_stub, state, handed_missing_tok) is False
+    assert events_order == []
     assert "worker_p1_handback_missing_custody_token" in caplog.text
-    assert len(published_frames) == 1
 
-    # (c4) protocol1_custody=True not_started task without custody_token still sends task.handback.
+    # (d) not_started task without custody_token still sends signed task.handback (copy-first + primary).
     events_order.clear()
     p1_unstarted = Task(
         task_id="hb_p1_unstarted", task_type=MessageMetaType.REQUEST, problem_statement="Unstarted p1"
@@ -2525,7 +2503,7 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
     assert await _publish_handback(worker_stub, state, handed_unstarted) is True
     assert events_order == [
         "p1_ok:task.handback:hb_p1_unstarted:not_started",
-        f"lead:{TEAM}_TeamArchitect:hb_p1_unstarted",
+        "p1_ok:task.handback:hb_p1_unstarted:not_started",
     ]
     assert "custody_token" not in published_frames[-1][1]["body"]
 

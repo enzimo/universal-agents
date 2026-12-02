@@ -1428,28 +1428,50 @@ def _validate_handback_custody_token(
         )
 
 
-def verify_requester_task_handback(
+@dataclass(frozen=True)
+class VerifiedHandbackDecision:
+    """Outcome of verifying a worker ``task.handback`` against authoritative ``team_services`` custody."""
+
+    should_process: bool
+    custody_row: Optional[TeamTaskCustodyRecord]
+    delegated_requeued: bool = False
+
+
+def verify_requester_task_handback_details(
     team_custody_repo: TeamCustodyRepository,
-    delegated_repo: DelegatedTaskRepository,
+    delegated_repo: Optional[DelegatedTaskRepository],
     *,
     team_id: str,
     decoded: DecodedTaskHandback,
+    schedule_store: Any = None,
     defer_delay_seconds: float = 0.25,
     logger: logging.Logger = _LOGGER,
-) -> bool:
-    """Verify a worker ``task.handback`` against ``team_services_task_custody`` and requeue holder state.
+) -> VerifiedHandbackDecision:
+    """Verify a worker ``task.handback`` against ``team_services_task_custody`` (Step 7b, A3).
 
-    Returns ``True`` when the requester should redispatch a fresh ``task.request``, ``False``
-    when the handback is already superseded or closed, raises ``DeferDelivery`` while waiting
-    for ``team_services`` to commit pending claim/handback copies, and raises ``DeliveryRefused``
-    for unauthorized senders or stale custody tokens (C26).
+    Supports both delegated subtasks (requeueing ``delegated_tasks``) and scheduled worker runs
+    (including locally-claimed runs seeded on ``work.team`` by ``team_services``, C02).
     """
 
     row = team_custody_repo.get(team_id, decoded.task_id)
     if row is None:
+        # C02: Locally-claimed scheduled worker runs have no team_services row until the copy-first
+        # task.handback lands on work.team and seeds STATE_HANDED_BACK. Defer briefly if a matching
+        # schedule occurrence exists for this worker instead of dead-lettering as task_unknown.
+        worker_records = getattr(schedule_store, "worker_records", None) if schedule_store is not None else None
+        occurrence = (
+            worker_records.for_task(decoded.task_id, team_id)
+            if worker_records is not None
+            else None
+        )
+        if occurrence is not None and decoded.sender_agent_id and occurrence.agent_id == decoded.sender_agent_id:
+            raise DeferDelivery(
+                delay_seconds=defer_delay_seconds,
+                reason=f"team_services scheduled handback seed not yet committed for {decoded.task_id}",
+            )
         raise DeliveryRefused("task_unknown", task_id=decoded.task_id)
     if row.is_terminal:
-        return False
+        return VerifiedHandbackDecision(False, row, False)
     current_token = row.custody_token if row.custody_token >= 1 else None
     if row.state == STATE_QUEUED:
         # F24 (CON-7): Only treat a queued-state handback as an already-processed redelivery when
@@ -1461,7 +1483,7 @@ def verify_requester_task_handback(
             and decoded.handback_id
             and row.last_handback_id == decoded.handback_id
         ):
-            return False
+            return VerifiedHandbackDecision(False, row, False)
         if (
             decoded.sender_agent_id
             and row.prior_holder_agent_id == decoded.sender_agent_id
@@ -1469,7 +1491,7 @@ def verify_requester_task_handback(
             and row.custody_token >= 1
             and int(decoded.custody_token) <= row.custody_token
         ):
-            return False
+            return VerifiedHandbackDecision(False, row, False)
         if decoded.disposition == "not_started" and decoded.custody_token is None:
             # team_services may have lagged past ack_wait_seconds before committing claim + handback copies.
             raise DeferDelivery(
@@ -1503,7 +1525,7 @@ def verify_requester_task_handback(
                     task_id=decoded.task_id,
                     current_custody_token=row.custody_token,
                 )
-            return False
+            return VerifiedHandbackDecision(False, row, False)
         logger.warning(
             "Requester refused task.handback from unrelated non-holder while claimed. "
             "event=requester_task_handback_not_holder team_id=%s task_id=%s sender=%s "
@@ -1527,14 +1549,41 @@ def verify_requester_task_handback(
             )
             raise DeliveryRefused("not_holder", task_id=decoded.task_id, current_custody_token=current_token)
         _validate_handback_custody_token(decoded, row, team_id=team_id, logger=logger)
-        requeued = delegated_repo.mark_requeued(
-            team_id=team_id,
-            task_id=decoded.task_id,
-            publish_sequence=None,
-            from_holder_agent_id=decoded.sender_agent_id,
-        )
-        return requeued is not None
+        if delegated_repo is not None:
+            existing_delegated = delegated_repo.get(team_id, decoded.task_id)
+            if existing_delegated is not None:
+                requeued = delegated_repo.mark_requeued(
+                    team_id=team_id,
+                    task_id=decoded.task_id,
+                    publish_sequence=None,
+                    from_holder_agent_id=decoded.sender_agent_id,
+                )
+                return VerifiedHandbackDecision(requeued is not None, row, requeued is not None)
+        return VerifiedHandbackDecision(True, row, False)
     raise DeliveryRefused("not_holder", task_id=decoded.task_id, current_custody_token=current_token)
+
+
+def verify_requester_task_handback(
+    team_custody_repo: TeamCustodyRepository,
+    delegated_repo: DelegatedTaskRepository,
+    *,
+    team_id: str,
+    decoded: DecodedTaskHandback,
+    schedule_store: Any = None,
+    defer_delay_seconds: float = 0.25,
+    logger: logging.Logger = _LOGGER,
+) -> bool:
+    """Verify a worker ``task.handback`` against ``team_services_task_custody`` and requeue holder state."""
+
+    return verify_requester_task_handback_details(
+        team_custody_repo,
+        delegated_repo,
+        team_id=team_id,
+        decoded=decoded,
+        schedule_store=schedule_store,
+        defer_delay_seconds=defer_delay_seconds,
+        logger=logger,
+    ).should_process
 
 
 __all__ = [
@@ -1544,9 +1593,11 @@ __all__ = [
     "Protocol1CustodyCoordinator",
     "RecoveredClaimCallback",
     "TimeoutHandbackCallback",
+    "VerifiedHandbackDecision",
     "VerifiedTaskProvenance",
     "verify_report_or_question_holder",
     "verify_requester_task_claimed",
     "verify_requester_task_handback",
+    "verify_requester_task_handback_details",
     "verify_requester_task_result_holder",
 ]

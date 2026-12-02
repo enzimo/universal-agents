@@ -4083,11 +4083,13 @@ ExpiredToolSetupHandler = Callable[[Any, ToolSetupResultV1, str], Awaitable[None
 ExpiredDelegationHandler = Callable[..., Any]
 PoolRootFinalizer = Callable[[Any, str], Awaitable[bool]]
 ConfirmationTimeoutHandbackHandler = Callable[..., Awaitable[Any]]
+Protocol1TaskHandbackHandler = Callable[..., Awaitable[Any]]
 PoolReadyChecker = Callable[[Any], bool]
 _EXPIRED_TOOL_SETUP_HANDLER: Optional[ExpiredToolSetupHandler] = None
 _EXPIRED_DELEGATION_HANDLER: Optional[ExpiredDelegationHandler] = None
 _POOL_ROOT_FINALIZER: Optional[PoolRootFinalizer] = None
 _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER: Optional[ConfirmationTimeoutHandbackHandler] = None
+_PROTOCOL1_TASK_HANDBACK_HANDLER: Optional[Protocol1TaskHandbackHandler] = None
 _POOL_READY_CHECKER: Optional[PoolReadyChecker] = None
 _MISSING_RUNTIME_LOOP = object()
 
@@ -4116,10 +4118,19 @@ def register_pool_root_finalizer(handler: Optional[PoolRootFinalizer]) -> None:
 def register_confirmation_timeout_handback_handler(
     handler: Optional[ConfirmationTimeoutHandbackHandler],
 ) -> None:
-    """Register the higher-layer handler invoked when a requester receives a ``not_started`` handback."""
+    """Register the higher-layer handler invoked when a requester receives a confirmation-timeout handback."""
 
     global _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER
     _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER = handler
+
+
+def register_protocol1_task_handback_handler(
+    handler: Optional[Protocol1TaskHandbackHandler],
+) -> None:
+    """Register the higher-layer handler invoked for lease-loss / drain protocol 1 ``task.handback`` frames."""
+
+    global _PROTOCOL1_TASK_HANDBACK_HANDLER
+    _PROTOCOL1_TASK_HANDBACK_HANDLER = handler
 
 
 def register_pool_ready_checker(checker: Optional[PoolReadyChecker]) -> None:
@@ -4165,7 +4176,20 @@ def _resolve_confirmation_timeout_handback_handler() -> ConfirmationTimeoutHandb
 
     handler = _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER
     if handler is None:
-        raise RuntimeError("Confirmation-timeout handback handler is not registered yet.")
+        from custom_agents.worker_handback_runtime import handle_protocol1_confirmation_timeout_handback
+
+        return handle_protocol1_confirmation_timeout_handback
+    return handler
+
+
+def _resolve_protocol1_task_handback_handler() -> Protocol1TaskHandbackHandler:
+    """Return the registered protocol 1 lease-loss / drain ``task.handback`` handler."""
+
+    handler = _PROTOCOL1_TASK_HANDBACK_HANDLER
+    if handler is None:
+        from custom_agents.worker_handback_runtime import handle_protocol1_task_handback
+
+        return handle_protocol1_task_handback
     return handler
 
 
@@ -5892,7 +5916,6 @@ def build_agent_protocol1_work_bridge(
         CONFIRMATION_TIMEOUT_REASON,
         verify_report_or_question_holder,
         verify_requester_task_claimed,
-        verify_requester_task_handback,
         verify_requester_task_result_holder,
     )
     from custom_messages.contracts.routing_v1 import ManagerEscalationContext
@@ -6487,6 +6510,11 @@ def build_agent_protocol1_work_bridge(
         verified: VerifiedFrame,
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
+        from custom_agents.protocol1_custody_runtime import (
+            CONFIRMATION_TIMEOUT_REASON,
+            verify_requester_task_handback_details,
+        )
+
         _ = verified
         # C16(3): check local stop state before redispatching and drop handbacks for stopped tasks.
         local_cancelled = await _run_task_manager_op(
@@ -6501,27 +6529,43 @@ def build_agent_protocol1_work_bridge(
                 decoded.handback_id,
             )
             return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
-        should_redispatch = await asyncio.to_thread(
-            verify_requester_task_handback,
+        decision = await asyncio.to_thread(
+            verify_requester_task_handback_details,
             team_custody_repo,
             delegated_repo,
             team_id=team_id,
             decoded=decoded,
+            schedule_store=getattr(agent, "_schedule_store", None),
             logger=agent_logger,
         )
-        if should_redispatch and decoded.disposition == "not_started":
-            handle_protocol1_confirmation_timeout_handback = (
-                _resolve_confirmation_timeout_handback_handler()
+        if decision.should_process:
+            parent_id = await _run_task_manager_op(
+                agent.task_manager, agent.task_manager.get_parent_task_id, decoded.task_id
             )
-
-            await handle_protocol1_confirmation_timeout_handback(
-                agent,
-                task_id=decoded.task_id,
-                handback_id=decoded.handback_id,
-                prior_holder_agent_id=decoded.sender_agent_id,
-                reason=decoded.reason,
-                already_requeued=True,
-            )
+            if (
+                decoded.disposition == "not_started"
+                and decoded.reason == CONFIRMATION_TIMEOUT_REASON
+                and parent_id is not None
+            ):
+                handle_protocol1_confirmation_timeout_handback = (
+                    _resolve_confirmation_timeout_handback_handler()
+                )
+                await handle_protocol1_confirmation_timeout_handback(
+                    agent,
+                    task_id=decoded.task_id,
+                    handback_id=decoded.handback_id,
+                    prior_holder_agent_id=decoded.sender_agent_id,
+                    reason=decoded.reason,
+                    already_requeued=decision.delegated_requeued,
+                )
+            else:
+                handle_protocol1_task_handback = _resolve_protocol1_task_handback_handler()
+                await handle_protocol1_task_handback(
+                    agent,
+                    decoded=decoded,
+                    custody_row=decision.custody_row,
+                    delegated_already_requeued=decision.delegated_requeued,
+                )
         return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
     async def _handle_task_report(

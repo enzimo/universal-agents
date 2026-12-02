@@ -1,0 +1,738 @@
+"""Unit and integration tests for Step 7b Checkpoint 3 (A3 / Decision 105):
+
+- Exclusive protocol 1 ``task.handback`` in ``lease_loss_wind_down.py`` and ``worker_handback_runtime.py``
+  (copy-first to ``work.team`` + primary to ``work.control.<requester|lead>``)
+- Removal of ``WorkerTaskHandbackV1`` wire wrapper and ``MessageEnvelope`` refusal
+- Redispatch with ``body.reassignment`` and ``team_services`` prior-holder / handback_id enforcement
+- Contract-drain ``WIND_DOWN_OTHER_CONTRACT`` cause round-tripping and escalation exemption
+- Scheduled worker run handback reconstruction, C02 seed deferral, and skip-window suppression
+- Decision 105: loading and idempotent migration of settled handbacks with ``worker_agent_id`` > 32 chars
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from custom_agents.lease_loss_wind_down import (
+    LeaseLossWindDown,
+    _handed_back,
+    _publish_handback,
+)
+from custom_agents.protocol1_delegation import decode_task_handback
+from custom_agents.protocol1_work import (
+    build_agent_protocol1_work_bridge,
+    decode_task_request_envelope,
+)
+from custom_agents.schedule_store import ScheduleStore
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.redispatch_v1 import DispatchedActionNoteV1
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.contracts.worker_handback_v1 import (
+    HANDBACK_INTERRUPTED,
+    HANDBACK_NOT_STARTED,
+    WIND_DOWN_LEASE_LOST,
+    WIND_DOWN_OTHER_CONTRACT,
+    WorkerHandbackRecord,
+    WorkerLeaseLossEvidenceV1,
+    encode_handback_wire_reason,
+    handback_identity,
+    parse_handback_wire_reason,
+)
+from custom_messages.enums import MessageMetaType, ProgressState
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+from custom_messages.wire.frame import Receiver, verify_frame
+from custom_transport.protocol1.authority_tokens import root_task_token
+from custom_transport.protocol1.delivery_refs import DeliveryRefs
+from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
+from instance_upgrades.gateway_work import _UpgradeContext, _convert_worker_task_handbacks
+from storage.delegated_task_repository import DelegatedTaskRepository
+from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
+from storage.schedule_occurrences import ensure_occurrence_schema, occurrence_index_columns
+from storage.sql_dialect import SQLITE
+from storage.team_custody_repository import STATE_CLAIMED, STATE_HANDED_BACK, STATE_QUEUED
+from storage.worker_handback_repository import (
+    HANDBACK_STATUS_REDISPATCHED,
+    HANDBACK_STATUS_SUPERSEDED,
+    WorkerHandbackRepository,
+)
+from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
+from tests.test_step7b_protocol1_stops_and_steering import NOW, _make_agent
+from tests.test_step7b_team_services_withdrawal_and_custody_decide import _make_full_trust_env
+
+
+def _delivery_from_raw(
+    env: dict[str, Any],
+    subj: str,
+    raw: bytes,
+    *,
+    receiver: Receiver,
+    scope: str,
+    now: datetime,
+) -> DurableDelivery:
+    verified = verify_frame(
+        raw,
+        arrived_on=subj,
+        receiver=receiver,
+        trust=env["store"],
+        now=now,
+        replay=lambda _k: None,
+        stored_at=now,
+    )
+    return DurableDelivery(
+        verified=verified,
+        admission=ReplayAdmission.from_verified(scope, verified, now=now),
+        message=SimpleNamespace(is_acked=False),
+        stored_at=now,
+        arrived_on=subj,
+    )
+
+
+def test_worker_task_handback_v1_removed_from_contracts_and_envelope() -> None:
+    """A3: WorkerTaskHandbackV1 wire wrapper class is deleted and rejected by MessageEnvelope."""
+
+    import custom_messages.contracts.worker_handback_v1 as mod
+
+    assert not hasattr(mod, "WorkerTaskHandbackV1")
+    with pytest.raises(ValidationError):
+        MessageEnvelope.model_validate(
+            {
+                "msg_content": {
+                    "message_class": "WorkerTaskHandbackV1",
+                    "handback_id": "hb_1",
+                    "team_id": TEAM,
+                    "worker_agent_id": "worker_1",
+                    "worker_named_agent_type": "Researcher",
+                },
+                "msg_header": {"from_agent_id": "worker_1"},
+            }
+        )
+
+
+def test_handback_wire_reason_round_trips_other_contract_and_lease_lost() -> None:
+    """WIND_DOWN_OTHER_CONTRACT vs WIND_DOWN_LEASE_LOST round-trip through body.reason."""
+
+    wire_other = encode_handback_wire_reason(
+        WIND_DOWN_OTHER_CONTRACT,
+        "Its process runs another message contract than its installation.",
+    )
+    cause_other, detail_other = parse_handback_wire_reason(wire_other)
+    assert cause_other == WIND_DOWN_OTHER_CONTRACT
+    assert "another message contract" in detail_other
+
+    wire_lease = encode_handback_wire_reason(WIND_DOWN_LEASE_LOST, "stale_launch_lease")
+    cause_lease, detail_lease = parse_handback_wire_reason(wire_lease)
+    assert cause_lease == WIND_DOWN_LEASE_LOST
+    assert detail_lease == "stale_launch_lease"
+
+
+def test_e2e_lease_loss_handback_to_redispatch_with_body_reassignment_and_prior_holder_enforcement(
+    tmp_path: Path,
+) -> None:
+    """A3: lease_loss_wind_down -> signed task.handback -> team_services -> TeamLead redispatch with body.reassignment."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+    storage_settings = env["custody_repo"].settings
+    delegated_repo = DelegatedTaskRepository(storage_settings)
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        await env["place_and_open_session"](
+            "worker_2", host_identity=env["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
+        )
+
+        lead_identity = env["lead_id"].with_session("lead_1", "s-lead")
+        w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
+
+        lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage_settings)
+        lead._delegated_task_repository = delegated_repo
+        lead.named_agent_type_queue_map = {"Researcher": f"{TEAM}_Researcher"}
+        lead_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=lead_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["lead_id"].runtime),
+            js=env["js"],
+        )
+        lead_bridge = build_agent_protocol1_work_bridge(
+            lead,
+            lead_host,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: None,
+            emit_claim_on_admit=False,
+            clock=lambda: clock.now,
+        )
+        lead._protocol1_work_bridge = lead_bridge
+
+        worker = _make_agent(agent_id="worker_1", is_lead=False, storage_settings=storage_settings)
+        worker.named_agent_type = "Researcher"
+        worker.known_agents = SimpleNamespace(
+            agent_map={"lead_1": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
+        )
+        worker_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=w1_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["w1_id"].runtime),
+            js=env["js"],
+        )
+        worker_bridge = build_agent_protocol1_work_bridge(
+            worker,
+            worker_host,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: None,
+            clock=lambda: clock.now,
+        )
+        worker._protocol1_work_bridge = worker_bridge
+
+        # 1. Seed original delegated subtask in team_services, lead's TaskManager, delegated_repo, and worker_1.
+        auth = root_task_token(
+            env["gw_id"],
+            team=TEAM,
+            root_task_id="root_hb1",
+            request_id="req_hb1",
+            person_ref=env["alice_ref"],
+            issued=clock.now,
+        )
+        gw_ctx = GatewayContext(task_context=AuthorityTokenRecord.model_validate(auth))
+        lead.task_manager.add_task("root_hb1", gateway_context=gw_ctx)
+        sub_info = lead.task_manager.add_task(
+            "sub_hb1",
+            parent_task_id="root_hb1",
+            root_task_id="root_hb1",
+            gateway_context=gw_ctx,
+            from_agent_id="lead_1",
+            response_routing_key="lead_1",
+        )
+        sub_info.meta = sub_info.meta.model_copy(update={"to_named_agent_type": "Researcher"})
+        delegated_repo.record_published(
+            team_id=TEAM,
+            task_id="sub_hb1",
+            parent_task_id="root_hb1",
+            root_task_id="root_hb1",
+            requester_agent_id="lead_1",
+            named_agent_type="Researcher",
+            target_agent_name=None,
+            publish_sequence=None,
+        )
+        delegated_repo.record_claim(
+            team_id=TEAM,
+            task_id="sub_hb1",
+            worker_agent_id="worker_1",
+            worker_agent_name="Researcher-1",
+            claimed_at=NOW,
+        )
+
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.request",
+                body={
+                    "task_id": "sub_hb1",
+                    "target": {"kind": "pool", "id": "Researcher"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_hb1",
+                        "parent_task_id": "root_hb1",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "Collect Q4 benchmarks",
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=auth,
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w1_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_hb1", "task_id": "sub_hb1", "recovered": False},
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+        row_claimed = env["custody_repo"].get(TEAM, "sub_hb1")
+        assert row_claimed is not None and row_claimed.state == STATE_CLAIMED and row_claimed.custody_token == 1
+
+        worker.task_manager.add_task(
+            "sub_hb1",
+            parent_task_id="root_hb1",
+            root_task_id="root_hb1",
+            custody_token=1,
+            awaiting_custody=False,
+            from_agent_id="lead_1",
+            response_routing_key="lead_1",
+        )
+
+        # 2. Worker loses lease and calls _publish_handback -> emits ONLY signed protocol 1 task.handback
+        #    (copy-first to work.team + primary to work.control.lead_1; zero legacy team_comms sends).
+        action_note = DispatchedActionNoteV1(
+            action_id="act_hb1",
+            action_type="notify_user",
+            status="dispatched",
+            summary="Sent partial progress",
+        )
+        w_info = worker.task_manager.get_task_info("sub_hb1")
+        handed = _handed_back(
+            w_info.task,
+            w_info.header,
+            w_info.meta,
+            disposition=HANDBACK_INTERRUPTED,
+            prior_state=ProgressState.IN_PROGRESS.value,
+            dispatched_actions=(action_note,),
+        )
+        state = LeaseLossWindDown(
+            evidence=WorkerLeaseLossEvidenceV1(
+                launch_id="launch_hb1",
+                cause=WIND_DOWN_LEASE_LOST,
+                reason="stale_launch_lease",
+                lease_lost_at_utc=clock.now,
+                recent_scheduler_errors=("sqlite busy",),
+            ),
+            deadline=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        env["js"].published.clear()
+        assert await _publish_handback(worker, state, handed) is True
+        worker.team_comms.send_message.assert_not_awaited()
+
+        published_hb = [(s, json.loads(d.decode("utf-8")), d) for s, d, _h in env["js"].published]
+        assert len(published_hb) == 2
+        assert published_hb[0][0].endswith(".work.team")
+        assert published_hb[0][1]["kind"] == "task.handback"
+        assert published_hb[0][1]["body"]["custody_token"] == 1
+        assert published_hb[0][1]["body"]["disposition"] == "interrupted"
+        assert published_hb[0][1]["body"]["scheduler_errors"] == ["sqlite busy"]
+        assert published_hb[0][1]["body"]["actions"][0]["action_id"] == "act_hb1"
+        assert ".work.control.lead_1." in published_hb[1][0] or published_hb[1][0].endswith(".work.control.lead_1")
+
+        # 3. If primary reaches lead BEFORE copy-first work.team commits -> DeferDelivery!
+        lead_receiver = Receiver(INSTALLATION, TEAM, "agent", "lead_1", env["lead_id"].runtime, agent_role="lead")
+        lead_hb_delivery = _delivery_from_raw(
+            env,
+            published_hb[1][0],
+            published_hb[1][2],
+            receiver=lead_receiver,
+            scope=f"agent:{TEAM}:lead_1",
+            now=clock.now,
+        )
+        with pytest.raises(DeferDelivery):
+            await lead_bridge.handle_control_delivery(lead_hb_delivery)
+
+        # 4. Deliver copy-first work.team frame to team_services -> STATE_HANDED_BACK!
+        ts_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, env["ts_id"].runtime)
+        ts_hb_delivery = _delivery_from_raw(
+            env,
+            published_hb[0][0],
+            published_hb[0][2],
+            receiver=ts_receiver,
+            scope=f"team_services:{TEAM}",
+            now=clock.now,
+        )
+        await env["work_inbox"].handle_delivery(ts_hb_delivery)
+        row_hb = env["custody_repo"].get(TEAM, "sub_hb1")
+        assert row_hb is not None and row_hb.state == STATE_HANDED_BACK
+        assert row_hb.prior_holder_agent_id == "worker_1"
+        expected_hb_id = handback_identity(worker_agent_id="worker_1", launch_id="launch_hb1", task_id="sub_hb1")
+        assert row_hb.last_handback_id == expected_hb_id
+
+        # 5. team_services enforces prior-holder redispatch rule: wrong prior_holder is refused!
+        with pytest.raises(DeliveryRefused) as bad_req_exc:
+            await env["work_inbox"].handle_delivery(
+                env["verify_to_team_work"](
+                    env["lead_id"],
+                    kind="task.request",
+                    body={
+                        "task_id": "sub_hb1",
+                        "target": {"kind": "pool", "id": "Researcher"},
+                        "work": {
+                            "origin": "delegation",
+                            "root_task_id": "root_hb1",
+                            "parent_task_id": "root_hb1",
+                            "reply_to": {"target": "agent", "id": "lead_1"},
+                            "topology": "hub_and_spoke",
+                        },
+                        "instructions": "Bad redispatch",
+                        "reassignment": {
+                            "handback_id": expected_hb_id,
+                            "prior_holder": "worker_2",  # wrong prior holder!
+                            "prior_disposition": "interrupted",
+                            "interruption_count": 1,
+                            "actions": [],
+                        },
+                    },
+                    agent="lead_1",
+                    session="s-lead",
+                    authority=auth,
+                )
+            )
+        assert bad_req_exc.value.reason == "not_holder"
+
+        # 6. Now TeamLead handles the primary task.handback -> records WorkerHandbackRecord and
+        #    redispatches task.request with body.reassignment to UA1_POOL_WORK!
+        env["js"].published.clear()
+        status = await lead_bridge.handle_control_delivery(lead_hb_delivery)
+        assert status is ReplayStatus.NEW
+
+        hb_repo = WorkerHandbackRepository(storage_settings)
+        assert hb_repo.status(expected_hb_id, TEAM) == HANDBACK_STATUS_REDISPATCHED
+        stored = hb_repo.list_for_task(TEAM, "sub_hb1")
+        assert len(stored) == 1
+        assert isinstance(stored[0], WorkerHandbackRecord)
+        assert stored[0].worker_agent_id == "worker_1"
+        assert stored[0].evidence.cause == WIND_DOWN_LEASE_LOST
+
+        redispatched = [(s, json.loads(d.decode("utf-8")), d) for s, d, _h in env["js"].published]
+        assert len(redispatched) == 2
+        assert redispatched[0][0].endswith(".work.team")
+        assert redispatched[0][1]["kind"] == "task.request"
+        reassignment = redispatched[0][1]["body"]["reassignment"]
+        assert reassignment["handback_id"] == expected_hb_id
+        assert reassignment["prior_holder"] == "worker_1"
+        assert reassignment["prior_disposition"] == "interrupted"
+        assert reassignment["interruption_count"] == 1
+        assert reassignment["actions"][0]["action_id"] == "act_hb1"
+
+        # 7. Deliver redispatched task.request copy to team_services -> STATE_QUEUED;
+        #    decode pool primary on worker_2 -> carries TaskRedispatchNoticeV1!
+        ts_req_delivery = _delivery_from_raw(
+            env,
+            redispatched[0][0],
+            redispatched[0][2],
+            receiver=ts_receiver,
+            scope=f"team_services:{TEAM}",
+            now=clock.now,
+        )
+        await env["work_inbox"].handle_delivery(ts_req_delivery)
+        row_requeued = env["custody_repo"].get(TEAM, "sub_hb1")
+        assert row_requeued is not None and row_requeued.state == STATE_QUEUED
+
+        pool_receiver = Receiver(INSTALLATION, TEAM, "pool", "Researcher", env["w2_id"].runtime, agent_role="worker")
+        verified_pool = verify_frame(
+            redispatched[1][2],
+            arrived_on=redispatched[1][0],
+            receiver=pool_receiver,
+            trust=env["store"],
+            now=clock.now,
+            replay=lambda _k: None,
+            stored_at=clock.now,
+        )
+        decoded_pool = decode_task_request_envelope(verified_pool, receiver_agent_id="worker_2", from_pool=True)
+        assert decoded_pool.reassignment_notice is not None
+        assert decoded_pool.reassignment_notice.handback_id == expected_hb_id
+        assert decoded_pool.reassignment_notice.prior_worker_agent_id == "worker_1"
+        assert decoded_pool.reassignment_notice.interruption_count == 1
+
+    asyncio.run(_run())
+
+
+def test_contract_drain_other_contract_handback_never_escalates_and_scheduled_skip_window(
+    tmp_path: Path,
+) -> None:
+    """A3: WIND_DOWN_OTHER_CONTRACT round-trips via task.handback without incrementing lost-lease streak;
+    scheduled runs defer before C02 seed commits and honor skip-window/superseded rules."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+    storage_settings = env["custody_repo"].settings
+    store = ScheduleStore(storage_settings=storage_settings)
+    with store.worker_records._connect() as conn:
+        ensure_occurrence_schema(conn)
+        conn.commit()
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        lead_identity = env["lead_id"].with_session("lead_1", "s-lead")
+        w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
+
+        lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage_settings)
+        lead._schedule_store = store
+        lead.named_agent_type_queue_map = {"Researcher": f"{TEAM}_Researcher"}
+        lead_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=lead_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["lead_id"].runtime),
+            js=env["js"],
+        )
+        lead_bridge = build_agent_protocol1_work_bridge(
+            lead,
+            lead_host,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: None,
+            emit_claim_on_admit=False,
+            clock=lambda: clock.now,
+        )
+        lead._protocol1_work_bridge = lead_bridge
+
+        worker = _make_agent(agent_id="worker_1", is_lead=False, storage_settings=storage_settings)
+        worker.named_agent_type = "Researcher"
+        worker.known_agents = SimpleNamespace(
+            agent_map={"lead_1": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
+        )
+        worker_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=w1_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["w1_id"].runtime),
+            js=env["js"],
+        )
+        worker_bridge = build_agent_protocol1_work_bridge(
+            worker,
+            worker_host,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: None,
+            clock=lambda: clock.now,
+        )
+        worker._protocol1_work_bridge = worker_bridge
+
+        # Seed a scheduled occurrence for task_sched_1, plus a newer occurrence so ran_again_since() is True!
+        with store.worker_records._connect() as conn:
+            for occ in (
+                ScheduleOccurrenceV1(
+                    occurrence_id="occ_1",
+                    schedule_id="sched_daily",
+                    team_id=TEAM,
+                    named_agent_type="Researcher",
+                    agent_id="worker_1",
+                    task_id="task_sched_1",
+                    owner_canonical_user_id="person_alice",
+                    execution_digest="a" * 64,
+                    claim_token="clm_occ_1",
+                    state="admitted",
+                    due_at=(NOW - timedelta(hours=1)).isoformat(),
+                    admitted_at_utc=NOW - timedelta(hours=1),
+                ),
+                ScheduleOccurrenceV1(
+                    occurrence_id="occ_2",
+                    schedule_id="sched_daily",
+                    team_id=TEAM,
+                    named_agent_type="Researcher",
+                    agent_id="worker_2",
+                    task_id="task_sched_2",
+                    owner_canonical_user_id="person_alice",
+                    execution_digest="a" * 64,
+                    claim_token="clm_occ_2",
+                    state="admitted",
+                    due_at=NOW.isoformat(),
+                    admitted_at_utc=NOW,
+                ),
+            ):
+                state_col, due_col, admitted_col, finished_col = occurrence_index_columns(occ)
+                conn.execute(
+                    "INSERT INTO schedule_occurrences("
+                    "occurrence_id,schedule_id,task_id,team_id,owner_id,agent_id,"
+                    "state,due_at,admitted_at,finished_at,payload_json"
+                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        occ.occurrence_id,
+                        occ.schedule_id,
+                        occ.task_id,
+                        occ.team_id,
+                        occ.owner_canonical_user_id,
+                        occ.agent_id,
+                        state_col,
+                        due_col,
+                        admitted_col,
+                        finished_col,
+                        occ.model_dump_json(),
+                    ),
+                )
+            conn.commit()
+
+        # Worker sends contract-drain handback for scheduled run (no prior team_services row -> C02 seed!).
+        sched_task = Task(
+            task_id="task_sched_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Run daily digest",
+        )
+        sched_hdr = MessageHeader(from_agent_id="lead_1", response_routing_key="lead_1")
+        sched_meta = MessageMeta(
+            gateway_context=GatewayContext(scheduled_job_id="sched_daily"),
+            to_named_agent_type="Researcher",
+        )
+        worker.task_manager.add_task(
+            "task_sched_1",
+            custody_token=1,
+            awaiting_custody=False,
+            from_agent_id="lead_1",
+            response_routing_key="lead_1",
+        )
+        handed = _handed_back(
+            sched_task,
+            sched_hdr,
+            sched_meta,
+            disposition=HANDBACK_INTERRUPTED,
+            prior_state=ProgressState.IN_PROGRESS.value,
+        )
+        drain_state = LeaseLossWindDown(
+            evidence=WorkerLeaseLossEvidenceV1(
+                launch_id="launch_drain_1",
+                cause=WIND_DOWN_OTHER_CONTRACT,
+                reason="Process runs another message contract.",
+                lease_lost_at_utc=clock.now,
+            ),
+            deadline=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        env["js"].published.clear()
+        assert await _publish_handback(worker, drain_state, handed) is True
+        frames = [(s, json.loads(d.decode("utf-8")), d) for s, d, _h in env["js"].published]
+        assert len(frames) == 2
+        assert frames[0][0].endswith(".work.team")
+        assert ".work.control.lead_1." in frames[1][0] or frames[1][0].endswith(".work.control.lead_1")
+
+        # Before team_services commits C02 seed, TeamLead defers (never dead-letters task_unknown!).
+        lead_receiver = Receiver(INSTALLATION, TEAM, "agent", "lead_1", env["lead_id"].runtime, agent_role="lead")
+        lead_deliv = _delivery_from_raw(
+            env, frames[1][0], frames[1][2], receiver=lead_receiver, scope=f"agent:{TEAM}:lead_1", now=clock.now
+        )
+        decoded_hb = decode_task_handback(lead_deliv.verified)
+        assert decoded_hb.sender_agent_type == "Researcher"
+        with pytest.raises(DeferDelivery):
+            await lead_bridge.handle_control_delivery(lead_deliv)
+
+        # Wire schedule_store into team_services so C02 seeds STATE_HANDED_BACK on work.team!
+        env["custody_svc"]._schedule_store = store
+        ts_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, env["ts_id"].runtime)
+        ts_deliv = _delivery_from_raw(
+            env, frames[0][0], frames[0][2], receiver=ts_receiver, scope=f"team_services:{TEAM}", now=clock.now
+        )
+        await env["work_inbox"].handle_delivery(ts_deliv)
+        seeded = env["custody_repo"].get(TEAM, "task_sched_1")
+        assert seeded is not None and seeded.state == STATE_HANDED_BACK
+
+        # Now TeamLead processes it -> records WIND_DOWN_OTHER_CONTRACT cause and settles as SUPERSEDED
+        # (because occ_2 already ran!) without escalating or redispatching.
+        env["js"].published.clear()
+        assert await lead_bridge.handle_control_delivery(lead_deliv) is ReplayStatus.NEW
+        hb_repo = WorkerHandbackRepository(storage_settings)
+        hb_id = handback_identity(worker_agent_id="worker_1", launch_id="launch_drain_1", task_id="task_sched_1")
+        assert hb_repo.status(hb_id, TEAM) == HANDBACK_STATUS_SUPERSEDED
+        stored = hb_repo.list_for_task(TEAM, "task_sched_1")
+        assert len(stored) == 1
+        assert stored[0].evidence.cause == WIND_DOWN_OTHER_CONTRACT
+        assert not env["js"].published
+
+    asyncio.run(_run())
+
+
+def test_decision_105_settled_handback_over_32_char_agent_id_loads_and_migrates_idempotently(
+    tmp_path: Path,
+) -> None:
+    """Decision 105: settled 0.9 handback rows with worker_agent_id > 32 chars load and migrate cleanly."""
+
+    db_path = tmp_path / "handbacks_d105.db"
+    from storage.config import resolve_storage_settings
+
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    repo = WorkerHandbackRepository(settings)
+
+    long_agent_id = "agent_legacy_worker_with_pre_protocol1_identifier_exceeding_32_chars_001"
+    assert len(long_agent_id) > 32
+    legacy_payload = {
+        "schema_version": 1,
+        "message_class": "WorkerTaskHandbackV1",
+        "handback_id": "hb_legacy_d105",
+        "team_id": TEAM,
+        "worker_agent_id": long_agent_id,
+        "worker_named_agent_type": "Researcher",
+        "evidence": {
+            "launch_id": "launch_legacy_1",
+            "lease_lost_at_utc": NOW.isoformat(),
+            "reason": "stale_launch_lease",
+            "recent_scheduler_errors": [],
+            "cause": WIND_DOWN_LEASE_LOST,
+        },
+        "handed_back": {
+            "task_id": "task_legacy_d105",
+            "disposition": HANDBACK_NOT_STARTED,
+            "prior_state": "accepted",
+            "task": {
+                "message_class": "Task",
+                "task_id": "task_legacy_d105",
+                "task_type": "request",
+                "problem_statement": "Legacy task",
+            },
+            "header": {"from_agent_id": "lead_1"},
+            "meta": {},
+            "schedule_id": None,
+            "dispatched_actions": [],
+        },
+    }
+    now_iso = NOW.isoformat()
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO worker_task_handbacks(handback_id,team_id,task_id,worker_agent_id,"
+            "disposition,status,received_at,updated_at,payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                "hb_legacy_d105",
+                TEAM,
+                "task_legacy_d105",
+                long_agent_id,
+                HANDBACK_NOT_STARTED,
+                HANDBACK_STATUS_REDISPATCHED,
+                now_iso,
+                now_iso,
+                json.dumps(legacy_payload),
+            ),
+        )
+        conn.commit()
+
+    # 1. Repository reads pre-migration settled row (>32-char agent id + legacy message_class) cleanly.
+    loaded_before = repo.list_for_task(TEAM, "task_legacy_d105")
+    assert len(loaded_before) == 1
+    assert isinstance(loaded_before[0], WorkerHandbackRecord)
+    assert loaded_before[0].worker_agent_id == long_agent_id
+
+    # 2. gateway_work upgrade converts legacy WorkerTaskHandbackV1 JSON -> WorkerHandbackRecord JSON idempotently.
+    ctx_first = _UpgradeContext(
+        team_id=TEAM,
+        now=NOW,
+        delivery_refs=DeliveryRefs(team=TEAM, key=b"k" * 32),
+    )
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        _convert_worker_task_handbacks(conn, SQLITE, ctx_first)
+        conn.commit()
+        migrated_raw = conn.execute(
+            "SELECT payload_json FROM worker_task_handbacks WHERE handback_id = 'hb_legacy_d105'"
+        ).fetchone()[0]
+    assert ctx_first.counts.worker_handbacks_converted == 1
+    migrated_doc = json.loads(migrated_raw)
+    assert "message_class" not in migrated_doc
+    assert migrated_doc["worker_agent_id"] == long_agent_id
+
+    # 3. Second upgrade pass is an idempotent no-op.
+    ctx_second = _UpgradeContext(
+        team_id=TEAM,
+        now=NOW,
+        delivery_refs=DeliveryRefs(team=TEAM, key=b"k" * 32),
+    )
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        _convert_worker_task_handbacks(conn, SQLITE, ctx_second)
+        conn.commit()
+    assert ctx_second.counts.worker_handbacks_converted == 0
+
+    # 4. Repository still loads the migrated >32-char settled record cleanly.
+    loaded_after = repo.list_for_task(TEAM, "task_legacy_d105")
+    assert len(loaded_after) == 1
+    assert loaded_after[0].worker_agent_id == long_agent_id
