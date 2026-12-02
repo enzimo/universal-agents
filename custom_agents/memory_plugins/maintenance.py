@@ -124,6 +124,7 @@ class FactSummaryReviewPlugin:
         *,
         memory_review_store: Any = None,
         pinned_memory_repository: Any = None,
+        conversation_store: Any = None,
         team_id: str | None = None,
         named_agent_type: str | None = None,
         agent_id: str | None = None,
@@ -134,6 +135,7 @@ class FactSummaryReviewPlugin:
     ):
         self.memory_review_store = memory_review_store
         self.pinned_memory_repository = pinned_memory_repository
+        self.conversation_store = conversation_store
         self.team_id = team_id
         self.named_agent_type = named_agent_type
         self.agent_id = agent_id
@@ -163,6 +165,7 @@ class FactSummaryReviewPlugin:
             job = enqueue_fact_summary_review_job(
                 memory_review_store=self.memory_review_store,
                 pinned_memory_repository=self.pinned_memory_repository,
+                conversation_store=self.conversation_store,
                 team_id=self.team_id or "",
                 named_agent_type=self.named_agent_type,
                 agent_id=self.agent_id,

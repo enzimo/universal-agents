@@ -53,6 +53,7 @@ from custom_messages.system_schedules import (
     USERMEM_AUDIT_SCHEDULE_NAME_PREFIX,
 )
 from id_generation import new_id
+from storage.conversation_repository import MEMORY_REVIEW_PROMPT_PREFIX
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK, fact_text_sha256
 
 CONVERSATION_WINDOW_REVIEW_KIND = "conversation_window"
@@ -89,8 +90,34 @@ def fact_summary_instructions() -> str:
         "If a fact cannot be summarized safely without dropping essential details (or is no longer long), "
         "leave it unsummarized and resolve the job as completed (or skipped if none were summarized) so that "
         "fact version is marked declined and not queued again. "
+        "If summarize could not be attempted or kept being refused for a reason other than changed_since_read "
+        "(such as access denial or a tool or store error), resolve the job as failed so the facts are retried "
+        "within the retry cap instead of being marked declined. "
         "Do not call notify_user for routine fact summaries; resolve the job with resolve_memory_review_job when done."
     )
+
+
+def memory_review_dispatch_conversation(
+    review_job: Any,
+    payload: dict[str, Any],
+) -> tuple[str | None, str | None, bool]:
+    """Return ``(conversation_id, followup_to_task_id, can_dispatch)`` for a post-turn review send.
+
+    Fact-summary jobs use a synthetic ``conversation_id`` as the queue's dedupe key;
+    their post-turn message must instead attach to the turn's real conversation and
+    task id (carried on ``ReviewJobRef``) so MemReviewAgent admits it into the
+    existing thread without creating an empty thread. Without a verified source
+    conversation turn, dispatch is deferred to scheduled pickup.
+    """
+    dispatch_conv = str(getattr(review_job, "dispatch_conversation_id", "") or "").strip() or None
+    dispatch_followup = str(getattr(review_job, "dispatch_followup_to_task_id", "") or "").strip() or None
+    if payload.get("review_kind") == FACT_SUMMARY_REVIEW_KIND:
+        if not dispatch_conv or not dispatch_followup:
+            return None, None, False
+        return dispatch_conv, dispatch_followup, True
+    conv_id = dispatch_conv or (str(payload.get("conversation_id") or "").strip() or None)
+    followup_id = dispatch_followup or (str(payload.get("task_id") or "").strip() or None)
+    return conv_id, followup_id, True
 
 
 def memory_review_task_problem_statement(
@@ -102,13 +129,13 @@ def memory_review_task_problem_statement(
     serialized = json.dumps(payload, indent=2, sort_keys=True)
     if payload.get("review_kind") == FACT_SUMMARY_REVIEW_KIND:
         return (
-            "Process the queued fact-summary memory review job below. "
-            f"{fact_summary_instructions()}\n\n"
+            f"{MEMORY_REVIEW_PROMPT_PREFIX} "
+            "This is a fact_summary job; follow its instructions field and resolve it when done.\n\n"
             f"Memory review job:\n{serialized}"
         )
     notification_instruction = memory_review_notification_instruction(memory_config)
     return (
-        "Review the queued memory job below. For conversation_window jobs, inspect the sliding "
+        f"{MEMORY_REVIEW_PROMPT_PREFIX} For conversation_window jobs, inspect the sliding "
         "window, use overlap turns only as context, create or replace coremem/usermem only for "
         "durable facts, and add per-turn topic tags with topic_tags(action='tag_turn') when useful. For coremem_audit "
         "or usermem_audit jobs, inspect all supplied facts for validity, conflicts, and overlap; "
@@ -869,6 +896,58 @@ def _record_enqueued_fact_summary_attempts(
         )
 
 
+def _optional_stripped_str(value: Any) -> str | None:
+    text = str(value or "").strip()
+    return text or None
+
+
+def _resolve_fact_summary_dispatch_target(
+    *,
+    conversation_store: Any,
+    conversation_id: str | None,
+    task_id: str | None,
+    canonical_user_id: str,
+) -> tuple[str | None, str | None]:
+    """Return the verified real (conversation_id, task_id) for post-turn dispatch, or (None, None)."""
+    if not conversation_id or not task_id:
+        return None, None
+    if conversation_store is None:
+        return conversation_id, task_id
+    thread = conversation_store.get_thread(conversation_id)
+    if not private_access(
+        person_id=canonical_user_id,
+        owner_id=thread.get("owner_canonical_user_id") if thread else None,
+        resource_type=RESOURCE_CONVERSATION,
+        resource_id=conversation_id,
+        action=PRIVATE_READ,
+    ).allowed:
+        return None, None
+    turn = conversation_store.get_turn_by_task_id(task_id)
+    if not turn or turn.get("conversation_id") != conversation_id:
+        return None, None
+    return conversation_id, task_id
+
+
+def _fact_summary_enqueue_ready(
+    *,
+    is_team_lead: bool,
+    named_agent_type: str | None,
+    memory_config: dict[str, Any] | None,
+    memory_review_store: Any,
+    pinned_memory_repository: Any,
+    team_id: str,
+    canonical_user_id: str | None,
+    task: Task | None,
+    msg_meta: Optional[MessageMeta],
+    task_status: str,
+) -> bool:
+    if not is_team_lead or named_agent_type == MEM_REVIEW_AGENT_TYPE or not review_enabled(memory_config):
+        return False
+    if memory_review_store is None or pinned_memory_repository is None or not team_id or not canonical_user_id:
+        return False
+    return _is_fact_summary_eligible_turn(task, msg_meta, task_status=task_status)
+
+
 def enqueue_fact_summary_review_job(
     *,
     memory_review_store: Any,
@@ -883,6 +962,7 @@ def enqueue_fact_summary_review_job(
     task_status: str,
     memory_config: dict[str, Any] | None,
     bank: str,
+    conversation_store: Any = None,
     now_utc: str | None = None,
     logger: logging.Logger | None = None,
 ) -> ReviewJobRef | None:
@@ -890,17 +970,28 @@ def enqueue_fact_summary_review_job(
 
     Trusted code runs this after a team lead's top-level completed request for a
     verified person. At most one pending job is allowed per (team, bank, person),
-    enforced atomically via synthetic conversation_id ``fact_summary:{team}:{bank}:{person}``.
+    enforced atomically via synthetic conversation_id ``fact_summary:{team}:{bank}:{person}``
+    as the queue's dedupe key. The post-turn dispatch message attaches to the
+    turn's real conversation and task id on ``ReviewJobRef`` (when present in
+    ``conversation_store``) so MemReviewAgent admits it without creating an empty
+    thread; without a stored source turn, dispatch is deferred to scheduled pickup.
     Failed, expired, archived, deleted, or stale-queued jobs allow up to
     ``MAX_FACT_SUMMARY_ATTEMPTS`` (3) attempts per exact fact text version; a
     reviewer's decline is final for that version.
     """
     active_logger = logger or logging.getLogger(__name__)
-    if not is_team_lead or named_agent_type == MEM_REVIEW_AGENT_TYPE or not review_enabled(memory_config):
-        return None
-    if memory_review_store is None or pinned_memory_repository is None or not team_id or not canonical_user_id:
-        return None
-    if not _is_fact_summary_eligible_turn(task, msg_meta, task_status=task_status):
+    if not _fact_summary_enqueue_ready(
+        is_team_lead=is_team_lead,
+        named_agent_type=named_agent_type,
+        memory_config=memory_config,
+        memory_review_store=memory_review_store,
+        pinned_memory_repository=pinned_memory_repository,
+        team_id=team_id,
+        canonical_user_id=canonical_user_id,
+        task=task,
+        msg_meta=msg_meta,
+        task_status=task_status,
+    ):
         return None
     normalized_bank = str(bank or "").strip().lower()
     if normalized_bank not in {COREMEM_BANK, USERMEM_BANK}:
@@ -913,7 +1004,7 @@ def enqueue_fact_summary_review_job(
         pinned_memory_repository=pinned_memory_repository,
         bank=normalized_bank,
         team_id=team_id,
-        canonical_user_id=canonical_user_id,
+        canonical_user_id=str(canonical_user_id),
         now_utc=now_dt.isoformat(),
     )
     if not rows:
@@ -930,18 +1021,20 @@ def enqueue_fact_summary_review_job(
             pinned_memory_repository=pinned_memory_repository,
             bank=normalized_bank,
             team_id=team_id,
-            canonical_user_id=canonical_user_id,
+            canonical_user_id=str(canonical_user_id),
             capped_by_job=capped_by_job,
             active_logger=active_logger,
         )
     if not selected:
         return None
 
-    task_id = str(getattr(task, "task_id", "") or "") or new_id("fact_summary")
+    source_task_id = _optional_stripped_str(getattr(task, "task_id", None))
+    source_conversation_id = _optional_stripped_str(getattr(msg_meta, "conversation_id", None))
+    task_id = source_task_id or new_id("fact_summary")
     conversation_id = fact_summary_conversation_id(
         team_id=team_id,
         bank=normalized_bank,
-        canonical_user_id=canonical_user_id,
+        canonical_user_id=str(canonical_user_id),
     )
     payload = {
         "review_kind": FACT_SUMMARY_REVIEW_KIND,
@@ -981,6 +1074,12 @@ def enqueue_fact_summary_review_job(
         review_job_id=job.review_job_id,
         active_logger=active_logger,
     )
+    dispatch_conversation_id, dispatch_followup_to_task_id = _resolve_fact_summary_dispatch_target(
+        conversation_store=conversation_store,
+        conversation_id=source_conversation_id,
+        task_id=source_task_id,
+        canonical_user_id=canonical_user_id,
+    )
     active_logger.info(
         "Enqueued %s fact-summary review job %s for %d fact(s).",
         normalized_bank,
@@ -991,4 +1090,6 @@ def enqueue_fact_summary_review_job(
         job_id=job.review_job_id,
         plugin_id=FACT_SUMMARY_REVIEW_PLUGIN_ID,
         payload=payload | {"review_job_id": job.review_job_id},
+        dispatch_conversation_id=dispatch_conversation_id,
+        dispatch_followup_to_task_id=dispatch_followup_to_task_id,
     )

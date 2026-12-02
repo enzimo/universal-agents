@@ -107,6 +107,7 @@ from custom_agents.memory_graph_embedding_profile_runtime import (
 )
 from custom_agents.memory_review_runtime import (
     DISPATCHED_MEMORY_REVIEW_PLUGIN_IDS,
+    memory_review_dispatch_conversation,
     memory_review_task_problem_statement,
 )
 from custom_agents.memory_plugins.manager import MemoryPluginManager
@@ -3906,6 +3907,21 @@ class UniversalAgent(BaseModel):
     async def _publish_memory_review_task(
         self, review_job: Any, payload: dict[str, Any], routing_key: str
     ) -> None:
+        dispatch_conversation_id, dispatch_followup_to_task_id, can_dispatch = (
+            memory_review_dispatch_conversation(review_job, payload)
+        )
+        if not can_dispatch:
+            self._logger.info(
+                "[%s] Deferring post-turn memory review dispatch for %s to scheduled pickup "
+                "because the turn has no stored source conversation thread. "
+                "event=memory_review_dispatch_deferred reason=no_source_conversation_turn "
+                "plugin_id=%s review_kind=%s",
+                self.id,
+                getattr(review_job, "job_id", None),
+                getattr(review_job, "plugin_id", None),
+                payload.get("review_kind"),
+            )
+            return
         if not await self._verify_delegation_target(MEM_REVIEW_AGENT_TYPE):
             self._logger.warning(
                 "[%s] Skipping memory review task dispatch for %s because no %s worker "
@@ -3944,8 +3960,8 @@ class UniversalAgent(BaseModel):
                 from_agent_name=self.name,
                 to_named_agent_type=MEM_REVIEW_AGENT_TYPE,
                 msg_correlation_id=new_id("memory_review"),
-                conversation_id=payload.get("conversation_id"),
-                followup_to_task_id=payload.get("task_id"),
+                conversation_id=dispatch_conversation_id,
+                followup_to_task_id=dispatch_followup_to_task_id,
                 requester_type=RequesterType.AGENT_REQUESTER,
                 is_response_requested=False,
                 gateway_context=gateway_context,

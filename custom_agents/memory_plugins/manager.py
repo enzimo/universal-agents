@@ -79,6 +79,7 @@ class MemoryPluginManager:
             FactSummaryReviewPlugin(
                 memory_review_store=self.memory_review_store,
                 pinned_memory_repository=self.pinned_memory_repository,
+                conversation_store=self.conversation_store,
                 team_id=self.team_id,
                 named_agent_type=self.named_agent_type,
                 agent_id=self.agent_id,

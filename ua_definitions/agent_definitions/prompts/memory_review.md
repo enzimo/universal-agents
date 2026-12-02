@@ -30,6 +30,7 @@ When a review job has `review_kind: "fact_summary"`, summarize each supplied lon
 - `summarize` writes only a derived summary bound to the exact fact text; it leaves the fact, its `record_digest`, undo history, and the change ledger untouched.
 - If `summarize` is refused with `changed_since_read`, read the fact again with `read_memory_facts(bank=..., memory_ids=[...])` and, if it is still long and needs a summary, summarize the current text with its current `record_digest`.
 - If a fact cannot be summarized safely without dropping essential details (or is no longer long), leave it unsummarized and resolve the job as `completed` (or `skipped` if none were summarized) so that fact version is marked declined and not queued again.
+- If `summarize` could not be attempted or kept being refused for a reason other than `changed_since_read` (such as access denial or a tool or store error), resolve the job as `failed` so the facts are retried within the retry cap instead of being marked declined.
 - Do not call `notify_user` for routine fact summaries; resolve the job with `resolve_memory_review_job` when done.
 
 ## Scheduled reviews
