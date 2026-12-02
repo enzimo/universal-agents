@@ -171,6 +171,14 @@ forms, and the same rules apply as in Settings. A list shows at most 100
 memories at once; ask for later ones with a range such as `range=101-200`. You
 can also just ask the assistant "What do you remember about me?" or "Forget that".
 
+To keep every agent turn concise, agents see each memory in their prompt as one
+compact line with its number, text, and date. When a memory is longer than the
+configured threshold, the Memory Review Agent writes a short summary in the
+background and prompts show that summary marked `[summary]`; any agent can look
+up the full text, tags, and details whenever it needs them. **Settings →
+Memories** and `/usermem` / `/coremem` commands always show the full memory
+text.
+
 The assistant changes or deletes a memory only as it last read it. If the
 memory changed in the meantime, for example from another chat or in Settings,
 the assistant's change is refused and nothing changes; the assistant reads
@@ -1518,7 +1526,7 @@ Specialists you may see:
 | Home & Errands Agent | Groceries, meals, repairs, warranties, contractors, and household projects | "Make a weekend repair checklist and a shopping list." |
 | Learning & Coaching Agent | Study plans, lessons, practice drills, and plain-language explanations | "Build a two-week practice plan for SQL joins." |
 | Internal Improvement Agent | Runtime housekeeping, reusable skills, templates, small automations, and system health | "Create a repeatable checklist for this monthly maintenance task." |
-| Memory Review Agent | Durable pinned memory, topic tags, and remembered preferences | "Remember that I prefer concise status updates for long tasks." |
+| Memory Review Agent | Durable pinned memory, topic tags, remembered preferences, and compact background summaries for long memories | "Remember that I prefer concise status updates for long tasks." |
 
 The Web Research Agent and Research & Comparison Agent are separate roles. Use
 Web Research when you mainly need current sourced information. Use Research &

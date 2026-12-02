@@ -851,7 +851,13 @@ with these exceptions:
   Crawl4AI connection requires explicit configuration and review.
 
 Memory hydration supports `coremem`, `usermem`, and `domain_topic_recall`, in that
-default order. Configuration now rejects unsupported plugin ids in either
+default order. `coremem` and `usermem` hydrate one compact line per fact (number,
+text or `[summary]`, and human-readable date) without tags, metadata, or raw UTC
+timestamps; agents read full text, tags, and metadata on demand with
+`read_memory_facts`. Background summarization for long facts is controlled by
+`agent.memory.review.fact_summary_min_chars` (default `400`, minimum `50`) and
+`agent.memory.review.fact_summary_max_chars` (default `240`, minimum `20`, must
+be less than `fact_summary_min_chars`). Configuration now rejects unsupported plugin ids in either
 `agent.memory.plugins.order` or the plugin settings, even when an entry or the
 plugin manager is disabled. Remove `user_profile_summary`, `team_profile_summary`,
 `long_term_profile_full`, and `memory_graph_retrieval` from existing configurations.
@@ -1053,9 +1059,9 @@ only pinned memories, and also read instances older than the team transfer.
 
 `assistant_cli.py memory export` and `memory import` copy pinned memories from
 an old instance to a new one: the team's memory (`coremem`, the facts every
-agent sees) and each person's memory (`usermem`). The learned memory graph is
-not included; the new instance builds its own. Both work on SQLite or
-PostgreSQL.
+agent sees) and each person's memory (`usermem`). The learned memory graph and
+derived summaries of long facts are not included; the new instance builds its
+own. Both work on SQLite or PostgreSQL.
 
 You run both commands with the new version. The export only reads the old
 instance, and the old instance may run an earlier version:
