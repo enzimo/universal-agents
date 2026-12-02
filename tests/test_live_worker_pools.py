@@ -596,22 +596,160 @@ async def test_live_controller_drains_workers_above_a_lowered_size(controller_wo
         await world.adapter.close()
 
 
-async def test_live_a_queued_task_is_withdrawn_from_the_stream(controller_world) -> None:
-    world = controller_world
-    await world.adapter.connect(reconcile_topology=True)
-    try:
-        await world.adapter.ensure_worker_queue(WORKER_TYPE)
-        await _publish_tasks(world.adapter, world.mapper, 2)
-        state = await world.adapter.worker_queue_state(WORKER_TYPE)
-        assert state.waiting == 2
-        stream = world.mapper.work_stream_name()
-        first = await world.adapter._js.get_msg(stream, seq=1, subject=world.mapper.named_type_work_subject(WORKER_TYPE), next=True)
-        assert await world.adapter.delete_work_message(first.seq)
-        assert (await world.adapter.worker_queue_state(WORKER_TYPE)).waiting == 1
-        assert not await world.adapter.delete_work_message(first.seq)
-        assert await world.adapter.oldest_worker_queue_message_at(WORKER_TYPE) <= datetime.now(timezone.utc)
-    finally:
-        await world.adapter.close()
+async def test_live_a_queued_task_is_withdrawn_from_the_stream(tmp_path: Path) -> None:
+    """Step 7b A1/C19: team_services withdraws an unclaimed pool task on task.stop and answers late claims with custody.moved(withdrawn)."""
+
+    import json
+
+    import nats
+
+    from custom_agents.protocol1_control_work import deterministic_stop_id
+    from custom_agents.protocol1_work import create_agent_protocol1_work_bridge
+    from custom_messages.wire.queues import agent_consumers
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+    from custom_transport.protocol1.durable_outbox import jetstream_for_host
+    from live_nats_client import nats_connect_options
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+    from storage.team_custody_repository import STATE_WITHDRAWN, TeamCustodyRepository
+    from tests.test_live_agent_controls import DEFINITION, stand_in
+
+    team_id = new_id("tm_wd")
+    storage_settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "withdraw.db")}}
+    )
+    custody_repo = TeamCustodyRepository(storage_settings)
+
+    async with protocol1_team(
+        tmp_path,
+        team_id,
+        ("TeamArchitect", WORKER_TYPE),
+        enable_work=True,
+        storage_settings=storage_settings,
+    ) as host:
+        nc = await nats.connect(
+            **nats_connect_options(nats_transport_config_from_env()),
+            inbox_prefix=f"_INBOX.{host.profile.runtime}".encode(),
+            allow_reconnect=False,
+        )
+        try:
+            host.ensure_started(nc)
+            await host.wait_for_usable_partition(timeout=15)
+            lead_id = host.draw_agent_id(prefix="lead")
+            worker_id = host.draw_agent_id(prefix="worker")
+            lead = stand_in(lead_id, "TeamLead", "TeamArchitect", is_lead=True)
+            worker = stand_in(worker_id, "Worker-1", WORKER_TYPE, is_lead=False)
+            host.attach(lead, agent_type="TeamArchitect", definition=DEFINITION, nc=nc, state=("idle", True))
+            host.attach(worker, agent_type=WORKER_TYPE, definition=DEFINITION, nc=nc, state=("idle", True))
+            await _wait_for(
+                lambda: (lead_att := host.agents.get(lead_id)) is not None and lead_att.session is not None
+                and (worker_att := host.agents.get(worker_id)) is not None and worker_att.session is not None,
+                timeout=15.0,
+            )
+
+            lead_bridge = create_agent_protocol1_work_bridge(
+                team_id=team_id,
+                agent_id=lead_id,
+                outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
+                replay_ledger=Protocol1ReplayLedger(storage_settings, receiver_scope=f"agent:{team_id}:{lead_id}"),
+                js=lambda: jetstream_for_host(host.host.live),
+                owner_scope=f"host:{team_id}:{host.profile.runtime}",
+                identity_provider=lambda: host.host.live.identity,
+                on_task_request=lambda *_args, **_kw: asyncio.sleep(0, result=ReplayStatus.NEW),
+                team_custody_repo=custody_repo,
+                owns_outbox_drainer=False,
+            )
+            worker_bridge = create_agent_protocol1_work_bridge(
+                team_id=team_id,
+                agent_id=worker_id,
+                outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
+                replay_ledger=Protocol1ReplayLedger(storage_settings, receiver_scope=f"agent:{team_id}:{worker_id}"),
+                js=lambda: jetstream_for_host(host.host.live),
+                owner_scope=f"host:{team_id}:{host.profile.runtime}",
+                identity_provider=lambda: host.host.live.identity,
+                on_task_request=lambda *_args, **_kw: asyncio.sleep(0, result=ReplayStatus.NEW),
+                team_custody_repo=custody_repo,
+                owns_outbox_drainer=False,
+            )
+
+            async def _enqueue_pool_task(tid: str) -> None:
+                await lead_bridge._outbox.enqueue_and_publish(
+                    kind="task.request",
+                    team=team_id,
+                    body={
+                        "task_id": tid,
+                        "target": {"kind": "pool", "id": WORKER_TYPE},
+                        "work": {
+                            "origin": "delegation",
+                            "root_task_id": f"root_{tid}",
+                            "parent_task_id": f"root_{tid}",
+                            "reply_to": {"target": "agent", "id": lead_id},
+                            "topology": "hub_and_spoke",
+                        },
+                        "instructions": f"work for {tid}",
+                    },
+                    audience={
+                        "installation": host.host.identity.installation,
+                        "team": team_id,
+                        "target": "pool",
+                        "id": WORKER_TYPE,
+                    },
+                    agent=lead_id,
+                )
+
+            await _enqueue_pool_task("task_withdraw_1")
+            await _enqueue_pool_task("task_withdraw_2")
+            await _wait_for(
+                lambda: custody_repo.get(team_id, "task_withdraw_1") is not None
+                and custody_repo.get(team_id, "task_withdraw_2") is not None,
+                timeout=15.0,
+            )
+            js = nc.jetstream()
+            pool_stream = f"UA1_POOL_WORK_{team_id}"
+            assert (await js.stream_info(pool_stream)).state.messages == 2
+
+            # Send task.stop directly to work.team -> team_services deletes task_withdraw_1 from UA1_POOL_WORK.
+            await lead_bridge.send_task_stop(
+                task_id="task_withdraw_1",
+                stop_id=deterministic_stop_id("task_withdraw_1"),
+                reason="withdrawn before claim",
+                holder_agent_id=None,
+            )
+            await _wait_for(
+                lambda: (row := custody_repo.get(team_id, "task_withdraw_1")) is not None
+                and row.state == STATE_WITHDRAWN,
+                timeout=15.0,
+            )
+            deadline = asyncio.get_running_loop().time() + 10.0
+            while (await js.stream_info(pool_stream)).state.messages != 1:
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.1)
+
+            # A late claimant for the withdrawn task receives custody.moved(reason='withdrawn') on work.control.<worker>.
+            await worker_bridge.send_task_claimed(
+                task_id="task_withdraw_1",
+                reply_target="agent",
+                reply_id=lead_id,
+                parent_task_id="root_task_withdraw_1",
+            )
+            tr = contract_transport()
+            from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+
+            control_cons = agent_consumers(tr, team_id, worker_id, DEFAULT_PARTITION_COUNT)[0]
+            sub = await js.pull_subscribe(
+                control_cons.config["filter_subject"],
+                durable=control_cons.config["durable_name"],
+                stream=control_cons.stream,
+            )
+            msgs = await sub.fetch(1, timeout=10.0)
+            frame = json.loads(msgs[0].data.decode("utf-8"))
+            await msgs[0].ack()
+            assert frame["kind"] == "custody.moved"
+            assert frame["body"]["task_id"] == "task_withdraw_1"
+            assert frame["body"]["reason"] == "withdrawn"
+        finally:
+            await host.stop()
+            await nc.close()
 
 
 async def test_live_an_old_push_consumer_is_replaced_and_its_tasks_kept(controller_world) -> None:

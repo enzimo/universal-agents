@@ -121,6 +121,7 @@ async def protocol1_team(tmp_path: Path, team_id: str, agent_types: Iterable[str
             from storage.protocol1_replay_ledger import Protocol1ReplayLedger
             from storage.team_custody_repository import TeamCustodyRepository
             from team_services.custody import TeamCustodyService
+            from team_services.stream_withdrawal import StreamWithdrawalService
             from team_services.team_view import TeamViewTaskWriter
             from team_services.work_inbox import TeamWorkInbox
 
@@ -147,12 +148,18 @@ async def protocol1_team(tmp_path: Path, team_id: str, agent_types: Iterable[str
                 clock=utc_now,
                 logger=logger,
             )
+            stream_withdrawal = StreamWithdrawalService(
+                team_id=team_id,
+                nc_fn=lambda: None if services.live is None else services.live.nc,
+                logger=logger,
+            )
             custody_service = TeamCustodyService(
                 team_id=team_id,
                 repository=custody_repo,
                 team_view=team_view,
                 outbox_fn=lambda: outbox,
                 installation_fn=lambda: services.live.identity.installation if services.live is not None else None,
+                stream_withdrawal=stream_withdrawal,
                 clock=utc_now,
                 logger=logger,
             )

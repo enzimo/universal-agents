@@ -1872,10 +1872,11 @@ class TeamCustodyRepository:
                     return CustodyTransitionResult(False, row, None, status)
             else:
                 if row.is_terminal:
-                    # C01: Accept idempotent cancelled task.result matching the recorded holder
-                    # (or prior holder) and custody_token if custody already transitioned to cancelled.
+                    # C01/C17: Accept idempotent cancelled task.result matching the recorded holder
+                    # (or prior holder) and custody_token if custody already transitioned to cancelled
+                    # or withdrawn (for example when a compensating handback closed a stopping task first).
                     matching_cancelled_holder = (
-                        row.state == STATE_CANCELLED
+                        row.state in {STATE_CANCELLED, STATE_WITHDRAWN}
                         and outcome_state == "cancelled"
                         and bool(sender_agent_id)
                         and sender_agent_id in {row.holder_agent_id, row.prior_holder_agent_id}
@@ -2098,6 +2099,27 @@ class TeamCustodyRepository:
                     False, None, None, ReplayStatus.NEW, refusal_code="task_unknown", refusal_reason="task not found"
                 )
             if row.is_terminal:
+                # C17: Accept idempotent compensating not_started handback from the recorded holder
+                # (or prior holder) when a cancelled result or withdrawal already closed the row.
+                matching_stopped_handback = (
+                    row.state in {STATE_CANCELLED, STATE_WITHDRAWN}
+                    and disposition == "not_started"
+                    and bool(sender_agent_id)
+                    and sender_agent_id in {row.holder_agent_id, row.prior_holder_agent_id}
+                    and (
+                        row.custody_token == 0
+                        or handback_custody_token is None
+                        or int(handback_custody_token) == row.custody_token
+                    )
+                )
+                if matching_stopped_handback:
+                    status = (
+                        record_replay(conn, self.dialect, replay_admission)
+                        if replay_admission is not None
+                        else ReplayStatus.NEW
+                    )
+                    conn.commit()
+                    return CustodyTransitionResult(False, row, None, status)
                 conn.rollback()
                 return CustodyTransitionResult(
                     False,

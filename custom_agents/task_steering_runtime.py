@@ -293,13 +293,10 @@ def _discard_task_steering_memory(
     )
     getattr(agent, "_consumed_task_steering_ids", {}).pop(task_id, None)
     getattr(agent, "_guidance_pass_on_failures", {}).pop(task_id, None)
-    from custom_agents.protocol1_control_work import clear_task_steering_hold
-
-    held_cleared = clear_task_steering_hold(agent, task_id)
     if session is not None:
         # Its agent still holds the interrupt; no later turn may reuse it.
         session.strands.replace_before_next_turn = True
-    discarded = bool(session is not None or pending_response is not None or proactive or held_cleared)
+    discarded = bool(session is not None or pending_response is not None or proactive)
     if discarded:
         agent._logger.info(
             "[%s] Discarded task steering state for terminal task. "
@@ -816,7 +813,6 @@ async def _forward_proactive_guidance_to_pending_subtasks(
                                    agent.id, task_id, subtask.task_id)
             continue
         steer_id = deterministic_steer_id(steering_key, task_id=subtask.task_id)
-        authority = subtask_meta if getattr(getattr(subtask_meta, "gateway_context", None), "task_context", None) is not None else msg_meta
         try:
             await send_task_steer(
                 agent,
@@ -831,7 +827,7 @@ async def _forward_proactive_guidance_to_pending_subtasks(
                 attachments=(),
                 replied_message=steering.replied_message,
                 person_steering_id=steering.steering_id,
-                authority=authority,
+                authority=None,
             )
         except Exception as exc:
             failed.append((subtask.task_id, holder_id))
@@ -2033,9 +2029,6 @@ class RuntimeSteeringPlugin:
         if resumed:
             _log_resumed_tool_call(agent, task_id, event)
             return
-        from custom_agents.protocol1_control_work import wait_while_task_held
-
-        await wait_while_task_held(agent, task_id)
         text = await consume_pending_proactive_guidance_message(agent, task_id)
         if not text:
             return

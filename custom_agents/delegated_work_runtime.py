@@ -818,12 +818,12 @@ async def fail_after_worker_losses(
 def _lookup_stop_target(agent: Any, *, team_id: str, task_id: str, parent_task_id: str) -> tuple[Optional[str], Optional[Any], Any]:
     """Read authoritative team custody holder, delegated record, and parent meta on the task lane."""
 
-    holder_id: Optional[str] = None
-    storage_settings = getattr(agent.task_manager, "storage_settings", None)
-    if storage_settings is not None:
-        from storage.team_custody_repository import TeamCustodyRepository
+    from custom_agents.protocol1_control_work import get_team_custody_repository
 
-        custody_row = TeamCustodyRepository(storage_settings).get(team_id, task_id)
+    holder_id: Optional[str] = None
+    custody_repo = get_team_custody_repository(agent)
+    if custody_repo is not None:
+        custody_row = custody_repo.get(team_id, task_id)
         if custody_row is not None and custody_row.holder_agent_id:
             holder_id = custody_row.holder_agent_id
     record = delegated_tasks(agent).get(team_id, task_id)
@@ -861,16 +861,13 @@ async def stop_delegated_task(
         if named_worker and mailbox:
             holder_id = str(mailbox)
 
-    authority = getattr(subtask_info, "meta", None) or parent_meta
-    if authority is not None and getattr(getattr(authority, "gateway_context", None), "task_context", None) is None:
-        authority = parent_meta
-
+    _ = parent_meta
     await send_worker_stop(
         agent,
         worker_agent_id=holder_id,
         task_id=task_id,
         reason=reason,
-        authority=authority,
+        authority=None,
     )
     if holder_id is None:
         agent._logger.info(

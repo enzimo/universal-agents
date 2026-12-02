@@ -26,13 +26,6 @@ def is_awaiting_custody(manager: Any, task_id: str) -> bool:
     return bool(info is not None and getattr(info, "awaiting_custody", False))
 
 
-def is_steering_held(manager: Any, task_id: str) -> bool:
-    """Whether ``task_id`` is held by a protocol 1 ``task.steer(hold)``."""
-
-    held = getattr(manager, "_steering_held_task_ids", None)
-    return isinstance(held, set) and task_id in held
-
-
 def is_ready(manager: Any, task_id: str) -> bool:
     info = manager.get_task_info(task_id)
     return bool(
@@ -97,7 +90,6 @@ def next_ready_task(manager: Any, lane: str = MAIN_LANE) -> str | None:
             for index, task_id in enumerate(queue)
             if lane_for_task(manager, task_id) == lane
             and not is_awaiting_custody(manager, task_id)
-            and not is_steering_held(manager, task_id)
         ),
         None,
     )
@@ -122,7 +114,7 @@ def queued_parallel_lanes(manager: Any) -> list[str]:
     reconcile_queue(manager)
     lanes: list[str] = []
     for task_id in manager.task_state.task_queue:
-        if is_awaiting_custody(manager, task_id) or is_steering_held(manager, task_id):
+        if is_awaiting_custody(manager, task_id):
             continue
         lane = lane_for_task(manager, task_id)
         if lane != MAIN_LANE and lane not in lanes:

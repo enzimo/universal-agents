@@ -188,41 +188,91 @@ async def test_the_lead_fails_what_a_worker_left_untaken_also_when_it_missed_the
 async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departed_workers_mailbox(
     broker: str, tmp_path: Path, caplog,  # noqa: F811 - shared fixture
 ) -> None:
-    """F5: with the lead's real delegated-task records and the team's real work stream.
+    """F5 / Step 7b C19: with real team_services custody and protocol 1 work streams.
 
-    The lead asked Researcher-1 for two tasks by name. The worker took the first from its
-    mailbox (acknowledged, so the stream no longer holds it) and its claim has not reached the
-    lead; the second still waits there. When the worker leaves, the lead withdraws the second
-    from the stream and fails it, and keeps the first for custody recovery and the watchdog.
+    The lead asked Researcher-1 for two tasks by name. The worker claimed the first in
+    team_services custody (even if the lead's local delegated record still shows queued);
+    the second remains unclaimed in team_services custody and in the worker's partition
+    work stream. When the worker leaves, the lead checks team_services_task_custody,
+    sends signed protocol 1 task.stop to work.team to withdraw and fail only the untaken
+    subtask, and keeps the taken subtask for custody recovery and the watchdog.
     """
 
     import logging
 
-    from custom_transport.base import TransportPublishOptions
-    from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
-    from custom_transport.subjects import NatsSubjectMapper
+    from custom_agents.protocol1_work import create_agent_protocol1_work_bridge
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+    from custom_transport.protocol1.live import utc_now
     from storage.config import resolve_storage_settings
     from storage.delegated_task_repository import DelegatedTaskRepository
-    from tests.test_live_nats_replacement_semantics import _subscribe_queue, _task
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+    from storage.team_custody_repository import STATE_CLAIMED, STATE_WITHDRAWN, TeamCustodyRepository
+    from team_services.custody import TeamCustodyService
+    from team_services.stream_withdrawal import StreamWithdrawalService
+    from team_services.team_view import TeamViewTaskWriter
+    from team_services.work_inbox import TeamWorkInbox
 
     layout = InstanceLayout.at(tmp_path / "instance")
     lead_profile = lead_host_profile(TEAM, ("TeamArchitect", "Researcher"), 2)
     worker_profile = startup_agent_host_profile(TEAM, WORKER_RUNTIME, "Researcher")
     stop = asyncio.Event()
-    mapper = NatsSubjectMapper(team_id=TEAM)
-    lead_work = NatsTransportAdapter(config=NatsTransportConfig(servers=[broker], name="lead-work"), mapper=mapper)
-    worker_work = NatsTransportAdapter(config=NatsTransportConfig(servers=[broker], name="worker-work"), mapper=mapper)
-    records = DelegatedTaskRepository(resolve_storage_settings(
-        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "team.db")}}))
+    storage_settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "team.db")}}
+    )
+    records = DelegatedTaskRepository(storage_settings)
+    custody_repo = TeamCustodyRepository(storage_settings)
+    ts_outbox_repo = Protocol1DurableOutboxRepository(storage_settings)
+    ts_replay = Protocol1ReplayLedger(storage_settings, receiver_scope=f"team~{TEAM}")
 
     async with AsyncExitStack() as stack:
         await installation(stack, broker, layout, team_services_profile(TEAM), lead_profile, worker_profile)
         services_host = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-        serving = asyncio.create_task(serve_team(services_host, TEAM, stop))
-        await lead_work.connect(reconcile_topology=True)
-        stack.push_async_callback(lead_work.close)
-        await worker_work.connect()
-        stack.push_async_callback(worker_work.close)
+        ts_logger = logging.getLogger("test_live_agent_exits.ts")
+        ts_outbox = Protocol1DurableOutbox(
+            ts_outbox_repo,
+            lambda: None if services_host.live is None else jetstream_for_host(services_host.live),
+            owner_scope=f"team_services:{TEAM}",
+            identity_provider=lambda: services_host.live.identity,  # type: ignore[union-attr]
+            clock=utc_now,
+            logger=ts_logger,
+        )
+        team_view = TeamViewTaskWriter(
+            team_id=TEAM,
+            records_fn=lambda: services_host.records,
+            repository=custody_repo,
+            clock=utc_now,
+            logger=ts_logger,
+        )
+        stream_withdrawal = StreamWithdrawalService(
+            team_id=TEAM,
+            nc_fn=lambda: None if services_host.live is None else services_host.live.nc,
+            logger=ts_logger,
+        )
+        custody_service = TeamCustodyService(
+            team_id=TEAM,
+            repository=custody_repo,
+            team_view=team_view,
+            outbox_fn=lambda: ts_outbox,
+            installation_fn=lambda: services_host.live.identity.installation if services_host.live is not None else None,
+            stream_withdrawal=stream_withdrawal,
+            clock=utc_now,
+            logger=ts_logger,
+        )
+        work_inbox = TeamWorkInbox(
+            team_id=TEAM,
+            live_fn=lambda: services_host.live,
+            conversations=None,
+            outbox_repository=ts_outbox_repo,
+            replay_ledger=ts_replay,
+            custody=custody_service,
+            outbox=ts_outbox,
+            refresh_trust_fn=services_host.refresh_trust,
+            owner_scope=f"team_services:{TEAM}",
+            clock=utc_now,
+            logger=ts_logger,
+        )
+        serving = asyncio.create_task(serve_team(services_host, TEAM, stop, families=(work_inbox.family(),)))
 
         lead_host = AgentProcessHost(layout, lead_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS))
         worker_host = AgentProcessHost(layout, worker_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS))
@@ -236,52 +286,103 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
             lead_id = lead_host.draw_agent_id(prefix="lead")
             worker_id = worker_host.draw_agent_id(prefix="worker")
 
-            async def delegate(task_id: str) -> int:
-                """As the lead's delegation does: record the task, publish it to the worker's mailbox, keep its sequence."""
-
-                ack = await lead_work.publish(envelope=_task(worker_id, f"part {task_id}", task_id=task_id),
-                                              routing_key=worker_id,
-                                              options=TransportPublishOptions(durable=True, idempotency_key=task_id))
-                records.record_published(team_id=TEAM, task_id=task_id, parent_task_id="root", root_task_id="root",
-                                         requester_agent_id=lead_id, named_agent_type="Researcher",
-                                         target_agent_name="Researcher-1", publish_sequence=ack.seq)
-                return int(ack.seq)
-
             def by_name(task_id: str) -> SimpleNamespace:
                 return SimpleNamespace(task=SimpleNamespace(task_id=task_id),
                                        header=SimpleNamespace(to_routing_path=worker_id),
                                        meta=SimpleNamespace(to_agent_name="Researcher-1"))
 
-            taken = await delegate("sub_taken")
-            mailbox = await _subscribe_queue(worker_work, name=f"{worker_id}:direct", routing_key=worker_id,
-                                             durable_name=mapper.durable_name(f"agent_{worker_id}"))
-            delivery = await asyncio.wait_for(mailbox.get(), 10)
-            assert delivery.envelope.msg_content.payload.task_id == "sub_taken"
-            await delivery.ack()
-            await worker_work.close()  # it takes nothing more
-            untaken = await delegate("sub_untaken")
-
             lead = stand_in(lead_id, "TeamLead", "TeamArchitect", is_lead=True,
                             pending=[by_name("sub_taken"), by_name("sub_untaken")])
             lead._delegated_task_repository = records
-            lead.team_comms = SimpleNamespace(delete_work_message=lead_work.delete_work_message)
+            lead._team_custody_repository = custody_repo
             worker = stand_in(worker_id, "Researcher-1", "Researcher", is_lead=False)
             lead_host.attach(lead, agent_type="TeamArchitect", definition=DEFINITION, nc=lead_nc, state=("idle", True))
             worker_host.attach(worker, agent_type="Researcher", definition=DEFINITION, nc=worker_nc, state=("idle", True))
             await _until(lambda: worker_id in lead.known_agents.agent_map, timeout=30)
 
+            lead_bridge = create_agent_protocol1_work_bridge(
+                team_id=TEAM,
+                agent_id=lead_id,
+                outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
+                replay_ledger=Protocol1ReplayLedger(storage_settings, receiver_scope=f"agent:{TEAM}:{lead_id}"),
+                js=lambda: jetstream_for_host(lead_host.host.live),
+                owner_scope=f"host:{TEAM}:{LEAD_HOST_RUNTIME}",
+                identity_provider=lambda: lead_host.host.live.identity,
+                on_task_request=lambda *_args, **_kw: asyncio.sleep(0, result=ReplayStatus.NEW),
+                team_custody_repo=custody_repo,
+                owns_outbox_drainer=False,
+            )
+            worker_bridge = create_agent_protocol1_work_bridge(
+                team_id=TEAM,
+                agent_id=worker_id,
+                outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
+                replay_ledger=Protocol1ReplayLedger(storage_settings, receiver_scope=f"agent:{TEAM}:{worker_id}"),
+                js=lambda: jetstream_for_host(worker_host.host.live),
+                owner_scope=f"host:{TEAM}:{WORKER_RUNTIME}",
+                identity_provider=lambda: worker_host.host.live.identity,
+                on_task_request=lambda *_args, **_kw: asyncio.sleep(0, result=ReplayStatus.NEW),
+                team_custody_repo=custody_repo,
+                owns_outbox_drainer=False,
+            )
+            lead._protocol1_work_bridge = lead_bridge
+
+            async def delegate(task_id: str) -> None:
+                await lead_bridge._outbox.enqueue_and_publish(
+                    kind="task.request",
+                    team=TEAM,
+                    body={
+                        "task_id": task_id,
+                        "target": {"kind": "agent", "id": worker_id},
+                        "work": {
+                            "origin": "delegation",
+                            "root_task_id": "root",
+                            "parent_task_id": "root",
+                            "reply_to": {"target": "agent", "id": lead_id},
+                            "topology": "hub_and_spoke",
+                        },
+                        "instructions": f"part {task_id}",
+                    },
+                    audience={
+                        "installation": lead_host.host.identity.installation,
+                        "team": TEAM,
+                        "target": "agent",
+                        "id": worker_id,
+                    },
+                    agent=lead_id,
+                )
+                records.record_published(team_id=TEAM, task_id=task_id, parent_task_id="root", root_task_id="root",
+                                         requester_agent_id=lead_id, named_agent_type="Researcher",
+                                         target_agent_name="Researcher-1", publish_sequence=None)
+
+            await delegate("sub_taken")
+            await _until(lambda: custody_repo.get(TEAM, "sub_taken") is not None, timeout=15)
+            await worker_bridge.send_task_claimed(
+                task_id="sub_taken", reply_target="agent", reply_id=lead_id, parent_task_id="root"
+            )
+            await _until(
+                lambda: (row := custody_repo.get(TEAM, "sub_taken")) is not None and row.state == STATE_CLAIMED,
+                timeout=15,
+            )
+            await delegate("sub_untaken")
+            await _until(lambda: custody_repo.get(TEAM, "sub_untaken") is not None, timeout=15)
+
             with caplog.at_level(logging.INFO):
                 await asyncio.wrap_future(worker_host.detach(worker_id))
                 await _until(lambda: lead._fail_subtask_and_reconcile_parent.await_count > 0, timeout=30)
+                await _until(
+                    lambda: (row := custody_repo.get(TEAM, "sub_untaken")) is not None and row.state == STATE_WITHDRAWN,
+                    timeout=15,
+                )
                 await asyncio.sleep(1.0)  # nothing more arrives
 
             [failed] = lead._fail_subtask_and_reconcile_parent.await_args_list
             assert failed.kwargs["subtask_info"].task.task_id == "sub_untaken"
-            assert "event=team_agent_left_subtask_taken_unclaimed" in caplog.text
+            assert "event=team_agent_left_subtask_kept" in caplog.text
             assert "subtask_id=sub_taken" in caplog.text
-            # Neither is in the work stream any more: the worker took one, the lead withdrew the other.
-            assert not await lead_work.delete_work_message(untaken)
-            assert not await lead_work.delete_work_message(taken)
+            taken_row = custody_repo.get(TEAM, "sub_taken")
+            assert taken_row is not None and taken_row.state == STATE_CLAIMED
+            untaken_row = custody_repo.get(TEAM, "sub_untaken")
+            assert untaken_row is not None and untaken_row.state == STATE_WITHDRAWN
         finally:
             # Stopped also when a check above fails, so the test ends rather than hangs.
             await lead_host.stop()

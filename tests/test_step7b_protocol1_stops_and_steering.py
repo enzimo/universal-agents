@@ -21,14 +21,14 @@ from custom_agents.delegated_work_runtime import stop_delegated_task
 from custom_agents.orphaned_subtasks import stop_report_for_ended_parent
 from custom_agents.protocol1_control_work import (
     Protocol1ControlCoordinator,
+    STEERING_HOLD_APPLIED_EVENT,
+    STEERING_RELEASE_APPLIED_EVENT,
     build_task_steer_body,
     build_task_stop_body,
     decode_task_steer,
     decode_task_stop,
     deterministic_steer_id,
     deterministic_stop_id,
-    is_task_steering_held,
-    wait_while_task_held,
 )
 from custom_agents.protocol1_custody_runtime import verify_requester_task_result_holder
 from custom_agents.protocol1_work import (
@@ -36,7 +36,7 @@ from custom_agents.protocol1_work import (
     build_agent_protocol1_work_bridge,
     create_agent_protocol1_work_bridge,
 )
-from custom_agents.task_queue_safety import is_steering_held, next_ready_task
+from custom_agents.task_queue_safety import next_ready_task
 from custom_agents.task_steering_runtime import (
     consume_pending_proactive_guidance_message,
     handle_task_steering_message,
@@ -466,7 +466,8 @@ def test_protocol1_task_stop_to_holder_and_unclaimed_pool_withdrawal(tmp_path: P
         assert published[0][0].endswith(".work.team")
         assert published[0][1]["kind"] == "task.stop"
         assert published[0][1]["audience"]["target"] == "team_services"
-        assert published[0][1]["authority"] is not None
+        # C20(1): task.stop omits authority so outbox-queued stops never expire early at token end.
+        assert "authority" not in published[0][1]
         assert published[1][0].endswith(".work.control.worker_1") or ".work.control.worker_1." in published[1][0]
         assert published[1][1]["kind"] == "task.stop"
         assert published[1][1]["audience"] == {
@@ -1004,7 +1005,7 @@ def test_protocol1_task_steer_hold_guidance_with_blobs_and_release(tmp_path: Pat
             enqueue=True,
         )
 
-        # (1) Hold: pauses queued task and pauses active tool-call checkpoint without waking model.
+        # (1) Hold (C18 Option A): accepted and recorded in task history without pausing execution.
         env["js"].published.clear()
         await send_task_steer(
             lead,
@@ -1030,15 +1031,16 @@ def test_protocol1_task_steer_hold_guidance_with_blobs_and_release(tmp_path: Pat
             clock=clock,
         )
         await worker_bridge.handle_control_delivery(hold_delivery)
-        assert is_task_steering_held(worker, "sub_steer") is True
-        assert is_steering_held(worker.task_manager, "sub_steer") is True
-        assert next_ready_task(worker.task_manager) is None  # held task does not start!
+        hold_events = [
+            e
+            for e in worker.task_manager.get_task_info("sub_steer").task.execution_history
+            if (e.details or {}).get("event") == STEERING_HOLD_APPLIED_EVENT
+        ]
+        assert len(hold_events) == 1
+        # Phase 3 Option A does not pause or block queue scheduling.
+        assert next_ready_task(worker.task_manager) == "sub_steer"
 
-        waiter = asyncio.create_task(wait_while_task_held(worker, "sub_steer"))
-        await asyncio.sleep(0.01)
-        assert not waiter.done()
-
-        # (2) Release clears hold and unblocks waiter + queued task.
+        # (2) Release is also accepted and recorded cleanly in task history.
         release_delivery = _make_delivery(
             env=env,
             sender_id=env["lead_id"],
@@ -1051,8 +1053,12 @@ def test_protocol1_task_steer_hold_guidance_with_blobs_and_release(tmp_path: Pat
             clock=clock,
         )
         await worker_bridge.handle_control_delivery(release_delivery)
-        await asyncio.wait_for(waiter, timeout=1.0)
-        assert is_task_steering_held(worker, "sub_steer") is False
+        release_events = [
+            e
+            for e in worker.task_manager.get_task_info("sub_steer").task.execution_history
+            if (e.details or {}).get("event") == STEERING_RELEASE_APPLIED_EVENT
+        ]
+        assert len(release_events) == 1
 
         # (3) Guidance with verified UA1_BLOBS attachment + replied_message (C06!).
         blob_bytes = b"verified steer attachment payload"
@@ -1454,5 +1460,443 @@ def test_protocol1_early_task_steer_buffered_and_applied_on_admission(tmp_path: 
         await worker_bridge.handle_inbox_delivery(req_delivery)
         block = await consume_pending_proactive_guidance_message(worker, "sub_early_steer")
         assert "Apply this early steering note" in block
+
+    asyncio.run(_run())
+
+
+def test_c17_stop_while_awaiting_custody_then_confirmation_and_forwarded_stop_closes_custody(tmp_path: Path) -> None:
+    """C17: Stopping a task while awaiting_custody closes team_services custody when late confirmation + fwd stop arrive."""
+
+    from custom_messages.wire.frame import Receiver, verify_frame
+    from storage.team_custody_repository import STATE_CANCELLED, STATE_WITHDRAWN
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+    storage_settings = env["custody_repo"].settings
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
+        worker = _make_agent(agent_id="worker_1", is_lead=False, storage_settings=storage_settings)
+        worker_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=w1_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["w1_id"].runtime),
+            js=env["js"],
+        )
+        bridge = build_agent_protocol1_work_bridge(
+            worker,
+            worker_host,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: None,
+            clock=lambda: clock.now,
+        )
+        worker._protocol1_work_bridge = bridge
+
+        auth = root_task_token(
+            env["gw_id"],
+            team=TEAM,
+            root_task_id="root_c17",
+            request_id="req_c17",
+            person_ref=env["alice_ref"],
+            issued=clock.now,
+        )
+        # 1. task.request copy reaches team_services (named worker).
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.request",
+                body={
+                    "task_id": "sub_c17",
+                    "target": {"kind": "agent", "id": "worker_1"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_c17",
+                        "parent_task_id": "root_c17",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "work",
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=auth,
+            )
+        )
+        # 2. Worker admitted it and waits for custody.confirmed (task.claimed is in flight).
+        worker.task_manager.add_task(
+            "sub_c17",
+            parent_task_id="root_c17",
+            root_task_id="root_c17",
+            custody_token=0,
+            awaiting_custody=True,
+        )
+        stop_id = deterministic_stop_id("sub_c17")
+
+        # 3. Lead's primary task.stop reaches worker BEFORE custody.confirmed.
+        env["js"].published.clear()
+        await bridge.handle_control_delivery(
+            _make_delivery(
+                env=env,
+                sender_id=env["lead_id"],
+                sender_agent="lead_1",
+                sender_session="s-lead",
+                receiver_agent="worker_1",
+                receiver_runtime=env["w1_id"].runtime,
+                kind="task.stop",
+                body=build_task_stop_body(task_id="sub_c17", stop_id=stop_id, reason="stop"),
+                clock=clock,
+            )
+        )
+        assert worker.task_manager.get_task_info("sub_c17") is None
+
+        # 4. team_services processes the claim copy, then the stop copy.
+        env["js"].published.clear()
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w1_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_c17", "task_id": "sub_c17", "recovered": False},
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.stop",
+                body=build_task_stop_body(task_id="sub_c17", stop_id=stop_id, reason="stop"),
+                agent="lead_1",
+                session="s-lead",
+            )
+        )
+        to_worker = [
+            (subj, json.loads(data.decode("utf-8")), data)
+            for subj, data, _hdrs in env["js"].published
+            if json.loads(data.decode("utf-8"))["audience"].get("target") == "agent"
+            and json.loads(data.decode("utf-8"))["audience"].get("id") == "worker_1"
+        ]
+        assert {frame["kind"] for _s, frame, _r in to_worker} == {"custody.confirmed", "task.stop"}
+
+        # 5. Worker handles custody.confirmed and forwarded task.stop, publishing answers to work.team.
+        env["js"].published.clear()
+        receiver = Receiver(INSTALLATION, TEAM, "agent", "worker_1", env["w1_id"].runtime, agent_role="worker")
+        for subj, _frame, raw in to_worker:
+            verified = verify_frame(
+                raw,
+                arrived_on=subj,
+                receiver=receiver,
+                trust=env["store"],
+                now=clock.now,
+                replay=lambda _k: None,
+                stored_at=clock.now,
+            )
+            delivery = DurableDelivery(
+                verified=verified,
+                admission=ReplayAdmission.from_verified(f"agent:{TEAM}:worker_1", verified, now=clock.now),
+                message=SimpleNamespace(is_acked=False),
+                stored_at=clock.now,
+                arrived_on=subj,
+            )
+            await bridge.handle_control_delivery(delivery)
+
+        # 6. Deliver every work.team copy the worker emitted into team_services -> zero refusals, row closed!
+        team_copies = [
+            (subj, data)
+            for subj, data, _hdrs in env["js"].published
+            if subj.endswith(".work.team")
+        ]
+        assert team_copies
+        ts_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, env["ts_id"].runtime)
+        for subj, raw in team_copies:
+            verified = verify_frame(
+                raw,
+                arrived_on=subj,
+                receiver=ts_receiver,
+                trust=env["store"],
+                now=clock.now,
+                replay=lambda _k: None,
+                stored_at=clock.now,
+            )
+            delivery = DurableDelivery(
+                verified=verified,
+                admission=ReplayAdmission.from_verified(f"team_services:{TEAM}", verified, now=clock.now),
+                message=SimpleNamespace(is_acked=False),
+                stored_at=clock.now,
+                arrived_on=subj,
+            )
+            await env["work_inbox"].handle_delivery(delivery)
+
+        final_row = env["custody_repo"].get(TEAM, "sub_c17")
+        assert final_row is not None
+        assert final_row.state in {STATE_WITHDRAWN, STATE_CANCELLED}
+        assert not env["custody_repo"].holds_root_task(TEAM, "worker_1", "root_c17")
+
+    asyncio.run(_run())
+
+
+def test_c17_redelivered_stop_after_archive_and_early_stop_after_reassignment(tmp_path: Path) -> None:
+    """C17 sibling paths: archived-cancelled task sends compensating result; archived-completed does not; early stop on confirmed row answers."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+    storage_settings = env["custody_repo"].settings
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
+        worker = _make_agent(agent_id="worker_1", is_lead=False, storage_settings=storage_settings)
+        worker_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=w1_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["w1_id"].runtime),
+            js=env["js"],
+        )
+        bridge = build_agent_protocol1_work_bridge(
+            worker,
+            worker_host,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: None,
+            clock=lambda: clock.now,
+        )
+        worker._protocol1_work_bridge = bridge
+
+        async def _claim_in_ts(tid: str) -> None:
+            auth = root_task_token(
+                env["gw_id"], team=TEAM, root_task_id=f"root_{tid}", request_id=f"req_{tid}",
+                person_ref=env["alice_ref"], issued=clock.now,
+            )
+            await env["work_inbox"].handle_delivery(
+                env["verify_to_team_work"](
+                    env["lead_id"],
+                    kind="task.request",
+                    body={
+                        "task_id": tid,
+                        "target": {"kind": "agent", "id": "worker_1"},
+                        "work": {
+                            "origin": "delegation",
+                            "root_task_id": f"root_{tid}",
+                            "parent_task_id": f"root_{tid}",
+                            "reply_to": {"target": "agent", "id": "lead_1"},
+                            "topology": "hub_and_spoke",
+                        },
+                        "instructions": "work",
+                    },
+                    agent="lead_1",
+                    session="s-lead",
+                    authority=auth,
+                )
+            )
+            await env["work_inbox"].handle_delivery(
+                env["verify_to_team_work"](
+                    env["w1_id"],
+                    kind="task.claimed",
+                    body={"claim_id": f"clm_{tid}", "task_id": tid, "recovered": False},
+                    agent="worker_1",
+                    session="s-w1",
+                )
+            )
+
+        # Sibling 1a: archived as cancelled (e.g. crash before outbox save) -> sends compensating cancelled result!
+        await _claim_in_ts("sub_arch_cancel")
+        worker.task_manager._archived["sub_arch_cancel"] = {
+            "status": ProgressState.CANCELLED.value,
+            "main_task": Task(
+                task_id="sub_arch_cancel",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="work",
+                task_state=[(ProgressState.CANCELLED, NOW.isoformat())],
+            ),
+        }
+        env["js"].published.clear()
+        await bridge.handle_control_delivery(
+            _make_delivery(
+                env=env,
+                sender_id=env["lead_id"],
+                sender_agent="lead_1",
+                sender_session="s-lead",
+                receiver_agent="worker_1",
+                receiver_runtime=env["w1_id"].runtime,
+                kind="task.stop",
+                body=build_task_stop_body(task_id="sub_arch_cancel", stop_id="stop_arch_cancel", reason="stop"),
+                clock=clock,
+            )
+        )
+        results = [
+            json.loads(data.decode("utf-8"))
+            for _s, data, _h in env["js"].published
+            if json.loads(data.decode("utf-8"))["kind"] == "task.result"
+            and json.loads(data.decode("utf-8"))["audience"]["target"] == "agent"
+        ]
+        assert len(results) == 1
+        assert results[0]["body"]["outcome"] == {"state": "cancelled", "custody_token": 1, "reason": "stopped"}
+
+        # Sibling 1b: archived as completed -> must NOT send a cancelled result!
+        await _claim_in_ts("sub_arch_done")
+        worker.task_manager._archived["sub_arch_done"] = {
+            "status": ProgressState.COMPLETED.value,
+            "main_task": Task(
+                task_id="sub_arch_done",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="work",
+                task_state=[(ProgressState.COMPLETED, NOW.isoformat())],
+            ),
+        }
+        env["js"].published.clear()
+        await bridge.handle_control_delivery(
+            _make_delivery(
+                env=env,
+                sender_id=env["lead_id"],
+                sender_agent="lead_1",
+                sender_session="s-lead",
+                receiver_agent="worker_1",
+                receiver_runtime=env["w1_id"].runtime,
+                kind="task.stop",
+                body=build_task_stop_body(task_id="sub_arch_done", stop_id="stop_arch_done", reason="stop"),
+                clock=clock,
+            )
+        )
+        assert not [
+            data for _s, data, _h in env["js"].published if json.loads(data.decode("utf-8"))["kind"] == "task.result"
+        ]
+
+        # Sibling 2: early stop when team_services already confirmed custody to this worker (reassignment) ->
+        # sends compensating cancelled result AND drops late task.request without claiming.
+        await _claim_in_ts("sub_early_confirmed")
+        env["js"].published.clear()
+        await bridge.handle_control_delivery(
+            _make_delivery(
+                env=env,
+                sender_id=env["lead_id"],
+                sender_agent="lead_1",
+                sender_session="s-lead",
+                receiver_agent="worker_1",
+                receiver_runtime=env["w1_id"].runtime,
+                kind="task.stop",
+                body=build_task_stop_body(task_id="sub_early_confirmed", stop_id="stop_early_conf", reason="stop"),
+                clock=clock,
+            )
+        )
+        early_results = [
+            json.loads(data.decode("utf-8"))
+            for _s, data, _h in env["js"].published
+            if json.loads(data.decode("utf-8"))["kind"] == "task.result"
+            and json.loads(data.decode("utf-8"))["audience"]["target"] == "agent"
+        ]
+        assert len(early_results) == 1
+        assert early_results[0]["body"]["outcome"]["state"] == "cancelled"
+
+    asyncio.run(_run())
+
+
+def test_c19_and_c20_no_team_comms_delete_omitted_authority_and_steering_disabled(tmp_path: Path) -> None:
+    """C19 + C20(1)(3): TeamComms removes delete_work_message; task.stop/steer omit authority; disabled steering refuses guidance."""
+
+    from custom_tools.comms_tools import TeamComms
+
+    assert not hasattr(TeamComms, "delete_work_message")
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+    storage_settings = env["custody_repo"].settings
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        lead_identity = env["lead_id"].with_session("lead_1", "s-lead")
+        lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage_settings)
+        lead_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=lead_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["lead_id"].runtime),
+            js=env["js"],
+        )
+        lead_bridge = build_agent_protocol1_work_bridge(
+            lead, lead_host, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now
+        )
+        lead._protocol1_work_bridge = lead_bridge
+
+        # C20(1): Even when a short-lived authority token is passed, task.stop and task.steer omit authority
+        # so outbox-queued stops/steers never expire early at token end.
+        short_auth = root_task_token(
+            env["gw_id"],
+            team=TEAM,
+            root_task_id="root_c20",
+            request_id="req_c20",
+            person_ref=env["alice_ref"],
+            issued=clock.now,
+            lifetime_seconds=30,
+        )
+        env["js"].published.clear()
+        await lead_bridge.send_task_stop(
+            task_id="sub_c20",
+            stop_id="stop_c20",
+            reason="stop",
+            holder_agent_id="worker_1",
+            authority=short_auth,
+        )
+        await lead_bridge.send_task_steer(
+            holder_agent_id="worker_1",
+            task_id="sub_c20",
+            steer_id="steer_c20",
+            action_type="guidance",
+            guidance_source="lead",
+            guidance_text="note",
+            authority=short_auth,
+        )
+        published_frames = [json.loads(data.decode("utf-8")) for _s, data, _h in env["js"].published]
+        assert published_frames
+        assert all("authority" not in frame for frame in published_frames)
+
+        # C20(3): Holder with mid-turn steering disabled refuses task.steer(guidance) cleanly.
+        w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
+        worker = _make_agent(agent_id="worker_1", is_lead=False, storage_settings=storage_settings)
+        worker.mid_turn_steering = {"enabled": False}
+        worker_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=w1_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["w1_id"].runtime),
+            js=env["js"],
+        )
+        worker_bridge = build_agent_protocol1_work_bridge(
+            worker, worker_host, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now
+        )
+        worker._protocol1_work_bridge = worker_bridge
+        worker.task_manager.add_task("sub_c20", parent_task_id="root_c20", root_task_id="root_c20")
+
+        guid_delivery = _make_delivery(
+            env=env,
+            sender_id=env["lead_id"],
+            sender_agent="lead_1",
+            sender_session="s-lead",
+            receiver_agent="worker_1",
+            receiver_runtime=env["w1_id"].runtime,
+            kind="task.steer",
+            body=build_task_steer_body(
+                task_id="sub_c20",
+                steer_id="steer_c20_disabled",
+                action_type="guidance",
+                guidance_source="lead",
+                guidance_text="should be refused",
+            ),
+            clock=clock,
+        )
+        with pytest.raises(DeliveryRefused) as exc_info:
+            await worker_bridge.handle_control_delivery(guid_delivery)
+        assert exc_info.value.reason == "task_closed"
 
     asyncio.run(_run())

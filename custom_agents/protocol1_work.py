@@ -94,7 +94,7 @@ from custom_agents.protocol1_control_work import (
     build_task_stop_body,
     decode_task_steer,
     decode_task_stop,
-    extract_unexpired_authority,
+    send_compensating_cancelled_result,
 )
 from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
 from custom_agents.protocol1_delegation import (
@@ -175,6 +175,7 @@ from storage.protocol1_replay_ledger import (
     ReplayAdmission,
     ReplayStatus,
 )
+from storage.team_custody_repository import TeamCustodyRepository
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1590,6 +1591,7 @@ class AgentProtocol1WorkBridge:
         pool_ready: Optional[Callable[[], Any]] = None,
         custody_coordinator: Optional[Protocol1CustodyCoordinator] = None,
         control_coordinator: Optional[Protocol1ControlCoordinator] = None,
+        team_custody_repo: Optional[TeamCustodyRepository] = None,
         emit_claim_on_admit: Optional[bool] = None,
         on_task_answer: Optional[TaskAnswerAdmissionHandler] = None,
         validate_task_answer: Optional[TaskAnswerAuthorizer] = None,
@@ -1631,6 +1633,7 @@ class AgentProtocol1WorkBridge:
         self._pool_ready = pool_ready
         self._custody_coordinator = custody_coordinator
         self._control_coordinator = control_coordinator
+        self.team_custody_repo = team_custody_repo
         self._emit_claim_on_admit = (
             bool(emit_claim_on_admit)
             if emit_claim_on_admit is not None
@@ -3360,8 +3363,14 @@ class AgentProtocol1WorkBridge:
         holder_agent_id: Optional[str] = None,
         authority: Optional[Mapping[str, Any]] = None,
     ) -> PublishAttemptResult:
-        """Send a signed ``task.stop`` to ``work.control.<holder>`` (copy-first to ``work.team``) or directly to ``work.team``."""
+        """Send a signed ``task.stop`` to ``work.control.<holder>`` (copy-first to ``work.team``) or directly to ``work.team``.
 
+        Always omits the optional ``authority`` token (C20(1)): handlers authenticate the signed
+        sender directly, and attaching a root-task token would cause ``Protocol1DurableOutbox`` to
+        expire a queued stop early if NATS is unavailable past token expiry.
+        """
+
+        _ = authority
         identity = self._identity_provider()
         body = build_task_stop_body(
             task_id=task_id,
@@ -3369,7 +3378,6 @@ class AgentProtocol1WorkBridge:
             reason=reason,
             cascade_to_subtasks=cascade_to_subtasks,
         )
-        live_authority = extract_unexpired_authority(authority, now=self._clock())
         cleaned_holder = str(holder_agent_id or "").strip()
         if cleaned_holder:
             audience = {
@@ -3391,7 +3399,7 @@ class AgentProtocol1WorkBridge:
             body=body,
             audience=audience,
             agent=self.agent_id,
-            authority=live_authority,
+            authority=None,
             correlation={
                 "task_id": task_id,
                 "stop_id": body["stop_id"],
@@ -3414,8 +3422,13 @@ class AgentProtocol1WorkBridge:
         person_steering_id: Optional[str] = None,
         authority: Optional[Mapping[str, Any]] = None,
     ) -> PublishAttemptResult:
-        """Send a signed ``task.steer`` (``hold``, ``guidance``, or ``release``) to ``work.control.<holder>``."""
+        """Send a signed ``task.steer`` (``hold``, ``guidance``, or ``release``) to ``work.control.<holder>``.
 
+        Omits the optional ``authority`` token (C20(1)) so outbox-queued guidance never expires
+        early at token end.
+        """
+
+        _ = authority
         cleaned_holder = str(holder_agent_id or "").strip()
         if not cleaned_holder:
             raise ValueError("send_task_steer requires a non-empty holder_agent_id")
@@ -3438,7 +3451,6 @@ class AgentProtocol1WorkBridge:
             person_steering_id=person_steering_id,
         )
         identity = self._identity_provider()
-        live_authority = extract_unexpired_authority(authority, now=self._clock())
         audience = {
             "installation": identity.installation,
             "team": self.team_id,
@@ -3451,7 +3463,7 @@ class AgentProtocol1WorkBridge:
             body=body,
             audience=audience,
             agent=self.agent_id,
-            authority=live_authority,
+            authority=None,
             correlation={
                 "task_id": task_id,
                 "steer_id": body["steer_id"],
@@ -4722,6 +4734,7 @@ def create_agent_protocol1_work_bridge(
     pool_ready: Optional[Callable[[], Any]] = None,
     custody_coordinator: Optional[Protocol1CustodyCoordinator] = None,
     control_coordinator: Optional[Protocol1ControlCoordinator] = None,
+    team_custody_repo: Optional[TeamCustodyRepository] = None,
     emit_claim_on_admit: Optional[bool] = None,
     on_task_answer: Optional[TaskAnswerAdmissionHandler] = None,
     validate_task_answer: Optional[TaskAnswerAuthorizer] = None,
@@ -4798,6 +4811,7 @@ def create_agent_protocol1_work_bridge(
         pool_ready=pool_ready,
         custody_coordinator=custody_coordinator,
         control_coordinator=control_coordinator,
+        team_custody_repo=team_custody_repo,
         emit_claim_on_admit=emit_claim_on_admit,
         on_task_answer=on_task_answer,
         validate_task_answer=validate_task_answer,
@@ -6040,14 +6054,25 @@ def build_agent_protocol1_work_bridge(
             else Protocol1ReplayLedger(storage_settings, receiver_scope=replay_admission.receiver_scope)
         )
         early_stop = control_coordinator.consume_early_stop(task_request.task_id)
-        if early_stop is not None:
-            control_coordinator.record_task_stopped(task_request.task_id)
+        if early_stop is not None or control_coordinator.is_task_stopped(task_request.task_id):
+            sent = control_coordinator.has_sent_stop_response(task_request.task_id)
+            if not sent:
+                row = await asyncio.to_thread(team_custody_repo.get, team_id, task_request.task_id)
+                sent = await send_compensating_cancelled_result(
+                    agent,
+                    row=row,
+                    task_id=task_request.task_id,
+                    reason=(early_stop.reason if early_stop is not None and early_stop.reason else "Task stopped by requester."),
+                    agent_id=agent_id,
+                    logger=agent_logger,
+                )
+            control_coordinator.record_task_stopped(task_request.task_id, response_sent=sent)
             agent_logger.info(
                 "Dropped protocol 1 task.request because an early task.stop already arrived for it. "
                 "event=protocol1_task_request_dropped_by_early_stop agent_id=%s task_id=%s stop_id=%s",
                 agent_id,
                 task_request.task_id,
-                early_stop.stop_id,
+                early_stop.stop_id if early_stop is not None else "-",
             )
             return await asyncio.to_thread(admit_ledger.record_standalone, replay_admission)
         # Only pass Step 7a kwargs when _handle_task_request supports them (lightweight test fakes may not).
@@ -6925,6 +6950,7 @@ def build_agent_protocol1_work_bridge(
         pool_ready=pool_ready_fn,
         custody_coordinator=custody_coordinator,
         control_coordinator=control_coordinator,
+        team_custody_repo=team_custody_repo,
         emit_claim_on_admit=emit_claim_on_admit,
         on_task_answer=_admit_answer,
         validate_task_answer=_validate_task_answer,

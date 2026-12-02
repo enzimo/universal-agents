@@ -197,8 +197,3 @@ class TeamComms(BaseModel):
         sequence = getattr(ack, "seq", None)
         return int(sequence) if isinstance(sequence, int) else None
 
-    async def delete_work_message(self, sequence: int) -> bool:
-        """Withdraw one message from the team's work stream (a task nobody took)."""
-
-        return await self._ensure_nats_adapter().delete_work_message(sequence)
-

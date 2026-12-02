@@ -60,6 +60,7 @@ from storage.team_custody_repository import (
     STATE_EXPIRED_UNSENT,
     STATE_HANDED_BACK,
     STATE_QUEUED,
+    STATE_WITHDRAWN,
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
 )
@@ -338,6 +339,29 @@ class Protocol1CustodyCoordinator:
         self._dropped_at.move_to_end(task_id)
         while len(self._dropped_at) > self._max_watermark_entries:
             self._dropped_at.popitem(last=False)
+
+    def record_unconfirmed_stop(
+        self,
+        task_id: str,
+        *,
+        reply_target: str,
+        reply_id: str,
+        sequence: Optional[int] = None,
+        custody_token: int = 0,
+    ) -> None:
+        """Mark an unconfirmed task as locally stopped so any late ``custody.confirmed`` emits a compensating handback (C17)."""
+
+        self._cancel_timer(task_id)
+        existing_meta = self._awaiting_meta.pop(task_id, None)
+        self._pending_custody.pop(task_id, None)
+        resolved_target = reply_target or (existing_meta.reply_target if existing_meta is not None else "agent")
+        resolved_id = reply_id or (existing_meta.reply_id if existing_meta is not None else "")
+        self._record_dropped(
+            task_id,
+            sequence=sequence,
+            min_custody_token=max(2, int(custody_token) + 1),
+        )
+        self._record_timed_out_meta(task_id, resolved_target, resolved_id)
 
     def record_task_closed(self, task_id: str, *, sequence: Optional[int] = None) -> None:
         """Record a terminal task's high-water sequence and clear any lingering custody state (C25)."""
@@ -1159,14 +1183,14 @@ def verify_requester_task_result_holder(
     if row is not None:
         cancelled_prior_holder_match = bool(
             allow_cancelled_terminal
-            and row.state == STATE_CANCELLED
+            and row.state in {STATE_CANCELLED, STATE_WITHDRAWN}
             and sender_agent_id
             and sender_agent_id in {row.holder_agent_id, row.prior_holder_agent_id}
         )
         if not cancelled_prior_holder_match and (
             not sender_agent_id
             or row.holder_agent_id != sender_agent_id
-            or row.state in {STATE_QUEUED, STATE_HANDED_BACK, STATE_EXPIRED_UNSENT, STATE_CANCELLED}
+            or row.state in {STATE_QUEUED, STATE_HANDED_BACK, STATE_EXPIRED_UNSENT, STATE_CANCELLED, STATE_WITHDRAWN}
         ):
             logger.warning(
                 "Requester refused delegated task.result from non-holder agent. "

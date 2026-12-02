@@ -1,27 +1,42 @@
-"""Agent-side protocol 1 control-plane work: ``task.stop`` and ``task.steer`` (Step 7b, A1/A2/C06/C16).
+"""Agent-side protocol 1 control-plane work: ``task.stop`` and ``task.steer`` (Step 7b, A1/A2/C06/C16-C20).
 
-This module owns the codec, verification, hold-state coordination, and bounded early-delivery
-buffering for durable control frames arriving on ``work.control.<agent>``:
+This module owns the codec, verification, and bounded in-memory early-delivery buffering for
+durable control frames arriving on ``work.control.<agent>``:
 
-- **Delegated stops (``task.stop``, A1 / decision 53 / C16):**
-  - Requester sends signed ``task.stop`` via ``AgentProtocol1WorkBridge.send_task_stop``:
-    to ``work.control.<holder>`` (with automatic copy-first to ``work.team`` via ``copy_to``)
-    when a holder or target mailbox is known, or directly to ``team_services`` (``work.team``)
-    to withdraw unclaimed pool/partition work.
+- **Delegated stops (``task.stop``, A1 / decision 53 / C16 / C17 / C20):**
+  - Requester sends signed ``task.stop`` via ``AgentProtocol1WorkBridge.send_task_stop`` with
+    ``authority=None`` (C20(1): handlers authenticate the signed sender, and omitting an optional
+    authority token prevents ``Protocol1DurableOutbox`` from cutting the entry's lifetime short
+    at token expiry): to ``work.control.<holder>`` (with automatic copy-first to ``work.team``
+    via ``copy_to``) when a holder or target mailbox is known, or directly to ``team_services``
+    (``work.team``) to withdraw unclaimed pool/partition work.
   - Holder verifies sender (``team_services``, verified team lead session, or task requester)
     and optional ``root_task`` authority binding, then executes stop idempotently **per task**
     (C16(1): both requester primary ``stop_id`` and ``team_services`` forward ``fwd:<hash>``
     arrive with distinct idempotency keys and must produce at most one cancelled ``task.result``).
-  - Early ``task.stop`` arriving before ``task.request`` is buffered (bounded, expiring at
-    frame ``expires_at``) so late admission drops immediately without claiming or starting.
-- **Lead-to-holder steering (``task.steer``, A2 / C06):**
-  - Supports all three contract actions: ``hold`` (``wakes_model: never``), ``guidance``
-    (``wakes_model: always``, with verified ``UA1_BLOBS`` attachments and ``replied_message``),
-    and ``release`` (``wakes_model: never`` unless releasing a queued task).
-  - Holder verifies sender and custody ownership, buffers early ``task.steer`` arriving before
-    ``task.request``, and verifies ``UA1_BLOBS`` attachments via ``BlobStore`` (SHA-256 + size)
-    before recording them on the worker task without hitting gateway-only ``parent_task_id``
-    attachment refusal (C06).
+  - Unconfirmed-task stop and crash recovery (C17): when a stop reaches a worker while the task
+    is still ``awaiting_custody=True``, the custody coordinator marks the task dropped so any
+    late ``custody.confirmed`` emits a compensating ``not_started`` handback (which
+    ``team_services`` closes as ``withdrawn``); and if ``team_services_task_custody`` still
+    records this agent as the ``claimed`` holder when a stop arrives for an already-stopped,
+    archived-cancelled, unconfirmed, or early-stopped task, the holder sends a compensating
+    cancelled ``task.result`` carrying the record's ``custody_token``.
+  - Early ``task.stop`` arriving before ``task.request`` is kept in a bounded in-memory buffer
+    (expiring at frame ``expires_at``; safe across restarts because ``team_services`` withdraws
+    unclaimed tasks or refuses late claims).
+- **Lead-to-holder steering (``task.steer``, A2 / C06 / C18 Option A / C20):**
+  - Outbound ``task.steer`` omits ``authority`` (C20(1)) so queued guidance never expires early
+    at token expiry.
+  - ``guidance`` checks ``mid_turn_steering_enabled(agent)`` (C20(3)), verifies ``UA1_BLOBS``
+    attachments via ``BlobStore`` (SHA-256 + size) without hitting gateway-only ``parent_task_id``
+    attachment refusal (C06), records guidance, and wakes execution.
+  - ``hold`` and ``release`` verify sender and holder, record in the replay ledger and task
+    history so future senders are never dead-lettered, and do **not** pause execution in Phase 3
+    (C18 Option A; full hold pause/deadline + ``task.account`` waits for Phase 4 per
+    ``plans/message_contract_plan.md``).
+  - Early ``task.steer`` arriving before ``task.request`` is kept in a bounded in-memory buffer
+    (C20(4): early guidance for an unadmitted task is lost if the holder process restarts after
+    acknowledging it).
 """
 
 from __future__ import annotations
@@ -39,8 +54,10 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from custom_agents.conversation_attachments import task_files_details
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
-from custom_messages.contracts.task_v1 import TaskSteering
+from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
     TaskHistoryImportance,
     TaskHistoryType,
     TaskSteeringStatus,
@@ -65,7 +82,7 @@ from custom_transport.protocol1.work_blobs import (
     decode_protocol1_attachment,
     fetch_verified_blob,
 )
-from storage.team_custody_repository import TeamCustodyRepository
+from storage.team_custody_repository import STATE_CLAIMED, TeamCustodyRepository
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -615,116 +632,141 @@ def verify_task_steer_sender_and_holder(
     return row
 
 
-# -- per-task steering hold state ---------------------------------------------------
+# -- cached team custody repository helper (C20(2)) --------------------------------
 
 
-def _held_set(agent: Any) -> set[str]:
-    held = getattr(agent, "_held_task_ids", None)
-    if not isinstance(held, set):
-        held = set()
-        agent._held_task_ids = held
-    return held
+def get_team_custody_repository(agent: Any) -> Optional[TeamCustodyRepository]:
+    """Return a cached ``TeamCustodyRepository`` for ``agent`` (avoiding per-subtask schema init)."""
 
-
-def _manager_held_set(agent: Any) -> Optional[set[str]]:
-    manager = getattr(agent, "task_manager", None)
-    if manager is None:
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge_repo = getattr(bridge, "team_custody_repo", None) if bridge is not None else None
+    if isinstance(bridge_repo, TeamCustodyRepository):
+        return bridge_repo
+    cached = getattr(agent, "_team_custody_repository", None)
+    if isinstance(cached, TeamCustodyRepository):
+        return cached
+    storage_settings = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
+    if storage_settings is None:
         return None
-    held = getattr(manager, "_steering_held_task_ids", None)
-    if not isinstance(held, set):
-        held = set()
-        try:
-            manager._steering_held_task_ids = held
-        except Exception:  # noqa: BLE001 - read-only stub
-            return None
-    return held
+    repo = TeamCustodyRepository(storage_settings)
+    with contextlib.suppress(Exception):
+        agent._team_custody_repository = repo
+    return repo
 
 
-def _hold_events(agent: Any) -> dict[str, asyncio.Event]:
-    events = getattr(agent, "_task_hold_release_events", None)
-    if not isinstance(events, dict):
-        events = {}
-        agent._task_hold_release_events = events
-    return events
+def _archived_is_cancelled(archived: Any) -> bool:
+    """Whether an archived task record from ``get_task_from_db`` ended in cancelled state (never completed)."""
 
-
-def is_task_steering_held(agent_or_manager: Any, task_id: Optional[str]) -> bool:
-    """Whether ``task_id`` is currently held by a protocol 1 ``task.steer(hold)``."""
-
-    if not task_id:
+    if isinstance(archived, Mapping):
+        raw_status = archived.get("status")
+        if isinstance(raw_status, ProgressState):
+            return raw_status is ProgressState.CANCELLED
+        if isinstance(raw_status, str) and raw_status.strip():
+            return raw_status.strip().lower() == ProgressState.CANCELLED.value
+        main_task = archived.get("main_task")
+        if main_task is not None:
+            return _task_obj_is_cancelled(main_task)
         return False
-    agent_held = getattr(agent_or_manager, "_held_task_ids", None)
-    if isinstance(agent_held, set) and task_id in agent_held:
-        return True
-    mgr_held = getattr(agent_or_manager, "_steering_held_task_ids", None)
-    if isinstance(mgr_held, set) and task_id in mgr_held:
-        return True
+    return _task_obj_is_cancelled(archived)
+
+
+def _task_obj_is_cancelled(task_or_info: Any) -> bool:
+    state = getattr(task_or_info, "state", None)
+    if isinstance(state, ProgressState):
+        return state is ProgressState.CANCELLED
+    if isinstance(state, str) and state.strip():
+        return state.strip().lower() == ProgressState.CANCELLED.value
+    task_obj = getattr(task_or_info, "task", task_or_info)
+    task_state = getattr(task_obj, "task_state", None)
+    if isinstance(task_state, Sequence) and task_state:
+        last = task_state[-1]
+        if isinstance(last, tuple) and last:
+            head = last[0]
+            if isinstance(head, ProgressState):
+                return head is ProgressState.CANCELLED
+            if isinstance(head, str):
+                return head.strip().lower() == ProgressState.CANCELLED.value
     return False
 
 
-def set_task_steering_hold(
+async def send_compensating_cancelled_result(
     agent: Any,
-    task_id: str,
     *,
-    held: bool,
-    steer_id: Optional[str] = None,
-    person_steering_id: Optional[str] = None,
+    row: Any,
+    task_id: str,
+    reason: str,
+    agent_id: str,
+    logger: logging.Logger = _LOGGER,
 ) -> bool:
-    """Set or clear protocol 1 hold state on ``task_id``; return whether state changed."""
+    """Emit a cancelled ``task.result`` carrying ``row.custody_token`` when ``team_services`` still records this agent as holder (C17)."""
 
-    agent_held = _held_set(agent)
-    mgr_held = _manager_held_set(agent)
-    events = _hold_events(agent)
-    records = getattr(agent, "_task_hold_records", None)
-    if not isinstance(records, dict):
-        records = {}
-        agent._task_hold_records = records
+    if (
+        row is None
+        or getattr(row, "state", None) != STATE_CLAIMED
+        or getattr(row, "holder_agent_id", None) != agent_id
+    ):
+        return False
+    token = getattr(row, "custody_token", None)
+    if not isinstance(token, int) or isinstance(token, bool) or token < 1:
+        return False
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    if bridge is None:
+        return False
+    now_iso = format_timestamp(utc_now())
+    cancelled_task = Task(
+        task_id=task_id,
+        parent_task_id=getattr(row, "parent_task_id", None),
+        task_state=[(ProgressState.CANCELLED, now_iso)],
+        task_type=MessageMetaType.RESPONSE,
+        problem_statement="",
+        errors=[reason] if reason else [],
+        answer=f"Conversation cancelled: {reason}",
+    )
+    requester_target = str(getattr(row, "requester_target", "") or "").strip()
+    requester_id = str(getattr(row, "requester_id", "") or "").strip()
+    conversation_id = getattr(row, "conversation_id", None)
+    if requester_target == "agent" and requester_id:
+        await bridge.send_delegated_task_result(
+            task=cancelled_task,
+            requester_agent_id=requester_id,
+            conversation_id=conversation_id,
+            custody_version=token,
+            cancel_reason="stopped",
+        )
+    elif requester_target == "edge" and requester_id and getattr(row, "delivery_ref", None):
+        await bridge.send_task_result(
+            task=cancelled_task,
+            reply_edge=requester_id,
+            delivery_ref=str(row.delivery_ref),
+            conversation_id=conversation_id,
+            custody_version=token,
+            cancel_reason="stopped",
+        )
+    else:
+        return False
+    logger.info(
+        "Sent compensating cancelled task.result so team_services closes claimed custody after stop. "
+        "event=protocol1_task_stop_compensating_result agent_id=%s task_id=%s custody_token=%d requester=%s:%s",
+        agent_id,
+        task_id,
+        token,
+        requester_target,
+        requester_id,
+    )
+    return True
 
-    if held:
-        changed = task_id not in agent_held
-        agent_held.add(task_id)
-        if mgr_held is not None:
-            mgr_held.add(task_id)
-        ev = events.get(task_id)
-        if ev is None:
-            ev = asyncio.Event()
-            events[task_id] = ev
-        ev.clear()
-        records[task_id] = {
-            "steer_id": steer_id,
-            "person_steering_id": person_steering_id,
-            "held_at": format_timestamp(utc_now()),
-        }
-        return changed
 
-    changed = task_id in agent_held
-    agent_held.discard(task_id)
-    if mgr_held is not None:
-        mgr_held.discard(task_id)
-    records.pop(task_id, None)
-    ev = events.pop(task_id, None)
-    if ev is not None:
-        ev.set()
-    return changed
+def _reply_target_for_unconfirmed_stop(coordinator: Any, task_info: Any, row: Any) -> tuple[str, str]:
+    from custom_agents.protocol1_custody_runtime import _reply_target_from_task_info
 
-
-def clear_task_steering_hold(agent: Any, task_id: str) -> bool:
-    """Release and discard any active hold state when ``task_id`` ends or is cancelled."""
-
-    return set_task_steering_hold(agent, task_id, held=False)
-
-
-async def wait_while_task_held(agent: Any, task_id: Optional[str]) -> None:
-    """Pause at a safe tool checkpoint while ``task_id`` is held (exits on release, guidance, or stop)."""
-
-    if not task_id or not is_task_steering_held(agent, task_id):
-        return
-    events = _hold_events(agent)
-    ev = events.get(task_id)
-    if ev is None:
-        ev = asyncio.Event()
-        events[task_id] = ev
-    await ev.wait()
+    awaiting_meta = getattr(coordinator, "_awaiting_meta", None)
+    task_id = task_info.task.task_id
+    if isinstance(awaiting_meta, Mapping) and task_id in awaiting_meta:
+        meta = awaiting_meta[task_id]
+        return str(meta.reply_target), str(meta.reply_id)
+    if row is not None and getattr(row, "requester_target", None) and getattr(row, "requester_id", None):
+        return str(row.requester_target), str(row.requester_id)
+    return _reply_target_from_task_info(task_info)
 
 
 # -- verified protocol 1 task.steer attachments (C06) -------------------------------
@@ -812,28 +854,29 @@ async def apply_protocol1_task_steer(
     blob_store: Optional[BlobStore],
     logger: logging.Logger = _LOGGER,
 ) -> str:
-    """Apply a verified ``task.steer`` (``hold``, ``guidance``, or ``release``) to an admitted task."""
+    """Apply a verified ``task.steer`` (``hold``, ``guidance``, or ``release``) to an admitted task.
+
+    Per C18 Option A (``plans/message_contract_plan.md`` Phase 3 scope):
+    - ``hold`` and ``release`` are accepted and recorded in task history (never dead-lettered),
+      without pausing execution until Phase 4 introduces bounded holds and ``task.account``.
+    - ``guidance`` enforces ``mid_turn_steering_enabled(agent)`` (C20(3)), verifies ``UA1_BLOBS``
+      attachments (C06), deduplicates by ``steer_id``, records guidance history, and wakes execution.
+    """
 
     from custom_agents.pending_work_runtime import schedule_pending_work
     from custom_agents.task_steering_runtime import (
         _record_guidance_history,
         _saved_proactive_guidance,
+        mid_turn_steering_enabled,
     )
 
     task_id = task_info.task.task_id
     if decoded.action_type == "hold":
-        set_task_steering_hold(
-            agent,
-            task_id,
-            held=True,
-            steer_id=decoded.steer_id,
-            person_steering_id=decoded.person_steering_id,
-        )
         entry = await _run_tm_op(
             agent.task_manager,
             agent.task_manager.append_history_entry,
             task_id,
-            "Task held at next safe checkpoint by protocol 1 steering.",
+            "Protocol 1 steering hold recorded (hold pause waits for Phase 4).",
             entry_type=TaskHistoryType.TASK_EVENT,
             importance=TaskHistoryImportance.HIGH,
             details={
@@ -844,17 +887,15 @@ async def apply_protocol1_task_steer(
             },
         )
         if entry is None:
-            clear_task_steering_hold(agent, task_id)
             raise DeliveryRefused("task_closed", task_id=task_id)
-        return "held"
+        return "hold_recorded"
 
     if decoded.action_type == "release":
-        was_held = set_task_steering_hold(agent, task_id, held=False)
         entry = await _run_tm_op(
             agent.task_manager,
             agent.task_manager.append_history_entry,
             task_id,
-            "Task hold released by protocol 1 steering.",
+            "Protocol 1 steering release recorded.",
             entry_type=TaskHistoryType.TASK_EVENT,
             importance=TaskHistoryImportance.HIGH,
             details={
@@ -866,11 +907,18 @@ async def apply_protocol1_task_steer(
         )
         if entry is None:
             raise DeliveryRefused("task_closed", task_id=task_id)
-        if was_held and task_id in list(getattr(agent.task_manager.task_state, "task_queue", ()) or ()):
-            schedule_pending_work(agent)
-        return "released"
+        return "release_recorded"
 
     # action_type == "guidance"
+    if not mid_turn_steering_enabled(agent):
+        logger.info(
+            "Refused protocol 1 task.steer guidance because mid-turn steering is disabled for this agent. "
+            "event=holder_task_steer_disabled agent_id=%s task_id=%s steer_id=%s",
+            getattr(agent, "id", "-"),
+            task_id,
+            decoded.steer_id,
+        )
+        raise DeliveryRefused("task_closed", task_id=task_id)
     text = (decoded.guidance_text or "").strip()
     if not text:
         raise DeliveryRefused("task_unknown", task_id=task_id)
@@ -880,7 +928,6 @@ async def apply_protocol1_task_steer(
         agent._processed_task_steering_ids = seen
     _saved, saved_keys = _saved_proactive_guidance(task_info)
     if decoded.steer_id in seen or decoded.steer_id in saved_keys:
-        set_task_steering_hold(agent, task_id, held=False)
         return "duplicate_guidance"
 
     verified_attachments = await verify_and_keep_protocol1_steer_attachments(
@@ -911,8 +958,6 @@ async def apply_protocol1_task_steer(
         pending_map = {}
         agent._pending_proactive_task_steering = pending_map
     pending_map.setdefault(task_id, []).append(steering)
-    # Guidance clears any active hold and wakes queued/paused execution (wakes_model: always).
-    set_task_steering_hold(agent, task_id, held=False)
     schedule_pending_work(agent)
     return "guidance_applied"
 
@@ -939,7 +984,10 @@ class Protocol1ControlCoordinator:
         self._logger = logger
         self._early_stops: OrderedDict[str, EarlyStopEntry] = OrderedDict()
         self._early_steers: OrderedDict[str, list[DecodedTaskSteer]] = OrderedDict()
-        self._stopped_tasks: OrderedDict[str, datetime] = OrderedDict()
+        # Maps task_id -> (stopped_at, response_sent) so duplicate stops (primary + fwd:<hash>)
+        # produce at most one cancelled task.result while still allowing a late forwarded stop
+        # to close a previously unconfirmed stop once team_services confirms custody (C16/C17).
+        self._stopped_tasks: OrderedDict[str, tuple[datetime, bool]] = OrderedDict()
         self._task_locks: dict[str, asyncio.Lock] = {}
         self._task_lock_refs: dict[str, int] = {}
 
@@ -976,16 +1024,22 @@ class Protocol1ControlCoordinator:
         for tid in expired_steer_tasks:
             self._early_steers.pop(tid, None)
 
-    def record_task_stopped(self, task_id: str) -> None:
+    def record_task_stopped(self, task_id: str, *, response_sent: bool = False) -> None:
         self._early_stops.pop(task_id, None)
         self._early_steers.pop(task_id, None)
-        self._stopped_tasks[task_id] = _utc(self._clock())
+        prev = self._stopped_tasks.get(task_id)
+        merged_sent = bool(response_sent) or (prev is not None and prev[1])
+        self._stopped_tasks[task_id] = (_utc(self._clock()), merged_sent)
         self._stopped_tasks.move_to_end(task_id)
         while len(self._stopped_tasks) > self._max_stopped_entries:
             self._stopped_tasks.popitem(last=False)
 
     def is_task_stopped(self, task_id: str) -> bool:
         return task_id in self._stopped_tasks
+
+    def has_sent_stop_response(self, task_id: str) -> bool:
+        entry = self._stopped_tasks.get(task_id)
+        return bool(entry is not None and entry[1])
 
     def consume_early_stop(self, task_id: str) -> Optional[EarlyStopEntry]:
         self._prune_expired()
@@ -1034,13 +1088,14 @@ class Protocol1ControlCoordinator:
         team_custody_repo: Optional[TeamCustodyRepository],
         team_id: str,
     ) -> str:
-        """Handle one verified protocol 1 ``task.stop`` on ``work.control.<agent>`` (C16(1))."""
+        """Handle one verified protocol 1 ``task.stop`` on ``work.control.<agent>`` (C16(1)/C17/C20(2))."""
 
         from custom_agents.control_runtime import stop_task_execution
 
         async with self._task_lock(decoded.task_id):
             task_info = await _run_tm_op(agent.task_manager, agent.task_manager.get_task_info, decoded.task_id)
-            verify_task_stop_sender(
+            row = await asyncio.to_thread(
+                verify_task_stop_sender,
                 verified,
                 team_custody_repo=team_custody_repo,
                 team_id=team_id,
@@ -1048,9 +1103,31 @@ class Protocol1ControlCoordinator:
                 task_info=task_info,
                 logger=self._logger,
             )
-            # C16(1): requester primary stop_id and team_services forward fwd:<hash> both pass
-            # replay checks; key local stop idempotency on task_id so at most one stop & result runs.
+            reason = decoded.reason or "Task stopped by requester."
+            # C16(1)/C17: requester primary stop_id and team_services forward fwd:<hash> both pass
+            # replay checks; key local stop idempotency on task_id so a normal confirmed stop sends
+            # at most one cancelled task.result, while a previously unconfirmed stop still answers
+            # team_services once custody is recorded as claimed by this agent.
             if decoded.task_id in self._stopped_tasks:
+                _, already_sent = self._stopped_tasks[decoded.task_id]
+                if not already_sent:
+                    archived = await _run_tm_op(
+                        agent.task_manager,
+                        agent.task_manager.get_task_from_db,
+                        decoded.task_id,
+                    )
+                    if archived is None or _archived_is_cancelled(archived):
+                        sent = await send_compensating_cancelled_result(
+                            agent,
+                            row=row,
+                            task_id=decoded.task_id,
+                            reason=reason,
+                            agent_id=self._agent_id,
+                            logger=self._logger,
+                        )
+                        if sent:
+                            self.record_task_stopped(decoded.task_id, response_sent=True)
+                            return "already_stopped"
                 self._logger.info(
                     "Ignored duplicate task.stop for task already stopped locally. "
                     "event=protocol1_task_stop_duplicate_task agent_id=%s task_id=%s stop_id=%s",
@@ -1067,12 +1144,61 @@ class Protocol1ControlCoordinator:
                     task_info.state,
                 )
                 if is_terminal:
-                    self.record_task_stopped(decoded.task_id)
+                    sent = False
+                    if _task_obj_is_cancelled(task_info):
+                        sent = await send_compensating_cancelled_result(
+                            agent,
+                            row=row,
+                            task_id=decoded.task_id,
+                            reason=reason,
+                            agent_id=self._agent_id,
+                            logger=self._logger,
+                        )
+                    self.record_task_stopped(decoded.task_id, response_sent=sent)
                     return "already_terminal"
-                clear_task_steering_hold(agent, decoded.task_id)
-                reason = decoded.reason or "Task stopped by requester."
+
                 awaiting_custody = bool(getattr(task_info, "awaiting_custody", False))
                 coordinator = getattr(agent, "_protocol1_custody_coordinator", None)
+                row_confirmed_to_self = bool(
+                    row is not None
+                    and getattr(row, "state", None) == STATE_CLAIMED
+                    and getattr(row, "holder_agent_id", None) == self._agent_id
+                    and isinstance(getattr(row, "custody_token", None), int)
+                    and int(row.custody_token) >= 1
+                )
+                if awaiting_custody:
+                    reply_target, reply_id = _reply_target_for_unconfirmed_stop(coordinator, task_info, row)
+                    info_seq = int(getattr(task_info, "custody_sequence", 0) or 0)
+                    info_token = int(getattr(task_info, "custody_token", 0) or 0)
+                    if coordinator is not None:
+                        coordinator.record_unconfirmed_stop(
+                            decoded.task_id,
+                            reply_target=reply_target,
+                            reply_id=reply_id,
+                            sequence=info_seq if info_seq > 0 else None,
+                            custody_token=info_token,
+                        )
+                    await stop_task_execution(
+                        agent,
+                        task_info=task_info,
+                        reason=reason,
+                        cascade_to_subtasks=decoded.cascade_to_subtasks,
+                        command_id=decoded.stop_id,
+                        send_response=False,
+                    )
+                    sent = False
+                    if row_confirmed_to_self:
+                        sent = await send_compensating_cancelled_result(
+                            agent,
+                            row=row,
+                            task_id=decoded.task_id,
+                            reason=reason,
+                            agent_id=self._agent_id,
+                            logger=self._logger,
+                        )
+                    self.record_task_stopped(decoded.task_id, response_sent=sent)
+                    return "stopped_unconfirmed"
+
                 if coordinator is not None:
                     coordinator.record_task_closed(decoded.task_id)
                 await stop_task_execution(
@@ -1081,11 +1207,10 @@ class Protocol1ControlCoordinator:
                     reason=reason,
                     cascade_to_subtasks=decoded.cascade_to_subtasks,
                     command_id=decoded.stop_id,
-                    # Do not emit task.result when custody was never confirmed yet.
-                    send_response=not awaiting_custody,
+                    send_response=True,
                 )
-                self.record_task_stopped(decoded.task_id)
-                return "stopped_unconfirmed" if awaiting_custody else "stopped"
+                self.record_task_stopped(decoded.task_id, response_sent=True)
+                return "stopped"
 
             archived = await _run_tm_op(
                 agent.task_manager,
@@ -1093,16 +1218,40 @@ class Protocol1ControlCoordinator:
                 decoded.task_id,
             )
             if archived is not None:
-                self.record_task_stopped(decoded.task_id)
+                sent = False
+                if _archived_is_cancelled(archived):
+                    sent = await send_compensating_cancelled_result(
+                        agent,
+                        row=row,
+                        task_id=decoded.task_id,
+                        reason=reason,
+                        agent_id=self._agent_id,
+                        logger=self._logger,
+                    )
+                self.record_task_stopped(decoded.task_id, response_sent=sent)
                 return "already_archived"
 
+            # C17 sibling path 2: early stop for a task already confirmed to this agent (e.g. by
+            # reassignment) must still answer team_services while keeping the early stop buffered.
+            sent_early = await send_compensating_cancelled_result(
+                agent,
+                row=row,
+                task_id=decoded.task_id,
+                reason=reason,
+                agent_id=self._agent_id,
+                logger=self._logger,
+            )
             self._buffer_early_stop(decoded)
+            if sent_early:
+                self._stopped_tasks[decoded.task_id] = (_utc(self._clock()), True)
+                self._stopped_tasks.move_to_end(decoded.task_id)
             self._logger.info(
                 "Buffered early task.stop arriving before task.request admission. "
-                "event=protocol1_early_task_stop_buffered agent_id=%s task_id=%s stop_id=%s",
+                "event=protocol1_early_task_stop_buffered agent_id=%s task_id=%s stop_id=%s compensating_sent=%s",
                 self._agent_id,
                 decoded.task_id,
                 decoded.stop_id,
+                sent_early,
             )
             return "buffered_early_stop"
 
@@ -1116,11 +1265,12 @@ class Protocol1ControlCoordinator:
         team_id: str,
         blob_store: Optional[BlobStore],
     ) -> str:
-        """Handle one verified protocol 1 ``task.steer`` on ``work.control.<agent>``."""
+        """Handle one verified protocol 1 ``task.steer`` on ``work.control.<agent>`` (C20(2))."""
 
         async with self._task_lock(decoded.task_id):
             task_info = await _run_tm_op(agent.task_manager, agent.task_manager.get_task_info, decoded.task_id)
-            verify_task_steer_sender_and_holder(
+            await asyncio.to_thread(
+                verify_task_steer_sender_and_holder,
                 verified,
                 team_custody_repo=team_custody_repo,
                 team_id=team_id,
@@ -1191,22 +1341,23 @@ async def send_protocol1_task_stop(
     cascade_to_subtasks: bool = True,
     authority: Optional[Any] = None,
 ) -> PublishAttemptResult:
-    """Send a signed protocol 1 ``task.stop`` to ``holder_agent_id`` (with ``work.team`` copy) or directly to ``work.team``."""
+    """Send a signed protocol 1 ``task.stop`` without an authority token (C20(1)).
 
+    Handlers verify the signed sender (lead session, requester, or ``team_services``), so
+    omitting the optional authority token prevents ``Protocol1DurableOutbox`` from cutting the
+    entry's lifetime short at token expiry while NATS is unavailable.
+    """
+
+    _ = authority
     bridge = _require_work_bridge(agent, "task.stop")
     resolved_stop_id = stop_id or deterministic_stop_id(task_id)
-    bridge_clock = getattr(bridge, "_clock", utc_now)
-    live_authority = extract_unexpired_authority(
-        authority,
-        now=bridge_clock() if callable(bridge_clock) else utc_now(),
-    )
     result: PublishAttemptResult = await bridge.send_task_stop(
         task_id=task_id,
         stop_id=resolved_stop_id,
         reason=reason,
         cascade_to_subtasks=cascade_to_subtasks,
         holder_agent_id=holder_agent_id,
-        authority=live_authority,
+        authority=None,
     )
     return result
 
@@ -1225,14 +1376,10 @@ async def send_protocol1_task_steer(
     person_steering_id: Optional[str] = None,
     authority: Optional[Any] = None,
 ) -> PublishAttemptResult:
-    """Send a signed protocol 1 ``task.steer`` (``hold``, ``guidance``, or ``release``) to ``holder_agent_id``."""
+    """Send a signed protocol 1 ``task.steer`` without an authority token (C20(1))."""
 
+    _ = authority
     bridge = _require_work_bridge(agent, "task.steer")
-    bridge_clock = getattr(bridge, "_clock", utc_now)
-    live_authority = extract_unexpired_authority(
-        authority,
-        now=bridge_clock() if callable(bridge_clock) else utc_now(),
-    )
     result: PublishAttemptResult = await bridge.send_task_steer(
         holder_agent_id=holder_agent_id,
         task_id=task_id,
@@ -1243,7 +1390,7 @@ async def send_protocol1_task_steer(
         attachments=attachments,
         replied_message=replied_message,
         person_steering_id=person_steering_id,
-        authority=live_authority,
+        authority=None,
     )
     return result
 
@@ -1263,19 +1410,17 @@ __all__ = [
     "apply_protocol1_task_steer",
     "build_task_steer_body",
     "build_task_stop_body",
-    "clear_task_steering_hold",
     "decode_task_steer",
     "decode_task_stop",
     "deterministic_steer_id",
     "deterministic_stop_id",
     "extract_unexpired_authority",
-    "is_task_steering_held",
+    "get_team_custody_repository",
     "normalize_control_id",
+    "send_compensating_cancelled_result",
     "send_protocol1_task_steer",
     "send_protocol1_task_stop",
-    "set_task_steering_hold",
     "verify_and_keep_protocol1_steer_attachments",
     "verify_task_steer_sender_and_holder",
     "verify_task_stop_sender",
-    "wait_while_task_held",
 ]

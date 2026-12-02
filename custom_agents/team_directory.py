@@ -355,12 +355,12 @@ async def _still_waiting(agent: Any, task_id: str, departed_id: str) -> bool:
     """
 
     from custom_agents.delegated_work_runtime import delegated_tasks, send_worker_stop
+    from custom_agents.protocol1_control_work import get_team_custody_repository
     from storage.delegated_task_repository import DELEGATED_QUEUED
     from storage.team_custody_repository import (
         STATE_EXPIRED_UNSENT,
         STATE_QUEUED,
         STATE_WITHDRAWN,
-        TeamCustodyRepository,
     )
 
     def kept(why: str, event: str, holder: Optional[str] = None) -> bool:
@@ -372,12 +372,8 @@ async def _still_waiting(agent: Any, task_id: str, departed_id: str) -> bool:
     def _read_records() -> tuple[Any, Any]:
         team_id = str(agent.team_id)
         record = delegated_tasks(agent).get(team_id, task_id)
-        storage_settings = getattr(agent.task_manager, "storage_settings", None)
-        custody_row = (
-            TeamCustodyRepository(storage_settings).get(team_id, task_id)
-            if storage_settings is not None
-            else None
-        )
+        custody_repo = get_team_custody_repository(agent)
+        custody_row = custody_repo.get(team_id, task_id) if custody_repo is not None else None
         return record, custody_row
 
     try:
