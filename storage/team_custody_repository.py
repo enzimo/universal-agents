@@ -1736,6 +1736,11 @@ class TeamCustodyRepository:
                 status = ReplayStatus.NEW
 
             prior_holder = row.holder_agent_id or sender_agent_id
+            # C43: An early unconfirmed not_started handback on STATE_QUEUED abandons the attempt before
+            # task.claimed reached team_services. Advance custody_token by 1 so the abandoned attempt
+            # consumes an epoch matching the worker's post-timeout min_custody_token floor (max(2, token+1)),
+            # ensuring attempt 2 on the same worker receives custody_token = 2 instead of stale token 1.
+            next_custody_token = row.custody_token + 1 if early_queued_handback else row.custody_token
 
             # F13: Only terminally fail an edge-bound task on not_started handback when
             # reason=='custody_confirmation_timeout' and target_kind=='agent' (no agent requester or
@@ -1756,6 +1761,7 @@ class TeamCustodyRepository:
                             progress_state = 'failed',
                             prior_holder_agent_id = {p},
                             last_handback_id = {p},
+                            custody_token = {p},
                             holder_agent_id = NULL,
                             holder_runtime_id = NULL,
                             holder_agent_type = NULL,
@@ -1771,6 +1777,7 @@ class TeamCustodyRepository:
                         STATE_FAILED,
                         prior_holder,
                         normalized_handback_id,
+                        next_custody_token,
                         now_text,
                         now_text,
                         now_text,
@@ -1794,6 +1801,7 @@ class TeamCustodyRepository:
                         progress_state = 'not_started',
                         prior_holder_agent_id = {p},
                         last_handback_id = {p},
+                        custody_token = {p},
                         holder_agent_id = NULL,
                         holder_runtime_id = NULL,
                         holder_agent_type = NULL,
@@ -1802,7 +1810,15 @@ class TeamCustodyRepository:
                         team_view_dirty = 1,
                         updated_at = {p}
                     WHERE team_id = {p} AND task_id = {p}""",
-                (STATE_HANDED_BACK, prior_holder, normalized_handback_id, now_text, team_id, task_id),
+                (
+                    STATE_HANDED_BACK,
+                    prior_holder,
+                    normalized_handback_id,
+                    next_custody_token,
+                    now_text,
+                    team_id,
+                    task_id,
+                ),
             )
             updated = self._select_one(conn, team_id, task_id)
             conn.commit()

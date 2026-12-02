@@ -3517,3 +3517,396 @@ def test_f26_sec4_sec5_recipient_role_and_cancelled_custody_refusal(tmp_path: Pa
             receiver_is_lead=True,
         )
     assert exc_dep_res.value.reason == "not_holder"
+
+
+@pytest.mark.asyncio
+async def test_c43_early_queued_timeout_handback_advances_custody_token_for_attempt2_same_worker(
+    tmp_path: Path,
+) -> None:
+    """C43: Early queued not_started handback advances custody_token from 0 -> 1 so attempt 2
+    claimed by the same worker issues custody_token=2 >= min_custody_token(2) and confirms cleanly."""
+
+    from storage.team_custody_repository import STATE_FAILED
+
+    clock = _FakeClock(NOW)
+    env = _build_identities(tmp_path / "trust", clock)
+    trust: TrustStore = env["trust"]
+    gw_id: HostIdentity = env["gw"]
+    ts_id: HostIdentity = env["ts"]
+    worker_id: HostIdentity = env["worker"]
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c43.db")))
+    custody_repo = TeamCustodyRepository(storage)
+    manager = TaskManager(storage_settings=storage)
+    manager.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
+    root_auth = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref="p-alice11111111111111111",
+        root_task_id="root_c43",
+        request_id="req_c43",
+        issued=clock.now,
+    )
+
+    # 1. Attempt 1 dispatched to named worker_1 (STATE_QUEUED, custody_token=0).
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_c43",
+            root_task_id="root_c43",
+            parent_task_id="root_c43",
+            request_id="req_c43",
+            task_number=1,
+            origin="delegation",
+            requester_id="lead_1",
+            requester_target="agent",
+            target_kind="agent",
+            target_id="worker_1",
+            dispatch_message_id="msg_c43_1",
+            authority_token=root_auth,
+            person_ref="p-alice11111111111111111",
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
+    )
+
+    # Worker admits attempt 1 locally (awaiting_custody=True), and times out BEFORE task.claimed reaches team_services.
+    manager.add_task(
+        Task(task_id="task_c43", parent_task_id="root_c43", task_type=MessageMetaType.REQUEST, problem_statement="Attempt 1"),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1"),
+        MessageMeta(from_agent_name="lead_1"),
+        owner_person_id="usr_alice",
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(clock.now),
+        protocol1_root_task_id="root_c43",
+        protocol1_origin="delegation",
+    )
+
+    early_handbacks: list[Any] = []
+
+    async def _send_early_handback(tid: str, _rt: str, _rid: str) -> None:
+        res = custody_repo.record_task_handback_copy(
+            team_id=TEAM,
+            task_id=tid,
+            sender_agent_id="worker_1",
+            disposition="not_started",
+            handback_custody_token=None,
+            reason=CONFIRMATION_TIMEOUT_REASON,
+            handback_id="hb_c43_1",
+            sender_roles=frozenset({"worker_host"}),
+            sender_agent_types=frozenset({"Researcher"}),
+            sender_agent_type="Researcher",
+            sender_session_role="worker",
+            now=clock.now + timedelta(seconds=60),
+        )
+        early_handbacks.append(res)
+
+    confirmed: list[str] = []
+    coord = Protocol1CustodyCoordinator(
+        agent_id="worker_1",
+        task_manager=manager,
+        on_timeout_handback=_send_early_handback,
+        on_confirmed=confirmed.append,
+        ack_wait_seconds=0.02,
+        clock=clock,
+    )
+    await coord.register_awaiting_task("task_c43", reply_target="agent", reply_id="lead_1", root_task_id="root_c43")
+    await asyncio.sleep(0.08)
+
+    assert len(early_handbacks) == 1
+    hb = early_handbacks[0]
+    assert hb.applied is True and hb.record is not None
+    assert hb.record.state == STATE_HANDED_BACK
+    assert hb.record.custody_token == 1
+    assert manager.get_task_info("task_c43") is None
+
+    # 2. Requester redispatches attempt 2 -> same worker_1 admits and claims it -> custody_token=2.
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_c43",
+            root_task_id="root_c43",
+            parent_task_id="root_c43",
+            request_id="req_c43",
+            task_number=1,
+            origin="delegation",
+            requester_id="lead_1",
+            requester_target="agent",
+            target_kind="agent",
+            target_id="worker_1",
+            dispatch_message_id="msg_c43_2",
+            authority_token=root_auth,
+            person_ref="p-alice11111111111111111",
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(minutes=20),
+            now=clock.now + timedelta(seconds=65),
+        )
+    )
+    manager.add_task(
+        Task(task_id="task_c43", parent_task_id="root_c43", task_type=MessageMetaType.REQUEST, problem_statement="Attempt 2"),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1"),
+        MessageMeta(from_agent_name="lead_1"),
+        owner_person_id="usr_alice",
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(clock.now + timedelta(seconds=65)),
+        protocol1_root_task_id="root_c43",
+        protocol1_origin="delegation",
+    )
+    await coord.register_awaiting_task(
+        "task_c43",
+        reply_target="agent",
+        reply_id="lead_1",
+        root_task_id="root_c43",
+        fresh_admission=True,
+        arm_timer=False,
+    )
+    claim2 = custody_repo.process_claim(
+        team_id=TEAM,
+        task_id="task_c43",
+        claimant_agent_id="worker_1",
+        claimant_runtime_id=worker_id.runtime,
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=clock.now + timedelta(seconds=66),
+    )
+    assert claim2.decision == "confirmed" and claim2.record is not None
+    assert claim2.record.custody_token == 2
+    assert claim2.record.custody_sequence == 1
+
+    conf_frame = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.confirmed",
+        team=TEAM,
+        body={
+            "task_id": "task_c43",
+            "custody_token": claim2.record.custody_token,
+            "sequence": claim2.record.custody_sequence,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        authority=root_auth,
+        issued_at=clock.now + timedelta(seconds=66),
+    )
+    verified = _make_delivery(
+        trust,
+        conf_frame,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+        receiver_scope=f"agent:{TEAM}:worker_1",
+        now=clock.now + timedelta(seconds=66),
+    ).verified
+    outcome = await coord.handle_custody_confirmed(
+        decode_custody_confirmed(verified, connection_class="connected"),
+        verified,
+        host_connection_class="connected",
+        person_resolver=lambda pref: "usr_alice" if pref == "p-alice11111111111111111" else None,
+    )
+    assert outcome == "confirmed"
+    info2 = manager.get_task_info("task_c43")
+    assert info2 is not None and info2.awaiting_custody is False
+    assert info2.custody_token == 2
+    assert confirmed == ["task_c43"]
+
+    # 3. Early queued edge-bound named-agent confirmation timeout (STATE_FAILED) also advances custody_token 0 -> 1.
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_c43_edge",
+            root_task_id="task_c43_edge",
+            parent_task_id=None,
+            request_id="req_c43_edge",
+            task_number=1,
+            origin="person_request",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead_1",
+            dispatch_message_id="msg_c43_edge_1",
+            authority_token=None,
+            person_ref="p-alice11111111111111111",
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
+    )
+    edge_early_hb = custody_repo.record_task_handback_copy(
+        team_id=TEAM,
+        task_id="task_c43_edge",
+        sender_agent_id="lead_1",
+        disposition="not_started",
+        handback_custody_token=None,
+        reason=CONFIRMATION_TIMEOUT_REASON,
+        handback_id="hb_c43_edge_1",
+        sender_roles=frozenset({"lead_host"}),
+        sender_agent_types=frozenset(),
+        sender_agent_type="TeamArchitect",
+        sender_session_role="lead",
+        now=clock.now + timedelta(seconds=60),
+    )
+    assert edge_early_hb.applied is True and edge_early_hb.record is not None
+    assert edge_early_hb.record.state == STATE_FAILED
+    assert edge_early_hb.record.custody_token == 1
+
+    await coord.close()
+
+
+@pytest.mark.asyncio
+async def test_c45_confirmation_timeout_transient_handback_failure_rearms_and_recovers(
+    tmp_path: Path,
+) -> None:
+    """C45: A transient failure in _on_timeout_handback re-arms a bounded retry timer instead of
+    stranding the awaiting_custody task until restart, and stops cleanly on close()."""
+
+    clock = _FakeClock(NOW)
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c45.db")))
+    manager = TaskManager(storage_settings=storage)
+    manager.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
+    manager.add_task(
+        Task(task_id="task_c45", parent_task_id="root_c45", task_type=MessageMetaType.REQUEST, problem_statement="Retry"),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1"),
+        MessageMeta(from_agent_name="lead_1"),
+        owner_person_id="usr_alice",
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(clock.now),
+        protocol1_root_task_id="root_c45",
+        protocol1_origin="delegation",
+    )
+
+    attempts = [0]
+    succeeded = asyncio.Event()
+    dropped_events: list[tuple[str, str]] = []
+
+    async def _flaky_handback(_tid: str, _rt: str, _rid: str) -> None:
+        attempts[0] += 1
+        if attempts[0] < 3:
+            raise RuntimeError(f"transient db lock #{attempts[0]}")
+        succeeded.set()
+
+    coord = Protocol1CustodyCoordinator(
+        agent_id="worker_1",
+        task_manager=manager,
+        on_timeout_handback=_flaky_handback,
+        on_dropped=lambda tid, reason: dropped_events.append((tid, reason)),
+        ack_wait_seconds=0.02,
+        clock=clock,
+    )
+    await coord.register_awaiting_task("task_c45", reply_target="agent", reply_id="lead_1", root_task_id="root_c45")
+
+    await asyncio.wait_for(succeeded.wait(), timeout=2.0)
+    # Wait briefly for drop_unconfirmed_protocol1_task and timer cleanup after handback succeeds.
+    for _ in range(50):
+        if manager.get_task_info("task_c45") is None and coord.active_timer_count == 0:
+            break
+        await asyncio.sleep(0.01)
+
+    assert attempts[0] == 3
+    assert manager.get_task_info("task_c45") is None
+    assert coord.active_timer_count == 0
+    assert dropped_events == [("task_c45", CONFIRMATION_TIMEOUT_REASON)]
+
+    # Verify close() prevents any further retry timers from being armed.
+    manager.add_task(
+        Task(task_id="task_c45_close", parent_task_id="root_c45", task_type=MessageMetaType.REQUEST, problem_statement="Close"),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1"),
+        MessageMeta(from_agent_name="lead_1"),
+        owner_person_id="usr_alice",
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(clock.now),
+        protocol1_root_task_id="root_c45",
+        protocol1_origin="delegation",
+    )
+    await coord.close()
+    coord.arm_confirmation_timer("task_c45_close", delay_seconds=0.01)
+    assert coord.active_timer_count == 0
+
+
+@pytest.mark.asyncio
+async def test_c46_stop_pool_receiver_during_pool_start_stops_pool_immediately(
+    tmp_path: Path,
+) -> None:
+    """C46: If stop_pool_receiver() is called while await pool_rx.start() is suspended,
+    AgentProtocol1WorkBridge.run() stops pool_rx immediately once start() returns."""
+
+    clock = _FakeClock(NOW)
+    env = _build_identities(tmp_path / "trust", clock)
+    worker_id: HostIdentity = env["worker"]
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c46.db")))
+    outbox = Protocol1DurableOutbox(
+        repository=Protocol1DurableOutboxRepository(storage),
+        js=SimpleNamespace(),
+        identity_provider=lambda: worker_id,
+        owner_scope=f"host:{TEAM}:worker-host-1",
+        clock=clock,
+    )
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="worker_1",
+        agent_role="worker",
+        outbox=outbox,
+        replay_ledger=Protocol1ReplayLedger(storage, receiver_scope=f"agent:{TEAM}:worker_1"),
+        identity_provider=lambda: worker_id,
+        on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
+        owns_outbox_drainer=False,
+        clock=clock,
+    )
+
+    pool_start_entered = asyncio.Event()
+    release_pool_start = asyncio.Event()
+    pool_stop_called = asyncio.Event()
+    pool_stop_count = [0]
+
+    class _NoopRx:
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    class _SlowPoolRx:
+        async def start(self) -> None:
+            pool_start_entered.set()
+            await release_pool_start.wait()
+
+        async def stop(self) -> None:
+            pool_stop_count[0] += 1
+            pool_stop_called.set()
+
+    bridge.build_receivers = lambda **_kw: (_NoopRx(), _NoopRx())  # type: ignore[method-assign]
+    bridge.build_pool_receiver = lambda **_kw: _SlowPoolRx()  # type: ignore[method-assign]
+    fake_host = SimpleNamespace(
+        nc=SimpleNamespace(jetstream=lambda: SimpleNamespace()),
+        live=SimpleNamespace(identity=worker_id),
+        identity=worker_id,
+        trust=SimpleNamespace(partition_count=8),
+        dead_letter_setter=lambda: SimpleNamespace(),
+        refresh_trust=lambda: None,
+    )
+    stop = asyncio.Event()
+    run_task = asyncio.create_task(bridge.run(fake_host, stop))
+
+    await asyncio.wait_for(pool_start_entered.wait(), timeout=2.0)
+    # Call stop_pool_receiver() while pool_rx.start() is suspended (before _active_pool_rx is set).
+    stopped_immediately = await bridge.stop_pool_receiver()
+    assert stopped_immediately is False
+    assert bridge._pool_stopped is True
+
+    # Release pool_rx.start(); bridge.run() must immediately stop pool_rx and keep _active_pool_rx=None.
+    release_pool_start.set()
+    await asyncio.wait_for(pool_stop_called.wait(), timeout=2.0)
+    assert bridge._active_pool_rx is None
+    assert pool_stop_count[0] == 1
+
+    stop.set()
+    await asyncio.wait_for(run_task, timeout=2.0)
+    # Stopping bridge.run() must NOT double-stop pool_rx.
+    assert pool_stop_count[0] == 1

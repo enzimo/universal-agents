@@ -67,6 +67,8 @@ from storage.team_custody_repository import (
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_CUSTODY_ACK_WAIT_SECONDS = 60.0
+DEFAULT_CONFIRMATION_TIMEOUT_RETRY_BASE_SECONDS = 1.0
+DEFAULT_CONFIRMATION_TIMEOUT_RETRY_MAX_SECONDS = 30.0
 DEFAULT_MAX_BUFFERED_CUSTODY_EVENTS = 2048
 CONFIRMATION_TIMEOUT_REASON = "custody_confirmation_timeout"
 _EDGE_ROUTE_PREFIX = "edge:"
@@ -260,6 +262,7 @@ class Protocol1CustodyCoordinator:
         self._awaiting_timers: dict[str, asyncio.Task[None]] = {}
         self._task_locks: dict[str, asyncio.Lock] = {}
         self._task_lock_refs: dict[str, int] = {}
+        self._closed = False
 
     @contextlib.asynccontextmanager
     async def _task_lock(self, task_id: str) -> Any:
@@ -671,13 +674,28 @@ class Protocol1CustodyCoordinator:
         """Arm (or replace) the confirmation-wait timeout timer for ``task_id``."""
 
         self._cancel_timer(task_id)
+        if self._closed:
+            return
         delay = self._ack_wait_seconds if delay_seconds is None else max(0.0, float(delay_seconds))
         self._awaiting_timers[task_id] = asyncio.create_task(
             self._run_confirmation_timer(task_id, delay),
             name=f"p1_custody_wait_{self._agent_id}_{task_id}",
         )
 
-    async def _run_confirmation_timer(self, task_id: str, delay_seconds: float) -> None:
+    def _timeout_retry_delay(self, retry_attempt: int) -> float:
+        base = min(self._ack_wait_seconds, DEFAULT_CONFIRMATION_TIMEOUT_RETRY_BASE_SECONDS)
+        cap = min(self._ack_wait_seconds, DEFAULT_CONFIRMATION_TIMEOUT_RETRY_MAX_SECONDS)
+        return min(cap, base * float(1 << min(max(retry_attempt - 1, 0), 5)))
+
+    async def _run_confirmation_timer(
+        self,
+        task_id: str,
+        delay_seconds: float,
+        *,
+        retry_attempt: int = 0,
+    ) -> None:
+        rearm_delay: Optional[float] = None
+        next_retry_attempt = retry_attempt
         try:
             if delay_seconds > 0:
                 await asyncio.sleep(delay_seconds)
@@ -685,16 +703,50 @@ class Protocol1CustodyCoordinator:
         except asyncio.CancelledError:
             return
         except Exception:
+            next_retry_attempt = retry_attempt + 1
             self._logger.exception(
                 "Confirmation-wait timeout handler failed for protocol 1 task. "
-                "event=protocol1_custody_timeout_handler_failed agent_id=%s task_id=%s",
+                "event=protocol1_custody_timeout_handler_failed agent_id=%s task_id=%s retry_attempt=%d",
                 self._agent_id,
                 task_id,
+                next_retry_attempt,
             )
+            # C45: Re-arm a bounded retry if the task is still awaiting_custody so a transient
+            # handback enqueue failure never strands the task until process restart.
+            if not self._closed:
+                try:
+                    info = await _run_tm_op(self._task_manager, self._task_manager.get_task_info, task_id)
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    still_awaiting = task_id in self._awaiting_meta
+                else:
+                    still_awaiting = bool(
+                        info is not None
+                        and getattr(info, "protocol1_custody", False)
+                        and getattr(info, "awaiting_custody", False)
+                    )
+                if still_awaiting:
+                    rearm_delay = self._timeout_retry_delay(next_retry_attempt)
         finally:
             current = asyncio.current_task()
-            if self._awaiting_timers.get(task_id) is current:
+            is_current = self._awaiting_timers.get(task_id) is current
+            if is_current:
                 self._awaiting_timers.pop(task_id, None)
+            if rearm_delay is not None and is_current and not self._closed:
+                self._logger.warning(
+                    "Re-arming confirmation-wait timeout retry after transient handback failure. "
+                    "event=protocol1_custody_timeout_retry_armed agent_id=%s task_id=%s "
+                    "retry_attempt=%d delay_seconds=%.3f",
+                    self._agent_id,
+                    task_id,
+                    next_retry_attempt,
+                    rearm_delay,
+                )
+                self._awaiting_timers[task_id] = asyncio.create_task(
+                    self._run_confirmation_timer(task_id, rearm_delay, retry_attempt=next_retry_attempt),
+                    name=f"p1_custody_wait_{self._agent_id}_{task_id}",
+                )
 
     async def _on_confirmation_timeout(self, task_id: str) -> bool:
         """Persist/enqueue ``not_started`` handback BEFORE dropping an unconfirmed task (F7/F10/F12)."""
@@ -1028,6 +1080,7 @@ class Protocol1CustodyCoordinator:
     async def close(self) -> None:
         """Cancel all active confirmation-wait timers cleanly on shutdown."""
 
+        self._closed = True
         timers = list(self._awaiting_timers.values())
         self._awaiting_timers.clear()
         for timer in timers:

@@ -10,6 +10,7 @@ import sqlite3
 from typing import Any
 from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord, decode_runtime_snapshot
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
+from custom_messages.wire.authority_bindings import is_schedule_permit_binding
 from storage.schedule_worker_repository import ScheduleWorkerRepository
 from storage.schedule_occurrences import ensure_occurrence_schema
 from storage.scheduled_run_problems import ScheduledRunProblems
@@ -1190,7 +1191,7 @@ class _RelationalRuntimeStateRepository:
                         return True
         non_permit_root_task_id = (
             root_task_id
-            if root_task_id and not str(root_task_id).startswith("schedule_permit:")
+            if root_task_id and not is_schedule_permit_binding(str(root_task_id))
             else None
         )
 

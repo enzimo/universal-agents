@@ -29,6 +29,7 @@ import inspect
 import json
 import logging
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Coroutine, Mapping, Optional, Sequence, TypeVar, get_args
@@ -1642,6 +1643,7 @@ class AgentProtocol1WorkBridge:
         self._active_pool_rx: Optional[Protocol1DurableReceiver] = None
         self._active_pool_loop: Optional[asyncio.AbstractEventLoop] = None
         self._pool_stopped: bool = False
+        self._pool_rx_lock = threading.Lock()
         self._session_ready: bool = False
         self._partition_count_provider = partition_count_provider
         self._run_on_agent_loop = run_on_agent_loop
@@ -3438,13 +3440,14 @@ class AgentProtocol1WorkBridge:
     async def stop_pool_receiver(self) -> bool:
         """Stop the active protocol 1 pool pull receiver immediately (F8 / CON-3)."""
 
-        self._pool_stopped = True
-        pool_rx = self._active_pool_rx
-        pool_loop = self._active_pool_loop
+        with self._pool_rx_lock:
+            self._pool_stopped = True
+            pool_rx = self._active_pool_rx
+            pool_loop = self._active_pool_loop
+            self._active_pool_rx = None
+            self._active_pool_loop = None
         if pool_rx is None:
             return False
-        self._active_pool_rx = None
-        self._active_pool_loop = None
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
@@ -3789,9 +3792,18 @@ class AgentProtocol1WorkBridge:
                 started_inbox = True
                 if pool_rx is not None and not self._pool_stopped:
                     await pool_rx.start()
-                    started_pool = True
-                    self._active_pool_rx = pool_rx
-                    self._active_pool_loop = asyncio.get_running_loop()
+                    stop_pool_now = False
+                    with self._pool_rx_lock:
+                        if self._pool_stopped:
+                            # C46: stop_pool_receiver() fired while pool_rx.start() was suspended;
+                            # stop it immediately instead of recording it as active.
+                            stop_pool_now = True
+                        else:
+                            started_pool = True
+                            self._active_pool_rx = pool_rx
+                            self._active_pool_loop = asyncio.get_running_loop()
+                    if stop_pool_now:
+                        await pool_rx.stop()
                 self._session_ready = True
                 # F10 (FA-1/CON-6): Re-arm recovered awaiting_custody tasks after host join/session open
                 # and receiver bind so recovered claims and timeout handbacks have a live identity.
@@ -3836,9 +3848,10 @@ class AgentProtocol1WorkBridge:
                 for task in gone_tasks:
                     task.cancel()
                 await asyncio.gather(*gone_tasks, return_exceptions=True)
-            active_pool = self._active_pool_rx
-            self._active_pool_rx = None
-            self._active_pool_loop = None
+            with self._pool_rx_lock:
+                active_pool = self._active_pool_rx
+                self._active_pool_rx = None
+                self._active_pool_loop = None
             if started_pool and active_pool is not None:
                 await active_pool.stop()
             if started_inbox:
