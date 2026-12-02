@@ -101,6 +101,17 @@ def test_memory_actions_keep_the_levels_of_the_functions_they_replaced(catalog):
     assert catalog.resolve_function("topic_tags", {"action": "find"}).level is AccessLevel.READ
 
 
+def test_memory_read_tool_has_expected_catalog_classification(catalog):
+    tool = catalog.tools["fn:memory_read"]
+    assert tool.tool_sets == ("agent_runtime",)
+    resolved = catalog.resolve_function("read_memory_facts", {"bank": "usermem", "memory_ids": [1]})
+    assert resolved.tool_id == "fn:memory_read"
+    assert resolved.level is READ
+    assert "fn:memory_read" not in catalog.on_request
+    assert "fn:memory_read" not in catalog.always_shown
+    assert "read_memory_facts" not in catalog.always_shown_functions
+
+
 def test_timed_wait_tools_have_expected_catalog_classification(catalog):
     wait_tool = catalog.tools["fn:wait"]
     long_wait_tool = catalog.tools["fn:long_wait"]

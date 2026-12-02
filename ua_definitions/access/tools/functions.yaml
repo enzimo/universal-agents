@@ -249,10 +249,11 @@ tools:
       notify_user: write
 
   # Conversations and memory are split by who needs them (as the tool groups
-  # did before Phase 7): every agent reads its own task history and context;
-  # reading people's conversations is the team lead's; team and personal
-  # memory is the team lead's and the memory review agent's. A worker that
-  # needs more asks with request_access.
+  # did before Phase 7): every agent reads its own task history and context and
+  # reads full pinned memory facts (fn:memory_read) for the compact facts shown
+  # in its prompt; reading people's conversations is the team lead's; managing
+  # team and personal memory (fn:memory) is the team lead's and the memory
+  # review agent's. A worker that needs more asks with request_access.
   - tool_id: fn:own_context
     provider: own_context
     display_name: Own task history and context
@@ -284,6 +285,14 @@ tools:
       # fn:history_cleanup.
       get_history_overview: read
       plan_history_cleanup: write
+
+  - tool_id: fn:memory_read
+    provider: memory_read
+    display_name: Read memory facts
+    description: Read the full text, dates, tags, metadata, summary, and record digest of specific pinned team or personal memory facts by ID.
+    tool_sets: [agent_runtime]
+    functions:
+      read_memory_facts: read
 
   - tool_id: fn:memory
     provider: memory

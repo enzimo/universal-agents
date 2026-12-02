@@ -128,6 +128,11 @@ tools:
       - remember the person's preferred airline
       - store a fact for later
       - tag this conversation with a topic
+  fn:memory_read:
+    queries:
+      - expand a summarized memory fact by its number
+      - read the full text and metadata of a pinned fact
+      - look up the full details of a summarized usermem or coremem entry
   fn:memory_review_inspection:
     queries:
       - list pending memory review jobs
