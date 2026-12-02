@@ -860,7 +860,7 @@ class _TurnState:
     turn_decision_tool_name: str = field(init=False)
     context_request: ContextAssemblyRequest = field(init=False)
     assembly: AssembledContext = field(init=False)
-    full_prompt: str = ""
+    full_prompt: str = field(init=False)
     context_debug_dump_dir: Path | None = None
     result: Any = None
     content: ContentType | None = None
@@ -877,7 +877,7 @@ class _TurnState:
     context_retry_budget: dict[str, Any] = field(default_factory=dict)
     tool_call_limit_handler: ToolCallLimitCallbackHandler | None = None
     partial_finalization_requested: bool = False
-    runtime_instruction_parts: list[str] = field(default_factory=list)
+    runtime_instruction_parts: list[str] = field(init=False)
     unread_boundary_notes: list[str] = field(default_factory=list)
     invocation_started: float = field(init=False)
     span_attributes: dict[str, Any] = field(init=False)
@@ -2249,16 +2249,43 @@ class LLMTurnExecutor:
         }
         if session.status in ended_statuses:
             status_value = session.status.value
+            dropped_notes = list(turn.unread_boundary_notes)
+            dropped_guidance = any(
+                note.startswith("Requester guidance:") for note in dropped_notes
+            )
+            if dropped_notes and turn.active_task_id:
+                await self.tasks.runtime.run(
+                    partial(
+                        self.tasks.append_history_entry,
+                        turn.active_task_id,
+                        (
+                            f"Stopped before invoking model because Objective work session "
+                            f"{session.session_id} already ended ({status_value}); "
+                            f"preserved {len(dropped_notes)} unread boundary note(s)."
+                        ),
+                        entry_type=TaskHistoryType.TASK_EVENT,
+                        importance=TaskHistoryImportance.HIGH,
+                        details={
+                            "session_id": session.session_id,
+                            "session_status": status_value,
+                            "unread_boundary_notes": dropped_notes,
+                            "dropped_requester_guidance": dropped_guidance,
+                        },
+                    )
+                )
             self.logger.warning(
                 "An Objective work session already ended before this turn started; "
                 "stopping without writing a new checkpoint or changing its status. "
                 "event=objective_work_already_ended_before_model agent_id=%s task_id=%s "
-                "session_id=%s objective_id=%s status=%s",
+                "session_id=%s objective_id=%s status=%s dropped_unread_notes_count=%d "
+                "dropped_requester_guidance=%s",
                 self.settings.id,
                 turn.active_task_id,
                 session.session_id,
                 session.objective_id,
                 status_value,
+                len(dropped_notes),
+                dropped_guidance,
             )
             return _objective_work_stop_response(
                 msg_content=turn.msg_content,

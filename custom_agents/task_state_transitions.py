@@ -123,6 +123,53 @@ def apply_task_state_tracking(
         manager.task_state.waiting_top_level_task_ids.discard(task_id)
 
 
+def rollback_task_state_change(
+    manager: Any,
+    task_info: Any,
+    *,
+    previous_state: ProgressState,
+    attempted_state: ProgressState,
+    previous_states_count: int,
+    checkpoint: Any,
+    previous_queue: Optional[deque[str]] = None,
+    previous_waiting: Optional[set[str]] = None,
+    previous_final_review: Optional[set[str]] = None,
+    previous_history_count: Optional[int] = None,
+    notes_task_id: Optional[str] = None,
+    previous_notes: Any = None,
+) -> None:
+    """Roll back in-memory task state mutations when persistence fails.
+
+    Kept outside ``TaskManager`` beside ``apply_task_state_tracking`` so both
+    ``_save_task_state_change`` and atomic single-write transitions in
+    ``update_main_task_state`` share one rollback path without growing the
+    ``TaskManager`` facade.
+    """
+
+    task_id = task_info.task.task_id
+    if manager.get_task_info(task_id) is task_info:
+        task_info.state = previous_state
+        del task_info.task.task_state[previous_states_count:]
+        if previous_history_count is not None:
+            del task_info.task.execution_history[previous_history_count:]
+        manager.runtime_snapshot_coordinator.state.restore(checkpoint)
+        if previous_queue is not None:
+            manager.task_state.task_queue = previous_queue
+        if previous_waiting is not None:
+            manager.task_state.waiting_top_level_task_ids = previous_waiting
+        if previous_final_review is not None:
+            manager.plan_state.final_review_pending_task_ids = previous_final_review
+        if notes_task_id is not None and previous_notes is not None:
+            restore_turn_start_notes(manager.task_state, notes_task_id, previous_notes)
+        manager._logger.warning(
+            "Task state change was not saved; retained its previous state. "
+            "event=task_state_change_rolled_back task_id=%s previous_state=%s attempted_state=%s",
+            task_id,
+            previous_state.value,
+            attempted_state.value,
+        )
+
+
 def record_blocker_with_history(
     host: Any,
     task_id: str,

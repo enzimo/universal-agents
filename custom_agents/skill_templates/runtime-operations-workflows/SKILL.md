@@ -1030,13 +1030,12 @@ Branch on the `request_access` result:
 - `already_held`: you already hold that access; retry the call.
 - `withdrawn`: the task ended before a person decided.
 
-While a person decides, the task waits in **Settings → Inbox**. The runtime
-returns the decision to the same call; after a restart (even when another agent
-of your type took the task over), the task resumes with a note that states the
-decision. A resumed call returns the saved decision
-without asking again. Do not ask for
-approval in chat, poll the Inbox, ask for broader access, or retry while
-waiting.
+While a person decides, the task waits in **Settings → Inbox**. When the
+decision is saved (whether the same agent continues or another agent takes over
+after a restart), the task resumes on a fresh turn with a runtime note stating
+the decision. Do not call `request_access` a second time after resuming (a
+second call submits a new request), and do not ask for approval in chat, poll
+the Inbox, ask for broader access, or retry while waiting.
 
 After access is granted, call `hosted_mcp_servers(action="list")` before retrying a
 hosted-server operation. Match the exact server id, lifecycle, and definition

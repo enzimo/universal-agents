@@ -193,6 +193,17 @@ setup.
 
 ## Changes in this release
 
+- All waiting tools (`request_access`, `apply_change`,
+  `request_access_workflow_approvals`, `propose_access_change`, `set_up_tools`,
+  `wait`, `long_wait`) now use durable waits with zero in-process Strands
+  interrupt sessions in RAM. Every pause ends the turn cleanly into `WAITING`,
+  and every resolution resumes onto a fresh turn through the same durable
+  continuation note used after restarts or worker takeovers. **Upgrade note:**
+  finish or cancel any in-flight waiting tasks and tool setup runs before
+  upgrading (or upgrade into a fresh instance via `team_transfer`). Existing
+  databases keep the unused `access_grant_uses` table (removable with
+  `assistant_cli access drop-old-tables --yes`) and the unused nullable
+  `access_requests.tool_use_key` column without requiring a migration.
 - A task whose answer was held back for unfinished plan steps now runs again
   at once. Before, it could stop for good without telling you, and messages
   you sent to it were accepted but never read. A repeated answer without

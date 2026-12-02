@@ -804,14 +804,8 @@ def test_proposal_link_states_reports_not_linked_when_old_links_are_outdated_aft
     requests().decide(w2["request_id"], OWNER, AccessReviewChoice.APPROVE)
 
     # Approver declined/expired both follow-up forms so only the old links remain ACTIVE.
-    resumed = _run_proposal(
-        propose_access_change(
-            title="Rotate Portainer headers",
-            reason="Proxy moved to new headers",
-            tool_context=c2,
-            tool_changes=[updated],
-        )
-    )
+    # On the resumed turn, the agent reads the proposal status with get_proposal_status.
+    resumed = json.loads(get_proposal_status(w2["proposal_id"]))
     assert resumed["status"] == "applied"
     assert resumed["account_links"] == [
         {"tool_id": "http:portainer", "owner": "team", "linked": False},
@@ -851,16 +845,7 @@ def test_proposal_link_states_reports_not_linked_when_old_links_are_outdated_aft
             created_at_utc=service.clock(),
         )
     )
-    resumed_after = json.loads(
-        asyncio.run(
-            propose_access_change(
-                title="Rotate Portainer headers",
-                reason="Proxy moved to new headers",
-                tool_context=c2,
-                tool_changes=[updated],
-            )
-        )
-    )
+    resumed_after = json.loads(get_proposal_status(w2["proposal_id"]))
     assert resumed_after["account_links"] == [
         {"tool_id": "http:portainer", "owner": "team", "linked": True},
         {"tool_id": "http:portainer", "owner": "team", "link_purpose": "gate", "linked": True},

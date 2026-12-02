@@ -51,7 +51,6 @@ is decided again when it is made.
 
 from __future__ import annotations
 
-import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Literal
@@ -59,6 +58,7 @@ from typing import Any, Iterable, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from custom_messages.contracts.access_workflow_v2 import utc_now
+from id_generation import new_id
 from custom_messages.contracts.credentials_v1 import (
     TOOL_SETUP_ACCOUNT_LINK,
     TOOL_SETUP_COMPLETED,
@@ -167,7 +167,7 @@ class ToolSetupRunV1(BaseModel):
 def new_run_id() -> str:
     """Fresh unique id for one tool setup run."""
 
-    return f"tool_setup_run_{uuid.uuid4().hex[:24]}"
+    return new_id("tool_setup_run")
 
 
 def service_name(tool_id: str, catalog_name: str = "") -> str:

@@ -1873,15 +1873,12 @@ def test_end_to_end_http_and_cli_tool_removal_through_propose_access_change(
         assert not cli_decision.allowed
         assert list(http_file.parent.glob(".removed-*.tmp")) == []
 
-        # Resuming the paused propose_access_change call returns applied.
-        resumed = _propose_removal(
-            world,
-            ctx,
-            title="Remove retired Portainer and Demo CLI",
-            reason="Both tools have been decommissioned.",
-            tool_removals=[{"tool_id": "http:portainer"}, {"tool_id": "cli:demo"}],
-            revoke_grant_ids=["grant_lead_portainer"],
-        )
+        # On the resumed turn, reading the decided proposal status returns applied.
+        import json
+
+        from custom_tools.providers.access_proposals import get_proposal_status
+
+        resumed = json.loads(get_proposal_status(paused["proposal_id"]))
         assert resumed["status"] == "applied"
     finally:
         world["cleanup"]()

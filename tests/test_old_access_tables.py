@@ -36,6 +36,7 @@ MANAGER_TABLES = {
     "human_interactions": "CREATE TABLE human_interactions (interaction_id TEXT PRIMARY KEY)",
     "access_workflows": "CREATE TABLE access_workflows (workflow_id TEXT PRIMARY KEY)",
     "schedule_access_preparations": "CREATE TABLE schedule_access_preparations (request_id TEXT PRIMARY KEY)",
+    "access_grant_uses": "CREATE TABLE access_grant_uses (grant_id TEXT PRIMARY KEY)",
     "access_workflows_v2": "CREATE TABLE access_workflows_v2 (workflow_id TEXT PRIMARY KEY)",
     "access_grants": "CREATE TABLE access_grants (grant_id TEXT PRIMARY KEY)",
 }
@@ -43,6 +44,7 @@ MANAGER_ROWS = {
     "permission_requests": ["req_1", "req_2"],
     "permission_grants": ["grant_1"],
     "human_interactions": ["hi_1"],
+    "access_grant_uses": ["use_1"],
     "access_workflows_v2": ["wf_new"],
     "access_grants": ["g_new"],
 }
@@ -118,6 +120,7 @@ def test_the_cli_lists_old_tables_and_changes_nothing_without_yes(instance, caps
     assert "  human_interactions: 1 row(s)" in out
     assert "  access_workflows: 0 row(s)" in out
     assert "  schedule_access_preparations: 0 row(s)" in out
+    assert "  access_grant_uses: 1 row(s)" in out
     assert "access_workflows_v2" not in out and "access_grants" not in out
     assert "credential catalog" in out and "  credential_capability_bindings: 1 row(s)" in out
     assert "Nothing was changed. Run again with --yes" in out
@@ -132,7 +135,7 @@ def test_the_cli_drops_only_old_tables_with_yes_and_is_idempotent(instance, caps
 
     out = _run(config_path, capsys, "--yes")
 
-    assert "  Dropped 5 table(s)." in out and "  Dropped 1 table(s)." in out
+    assert "  Dropped 6 table(s)." in out and "  Dropped 1 table(s)." in out
     assert _tables(manager_db) == KEPT
     conn = sqlite3.connect(manager_db)
     try:

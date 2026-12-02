@@ -164,32 +164,26 @@ def _existing_request_for_call(
 
 
 def _consume_changes_access(
-    requests: AccessRequests,
-    principal: Any,
-    person: Any,
+    agent: Any,
+    change_id: str,
     *,
     note: str | None = None,
 ) -> dict[str, Any] | None:
-    """Atomically consume one-time ``fn:changes`` access right before applying a change.
+    """Atomically consume one-time ``apply_change`` access right before applying a change.
 
-    ``AccessDecisionHook`` checks ``fn:changes`` with ``consume=False`` so an
-    ``apply_change`` call that only pauses for Inbox approval preserves its
-    one-time grant across the durable wait and restarts. Consuming here right
-    before claiming the approval and calling ``adapter.apply`` enforces
-    single-use atomicity against concurrent calls, revocations during the wait,
-    and later retries.
+    ``AccessDecisionHook`` checks ``apply_change`` with ``consume=False``
+    (``DEFERRED_CONSUME_FUNCTIONS``) so a call that only pauses for Inbox
+    approval preserves its one-time grant across the durable wait and restarts.
+    Routing consumption through ``decide_call(..., consume=True)`` keeps
+    identity, ``work_id``, and ``hand_on_for_task`` in one place and produces an
+    intentional second decision record when the grant is spent right before
+    claiming the approval and calling ``adapter.apply``.
     """
 
-    resolution = requests.service.catalog.resolve_function("apply_change", {})
-    decision = requests.service.decide(
-        agent=principal,
-        person=person,
-        resolution=resolution,
-        task_id=principal.work_id,
-        consume=True,
-        hand_on_for_task=True,
-    )
-    if decision.allowed:
+    from custom_agents.access_runtime import decide_call
+
+    decision = decide_call(agent, "apply_change", {"change_id": change_id}, consume=True)
+    if decision is None or decision.allowed:
         return None
     refusal: dict[str, Any] = {
         "status": "access_denied",
@@ -207,9 +201,6 @@ def _apply_approved(
     requests: AccessRequests,
     request: AccessRequestV1,
     proposal: ChangeProposalV1,
-    *,
-    principal: Any,
-    person: Any,
 ) -> dict[str, Any] | _Applied:
     change = request.change
     assert change is not None
@@ -220,7 +211,7 @@ def _apply_approved(
             "reason": "The plan changed after it was approved. Stage it again and call apply_change for the new change_id.",
             "note": note,
         }
-    denied = _consume_changes_access(requests, principal, person, note=note)
+    denied = _consume_changes_access(agent, proposal.change_id, note=note)
     if denied is not None:
         return denied
     claimed = requests.claim_change(request.request_id)
@@ -335,9 +326,7 @@ def _decide_and_apply(
         agent, requests, proposal, tool_context
     )
     if request is not None and request.status is AccessRequestStatus.GRANTED:
-        return _apply_approved(
-            agent, adapter, requests, request, proposal, principal=principal, person=person
-        )
+        return _apply_approved(agent, adapter, requests, request, proposal)
     if request is not None and request.status is not AccessRequestStatus.WAITING:
         return _decided(request)
     with durable_wait_reservation():
@@ -354,7 +343,7 @@ def _decide_and_apply(
                 tool_use_id=tool_use_id,
             )
             if outcome.already_held or outcome.request is None:
-                denied = _consume_changes_access(requests, principal, person)
+                denied = _consume_changes_access(agent, change_id)
                 if denied is not None:
                     return denied
                 approval = ChangeApproval(
@@ -385,9 +374,7 @@ def _decide_and_apply(
                 raise
             return _Waiting(_decided(request))
     if request.status is AccessRequestStatus.GRANTED:
-        return _apply_approved(
-            agent, adapter, requests, request, proposal, principal=principal, person=person
-        )
+        return _apply_approved(agent, adapter, requests, request, proposal)
     return _decided(request)
 
 

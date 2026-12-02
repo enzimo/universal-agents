@@ -83,20 +83,18 @@ def test_default_settings_need_a_person_for_the_specialist_and_again_for_its_res
     restart_plan = RuntimeRestartService(agent).stage(scope="manager", reason="Restart the manager after the specialist change")
     assert restart_plan["status"] == "staged" and restart_plan["authority_mode"] == "person_approval"
 
-    # The specialist's approval does not apply the restart.
-    reused = run_apply_change(agent, restart_plan["change_id"], call)
-    assert reused["status"] == "refused" and "changed after it was approved" in reused["reason"]
-    assert not list(_restart_requests(agent).glob("*.json"))
-
-    restart_call = ToolCall("tooluse_restart")
-    restart_waiting = run_apply_change(agent, restart_plan["change_id"], restart_call)
+    # The specialist's approval does not apply the restart: even with the same
+    # tool-use id, the restart plan opens its own waiting request and waits.
+    restart_waiting = run_apply_change(agent, restart_plan["change_id"], call)
     assert restart_waiting["status"] == "waiting", restart_waiting
-    restart_request = stored_request(agent, restart_call)
-    decide(agent, restart_call)
-    restarted = run_apply_change(agent, restart_plan["change_id"], restart_call)
-
+    assert not list(_restart_requests(agent).glob("*.json"))
+    restart_request = stored_request(agent, call)
     assert restart_request.change.kind == "runtime_restart"
     assert restart_request.request_id != specialist_request.request_id
+
+    decide(agent, call)
+    restarted = run_apply_change(agent, restart_plan["change_id"], call)
+
     assert restarted["status"] == "applied", restarted
     supervisor_request = pop_runtime_restart_request(_restart_requests(agent))
     assert supervisor_request is not None and supervisor_request["scope"] == "manager"

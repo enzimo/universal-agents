@@ -14,7 +14,7 @@ are where the person agrees. Trusted code does the whole routine:
    external step the person marks done), with TeamLead's own extra steps and
    a final work step;
 4. asks for TeamLead's missing access (``AccessRequests.submit``, one request
-   per tool, found again by the tool call's id), stores the run, and pauses
+   per tool), stores the run, and pauses
    the task durably (``durable_wait_runtime``) without an in-process Strands
    interrupt. ``custom_agents.tool_setup_run_runtime`` then opens the setup
    pages, hands the worker its access, offers expired pages again, and resumes
@@ -98,7 +98,7 @@ def _stop_answer(stops: list[str]) -> dict[str, Any]:
 
 
 class _Start:
-    """One first call of the tool: check, plan, publish, ask, store (module docstring)."""
+    """Start one tool setup run: check, plan, publish, ask, store (module docstring)."""
 
     def __init__(self, agent: Any, tool_context: ToolContext, *, level: str, worker: str, purpose: str) -> None:
         from custom_agents.access_runtime import runtime_access
@@ -106,9 +106,7 @@ class _Start:
         self.agent = agent
         self.access = runtime_access(agent)
         self.catalog = self.access.catalog
-        self.tool_use_id = str(tool_context.tool_use.get("toolUseId") or "")
-        if not self.tool_use_id:
-            raise RuntimeError("This tool call has no id, so its setup cannot be found again.")
+        self.tool_use_id = str(tool_context.tool_use.get("toolUseId") or "") or None
         self.level = level
         self.worker = worker
         self.purpose = purpose
@@ -206,6 +204,7 @@ class _Start:
                 context_id=verified_context_id(self.agent),
             ),
             task_id=run.task_id,
+            # Required unique key for this run's workflow record.
             idempotency_key=f"set_up_tools:{run.run_id}",
             catalog=self.catalog,
             conversation_id=getattr(meta, "conversation_id", None),
@@ -222,7 +221,7 @@ class _Start:
         return run.model_copy(update={"workflow_id": record.workflow_id})
 
     def _ask_for_access(self, run: Any) -> Any:
-        """One access request per tool TeamLead lacks, found again by the call's id."""
+        """One access request per tool TeamLead lacks."""
 
         from custom_agents.access_runtime import AuthorizationOff, runtime_access, runtime_requests, task_access
         from custom_agents.tool_setup_runs import DENIED, DONE, PIECE_ACCESS, WAITING
@@ -238,8 +237,7 @@ class _Start:
         principal, _person, _task_id = task_access(self.agent, runtime_access(self.agent))
         person = PersonPrincipal(run.person_id, run.team_id, run.person_roles)
         _task, meta = active_task_context(self.agent)
-        for piece in [item for item in run.pieces if item.kind == PIECE_ACCESS and item.request_id is None]:
-            call_id = f"{self.tool_use_id}:access:{piece.tool_id}"
+        for piece in [item for item in run.pieces if item.kind == PIECE_ACCESS]:
             request = requests.submit(
                 requester=principal,
                 person=person,
@@ -248,7 +246,7 @@ class _Start:
                 reason=f"To {self.purpose}"[:2000] if self.purpose else f"The request needs {piece.tool_id}.",
                 task_id=run.task_id,
                 conversation_id=getattr(meta, "conversation_id", None),
-                tool_use_id=call_id,
+                tool_use_id=self.tool_use_id,
                 # A worker does the work: its tasks get the access from TeamLead.
                 hand_on=bool(run.worker_type),
             ).request

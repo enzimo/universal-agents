@@ -1330,7 +1330,7 @@ class AccessRepository:
         kind = "grant_approved" if status is GrantStatus.ACTIVE else "grant_denied"
         self._event(conn, self._new_event(grant, kind, actor, at))
 
-    def consume(self, grant_id: str, *, at: datetime) -> bool:
+    def consume(self, grant_id: str, *, at: datetime) -> None:
         """Atomically consume one remaining use of an active grant, or raise if none is left.
 
         The guarded ``UPDATE ... WHERE status = 'active' AND uses_remaining > 0``
@@ -1355,7 +1355,6 @@ class AccessRepository:
             self._event(conn, self._new_event(grant, "grant_consumed", None, at))
             self._bump(conn, grant.team_id)
             conn.commit()
-        return True
 
     def revoke_all(self, team_id: str, grant_ids: Iterable[str], *, actor: SubjectRefV1, at: datetime) -> list[str]:
         """Revoke several grants (one entry) and what was handed down from them, in one transaction."""

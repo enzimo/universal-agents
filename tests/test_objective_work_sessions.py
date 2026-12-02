@@ -1557,6 +1557,7 @@ def _work_session_executor(
             "read_runtime_resume_directive": manager.read_runtime_resume_directive,
             "read_partial_tool_call_limit": manager.read_partial_tool_call_limit,
             "release_turn_start_notes": manager.release_turn_start_notes,
+            "append_history_entry": manager.append_history_entry,
             "record_turn_work": manager.record_turn_work,
             "count_started_waits": manager.count_started_waits,
             "get_task_info": manager.get_task_info,
@@ -2064,7 +2065,6 @@ def test_non_paused_turn_finishing_inside_full_budget_keeps_decision_and_next_st
     assert persisted is not None
     assert persisted.status == ObjectiveWorkSessionStatus.RUNNING
     assert manager.objective_work_coordinator.should_yield(persisted) is False
-    assert manager.objective_work_coordinator.work_allowance_exhausted(persisted) is True
     reason = manager.objective_work_coordinator.work_allowance_exhausted_reason(persisted)
     assert reason is not None and "token allowance" in reason and "end_turn" not in reason
 
@@ -2179,6 +2179,19 @@ def test_ended_objective_work_session_stops_before_model_without_checkpoint_or_s
     assert f"session_{ended_status.value}" in (out.errors or [])
     assert session.session_id not in str(out.answer)
     assert "Late approval note." not in str(out.answer)
+    info = manager.get_task_info(task.task_id)
+    assert info is not None
+    preserved_entries = [
+        entry
+        for entry in info.task.execution_history
+        if isinstance(entry.details, dict) and entry.details.get("unread_boundary_notes")
+    ]
+    assert len(preserved_entries) == 1
+    assert preserved_entries[0].details["unread_boundary_notes"] == [
+        "Late approval note.",
+        "Requester guidance: - Late guidance.",
+    ]
+    assert preserved_entries[0].details["dropped_requester_guidance"] is True
     persisted = manager.objective_work_repository.get_session(
         session.session_id, owner_agent_id=session.owner_agent_id
     )

@@ -15,10 +15,11 @@ through the tool catalog and asks the access service (``access_control``):
 - with authorization off, every catalog tool is allowed (decision D8: trusted
   single-person mode); the broker, the sandbox and path rules still apply;
 - one-time grants are consumed atomically inside ``AccessService.decide`` when
-  the call runs, except for tools in ``DEFERRED_CONSUME_TOOLS`` (``fn:changes``
-  / ``apply_change``), which check access without consuming in the hook so an
+  the call runs, except for functions in ``DEFERRED_CONSUME_FUNCTIONS``
+  (``apply_change``), which check access without consuming in the hook so an
   approval-waiting call preserves its one-time grant across the durable wait
-  and restarts, and then atomically consume immediately before applying.
+  and restarts, and then atomically consume through ``decide_call(..., consume=True)``
+  immediately before applying.
 
 A refusal cancels the call with the tool, operation, level, the reason and the
 exact next step; there are no denial receipts.
@@ -343,12 +344,13 @@ def decided_elsewhere(catalog: ToolCatalog, function: str, resolution: Operation
     return tool is not None and tool.kind is ToolKind.MCP
 
 
-# Tools whose pre-tool hook checks access without consuming a one-time grant,
-# because their first call may only submit an Inbox approval request and pause
-# on a durable wait. Trusted code inside the tool consumes the one-time grant
-# atomically via AccessService.decide(..., consume=True) immediately before
-# applying the effect.
-DEFERRED_CONSUME_TOOLS = frozenset({"fn:changes"})
+# Functions whose pre-tool hook checks access without consuming a one-time
+# grant, because their first call may only submit an Inbox approval request and
+# pause on a durable wait. Trusted code inside each listed function consumes
+# any one-time grant atomically via ``decide_call(..., consume=True)`` right
+# before applying its effect. Keyed by function name (not tool id) so any new
+# function added to ``fn:changes`` later still consumes on entry by default.
+DEFERRED_CONSUME_FUNCTIONS = frozenset({"apply_change"})
 
 
 def decide_call(
@@ -358,7 +360,15 @@ def decide_call(
     *,
     consume: bool | None = None,
 ) -> AccessDecisionV1 | None:
-    """The decision for one function call, or None when this point does not decide it."""
+    """The decision for one function call, or None when this point does not decide it.
+
+    When ``consume`` is omitted, functions in ``DEFERRED_CONSUME_FUNCTIONS``
+    are checked with ``consume=False`` in the pre-tool hook and decided a
+    second time with ``consume=True`` inside trusted tool code immediately
+    before the effect runs. That intentional second decision record captures
+    the exact moment the one-time grant is spent (after approval and digest
+    checks).
+    """
 
     access = runtime_access(agent)
     catalog = access.catalog
@@ -377,7 +387,7 @@ def decide_call(
             reason=f"Nobody verifiably asked for this task ({exc}).",
             next_step="Tell the person; their request needs to come through the gateway again.",
         )
-    should_consume = (resolution.tool_id not in DEFERRED_CONSUME_TOOLS) if consume is None else consume
+    should_consume = (function not in DEFERRED_CONSUME_FUNCTIONS) if consume is None else consume
     # A worker's task gets what the team lead may hand on at once ("access follows the work").
     return access.service.decide(
         agent=principal,
@@ -806,7 +816,7 @@ __all__ = [
     "AccessDecisionHook",
     "authorization_enabled",
     "AuthorizationOff",
-    "DEFERRED_CONSUME_TOOLS",
+    "DEFERRED_CONSUME_FUNCTIONS",
     "RuntimeAccess",
     "agent_principal",
     "decide_call",

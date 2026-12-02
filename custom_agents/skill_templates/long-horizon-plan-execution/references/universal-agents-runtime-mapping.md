@@ -413,8 +413,10 @@ once. Include the refused `tool_id`, operation, and level, the exact target and
 observed state, dependent work, the resume condition, and a fresh resource
 version or digest while checkpoint reserve remains; observe the target first if
 you lack fresh state. Keep the source task non-terminal. Do not poll or retry
-while waiting. A resumed call returns the saved decision without asking again.
-Retry only when the result says `granted`. Re-observe the exact resource
+while waiting. When the person decides, the runtime resumes the task on a fresh
+turn with a note stating the decision; do not call `request_access` again (a
+second call submits a new request). Retry the blocked operation only when the
+decision says `granted`. Re-observe the exact resource
 identity, state, and digest first, because they may have changed during the
 wait, and verify the resulting state after the operation. When the path closes,
 record the access's level and lifetime from `list_my_access`. After a denial,

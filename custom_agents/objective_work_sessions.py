@@ -1061,10 +1061,6 @@ class ObjectiveWorkSessionCoordinator:
             return f"The work-session tool-call allowance ({work_tool_calls} tool calls) was exhausted."
         return None
 
-    def work_allowance_exhausted(self, session: ObjectiveWorkSession) -> bool:
-        """Whether material-work capacity (excluding the checkpoint reserve) is exhausted."""
-        return self.work_allowance_exhausted_reason(session) is not None
-
     def invocation_limits(self, session: ObjectiveWorkSession) -> Dict[str, int]:
         """Return material-work limits with the checkpoint budget held back."""
 

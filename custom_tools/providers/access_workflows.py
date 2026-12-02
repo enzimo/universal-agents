@@ -318,12 +318,7 @@ class _Batch:
     service: AccessWorkflowService
     record: AccessWorkflowV2
     proposals: list[ChangeProposalV1]
-    tool_use_id: str
-
-    def call_id(self, change_id: str) -> str:
-        """One tool-use key per change inside this batch call."""
-
-        return f"{self.tool_use_id}:{change_id}"
+    tool_use_id: str | None
 
     def made(self, proposal: ChangeProposalV1) -> Any:
         """Find the standing request for this exact plan via ``change_approvals.latest_change_request_for_task``."""
@@ -351,9 +346,7 @@ def _open_batch(workflow_id: str, change_ids: list[str], reason: str, tool_conte
         raise ValueError(f"List between 1 and {MAX_BATCH_CHANGES} change_id values that plan tools returned.")
     if not str(reason or "").strip():
         raise ValueError("Give the reason people will read.")
-    tool_use_id = str(tool_context.tool_use.get("toolUseId") or "")
-    if not tool_use_id:
-        raise RuntimeError("This tool call has no id, so its requests cannot be found again.")
+    tool_use_id = str(tool_context.tool_use.get("toolUseId") or "") or None
     service = _service(agent)
     record = service.require_agent(workflow_id, requester=requester, task_id=task_id)
     # Each service re-checks its plan before anyone is asked (not applied, unchanged).
@@ -380,7 +373,7 @@ def _submit_changes(batch: _Batch, reason: str) -> tuple[list[dict[str, Any]], l
             reason=str(reason).strip(),
             task_id=batch.acting.task_id,
             conversation_id=getattr(meta, "conversation_id", None),
-            tool_use_id=batch.call_id(proposal.change_id),
+            tool_use_id=batch.tool_use_id,
         ).request
         if existing is None and request is not None and request.status is AccessRequestStatus.WAITING:
             created_waiting.append(request.request_id)

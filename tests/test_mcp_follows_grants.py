@@ -301,13 +301,15 @@ def work_for(agent: Any, person: PersonPrincipal, task_id: str) -> None:
 async def install(world: World) -> Any:
     """Steps 1 and 2: one call proposes, one review installs. Returns the decided request."""
 
+    from custom_tools.providers.access_proposals import get_proposal_status
+
     set_agent_ref(world.lead)
     context = Context("tooluse-propose-mcp")
     waiting = await propose(context)
     assert waiting["status"] == "waiting", waiting
     request = world.service.store.get_request(waiting["request_id"])
     decided = world.requests().decide(request.request_id, OWNER, AccessReviewChoice.APPROVE_ALL)
-    resumed = await propose(context)
+    resumed = json.loads(get_proposal_status(waiting["proposal_id"]))
     assert resumed["status"] == "applied", resumed
     return decided
 
@@ -353,9 +355,11 @@ async def test_one_call_proposes_and_one_review_installs_the_server_and_its_use(
     catalog_tool = world.catalogs.current().tools[TOOL_ID]
     assert catalog_tool.tool_sets == ("mcp_servers",)
 
-    resumed = await propose(context)
+    from custom_tools.providers.access_proposals import get_proposal_status
+
+    resumed = json.loads(get_proposal_status(waiting["proposal_id"]))
     assert resumed["status"] == "applied" and resumed["grant_ids"] == [grant.grant_id]
-    assert len(world.mcp_store().list_records()) == 1, "the resumed call did not record another connection"
+    assert len(world.mcp_store().list_records()) == 1, "reading proposal status did not record another connection"
 
 
 @pytest.mark.asyncio
