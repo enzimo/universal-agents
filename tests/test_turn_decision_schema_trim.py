@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import re
 import sys
@@ -85,11 +86,17 @@ from custom_agents.structured_llm_messages import (
 from custom_agents import turn_action_outbox_runtime
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
+    SecureCredentialFieldSpec,
     SignupAutomationRequest,
 )
 from custom_messages.contracts.routing_v1 import ManagerEscalationContext
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskQuery
+from custom_messages.contracts.task_v1 import (
+    AfterActionReport,
+    Task,
+    TaskQuery,
+    TaskQueryChoiceOption,
+)
 from custom_messages.enums import MessageMetaType
 from scripts.measure_turn_decision_schemas import (
     count_schema_titles,
@@ -1627,6 +1634,224 @@ def test_contract_schema_description_overrides_validate_and_leave_contracts_unto
         "Before 2026-10-20"
         not in json.dumps(convert_pydantic_to_tool_spec(ModelWorkerTurnDecision))
     )
+
+
+# Exact contract class docstrings (keyed by None) and Field descriptions (keyed by field name)
+# replaced by _CONTRACT_SCHEMA_DESCRIPTIONS. When a contract edit changes any of these,
+# test_overridden_contract_descriptions_match_pinned_originals fails so the short model-facing
+# override in custom_agents/structured_llm_messages.py is re-checked against the new wording.
+_PINNED_CONTRACT_DESCRIPTIONS: dict[type[Any], dict[str | None, str]] = {
+    AfterActionReport: {
+        None: (
+            "Specialist-originated follow-up context proposal sent after a terminal Task response.\n\n"
+            "The report is intentionally advisory and non-blocking. Managers may record,\n"
+            "ignore, summarize, or promote its contents, but parent task completion must\n"
+            "not depend on receiving or processing this message."
+        ),
+        "summary": "Concise summary of the durable context being proposed.",
+        "durable_context_candidates": (
+            "Durable lessons, constraints, or context candidates the manager may choose to preserve."
+        ),
+        "risks_or_followups": "Important risks, unresolved follow-ups, or future work recommendations.",
+        "evidence_refs": (
+            "Task-history references, files, URLs, or other evidence identifiers supporting the report."
+        ),
+        "recommended_importance": "Reporter's suggested importance for manager review.",
+    },
+    ManagerEscalationContext: {
+        "escalation_type": "Why the worker is escalating to TeamArchitect.",
+        "source_task_id": "Worker-local task id that created the escalation.",
+        "source_schedule_id": "Schedule id when the escalation came from scheduled work.",
+        "source_agent_name": "Worker display/name.",
+        "source_named_agent_type": "Worker named agent type.",
+        "original_requester": "Origin class for work that did not necessarily start as a manager delegation.",
+        "target_specialist_type": "Requested specialist type when escalation_type is needs_specialist_support.",
+        "choice_mode": "Suggested user-choice mode when escalation_type is needs_user_input.",
+        "choices": "Stable user-choice options TeamArchitect may present in a TaskQuery.",
+        "proposed_config_changes": (
+            "Optional non-secret config/runtime changes requiring manager or user approval."
+        ),
+    },
+    TaskQueryChoiceOption: {
+        None: "First-class choice option for user-facing TaskQuery prompts.",
+        "option_id": "Stable machine-readable option id.",
+        "label": "Short user-facing option label.",
+        "description": "Optional user-facing explanation.",
+        "recommended": "Whether this option is recommended by the agent.",
+        "selected_by_default": "Whether this option should start selected.",
+    },
+    SecureCredentialFieldSpec: {
+        None: "A non-secret field contract for broker-owned credential collection.",
+        "name": "Catalog field name, such as username or service_password.",
+        "kind": "Field kind: username, email, password, token, api_key, or custom.",
+        "required": "Whether this field is required.",
+        "value": "Metadata-visible value only. Do not put secrets in this field.",
+        "generation_policy": "Generation policy for generated secret fields.",
+        "label": "Optional user-facing field label for broker forms.",
+        "description": "Optional non-secret field description.",
+        "placeholder": "Optional non-secret placeholder text.",
+        "form": "Optional broker form rendering hints.",
+    },
+    SecureCredentialCollectionRequest: {
+        "service_name": "Service or site this credential is for.",
+        "signup_url": "Signup or account URL/domain.",
+        "credential_key": "Stable catalog key chosen by the agent.",
+        "display_name": "Human-readable catalog display name.",
+        "purpose": "Why the credential is needed in future workflows.",
+        "store_target": "Configured credential store target, or an explicit source name.",
+        "source": (
+            "Credential source for credential_deletion requests when deleting a live source item directly."
+        ),
+        "source_item_id": (
+            "Source item id for credential_deletion requests, such as a Sealbox credential key."
+        ),
+        "source_item_name": (
+            "Source item name for credential_deletion requests when no source item id is available."
+        ),
+        "template_reference": "Non-secret template reference used to render this request.",
+        "template_variant": "Non-secret approved-template candidate to persist after user approval.",
+        "save_template_variant_on_approval": (
+            "Whether the broker should save the non-secret template variant after user approval."
+        ),
+        "automation_steps": "Approved signup automation steps. These must not contain secrets.",
+        "user_approved": "Whether the user approved this collection/signup attempt.",
+        "continue_task": (
+            "Set true when the task has more to do after the form is used, for example link the stored "
+            "credential to a tool and then use it; the task then resumes from the result. Leave false "
+            "when storing or deleting the credential is the whole request; the runtime then answers the "
+            "person itself."
+        ),
+        "expires_at": (
+            "Optional proposed deletion time in UTC (timezone-aware ISO-8601 datetime). When the person "
+            "asks for a temporary credential (for example 'in 2 hours' or 'Friday 5 PM' in their time "
+            "zone), convert their words to UTC and set this field so the secure form starts pre-filled; "
+            "the person decides the final expiry on the form. Omit for lasting credentials and never set "
+            "on credential deletion requests."
+        ),
+    },
+    SignupAutomationRequest: {
+        None: "Request to attempt an approved signup without exposing secrets to agents.",
+    },
+}
+
+
+def test_overridden_contract_descriptions_match_pinned_originals() -> None:
+    """Fail if any overridden contract docstring or field description changes silently."""
+
+    expected_keys: set[tuple[type[Any], str | None]] = set()
+    for model_cls, (class_desc, field_descs) in _CONTRACT_SCHEMA_DESCRIPTIONS.items():
+        if class_desc is not None:
+            expected_keys.add((model_cls, None))
+        for field_name in field_descs:
+            expected_keys.add((model_cls, field_name))
+
+    pinned_keys: set[tuple[type[Any], str | None]] = {
+        (model_cls, field_name)
+        for model_cls, entries in _PINNED_CONTRACT_DESCRIPTIONS.items()
+        for field_name in entries
+    }
+    assert pinned_keys == expected_keys, (
+        "Every entry in _CONTRACT_SCHEMA_DESCRIPTIONS must be pinned in "
+        "_PINNED_CONTRACT_DESCRIPTIONS (and vice versa). "
+        f"Missing pins: {sorted((m.__name__, f) for m, f in expected_keys - pinned_keys)}; "
+        f"stale pins: {sorted((m.__name__, f) for m, f in pinned_keys - expected_keys)}."
+    )
+
+    for model_cls, entries in _PINNED_CONTRACT_DESCRIPTIONS.items():
+        contract_schema = model_cls.model_json_schema()
+        for field_name, pinned_text in entries.items():
+            actual_text: str | None
+            if field_name is None:
+                actual_text = inspect.cleandoc(model_cls.__doc__ or "")
+                schema_text = contract_schema.get("description")
+                target_label = f"{model_cls.__name__} class docstring"
+            else:
+                actual_text = model_cls.model_fields[field_name].description
+                schema_text = contract_schema["properties"][field_name].get("description")
+                target_label = f"{model_cls.__name__}.{field_name}"
+
+            assert actual_text == pinned_text and schema_text == pinned_text, (
+                f"Contract description changed for {target_label}. "
+                "Re-read the model-facing override in "
+                "custom_agents/structured_llm_messages.py::_CONTRACT_SCHEMA_DESCRIPTIONS "
+                "against the new contract wording, update the override if any rule changed, "
+                "and then update _PINNED_CONTRACT_DESCRIPTIONS."
+            )
+
+
+def test_model_schemas_preserve_required_behavioral_description_phrases() -> None:
+    """Pin behavioral clauses that must remain in the trimmed model-facing tool specs."""
+
+    specs = {
+        model_cls: convert_pydantic_to_tool_spec(model_cls)
+        for model_cls in ALL_MODEL_DECISION_CLASSES
+    }
+
+    # summary_for_history must explain why actions were chosen (stored as decision reason in history).
+    for model_cls, spec in specs.items():
+        summary_desc = spec["inputSchema"]["json"]["properties"]["summary_for_history"][
+            "description"
+        ]
+        assert "reason" in summary_desc.lower(), (model_cls.__name__, summary_desc)
+
+    # Compatible/Fireworks flat schemas must keep explicit non-empty-object and Required cues.
+    for compat_cls in (
+        CompatibleModelAgentTurnDecision,
+        CompatibleWorkerTurnDecision,
+        FireworksModelAgentTurnDecision,
+    ):
+        action_props = specs[compat_cls]["inputSchema"]["json"]["properties"]["actions"][
+            "items"
+        ]["properties"]
+        task_query_desc = action_props["task_query"]["description"]
+        assert "never an empty object" in task_query_desc.lower(), (
+            compat_cls.__name__,
+            task_query_desc,
+        )
+        assert "non-empty message" in task_query_desc.lower(), (
+            compat_cls.__name__,
+            task_query_desc,
+        )
+
+        task_props = action_props["task"]["properties"]
+        problem_desc = task_props["problem_statement"]["description"]
+        assert "Required" in problem_desc and "delegate_task" in problem_desc
+        assert "manager_escalation" in problem_desc
+        answer_desc = task_props["answer"]["description"]
+        assert "Required" in answer_desc and "task_response" in answer_desc
+        assert "user-visible answer" in answer_desc.lower()
+
+    # expires_at must state timezone-aware UTC with an explicit offset (validator rejects naive datetimes).
+    for lead_cls in (
+        ModelAgentTurnDecision,
+        CompatibleModelAgentTurnDecision,
+        FireworksModelAgentTurnDecision,
+    ):
+        by_action = _action_properties_by_type(specs[lead_cls]["inputSchema"]["json"])
+        expires_desc = by_action["secure_credential_collection_request"][
+            "secure_credential_collection_request"
+        ]["properties"]["expires_at"]["description"]
+        assert "timezone-aware" in expires_desc.lower()
+        assert "UTC" in expires_desc
+        assert "offset" in expires_desc.lower() and "Z" in expires_desc
+        assert "never offer a reminder instead" in expires_desc.lower()
+
+    # manager_escalation keeps the specialist-only cue in canonical schemas.
+    for canonical_cls in (ModelAgentTurnDecision, ModelWorkerTurnDecision):
+        variants = specs[canonical_cls]["inputSchema"]["json"]["properties"]["actions"][
+            "items"
+        ]["oneOf"]
+        escalation_variants = [
+            variant
+            for variant in variants
+            if variant["properties"]["action_type"]["const"] == "manager_escalation"
+        ]
+        assert len(escalation_variants) == 1
+        assert "For specialists" in escalation_variants[0]["description"]
+
+    # Worker canonical tool description keeps the no-credential-form/signup cue.
+    worker_desc = specs[ModelWorkerTurnDecision]["description"]
+    assert "no credential-form or signup actions" in worker_desc.lower()
 
 
 def test_discriminated_union_and_compatible_action_types_intact() -> None:

@@ -3925,7 +3925,9 @@ place while leaving internal message contracts (`custom_messages/contracts/`),
   `TaskResponseAction` and `TaskQueryAction`.
 - Embedded contract descriptions are shortened for the model schema via
   `_CONTRACT_SCHEMA_DESCRIPTIONS` (validated fail-fast against real, visible
-  fields) without altering internal contract docstrings or `Field` descriptions.
+  fields, and pinned in `tests/test_turn_decision_schema_trim.py` against the
+  underlying contract docstrings and `Field` descriptions so contract edits
+  cannot drift silently) without altering internal contracts.
 - Role-scoped schema differences: TeamLead hides `manager_escalation` on
   `delegate_task` (`SkipJsonSchema` on `ModelDelegateTaskAction`,
   `FireworksModelTurnAction`, and `CompatibleModelTurnAction`) because TeamLead

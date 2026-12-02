@@ -381,9 +381,10 @@ _CONTRACT_SCHEMA_DESCRIPTIONS: Mapping[
                 "false when the form completes the request."
             ),
             "expires_at": (
-                "Proposed UTC ISO-8601 auto-delete time for temporary credentials "
-                "(convert user time to UTC to pre-fill the form; person decides final expiry; "
-                "never offer a reminder instead; omit for lasting credentials or deletions)."
+                "Proposed timezone-aware UTC ISO-8601 auto-delete time with offset (e.g. Z) "
+                "for temporary credentials (convert user time to UTC to pre-fill the form; "
+                "person decides final expiry; never offer a reminder instead; "
+                "omit for lasting credentials or deletions)."
             ),
         },
     ),
@@ -1162,7 +1163,7 @@ class ModelWorkerDelegateTaskAction(ModelDelegateTaskAction):
 
 
 class ModelManagerEscalationAction(_ModelTurnSchemaBase):
-    """Escalate to TeamArchitect."""
+    """For specialists: escalate to TeamArchitect."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -1314,6 +1315,13 @@ ModelTurnAction = Annotated[
 ]
 
 
+_SUMMARY_FOR_HISTORY_DESCRIPTION = "Brief reason these actions were chosen."
+_COMPATIBLE_TASK_QUERY_DESCRIPTION = (
+    "Required for task_query (non-empty message, query_type request/response); "
+    "never an empty object."
+)
+
+
 class ModelAgentTurnDecision(_ModelTurnSchemaBase):
     """Ordered runtime action batch."""
 
@@ -1329,7 +1337,7 @@ class ModelAgentTurnDecision(_ModelTurnSchemaBase):
     )
     summary_for_history: Optional[str] = Field(
         default=None,
-        description="Brief summary of chosen actions.",
+        description=_SUMMARY_FOR_HISTORY_DESCRIPTION,
     )
 
     @model_validator(mode="after")
@@ -1377,7 +1385,7 @@ ModelWorkerTurnAction = Annotated[
 
 
 class ModelWorkerTurnDecision(ModelAgentTurnDecision):
-    """Ordered runtime action batch for specialists."""
+    """Ordered runtime action batch for specialists (no credential-form or signup actions)."""
 
     actions: List[ModelWorkerTurnAction] = Field(  # type: ignore[assignment]
         min_length=1,
@@ -1390,8 +1398,14 @@ class FireworksModelTaskPayload(_ModelTurnSchemaBase):
 
     model_config = ConfigDict(extra="forbid")
 
-    problem_statement: Optional[str] = Field(default=None, description="Task instructions for delegate_task.")
-    answer: Optional[str] = Field(default=None, description="User-visible answer for task_response.")
+    problem_statement: Optional[str] = Field(
+        default=None,
+        description="Required for delegate_task and manager_escalation: task instructions.",
+    )
+    answer: Optional[str] = Field(
+        default=None,
+        description="Required for task_response: user-visible answer.",
+    )
     errors: Optional[List[str]] = Field(default=None, description="Errors.")
     task_plan: Optional[str] = Field(default=None, description="Plan summary.")
     thoughts_info: Optional[str] = Field(default=None, description="Task notes.")
@@ -1485,7 +1499,7 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
     after_action_report: Optional[Dict[str, Any]] = Field(default=None, description="Advisory follow-up report.")
     task_query: Optional[FireworksModelTaskQueryPayload] = Field(
         default=None,
-        description="Required for task_query (non-empty message, query_type request/response).",
+        description=_COMPATIBLE_TASK_QUERY_DESCRIPTION,
     )
     scheduled_message: Optional[Dict[str, Any]] = Field(default=None, description="New schedule payload.")
     secure_credential_collection_request: Optional[SecureCredentialCollectionRequest] = Field(
@@ -1538,7 +1552,7 @@ class CompatibleModelTurnAction(FireworksModelTurnAction):
     task: Optional[CompatibleModelTaskPayload] = Field(default=None, description="Task request or response payload.")
     task_query: Optional[CompatibleModelTaskQueryPayload] = Field(
         default=None,
-        description="Required for task_query (non-empty message, query_type request/response).",
+        description=_COMPATIBLE_TASK_QUERY_DESCRIPTION,
     )
 
 
@@ -1566,7 +1580,7 @@ class FireworksModelAgentTurnDecision(_ModelTurnSchemaBase):
     )
     summary_for_history: Optional[str] = Field(
         default=None,
-        description="Brief summary of chosen actions.",
+        description=_SUMMARY_FOR_HISTORY_DESCRIPTION,
     )
 
     @model_validator(mode="after")
