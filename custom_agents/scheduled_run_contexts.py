@@ -52,6 +52,7 @@ NOT_STARTED_REQUEST_NOT_SENT = "request_not_sent"
 NOT_STARTED_REPLY_UNVERIFIABLE = "reply_unverifiable"
 NOT_STARTED_REPLY_MISMATCH = "reply_mismatch"
 OUTCOME_SCHEDULE_STOPPED = "schedule_stopped"
+_SCHEDULER_UNAVAILABLE_REASONS = frozenset({NOT_STARTED_NO_ANSWER, NOT_STARTED_REQUEST_NOT_SENT})
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,7 @@ class ScheduledRun:
     from_runtime_mailbox: bool = False
     root_task_id: str | None = None
     require_wire_token: bool = False
+    prefer_wire_token: bool = False
 
 
 def _reply_timeout(agent: Any) -> float:
@@ -197,13 +199,20 @@ async def sign_scheduled_run(agent: Any, meta: Any, run: ScheduledRun) -> bool:
 
     # Heartbeat item runs must name the item id, never the launcher's standing permit (C24).
     # Cross-process protocol 1 task.request dispatches require a real root_task token (C04).
+    # TeamLead scheduled runs on protocol 1 prefer a per-run root_task token from svc.scheduler
+    # first so any delegated subtask carries a real root_task token, falling back to a standing
+    # permit only when svc.scheduler is unavailable (C30).
     use_standing_permit = (
         not run.require_wire_token
         and run.heartbeat_item_id is None
         and run.scheduled_job_id == run.schedule.schedule_id
     )
-    if use_standing_permit and await asyncio.to_thread(
-        attach_run_permit, agent, meta, schedule_id=run.schedule.schedule_id, person_id=person_id
+    if (
+        use_standing_permit
+        and not run.prefer_wire_token
+        and await asyncio.to_thread(
+            attach_run_permit, agent, meta, schedule_id=run.schedule.schedule_id, person_id=person_id
+        )
     ):
         if run.from_runtime_mailbox and not run.claim_token:
             logger.info(
@@ -235,6 +244,24 @@ async def sign_scheduled_run(agent: Any, meta: Any, run: ScheduledRun) -> bool:
         heartbeat_item_id=run.heartbeat_item_id,
         root_task_id=run.root_task_id,
     )
+    if (
+        isinstance(signed, str)
+        and run.prefer_wire_token
+        and use_standing_permit
+        and signed in _SCHEDULER_UNAVAILABLE_REASONS
+        and await asyncio.to_thread(
+            attach_run_permit, agent, meta, schedule_id=run.schedule.schedule_id, person_id=person_id
+        )
+    ):
+        logger.info(
+            "svc.scheduler was unavailable for a scheduled run; fell back to its standing permit for local execution. "
+            "event=scheduled_run_wire_token_fallback_permit schedule_id=%s scheduled_job_id=%s agent_id=%s reason=%s",
+            run.schedule.schedule_id,
+            run.scheduled_job_id,
+            getattr(agent, "id", None),
+            signed,
+        )
+        return True
     if signed == OUTCOME_SCHEDULE_STOPPED:
         logger.info(
             "A claimed schedule was paused, turned off or ended before its run started; the run is skipped "
@@ -269,12 +296,14 @@ async def sign_system_run_async(
     claim_token: str | None = None,
     root_task_id: str | None = None,
     require_wire_token: bool = False,
+    prefer_wire_token: bool = False,
 ) -> bool:
     """Give a system-work run (no person) its scheduler-signed identity: standing permit first, else ``svc.scheduler``.
 
     When ``require_wire_token=True`` (cross-process protocol 1 ``task.request`` dispatch),
     skips standing permits and asks ``svc.scheduler`` for a per-run ``root_task`` token bound
-    to ``root_task_id``.
+    to ``root_task_id``. When ``prefer_wire_token=True``, asks ``svc.scheduler`` first and
+    falls back to the standing permit only if ``svc.scheduler`` is unavailable.
     """
 
     gateway_context = getattr(meta, "gateway_context", None)
@@ -286,8 +315,10 @@ async def sign_system_run_async(
     gateway_context.task_context = None
     gateway_context.schedule_run = None
 
-    if not require_wire_token and await asyncio.to_thread(
-        attach_run_permit, agent, meta, schedule_id=schedule_id, person_id=None
+    if (
+        not require_wire_token
+        and not prefer_wire_token
+        and await asyncio.to_thread(attach_run_permit, agent, meta, schedule_id=schedule_id, person_id=None)
     ):
         return True
     signed = await _ask_scheduler_for_run(
@@ -299,6 +330,21 @@ async def sign_system_run_async(
         expected_person_id=None,
         root_task_id=root_task_id,
     )
+    if (
+        isinstance(signed, str)
+        and prefer_wire_token
+        and not require_wire_token
+        and signed in _SCHEDULER_UNAVAILABLE_REASONS
+        and await asyncio.to_thread(attach_run_permit, agent, meta, schedule_id=schedule_id, person_id=None)
+    ):
+        logger.info(
+            "svc.scheduler was unavailable for a system-work run; fell back to its standing permit for local execution. "
+            "event=system_work_wire_token_fallback_permit schedule_id=%s agent_id=%s reason=%s",
+            schedule_id,
+            getattr(agent, "id", None),
+            signed,
+        )
+        return True
     if isinstance(signed, str):
         logger.warning(
             "A scheduled system-work run could not be signed; it waits for the next try. "

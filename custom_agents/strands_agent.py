@@ -4187,6 +4187,17 @@ class UniversalAgent(BaseModel):
                     msg_meta=msg_meta,
                 )
             elif msg_content.task_type == MessageMetaType.REQUEST:
+                # Synthetic protocol 1 report/escalation Task(REQUEST) envelopes admitted via
+                # deferred_inbox run with protocol1_custody=True, awaiting_custody=False so
+                # they never touch legacy runtime_task_custody or emit bogus task.claimed frames (C31).
+                is_protocol1_synthetic = getattr(self, "_protocol1_work_bridge", None) is not None and (
+                    source_queue_name == "deferred"
+                    or getattr(msg_meta, "manager_escalation", None) is not None
+                )
+                req_kwargs: dict[str, Any] = {}
+                if is_protocol1_synthetic:
+                    req_kwargs["protocol1_custody"] = True
+                    req_kwargs["awaiting_custody"] = False
                 await self._handle_task_request(
                     task_request=msg_content,
                     msg_header=msg_header,
@@ -4194,6 +4205,7 @@ class UniversalAgent(BaseModel):
                     message_handled_at=message_handled_at,
                     source_queue_name=source_queue_name,
                     message_stored_at=message_stored_at,
+                    **req_kwargs,
                 )
             else:
                 self._logger.warning(

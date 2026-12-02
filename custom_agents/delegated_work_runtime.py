@@ -493,6 +493,10 @@ async def report_held_delegated_tasks(agent: Any) -> int:
     for info in infos:
         if manager.is_terminal_state(info.state) or not info.task.parent_task_id:
             continue
+        if getattr(info.meta, "manager_escalation", None) is not None:
+            # Synthetic lead turns admitted from protocol 1 task.report / task.question have no
+            # team_services task.request custody row and must never emit task.claimed (C31).
+            continue
         if getattr(info, "protocol1_custody", False) and getattr(info, "awaiting_custody", False):
             # Protocol1CustodyCoordinator.rearm_awaiting_tasks_on_startup handles awaiting tasks
             # (emitting recovered task.claimed only when remaining ack_wait > 0, else timing out).

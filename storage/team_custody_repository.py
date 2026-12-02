@@ -1311,8 +1311,13 @@ class TeamCustodyRepository:
                     ),
                 )
             if handback_custody_token is None:
-                # C01: omitted custody_token is valid ONLY for unconfirmed initial not_started handback.
-                if not (disposition == "not_started" and row.state == STATE_CLAIMED and row.custody_token == 1):
+                # C01/C34: omitted custody_token is valid ONLY for unconfirmed not_started handbacks
+                # while the active holder has not advanced progress past initial claim ('accepted').
+                if not (
+                    disposition == "not_started"
+                    and row.state == STATE_CLAIMED
+                    and row.progress_state in {"not_started", "accepted"}
+                ):
                     conn.rollback()
                     return CustodyTransitionResult(
                         False,
@@ -1320,7 +1325,7 @@ class TeamCustodyRepository:
                         None,
                         ReplayStatus.NEW,
                         refusal_code="stale_custody",
-                        refusal_reason="omitted custody_token is allowed only for initial claimed not_started handback",
+                        refusal_reason="omitted custody_token is allowed only for unstarted claimed not_started handback",
                     )
             elif int(handback_custody_token) != row.custody_token:
                 conn.rollback()

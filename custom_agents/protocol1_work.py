@@ -36,6 +36,7 @@ from typing import Any, Awaitable, Callable, Coroutine, Mapping, Optional, Seque
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.credentials_v1 import (
     CREDENTIAL_DELETION_FLOWS,
+    DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
     SecureCredentialCollectionRequest,
     SecureCredentialCollectionResult,
     SecureCredentialFieldSpec,
@@ -4918,7 +4919,10 @@ async def _resolve_delegated_task_authority(
 ) -> tuple[Optional[dict[str, Any]], str, str]:
     """Resolve ``(authority_dict, root_task_id, origin)`` for an outbound protocol 1 ``task.request``."""
 
-    from custom_messages.wire.authority_bindings import is_schedule_permit_binding
+    from custom_messages.wire.authority_bindings import (
+        SCHEDULE_OWNER_PERMIT_PREFIX,
+        is_schedule_permit_binding,
+    )
 
     gw_ctx = getattr(meta, "gateway_context", None)
     token = getattr(gw_ctx, "task_context", None)
@@ -4935,20 +4939,36 @@ async def _resolve_delegated_task_authority(
         root_task_id = bound_id
     elif gw_ctx is not None and getattr(gw_ctx, "schedule_run", None) is not None:
         # Local permit-backed lead tasks must obtain a real per-run root_task token before
-        # dispatching protocol 1 task.request across NATS (C04).
+        # dispatching protocol 1 task.request across NATS (C04 / C30).
+        # Only maintenance tasks carrying an explicit schedule_owner_permit:<id> may exchange
+        # their permit via lead_owner_escalation; regular schedule_permit:<id> runs (including
+        # no-person system-work runs) must never be escalated to an administrator owner or
+        # misattributed to a memory-review schedule.
         sched_run = gw_ctx.schedule_run
-        sched_id = str(getattr(sched_run, "schedule_id", "") or getattr(gw_ctx, "scheduled_job_id", "") or "").strip()
+        permit = getattr(sched_run, "permit", None)
+        permit_bound_id = str(getattr(getattr(permit, "bound_to", None), "id", "") or "").strip()
+        raw_permit_sched = getattr(permit, "schedule_id", None)
+        permit_schedule_id = raw_permit_sched.strip() if isinstance(raw_permit_sched, str) else ""
+        is_owner_permit = permit_bound_id.startswith(SCHEDULE_OWNER_PERMIT_PREFIX)
+        owner_permit_sched_id = (
+            permit_bound_id[len(SCHEDULE_OWNER_PERMIT_PREFIX) :].strip()
+            if is_owner_permit
+            else ""
+        )
+        sched_id = (
+            owner_permit_sched_id
+            or permit_schedule_id
+            or str(getattr(sched_run, "schedule_id", "") or getattr(gw_ctx, "scheduled_job_id", "") or "").strip()
+        )
         task_manager = getattr(agent, "task_manager", None)
         candidate_root = (
             task_manager.resolve_root_task_id(task.parent_task_id)
             if task_manager is not None and task.parent_task_id
             else task.task_id
         ) or task.task_id
-        if sched_id and getattr(agent, "is_team_lead", False):
-            from custom_agents.scheduled_run_contexts import (
-                sign_memory_review_for_protocol1,
-                sign_owner_escalation_for_protocol1,
-            )
+        permit_matches_schedule = not permit_schedule_id or permit_schedule_id == sched_id
+        if is_owner_permit and sched_id and permit_matches_schedule and getattr(agent, "is_team_lead", False):
+            from custom_agents.scheduled_run_contexts import sign_owner_escalation_for_protocol1
 
             signed_meta = await sign_owner_escalation_for_protocol1(
                 agent,
@@ -4957,14 +4977,6 @@ async def _resolve_delegated_task_authority(
                 root_task_id=candidate_root,
                 task_id=task.task_id,
             )
-            if signed_meta is None and getattr(gw_ctx, "canonical_user_id", None):
-                signed_meta = await sign_memory_review_for_protocol1(
-                    agent,
-                    meta,
-                    person_id=str(gw_ctx.canonical_user_id),
-                    review_job_id=task.task_id,
-                    root_task_id=candidate_root,
-                )
             signed_token = (
                 getattr(getattr(signed_meta, "gateway_context", None), "task_context", None)
                 if signed_meta is not None
@@ -5272,6 +5284,17 @@ async def dispatch_agent_protocol1_outbound(
             routing_key=routing_key,
             fallback_task_id=content.parent_task_id,
         )
+        setup_q_id = (
+            content.credential_request_id
+            if isinstance(content, SecureCredentialCollectionRequest)
+            else content.signup_request_id
+        )
+        pending_map = getattr(agent, "_protocol1_pending_setup_requests", None)
+        if isinstance(pending_map, dict) and content.parent_task_id:
+            pending_map[(str(content.parent_task_id), str(setup_q_id))] = (
+                str(content.service_name or content.credential_key or "requested_service"),
+                str(content.credential_key or "unavailable"),
+            )
         await bridge.send_agent_task_question(
             recipient_agent_id=lead_id,
             setup_request=content,
@@ -5547,10 +5570,9 @@ def build_agent_protocol1_work_bridge(
                 info is not None
                 and info.task.parent_task_id is None
                 and info.protocol1_origin != "system_work"
-                and getattr(info.meta, "conversation_id", None)
                 and getattr(agent, "_conversation_store", None) is not None
             ):
-                get_turn = getattr(agent._conversation_store, "get_turn", None)
+                get_turn = getattr(agent._conversation_store, "get_turn_by_task_id", None)
                 if callable(get_turn):
                     existing = await _run_task_manager_op(agent.task_manager, get_turn, tid)
                     if existing is None:
@@ -5584,9 +5606,11 @@ def build_agent_protocol1_work_bridge(
         ack_wait_seconds=ack_wait,
         logger=agent_logger,
     )
+    pending_setup_requests: dict[tuple[str, str], tuple[str, str]] = {}
     try:
         agent._protocol1_custody_coordinator = custody_coordinator
         agent._protocol1_host = host
+        agent._protocol1_pending_setup_requests = pending_setup_requests
     except Exception:  # noqa: BLE001 - lightweight read-only stubs
         pass
 
@@ -5671,6 +5695,21 @@ def build_agent_protocol1_work_bridge(
             return sub_info
         return None
 
+    def _is_waiting_worker_setup_answer(parent_task_info: Any, task_id: str, question_id: str) -> bool:
+        """Whether ``(task_id, question_id)`` matches a worker waiting on a credential/signup setup refusal."""
+        if (
+            parent_task_info is None
+            or getattr(agent, "is_team_lead", False)
+            or getattr(parent_task_info.meta, "requester_type", None) == RequesterType.USER_REQUESTER
+            or getattr(parent_task_info, "state", None) != ProgressState.WAITING
+        ):
+            return False
+        if agent.task_manager.get_pending_recoverable_pause(task_id) is not None:
+            return False
+        return question_id.startswith(("cred_req_", "signup_req_")) or (
+            (task_id, question_id) in pending_setup_requests
+        )
+
     def _validate_task_answer(
         verified: VerifiedFrame,
         decoded: DecodedProtocol1TaskAnswer,
@@ -5732,11 +5771,11 @@ def build_agent_protocol1_work_bridge(
 
         # Step 7a (C03): Check pending blocking manager_escalation subtasks FIRST (works even on
         # top-level scheduled worker tasks whose parent_task_id is None).
+        session_role = getattr(verified.session, "agent_role", None) if verified.session is not None else None
+        cert_roles = frozenset(getattr(verified.certificate, "roles", ()) or ())
+        is_lead_sender = session_role == "lead" and "lead_host" in cert_roles
         escalation_sub = _open_blocking_escalation_subtask(decoded.task_id, decoded.question_id)
         if escalation_sub is not None:
-            session_role = getattr(verified.session, "agent_role", None) if verified.session is not None else None
-            cert_roles = frozenset(getattr(verified.certificate, "roles", ()) or ())
-            is_lead_sender = session_role == "lead" and "lead_host" in cert_roles
             expected_route = str(getattr(escalation_sub.header, "to_routing_path", "") or "").strip()
             if is_lead_sender or (expected_route and expected_route == issuer_agent):
                 return
@@ -5749,6 +5788,25 @@ def build_agent_protocol1_work_bridge(
                 decoded.question_id,
                 issuer_agent,
                 session_role or "-",
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+
+        # Step 7a (C32): Accept a requester or TeamLead refusal task.answer for a worker task
+        # waiting on a stray SecureCredentialCollectionRequest / SignupAutomationRequest.
+        if _is_waiting_worker_setup_answer(parent_task_info, decoded.task_id, decoded.question_id):
+            asked_agent = str(getattr(parent_task_info.header, "from_agent_id", "") or "").strip()
+            if is_lead_sender or (asked_agent and asked_agent == issuer_agent):
+                return
+            agent_logger.warning(
+                "Agent refused task.answer for a waiting setup request from non-requester/non-lead issuer. "
+                "event=agent_task_answer_setup_non_requester agent_id=%s task_id=%s question_id=%s "
+                "issuer_agent=%s expected_agent=%s message_id=%s",
+                agent_id,
+                decoded.task_id,
+                decoded.question_id,
+                issuer_agent,
+                asked_agent or "-",
                 verified.frame.message_id,
             )
             raise DeliveryRefused("not_holder", task_id=decoded.task_id)
@@ -5833,6 +5891,39 @@ def build_agent_protocol1_work_bridge(
             )
             status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
                 synth_envelope,
+                replay_admission=replay_admission,
+            )
+            if status is ReplayStatus.NEW:
+                on_admitted()
+            return status
+
+        # Translate a requester/lead refusal task.answer for a worker credential/signup request
+        # into SecureCredentialCollectionResult so _handle_secure_credential_collection_result
+        # resumes the waiting specialist with escalation guidance (C32).
+        parent_task_info = agent.task_manager.get_task_info(decoded.task_id)
+        if _is_waiting_worker_setup_answer(parent_task_info, decoded.task_id, decoded.question_id):
+            query_msg = decoded.envelope.msg_content
+            assert isinstance(query_msg, TaskQuery)
+            answer_text = str(query_msg.message or "").strip() or DELEGATE_CREDENTIAL_REQUEST_REFUSAL
+            setup_meta = pending_setup_requests.pop((decoded.task_id, decoded.question_id), None)
+            service_name = setup_meta[0] if setup_meta else "requested_service"
+            credential_key = setup_meta[1] if setup_meta else "unavailable"
+            cred_result = SecureCredentialCollectionResult(
+                credential_request_id=decoded.question_id,
+                status="credential_unavailable",
+                credential_key=credential_key,
+                service_name=service_name,
+                parent_task_id=decoded.task_id,
+                error=answer_text,
+                continue_task=True,
+            )
+            cred_envelope = MessageEnvelope(
+                msg_content=cred_result,
+                msg_header=decoded.envelope.msg_header,
+                msg_meta=decoded.envelope.msg_meta,
+            )
+            status = await agent.deferred_inbox.admit_with_replay(
+                cred_envelope,
                 replay_admission=replay_admission,
             )
             if status is ReplayStatus.NEW:
@@ -6015,11 +6106,39 @@ def build_agent_protocol1_work_bridge(
             sender_agent_id=decoded.sender_agent_id,
             logger=agent_logger,
         )
+        # Worker credential/signup setup requests are refused directly per message_routing.py
+        # with DELEGATE_CREDENTIAL_REQUEST_REFUSAL instead of admitting a lead turn (C32).
+        if decoded.purpose_type == "setup":
+            existing_digest = await asyncio.to_thread(replay_ledger.lookup, replay_admission.replay_key)
+            if existing_digest is not None:
+                return (
+                    ReplayStatus.DUPLICATE
+                    if existing_digest == replay_admission.frame_digest
+                    else ReplayStatus.CONFLICT
+                )
+            if bridge_holder:
+                await bridge_holder[0].send_task_answer(
+                    recipient_agent_id=decoded.sender_agent_id,
+                    question_id=decoded.question_id,
+                    task_id=decoded.task_id,
+                    text=DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
+                )
+            agent_logger.info(
+                "Refused worker setup task.question with DELEGATE_CREDENTIAL_REQUEST_REFUSAL. "
+                "event=agent_setup_question_refused agent_id=%s task_id=%s question_id=%s sender_agent_id=%s",
+                agent_id,
+                decoded.task_id,
+                decoded.question_id,
+                decoded.sender_agent_id,
+            )
+            return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+
         # TaskQuery clarification / runtime_pause / recovery_checkpoint from a delegated worker:
+        # Real TaskQuery ids default to 'task_query_id_<hex>' (plus 'query_' in tests, C32).
         is_direct_task_query = decoded.purpose_type in {"runtime_pause", "recovery_checkpoint"} or (
             decoded.purpose_type == "input"
             and decoded.task_query_envelope is not None
-            and decoded.question_id.startswith("query_")
+            and decoded.question_id.startswith(("task_query_id_", "query_"))
             and agent.task_manager.get_task_info(decoded.task_id) is not None
         )
         if is_direct_task_query and decoded.task_query_envelope is not None:

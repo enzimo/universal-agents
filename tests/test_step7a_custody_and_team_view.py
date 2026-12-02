@@ -483,8 +483,9 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
         )
         assert reclaimed.decision == "confirmed" and reclaimed.record is not None and reclaimed.record.custody_token == 2
 
-        # C01: omitted custody_token handback is REFUSED when custody_token > 1.
-        refused_hb2 = custody.record_task_handback_copy(
+        # C34: Attempt 2 confirmation-timeout not_started handback with omitted custody_token succeeds
+        # while progress_state has not advanced past 'accepted', enabling attempt 3 redispatch.
+        hb2_ok = custody.record_task_handback_copy(
             team_id=TEAM,
             task_id="task_deleg_1",
             sender_agent_id="worker_a",
@@ -492,7 +493,68 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
             handback_custody_token=None,
             now=NOW + timedelta(seconds=63),
         )
-        assert refused_hb2.refusal_code == "stale_custody"
+        assert hb2_ok.applied is True and hb2_ok.record is not None
+        assert hb2_ok.record.state == STATE_HANDED_BACK and hb2_ok.record.holder_agent_id is None
+
+        # Attempt 3 redispatch + claim (custody_token=3); once progress advances to 'in_progress',
+        # omitted custody_token handback IS refused with stale_custody.
+        _, requeued3, changed3 = custody.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="task_deleg_1",
+                root_task_id="task_root_1",
+                parent_task_id="task_root_1",
+                request_id="req_1",
+                task_number=2,
+                origin="delegation",
+                requester_id="lead",
+                requester_target="agent",
+                target_kind="agent",
+                target_id="worker_a",
+                dispatch_message_id="msg_d3",
+                authority_token={"token_id": "tok_1"},
+                person_ref="person_ada",
+                schedule_id="sched_1",
+                objective_id=None,
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW + timedelta(seconds=63, milliseconds=100),
+            )
+        )
+        assert changed3 is True and requeued3 is not None and requeued3.state == STATE_QUEUED
+        reclaimed3 = custody.process_claim(
+            team_id=TEAM,
+            task_id="task_deleg_1",
+            claimant_agent_id="worker_a",
+            claimant_runtime_id="worker-host-1",
+            claimant_agent_type="researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"researcher"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=NOW + timedelta(seconds=63, milliseconds=200),
+        )
+        assert reclaimed3.decision == "confirmed" and reclaimed3.record is not None and reclaimed3.record.custody_token == 3
+
+        prog = custody.record_task_progress_or_account_copy(
+            team_id=TEAM,
+            task_id="task_deleg_1",
+            sender_agent_id="worker_a",
+            custody_token=3,
+            progress_state="in_progress",
+            now=NOW + timedelta(seconds=63, milliseconds=300),
+            require_custody_token=True,
+        )
+        assert prog.applied is True and prog.record is not None and prog.record.progress_state == "in_progress"
+
+        refused_after_progress = custody.record_task_handback_copy(
+            team_id=TEAM,
+            task_id="task_deleg_1",
+            sender_agent_id="worker_a",
+            disposition="not_started",
+            handback_custody_token=None,
+            now=NOW + timedelta(seconds=63, milliseconds=400),
+        )
+        assert refused_after_progress.refusal_code == "stale_custody"
 
         # Stale custody_token on task.result refused; valid token completes, scrubs authority_token, keeps provenance (C03).
         stale_res = custody.record_task_result_copy(
@@ -512,7 +574,7 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
             sender_agent_id="worker_a",
             sender_is_team_services=False,
             outcome_state="completed",
-            outcome_custody_token=2,
+            outcome_custody_token=3,
             now=NOW + timedelta(seconds=65),
         )
         assert done.applied is True and done.record is not None

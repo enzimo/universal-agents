@@ -1877,7 +1877,7 @@ async def finalize_confirmed_pool_root_task(self: Any, task_id: str) -> bool:
             return
         current.task = updated_task
         current.meta = updated_meta
-        self.task_manager._save_runtime_snapshot(force=True)
+        self.task_manager._persist_runtime_state()
         if getattr(updated_meta, "conversation_id", None):
             record_task_conversation_history(
                 task_manager=self.task_manager,
