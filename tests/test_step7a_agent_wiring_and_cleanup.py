@@ -2316,56 +2316,121 @@ async def test_live_bug_regressions_delegated_result_parent_task_answer_and_less
 @pytest.mark.asyncio
 async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_delivery_receipt(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Regression coverage for production bugs caught during live-NATS verification:
-    3) ``lease_loss_wind_down._publish_handback`` sends protocol 1 ``task.handback`` to ``team_services``
-       before notifying TeamLead, and ``_release_task`` closes local custody tracking.
+    """Regression coverage for production bugs caught during live-NATS verification and C38:
+    3a) ``lease_loss_wind_down._publish_handback`` sends protocol 1 ``task.handback`` through the real
+        ``AgentProtocol1WorkBridge`` + ``Protocol1DurableOutbox`` (``build_task_handback_body`` +
+        ``PublishAttemptResult``) before notifying TeamLead, retrying when ``PublishAttemptResult.published``
+        is False on transient NATS failure, and ``_release_task`` closes local custody tracking.
+    3b) Legacy interrupted tasks (``protocol1_custody=False``), unheld tasks (``task_info=None``),
+        and anomalous protocol 1 interrupted tasks missing a custody token skip ``send_task_handback``
+        and still deliver ``WorkerTaskHandbackV1`` without spinning; protocol 1 ``not_started`` tasks
+        without a custody token still publish ``task.handback``.
     4) ``TeamWorkInbox._handle_delivery_receipt`` succeeds when ``conversations=None`` and triggers
        custody cleanup for the delivered task.
     """
+    import json
+
+    import custom_agents.lease_loss_wind_down as wind_down
     from custom_agents.lease_loss_wind_down import (
         LeaseLossWindDown,
         _handed_back,
         _publish_handback,
         _release_task,
     )
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
     from custom_messages.contracts.worker_handback_v1 import (
         HANDBACK_INTERRUPTED,
+        HANDBACK_NOT_STARTED,
         WIND_DOWN_LEASE_LOST,
         WorkerLeaseLossEvidenceV1,
     )
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger
     from team_services.work_inbox import TeamWorkInbox
+
+    monkeypatch.setattr(wind_down, "HANDBACK_PUBLISH_RETRY_SECONDS", 0.01)
 
     clock = _FakeClock()
     ids = _build_identities(tmp_path, clock)
     trust = ids["trust"]
     gw_id = ids["gw"]
     ts_id = ids["ts"]
+    w1_id = ids["worker"]
 
-    # 3. Wind-down _publish_handback notifies team_services via protocol 1 before TeamLead, and _release_task closes coordinator.
+    # 3. Wind-down _publish_handback with real AgentProtocol1WorkBridge + Protocol1DurableOutbox.
     events_order: list[str] = []
+    published_frames: list[tuple[str, dict[str, Any]]] = []
     closed_tasks: list[str] = []
+    fail_next_publish = [True]
 
-    async def _fake_send_task_handback(**kwargs: Any) -> None:
-        events_order.append(f"p1:{kwargs['reply_target']}:{kwargs['task_id']}:{kwargs['disposition']}")
+    class _FlakyHandbackJS:
+        async def publish(
+            self,
+            subject: str,
+            payload: bytes,
+            *,
+            headers: dict[str, str] | None = None,
+            timeout: float | None = None,
+        ) -> SimpleNamespace:
+            if fail_next_publish[0]:
+                fail_next_publish[0] = False
+                events_order.append(f"p1_fail:{subject}")
+                raise RuntimeError("transient NATS outage")
+            frame = json.loads(payload.decode("utf-8"))
+            published_frames.append((subject, frame))
+            events_order.append(
+                f"p1_ok:{frame['kind']}:{frame['body']['task_id']}:{frame['body']['disposition']}"
+            )
+            return SimpleNamespace(stream="UA1_TEAM_WORK", seq=len(published_frames))
 
     async def _fake_send_message(**kwargs: Any) -> None:
-        events_order.append(f"lead:{kwargs['routing_key']}")
+        env = kwargs["message"]
+        events_order.append(f"lead:{kwargs['routing_key']}:{env.msg_content.handed_back.task_id}")
 
     storage = _sqlite(tmp_path, "live_reg_2.db")
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    replay_ledger = Protocol1ReplayLedger(storage, receiver_scope=f"team~{TEAM}")
+    worker_outbox = Protocol1DurableOutbox(
+        repository=outbox_repo,
+        js=_FlakyHandbackJS(),
+        identity_provider=lambda: w1_id,
+        owner_scope=f"agent:{TEAM}:worker_1",
+        clock=clock,
+    )
+    real_bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="worker_1",
+        outbox=worker_outbox,
+        replay_ledger=Protocol1ReplayLedger(storage, receiver_scope="agent~worker_1"),
+        identity_provider=lambda: w1_id,
+        on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
+        custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
+        owns_outbox_drainer=False,
+        clock=clock,
+    )
+
     tm = TaskManager(storage_settings=storage)
     tm.set_owner_identity("worker_1", "Worker-1", TEAM, "WebResearchAgent")
-    task = Task(task_id="hb_task_1", task_type=MessageMetaType.REQUEST, problem_statement="Run report")
-    header = MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_WebResearchAgent", response_routing_key="lead_1")
-    meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, to_named_agent_type="WebResearchAgent")
-    tm.add_task(task, header, meta, owner_person_id="usr_alice")
-
-    bridge_stub = SimpleNamespace(
-        send_task_handback=AsyncMock(side_effect=_fake_send_task_handback),
-        _custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
+    header = MessageHeader(
+        from_agent_id="lead_1",
+        to_routing_path=f"{TEAM}_WebResearchAgent",
+        response_routing_key="lead_1",
     )
+    meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, to_named_agent_type="WebResearchAgent")
+
+    # (a) & (b) protocol1_custody=True task with custody_token=3:
+    # attempt 1 returns PublishAttemptResult(published=False) -> retried before notifying TeamLead;
+    # attempt 2 publishes task.handback with custody_token=3 -> then WorkerTaskHandbackV1 is sent.
+    p1_task = Task(task_id="hb_task_1", task_type=MessageMetaType.REQUEST, problem_statement="Run report")
+    tm.add_task(p1_task, header, meta, owner_person_id="usr_alice", protocol1_custody=True)
+    p1_info = tm.get_task_info("hb_task_1")
+    assert p1_info is not None
+    p1_info.custody_token = 3
+
     worker_stub = SimpleNamespace(
         id="worker_1",
         name="Worker-1",
@@ -2373,7 +2438,7 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
         named_agent_type="WebResearchAgent",
         task_manager=tm,
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=_fake_send_message)),
-        _protocol1_work_bridge=bridge_stub,
+        _protocol1_work_bridge=real_bridge,
         _lease_loss_wind_down=None,
         _logger=logging.getLogger("test.reg.wind_down"),
     )
@@ -2384,20 +2449,87 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
             reason="stale_launch_lease",
             lease_lost_at_utc=clock.now,
         ),
-        deadline=clock.now + timedelta(minutes=5),
+        deadline=datetime.now(timezone.utc) + timedelta(minutes=5),
     )
     worker_stub._lease_loss_wind_down = state
-    handed = _handed_back(task, header, meta, disposition=HANDBACK_INTERRUPTED, prior_state=ProgressState.IN_PROGRESS.value)
+    handed = _handed_back(
+        p1_task, header, meta, disposition=HANDBACK_INTERRUPTED, prior_state=ProgressState.IN_PROGRESS.value
+    )
     assert await _publish_handback(worker_stub, state, handed) is True
-    assert events_order == ["p1:team_services:hb_task_1:interrupted", f"lead:{TEAM}_TeamArchitect"]
+    assert events_order == [
+        f"p1_fail:ua.v1.{TEAM}.{w1_id.runtime}.work.team",
+        "p1_ok:task.handback:hb_task_1:interrupted",
+        f"lead:{TEAM}_TeamArchitect:hb_task_1",
+    ]
+    assert len(published_frames) == 1
+    assert published_frames[0][1]["body"]["custody_token"] == 3
+    assert published_frames[0][1]["body"]["disposition"] == "interrupted"
 
     await _release_task(worker_stub, "hb_task_1")
     assert tm.get_task_info("hb_task_1") is None
     assert closed_tasks == ["hb_task_1"]
 
+    # (c1) Legacy interrupted task (protocol1_custody=False, custody_token=None):
+    # skips send_task_handback (no ValueError spin) and delivers WorkerTaskHandbackV1.
+    events_order.clear()
+    legacy_task = Task(task_id="hb_legacy_1", task_type=MessageMetaType.REQUEST, problem_statement="Legacy job")
+    tm.add_task(legacy_task, header, meta, owner_person_id="usr_alice", protocol1_custody=False)
+    handed_legacy = _handed_back(
+        legacy_task, header, meta, disposition=HANDBACK_INTERRUPTED, prior_state=ProgressState.IN_PROGRESS.value
+    )
+    assert await _publish_handback(worker_stub, state, handed_legacy) is True
+    assert events_order == [f"lead:{TEAM}_TeamArchitect:hb_legacy_1"]
+    assert len(published_frames) == 1
+
+    # (c2) Unheld task (task_info=None, e.g. hand_back_new_request / deferred inbox):
+    # skips send_task_handback (no spurious work.team frame) and delivers WorkerTaskHandbackV1.
+    events_order.clear()
+    unheld_task = Task(task_id="hb_unheld_1", task_type=MessageMetaType.REQUEST, problem_statement="Unheld job")
+    handed_unheld = _handed_back(
+        unheld_task, header, meta, disposition=HANDBACK_NOT_STARTED, prior_state=ProgressState.ACCEPTED.value
+    )
+    assert await _publish_handback(worker_stub, state, handed_unheld) is True
+    assert events_order == [f"lead:{TEAM}_TeamArchitect:hb_unheld_1"]
+    assert len(published_frames) == 1
+
+    # (c3) Anomalous protocol1_custody=True interrupted task with missing custody_token:
+    # logs error and skips send_task_handback rather than spinning until deadline on ValueError.
+    events_order.clear()
+    caplog.clear()
+    missing_tok_task = Task(
+        task_id="hb_p1_missing_tok", task_type=MessageMetaType.REQUEST, problem_statement="Missing token"
+    )
+    tm.add_task(missing_tok_task, header, meta, owner_person_id="usr_alice", protocol1_custody=True)
+    handed_missing_tok = _handed_back(
+        missing_tok_task,
+        header,
+        meta,
+        disposition=HANDBACK_INTERRUPTED,
+        prior_state=ProgressState.IN_PROGRESS.value,
+    )
+    with caplog.at_level(logging.ERROR, logger="test.reg.wind_down"):
+        assert await _publish_handback(worker_stub, state, handed_missing_tok) is True
+    assert events_order == [f"lead:{TEAM}_TeamArchitect:hb_p1_missing_tok"]
+    assert "worker_p1_handback_missing_custody_token" in caplog.text
+    assert len(published_frames) == 1
+
+    # (c4) protocol1_custody=True not_started task without custody_token still sends task.handback.
+    events_order.clear()
+    p1_unstarted = Task(
+        task_id="hb_p1_unstarted", task_type=MessageMetaType.REQUEST, problem_statement="Unstarted p1"
+    )
+    tm.add_task(p1_unstarted, header, meta, owner_person_id="usr_alice", protocol1_custody=True)
+    handed_unstarted = _handed_back(
+        p1_unstarted, header, meta, disposition=HANDBACK_NOT_STARTED, prior_state=ProgressState.ACCEPTED.value
+    )
+    assert await _publish_handback(worker_stub, state, handed_unstarted) is True
+    assert events_order == [
+        "p1_ok:task.handback:hb_p1_unstarted:not_started",
+        f"lead:{TEAM}_TeamArchitect:hb_p1_unstarted",
+    ]
+    assert "custody_token" not in published_frames[-1][1]["body"]
+
     # 4. TeamWorkInbox._handle_delivery_receipt works cleanly when conversations=None.
-    replay_ledger = Protocol1ReplayLedger(storage, receiver_scope=f"team~{TEAM}")
-    outbox_repo = Protocol1DurableOutboxRepository(storage)
     cleaned_tasks: list[str] = []
     custody_stub = SimpleNamespace(
         handle_delivery_receipt_cleanup=AsyncMock(side_effect=lambda tid: cleaned_tasks.append(tid))

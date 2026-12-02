@@ -847,16 +847,36 @@ async def _publish_handback(
     )
     bridge = getattr(agent, "_protocol1_work_bridge", None)
     send_p1_handback = getattr(bridge, "send_task_handback", None)
-    task_info = agent.task_manager.get_task_info(handed_back.task_id)
-    raw_token = getattr(task_info, "custody_token", None) if task_info is not None else None
-    custody_token = int(raw_token) if isinstance(raw_token, int) and raw_token > 0 else None
-    p1_handback_sent = not callable(send_p1_handback)
+    ops_runtime = getattr(agent.task_manager, "operations_runtime", None)
+    if ops_runtime is not None:
+        task_info = await ops_runtime.run(agent.task_manager.get_task_info, handed_back.task_id)
+    else:
+        task_info = agent.task_manager.get_task_info(handed_back.task_id)
+    is_p1_custody = task_info is not None and bool(getattr(task_info, "protocol1_custody", False))
+    raw_token = getattr(task_info, "custody_token", None) if is_p1_custody else None
+    custody_token = (
+        int(raw_token)
+        if isinstance(raw_token, int) and not isinstance(raw_token, bool) and raw_token > 0
+        else None
+    )
+    need_p1_handback = is_p1_custody and callable(send_p1_handback)
+    if need_p1_handback and handed_back.disposition == HANDBACK_INTERRUPTED and custody_token is None:
+        agent._logger.error(
+            "Protocol 1 task handback skipped because interrupted task has no custody token; "
+            "delivering TeamLead handback only. event=worker_p1_handback_missing_custody_token "
+            "agent_id=%s task_id=%s handback_id=%s",
+            agent.id,
+            handed_back.task_id,
+            handback.handback_id,
+        )
+        need_p1_handback = False
+    p1_handback_sent = not need_p1_handback
     while True:
         try:
             if not p1_handback_sent and callable(send_p1_handback):
                 # Release authoritative team_services custody BEFORE TeamLead redispatches to the pool
                 # so the replacement worker's task.claim is not refused as claimed_elsewhere.
-                await send_p1_handback(
+                p1_result = await send_p1_handback(
                     task_id=handed_back.task_id,
                     disposition=handed_back.disposition,
                     reason=state.evidence.reason or "lease_lost",
@@ -869,6 +889,12 @@ async def _publish_handback(
                     actions=handed_back.dispatched_actions,
                     deduplicate_unsent=True,
                 )
+                if hasattr(p1_result, "published") and not bool(p1_result.published):
+                    raise RuntimeError(
+                        "Protocol 1 task.handback was not published to work.team "
+                        f"(status={getattr(p1_result, 'status', None)!r}, "
+                        f"reason={getattr(p1_result, 'reason', None)!r})"
+                    )
                 p1_handback_sent = True
             await agent.team_comms.send_message(message=envelope, routing_key=routing_key)
         except asyncio.CancelledError:
