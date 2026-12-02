@@ -537,6 +537,9 @@ def test_memory_tool_description_stays_within_base_size_budget() -> None:
     assert len(spec["description"]) <= 2124
     assert len(json.dumps(spec)) <= 3852
     assert "summarize" in spec["description"]
+    assert "the fact itself is unchanged" in spec["description"]
+    assert "Your next change to that fact is refused once" in spec["description"]
+    assert "while the fact is still as that change left it" in spec["description"]
     prompt_text = Path("ua_definitions/agent_definitions/prompts/memory_review.md").read_text(encoding="utf-8")
     assert "## Fact Summaries" in prompt_text
     assert 'memory(action="summarize"' in prompt_text

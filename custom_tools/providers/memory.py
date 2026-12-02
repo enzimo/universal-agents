@@ -198,8 +198,8 @@ def memory(
     - `replace`: change `memory_id`: any of `fact_text`, `tags`, `valid_from_utc`, `invalid_after_utc`
       (`"never"` clears expiry) and `metadata`. Needs `record_digest`.
     - `delete`: remove `memory_id`. Needs `record_digest`.
-    - `undo`: reverse a create, replace, delete or expiry by `event_id` while the fact is still as left.
-    - `summarize`: store `summary_text` for `memory_id`. Needs `record_digest`.
+    - `undo`: reverse a create, replace, delete or expiry by `event_id` while the fact is still as that change left it.
+    - `summarize`: store `summary_text` for `memory_id`; the fact itself is unchanged. Needs `record_digest`.
 
     `record_digest` comes from `list`, `read_memory_facts`, or your own create or replace; facts in your
     instructions carry none, so read or list first. If the fact changed since you read it (edited, or
@@ -207,7 +207,7 @@ def memory(
     read or list again and decide with the current fact.
 
     While this request runs, another of the person's requests, their scheduled jobs, Settings, or for
-    coremem another team member may change a fact. Your next change is refused once with
+    coremem another team member may change a fact. Your next change to that fact is refused once with
     `change_conflict`, `case_id` and `brief` (who changed which of fact_text, tags, metadata,
     valid_from_utc, invalid_after_utc and when, current and planned values). After that you may change
     only untouched fields; changing the same fields or deleting is refused with `needs_person_decision`:
