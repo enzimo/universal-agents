@@ -41,7 +41,6 @@ from typing import Any, Optional, Sequence
 
 from id_generation import new_id
 
-from custom_messages.contracts.control_v1 import ControlInstruction, Instruction
 from custom_messages.contracts.delegated_work_v1 import (
     DelegatedTaskClaimedV1,
     TaskFailureCategory,
@@ -50,7 +49,6 @@ from custom_messages.contracts.delegated_work_v1 import (
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import (
-    ControlType,
     ProgressState,
     RequesterType,
     TaskHistoryImportance,
@@ -60,7 +58,6 @@ from storage.delegated_task_repository import (
     DELEGATED_CANCELLED,
     DELEGATED_FAILED,
     DELEGATED_FINISHED,
-    DELEGATED_QUEUED,
     DelegatedTaskRecordV1,
     DelegatedTaskRepository,
     DelegationWaitV1,
@@ -540,31 +537,29 @@ async def send_rejection_claim(
 # -- claims (requester) ------------------------------------------------------------
 
 
-async def send_worker_stop(agent: Any, *, worker_agent_id: str, task_id: str, reason: str) -> None:
-    """Send the stop control for one task straight to the worker holding it."""
+async def send_worker_stop(
+    agent: Any,
+    *,
+    worker_agent_id: Optional[str],
+    task_id: str,
+    reason: str,
+    stop_id: Optional[str] = None,
+    cascade_to_subtasks: bool = True,
+    authority: Optional[Any] = None,
+) -> None:
+    """Send a signed protocol 1 ``task.stop`` to the worker holding ``task_id`` (with ``work.team`` copy) or directly to ``work.team``."""
 
-    stop = MessageEnvelope(
-        msg_content=ControlInstruction(
-            type=ControlType.CONTROL_MSG,
-            instruction=Instruction(instruction="stop"),
-            target_task_id=task_id,
-            reason=reason,
-            cascade_to_subtasks=True,
-        ),
-        msg_meta=MessageMeta(
-            from_agent_name=getattr(agent, "name", None),
-            followup_to_task_id=task_id,
-            requester_type=RequesterType.AGENT_REQUESTER,
-            is_response_requested=False,
-        ),
-        msg_header=MessageHeader(
-            from_agent_id=agent.id,
-            to_routing_path=worker_agent_id,
-            response_routing_key=agent.id,
-            agent_signature="",
-        ),
+    from custom_agents.protocol1_control_work import send_protocol1_task_stop
+
+    await send_protocol1_task_stop(
+        agent,
+        task_id=task_id,
+        reason=reason,
+        holder_agent_id=worker_agent_id,
+        stop_id=stop_id,
+        cascade_to_subtasks=cascade_to_subtasks,
+        authority=authority,
     )
-    await agent.team_comms.send_message(message=stop, routing_key=worker_agent_id)
 
 
 def max_retries_after_worker_loss(agent: Any) -> int:
@@ -820,60 +815,72 @@ async def fail_after_worker_losses(
 # -- stops (requester) -------------------------------------------------------------
 
 
+def _lookup_stop_target(agent: Any, *, team_id: str, task_id: str, parent_task_id: str) -> tuple[Optional[str], Optional[Any], Any]:
+    """Read authoritative team custody holder, delegated record, and parent meta on the task lane."""
+
+    holder_id: Optional[str] = None
+    storage_settings = getattr(agent.task_manager, "storage_settings", None)
+    if storage_settings is not None:
+        from storage.team_custody_repository import TeamCustodyRepository
+
+        custody_row = TeamCustodyRepository(storage_settings).get(team_id, task_id)
+        if custody_row is not None and custody_row.holder_agent_id:
+            holder_id = custody_row.holder_agent_id
+    record = delegated_tasks(agent).get(team_id, task_id)
+    if not holder_id and record is not None and record.holder_agent_id:
+        holder_id = record.holder_agent_id
+    parent_info = agent.task_manager.get_task_info(parent_task_id) if parent_task_id else None
+    return holder_id, record, getattr(parent_info, "meta", None)
+
+
 async def stop_delegated_task(
     agent: Any, *, parent_task_id: str, subtask_info: Any, reason: str
 ) -> bool:
-    """Stop one delegated task wherever it is.
+    """Stop one delegated task over protocol 1 (``task.stop``, decision 53 / A1).
 
-    Held by a worker (it sent a claim): the stop goes to that worker. Not taken
-    yet: the message is withdrawn from the stream. A task sent to one named
-    worker's own mailbox that worker may already have taken into its inbox, so
-    it also gets the stop. Callers record the cancellation barrier first, and a
-    worker that admits an ended task later is told to stop when it claims it
-    (``handle_delegated_task_claimed``). Nothing is published into a shared
-    queue, where a random free worker would take it.
+    - Held by a worker (or addressed to one named worker's mailbox): sends signed ``task.stop``
+      to ``work.control.<holder>`` with automatic copy-first to ``work.team``.
+    - Unclaimed (pool/queued task with no known holder): sends signed ``task.stop`` directly to
+      ``team_services`` (``work.team``) so ``team_services`` withdraws unclaimed ``task.request``
+      frames from ``UA1_POOL_WORK_<team>`` / partition streams and answers racing claimants with
+      ``custody.moved(reason='withdrawn')``. Requesters never delete directly from work streams.
     """
 
     task_id = subtask_info.task.task_id
-    record = await agent.task_manager.operations_runtime.run(
-        delegated_tasks(agent).get, str(agent.team_id), task_id
+    holder_id, record, parent_meta = await agent.task_manager.operations_runtime.run(
+        partial(_lookup_stop_target, agent),
+        team_id=str(agent.team_id),
+        task_id=task_id,
+        parent_task_id=parent_task_id,
     )
-    if record is not None and record.holder_agent_id:
-        await send_worker_stop(
-            agent, worker_agent_id=record.holder_agent_id, task_id=task_id, reason=reason
+    if not holder_id:
+        named_worker = (getattr(record, "target_agent_name", None) if record else None) or getattr(
+            subtask_info.meta, "to_agent_name", None
         )
-        return True
-    named_worker = (getattr(record, "target_agent_name", None) if record else None) or getattr(
-        subtask_info.meta, "to_agent_name", None
+        mailbox = getattr(subtask_info.header, "to_routing_path", None)
+        if named_worker and mailbox:
+            holder_id = str(mailbox)
+
+    authority = getattr(subtask_info, "meta", None) or parent_meta
+    if authority is not None and getattr(getattr(authority, "gateway_context", None), "task_context", None) is None:
+        authority = parent_meta
+
+    await send_worker_stop(
+        agent,
+        worker_agent_id=holder_id,
+        task_id=task_id,
+        reason=reason,
+        authority=authority,
     )
-    withdrawn = False
-    if record is not None and record.status == DELEGATED_QUEUED and record.publish_sequence:
-        withdrawn = bool(await agent.team_comms.delete_work_message(record.publish_sequence))
+    if holder_id is None:
         agent._logger.info(
-            "Withdrew a delegated task no worker had taken yet. "
-            "event=delegated_task_withdrawn agent_id=%s task_id=%s parent_task_id=%s "
-            "sequence=%s withdrawn=%s",
+            "Requested team_services withdrawal for an unclaimed delegated task. "
+            "event=delegated_task_withdrawal_requested agent_id=%s task_id=%s parent_task_id=%s",
             agent.id,
             task_id,
             parent_task_id,
-            record.publish_sequence,
-            withdrawn,
         )
-        if withdrawn or not named_worker:
-            return True
-    mailbox = getattr(subtask_info.header, "to_routing_path", None)
-    if named_worker and mailbox:
-        await send_worker_stop(agent, worker_agent_id=str(mailbox), task_id=task_id, reason=reason)
-        return True
-    agent._logger.warning(
-        "Could not reach the worker of a delegated task to stop it; its cancellation "
-        "record still makes a worker refuse it. event=delegated_task_stop_unrouted "
-        "agent_id=%s task_id=%s parent_task_id=%s",
-        agent.id,
-        task_id,
-        parent_task_id,
-    )
-    return False
+    return True
 
 
 def register_expired_delegation_hook() -> None:

@@ -85,6 +85,17 @@ from custom_messages.wire.models import (
 )
 from custom_messages.wire.queues import QueueConsumer, agent_consumers, pool_consumer
 from custom_messages.wire.values import parse_timestamp
+from custom_agents.protocol1_control_work import (
+    DecodedTaskSteer,
+    DecodedTaskStop,
+    Protocol1ControlCoordinator,
+    apply_protocol1_task_steer,
+    build_task_steer_body,
+    build_task_stop_body,
+    decode_task_steer,
+    decode_task_stop,
+    extract_unexpired_authority,
+)
 from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
 from custom_agents.protocol1_delegation import (
     DecodedAgentTaskQuestion,
@@ -1533,6 +1544,14 @@ CustodyMovedHandler = Callable[
     [DecodedCustodyMoved, VerifiedFrame, ReplayAdmission],
     Awaitable[ReplayStatus],
 ]
+TaskStopHandler = Callable[
+    [DecodedTaskStop, VerifiedFrame, ReplayAdmission],
+    Awaitable[ReplayStatus],
+]
+TaskSteerHandler = Callable[
+    [DecodedTaskSteer, VerifiedFrame, ReplayAdmission],
+    Awaitable[ReplayStatus],
+]
 TaskAnswerAuthorizer = Callable[[VerifiedFrame, DecodedProtocol1TaskAnswer], Any]
 ControlDeliveryHandler = Callable[[DurableDelivery], Awaitable[ReplayStatus]]
 AgentLoopRunner = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
@@ -1570,6 +1589,7 @@ class AgentProtocol1WorkBridge:
         pool_agent_type: Optional[str] = None,
         pool_ready: Optional[Callable[[], Any]] = None,
         custody_coordinator: Optional[Protocol1CustodyCoordinator] = None,
+        control_coordinator: Optional[Protocol1ControlCoordinator] = None,
         emit_claim_on_admit: Optional[bool] = None,
         on_task_answer: Optional[TaskAnswerAdmissionHandler] = None,
         validate_task_answer: Optional[TaskAnswerAuthorizer] = None,
@@ -1584,6 +1604,8 @@ class AgentProtocol1WorkBridge:
         on_task_account: Optional[TaskAccountHandler] = None,
         on_custody_confirmed: Optional[CustodyConfirmedHandler] = None,
         on_custody_moved: Optional[CustodyMovedHandler] = None,
+        on_task_stop: Optional[TaskStopHandler] = None,
+        on_task_steer: Optional[TaskSteerHandler] = None,
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
         inbox_ready: Optional[Callable[[], Any]] = None,
         person_resolver: Optional[Callable[[str], Optional[str]]] = None,
@@ -1608,6 +1630,7 @@ class AgentProtocol1WorkBridge:
         self._pool_agent_type = pool_agent_type.strip() if isinstance(pool_agent_type, str) and pool_agent_type.strip() else None
         self._pool_ready = pool_ready
         self._custody_coordinator = custody_coordinator
+        self._control_coordinator = control_coordinator
         self._emit_claim_on_admit = (
             bool(emit_claim_on_admit)
             if emit_claim_on_admit is not None
@@ -1630,6 +1653,8 @@ class AgentProtocol1WorkBridge:
         self._on_task_account = on_task_account
         self._on_custody_confirmed = on_custody_confirmed
         self._on_custody_moved = on_custody_moved
+        self._on_task_stop = on_task_stop
+        self._on_task_steer = on_task_steer
         self._on_control_delivery = on_control_delivery
         self._inbox_ready = inbox_ready
         self._person_resolver = person_resolver
@@ -1870,6 +1895,22 @@ class AgentProtocol1WorkBridge:
                     lambda: account_handler(decoded_account, delivery.verified, delivery.admission)
                 )
             return self._replay_ledger.record_standalone(delivery.admission)
+        if kind == "task.stop":
+            decoded_stop = decode_task_stop(delivery.verified)
+            if self._on_task_stop is not None:
+                stop_handler = self._on_task_stop
+                return await self._invoke_on_agent_loop(
+                    lambda: stop_handler(decoded_stop, delivery.verified, delivery.admission)
+                )
+            return self._replay_ledger.record_standalone(delivery.admission)
+        if kind == "task.steer":
+            decoded_steer = decode_task_steer(delivery.verified)
+            if self._on_task_steer is not None:
+                steer_handler = self._on_task_steer
+                return await self._invoke_on_agent_loop(
+                    lambda: steer_handler(decoded_steer, delivery.verified, delivery.admission)
+                )
+            return self._replay_ledger.record_standalone(delivery.admission)
         if kind == "delivery.refused":
             body = delivery.verified.raw.get("body")
             self._logger.warning(
@@ -1969,7 +2010,11 @@ class AgentProtocol1WorkBridge:
         status = await self._invoke_on_agent_loop(
             lambda: self._on_task_request(decoded, delivery.admission)
         )
-        if status is ReplayStatus.NEW and self._emit_claim_on_admit:
+        dropped_by_early_stop = bool(
+            self._control_coordinator is not None
+            and self._control_coordinator.is_task_stopped(decoded.task_id)
+        )
+        if status is ReplayStatus.NEW and self._emit_claim_on_admit and not dropped_by_early_stop:
             custody_outcome = "awaiting"
             if self._custody_coordinator is not None:
                 coordinator = self._custody_coordinator
@@ -3305,6 +3350,117 @@ class AgentProtocol1WorkBridge:
             },
         )
 
+    async def send_task_stop(
+        self,
+        *,
+        task_id: str,
+        stop_id: str,
+        reason: Optional[str] = None,
+        cascade_to_subtasks: bool = True,
+        holder_agent_id: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+    ) -> PublishAttemptResult:
+        """Send a signed ``task.stop`` to ``work.control.<holder>`` (copy-first to ``work.team``) or directly to ``work.team``."""
+
+        identity = self._identity_provider()
+        body = build_task_stop_body(
+            task_id=task_id,
+            stop_id=stop_id,
+            reason=reason,
+            cascade_to_subtasks=cascade_to_subtasks,
+        )
+        live_authority = extract_unexpired_authority(authority, now=self._clock())
+        cleaned_holder = str(holder_agent_id or "").strip()
+        if cleaned_holder:
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "agent",
+                "id": cleaned_holder,
+            }
+        else:
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "team_services",
+                "id": self.team_id,
+            }
+        return await self._outbox.enqueue_and_publish(
+            kind="task.stop",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            agent=self.agent_id,
+            authority=live_authority,
+            correlation={
+                "task_id": task_id,
+                "stop_id": body["stop_id"],
+                "holder_agent_id": cleaned_holder or None,
+                "agent_id": self.agent_id,
+            },
+        )
+
+    async def send_task_steer(
+        self,
+        *,
+        holder_agent_id: str,
+        task_id: str,
+        steer_id: str,
+        action_type: str,
+        guidance_source: Optional[str] = None,
+        guidance_text: Optional[str] = None,
+        attachments: Sequence[UserTaskAttachment | Mapping[str, Any]] = (),
+        replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
+        person_steering_id: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+    ) -> PublishAttemptResult:
+        """Send a signed ``task.steer`` (``hold``, ``guidance``, or ``release``) to ``work.control.<holder>``."""
+
+        cleaned_holder = str(holder_agent_id or "").strip()
+        if not cleaned_holder:
+            raise ValueError("send_task_steer requires a non-empty holder_agent_id")
+        encoded_attachments: list[dict[str, Any]] = []
+        for item in attachments:
+            if isinstance(item, UserTaskAttachment):
+                encoded_attachments.extend(self._encode_task_attachments((item,)))
+            elif isinstance(item, Mapping):
+                encoded_attachments.append(dict(item))
+            else:
+                raise TypeError(f"Unsupported task.steer attachment entry: {type(item).__name__}")
+        body = build_task_steer_body(
+            task_id=task_id,
+            steer_id=steer_id,
+            action_type=action_type,
+            guidance_source=guidance_source,
+            guidance_text=guidance_text,
+            attachments=encoded_attachments,
+            replied_message=replied_message,
+            person_steering_id=person_steering_id,
+        )
+        identity = self._identity_provider()
+        live_authority = extract_unexpired_authority(authority, now=self._clock())
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": "agent",
+            "id": cleaned_holder,
+        }
+        return await self._outbox.enqueue_and_publish(
+            kind="task.steer",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            agent=self.agent_id,
+            authority=live_authority,
+            correlation={
+                "task_id": task_id,
+                "steer_id": body["steer_id"],
+                "holder_agent_id": cleaned_holder,
+                "action_type": action_type,
+                "agent_id": self.agent_id,
+            },
+        )
+
     def _replay_ledger_for_target(
         self,
         *,
@@ -4565,6 +4721,7 @@ def create_agent_protocol1_work_bridge(
     pool_agent_type: Optional[str] = None,
     pool_ready: Optional[Callable[[], Any]] = None,
     custody_coordinator: Optional[Protocol1CustodyCoordinator] = None,
+    control_coordinator: Optional[Protocol1ControlCoordinator] = None,
     emit_claim_on_admit: Optional[bool] = None,
     on_task_answer: Optional[TaskAnswerAdmissionHandler] = None,
     validate_task_answer: Optional[TaskAnswerAuthorizer] = None,
@@ -4579,6 +4736,8 @@ def create_agent_protocol1_work_bridge(
     on_task_account: Optional[TaskAccountHandler] = None,
     on_custody_confirmed: Optional[CustodyConfirmedHandler] = None,
     on_custody_moved: Optional[CustodyMovedHandler] = None,
+    on_task_stop: Optional[TaskStopHandler] = None,
+    on_task_steer: Optional[TaskSteerHandler] = None,
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
     inbox_ready: Optional[Callable[[], Any]] = None,
     person_resolver: Optional[Callable[[str], Optional[str]]] = None,
@@ -4638,6 +4797,7 @@ def create_agent_protocol1_work_bridge(
         pool_agent_type=pool_agent_type,
         pool_ready=pool_ready,
         custody_coordinator=custody_coordinator,
+        control_coordinator=control_coordinator,
         emit_claim_on_admit=emit_claim_on_admit,
         on_task_answer=on_task_answer,
         validate_task_answer=validate_task_answer,
@@ -4652,6 +4812,8 @@ def create_agent_protocol1_work_bridge(
         on_task_account=on_task_account,
         on_custody_confirmed=on_custody_confirmed,
         on_custody_moved=on_custody_moved,
+        on_task_stop=on_task_stop,
+        on_task_steer=on_task_steer,
         on_control_delivery=on_control_delivery,
         inbox_ready=inbox_ready,
         person_resolver=person_resolver,
@@ -4777,6 +4939,7 @@ async def dispatch_gateway_protocol1_outbound(
     envelope: MessageEnvelope,
     routing_key: Optional[str],
     for_administrators: bool = False,
+    custody_token: Optional[int] = None,
 ) -> bool:
     """Route gateway-bound moved kinds (step 6a + 6b) over protocol 1.
 
@@ -4856,7 +5019,7 @@ async def dispatch_gateway_protocol1_outbound(
             reply_edge=reply_edge,
             delivery_ref=delivery_ref,
             conversation_id=conversation_id,
-            custody_version=_task_custody_version_for(agent, content.task_id),
+            custody_version=custody_token if custody_token is not None else _task_custody_version_for(agent, content.task_id),
             authority=authority,
             schedule_run=schedule_run,
             person_id=getattr(gw_ctx, "canonical_user_id", None),
@@ -5223,6 +5386,7 @@ async def dispatch_agent_protocol1_outbound(
     routing_key: Optional[str],
     ttl_seconds: Optional[float] = None,
     require_bridge: bool = False,
+    custody_token: Optional[int] = None,
 ) -> bool:
     """Route Step 7a agent-to-agent and pool kinds over protocol 1.
 
@@ -5426,7 +5590,7 @@ async def dispatch_agent_protocol1_outbound(
             task=content,
             requester_agent_id=requester_agent_id,
             conversation_id=getattr(meta, "conversation_id", None),
-            custody_version=_task_custody_version_for(agent, content.task_id),
+            custody_version=custody_token if custody_token is not None else _task_custody_version_for(agent, content.task_id),
             authority=authority,
             schedule_run=schedule_run,
             person_id=person_id,
@@ -5542,6 +5706,7 @@ async def dispatch_protocol1_outbound(
     ttl_seconds: Optional[float] = None,
     for_administrators: bool = False,
     require_bridge: bool = False,
+    custody_token: Optional[int] = None,
 ) -> bool:
     """Combined protocol 1 outbound dispatcher covering Step 6a/6b gateway kinds and Step 7a agent/pool kinds."""
 
@@ -5550,6 +5715,7 @@ async def dispatch_protocol1_outbound(
         envelope=envelope,
         routing_key=routing_key,
         for_administrators=for_administrators,
+        custody_token=custody_token,
     ):
         return True
     return await dispatch_agent_protocol1_outbound(
@@ -5558,6 +5724,7 @@ async def dispatch_protocol1_outbound(
         routing_key=routing_key,
         ttl_seconds=ttl_seconds,
         require_bridge=require_bridge,
+        custody_token=custody_token,
     )
 
 
@@ -5570,6 +5737,7 @@ async def send_agent_outbound(
     team_id: Optional[str] = None,
     ttl_seconds: Optional[float] = None,
     for_administrators: bool = False,
+    custody_token: Optional[int] = None,
 ) -> Optional[int]:
     """Shared agent outbound send boundary: protocol 1 for moved Step 6a/6b/7a kinds, ``team_comms`` otherwise."""
 
@@ -5581,6 +5749,7 @@ async def send_agent_outbound(
         routing_key=str(effective_route) if effective_route else None,
         ttl_seconds=ttl_seconds,
         for_administrators=for_administrators,
+        custody_token=custody_token,
     ):
         return None
     team_comms = getattr(agent, "team_comms", None)
@@ -5697,6 +5866,7 @@ def build_agent_protocol1_work_bridge(
     on_admitted: Callable[[], None],
     gone_agent_ids: Sequence[str] = (),
     emit_claim_on_admit: bool = True,
+    clock: Callable[[], datetime] = utc_now,
 ) -> AgentProtocol1WorkBridge:
     """Build an ``AgentProtocol1WorkBridge`` wired to ``agent``'s direct task admission, custody, and ``host``'s identity."""
 
@@ -5839,9 +6009,15 @@ def build_agent_protocol1_work_bridge(
         ack_wait_seconds=ack_wait,
         logger=agent_logger,
     )
+    control_coordinator = Protocol1ControlCoordinator(
+        agent_id=agent_id,
+        clock=clock,
+        logger=agent_logger,
+    )
     pending_setup_requests: dict[tuple[str, str], tuple[str, str]] = {}
     try:
         agent._protocol1_custody_coordinator = custody_coordinator
+        agent._protocol1_control_coordinator = control_coordinator
         agent._protocol1_host = host
         agent._protocol1_pending_setup_requests = pending_setup_requests
     except Exception:  # noqa: BLE001 - lightweight read-only stubs
@@ -5863,6 +6039,17 @@ def build_agent_protocol1_work_bridge(
             if replay_admission.receiver_scope == replay_ledger.receiver_scope
             else Protocol1ReplayLedger(storage_settings, receiver_scope=replay_admission.receiver_scope)
         )
+        early_stop = control_coordinator.consume_early_stop(task_request.task_id)
+        if early_stop is not None:
+            control_coordinator.record_task_stopped(task_request.task_id)
+            agent_logger.info(
+                "Dropped protocol 1 task.request because an early task.stop already arrived for it. "
+                "event=protocol1_task_request_dropped_by_early_stop agent_id=%s task_id=%s stop_id=%s",
+                agent_id,
+                task_request.task_id,
+                early_stop.stop_id,
+            )
+            return await asyncio.to_thread(admit_ledger.record_standalone, replay_admission)
         # Only pass Step 7a kwargs when _handle_task_request supports them (lightweight test fakes may not).
         handle_req = agent._handle_task_request
         req_kwargs: dict[str, Any] = {
@@ -5913,6 +6100,21 @@ def build_agent_protocol1_work_bridge(
                 and getattr(gw_ctx, "task_context", None) is None
             ):
                 deferred_pool_root_tasks.add(task_request.task_id)
+            early_steers = control_coordinator.consume_early_steers(task_request.task_id)
+            if early_steers:
+                admitted_info = await _run_task_manager_op(
+                    agent.task_manager, agent.task_manager.get_task_info, task_request.task_id
+                )
+                if admitted_info is not None:
+                    for buffered_steer in early_steers:
+                        with contextlib.suppress(DeliveryRefused):
+                            await apply_protocol1_task_steer(
+                                agent,
+                                task_info=admitted_info,
+                                decoded=buffered_steer,
+                                blob_store=resolved_blob_store,
+                                logger=agent_logger,
+                            )
             if not emit_claim_on_admit:
                 on_admitted()
         return status
@@ -6175,6 +6377,7 @@ def build_agent_protocol1_work_bridge(
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
         _ = verified
+        is_cancelled_result = decoded.outcome_state == "cancelled"
         await asyncio.to_thread(
             verify_requester_task_result_holder,
             team_custody_repo,
@@ -6185,8 +6388,20 @@ def build_agent_protocol1_work_bridge(
             custody_token=decoded.custody_token,
             receiver_agent_id=agent_id,
             receiver_is_lead=is_lead,
+            allow_cancelled_terminal=is_cancelled_result,
             logger=agent_logger,
         )
+        # C16(2): requester closes its local delegated subtask on stop and treats any later
+        # cancelled task.result as optional/idempotent without failing or dead-lettering.
+        if is_cancelled_result:
+            local_info = await _run_task_manager_op(
+                agent.task_manager, agent.task_manager.get_task_info, decoded.task_id
+            )
+            local_cancelled = await _run_task_manager_op(
+                agent.task_manager, agent.task_manager.is_execution_cancelled, decoded.task_id
+            )
+            if local_info is None or local_cancelled or agent.task_manager.is_terminal_state(local_info.state):
+                return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         envelope = decoded.envelope
         if isinstance(envelope.msg_content, Task) and not envelope.msg_content.parent_task_id:
             parent_task_id = await _run_task_manager_op(
@@ -6248,6 +6463,19 @@ def build_agent_protocol1_work_bridge(
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
         _ = verified
+        # C16(3): check local stop state before redispatching and drop handbacks for stopped tasks.
+        local_cancelled = await _run_task_manager_op(
+            agent.task_manager, agent.task_manager.is_execution_cancelled, decoded.task_id
+        )
+        if local_cancelled:
+            agent_logger.info(
+                "Dropped task.handback because this requester already stopped the task locally. "
+                "event=protocol1_handback_dropped_for_stopped_task team_id=%s task_id=%s handback_id=%s",
+                team_id,
+                decoded.task_id,
+                decoded.handback_id,
+            )
+            return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         should_redispatch = await asyncio.to_thread(
             verify_requester_task_handback,
             team_custody_repo,
@@ -6579,6 +6807,35 @@ def build_agent_protocol1_work_bridge(
         )
         return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
+    async def _handle_task_stop(
+        decoded: DecodedTaskStop,
+        verified: VerifiedFrame,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        await control_coordinator.handle_task_stop(
+            decoded,
+            verified,
+            agent=agent,
+            team_custody_repo=team_custody_repo,
+            team_id=team_id,
+        )
+        return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+
+    async def _handle_task_steer(
+        decoded: DecodedTaskSteer,
+        verified: VerifiedFrame,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        await control_coordinator.handle_task_steer(
+            decoded,
+            verified,
+            agent=agent,
+            team_custody_repo=team_custody_repo,
+            team_id=team_id,
+            blob_store=resolved_blob_store,
+        )
+        return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+
     async def _admit_credential_form_result(
         decoded: DecodedProtocol1CredentialFormResult,
         replay_admission: ReplayAdmission,
@@ -6667,6 +6924,7 @@ def build_agent_protocol1_work_bridge(
         pool_agent_type=worker_pool_type,
         pool_ready=pool_ready_fn,
         custody_coordinator=custody_coordinator,
+        control_coordinator=control_coordinator,
         emit_claim_on_admit=emit_claim_on_admit,
         on_task_answer=_admit_answer,
         validate_task_answer=_validate_task_answer,
@@ -6679,6 +6937,8 @@ def build_agent_protocol1_work_bridge(
         on_task_report=_handle_task_report,
         on_task_progress=_handle_task_progress,
         on_task_account=_handle_task_account,
+        on_task_stop=_handle_task_stop,
+        on_task_steer=_handle_task_steer,
         inbox_ready=inbox_ready,
         person_resolver=_person_resolver,
         gone_agent_ids=gone_agent_ids,
@@ -6688,6 +6948,7 @@ def build_agent_protocol1_work_bridge(
         outbox=shared_host_outbox,
         on_expired=_on_expired,
         owns_outbox_drainer=owns_drainer,
+        clock=clock,
         logger=agent_logger,
     )
     bridge_holder.append(bridge)
@@ -6721,6 +6982,8 @@ __all__ = [
     "TaskProgressHandler",
     "TaskReportHandler",
     "TaskRequestAdmissionHandler",
+    "TaskSteerHandler",
+    "TaskStopHandler",
     "ToolSetupResultAdmissionHandler",
     "UnknownPersonRefError",
     "build_agent_protocol1_work_bridge",

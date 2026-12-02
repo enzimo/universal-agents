@@ -1547,30 +1547,6 @@ class NatsTransportAdapter:
             return published if published.tzinfo else published.replace(tzinfo=timezone.utc)
         return None
 
-    async def delete_work_message(self, sequence: int) -> bool:
-        """Remove one message from the work stream; False if it was already gone.
-
-        Used to withdraw a delegated task that no worker has taken yet.
-        """
-
-        if self._nc is None:
-            await self.connect()
-        if self._js is None:
-            return False
-        from nats.js.errors import NotFoundError
-
-        await before_send()
-        try:
-            return bool(
-                await self._js.delete_msg(self.mapper.work_stream_name(), int(sequence))
-            )
-        except NotFoundError:
-            return False
-        except Exception as exc:
-            if "no message found" in str(exc).lower() or "not found" in str(exc).lower():
-                return False
-            raise
-
     def _headers_for(
         self, envelope: MessageEnvelope, options: TransportPublishOptions
     ) -> dict[str, str]:

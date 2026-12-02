@@ -1150,13 +1150,20 @@ def verify_requester_task_result_holder(
     custody_token: Optional[int],
     receiver_agent_id: Optional[str] = None,
     receiver_is_lead: bool = False,
+    allow_cancelled_terminal: bool = False,
     logger: logging.Logger = _LOGGER,
 ) -> str:
     """Verify sender, recipient, and ``custody_token`` on a delegated ``task.result`` (raises ``DeliveryRefused``)."""
 
     row = team_custody_repo.get(team_id, task_id)
     if row is not None:
-        if (
+        cancelled_prior_holder_match = bool(
+            allow_cancelled_terminal
+            and row.state == STATE_CANCELLED
+            and sender_agent_id
+            and sender_agent_id in {row.holder_agent_id, row.prior_holder_agent_id}
+        )
+        if not cancelled_prior_holder_match and (
             not sender_agent_id
             or row.holder_agent_id != sender_agent_id
             or row.state in {STATE_QUEUED, STATE_HANDED_BACK, STATE_EXPIRED_UNSENT, STATE_CANCELLED}

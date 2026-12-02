@@ -65,6 +65,11 @@ def directory_owner(*, agent_id: str = "lead_1", is_lead: bool = True, pending: 
             await asyncio.sleep(lane_seconds)  # the storage lane is busy for a moment
         return function(*args)
 
+    stop_mock = (
+        AsyncMock()
+        if withdrawn
+        else AsyncMock(side_effect=RuntimeError("team_services withdrawal stop failed"))
+    )
     return SimpleNamespace(
         id=agent_id, team_id="team", is_team_lead=is_lead, known_agents=AgentStatusMap(), _agent_id_by_name={},
         _logger=logging.getLogger("test.team_directory"),
@@ -74,7 +79,8 @@ def directory_owner(*, agent_id: str = "lead_1", is_lead: bool = True, pending: 
                                      resolve_root_task_id=lambda task_id: "request_1",
                                      get_task_info=lambda task_id: None, is_terminal_state=lambda state: False),
         _fail_subtask_and_reconcile_parent=AsyncMock(), _delegated_task_repository=records or _Records(),
-        team_comms=SimpleNamespace(delete_work_message=AsyncMock(return_value=withdrawn)),
+        _protocol1_work_bridge=SimpleNamespace(send_task_stop=stop_mock),
+        team_comms=SimpleNamespace(),
     )
 
 
@@ -85,8 +91,9 @@ def subtask(task_id: str, to_agent_id: str) -> SimpleNamespace:
                            meta=SimpleNamespace(to_agent_name=None))
 
 
-def taken(holder: Optional[str], holders: tuple[str, ...], *, sequence: Optional[int] = 5) -> SimpleNamespace:
-    return SimpleNamespace(holder_agent_id=holder, holders=list(holders), publish_sequence=sequence)
+def taken(holder: Optional[str], holders: tuple[str, ...], *, sequence: Optional[int] = 5,
+          status: str = "queued") -> SimpleNamespace:
+    return SimpleNamespace(holder_agent_id=holder, holders=list(holders), publish_sequence=sequence, status=status)
 
 
 def test_the_directory_takes_the_whole_view_with_names_types_and_the_lead() -> None:
@@ -159,8 +166,10 @@ async def test_a_subtask_nobody_took_from_the_departed_agents_mailbox_is_failed(
     failed = sorted(call.kwargs["subtask_info"].task.task_id
                     for call in owner._fail_subtask_and_reconcile_parent.await_args_list)
     assert failed == ["sub_1", "sub_3"]
-    # Its message was withdrawn from the work stream first (sub_1 has no record to say where it is).
-    owner.team_comms.delete_work_message.assert_awaited_once_with(5)
+    # Its message was withdrawn via protocol 1 task.stop to work.team (sub_1 has no record to say where it is).
+    owner._protocol1_work_bridge.send_task_stop.assert_awaited_once()
+    stop_kwargs = owner._protocol1_work_bridge.send_task_stop.await_args.kwargs
+    assert stop_kwargs["task_id"] == "sub_3" and stop_kwargs["holder_agent_id"] is None
     call = owner._fail_subtask_and_reconcile_parent.await_args_list[0]
     assert call.kwargs["parent_task_id"] == "parent_of_sub_1"
     assert "Researcher-1 left before taking it" in call.kwargs["error_message"]
@@ -244,10 +253,10 @@ async def test_a_subtask_a_worker_took_is_left_to_custody_recovery(record, caplo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("record", "withdrawn", "event"), [
-    # A worker took it (removing it from the stream) but its claim has not arrived (C12).
-    (taken(None, ()), False, "team_agent_left_subtask_taken_unclaimed"),
-    # Not published yet: the watchdog handles a delegation that never went out.
-    (taken(None, (), sequence=None), True, "team_agent_left_subtask_unpublished"),
+    # Withdrawal task.stop to work.team failed: leave to the subtask watchdog.
+    (taken(None, ()), False, "team_agent_left_subtask_withdraw_failed"),
+    # Record is no longer queued: kept for custody recovery / watchdog.
+    (taken(None, (), status="running"), True, "team_agent_left_subtask_kept"),
 ])
 async def test_a_subtask_whose_message_cannot_be_withdrawn_is_not_failed(record, withdrawn, event, caplog) -> None:
     owner = directory_owner(pending=[subtask("sub_1", "worker_1")], records=_Records({"sub_1": record}),
@@ -527,7 +536,8 @@ def requester(tmp_path):
                              target_agent_name="Researcher-B", publish_sequence=7)
     return SimpleNamespace(id="lead_1", team_id="team_one", is_team_lead=True, task_manager=manager,
                            _delegated_task_repository=records,
-                           team_comms=SimpleNamespace(delete_work_message=AsyncMock(return_value=True)),
+                           _protocol1_work_bridge=SimpleNamespace(send_task_stop=AsyncMock()),
+                           team_comms=SimpleNamespace(),
                            _logger=logging.getLogger("test.requester"), _fail_subtask_and_reconcile_parent=AsyncMock())
 
 
@@ -642,20 +652,39 @@ async def test_a_handback_the_requester_has_not_finished_handling_fails_nothing(
     await agent_exited(requester, WORKER_B, "exiting")
 
     requester._fail_subtask_and_reconcile_parent.assert_not_awaited()
-    requester.team_comms.delete_work_message.assert_not_awaited()
+    requester._protocol1_work_bridge.send_task_stop.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_a_claim_that_arrives_after_the_exit_was_seen_finds_its_subtask_still_open(requester) -> None:
-    """C12: worker_b saved the subtask and removed it from the stream, but its claim was lost or late."""
+    """C07/C12: team custody already shows worker_b claimed the subtask, even before the requester recorded the claim."""
 
-    requester.team_comms.delete_work_message.return_value = False  # no longer in the stream: a worker took it
+    from storage.team_custody_repository import STATE_CLAIMED, TeamCustodyRepository
+
+    repo = TeamCustodyRepository(requester.task_manager.storage_settings)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with repo._connect() as conn:
+        ph = "%s" if repo.dialect == "postgres" else "?"
+        placeholders = ", ".join([ph] * 20)
+        conn.execute(
+            "INSERT INTO team_services_task_custody "
+            "(team_id, task_id, root_task_id, parent_task_id, request_id, task_number, origin, "
+            "requester_target, requester_id, target_kind, target_id, dispatch_message_id, "
+            "state, progress_state, holder_agent_id, holder_runtime_id, "
+            "custody_token, custody_sequence, created_at, updated_at) "
+            f"VALUES ({placeholders})",
+            ("team_one", "task_sub", "task_parent", "task_parent", "req_1", 1, "delegation",
+             "agent", "lead_1", "agent", "worker_b", "msg_1",
+             STATE_CLAIMED, "accepted", "worker_b", "worker-host-b",
+             1, 1, now_iso, now_iso),
+        )
+        conn.commit()
 
     await agent_exited(requester, WORKER_B, "session_closed")
     _claim(requester, "worker_b2")  # the restarted worker reports what it holds
 
     requester._fail_subtask_and_reconcile_parent.assert_not_awaited()
-    requester.team_comms.delete_work_message.assert_awaited_once_with(7)
+    requester._protocol1_work_bridge.send_task_stop.assert_not_awaited()
     assert requester._delegated_task_repository.get("team_one", "task_sub").status == "running"
 
 
@@ -669,7 +698,7 @@ async def test_a_handback_keeps_repeated_holders_in_order(requester) -> None:
         team_id="team_one", task_id="task_sub", publish_sequence=57, from_holder_agent_id="worker_b")
     assert record.holders == ["worker_b", "worker_c", "worker_b"]
     await agent_exited(requester, WORKER_B, "session_closed")
-    requester.team_comms.delete_work_message.assert_not_awaited()
+    requester._protocol1_work_bridge.send_task_stop.assert_not_awaited()
     requester._fail_subtask_and_reconcile_parent.assert_not_awaited()
 
 

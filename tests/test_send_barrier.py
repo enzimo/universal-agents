@@ -125,10 +125,10 @@ async def test_withdrawals_and_set_aside_copies_wait_for_the_barrier(events):
 
     assert not hasattr(adapter, "put_object")
     assert not hasattr(adapter, "get_object")
-    await adapter.delete_work_message(5)
+    assert not hasattr(adapter, "delete_work_message")
     await adapter._publish_dead_letter("team_t.dead_letter.x", b"{}", headers=None)
 
-    assert events == ["barrier", "js.delete_msg", "barrier", "js.publish"]
+    assert events == ["barrier", "js.publish"]
 
 
 @pytest.mark.asyncio
