@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -31,6 +32,7 @@ from team_services.team_view import TEAM_VIEW_RECORD, team_view_task_key
 
 _LOGGER = logging.getLogger(__name__)
 _WATCH_BACKOFF_SECONDS = (1.0, 2.0, 5.0, 10.0, 30.0)
+_DEFAULT_MAX_INACTIVE_SEQUENCES = 10_000
 
 
 def _present(value: Any) -> Any:
@@ -123,21 +125,30 @@ class GatewayTeamViewTasks:
         trust_fn: Optional[Callable[[], Any]] = None,
         fetch_trust_fn: Optional[Callable[[bytes], Awaitable[bool]]] = None,
         clock: Callable[[], datetime] = _utc_now,
+        max_inactive_sequences: int = _DEFAULT_MAX_INACTIVE_SEQUENCES,
         logger: logging.Logger = _LOGGER,
     ) -> None:
         if not team or "." in team:
             raise ValueError(f"Invalid team id for GatewayTeamViewTasks: {team!r}")
+        if max_inactive_sequences < 1:
+            raise ValueError(f"max_inactive_sequences must be >= 1, got {max_inactive_sequences!r}")
         self.team = team
         self._records_fn = records_fn
         self._trust_fn = trust_fn
         self._fetch_trust_fn = fetch_trust_fn
         self._clock = clock
+        self._max_inactive_sequences = int(max_inactive_sequences)
         self._logger = logger
         self._host: Optional[Any] = None
         self._by_key: dict[str, VerifiedTeamViewTask] = {}
         self._by_task_id: dict[str, VerifiedTeamViewTask] = {}
         # Monotonic sequence tracking per (key, writer_runtime) so stale copies never regress state.
+        # Active keys in _by_key are always retained; inactive/deleted slots are LRU-bounded (C18)
+        # and deleted slots carry a tombstone rejecting <= prev_seq to prevent resurrection (C19).
         self._sequences: dict[tuple[str, str], tuple[int, str]] = {}
+        self._key_writers: dict[str, set[str]] = {}
+        self._inactive_slots: OrderedDict[tuple[str, str], bool] = OrderedDict()
+        self._delete_generations: OrderedDict[str, int] = OrderedDict()
         self.ready = asyncio.Event()
         self.running = False
 
@@ -203,10 +214,34 @@ class GatewayTeamViewTasks:
 
         return self._by_task_id.get(task_id) if task_id else None
 
+    def _mark_inactive_slot(self, slot: tuple[str, str], *, deleted: bool) -> None:
+        """Move ``slot`` into the bounded inactive LRU (with optional deleted tombstone, C18/C19)."""
+
+        existing_deleted = self._inactive_slots.get(slot, False)
+        self._inactive_slots[slot] = bool(deleted or existing_deleted)
+        self._inactive_slots.move_to_end(slot)
+        while len(self._inactive_slots) > self._max_inactive_sequences:
+            (evicted_key, evicted_writer), _ = self._inactive_slots.popitem(last=False)
+            active = self._by_key.get(evicted_key)
+            if active is None or active.writer_runtime != evicted_writer:
+                self._sequences.pop((evicted_key, evicted_writer), None)
+                writers = self._key_writers.get(evicted_key)
+                if writers is not None:
+                    writers.discard(evicted_writer)
+                    if not writers:
+                        self._key_writers.pop(evicted_key, None)
+
     def _delete_cached_key(self, key: str) -> None:
+        gen = self._delete_generations.get(key, 0) + 1
+        self._delete_generations[key] = gen
+        self._delete_generations.move_to_end(key)
+        while len(self._delete_generations) > self._max_inactive_sequences:
+            self._delete_generations.popitem(last=False)
         removed = self._by_key.pop(key, None)
         if removed is not None and self._by_task_id.get(removed.task_id) == removed:
             self._by_task_id.pop(removed.task_id, None)
+        for writer_runtime in tuple(self._key_writers.get(key, ())):
+            self._mark_inactive_slot((key, writer_runtime), deleted=True)
 
     def _accept_verified(self, key: str, verified: VerifiedRecord) -> Optional[VerifiedTeamViewTask]:
         task = _to_verified_task(self.team, key, verified)
@@ -214,19 +249,26 @@ class GatewayTeamViewTasks:
             return None
         slot = (key, task.writer_runtime)
         prev = self._sequences.get(slot)
+        was_deleted = self._inactive_slots.get(slot, False)
         if prev is not None:
             prev_seq, prev_digest = prev
-            if task.sequence < prev_seq or (task.sequence == prev_seq and verified.digest != prev_digest):
+            if task.sequence < prev_seq or (
+                task.sequence == prev_seq and (verified.digest != prev_digest or was_deleted)
+            ):
                 raise FrameRefused(
                     "replayed",
                     "an older team_view task record or conflicting content for its sequence",
                     at="/sequence",
                 )
         self._sequences[slot] = (task.sequence, verified.digest)
+        self._key_writers.setdefault(key, set()).add(task.writer_runtime)
+        self._inactive_slots.pop(slot, None)
         previous = self._by_key.get(key)
-        if previous is not None and previous.task_id != task.task_id:
-            if self._by_task_id.get(previous.task_id) == previous:
+        if previous is not None:
+            if previous.task_id != task.task_id and self._by_task_id.get(previous.task_id) == previous:
                 self._by_task_id.pop(previous.task_id, None)
+            if previous.writer_runtime != task.writer_runtime:
+                self._mark_inactive_slot((key, previous.writer_runtime), deleted=False)
         self._by_key[key] = task
         self._by_task_id[task.task_id] = task
         return task
@@ -293,6 +335,7 @@ class GatewayTeamViewTasks:
         if records is None:
             return self._by_task_id.get(task_id)
         key = team_view_task_key(self.team, task_id)
+        delete_gen_before = self._delete_generations.get(key, 0)
         try:
             stored = await records.read_report(TEAM_VIEW_RECORD, key, now=self._now())
         except FrameRefused as refused:
@@ -310,6 +353,10 @@ class GatewayTeamViewTasks:
             self._delete_cached_key(key)
             self._by_task_id.pop(task_id, None)
             return None
+        if self._delete_generations.get(key, 0) != delete_gen_before:
+            # A concurrent watch delete removed this key while read_report was awaiting I/O;
+            # never resurrect the pre-delete snapshot (C19).
+            return self._by_task_id.get(task_id)
         try:
             return self._accept_verified(key, stored.record)
         except FrameRefused as refused:

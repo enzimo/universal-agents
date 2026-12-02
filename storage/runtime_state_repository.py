@@ -30,7 +30,7 @@ from storage.runtime_snapshot_layout import (
 )
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import List, Optional, Protocol, Sequence
+from typing import List, Mapping, Optional, Protocol, Sequence
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
@@ -50,6 +50,41 @@ from .runtime_custody import (
 from .schema_setup import begin_schema_setup
 from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
+
+
+def _is_protocol1_custody_payload(payload: str) -> bool:
+    """Whether a serialized ``TaskSnapshotRecord`` JSON string has ``protocol1_custody=True``."""
+
+    if '"protocol1_custody":true' in payload:
+        return True
+    if '"protocol1_custody"' not in payload:
+        return False
+    try:
+        parsed = json.loads(payload)
+    except (ValueError, TypeError):
+        return False
+    return bool(isinstance(parsed, dict) and parsed.get("protocol1_custody"))
+
+
+def _legacy_executed_task_ids(records: Mapping[tuple[str, str], str]) -> set[str]:
+    """Executed task ids whose custody is still tracked in legacy ``runtime_task_custody`` (non-protocol-1)."""
+
+    return {
+        task_id
+        for task_id in custody.executed_task_ids(records)
+        if not _is_protocol1_custody_payload(records.get(("tasks", task_id), ""))
+    }
+
+
+def _previous_protocol1_task_ids(conn: Any, dialect: SqlDialect, owner_agent_id: str) -> set[str]:
+    """Return task ids in ``owner_agent_id``'s saved snapshot that carry ``protocol1_custody=True``."""
+
+    rows = conn.execute(
+        f"SELECT record_id, payload_json FROM active_task_runtime_records "
+        f"WHERE owner_agent_id = {dialect.bind} AND section = {dialect.bind}",
+        (owner_agent_id, "tasks"),
+    ).fetchall()
+    return {str(row[0]) for row in rows if _is_protocol1_custody_payload(str(row[1] or ""))}
 
 
 @dataclass
@@ -332,7 +367,7 @@ class _RelationalRuntimeStateRepository:
                 conn, self._dialect, team_id=replacement.team_id, source_owner_ids=sources,
                 replacement_agent_id=replacement.owner_agent_id,
                 replacement_named_agent_type=replacement.owner_named_agent_type,
-                adopted_task_ids=custody.executed_task_ids(records),
+                adopted_task_ids=_legacy_executed_task_ids(records),
             )
         except TaskCustodyConflict as exc:
             # The caller left out tasks another agent held or finished when it
@@ -467,9 +502,19 @@ class _RelationalRuntimeStateRepository:
         if previous is None and expect_existing:
             raise RuntimeCustodyLost(owner_agent_id, CustodyStore.TASK_RUNTIME)
         previous_task_ids = set(parse_storage_header(previous[0])["task_order"]) if previous is not None else set()
+        previous_protocol1_ids = (
+            _previous_protocol1_task_ids(conn, self._dialect, owner_agent_id)
+            if team_id and previous_task_ids
+            else set()
+        )
         if team_id and previous_task_ids:
             self._refuse_taken_over_tasks(
-                conn, parts.records, previous_task_ids, owner_agent_id=owner_agent_id, team_id=team_id,
+                conn,
+                parts.records,
+                previous_task_ids,
+                owner_agent_id=owner_agent_id,
+                team_id=team_id,
+                previous_protocol1_ids=previous_protocol1_ids,
             )
         if deferred_message_id is not None:
             check_deferred_message(
@@ -491,9 +536,14 @@ class _RelationalRuntimeStateRepository:
             ScheduleWorkerRepository.commit_admission(conn, self._dialect, schedule_admission)
         if team_id:
             self._sync_task_custody(
-                conn, parts.records, previous_task_ids, owner_agent_id=owner_agent_id,
-                team_id=team_id, owner_named_agent_type=owner_named_agent_type,
+                conn,
+                parts.records,
+                previous_task_ids,
+                owner_agent_id=owner_agent_id,
+                team_id=team_id,
+                owner_named_agent_type=owner_named_agent_type,
                 takeover=custody_takeover,
+                previous_protocol1_ids=previous_protocol1_ids,
             )
 
     def _validate_and_save_task_runtime(
@@ -641,6 +691,7 @@ class _RelationalRuntimeStateRepository:
     def _refuse_taken_over_tasks(
         self, conn: Any, records: dict[tuple[str, str], str], previous_task_ids: set[str], *,
         owner_agent_id: str, team_id: str,
+        previous_protocol1_ids: set[str] | frozenset[str] = frozenset(),
     ) -> None:
         """Refuse the save if a task this owner already held is no longer its own.
 
@@ -652,14 +703,20 @@ class _RelationalRuntimeStateRepository:
         from its previous save are checked: a task it releases in this save,
         or admits in it, is not. A task the previous save had delegated out is
         the worker's to hold, also once its record leaves the delegation map,
-        so it is not checked either.
+        so it is not checked either. Protocol 1 tasks (``protocol1_custody=True``)
+        have their custody owned by ``team_services`` and never touch
+        ``runtime_task_custody``.
         """
         bind = self._dialect.bind
         previously_delegated = {row[0] for row in conn.execute(
             f"SELECT record_id FROM active_task_runtime_records WHERE owner_agent_id = {bind} AND section = {bind}",
             (owner_agent_id, "subtask_to_parent_map"),
         ).fetchall()}
-        still_held = custody.executed_task_ids(records) & (previous_task_ids - previously_delegated)
+        still_held = _legacy_executed_task_ids(records) & (
+            previous_task_ids - previously_delegated - set(previous_protocol1_ids)
+        )
+        if not still_held:
+            return
         holders, released = custody.taken_over(
             conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id, task_ids=still_held,
         )
@@ -695,7 +752,7 @@ class _RelationalRuntimeStateRepository:
                     raise RuntimeCustodyLost(owner_agent_id, CustodyStore.TASK_RUNTIME)
                 if task.task_id not in parse_storage_header(row[0])["task_order"]:
                     raise RuntimeRecoveryConflict("Task history requires existing durable task custody")
-                if row[1]:
+                if row[1] and not task.protocol1_custody:
                     self._refuse_taken_over_tasks(
                         conn, records, {task.task_id}, owner_agent_id=owner_agent_id, team_id=row[1],
                     )
@@ -816,18 +873,23 @@ class _RelationalRuntimeStateRepository:
         self, conn: Any, records: dict[tuple[str, str], str], previous_task_ids: set[str], *,
         owner_agent_id: str, team_id: str, owner_named_agent_type: Optional[str],
         takeover: TaskCustodyTakeover | None,
+        previous_protocol1_ids: set[str] | frozenset[str] = frozenset(),
     ) -> None:
-        """Claim custody of executed tasks entering the snapshot; release tasks that left."""
+        """Claim custody of non-protocol-1 executed tasks entering the snapshot; release legacy tasks that left."""
         current_task_ids = {key for section, key in records if section == "tasks"}
-        custody.claim_entering(
-            conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id,
-            owner_named_agent_type=owner_named_agent_type,
-            task_ids=custody.executed_task_ids(records) - previous_task_ids, takeover=takeover,
-        )
-        custody.release_leaving(
-            conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id,
-            task_ids=previous_task_ids - current_task_ids,
-        )
+        entering = _legacy_executed_task_ids(records) - previous_task_ids
+        if entering:
+            custody.claim_entering(
+                conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id,
+                owner_named_agent_type=owner_named_agent_type,
+                task_ids=entering, takeover=takeover,
+            )
+        leaving = (previous_task_ids - current_task_ids) - set(previous_protocol1_ids)
+        if leaving:
+            custody.release_leaving(
+                conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id,
+                task_ids=leaving,
+            )
 
     def clear_task_runtime(self, owner_agent_id: str) -> None:
         self._delete_rows("active_task_runtime", [owner_agent_id], "active task runtime")

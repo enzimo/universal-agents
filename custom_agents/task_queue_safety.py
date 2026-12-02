@@ -19,6 +19,13 @@ SAFETY_EVENTS = frozenset(
 )
 
 
+def is_awaiting_custody(manager: Any, task_id: str) -> bool:
+    """Whether ``task_id`` was admitted locally on protocol 1 and still waits for ``custody.confirmed``."""
+
+    info = manager.get_task_info(task_id)
+    return bool(info is not None and getattr(info, "awaiting_custody", False))
+
+
 def is_ready(manager: Any, task_id: str) -> bool:
     info = manager.get_task_info(task_id)
     return bool(
@@ -78,7 +85,11 @@ def next_ready_task(manager: Any, lane: str = MAIN_LANE) -> str | None:
     reconcile_queue(manager)
     queue = manager.task_state.task_queue
     position = next(
-        (index for index, task_id in enumerate(queue) if lane_for_task(manager, task_id) == lane),
+        (
+            index
+            for index, task_id in enumerate(queue)
+            if lane_for_task(manager, task_id) == lane and not is_awaiting_custody(manager, task_id)
+        ),
         None,
     )
     if position is None:
@@ -102,6 +113,8 @@ def queued_parallel_lanes(manager: Any) -> list[str]:
     reconcile_queue(manager)
     lanes: list[str] = []
     for task_id in manager.task_state.task_queue:
+        if is_awaiting_custody(manager, task_id):
+            continue
         lane = lane_for_task(manager, task_id)
         if lane != MAIN_LANE and lane not in lanes:
             lanes.append(lane)

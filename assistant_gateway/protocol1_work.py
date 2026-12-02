@@ -2028,6 +2028,21 @@ class GatewayProtocol1WorkBridge:
         )
         raise DeliveryRefused("edge_not_allowed")
 
+    @staticmethod
+    def _team_view_entry_matches_issuer(
+        entry: VerifiedTeamViewTask,
+        issuer_agent: Optional[str],
+        *,
+        allow_requester: bool = False,
+    ) -> bool:
+        if not issuer_agent:
+            return False
+        if entry.holder == issuer_agent:
+            return True
+        if allow_requester and entry.requester == issuer_agent:
+            return True
+        return False
+
     async def _lookup_team_view_entry(
         self,
         task_id: str,
@@ -2036,6 +2051,7 @@ class GatewayProtocol1WorkBridge:
         custody_token: Optional[int],
         check_token: bool,
         allow_omitted_custody_token: bool,
+        allow_requester: bool = False,
     ) -> Optional[VerifiedTeamViewTask]:
         """Read ``UA1_TEAM_VIEW_<team>`` for ``task_id``; refresh directly on cache miss or mismatch."""
 
@@ -2044,7 +2060,11 @@ class GatewayProtocol1WorkBridge:
         entry = await self._team_view_tasks.lookup_task(task_id, refresh=False)
         if entry is None:
             return None
-        holder_mismatch = not issuer_agent or entry.holder != issuer_agent
+        holder_mismatch = not self._team_view_entry_matches_issuer(
+            entry,
+            issuer_agent,
+            allow_requester=allow_requester,
+        )
         token_mismatch = False
         if check_token and entry.custody_token is not None:
             if custody_token is None:
@@ -2068,6 +2088,7 @@ class GatewayProtocol1WorkBridge:
         custody_token: Optional[int] = None,
         check_token: bool = False,
         allow_omitted_custody_token: bool = False,
+        allow_requester: bool = False,
     ) -> Optional[VerifiedTeamViewTask]:
         """Enforce ``UA1_TEAM_VIEW_<team>`` holder and optional ``custody_token`` invariants (A3)."""
 
@@ -2084,16 +2105,21 @@ class GatewayProtocol1WorkBridge:
                 custody_token=custody_token,
                 check_token=check_token,
                 allow_omitted_custody_token=allow_omitted_custody_token,
+                allow_requester=allow_requester,
             )
             if task_id
             else None
         )
         if entry is not None:
-            if not issuer_agent or entry.holder != issuer_agent:
+            if not self._team_view_entry_matches_issuer(
+                entry,
+                issuer_agent,
+                allow_requester=allow_requester,
+            ):
                 self._logger.warning(
                     "Gateway refused protocol 1 %s because sender is not the task's UA1_TEAM_VIEW holder. "
                     "event=gateway_edge_holder_refused kind=%s task_id=%s message_id=%s "
-                    "issuer_runtime=%s issuer_agent=%s expected_holder=%s reason=not_holder",
+                    "issuer_runtime=%s issuer_agent=%s expected_holder=%s expected_requester=%s reason=not_holder",
                     kind,
                     kind,
                     task_id or "-",
@@ -2101,6 +2127,7 @@ class GatewayProtocol1WorkBridge:
                     verified.frame.issuer.runtime,
                     issuer_agent or "-",
                     entry.holder or "-",
+                    entry.requester or "-",
                 )
                 raise DeliveryRefused(
                     "not_holder",
@@ -2688,13 +2715,29 @@ class GatewayProtocol1WorkBridge:
             raise DeliveryRefused("not_holder", task_id=task_id or root_task_id or None)
         lookup_task_id = task_id or root_task_id or ""
         view_entry: Optional[VerifiedTeamViewTask] = None
-        if lookup_task_id and not is_team_services:
-            view_entry = await self._enforce_team_view_holder(
-                verified=verified,
-                kind="person.notify",
-                task_id=lookup_task_id,
-                known_request_exists=self._requests.get_by_task_id(lookup_task_id) is not None,
-            )
+        if not is_team_services:
+            if is_lead and root_task_id:
+                view_entry = await self._enforce_team_view_holder(
+                    verified=verified,
+                    kind="person.notify",
+                    task_id=root_task_id,
+                    known_request_exists=self._requests.get_by_task_id(root_task_id) is not None,
+                )
+                if view_entry is None and task_id and task_id != root_task_id:
+                    await self._enforce_team_view_holder(
+                        verified=verified,
+                        kind="person.notify",
+                        task_id=task_id,
+                        known_request_exists=self._requests.get_by_task_id(task_id) is not None,
+                        allow_requester=True,
+                    )
+            elif lookup_task_id:
+                view_entry = await self._enforce_team_view_holder(
+                    verified=verified,
+                    kind="person.notify",
+                    task_id=lookup_task_id,
+                    known_request_exists=self._requests.get_by_task_id(lookup_task_id) is not None,
+                )
         restrict_scheduled_only = worker_without_person_authority or (
             self._team_view_active()
             and not is_team_services
@@ -2881,6 +2924,7 @@ class GatewayProtocol1WorkBridge:
                 kind="credential.form.request",
                 task_id=task_id,
                 known_request_exists=self._requests.get_by_task_id(task_id) is not None,
+                allow_requester=True,
             )
         if root_record is not None and request_task_ended(root_record):
             self._logger.warning(
@@ -3029,6 +3073,7 @@ class GatewayProtocol1WorkBridge:
                 kind="tool.setup.request",
                 task_id=task_id,
                 known_request_exists=self._requests.get_by_task_id(task_id) is not None,
+                allow_requester=True,
             )
         if root_record is not None and request_task_ended(root_record):
             self._logger.warning(

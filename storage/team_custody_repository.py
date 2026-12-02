@@ -1344,12 +1344,18 @@ class TeamCustodyRepository:
                 status = ReplayStatus.NEW
 
             if row.requester_target == "edge" and disposition == "not_started":
-                # C01: edge-bound root tasks never strand in handed_back; emit signed failed task.result.
-                delete_after = now_utc + timedelta(seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS)
+                # C01/C20: edge-bound root tasks never strand in handed_back; emit signed failed task.result
+                # from team_services (which bypasses gateway holder checks) and immediately revoke holder
+                # and delete the UA1_TEAM_VIEW_<team> entry so the former holder cannot keep posting.
                 conn.execute(
                     f"""UPDATE {TEAM_CUSTODY_TABLE}
                         SET state = {p},
                             progress_state = 'failed',
+                            prior_holder_agent_id = holder_agent_id,
+                            holder_agent_id = NULL,
+                            holder_runtime_id = NULL,
+                            holder_agent_type = NULL,
+                            custody_window_json = NULL,
                             authority_token_json = NULL,
                             team_view_sequence = team_view_sequence + 1,
                             team_view_dirty = 1,
@@ -1357,7 +1363,7 @@ class TeamCustodyRepository:
                             ended_at = {p},
                             updated_at = {p}
                         WHERE team_id = {p} AND task_id = {p}""",
-                    (STATE_FAILED, _iso_utc(delete_after), now_text, now_text, team_id, task_id),
+                    (STATE_FAILED, now_text, now_text, now_text, team_id, task_id),
                 )
                 updated = self._select_one(conn, team_id, task_id)
                 assert updated is not None

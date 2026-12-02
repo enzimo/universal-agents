@@ -60,10 +60,17 @@ class LeftOutDelegation:
 
 
 def capture_task(task: TaskInfo) -> TaskSnapshotRecord:
+    raw_window = getattr(task, "custody_window", None)
     return TaskSnapshotRecord(
         task_id=task.task.task_id, state=task.state,
         task=task.task, header=task.header, meta=task.meta,
         owner_person_id=task.owner_person_id,
+        protocol1_custody=bool(getattr(task, "protocol1_custody", False)),
+        awaiting_custody=bool(getattr(task, "awaiting_custody", False)),
+        awaiting_custody_since=getattr(task, "awaiting_custody_since", None),
+        custody_token=getattr(task, "custody_token", None),
+        custody_sequence=int(getattr(task, "custody_sequence", 0) or 0),
+        custody_window=dict(raw_window) if isinstance(raw_window, Mapping) else None,
     )
 
 
@@ -126,6 +133,12 @@ def _restore_tasks(
                 task=item.task, header=item.header, meta=item.meta, state=item.state,
                 owner_person_id=item.owner_person_id,
                 restored_runtime_updated_at=source.updated_at,
+                protocol1_custody=item.protocol1_custody,
+                awaiting_custody=item.awaiting_custody,
+                awaiting_custody_since=item.awaiting_custody_since,
+                custody_token=item.custody_token,
+                custody_sequence=item.custody_sequence,
+                custody_window=item.custody_window,
             )
             kept_from[item.task_id] = index
     _leave_out_orphaned_delegations(sources, tasks, kept_from, logger, left_out)

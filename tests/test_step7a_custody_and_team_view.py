@@ -587,6 +587,14 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
         )
         assert edge_hb.applied is True and edge_hb.record is not None
         assert edge_hb.record.state == STATE_FAILED
+        # C20: edge not_started handback immediately revokes holder and marks team_view due for immediate deletion.
+        assert edge_hb.record.holder_agent_id is None
+        assert edge_hb.record.holder_runtime_id is None
+        assert edge_hb.record.holder_agent_type is None
+        assert edge_hb.record.custody_window is None
+        assert edge_hb.record.prior_holder_agent_id == "lead"
+        assert edge_hb.record.team_view_delete_after == NOW + timedelta(seconds=60)
+        assert edge_hb.record.should_delete_team_view(NOW + timedelta(seconds=60)) is True
         assert edge_hb.outbox_entry is not None and edge_hb.outbox_entry.kind == "task.result"
         assert outbox_repo.get(edge_hb.outbox_entry.message_id) is not None
 
@@ -1969,6 +1977,10 @@ def test_c13_terminal_custody_rows_refuse_late_copies_and_handle_ts_loopback(tmp
         assert ("task_c13_edge_hb", True) in ended_blob_tasks
         row_before_loopback = repo.get(TEAM, "task_c13_edge_hb")
         assert row_before_loopback is not None and row_before_loopback.state == STATE_FAILED
+        # C20: holder is cleared and UA1_TEAM_VIEW_<team> entry is deleted immediately on edge not_started handback.
+        assert row_before_loopback.holder_agent_id is None
+        assert row_before_loopback.prior_holder_agent_id == "lead_1"
+        assert team_view_task_key(TEAM, "task_c13_edge_hb") not in js.buckets[bucket_name].entries
 
         # team_services' own looped-back task.result copy is an idempotent no-op.
         clock.advance(10)
