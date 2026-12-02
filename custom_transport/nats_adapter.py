@@ -388,6 +388,39 @@ class ConsumerQueueState:
     unacknowledged: int
 
 
+async def protocol1_pool_queue_state(
+    js: Any,
+    team_id: str,
+    agent_type: str,
+) -> Optional[ConsumerQueueState]:
+    """Read a protocol 1 pool consumer on ``UA1_POOL_WORK_<team>`` using ``CONSUMER.INFO`` only.
+
+    Uses only the generated ``lead_host`` grant ``$JS.API.CONSUMER.INFO.UA1_POOL_WORK_<team>.*``.
+    Never creates consumers (``InstallationAuthority`` owns pool consumer topology) and never
+    reads stream messages (``STREAM.MSG.GET``). Returns ``None`` when the consumer or stream
+    does not exist yet (``NotFoundError``); propagates other JetStream/transport errors so the
+    pool controller can distinguish lasting NATS refusals from temporary 503/timeout failures.
+    """
+
+    from nats.js.errors import NotFoundError
+
+    from custom_messages.wire.queues import pool_consumer, pool_stream_name
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+
+    transport = contract_transport()
+    stream_name = pool_stream_name(transport, team_id)
+    consumer = pool_consumer(transport, team_id, agent_type)
+    try:
+        info = await js.consumer_info(stream_name, consumer.name)
+    except NotFoundError:
+        return None
+    return ConsumerQueueState(
+        waiting=int(getattr(info, "num_pending", 0) or 0),
+        asking=int(getattr(info, "num_waiting", 0) or 0),
+        unacknowledged=int(getattr(info, "num_ack_pending", 0) or 0),
+    )
+
+
 @dataclass(frozen=True)
 class JetStreamAccountUsage:
     """What the NATS server reports about this account's stored messages (JetStream account info).
@@ -1452,6 +1485,15 @@ class NatsTransportAdapter:
             offset += len(page_names)
             if not page_names or offset >= int(reply.get("total") or 0):
                 return JetStreamStreamList(streams=list(streams.values()), missing=tuple(sorted(missing)))
+
+    async def protocol1_pool_queue_state(self, named_agent_type: str) -> Optional[ConsumerQueueState]:
+        """Waiting tasks, idle workers asking, and handed-out tasks on ``UA1_POOL_WORK_<team>`` via ``CONSUMER.INFO``."""
+
+        if self._nc is None:
+            await self.connect()
+        if self._js is None:
+            return None
+        return await protocol1_pool_queue_state(self._js, self.mapper.team_id, named_agent_type)
 
     async def worker_queue_state(self, named_agent_type: str) -> Optional[ConsumerQueueState]:
         """Waiting tasks, idle workers asking, and handed-out tasks; None if absent."""

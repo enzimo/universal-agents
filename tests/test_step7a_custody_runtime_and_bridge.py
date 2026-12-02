@@ -1952,30 +1952,29 @@ async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_st
         )
     assert stale_claimed.value.reason == "stale_custody"
     assert stale_claimed.value.current_custody_token == 2
-    with pytest.raises(DeliveryRefused) as none_claimed:
+    # Omitted custody_token for disposition='interrupted' is always refused.
+    with pytest.raises(DeliveryRefused) as none_interrupted:
+        verify_requester_task_handback(
+            custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_2", disposition="interrupted", token=None)
+        )
+    assert none_interrupted.value.reason == "stale_custody"
+
+    # C35: Attempt-2 omitted-token not_started handback defers on STATE_CLAIMED while progress_state=='accepted',
+    # returns True on STATE_HANDED_BACK to trigger attempt-3 redispatch, and is refused once progress_state=='in_progress'.
+    with pytest.raises(DeferDelivery):
         verify_requester_task_handback(
             custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_2", disposition="not_started", token=None)
         )
-    assert none_claimed.value.reason == "stale_custody"
-
-    # Valid attempt-2 handback (token=2) defers while claimed, then succeeds once team_services commits handed_back.
-    with pytest.raises(DeferDelivery):
-        verify_requester_task_handback(
-            custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_2", disposition="interrupted", token=2)
-        )
-    custody_repo.record_task_handback_copy(
+    hb2 = custody_repo.record_task_handback_copy(
         team_id=TEAM,
         task_id="sub_c26",
         sender_agent_id="worker_2",
-        disposition="interrupted",
-        handback_custody_token=2,
+        disposition="not_started",
+        handback_custody_token=None,
         now=clock.now,
     )
-    with pytest.raises(DeliveryRefused) as stale_hb:
-        verify_requester_task_handback(
-            custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_2", disposition="interrupted", token=1)
-        )
-    assert stale_hb.value.reason == "stale_custody"
+    assert hb2.applied is True and hb2.record is not None
+    assert hb2.record.state == "handed_back" and hb2.record.custody_token == 2
     del_repo.record_claim(
         team_id=TEAM,
         task_id="sub_c26",
@@ -1983,9 +1982,94 @@ async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_st
         worker_agent_name="Worker 2",
         claimed_at=clock.now,
     )
-    assert verify_requester_task_handback(
-        custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_2", disposition="interrupted", token=2)
-    ) is True
+    assert (
+        verify_requester_task_handback(
+            custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_2", disposition="not_started", token=None)
+        )
+        is True
+    )
+
+    # Attempt 3: redispatch and claim by worker_3 (custody_token=3), then advance progress_state to 'in_progress'.
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="sub_c26",
+            root_task_id="root_c26",
+            parent_task_id="root_c26",
+            request_id="req_c26",
+            task_number=1,
+            origin="delegation",
+            requester_id="lead_1",
+            requester_target="agent",
+            target_kind="pool",
+            target_id="Researcher",
+            dispatch_message_id="msg_c26_3",
+            authority_token=None,
+            person_ref="p-alice11111111111111111",
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
+    )
+    custody_repo.process_claim(
+        team_id=TEAM,
+        task_id="sub_c26",
+        claimant_agent_id="worker_3",
+        claimant_runtime_id="host-worker_3",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=clock.now,
+    )
+    custody_repo.record_task_progress_or_account_copy(
+        team_id=TEAM,
+        task_id="sub_c26",
+        sender_agent_id="worker_3",
+        custody_token=3,
+        progress_state="in_progress",
+        now=clock.now,
+    )
+    with pytest.raises(DeliveryRefused) as none_in_progress:
+        verify_requester_task_handback(
+            custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_3", disposition="not_started", token=None)
+        )
+    assert none_in_progress.value.reason == "stale_custody"
+    assert none_in_progress.value.current_custody_token == 3
+
+    # Valid attempt-3 interrupted handback (token=3) defers while claimed, then succeeds once team_services commits handed_back.
+    with pytest.raises(DeferDelivery):
+        verify_requester_task_handback(
+            custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_3", disposition="interrupted", token=3)
+        )
+    custody_repo.record_task_handback_copy(
+        team_id=TEAM,
+        task_id="sub_c26",
+        sender_agent_id="worker_3",
+        disposition="interrupted",
+        handback_custody_token=3,
+        now=clock.now,
+    )
+    with pytest.raises(DeliveryRefused) as stale_hb:
+        verify_requester_task_handback(
+            custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_3", disposition="interrupted", token=2)
+        )
+    assert stale_hb.value.reason == "stale_custody"
+    del_repo.record_claim(
+        team_id=TEAM,
+        task_id="sub_c26",
+        worker_agent_id="worker_3",
+        worker_agent_name="Worker 3",
+        claimed_at=clock.now,
+    )
+    assert (
+        verify_requester_task_handback(
+            custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_3", disposition="interrupted", token=3)
+        )
+        is True
+    )
 
 
 @pytest.mark.asyncio

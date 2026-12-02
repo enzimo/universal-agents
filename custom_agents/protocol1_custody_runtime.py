@@ -995,20 +995,21 @@ def _validate_handback_custody_token(
     team_id: str,
     logger: logging.Logger,
 ) -> None:
-    """Enforce C01/C26 custody_token matching on ``task.handback`` against authoritative custody."""
+    """Enforce C01/C26/C35 custody_token matching on ``task.handback`` against authoritative custody."""
 
     current_token = row.custody_token if row.custody_token >= 1 else None
     if decoded.custody_token is None:
-        if decoded.disposition == "not_started" and row.custody_token == 1:
+        if decoded.disposition == "not_started" and row.progress_state in {"not_started", "accepted"}:
             return
         logger.warning(
-            "Requester refused task.handback with omitted custody_token outside initial not_started. "
+            "Requester refused task.handback with omitted custody_token outside unstarted not_started. "
             "event=requester_task_handback_stale_custody team_id=%s task_id=%s sender=%s "
-            "disposition=%s expected_token=%d",
+            "disposition=%s progress_state=%s expected_token=%d",
             team_id,
             decoded.task_id,
             decoded.sender_agent_id,
             decoded.disposition,
+            row.progress_state,
             row.custody_token,
         )
         raise DeliveryRefused(

@@ -1263,9 +1263,11 @@ class UniversalAgent(BaseModel):
     # Set by the worker pool controller when the pool is above its limit: the
     # worker stops asking for work and exits once it holds none.
     _pool_draining: bool = PrivateAttr(default=False)
-    # Worker queues the pool controller made sure exist, and its latest view of
-    # every pool (custom_agents.worker_pool_controller; read by inspect_worker_pools).
-    _ensured_worker_queues: set[str] = PrivateAttr(default_factory=set)
+    # When the pool controller first saw waiting/unacknowledged work per type, and
+    # consecutive passes a type's protocol 1 pool consumer was missing
+    # (custom_agents.worker_pool_controller; read by inspect_worker_pools).
+    _pool_wait_started_at: Dict[str, datetime] = PrivateAttr(default_factory=dict)
+    _pool_missing_consumers_in_row: Dict[str, int] = PrivateAttr(default_factory=dict)
     # Worker types whose starts the hourly start limit refuses right now; the
     # controller logs when a type enters and leaves this set.
     _pool_rate_limited_types: set[str] = PrivateAttr(default_factory=set)
