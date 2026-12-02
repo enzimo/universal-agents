@@ -177,14 +177,13 @@ async def resume_from_note(
     history_details: dict[str, Any],
     wake: bool = True,
     at: str | None = None,
+    entry_type: TaskHistoryType = TaskHistoryType.QUERY_EVENT,
 ) -> bool:
     """Queue the task at the front with a note its next turn reads; True when this call removed the record.
 
-    The caller holds the wait's lock. No paused turn waits on this wait here, so
-    if the record still carries a held-answer mark it is stripped first (a zero-write
-    no-op when already unmarked) so a failed resume never leaves the task looking
-    as if its answer were held. Then ``resume_wait_from_note`` commits the note,
-    blocker removal, history entries, ``ACCEPTED`` transition, and front-of-queue
+    The caller holds the wait's lock. ``resume_wait_from_note`` requires the
+    task to be in ``ProgressState.WAITING`` and commits the note, blocker
+    removal, history entries, ``ACCEPTED`` transition, and front-of-queue
     enqueue in a single persisted write, rolling back cleanly on failure.
     """
 
@@ -204,6 +203,7 @@ async def resume_from_note(
             history_details=history_details,
             timestamp=at or utc_now_iso(),
             front=True,
+            entry_type=entry_type,
         )
     )
     if resumed and wake:

@@ -43,6 +43,7 @@ import logging
 from collections.abc import AsyncGenerator, Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from strands.hooks import AfterToolsEvent, HookRegistry
 from strands.tools.executors import ConcurrentToolExecutor
 from strands.tools.executors._executor import ToolExecutor
 from strands.types._events import ToolInterruptEvent, ToolResultEvent, TypedEvent
@@ -50,6 +51,7 @@ from strands.types.tools import ToolResult, ToolUse
 from typing_extensions import override
 
 from custom_messages.enums import ChangeRecordKind
+from custom_tools.runtime_context import pending_durable_wait
 
 if TYPE_CHECKING:  # pragma: no cover
     from strands import Agent
@@ -62,26 +64,53 @@ NOT_RUN_TEXT = (
     "Not run: an earlier change in this step did not go through, so this call was skipped. "
     "Send it again if it still makes sense."
 )
+DURABLE_WAIT_END_TURN_TEXT = "Paused for durable wait."
 
 RecordKindOf = Callable[[str, Mapping[str, Any]], ChangeRecordKind | None]
+PausesTurnOf = Callable[[str, Mapping[str, Any]], bool]
+
+
+class DurableWaitStopHook:
+    """Halt the Strands event loop cleanly when a tool requested a durable wait.
+
+    Sets ``AfterToolsEvent.end_turn`` so Strands finishes the cycle without
+    another model call or a forced structured-output retry, leaving the Strands
+    agent clean for reuse on later turns.
+    """
+
+    name = "durable_wait_stop"
+
+    def register_hooks(self, registry: HookRegistry, **_: Any) -> None:
+        registry.add_callback(AfterToolsEvent, self.after_tools)
+
+    def after_tools(self, event: AfterToolsEvent) -> None:
+        if pending_durable_wait() is not None:
+            event.end_turn = DURABLE_WAIT_END_TURN_TEXT
 
 
 class ChangesFirstToolExecutor(ConcurrentToolExecutor):
-    """Record changes first, one at a time; the rest of the step is skipped once one fails."""
+    """Record changes and pausing tools first, one at a time; skip the rest when one fails or waits."""
 
-    def __init__(self, record_kind_of: RecordKindOf) -> None:
+    def __init__(
+        self,
+        record_kind_of: RecordKindOf,
+        pauses_turn_of: PausesTurnOf | None = None,
+    ) -> None:
         super().__init__()
         self._record_kind_of = record_kind_of
+        self._pauses_turn_of = pauses_turn_of
 
     def _split(self, tool_uses: list[ToolUse]) -> tuple[list[ToolUse], list[ToolUse]]:
-        """The step's record changes and its other calls, each in the model's order."""
+        """The step's sequential calls (record changes and pausing tools) and other calls, each in model order."""
 
         changes: list[ToolUse] = []
         others: list[ToolUse] = []
         for tool_use in tool_uses:
             arguments = tool_use.get("input")
-            kind = self._record_kind_of(tool_use["name"], arguments if isinstance(arguments, Mapping) else {})
-            (others if kind is None else changes).append(tool_use)
+            args: Mapping[str, Any] = arguments if isinstance(arguments, Mapping) else {}
+            kind = self._record_kind_of(tool_use["name"], args)
+            pauses = bool(self._pauses_turn_of(tool_use["name"], args)) if self._pauses_turn_of is not None else False
+            (changes if (kind is not None or pauses) else others).append(tool_use)
         return changes, others
 
     @override
@@ -103,8 +132,10 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
             async for event in ToolExecutor._stream_with_trace(agent, tool_use, tool_results, *trace):
                 paused = paused or isinstance(event, ToolInterruptEvent)
                 yield event
-            if paused or not _succeeded(tool_results, tool_use):
-                for skipped in _skip(agent, tool_use, paused, changes[index + 1 :] + others, tool_results):
+            waited = pending_durable_wait() is not None
+            if waited or paused or not _succeeded(tool_results, tool_use):
+                outcome = "waiting" if waited else ("paused" if paused else "failed")
+                for skipped in _skip(agent, tool_use, outcome, changes[index + 1 :] + others, tool_results):
                     yield skipped
                 others = []  # skipped above
                 break
@@ -115,7 +146,7 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
 
 
 def _skip(
-    agent: "Agent", failed: ToolUse, paused: bool, skipped: list[ToolUse], tool_results: list[ToolResult]
+    agent: "Agent", failed: ToolUse, outcome: str, skipped: list[ToolUse], tool_results: list[ToolResult]
 ) -> list[ToolResultEvent]:
     """Give each skipped call its "not run" result, and log why the step stopped."""
 
@@ -126,12 +157,12 @@ def _skip(
         events.append(ToolResultEvent(result))
     if skipped:
         logger.info(
-            "A change in a model step did not go through; skipped the step's later calls. "
+            "A change or wait in a model step stopped further calls; skipped the step's later calls. "
             "event=changes_first_step_stopped agent=%s tool=%s tool_use_id=%s outcome=%s skipped=%s",
             getattr(agent, "name", ""),
             failed["name"],
             failed["toolUseId"],
-            "paused" if paused else "failed",
+            outcome,
             ",".join(tool_use["name"] for tool_use in skipped),
         )
     return events
@@ -154,4 +185,11 @@ def _keep_call_order(tool_results: list[ToolResult], first_result: int, tool_use
     )
 
 
-__all__ = ["NOT_RUN_TEXT", "ChangesFirstToolExecutor", "RecordKindOf"]
+__all__ = [
+    "DURABLE_WAIT_END_TURN_TEXT",
+    "NOT_RUN_TEXT",
+    "ChangesFirstToolExecutor",
+    "DurableWaitStopHook",
+    "PausesTurnOf",
+    "RecordKindOf",
+]

@@ -3,7 +3,7 @@
 from dataclasses import fields
 from types import SimpleNamespace
 
-from custom_agents import model_failover_runtime, task_steering_runtime
+from custom_agents import durable_wait_runtime, model_failover_runtime, task_steering_runtime
 from custom_agents.sdk.strands.turn_ports import (
     TurnRuntimeEffects,
     TurnRuntimeSettings,
@@ -68,6 +68,9 @@ def turn_executor_for(subject) -> LLMTurnExecutor:
         ),
         send_interrupt_request_for_result=lambda **kwargs: (
             task_steering_runtime.send_interrupt_request_for_result(subject, **kwargs)
+        ),
+        pause_for_durable_wait=lambda **kwargs: (
+            durable_wait_runtime.pause_for_durable_wait(subject, **kwargs)
         ),
         transform_result=lambda content, result: result,
         publish=lambda **kwargs: subject.team_comms.send_message(**kwargs),

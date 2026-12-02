@@ -249,6 +249,7 @@ from custom_agents.execution_lanes_runtime import (
 )
 from custom_agents.objective_work_completion import prepare_objective_work_completion
 from custom_agents.sdk.strands import turn as llm_turn_runtime
+from custom_agents import durable_wait_runtime
 from custom_agents import model_failover_runtime
 from custom_agents import delegation_runtime
 from custom_agents import subtask_watchdog_runtime
@@ -6130,6 +6131,9 @@ class UniversalAgent(BaseModel):
                         task_steering_runtime.send_interrupt_request_for_result(
                             self, **kwargs
                         )
+                    ),
+                    pause_for_durable_wait=lambda **kwargs: (
+                        durable_wait_runtime.pause_for_durable_wait(self, **kwargs)
                     ),
                     transform_result=self._transform_turn_result,
                     publish=lambda **kwargs: self.team_comms.send_message(**kwargs),

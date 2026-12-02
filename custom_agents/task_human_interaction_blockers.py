@@ -55,11 +55,10 @@ from custom_messages.contracts.task_v1 import (
 ACCESS_REQUEST_BLOCKER = ACCESS_REQUEST_INTERRUPT_KIND
 SETUP_RUN_BLOCKER = TOOL_SETUP_RUN_KIND
 TIMED_WAIT_BLOCKER = TIMED_WAIT_KIND
-# Waits trusted code ends in this process, mapped to the record field that
-# identifies one wait of that kind.
+# Waits mapped to the record field that identifies one wait of that kind.
 _WAIT_ID_KEYS: Mapping[str, str] = {
     SETUP_RUN_BLOCKER: "run_id",
-    TIMED_WAIT_BLOCKER: "interrupt_id",
+    TIMED_WAIT_BLOCKER: "wait_id",
 }
 # The mark of a record whose answer waits in memory for the task's lane: when
 # (UTC, ISO 8601) and which agent process holds the answer. Agent ids are new
@@ -84,10 +83,16 @@ def blocker_request_ids(blocker: dict[str, Any]) -> list[str]:
 
 
 def is_wait_blocker(blocker: Mapping[str, Any] | None, kind: str, wait_id: str | None = None) -> bool:
-    """A record of a wait trusted code ends (``tool_setup_run`` or ``timed_wait``); with ``wait_id``, only that wait."""
+    """A durable wait record of ``kind`` (access_request, tool_setup_run, or timed_wait); with ``wait_id``, only that wait."""
 
+    if not blocker or blocker.get("kind") != kind:
+        return False
+    if kind == ACCESS_REQUEST_BLOCKER:
+        if wait_id is None:
+            return True
+        return wait_id == blocker.get("wait_id") or wait_id in blocker_request_ids(dict(blocker))
     id_key = _WAIT_ID_KEYS.get(kind)
-    if not id_key or not blocker or blocker.get("kind") != kind:
+    if not id_key:
         return False
     return wait_id is None or blocker.get(id_key) == wait_id
 
@@ -98,10 +103,10 @@ def is_setup_run_blocker(blocker: Mapping[str, Any] | None, run_id: str | None =
     return is_wait_blocker(blocker, SETUP_RUN_BLOCKER, run_id)
 
 
-def is_timed_wait_blocker(blocker: Mapping[str, Any] | None, interrupt_id: str | None = None) -> bool:
-    """A ``wait`` / ``long_wait`` record; with ``interrupt_id``, only the one for that interrupt."""
+def is_timed_wait_blocker(blocker: Mapping[str, Any] | None, wait_id: str | None = None) -> bool:
+    """A ``wait`` / ``long_wait`` record; with ``wait_id``, only the one for that wait."""
 
-    return is_wait_blocker(blocker, TIMED_WAIT_BLOCKER, interrupt_id)
+    return is_wait_blocker(blocker, TIMED_WAIT_BLOCKER, wait_id)
 
 
 def answer_held(blocker: Mapping[str, Any] | None, holder_id: str | None = None) -> bool:

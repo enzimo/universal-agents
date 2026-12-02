@@ -89,7 +89,11 @@ from custom_agents.structured_llm_messages import (
     ModelAgentTurnDecision,
     ModelWorkerTurnDecision,
 )
-from custom_tools.runtime_context import current_task_work
+from custom_tools.runtime_context import (
+    DurableWaitPaused,
+    current_task_work,
+    pending_durable_wait,
+)
 from custom_tools.tool_stop import ToolStop
 from custom_agents.tool_call_limits import (
     ToolCallLimitExceeded,
@@ -228,10 +232,12 @@ async def _finalize_objective_work_invocation(
     msg_content: ContentType,
     active_task_id: Optional[str],
     tool_stop: ToolStop,
+    durable_wait_requested: bool = False,
 ) -> Optional[Task]:
     """Account one bounded invocation and produce a durable-yield response if needed.
 
-    A call that paused is accounted but never yields: its turn keeps the pause.
+    A call that paused (or requested a durable wait) is accounted but never
+    yields here: its turn keeps the pause and the boundary applies on resume.
     """
     usage, cycles = _objective_work_invocation_usage(result)
     session = await runtime.run(
@@ -269,7 +275,7 @@ async def _finalize_objective_work_invocation(
         reason = (
             session.yield_reason or "The configured work-session boundary was reached."
         )
-    if call_paused(result):
+    if call_paused(result) or durable_wait_requested:
         # The call paused for a person (an access decision, a setup step), so
         # the turn's work is not finished and the turn saves its pause next
         # (_complete_turn). The checkpoint-only call below would fail on the
@@ -2451,6 +2457,13 @@ class LLMTurnExecutor:
         return None
 
     async def _prepare_invocation(self, turn: _TurnState) -> None:
+        work = current_task_work()
+        if work is not None:
+            work.can_pause = (
+                isinstance(turn.msg_content, Task)
+                and turn.msg_content.task_type == MessageMetaType.REQUEST
+            )
+            work.pending_wait = None
         self.effects.ensure_fresh_strands_agent_for_new_turn(
             task_id=turn.active_task_id
         )
@@ -2652,10 +2665,29 @@ class LLMTurnExecutor:
                         # task_steering_runtime._call_until_guidance_read).
                         self._keep_new_turns_off_paused_agent(turn, model)
                         break
+                    if pending_durable_wait() is not None:
+                        # A waiting tool requested a durable wait and AfterToolsEvent
+                        # ended the Strands loop cleanly. Do not re-invoke for late
+                        # guidance here; any waiting guidance stays durable and is read
+                        # at the start of the resumed turn.
+                        break
                     if await self._reinvoke_for_late_guidance(turn):
                         continue
                     break
                 except Exception as invoke_error:
+                    if pending_durable_wait() is not None:
+                        # Never call the model again once a tool has already requested a
+                        # durable wait: go straight to saving the pause in _complete_turn.
+                        self.logger.warning(
+                            "Invocation raised after a durable wait was already requested; "
+                            "skipping model retry and saving the durable pause. "
+                            "event=durable_wait_after_invoke_error agent_id=%s task_id=%s error_type=%s",
+                            self.settings.id,
+                            turn.active_task_id or "-",
+                            type(invoke_error).__name__,
+                            exc_info=invoke_error,
+                        )
+                        break
                     await self._recover_invocation(turn, invoke_error)
 
     def _keep_new_turns_off_paused_agent(self, turn: _TurnState, model: Any) -> None:
@@ -3146,8 +3178,9 @@ class LLMTurnExecutor:
             len(sent),
         )
 
-    async def _complete_turn(self, turn: _TurnState) -> ContentType:
-        if turn.work_session is not None:
+    async def _complete_turn(self, turn: _TurnState) -> ContentType | DurableWaitPaused:
+        wait_request = pending_durable_wait()
+        if turn.work_session is not None and turn.result is not None:
             work_yield_response = await _finalize_objective_work_invocation(
                 model=self._require_model(),
                 logger=self.logger,
@@ -3161,10 +3194,26 @@ class LLMTurnExecutor:
                 msg_content=turn.msg_content,
                 active_task_id=turn.active_task_id,
                 tool_stop=self._require_tool_stop(turn),
+                durable_wait_requested=wait_request is not None,
             )
             if work_yield_response is not None:
                 return work_yield_response
         self.effects.raise_if_stop_requested(turn.active_task_id)
+        if wait_request is not None and isinstance(turn.msg_content, Task):
+            if self.effects.pause_for_durable_wait is None:
+                raise RuntimeError("Durable wait requested, but no pause_for_durable_wait effect is configured.")
+            # Record tool calls done before waiting (started_wait=False so max_waits_per_task
+            # counts only outbound waits) and release this turn's start notes BEFORE WAITING
+            # is saved so a fast resolution cannot race with start-note release.
+            await self._record_turn_work(turn, decision=None, ended_by=ENDED_BY_WAIT)
+            await self._release_turn_start_state(turn)
+            turn.start_notes_handed_over = True
+            return await self.effects.pause_for_durable_wait(
+                wait_request=wait_request,
+                task=turn.msg_content,
+                msg_header=turn.msg_header,
+                msg_meta=turn.msg_meta,
+            )
         turn.result = self._apply_agent_result_transformer(
             turn.msg_content, turn.result
         )

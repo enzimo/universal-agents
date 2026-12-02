@@ -98,11 +98,10 @@ def setup_record(run_id: str = "run-1", *, held_by: str | None = None) -> dict[s
     return {"t": record}
 
 
-def timed_record(resume_at_minutes: float, *, held_by: str | None = None) -> dict[str, dict[str, Any]]:
+def timed_record(resume_at_minutes: float) -> dict[str, dict[str, Any]]:
     """The task's timed_wait record; ``resume_at_minutes`` is relative to START."""
     rec = timed_wait_record(
-        interrupt_id="int-tw",
-        call_id="call-tw",
+        wait_id="wait-tw",
         tool=WAIT_TOOL_NAME,
         tool_use_id="tu-tw",
         minutes=10,
@@ -110,8 +109,6 @@ def timed_record(resume_at_minutes: float, *, held_by: str | None = None) -> dic
         requested_at=at(resume_at_minutes - 10),
         resume_at=at(resume_at_minutes),
     )
-    if held_by is not None:
-        rec |= {ANSWER_HELD_AT_KEY: at(0), ANSWER_HELD_BY_KEY: held_by}
     return {"t": rec}
 
 
@@ -174,13 +171,9 @@ WAITS: dict[str, tuple[WaitReason, Callable[[], SavedWork]]] = {
         WaitReason.PERSON_DECISION,
         lambda: work(record(), human_interaction_blockers={"t": {"kind": "access_request", "access_request_id": "req-1"}}),
     ),
-    # A setup-run or timed-wait record whose answer this process holds for the lane.
+    # A setup-run record whose answer this process holds for the lane.
     "setup answer held for the lane": (
         WaitReason.ANSWER_HELD, lambda: work(record(), human_interaction_blockers=setup_record(held_by=OWNER))
-    ),
-    "timed wait answer held for the lane": (
-        WaitReason.ANSWER_HELD,
-        lambda: work(record(), human_interaction_blockers=timed_record(-30, held_by=OWNER)),
     ),
     "timed wait in the future": (
         WaitReason.TIMED_WAIT,
@@ -189,10 +182,6 @@ WAITS: dict[str, tuple[WaitReason, Callable[[], SavedWork]]] = {
     "timed wait overdue within grace": (
         WaitReason.TIMED_WAIT,
         lambda: work(record(), human_interaction_blockers=timed_record(-4)),
-    ),
-    "timed wait with stale mark while timer still running": (
-        WaitReason.TIMED_WAIT,
-        lambda: work(record(), human_interaction_blockers=timed_record(10, held_by="agent-before-restart")),
     ),
     "outside result": (
         WaitReason.OUTSIDE_RESULT,
@@ -266,11 +255,8 @@ ENDED: dict[str, Callable[[], SavedWork]] = {
     "an overdue timed wait past grace": lambda: work(
         record(), human_interaction_blockers=timed_record(-6)
     ),
-    "an overdue timed wait held by an earlier process": lambda: work(
-        record(), human_interaction_blockers=timed_record(-6, held_by="agent-before-restart")
-    ),
     "a timed wait with no resume time": lambda: work(
-        record(), human_interaction_blockers={"t": {"kind": TIMED_WAIT_KIND, "interrupt_id": "int-tw"}}
+        record(), human_interaction_blockers={"t": {"kind": TIMED_WAIT_KIND, "wait_id": "wait-tw"}}
     ),
     "a finished recovery task": lambda: work(record(), record("rec", ProgressState.COMPLETED), recovery_links=recovery()),
     "a queue pause marker from an earlier pause": lambda: work(queue_paused_at(at(0.5))),

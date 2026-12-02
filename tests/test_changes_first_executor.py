@@ -26,8 +26,14 @@ from strands.tools.executors._executor import ToolExecutor
 from strands.types.tools import ToolContext
 
 from custom_agents.default_tools import builtin_tool_catalog
-from custom_agents.sdk.strands.changes_first import NOT_RUN_TEXT, ChangesFirstToolExecutor
+from custom_agents.sdk.strands.changes_first import (
+    DURABLE_WAIT_END_TURN_TEXT,
+    NOT_RUN_TEXT,
+    ChangesFirstToolExecutor,
+    DurableWaitStopHook,
+)
 from custom_messages.enums import ChangeRecordKind
+from custom_tools.runtime_context import request_durable_wait, task_work
 
 CALLS: list[str] = []
 
@@ -303,3 +309,67 @@ def test_the_shipped_catalog_names_which_calls_change_records(
     function: str, arguments: dict[str, Any], kind: ChangeRecordKind | None
 ) -> None:
     assert builtin_tool_catalog().record_kind(function, arguments) is kind
+
+
+@pytest.mark.parametrize(
+    ("function", "arguments", "expected"),
+    [
+        ("wait", {}, True),
+        ("long_wait", {}, True),
+        ("request_access", {}, True),
+        ("set_up_tools", {}, True),
+        ("request_access_workflow_approvals", {}, True),
+        ("apply_change", {}, True),
+        ("propose_access_change", {}, True),
+        ("mcp_connections", {"action": "propose"}, True),
+        ("mcp_connections", {"action": "list"}, False),
+        ("mcp_connections", {}, False),
+        ("memory", {"action": "list"}, False),
+        ("shell", {}, False),
+    ],
+)
+def test_the_shipped_catalog_names_which_calls_pause_the_turn(
+    function: str, arguments: dict[str, Any], expected: bool
+) -> None:
+    assert builtin_tool_catalog().pauses_turn(function, arguments) is expected
+
+
+@tool
+def wait_durably() -> str:
+    """A tool that requests a durable wait without an in-process Strands interrupt."""
+    CALLS.append("wait_durably")
+    request_durable_wait(kind="timed_wait", wait_id="w-1", reason={"kind": "timed_wait"})
+    return json.dumps({"status": "waiting", "wait_id": "w-1"})
+
+
+def test_durable_wait_runs_first_skips_remaining_calls_and_stops_turn_without_second_model_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C05: a pausing tool runs first, skips all remaining calls with NOT_RUN_TEXT, and exits the loop cleanly."""
+    CALLS.clear()
+    model = ScriptedModel([("read_note", {}), ("wait_durably", {}), ("change_b", {})])
+    agent = Agent(
+        model=model,
+        tools=[read_note, wait_durably, change_b],
+        callback_handler=None,
+        hooks=[DurableWaitStopHook()],
+        tool_executor=ChangesFirstToolExecutor(
+            record_kind_of,
+            pauses_turn_of=lambda name, _args: name == "wait_durably",
+        ),
+    )
+
+    with caplog.at_level("INFO", logger="custom_agents.sdk.strands.changes_first"), task_work("t-1", can_pause=True):
+        result = asyncio.run(agent.invoke_async("go", structured_output_model=TurnDecision))
+
+    assert result.stop_reason == "end_turn"
+    assert model.steps == 1
+    assert CALLS == ["wait_durably"]
+    results = step_results(agent)
+    assert [r["toolUseId"] for r in results] == ["call-0", "call-1", "call-2"]
+    assert not_run(results[0])
+    assert results[1]["status"] == "success"
+    assert not_run(results[2])
+    assert str(result).strip() == DURABLE_WAIT_END_TURN_TEXT
+    assert "event=changes_first_step_stopped" in caplog.text
+    assert "outcome=waiting" in caplog.text

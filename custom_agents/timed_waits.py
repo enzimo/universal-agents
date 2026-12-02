@@ -20,10 +20,8 @@ from custom_messages.contracts.schedule_v1 import ScheduledMessage, is_recurring
 from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY
 from runtime_settings.timed_waits import TimedWaitLimits
 
-# Interrupt kind, blocker record kind, and interrupt-response kinds (defined once).
+# Durable wait / blocker record kind (defined once).
 TIMED_WAIT_KIND = "timed_wait"
-TIMED_WAIT_RESPONSE_KIND = "timed_wait_resumed"
-TIMED_WAIT_REFUSED_RESPONSE_KIND = "timed_wait_refused"
 
 # Tool names and catalog tool ids.
 WAIT_TOOL_NAME = "wait"
@@ -90,29 +88,25 @@ def validate_wait_args(minutes: Any, reason: Any) -> tuple[int, str]:
 class WaitEntry:
     """One timed wait charged against a task's budget, reconstructed from history."""
 
-    call_id: str
+    wait_id: str
     tool_use_id: str
     tool: str
     minutes: int
     requested_at: str
     resume_at: str
     reason: str
-    interrupt_id: str | None = None
 
 
 @dataclass(frozen=True)
 class WaitLedger:
     """Per-task timed-wait budget reconstructed from persisted task history.
 
-    Resumed-call lookup is keyed by ``call_id`` (agent id + model step
-    ``tracking_id`` + ``tool_use_id`` via ``access_runtime.step_tool_call_id``),
-    so a later model step whose server reuses a ``tool_use_id`` is never
-    mistaken for an earlier paused call. Every distinct started wait entry
-    counts toward ``total_minutes``. Reading the budget from task history means
-    it survives restarts without a new database table or snapshot schema field.
+    Every distinct started wait entry (keyed by its unique ``wait_id``) counts
+    toward ``total_minutes``. Reading the budget from task history means it
+    survives restarts without a new database table or snapshot schema field.
     """
 
-    entries_by_call_id: Mapping[str, WaitEntry]
+    entries_by_wait_id: Mapping[str, WaitEntry]
     total_minutes: int
 
     @classmethod
@@ -132,31 +126,30 @@ class WaitLedger:
             if not isinstance(raw_minutes, int) or isinstance(raw_minutes, bool) or raw_minutes < 1:
                 continue
             tool_use_id = str(details.get("tool_use_id") or "").strip()
-            call_id = str(details.get("call_id") or "").strip() or tool_use_id
-            key = call_id or f"history:{idx}"
+            wait_id = str(details.get("wait_id") or "").strip() or tool_use_id
+            key = wait_id or f"history:{idx}"
             if key in entries:
                 continue
             entries[key] = WaitEntry(
-                call_id=key,
+                wait_id=key,
                 tool_use_id=tool_use_id,
                 tool=str(details.get("tool") or WAIT_TOOL_NAME),
                 minutes=raw_minutes,
                 requested_at=str(details.get("requested_at") or ""),
                 resume_at=str(details.get("resume_at") or ""),
                 reason=str(details.get("reason") or ""),
-                interrupt_id=str(details.get("interrupt_id") or "") or None,
             )
             total += raw_minutes
         return cls(
-            entries_by_call_id=entries,
+            entries_by_wait_id=entries,
             total_minutes=total,
         )
 
-    def entry_for(self, call_id: str) -> WaitEntry | None:
-        return self.entries_by_call_id.get(call_id)
+    def entry_for(self, wait_id: str) -> WaitEntry | None:
+        return self.entries_by_wait_id.get(wait_id)
 
-    def has_started(self, call_id: str) -> bool:
-        return call_id in self.entries_by_call_id
+    def has_started(self, wait_id: str) -> bool:
+        return wait_id in self.entries_by_wait_id
 
 
 def _extract_history(task: Any) -> Iterable[Any]:
@@ -308,12 +301,11 @@ def wait_status_summary(
     record: Mapping[str, Any],
     *,
     now: datetime | None = None,
-    held: bool = False,
 ) -> str:
     """Live runtime-work summary for a timed-wait blocker, distinguishing running vs ended waits."""
 
     moment = (now or utc_now()).astimezone(timezone.utc)
-    if not held and not is_due(record, moment):
+    if not is_due(record, moment):
         return wait_summary(record)
     minutes = record.get("minutes")
     duration = (
@@ -325,30 +317,24 @@ def wait_status_summary(
     reason_clause = f" ({reason})" if reason else ""
     scheduled = resume_at_of(record)
     ended_at = format_utc_display(scheduled) if scheduled is not None else "its scheduled time"
-    if held:
-        return (
-            f"The {duration} wait{reason_clause} ended at {ended_at}; "
-            "the task continues when the agent finishes its current work."
-        )
     return f"The {duration} wait{reason_clause} ended at {ended_at}; waiting for the agent to resume the task."
 
 
 def timed_wait_record(
     *,
-    interrupt_id: str,
+    wait_id: str,
     tool: str,
     tool_use_id: str,
     minutes: int,
     reason: str,
     requested_at: str,
     resume_at: str,
-    call_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the saved blocker record stored in ``TaskRuntimeState.human_interaction_blockers``."""
 
-    record: dict[str, Any] = {
+    return {
         "kind": TIMED_WAIT_KIND,
-        "interrupt_id": interrupt_id,
+        "wait_id": wait_id,
         "tool": tool,
         "tool_use_id": tool_use_id,
         "minutes": int(minutes),
@@ -357,9 +343,6 @@ def timed_wait_record(
         "resume_at": resume_at,
         "summary": wait_summary_text(minutes=minutes, resume_at=resume_at, reason=reason),
     }
-    if call_id:
-        record["call_id"] = call_id
-    return record
 
 
 def resume_at_of(record: Mapping[str, Any] | None) -> datetime | None:
@@ -402,26 +385,6 @@ def waited_minutes(requested_at: str | None, now: datetime, fallback_minutes: in
         return float(fallback_minutes)
     elapsed_seconds = max(0.0, (now.astimezone(timezone.utc) - started).total_seconds())
     return round(elapsed_seconds / 60.0, 1)
-
-
-def wait_result(
-    *,
-    minutes: int,
-    requested_at: str | None,
-    now: datetime,
-    status: str = "waited",
-    next_step: str | None = None,
-) -> dict[str, Any]:
-    """Structured tool result returned when a paused ``wait`` / ``long_wait`` resumes."""
-
-    moment = now.astimezone(timezone.utc)
-    return {
-        "status": status,
-        "minutes": minutes,
-        "waited_minutes": waited_minutes(requested_at, moment, minutes),
-        "now_utc": moment.isoformat(),
-        "next_step": next_step or "Continue the task from where you paused.",
-    }
 
 
 def resume_note(record: Mapping[str, Any], *, now: datetime) -> str:
@@ -467,8 +430,6 @@ __all__ = [
     "OVERDUE_GRACE_SECONDS",
     "TIMED_WAIT_ENDED_EVENT",
     "TIMED_WAIT_KIND",
-    "TIMED_WAIT_REFUSED_RESPONSE_KIND",
-    "TIMED_WAIT_RESPONSE_KIND",
     "TIMED_WAIT_STARTED_EVENT",
     "WAIT_TOOL_ID",
     "WAIT_TOOL_NAME",
@@ -485,7 +446,6 @@ __all__ = [
     "timer_running",
     "utc_now",
     "validate_wait_args",
-    "wait_result",
     "wait_status_summary",
     "wait_summary",
     "wait_summary_text",

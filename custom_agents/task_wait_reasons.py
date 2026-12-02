@@ -227,13 +227,13 @@ class SavedWork:
         timed_records = {task_id: blocker for task_id, blocker in blockers.items() if is_timed_wait_blocker(blocker)}
         held = frozenset(
             task_id
-            for task_id, blocker in (*setup_records.items(), *timed_records.items())
+            for task_id, blocker in setup_records.items()
             if answer_held(blocker, owner_agent_id)
         )
         running_timers = frozenset(
             task_id
             for task_id, blocker in timed_records.items()
-            if task_id not in held and timer_running(blocker, moment)
+            if timer_running(blocker, moment)
         )
 
         def is_open(task_id: str) -> bool:

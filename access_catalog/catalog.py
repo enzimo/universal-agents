@@ -120,6 +120,11 @@ class FunctionBinding:
     # model step (ChangeRecordKind); None changes no such record.
     record_kind: ChangeRecordKind | None = None  # fixed-level functions
     record_kinds: Mapping[str, ChangeRecordKind] = field(default_factory=dict)  # by argument value
+    # Whether calling this function may pause the turn on a durable wait
+    # (runs first sequentially in ChangesFirstToolExecutor so later calls in
+    # the step are skipped when the wait begins).
+    pauses_turn: bool = False  # fixed-level functions
+    pauses_turn_values: frozenset[str] = field(default_factory=frozenset)  # by argument value
 
 
 @dataclass(frozen=True)
@@ -145,8 +150,8 @@ def _level(value: Any, *, where: str) -> AccessLevel:
 # ``record_kind: none``: the operation changes something, but no record whose
 # changes run first in a model step.
 NO_RECORD_KIND = "none"
-_FIXED_FUNCTION_KEYS = frozenset({"level", "record_kind"})
-_ARGUMENT_FUNCTION_KEYS = frozenset({"argument", "values", "record_kinds"})
+_FIXED_FUNCTION_KEYS = frozenset({"level", "record_kind", "pauses_turn"})
+_ARGUMENT_FUNCTION_KEYS = frozenset({"argument", "values", "record_kinds", "pauses_turn"})
 
 
 def _record_kind(value: Any, *, where: str) -> ChangeRecordKind | None:
@@ -182,10 +187,27 @@ def _function_binding(
         return FunctionBinding(tool_id, function, level=_level(spec, where=where)), {}
     if "argument" not in spec:
         _check_keys(spec, _FIXED_FUNCTION_KEYS, {"level"}, where=where)
+        pauses_turn = spec.get("pauses_turn", False)
+        if not isinstance(pauses_turn, bool):
+            raise CatalogError(f"{where}: pauses_turn must be a boolean")
         if "record_kind" not in spec:
-            return FunctionBinding(tool_id, function, level=_level(spec["level"], where=where)), {}
+            return (
+                FunctionBinding(
+                    tool_id,
+                    function,
+                    level=_level(spec["level"], where=where),
+                    pauses_turn=pauses_turn,
+                ),
+                {},
+            )
         kind = _record_kind(spec["record_kind"], where=where)
-        binding = FunctionBinding(tool_id, function, level=_level(spec["level"], where=where), record_kind=kind)
+        binding = FunctionBinding(
+            tool_id,
+            function,
+            level=_level(spec["level"], where=where),
+            record_kind=kind,
+            pauses_turn=pauses_turn,
+        )
         return binding, {function: kind}
     _check_keys(spec, _ARGUMENT_FUNCTION_KEYS, {"argument", "values"}, where=where)
     values = {str(value): _level(level, where=where) for value, level in spec["values"].items()}
@@ -193,12 +215,20 @@ def _function_binding(
     unknown = sorted(set(kinds) - set(values))
     if unknown:
         raise CatalogError(f"{where}: record kinds for values it does not take: {unknown}")
+    raw_pauses = spec.get("pauses_turn") or ()
+    if isinstance(raw_pauses, (str, bytes)) or not isinstance(raw_pauses, Iterable):
+        raise CatalogError(f"{where}: pauses_turn for an argument-dispatched function must be a list of values")
+    pauses_values = frozenset(str(value).strip().lower() for value in raw_pauses)
+    unknown_pauses = sorted(pauses_values - set(values))
+    if unknown_pauses:
+        raise CatalogError(f"{where}: pauses_turn for values it does not take: {unknown_pauses}")
     binding = FunctionBinding(
         tool_id,
         function,
         argument=str(spec["argument"]),
         values=values,
         record_kinds={value: kind for value, kind in kinds.items() if kind is not None},
+        pauses_turn_values=pauses_values,
     )
     return binding, {f"{function}.{value}": kind for value, kind in kinds.items()}
 
@@ -656,6 +686,17 @@ class ToolCatalog:
             return binding.record_kind
         value = str((arguments or {}).get(binding.argument) or "").strip().lower()
         return binding.record_kinds.get(value)
+
+    def pauses_turn(self, function: str, arguments: Mapping[str, Any] | None = None) -> bool:
+        """Whether calling ``function`` with ``arguments`` may pause the turn on a durable wait."""
+
+        binding = self.functions.get(function)
+        if binding is None:
+            return False
+        if binding.argument is None:
+            return binding.pauses_turn
+        value = str((arguments or {}).get(binding.argument) or "").strip().lower()
+        return value in binding.pauses_turn_values
 
     def resolve_http(self, method: str, url: str) -> OperationResolutionV1:
         """The web API operation a request needs, found by its host."""

@@ -126,14 +126,14 @@ tools:
     description: Pause this task for a set number of minutes (within the team's without-approval total, default 20 minutes) and continue in the same task when the timer ends.
     tool_sets: [agent_runtime]
     functions:
-      wait: read
+      wait: {level: read, pauses_turn: true}
 
   - tool_id: fn:long_wait
     provider: long_wait
     display_name: Long wait
     description: Pause this task for a longer duration (up to 24 hours total per task) with a person's approval, and continue in the same task when the timer ends.
     functions:
-      long_wait: write
+      long_wait: {level: write, pauses_turn: true}
 
   - tool_id: fn:web_research
     provider: web_research
@@ -496,6 +496,7 @@ tools:
       mcp_connections:
         argument: action
         values: {list: read, propose: write}
+        pauses_turn: [propose]
       # plan_install and plan_remove only stage the change (hosted_mcp_server
       # below), which a person approves.
       hosted_mcp_servers:
@@ -552,7 +553,7 @@ tools:
     tool_sets: [agent_runtime]
     functions:
       list_my_access: read
-      request_access: write
+      request_access: {level: write, pauses_turn: true}
       restrict_access: write
       revoke_access: write
 
@@ -583,7 +584,7 @@ tools:
     description: Set up the tools a request needs for the person (access, sign-in, linked account, team sign-in app, steps outside Universal Agents) and wait until they are ready.
     tool_sets: [team_lead_runtime]
     functions:
-      set_up_tools: write
+      set_up_tools: {level: write, pauses_turn: true}
 
   # The team lead's published plans. They coordinate and grant nothing: each
   # request a plan shows is decided by a person or the access service, and each
@@ -599,7 +600,7 @@ tools:
       update_access_workflow: write
       revise_access_workflow_step: write
       get_access_workflow: read
-      request_access_workflow_approvals: write
+      request_access_workflow_approvals: {level: write, pauses_turn: true}
 
   - tool_id: fn:runtime_control
     provider: runtime_control
@@ -677,7 +678,7 @@ tools:
     description: Apply a staged change after a person approves it (or with agreement when authorization is off).
     tool_sets: [team_lead_runtime]
     functions:
-      apply_change: {level: write, record_kind: staged_change}
+      apply_change: {level: write, record_kind: staged_change, pauses_turn: true}
 
   # Code runs in the sandbox, reaching only the folders its agent and person
   # may use (custom_agents.code_access). The network comes from fn:internet.
@@ -692,7 +693,7 @@ tools:
     owner_scope: platform
     tool_sets: [team_lead_runtime]
     functions:
-      propose_access_change: write
+      propose_access_change: {level: write, pauses_turn: true}
       get_proposal_status: read
     changes:
       access_proposal: full

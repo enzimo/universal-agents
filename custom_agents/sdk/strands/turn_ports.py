@@ -14,6 +14,7 @@ from custom_agents.task_records import TaskInfo
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_agents.task_runtime_state import TurnStartNotes
 from custom_agents.tool_call_limits import ToolCallLimitExceeded
+from custom_tools.runtime_context import DurableWaitPaused, DurableWaitRequest
 from custom_tools.tool_stop import ToolStop
 from custom_messages.contracts.envelope_v1 import (
     CommsMessage,
@@ -328,6 +329,17 @@ class RequeueTaskAfterFailoverOperation(Protocol):
     ) -> bool: ...
 
 
+class PauseForDurableWaitOperation(Protocol):
+    async def __call__(
+        self,
+        *,
+        wait_request: DurableWaitRequest,
+        task: Task,
+        msg_header: MessageHeader,
+        msg_meta: MessageMeta,
+    ) -> DurableWaitPaused: ...
+
+
 class SendInterruptRequestForResultOperation(Protocol):
     async def __call__(
         self,
@@ -398,6 +410,7 @@ class TurnRuntimeEffects:
     should_notify_user: ShouldNotifyUserOperation
     transform_result: Callable[[ContentType, AgentResult], AgentResult]
     publish: PublishTurnMessage
+    pause_for_durable_wait: Optional[PauseForDurableWaitOperation] = None
 
 
 class PublishTurnMessage(Protocol):

@@ -892,11 +892,10 @@ def setup_answer_held_for_the_lane(lead):
     return [record("root", state=ProgressState.WAITING)], setup_wait(held_by="lead")
 
 
-def timed_wait(resume_at: datetime, *, held_by: str | None = None):
-    """The task's timed_wait record; ``held_by`` marks its answer as held for the lane."""
+def timed_wait(resume_at: datetime):
+    """The task's timed_wait record."""
     rec = timed_wait_record(
-        interrupt_id="int-tw",
-        call_id="call-tw",
+        wait_id="wait-tw",
         tool=WAIT_TOOL_NAME,
         tool_use_id="tu-tw",
         minutes=240,
@@ -904,19 +903,11 @@ def timed_wait(resume_at: datetime, *, held_by: str | None = None):
         requested_at=iso(resume_at - timedelta(hours=4)),
         resume_at=iso(resume_at),
     )
-    if held_by is not None:
-        rec |= {ANSWER_HELD_AT_KEY: iso(datetime.now(timezone.utc)), ANSWER_HELD_BY_KEY: held_by}
     return {"human_interaction_blockers": {"root": rec}}
 
 
 def running_timed_wait(lead):
     return [record("root", state=ProgressState.WAITING)], timed_wait(datetime.now(timezone.utc) + timedelta(hours=4))
-
-
-def timed_wait_answer_held_for_the_lane(lead):
-    return [record("root", state=ProgressState.WAITING)], timed_wait(
-        datetime.now(timezone.utc) - timedelta(hours=1), held_by="lead"
-    )
 
 
 def running_plan(lead):
@@ -1006,7 +997,6 @@ LEGITIMATE_WAITS = {
     "setup run waiting for its page": waiting_setup_run,
     "setup answer held for the lane": setup_answer_held_for_the_lane,
     "timed wait running": running_timed_wait,
-    "timed wait answer held for the lane": timed_wait_answer_held_for_the_lane,
     "plan in the store": running_plan,
     "retry timer in the schedule store": retry_timer,
 }
@@ -1048,13 +1038,8 @@ async def test_a_setup_run_record_that_nothing_will_resume_is_reported(lead, run
     assert STRANDED_TITLE in [notice.title for notice in notices(lead)]
 
 
-@pytest.mark.parametrize(
-    "held_by",
-    [None, "agent-before-restart"],
-    ids=["unheld overdue timed wait", "overdue timed wait held by an earlier process"],
-)
 @pytest.mark.asyncio
-async def test_an_overdue_timed_wait_beyond_grace_is_reported_as_waiting_on_nothing(lead, held_by):
+async def test_an_overdue_timed_wait_beyond_grace_is_reported_as_waiting_on_nothing(lead):
     """A6: an overdue timed wait beyond the grace period is reported stuck, never excused as a person decision."""
     now = datetime.now(timezone.utc)
     overdue_resume_at = now - timedelta(minutes=6)
@@ -1063,7 +1048,7 @@ async def test_an_overdue_timed_wait_beyond_grace_is_reported_as_waiting_on_noth
         "lead",
         "TeamArchitect",
         [record("root", state=ProgressState.WAITING)],
-        **timed_wait(overdue_resume_at, held_by=held_by),
+        **timed_wait(overdue_resume_at),
     )
     await report_stuck_tasks(lead, now=now)
     await report_stuck_tasks(lead, now=now + PAST_THRESHOLD)

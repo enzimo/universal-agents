@@ -1,23 +1,21 @@
 """Timed task pauses: ``wait`` (without approval) and ``long_wait`` (with approval).
 
-Both tools pause the active task with a local Strands interrupt
-(``TIMED_WAIT_KIND``), freeing the worker's execution slot until the saved UTC
-resume time passes (``custom_agents.timed_wait_runtime``). Access is never
-decided here: the catalog classifies ``fn:wait`` as ``read`` in
-``agent_runtime`` and ``fn:long_wait`` as ``write`` outside every standard set,
-and the access hook enforces both before the tool runs.
+Both tools pause the active task with a durable wait (``TIMED_WAIT_KIND``),
+freeing the worker's execution slot until the saved UTC resume time passes
+(``custom_agents.timed_wait_runtime``). Access is never decided here: the
+catalog classifies ``fn:wait`` as ``read`` in ``agent_runtime`` and
+``fn:long_wait`` as ``write`` outside every standard set, and the access hook
+enforces both before the tool runs.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
 
 from strands import tool
-from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
 from custom_agents import timed_waits as timed_waits_rules
@@ -25,28 +23,27 @@ from custom_agents.timed_wait_runtime import check_schedule_next_run
 from custom_agents.timed_waits import (
     LONG_WAIT_TOOL_NAME,
     TIMED_WAIT_KIND,
-    TIMED_WAIT_REFUSED_RESPONSE_KIND,
-    TIMED_WAIT_RESPONSE_KIND,
     WAIT_TOOL_NAME,
-    WaitEntry,
     WaitLedger,
     budget_refusal,
     validate_wait_args,
-    wait_result,
     wait_summary_text,
 )
 from custom_tools.provider_contract import ToolProvider, tool_name
 from custom_tools.runtime_context import (
+    DurableWaitRefused,
     bound_task_id,
+    durable_wait_reservation,
     get_agent_ref,
+    request_durable_wait,
 )
+from id_generation import new_id
 from runtime_settings.timed_waits import TimedWaitLimits
 
 logger = logging.getLogger(__name__)
 
 STATUS_REFUSED = "refused"
-STATUS_WAITED = "waited"
-STATUS_ENDED_EARLY = "ended_early"
+STATUS_WAITING = "waiting"
 
 
 def _json(payload: dict[str, Any]) -> str:
@@ -57,9 +54,9 @@ def _refused(reason: str) -> str:
     return _json({"status": STATUS_REFUSED, "reason": reason})
 
 
-def _interrupt_reason(
+def _wait_payload(
     *,
-    call_id: str,
+    wait_id: str,
     tool: str,
     tool_use_id: str,
     minutes: int,
@@ -69,7 +66,7 @@ def _interrupt_reason(
 ) -> dict[str, Any]:
     return {
         "kind": TIMED_WAIT_KIND,
-        "call_id": call_id,
+        "wait_id": wait_id,
         "tool": tool,
         "tool_use_id": tool_use_id,
         "minutes": minutes,
@@ -97,54 +94,6 @@ def _agent_has_tool(agent: Any, name: str) -> bool:
     return any(tool_name(item) == name for item in (getattr(agent, "tools", ()) or ()))
 
 
-def _call_id(agent: Any, tool_context: ToolContext, tool_use_id: str, tool_id_name: str) -> str:
-    """Stable call id for this tool invocation (step tracking_id + toolUseId), falling back to tool_use_id."""
-
-    from custom_agents.access_runtime import step_tool_call_id
-
-    resolved = step_tool_call_id(
-        agent,
-        getattr(tool_context, "agent", None),
-        tool_use_id,
-        tool_name=tool_id_name,
-    )
-    return resolved or tool_use_id
-
-
-def _handle_resume_response(entry: WaitEntry, response: Any, *, task_id: str) -> str:
-    """Turn the interrupt answer into the tool's JSON result (timer wake-up, refusal, or early non-timer answer)."""
-
-    if isinstance(response, Mapping) and response.get("kind") == TIMED_WAIT_REFUSED_RESPONSE_KIND:
-        return _refused(str(response.get("reason") or "The timed wait could not be started."))
-    now = timed_waits_rules.utc_now()
-    if isinstance(response, Mapping) and response.get("kind") == TIMED_WAIT_RESPONSE_KIND:
-        return _json(
-            wait_result(
-                minutes=entry.minutes,
-                requested_at=entry.requested_at,
-                now=now,
-                status=STATUS_WAITED,
-            )
-        )
-    logger.warning(
-        "Timed wait ended with a non-timer answer. "
-        "event=timed_wait_answered_by_other task_id=%s tool_use_id=%s call_id=%s answer_type=%s",
-        task_id,
-        entry.tool_use_id,
-        entry.call_id,
-        type(response).__name__,
-    )
-    return _json(
-        wait_result(
-            minutes=entry.minutes,
-            requested_at=entry.requested_at,
-            now=now,
-            status=STATUS_ENDED_EARLY,
-            next_step="The wait ended early because another response arrived. Check the task state and continue.",
-        )
-    )
-
-
 async def _timed_wait(
     tool_id_name: str,
     minutes: int,
@@ -166,92 +115,82 @@ async def _timed_wait(
     if not tool_use_id:
         return _refused("This tool call has no id, so its wait cannot be tracked.")
 
-    task_info = await manager.operations_runtime.run(manager.get_task_info, task_id)
-    if task_info is None:
-        return _refused(f"Task {task_id} is no longer tracked.")
-    ledger = WaitLedger.from_history(task_info)
-    call_id = _call_id(agent, tool_context, tool_use_id, tool_id_name)
+    with durable_wait_reservation():
+        task_info = await manager.operations_runtime.run(manager.get_task_info, task_id)
+        if task_info is None:
+            return _refused(f"Task {task_id} is no longer tracked.")
+        ledger = WaitLedger.from_history(task_info)
 
-    # A resumed call finds its started wait by call_id (model step + tool_use_id) and takes the stored answer.
-    existing = ledger.entry_for(call_id)
-    if existing is not None:
-        response = tool_context.interrupt(
-            TIMED_WAIT_KIND,
-            reason=_interrupt_reason(
-                call_id=existing.call_id,
-                tool=existing.tool,
-                tool_use_id=existing.tool_use_id,
-                minutes=existing.minutes,
-                reason=existing.reason,
-                requested_at=existing.requested_at,
-                resume_at=existing.resume_at,
-            ),
-        )
-        return _handle_resume_response(existing, response, task_id=task_id)
+        try:
+            valid_minutes, cleaned_reason = validate_wait_args(minutes, reason)
+        except ValueError as exc:
+            logger.info(
+                "Timed wait refused for invalid arguments. "
+                "event=timed_wait_refused reason=invalid_arguments task_id=%s tool=%s error=%s",
+                task_id,
+                tool_id_name,
+                exc,
+            )
+            return _refused(str(exc))
 
-    try:
-        valid_minutes, cleaned_reason = validate_wait_args(minutes, reason)
-    except ValueError as exc:
-        logger.info(
-            "Timed wait refused for invalid arguments. "
-            "event=timed_wait_refused reason=invalid_arguments task_id=%s tool=%s error=%s",
-            task_id,
-            tool_id_name,
-            exc,
-        )
-        return _refused(str(exc))
-
-    limits = getattr(agent, "timed_wait_limits", None) or TimedWaitLimits()
-    auth_on = authorization_enabled(getattr(agent, "authorization_config", None))
-    has_long_wait = _agent_has_tool(agent, LONG_WAIT_TOOL_NAME)
-    over_budget = budget_refusal(
-        ledger,
-        valid_minutes,
-        tool_id_name,
-        limits,
-        authorization_on=auth_on,
-        has_long_wait_tool=has_long_wait,
-    )
-    if over_budget is not None:
-        logger.info(
-            "Timed wait refused by task budget. "
-            "event=timed_wait_refused reason=budget_exceeded task_id=%s tool=%s minutes=%s used_minutes=%s",
-            task_id,
-            tool_id_name,
+        limits = getattr(agent, "timed_wait_limits", None) or TimedWaitLimits()
+        auth_on = authorization_enabled(getattr(agent, "authorization_config", None))
+        has_long_wait = _agent_has_tool(agent, LONG_WAIT_TOOL_NAME)
+        over_budget = budget_refusal(
+            ledger,
             valid_minutes,
-            ledger.total_minutes,
+            tool_id_name,
+            limits,
+            authorization_on=auth_on,
+            has_long_wait_tool=has_long_wait,
         )
-        return _refused(over_budget)
+        if over_budget is not None:
+            logger.info(
+                "Timed wait refused by task budget. "
+                "event=timed_wait_refused reason=budget_exceeded task_id=%s tool=%s minutes=%s used_minutes=%s",
+                task_id,
+                tool_id_name,
+                valid_minutes,
+                ledger.total_minutes,
+            )
+            return _refused(over_budget)
 
-    now = timed_waits_rules.utc_now()
-    resume_at = now + timedelta(minutes=valid_minutes)
-    overlap = await check_schedule_next_run(agent, task_id, now=now, resume_at=resume_at)
-    if overlap is not None:
-        return _refused(overlap)
+        now = timed_waits_rules.utc_now()
+        resume_at = now + timedelta(minutes=valid_minutes)
+        overlap = await check_schedule_next_run(agent, task_id, now=now, resume_at=resume_at)
+        if overlap is not None:
+            return _refused(overlap)
 
-    requested_at_iso = now.isoformat()
-    resume_at_iso = resume_at.isoformat()
-    payload = _interrupt_reason(
-        call_id=call_id,
-        tool=tool_id_name,
-        tool_use_id=tool_use_id,
-        minutes=valid_minutes,
-        reason=cleaned_reason,
-        requested_at=requested_at_iso,
-        resume_at=resume_at_iso,
-    )
-    response = tool_context.interrupt(TIMED_WAIT_KIND, reason=payload)
-    # Only reached if the interrupt already carried a response before being charged (e.g. refused at start).
-    entry = WaitEntry(
-        call_id=call_id,
-        tool_use_id=tool_use_id,
-        tool=tool_id_name,
-        minutes=valid_minutes,
-        requested_at=requested_at_iso,
-        resume_at=resume_at_iso,
-        reason=cleaned_reason,
-    )
-    return _handle_resume_response(entry, response, task_id=task_id)
+        wait_id = new_id("timed_wait")
+        requested_at_iso = now.isoformat()
+        resume_at_iso = resume_at.isoformat()
+        payload = _wait_payload(
+            wait_id=wait_id,
+            tool=tool_id_name,
+            tool_use_id=tool_use_id,
+            minutes=valid_minutes,
+            reason=cleaned_reason,
+            requested_at=requested_at_iso,
+            resume_at=resume_at_iso,
+        )
+        request_durable_wait(
+            kind=TIMED_WAIT_KIND,
+            wait_id=wait_id,
+            reason=payload,
+            tool_name=tool_id_name,
+            tool_use_id=tool_use_id,
+        )
+        return _json(
+            {
+                "status": STATUS_WAITING,
+                "wait_id": wait_id,
+                "minutes": valid_minutes,
+                "requested_at": requested_at_iso,
+                "resume_at": resume_at_iso,
+                "reason": cleaned_reason,
+                "message": payload["summary"],
+            }
+        )
 
 
 async def _run_timed_wait(
@@ -262,8 +201,8 @@ async def _run_timed_wait(
 ) -> str:
     try:
         return await _timed_wait(tool_id_name, minutes, reason, tool_context)
-    except InterruptException:
-        raise
+    except DurableWaitRefused as exc:
+        return _refused(str(exc))
     except Exception as exc:  # noqa: BLE001 - structured log and plain refusal on any unexpected tool failure
         tool_use_id = str((getattr(tool_context, "tool_use", None) or {}).get("toolUseId") or "").strip()
         logger.warning(

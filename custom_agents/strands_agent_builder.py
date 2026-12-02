@@ -21,7 +21,7 @@ from custom_agents.context_debug_dump import register_context_debug_model_observ
 from custom_agents.person_model_runtime import PersonModelHook
 from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
 from custom_agents.default_tools import builtin_tool_catalog
-from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
+from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor, DurableWaitStopHook
 from custom_agents.strands_parts import StrandsParts
 from custom_agents.task_steering_runtime import RuntimeSteeringPlugin
 from custom_agents.tool_loading import LoadedTools
@@ -114,6 +114,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         tool_result_offloader,
         guardrails,
         RuntimeSteeringPlugin(agent),
+        DurableWaitStopHook(),
         access_hook,
         tool_sync,
         PersonModelHook(agent),
@@ -125,9 +126,10 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
     elif agent.plugins:
         agent_hooks.extend(agent.plugins)
 
-    # Create Strands Agent. Record changes run first in each model
-    # step, and a failed one skips the step's later calls
+    # Create Strands Agent. Record changes and pausing tools run first in each
+    # model step, and a failed or pausing call skips the step's later calls
     # (custom_agents.sdk.strands.changes_first).
+    catalog = builtin_tool_catalog()
     parts.agent = agent_class(
         system_prompt=full_system_prompt,
         tools=model_tools,
@@ -135,7 +137,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         conversation_manager=conversation_manager,
         callback_handler=None,
         hooks=agent_hooks,
-        tool_executor=ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
+        tool_executor=ChangesFirstToolExecutor(catalog.record_kind, pauses_turn_of=catalog.pauses_turn),
         **agent_kwargs,
     )
     if agent._context_debug_dump_plugin is not None:

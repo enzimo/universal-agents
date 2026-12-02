@@ -20,10 +20,11 @@ grants and model keys of whichever turn started last.
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from runtime_hosting.turn_context import turn_scoped
@@ -36,6 +37,30 @@ if TYPE_CHECKING:
 
 
 _agent_ctx: ContextVar[UniversalAgent | None] = ContextVar("agent_ctx", default=None)
+
+
+class DurableWaitRefused(RuntimeError):
+    """Raised when a tool asks to pause a turn that cannot pause or already has a pending wait."""
+
+
+@dataclass(frozen=True)
+class DurableWaitRequest:
+    """A tool's request to pause this turn durably without an in-process Strands interrupt."""
+
+    kind: str
+    wait_id: str
+    reason: dict[str, Any]
+    tool_name: str = ""
+    tool_use_id: str = ""
+
+
+@dataclass(frozen=True)
+class DurableWaitPaused:
+    """Turn result returned when ``durable_wait_runtime.pause_for_durable_wait`` persisted a wait."""
+
+    task_id: str
+    kind: str
+    wait_id: str
 
 
 @dataclass
@@ -54,6 +79,11 @@ class TaskWork:
       (``custom_agents.person_model_runtime``).
     - ``context_assembly``: the turn's latest prompt assembly, for
       ``get_context_status``.
+    - ``can_pause``: whether this turn is a ``Task`` request turn that can
+      enter ``ProgressState.WAITING`` on a durable wait (False for ``TaskQuery``
+      turns).
+    - ``pending_wait``: the single durable wait requested by a tool in this
+      turn, committed by ``durable_wait_runtime.pause_for_durable_wait``.
     - ``handling_finished``: the runner left its scope. Inherited timer
       callbacks may keep the record, but its SDK agent can have been reused
       by another task, so its transcript is no longer safe to archive.
@@ -65,7 +95,11 @@ class TaskWork:
     strands: StrandsParts | None = None
     person_model: Any = None
     context_assembly: Any = None
+    can_pause: bool = True
+    pending_wait: DurableWaitRequest | None = None
     handling_finished: bool = False
+    _wait_reserved: bool = field(default=False, repr=False)
+    _wait_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 _task_work: ContextVar[TaskWork | None] = turn_scoped(ContextVar("task_work", default=None), None)
@@ -82,14 +116,14 @@ def get_agent_ref() -> UniversalAgent | None:
 
 
 @contextmanager
-def task_work(task_id: str | None) -> Iterator[TaskWork]:
+def task_work(task_id: str | None, *, can_pause: bool = True) -> Iterator[TaskWork]:
     """Make ``task_id`` this context's task until the block ends; yields its work record.
 
     Asynchronous tasks and threads started inside the block, such as a model
     turn's child task and its tool calls, keep the same record.
     """
 
-    work = TaskWork(task_id=task_id)
+    work = TaskWork(task_id=task_id, can_pause=can_pause)
     token = _task_work.set(work)
     try:
         yield work
@@ -109,6 +143,80 @@ def bound_task_id() -> str | None:
 
     work = _task_work.get()
     return work.task_id if work is not None else None
+
+
+def pending_durable_wait() -> DurableWaitRequest | None:
+    """The durable wait requested in the active turn, or None."""
+
+    work = _task_work.get()
+    return work.pending_wait if work is not None else None
+
+
+def can_pause_for_durable_wait() -> bool:
+    """Whether the active context is a pausable task turn with no pending or reserved wait."""
+
+    work = _task_work.get()
+    if work is None or not work.task_id or not work.can_pause:
+        return False
+    with work._wait_lock:
+        return work.pending_wait is None and not work._wait_reserved
+
+
+@contextmanager
+def durable_wait_reservation() -> Iterator[TaskWork]:
+    """Reserve the turn's single durable-wait slot before creating any external wait record.
+
+    Prevents a second waiting call (for example, an unmarked concurrent call)
+    from creating an orphaned Inbox request or setup run when another wait is
+    already in progress, and refuses turns that cannot pause (such as
+    ``TaskQuery`` response turns). Releases the reservation automatically if
+    the tool finishes without requesting a wait (for example, already held or
+    refused).
+    """
+
+    work = _task_work.get()
+    if work is None or not work.task_id:
+        raise DurableWaitRefused("This operation can only pause an active task turn.")
+    with work._wait_lock:
+        if not work.can_pause:
+            raise DurableWaitRefused("This turn cannot pause for a durable wait.")
+        if work.pending_wait is not None or work._wait_reserved:
+            raise DurableWaitRefused("Another durable wait is already pending in this turn.")
+        work._wait_reserved = True
+    try:
+        yield work
+    finally:
+        with work._wait_lock:
+            work._wait_reserved = False
+
+
+def request_durable_wait(
+    *,
+    kind: str,
+    wait_id: str,
+    reason: dict[str, Any],
+    tool_name: str = "",
+    tool_use_id: str = "",
+) -> DurableWaitRequest:
+    """Record a durable wait on the active turn's ``TaskWork`` (first wait wins)."""
+
+    work = _task_work.get()
+    if work is None or not work.task_id:
+        raise DurableWaitRefused("This operation can only pause an active task turn.")
+    wait = DurableWaitRequest(
+        kind=kind,
+        wait_id=wait_id,
+        reason=dict(reason),
+        tool_name=tool_name,
+        tool_use_id=tool_use_id,
+    )
+    with work._wait_lock:
+        if not work.can_pause:
+            raise DurableWaitRefused("This turn cannot pause for a durable wait.")
+        if work.pending_wait is not None:
+            raise DurableWaitRefused("Another durable wait is already pending in this turn.")
+        work.pending_wait = wait
+    return wait
 
 
 def active_task_context(

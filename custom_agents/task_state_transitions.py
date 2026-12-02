@@ -192,16 +192,21 @@ def resume_wait_from_note(
     history_details: dict[str, Any],
     timestamp: str,
     front: bool = True,
+    entry_type: TaskHistoryType = TaskHistoryType.QUERY_EVENT,
 ) -> bool:
     """Atomically clear a wait record, save its note and history, move to ACCEPTED, and enqueue.
 
     Commits every mutation in a single ``_persist_runtime_state()`` write so a
     crash or transient DB failure leaves no partial state (no saved note with a
     still-present blocker, no removed blocker with an unqueued WAITING task, and
-    no duplicate notes on retry). If the task is not ready to queue after
-    removing the wait (for example, a pending recoverable pause), rolls back
-    every mutation, logs, and returns ``False``. Also guards rollback and return
-    value against both ``TaskCustodyTakenOver`` and ``RuntimeCustodyLost``.
+    no duplicate notes on retry). Requires ``task_info.state == ProgressState.WAITING``
+    so a decision arriving while the pausing turn is still finishing its
+    ``WAITING`` write is a safe no-op; the pausing turn checks for early
+    resolutions immediately after ``WAITING`` is durable. If the task is not
+    ready to queue after removing the wait (for example, a pending recoverable
+    pause), rolls back every mutation, logs, and returns ``False``. Also guards
+    rollback and return value against both ``TaskCustodyTakenOver`` and
+    ``RuntimeCustodyLost``.
     """
 
     task_info = manager.get_task_info(task_id)
@@ -209,6 +214,16 @@ def resume_wait_from_note(
         return False
     blocker = manager.task_state.human_interaction_blockers.get(task_id)
     if blocker is None or not is_wait_blocker(blocker, kind, wait_id):
+        return False
+    if task_info.state != ProgressState.WAITING:
+        logger.info(
+            "Skipped wait resume because task is not WAITING yet (will be picked up once WAITING is durable). "
+            "event=wait_resume_not_waiting task_id=%s kind=%s wait_id=%s state=%s",
+            task_id,
+            kind,
+            wait_id,
+            task_info.state.value,
+        )
         return False
     if not manager.can_transition_task_state(task_id, ProgressState.ACCEPTED):
         return False
@@ -218,7 +233,7 @@ def resume_wait_from_note(
         manager,
         task_id,
         history,
-        entry_type=TaskHistoryType.QUERY_EVENT,
+        entry_type=entry_type,
         importance=TaskHistoryImportance.HIGH,
         timestamp=timestamp,
         details=history_details,
@@ -295,6 +310,110 @@ def resume_wait_from_note(
             task_id,
             kind,
             wait_id,
+            exc_info=True,
+        )
+    return True
+
+
+def requeue_task_with_note(
+    manager: Any,
+    task_id: str,
+    *,
+    note: str,
+    history: str,
+    history_details: dict[str, Any],
+    timestamp: str,
+    front: bool = True,
+    entry_type: TaskHistoryType = TaskHistoryType.QUERY_EVENT,
+) -> bool:
+    """Atomically save a directive and history entry, move to ACCEPTED, and enqueue in one write.
+
+    Used when a staged durable wait (such as a timed wait that no longer fits
+    before a recurring schedule's next run) is refused at start time without
+    recording a blocker or entering ``WAITING``. Rolls back cleanly on failure
+    or custody loss.
+    """
+
+    task_info = manager.get_task_info(task_id)
+    if task_info is None or manager.is_terminal_state(task_info.state):
+        return False
+    if not manager.can_transition_task_state(task_id, ProgressState.ACCEPTED):
+        return False
+
+    previous_state = task_info.state
+    note_entry = build_task_history_entry(
+        manager,
+        task_id,
+        history,
+        entry_type=entry_type,
+        importance=TaskHistoryImportance.HIGH,
+        timestamp=timestamp,
+        details=history_details,
+    )
+    state_entry = build_task_history_entry(
+        manager,
+        task_id,
+        f"State changed from {previous_state.value} to {ProgressState.ACCEPTED.value}.",
+        entry_type=TaskHistoryType.STATE_CHANGE,
+        importance=TaskHistoryImportance.NORMAL,
+        timestamp=timestamp,
+        details={"from_state": previous_state.value, "to_state": ProgressState.ACCEPTED.value},
+    )
+    if note_entry is None or state_entry is None:
+        return False
+
+    previous_directive = snapshot_runtime_resume_directive(manager.task_state, task_id)
+    previous_states_count = len(task_info.task.task_state)
+    previous_history_count = len(task_info.task.execution_history)
+    previous_queue = deque(manager.task_state.task_queue)
+    previous_waiting = set(manager.task_state.waiting_top_level_task_ids)
+    previous_current = manager.task_state.current_in_progress_task_id
+    previous_final_review = set(manager.plan_state.final_review_pending_task_ids)
+
+    def _rollback() -> None:
+        if manager.get_task_info(task_id) is not task_info:
+            return
+        restore_runtime_resume_directive(manager.task_state, task_id, previous_directive)
+        task_info.state = previous_state
+        del task_info.task.task_state[previous_states_count:]
+        del task_info.task.execution_history[previous_history_count:]
+        manager.task_state.task_queue = previous_queue
+        manager.task_state.waiting_top_level_task_ids = previous_waiting
+        manager.task_state.current_in_progress_task_id = previous_current
+        manager.plan_state.final_review_pending_task_ids = previous_final_review
+
+    try:
+        add_runtime_resume_directive(manager.task_state, task_id, note)
+        task_info.task.execution_history.append(note_entry)
+        task_info.update_state(ProgressState.ACCEPTED, timestamp)
+        task_info.task.execution_history.append(state_entry)
+        apply_task_state_tracking(manager, task_info, ProgressState.ACCEPTED, timestamp)
+        if not is_ready(manager, task_id):
+            _rollback()
+            logger.warning(
+                "Could not re-queue task with note because another hold blocks readiness; "
+                "rolled back. event=requeue_with_note_not_ready task_id=%s state=%s",
+                task_id,
+                previous_state.value,
+            )
+            return False
+        if task_id not in manager.task_state.task_queue:
+            if front:
+                manager.task_state.task_queue.appendleft(task_id)
+            else:
+                manager.task_state.task_queue.append(task_id)
+        manager._persist_runtime_state()
+    except Exception:
+        _rollback()
+        raise
+    if manager.get_task_info(task_id) is not task_info:
+        return False
+    try:
+        manager._sync_plan_from_task(task_id, create=False)
+    except Exception:
+        logger.warning(
+            "Task was re-queued with note, but plan sync failed. event=requeue_with_note_plan_sync_failed task_id=%s",
+            task_id,
             exc_info=True,
         )
     return True
@@ -401,5 +520,6 @@ __all__ = [
     "build_task_history_entry",
     "clear_answered_blocker_with_resume_note",
     "record_blocker_with_history",
+    "requeue_task_with_note",
     "resume_wait_from_note",
 ]

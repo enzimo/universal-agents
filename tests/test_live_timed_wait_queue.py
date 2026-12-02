@@ -11,9 +11,9 @@ Covers two scenarios:
    answered while A waits; the clock passes A's resume time, the real scheduler
    pass resumes A through the real drain, A reports the waited time, and task C
    starts afterwards.
-2. Task B is still executing when A's wait comes due: A's answer is held
-   (``answer_held`` on its blocker record) until B finishes, then the real
-   drain resumes A right after B, and task C runs afterwards.
+2. Task B is still executing when A's wait comes due: A is queued at the front
+   of ``task_queue`` with its durable resume note until B finishes, then the
+   real drain resumes A right after B, and task C runs afterwards.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -37,7 +38,7 @@ from custom_agents.structured_llm_messages import (
     ModelTaskResponseAction,
     ModelTaskResponsePayload,
 )
-from custom_agents.task_human_interaction_blockers import answer_held, get_human_interaction_blocker
+from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -59,24 +60,14 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.live, py
 BASE_TIME = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
 
 
-def _extract_wait_result(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
-    for msg in reversed(messages or ()):
-        if msg.get("role") != "user":
-            continue
-        for block in msg.get("content") or ():
-            result = block.get("toolResult")
-            if not isinstance(result, dict):
-                continue
-            for part in result.get("content") or ():
-                text = part.get("text")
-                if not isinstance(text, str):
-                    continue
-                try:
-                    parsed = json.loads(text)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(parsed, dict) and parsed.get("status") == "waited":
-                    return parsed
+def _extract_wait_resume_note(text: str) -> tuple[str, str] | None:
+    """Extract ``(waited_minutes, resumed_iso)`` from a durable timed-wait resume directive."""
+    if "5-minute wait (Portainer redeploy) ended" not in text:
+        return None
+    waited_match = re.search(r"after ([0-9.]+) minutes", text)
+    iso_match = re.search(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00)", text)
+    if waited_match and iso_match:
+        return waited_match.group(1), iso_match.group(1)
     return None
 
 
@@ -123,13 +114,12 @@ class _ScriptedLiveWaitModel(Model):
         yield {"output": decision}
 
     def _decision_for(self, messages: Any) -> ModelAgentTurnDecision:
-        wait_res = _extract_wait_result(messages if isinstance(messages, list) else [])
-        if wait_res is not None:
-            self.seen_events.append("answer_A_after_wait")
-            return _model_response(
-                f"Done waiting {wait_res['waited_minutes']}m at {wait_res['now_utc']}."
-            )
         text = _prompt_text(messages if isinstance(messages, list) else [])
+        resumed = _extract_wait_resume_note(text)
+        if resumed is not None:
+            waited_minutes, resumed_iso = resumed
+            self.seen_events.append("answer_A_after_wait")
+            return _model_response(f"Done waiting {waited_minutes}m at {resumed_iso}.")
         if "TASK_C_WORK" in text:
             self.seen_events.append("answer_C")
             return _model_response("C answered.")
@@ -139,9 +129,9 @@ class _ScriptedLiveWaitModel(Model):
         return _model_response("Answered.")
 
     async def stream(self, messages, tool_specs=None, system_prompt=None, *, structured_output_model=None, **kwargs):
-        wait_res = _extract_wait_result(messages)
         text = _prompt_text(messages)
-        if wait_res is None and "TASK_A_WAIT" in text and not self._a_called_wait:
+        resumed = _extract_wait_resume_note(text)
+        if resumed is None and "TASK_A_WAIT" in text and not self._a_called_wait:
             self._a_called_wait = True
             self.seen_events.append("call_wait_A")
             yield {"messageStart": {"role": "assistant"}}
@@ -333,15 +323,17 @@ async def test_live_timed_wait_due_while_b_is_running_holds_answer_then_resumes_
                 await channel.publish(manager_id, _chat(task_b, "TASK_B_WORK: slow task", replies.name, manager_id))
                 await asyncio.wait_for(b_started.wait(), timeout=15.0)
 
-                # 3. While B is still running, A's wait comes due: scheduler marks answer_held and queues it.
+                # 3. While B is still running, A's wait comes due: scheduler resumes A to ACCEPTED at front of queue.
                 now_box[0] = BASE_TIME + timedelta(minutes=5, seconds=12)
                 if manager._scheduler_wake is not None:
                     manager._scheduler_wake.set()
                 await _wait_for(
-                    lambda: answer_held(get_human_interaction_blocker(tasks, task_a), manager_id),
+                    lambda: get_human_interaction_blocker(tasks, task_a) is None
+                    and task_a in tasks.task_state.task_queue,
                     timeout=15.0,
                 )
-                assert task_a in manager._pending_interrupt_responses
+                assert manager._interrupted_turn_sessions == {}
+                assert manager._pending_interrupt_responses == {}
 
                 # 4. Release B: B answers, then the drain resumes A right after B.
                 release_b.set()
