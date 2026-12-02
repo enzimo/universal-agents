@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 
-from time_presentation import format_user_timestamp
+from time_presentation import format_user_date, format_user_timestamp
 
 
 def test_format_user_timestamp_logs_invalid_input_without_exposing_raw_value(
@@ -24,3 +24,12 @@ def test_format_user_timestamp_logs_invalid_timezone_and_uses_utc(caplog) -> Non
 
     assert result == "Aug 3, 2026 at 9:21:01 PM UTC"
     assert "event=user_timezone_invalid" in caplog.text
+
+
+def test_format_user_date_renders_local_date_and_handles_missing_or_invalid(caplog) -> None:
+    assert format_user_date("2026-11-04T02:00:00Z", timezone_name="America/New_York") == "Nov 3, 2026"
+    assert format_user_date("2026-11-04T02:00:00Z", timezone_name=None) == "Nov 4, 2026"
+    assert format_user_date(None, timezone_name="UTC") == "-"
+    assert format_user_date("   ", timezone_name="UTC", empty="N/A") == "N/A"
+    assert format_user_date("not-a-date", timezone_name="UTC") == "Unavailable"
+    assert "event=user_timestamp_parse_failed" in caplog.text

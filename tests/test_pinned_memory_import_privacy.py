@@ -148,8 +148,9 @@ def test_transferred_fact_keeps_agent_progress_without_import_provenance(
     )
     hydration = plugin.hydrate(context)
     assert "Guide progress saved." in hydration[0].text
-    assert "step_3" in hydration[0].text
-    assert "onboarding_guide" in hydration[0].text
+    # Compact hydration intentionally omits tags and metadata; list and audit still carry them.
+    assert "step_3" not in hydration[0].text
+    assert "onboarding_guide" not in hydration[0].text
     for output in (json.dumps(result), json.dumps(job.payload), hydration[0].text):
         assert "imported_from" not in output
         assert CREATOR["id"] not in output

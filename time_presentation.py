@@ -41,6 +41,26 @@ def format_user_timestamp(
     )
 
 
+def format_user_date(
+    value: datetime | str | None,
+    *,
+    timezone_name: str | None = None,
+    empty: str = "-",
+) -> str:
+    """Render a stored timestamp as a short requester-local date (e.g. ``Nov 3, 2026``)."""
+
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return empty
+
+    parsed = _parse_timestamp(value)
+    if parsed is None:
+        return "Unavailable"
+
+    display_timezone = _resolve_timezone(timezone_name)
+    local_value = parsed.astimezone(display_timezone)
+    return f"{local_value.strftime('%b')} {local_value.day}, {local_value.year}"
+
+
 def _parse_timestamp(value: datetime | str) -> datetime | None:
     if isinstance(value, datetime):
         parsed = value
