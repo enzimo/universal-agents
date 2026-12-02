@@ -12,11 +12,11 @@ may hand on, when their call needs it ("access follows the work",
 ``AccessService.hand_on_for_task``). Denials from the access decision point
 name the exact ``request_access`` call to make.
 
-``request_access`` pauses the task with a Strands interrupt when a person must
-decide. The interrupt waits in this process (``ACCESS_REQUEST_INTERRUPT_KIND``)
-and is answered when the gateway reports the decision; the answer is only a
-wake-up signal, and the tool reads the decision from the access store. A
-resumed call finds its request by the tool call's id, so it never asks twice.
+``request_access`` pauses the task durably (``durable_wait_runtime``) when a
+person must decide, returning ``status: "waiting"`` and ending the turn cleanly
+without an in-process Strands interrupt. When the gateway reports the decision,
+trusted code reads the decision from the access store and resumes the task onto
+a fresh turn with a continuation note carrying the outcome.
 
 With authorization off these tools are not given to agents (decision D8), and
 a call that still arrives says so.
@@ -57,8 +57,6 @@ from custom_tools.runtime_context import (
 
 logger = logging.getLogger(__name__)
 
-# Read-only lookup tools are safe to expose without extra gating; mutations go
-# through request_access, restrict_access, and revoke_access.
 LEVELS_HIGH_FIRST = (AccessLevel.FULL, AccessLevel.WRITE, AccessLevel.READ)
 STATUS_REFUSED = "refused"
 
@@ -258,7 +256,7 @@ def request_access(
     team/, agents/ or data/<name>/, for example folder='data/reports/2026'; a
     folder covers everything inside it. When TeamLead may hand the access on,
     you get it at once for this task; otherwise your task pauses until a
-    person decides, then this call returns the decision. lifetime is
+    person decides and then continues on a fresh turn with the decision. lifetime is
     until_revoked (default), task (this task only), one_time (one use in this
     task) or until (with hours). Workers keep nothing between tasks: what a
     person keeps goes to TeamLead, which hands it on to later tasks, or to the
@@ -280,6 +278,7 @@ def request_access(
             else None
         )
         with durable_wait_reservation():
+            created_request = False
             if request is None:
                 _meta_task, meta = _active_meta(agent)
                 outcome = requests.submit(
@@ -298,19 +297,28 @@ def request_access(
                 if outcome.request is None:
                     return _json({"status": "already_held", "message": outcome.message})
                 request = outcome.request
+                created_request = True
             if request.status is AccessRequestStatus.WAITING:
-                request_durable_wait(
-                    kind=ACCESS_REQUEST_INTERRUPT_KIND,
-                    wait_id=request.request_id,
-                    reason={
-                        "kind": ACCESS_REQUEST_INTERRUPT_KIND,
-                        "access_request_id": request.request_id,
-                        "summary": f"Waiting for {LEVEL_WORDS[request.level]} access to "
-                        f"{requests.target_name(request.target)}.",
-                    },
-                    tool_name="request_access",
-                    tool_use_id=tool_use_id or "",
-                )
+                try:
+                    request_durable_wait(
+                        kind=ACCESS_REQUEST_INTERRUPT_KIND,
+                        wait_id=request.request_id,
+                        reason={
+                            "kind": ACCESS_REQUEST_INTERRUPT_KIND,
+                            "access_request_id": request.request_id,
+                            "summary": f"Waiting for {LEVEL_WORDS[request.level]} access to "
+                            f"{requests.target_name(request.target)}.",
+                        },
+                        tool_name="request_access",
+                        tool_use_id=tool_use_id or "",
+                    )
+                except DurableWaitRefused:
+                    if created_request:
+                        try:
+                            requests.withdraw(request.request_id, why="Turn cannot pause to wait for a person.")
+                        except HandDownRefused:
+                            pass
+                    raise
         return _request_result(request, requests)
 
     return _guarded(run)

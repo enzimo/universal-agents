@@ -152,26 +152,32 @@ def pending_durable_wait() -> DurableWaitRequest | None:
     return work.pending_wait if work is not None else None
 
 
+DEFAULT_CANNOT_PAUSE_REASON = (
+    "This turn answers a question and cannot wait for a person. "
+    "Continue without this access, or say what is missing in your answer."
+)
+
+
 @contextmanager
 def durable_wait_reservation() -> Iterator[TaskWork]:
     """Reserve the turn's single durable-wait slot before creating any external wait record.
 
     Prevents a second waiting call (for example, an unmarked concurrent call)
     from creating an orphaned Inbox request or setup run when another wait is
-    already in progress, and refuses turns that cannot pause (such as
-    ``TaskQuery`` response turns). Releases the reservation automatically if
-    the tool finishes without requesting a wait (for example, already held or
-    refused).
+    already in progress. Does not refuse turns that cannot pause upfront: a
+    tool that succeeds without waiting (such as already-held access, an
+    automatic hand-down, or held-access ``apply_change``) completes normally in
+    a question turn; only calling ``request_durable_wait`` refuses when
+    ``can_pause`` is False. Releases the reservation automatically if the tool
+    finishes without requesting a wait.
     """
 
     work = _task_work.get()
     if work is None or not work.task_id:
-        raise DurableWaitRefused("This operation can only pause an active task turn.")
+        raise DurableWaitRefused("This operation can only run inside an active task turn.")
     with work._wait_lock:
-        if not work.can_pause:
-            raise DurableWaitRefused("This turn cannot pause for a durable wait.")
         if work.pending_wait is not None or work._wait_reserved:
-            raise DurableWaitRefused("Another durable wait is already pending in this turn.")
+            raise DurableWaitRefused("Another wait is already pending in this turn.")
         work._wait_reserved = True
     try:
         yield work
@@ -187,6 +193,7 @@ def request_durable_wait(
     reason: dict[str, Any],
     tool_name: str = "",
     tool_use_id: str = "",
+    cannot_pause_reason: str | None = None,
 ) -> DurableWaitRequest:
     """Record a durable wait on the active turn's ``TaskWork`` (first wait wins)."""
 
@@ -202,9 +209,9 @@ def request_durable_wait(
     )
     with work._wait_lock:
         if not work.can_pause:
-            raise DurableWaitRefused("This turn cannot pause for a durable wait.")
+            raise DurableWaitRefused(cannot_pause_reason or DEFAULT_CANNOT_PAUSE_REASON)
         if work.pending_wait is not None:
-            raise DurableWaitRefused("Another durable wait is already pending in this turn.")
+            raise DurableWaitRefused("Another wait is already pending in this turn.")
         work.pending_wait = wait
     return wait
 

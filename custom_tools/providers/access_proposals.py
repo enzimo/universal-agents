@@ -867,24 +867,36 @@ def submit_and_wait(agent: Any, build: Callable[[], AccessProposalV1], tool_cont
     """
 
     from custom_agents.access_runtime import runtime_requests
+    from custom_tools.runtime_context import DurableWaitRefused
 
     tool_use_id = str(tool_context.tool_use.get("toolUseId") or "")
     tool_name = str(tool_context.tool_use.get("name") or "propose_access_change")
     with durable_wait_reservation():
-        request = _existing_request(agent, tool_context) or _submit(agent, build(), tool_context)
+        existing = _existing_request(agent, tool_context)
+        request = existing or _submit(agent, build(), tool_context)
         if request.status is AccessRequestStatus.WAITING:
-            request_durable_wait(
-                kind=ACCESS_REQUEST_INTERRUPT_KIND,
-                wait_id=request.request_id,
-                reason={
-                    "kind": ACCESS_REQUEST_INTERRUPT_KIND,
-                    "access_request_id": request.request_id,
-                    "summary": f"Waiting for an administrator to review the proposal: "
-                    f"{request.change.title if request.change else ''}.",
-                },
-                tool_name=tool_name,
-                tool_use_id=tool_use_id,
-            )
+            try:
+                request_durable_wait(
+                    kind=ACCESS_REQUEST_INTERRUPT_KIND,
+                    wait_id=request.request_id,
+                    reason={
+                        "kind": ACCESS_REQUEST_INTERRUPT_KIND,
+                        "access_request_id": request.request_id,
+                        "summary": f"Waiting for an administrator to review the proposal: "
+                        f"{request.change.title if request.change else ''}.",
+                    },
+                    tool_name=tool_name,
+                    tool_use_id=tool_use_id,
+                )
+            except DurableWaitRefused:
+                if existing is None:
+                    try:
+                        runtime_requests(agent).withdraw(
+                            request.request_id, why="Turn cannot pause to wait for a person."
+                        )
+                    except HandDownRefused:
+                        pass
+                raise
     service = runtime_requests(agent).service
     return _result(request, service.store, service.catalog)
 

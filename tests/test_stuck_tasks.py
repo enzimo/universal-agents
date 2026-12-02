@@ -46,7 +46,6 @@ from custom_agents.task_steering_runtime import (
     INTERRUPT_WAITS_ON_REQUESTER_KEY,
 )
 from custom_agents import paused_wait_resume, tool_setup_run_runtime
-from custom_agents.task_wait_reasons import SavedWork, WaitReason, saved_wait_reason
 from custom_agents.timed_waits import WAIT_TOOL_NAME, timed_wait_record
 from custom_agents.tool_setup_runs import DONE, RUN_FINISHED, RUN_WAITING, TOOL_SETUP_RUN_KIND, RunPieceV1, ToolSetupRunV1
 from custom_messages.contracts.access_v2 import (
@@ -71,7 +70,6 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     TaskRuntimeLeaseRecord,
     TaskSnapshotRecord,
     TurnActionBatchRecord,
-    decode_runtime_snapshot,
 )
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskQuery
@@ -607,67 +605,51 @@ def finish_setup_with_a_live_turn(lead, monkeypatch):
     held = record("root", state=ProgressState.ACCEPTED, at=started)
     assert manager.add_task(held.task.model_copy(update={"task_state": []}), held.header, held.meta, owner_person_id="jordan")
     manager.update_main_task_state("root", ProgressState.IN_PROGRESS, iso(started))
-    # set_up_tools paused the turn: its record, then WAITING (task_steering_runtime).
-    record_human_interaction_blocker(manager, "root", {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-1", "interrupt_id": "i1"})
+    # set_up_tools paused the turn durably: its record, then WAITING (durable_wait_runtime).
+    record_human_interaction_blocker(manager, "root", {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-1"})
     manager.update_main_task_state("root", ProgressState.WAITING, iso(started + timedelta(minutes=1)))
     ToolSetupRunRepository(manager.storage_settings).create(
         ToolSetupRunV1(
             run_id="run-1", team_id="team", person_id="jordan", task_id="root", agent_id="lead",
-            agent_type="TeamArchitect", tool_ids=("http:registrar",), interrupt_id="i1",
+            agent_type="TeamArchitect", tool_ids=("http:registrar",),
             pieces=(RunPieceV1(piece_id="sign_in", tool_id="http:registrar", kind="sign_in", status=DONE),),
         )
     )
-    lead._interrupted_turn_sessions = {
-        "root": SimpleNamespace(interrupts=[SimpleNamespace(interrupt_id="i1")], strands=SimpleNamespace())
-    }
-    lead._pending_interrupt_responses = {}
     woken = []
-    # The lane is busy (or the agent paused): the drain does not run the resume yet.
     monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
+    monkeypatch.setattr(tool_setup_run_runtime, "outcome_for", lambda _agent, _run: {"status": "ready", "tools": []})
     return woken
 
 
 @pytest.mark.asyncio
-async def test_a_finished_setup_run_whose_answer_waits_for_a_busy_lane_is_never_reported(lead, monkeypatch):
-    """Review FAIL-2: the run ends while the paused turn is live, and its lane stays busy past the threshold.
-
-    The saved record of the wait must stay until the turn really resumes.
-    """
+async def test_a_finished_setup_run_resumes_the_task_and_is_never_reported_stuck(lead, monkeypatch):
+    """A finished setup run resumes onto a fresh turn immediately via resume_from_note."""
     woken = finish_setup_with_a_live_turn(lead, monkeypatch)
     manager = lead.task_manager
 
     await tool_setup_run_runtime.advance(lead, "run-1")  # the last page ended: the run finishes
 
-    assert "root" in lead._pending_interrupt_responses and woken, "the answer waits for its lane"
-    # Review C05: the owner's own held answer is what excuses the task.
-    (row,) = [row for row in manager.runtime_state_store.peek_task_runtime_by_team("team") if row.owner_agent_id == "lead"]
-    work = SavedWork.from_snapshot(decode_runtime_snapshot(row.runtime_state_json), owner_agent_id="lead")
-    assert saved_wait_reason(work, work.tasks["root"]) is WaitReason.ANSWER_HELD
+    assert woken, "the drain is woken for the fresh turn"
+    assert manager.get_task_info("root").state == ProgressState.ACCEPTED
+    assert "root" in manager.task_state.task_queue
     first = datetime.now(timezone.utc)
     await report_stuck_tasks(lead, now=first)
     await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
     assert TASK_WAITING_ON_NOTHING not in waiting_reasons(lead)
     assert not notices(lead) and not chats(lead)
-    assert "root" not in manager.task_state.task_queue, "the held answer resumes it, not the queue"
 
 
 @pytest.mark.asyncio
-async def test_a_dropped_turn_whose_resume_keeps_failing_is_reported(lead, monkeypatch):
-    """Review F1/F3 (CRIT-1): the held answer's turn is gone and resuming from a note fails every time.
-
-    Nothing waits for an answer any more, so the record loses its mark and
-    the stuck check reports the task (recovery logs each failed attempt).
-    """
+async def test_a_finished_setup_run_whose_resume_keeps_failing_is_reported(lead, monkeypatch):
+    """If resuming from a note keeps failing after the run ended, the stuck check reports the task."""
     finish_setup_with_a_live_turn(lead, monkeypatch)
-    await tool_setup_run_runtime.advance(lead, "run-1")
-    steering = lead._pending_interrupt_responses.pop("root")
-    lead._interrupted_turn_sessions.clear()  # the paused turn ended after its answer was held
 
     def unreadable(agent, run):
         raise RuntimeError("the catalog could not be read")
 
     monkeypatch.setattr(tool_setup_run_runtime, "outcome_for", unreadable)
-    assert await tool_setup_run_runtime.resume_without_paused_turn(lead, "root", steering, why="paused_turn_gone") is False
+    with pytest.raises(RuntimeError, match="catalog could not be read"):
+        await tool_setup_run_runtime.advance(lead, "run-1")
 
     first = datetime.now(timezone.utc)
     await report_stuck_tasks(lead, now=first)
@@ -870,7 +852,7 @@ def setup_run(lead, status=RUN_WAITING, page="waiting"):
     ToolSetupRunRepository(lead.task_manager.storage_settings).create(
         ToolSetupRunV1(
             run_id="run-1", team_id="team", person_id="jordan", task_id="root", agent_id="lead",
-            agent_type="TeamArchitect", tool_ids=("http:registrar",), status=status, interrupt_id="i1",
+            agent_type="TeamArchitect", tool_ids=("http:registrar",), status=status,
             pieces=(RunPieceV1(piece_id="sign_in", tool_id="http:registrar", kind="sign_in", status=page),),
         )
     )
@@ -879,7 +861,7 @@ def setup_run(lead, status=RUN_WAITING, page="waiting"):
 def setup_wait(held_by=None):
     """The task's set_up_tools record; ``held_by`` marks its answer as held for the lane by that process."""
     held = {ANSWER_HELD_AT_KEY: iso(datetime.now(timezone.utc)), ANSWER_HELD_BY_KEY: held_by} if held_by else {}
-    return blocker(TOOL_SETUP_RUN_KIND, run_id="run-1", interrupt_id="i1", **held)
+    return blocker(TOOL_SETUP_RUN_KIND, run_id="run-1", **held)
 
 
 def waiting_setup_run(lead):

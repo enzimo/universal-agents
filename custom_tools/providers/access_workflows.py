@@ -321,28 +321,22 @@ class _Batch:
     tool_use_id: str
 
     def call_id(self, change_id: str) -> str:
-        """One tool-use key per change, so a resumed call finds each of its requests."""
+        """One tool-use key per change inside this batch call."""
 
         return f"{self.tool_use_id}:{change_id}"
 
     def made(self, proposal: ChangeProposalV1) -> Any:
-        """Return an existing non-withdrawn request in this task for this change and plan digest."""
+        """Find the standing request for this exact plan via ``change_approvals.latest_change_request_for_task``."""
 
-        existing = self.requests.service.store.change_requests_for_task(
-            team_id=self.requests.service.team_id,
+        from custom_agents.change_approvals import latest_change_request_for_task
+
+        return latest_change_request_for_task(
+            self.requests,
             agent_id=self.acting.agent.agent_id,
             agent_type=self.acting.agent.agent_type,
             task_id=self.acting.task_id,
-            change_id=proposal.change_id,
+            proposal=proposal,
         )
-        matching = [
-            request
-            for request in existing
-            if request.change is not None
-            and request.change.plan_digest == proposal.plan_digest
-            and request.status is not AccessRequestStatus.WITHDRAWN
-        ]
-        return matching[-1] if matching else None
 
 
 def _open_batch(workflow_id: str, change_ids: list[str], reason: str, tool_context: ToolContext) -> _Batch:
@@ -367,8 +361,8 @@ def _open_batch(workflow_id: str, change_ids: list[str], reason: str, tool_conte
     return _Batch(agent, requests, acting_agent(agent), service, record, proposals, tool_use_id)
 
 
-def _submit_changes(batch: _Batch, reason: str) -> list[dict[str, Any]]:
-    """One change request per change (reused when this call already made it)."""
+def _submit_changes(batch: _Batch, reason: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """One change request per change (reused when one already stands for it); also returns newly-created waiting ids."""
 
     made = {proposal.change_id: batch.made(proposal) for proposal in batch.proposals}
     for proposal in batch.proposals:
@@ -376,8 +370,10 @@ def _submit_changes(batch: _Batch, reason: str) -> list[dict[str, Any]]:
             _check_batch_steps(batch.service, batch.record, proposal)
     _task, meta = active_task_context(batch.agent)
     entries = []
+    created_waiting: list[str] = []
     for proposal in batch.proposals:
-        request = made[proposal.change_id] or batch.requests.submit_change(
+        existing = made[proposal.change_id]
+        request = existing or batch.requests.submit_change(
             requester=batch.acting.agent,
             person=batch.acting.person,
             proposal=proposal,
@@ -386,6 +382,8 @@ def _submit_changes(batch: _Batch, reason: str) -> list[dict[str, Any]]:
             conversation_id=getattr(meta, "conversation_id", None),
             tool_use_id=batch.call_id(proposal.change_id),
         ).request
+        if existing is None and request is not None and request.status is AccessRequestStatus.WAITING:
+            created_waiting.append(request.request_id)
         entries.append(
             {
                 "change_id": proposal.change_id,
@@ -394,7 +392,7 @@ def _submit_changes(batch: _Batch, reason: str) -> list[dict[str, Any]]:
                 "request_id": request.request_id if request is not None else None,
             }
         )
-    return entries
+    return entries, created_waiting
 
 
 def _pause_until_decided(batch: _Batch, entries: list[dict[str, Any]], tool_context: ToolContext) -> list[str]:
@@ -434,10 +432,20 @@ def _pause_until_decided(batch: _Batch, entries: list[dict[str, Any]], tool_cont
 def _submit_batch(workflow_id: str, change_ids: list[str], reason: str, tool_context: ToolContext) -> dict[str, Any]:
     """The blocking part (plan checks, store, Cedar), run in a worker thread."""
 
+    from custom_tools.runtime_context import DurableWaitRefused
+
     batch = _open_batch(workflow_id, change_ids, reason, tool_context)
     with durable_wait_reservation():
-        entries = _submit_changes(batch, reason)
-        waiting = _pause_until_decided(batch, entries, tool_context)
+        entries, created_waiting = _submit_changes(batch, reason)
+        try:
+            waiting = _pause_until_decided(batch, entries, tool_context)
+        except DurableWaitRefused:
+            for req_id in created_waiting:
+                try:
+                    batch.requests.withdraw(req_id, why="Turn cannot pause to wait for a person.")
+                except HandDownRefused:
+                    pass
+            raise
     record = batch.service.repository.get(workflow_id) or batch.record
     store = batch.requests.service.store
     results = [_batch_result(batch.service, record, store, entry) for entry in entries]

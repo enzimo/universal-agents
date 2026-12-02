@@ -5,19 +5,21 @@ Plan tools stage exact changes and return a ``change_id``. This tool:
 - with authorization on, applies at once when the agent and its person
   already hold the change's level (team-owned or administrator-only changes,
   such as team skills and model choice); otherwise it
-  stores a change request, pauses the task with the same local interrupt as
-  ``request_access``, and, after a person approves the exact plan, claims the
-  approval once and applies the plan in this process;
+  stores a change request, pauses the task durably (``durable_wait_runtime``)
+  without an in-process Strands interrupt, and, after a person approves the
+  exact plan and the task resumes on a fresh turn, claims the approval once
+  and applies the plan in this process;
 - with authorization off, applies when the person agreed in conversation
   (``confirmed=true``).
 
-Resumed calls find their request by the tool call's id, as ``request_access``
-does; a request made by another call for the same exact plan (a workflow's
-batch of approvals, ``request_access_workflow_approvals``) is found by its
-change id, so the batch's approval is applied and never asked for twice. Each
-service checks that its plan can still apply (not applied yet,
-sources unchanged) before a person is asked and again when applying; a plan
-that changed or went stale is refused, and the agent stages it again.
+A fresh turn after approval (or after a workflow's batch of approvals,
+``request_access_workflow_approvals``) finds the standing request for the exact
+``(change_id, plan_digest)`` through the shared
+``change_approvals.latest_change_request_for_task`` lookup, so an approved
+change is applied once and never asked for twice. Each service checks that its
+plan can still apply (not applied yet, sources unchanged) before a person is
+asked and again when applying; a plan that changed or went stale is refused,
+and the agent stages it again.
 
 The person's note from the Inbox (``decision_note``) is returned with every
 decided outcome: applied, denied, or refused because the approved plan could
@@ -52,6 +54,7 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.runtime_context import (
+    DurableWaitRefused,
     active_task_context,
     durable_wait_reservation,
     get_agent_ref,
@@ -125,42 +128,25 @@ def _request_for_change(
     *,
     agent_type: str | None = None,
 ) -> AccessRequestV1 | None:
-    """A request another call of this agent (or same agent type after restart) made for this exact plan.
+    """Find the standing request for this exact plan via ``change_approvals.latest_change_request_for_task``."""
 
-    A workflow's batch of approvals (``request_access_workflow_approvals``)
-    submits one change request per change; the agent then applies each with
-    ``apply_change``. A resumed turn after a durable approval pause also finds
-    its approved request here. The latest request for the same change id and plan
-    digest counts when it still waits, is approved and not yet applied, or
-    was denied (reported, never asked again). A withdrawn or already used one
-    does not, and a new request is made.
-    """
+    from custom_agents.change_approvals import latest_change_request_for_task
 
-    if not task_id:
-        return None
-    candidates = [
-        request
-        for request in requests.service.store.change_requests_for_task(
-            team_id=requests.service.team_id,
-            agent_id=agent_id,
-            task_id=task_id,
-            change_id=proposal.change_id,
-            agent_type=agent_type,
-        )
-        if request.change is not None and request.change.plan_digest == proposal.plan_digest
-    ]
-    latest = candidates[-1] if candidates else None
-    if latest is None or latest.status is AccessRequestStatus.WITHDRAWN:
-        return None
-    if latest.status is AccessRequestStatus.GRANTED and latest.applied_at_utc is not None:
-        return None
-    logger.info(
-        "Found the request for this change made by another call. event=change_request_found_by_change_id "
-        "request_id=%s change_id=%s status=%s",
-        latest.request_id,
-        proposal.change_id,
-        latest.status.value,
+    latest = latest_change_request_for_task(
+        requests,
+        agent_id=agent_id,
+        agent_type=agent_type,
+        task_id=task_id,
+        proposal=proposal,
     )
+    if latest is not None:
+        logger.info(
+            "Found the request for this change made by another call. event=change_request_found_by_change_id "
+            "request_id=%s change_id=%s status=%s",
+            latest.request_id,
+            proposal.change_id,
+            latest.status.value,
+        )
     return latest
 
 
@@ -318,6 +304,7 @@ def _decide_and_apply(
     if request is not None and request.status is not AccessRequestStatus.WAITING:
         return _decided(request)
     with durable_wait_reservation():
+        created_request = False
         if request is None:
             _task, meta = active_task_context(agent)
             outcome = requests.submit_change(
@@ -335,18 +322,27 @@ def _decide_and_apply(
                 )
                 return _Applied(agent, adapter, approval, adapter.apply(agent, change_id, approval))
             request = outcome.request
+            created_request = True
         if request.status is AccessRequestStatus.WAITING:
-            request_durable_wait(
-                kind=ACCESS_REQUEST_INTERRUPT_KIND,
-                wait_id=request.request_id,
-                reason={
-                    "kind": ACCESS_REQUEST_INTERRUPT_KIND,
-                    "access_request_id": request.request_id,
-                    "summary": f"Waiting for a person to approve: {proposal.title}.",
-                },
-                tool_name="apply_change",
-                tool_use_id=tool_use_id or "",
-            )
+            try:
+                request_durable_wait(
+                    kind=ACCESS_REQUEST_INTERRUPT_KIND,
+                    wait_id=request.request_id,
+                    reason={
+                        "kind": ACCESS_REQUEST_INTERRUPT_KIND,
+                        "access_request_id": request.request_id,
+                        "summary": f"Waiting for a person to approve: {proposal.title}.",
+                    },
+                    tool_name="apply_change",
+                    tool_use_id=tool_use_id or "",
+                )
+            except DurableWaitRefused:
+                if created_request:
+                    try:
+                        requests.withdraw(request.request_id, why="Turn cannot pause to wait for a person.")
+                    except HandDownRefused:
+                        pass
+                raise
             return _Waiting(_decided(request))
     if request.status is AccessRequestStatus.GRANTED:
         return _apply_approved(agent, adapter, requests, request, proposal)

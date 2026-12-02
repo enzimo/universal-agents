@@ -15,11 +15,15 @@ are where the person agrees. Trusted code does the whole routine:
    a final work step;
 4. asks for TeamLead's missing access (``AccessRequests.submit``, one request
    per tool, found again by the tool call's id), stores the run, and pauses
-   the task with a local Strands interrupt. ``custom_agents.tool_setup_run_runtime``
-   then opens the setup pages, hands the worker its access, offers expired
-   pages again, and resumes the task when everything is done or the person
-   closed a page or denied a request;
-5. returns a compact per-tool result: ready or not, and what happened.
+   the task durably (``durable_wait_runtime``) without an in-process Strands
+   interrupt. ``custom_agents.tool_setup_run_runtime`` then opens the setup
+   pages, hands the worker its access, offers expired pages again, and resumes
+   the task onto a fresh turn when everything is done or the person closed a
+   page or denied a request;
+5. when everything is already ready (or stopped before waiting), returns the
+   compact per-tool result immediately; when waiting, returns
+   ``status: "waiting"`` and the resumed turn receives the compact per-tool
+   result in its continuation note.
 
 The person is always the one in the task's signed context. Only the team
 lead holds the tool (``fn:tool_setup`` in ``team_lead_runtime``), because only
@@ -33,14 +37,19 @@ import logging
 from typing import Any
 
 from strands import tool
-from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
+from access_control.decisions import HandDownRefused
 from access_control.identity import IdentityRejected
 from access_control.people import is_administrator
 from custom_messages.contracts.access_v2 import AccessLevel, AccessRequestStatus, TargetKind, TargetRefV1
 from custom_tools.provider_contract import ToolProvider
-from custom_tools.runtime_context import get_agent_ref
+from custom_tools.runtime_context import (
+    DurableWaitRefused,
+    durable_wait_reservation,
+    get_agent_ref,
+    request_durable_wait,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -263,22 +272,55 @@ def _level(level: str) -> str:
         raise ValueError("level is read, write or full.") from exc
 
 
-def _wait(agent: Any, run: Any, tool_context: ToolContext) -> Any:
-    """Pause the turn until trusted code ends the run (the answer is a wake-up; the run is re-read)."""
+def _wait(run: Any, tool_context: ToolContext) -> dict[str, Any]:
+    """Request a durable pause until trusted code ends the run."""
 
-    from custom_agents.tool_setup_run_runtime import run_repository
     from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND
 
     waiting = sum(1 for piece in run.pieces if piece.status in {"pending", "waiting"})
-    tool_context.interrupt(
-        TOOL_SETUP_RUN_KIND,
+    summary = f"Waiting for {waiting} setup step(s) for {', '.join(run.tool_ids)}."
+    tool_use_id = str(tool_context.tool_use.get("toolUseId") or "")
+    request_durable_wait(
+        kind=TOOL_SETUP_RUN_KIND,
+        wait_id=run.run_id,
         reason={
             "kind": TOOL_SETUP_RUN_KIND,
             "run_id": run.run_id,
-            "summary": f"Waiting for {waiting} setup step(s) for {', '.join(run.tool_ids)}.",
+            "summary": summary,
         },
+        tool_name="set_up_tools",
+        tool_use_id=tool_use_id,
     )
-    return run_repository(agent).get(run.run_id) or run
+    return {
+        "status": "waiting",
+        "run_id": run.run_id,
+        **({"workflow_id": run.workflow_id} if run.workflow_id else {}),
+        "tool_ids": list(run.tool_ids),
+        "message": (
+            f"{summary} The task is pausing and will continue automatically on a fresh turn "
+            "with the setup result once every step finishes or stops."
+        ),
+    }
+
+
+def _cancel_unpausable_run(agent: Any, run: Any) -> None:
+    """Stop a newly-created waiting setup run and withdraw its waiting access requests when the turn cannot pause."""
+
+    from custom_agents.access_runtime import runtime_requests
+    from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_STOPPED, WAITING
+
+    requests = runtime_requests(agent)
+    for piece in run.pieces:
+        if piece.kind == PIECE_ACCESS and piece.status == WAITING and piece.request_id:
+            try:
+                requests.withdraw(piece.request_id, why="Turn cannot pause to wait for tool setup.")
+            except HandDownRefused:
+                pass
+    stopped = run.model_copy(
+        update={"status": RUN_STOPPED, "stop_reason": "Turn cannot pause to wait for tool setup."}
+    )
+    run_repository(agent).save(stopped)
 
 
 def _set_up(
@@ -295,15 +337,21 @@ def _set_up(
     person, task_id = task_person(agent, start.access)
     if person is None or not task_id:
         raise IdentityRejected("This task works for no person, so there is nobody to set tools up for.")
-    # A resumed call finds the run it started by the tool call's id.
-    run = run_repository(agent).get(run_id_for(person.team_id, task_id, start.tool_use_id))
-    if run is None:
-        started = start.run(start.catalog.setup_order(wanted), list(extra_steps or []))
-        if isinstance(started, dict):
-            return started
-        run = started
-    if run.status == RUN_WAITING:
-        run = _wait(agent, run, tool_context)
+    with durable_wait_reservation():
+        existing = run_repository(agent).get(run_id_for(person.team_id, task_id, start.tool_use_id))
+        run = existing
+        if run is None:
+            started = start.run(start.catalog.setup_order(wanted), list(extra_steps or []))
+            if isinstance(started, dict):
+                return started
+            run = started
+        if run.status == RUN_WAITING:
+            try:
+                return _wait(run, tool_context)
+            except DurableWaitRefused:
+                if existing is None:
+                    _cancel_unpausable_run(agent, run)
+                raise
     return outcome_for(agent, run)
 
 
@@ -336,10 +384,10 @@ def set_up_tools(
     another), shows one workflow page when there are two or more things to
     do, offers an expired page again up to three times, and pauses your task
     until everything is done or the person closes a page or denies a request.
-    It returns per tool whether it is ready and what happened. status
-    needs_administrator: tell the person the say lines and end the task.
-    not_ready: tell them plainly what is not set up; never ask again for
-    something they closed or denied.
+    When waiting, this call returns status "waiting" and the task resumes on
+    a fresh turn with the per-tool result. status needs_administrator: tell
+    the person the say lines and end the task. not_ready: tell them plainly
+    what is not set up; never ask again for something they closed or denied.
     """
 
     from custom_agents.access_runtime import AuthorizationOff
@@ -352,8 +400,6 @@ def set_up_tools(
                 extra_steps=list(extra_steps or []),
             )
         )
-    except InterruptException:
-        raise
     except (AuthorizationOff, IdentityRejected, PermissionError, RuntimeError, ValueError, WorkflowConflict) as exc:
         logger.warning("set_up_tools was refused. event=tool_setup_refused error=%s", exc)
         return _json({"status": STATUS_REFUSED, "reason": str(exc)})

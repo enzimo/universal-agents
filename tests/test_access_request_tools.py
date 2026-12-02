@@ -785,3 +785,423 @@ async def test_two_peoples_overlapping_turns_are_each_decided_for_their_own_pers
 
     assert owner_turn == [True, True, True]
     assert member_turn == [False, False, False]
+
+
+@pytest.mark.asyncio
+async def test_c16_requeued_accepted_task_holding_access_blocker_resumes_once_when_decided(
+    storage, tmp_path
+) -> None:
+    """C16: a task holding an access blocker in ACCEPTED (e.g. re-queued while waiting) resumes once when decided."""
+
+    worker, request_id, task_id = await _waiting_on_request(storage, tmp_path)
+    mgr = worker.task_manager
+    mgr.update_main_task_state(task_id, ProgressState.ACCEPTED, datetime.now(timezone.utc).isoformat())
+    assert list(mgr.task_state.task_queue) == []
+    assert get_human_interaction_blocker(mgr, task_id) is not None
+
+    access_runtime.runtime_requests(worker).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
+    await access_request_runtime.handle_access_request_resolved(
+        worker,
+        message=AccessRequestResolvedV1(message_id="m-c16-access", team_id=TEAM, request_id=request_id),
+        msg_header=MessageHeader(),
+        msg_meta=MessageMeta(),
+    )
+
+    assert get_human_interaction_blocker(mgr, task_id) is None
+    assert mgr.get_task_info(task_id).state == ProgressState.ACCEPTED
+    assert list(mgr.task_state.task_queue) == [task_id]
+    directive = mgr.read_runtime_resume_directive(task_id) or ""
+    assert request_id in directive
+    await asyncio.wait_for(worker._pending_work_task, 2)
+    worker._continue_pending_work.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_c17_wake_up_turn_requesting_second_access_merges_blocker_preserving_earlier_decision(
+    storage, tmp_path, caplog
+) -> None:
+    """C17: R1 decided while wake-up turn is IN_PROGRESS -> turn asks for R2 -> merged blocker [R1, R2]
+    reports BOTH R1 and R2 when R2 is decided."""
+
+    import logging
+
+    worker, r1, task_id = await _waiting_on_request(storage, tmp_path)
+    mgr = worker.task_manager
+    # Wake-up turn starts executing while the task still holds [R1].
+    mgr.update_main_task_state(task_id, ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat())
+
+    # Owner approves R1 while the wake-up turn is executing: notice is deferred while IN_PROGRESS.
+    access_runtime.runtime_requests(worker).decide(r1, OWNER, AccessReviewChoice.APPROVE)
+    await access_request_runtime.handle_access_request_resolved(
+        worker,
+        message=AccessRequestResolvedV1(message_id="m-c17-r1", team_id=TEAM, request_id=r1),
+        msg_header=MessageHeader(),
+        msg_meta=MessageMeta(),
+    )
+    assert mgr.get_task_info(task_id).state == ProgressState.IN_PROGRESS
+
+    # The wake-up turn asks for a second tool (R2) and pauses.
+    with acting_as(worker):
+        out2 = json.loads(
+            tools.request_access(
+                level="read",
+                reason="Need publishing too",
+                tool_context=Context("tu-r2"),
+                tool_id="fn:publishing",
+            )
+        )
+        wait_req2 = pending_durable_wait()
+    assert out2["status"] == "waiting"
+    r2 = out2["request_id"]
+    assert wait_req2 is not None
+
+    info = mgr.get_task_info(task_id)
+    with caplog.at_level(logging.INFO):
+        await durable_wait_runtime.pause_for_durable_wait(
+            worker, wait_request=wait_req2, task=info.task, msg_meta=info.meta
+        )
+
+    assert "event=durable_wait_access_blockers_merged" in caplog.text
+    blocker = get_human_interaction_blocker(mgr, task_id)
+    assert blocker is not None and blocker["access_request_ids"] == [r1, r2]
+    assert mgr.get_task_info(task_id).state == ProgressState.WAITING
+
+    # Now owner denies R2 -> both R1 and R2 are decided -> resume note reports BOTH!
+    access_runtime.runtime_requests(worker).decide(r2, OWNER, AccessReviewChoice.DENY)
+    await access_request_runtime.handle_access_request_resolved(
+        worker,
+        message=AccessRequestResolvedV1(message_id="m-c17-r2", team_id=TEAM, request_id=r2),
+        msg_header=MessageHeader(),
+        msg_meta=MessageMeta(),
+    )
+    assert get_human_interaction_blocker(mgr, task_id) is None
+    assert mgr.get_task_info(task_id).state == ProgressState.ACCEPTED
+    directive = mgr.read_runtime_resume_directive(task_id) or ""
+    assert r1 in directive and r2 in directive
+    assert "granted" in directive and "denied" in directive
+
+
+@pytest.mark.asyncio
+async def test_c17_wake_up_turn_request_access_does_not_replace_existing_setup_run_blocker(
+    storage, tmp_path, caplog
+) -> None:
+    """C17: an existing tool_setup_run blocker is never replaced by an access-request pause."""
+
+    import logging
+    from custom_agents.task_human_interaction_blockers import SETUP_RUN_BLOCKER, record_human_interaction_blocker
+    from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_agents.tool_setup_runs import RunPieceV1, ToolSetupRunV1
+
+    worker = make_agent(storage, tmp_path)
+    task_id = worker.test_task_id
+    mgr = worker.task_manager
+    mgr.get_next_task_to_process()
+    mgr.update_main_task_state(task_id, ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat())
+    record_human_interaction_blocker(mgr, task_id, {"kind": SETUP_RUN_BLOCKER, "run_id": "run-keep"})
+    run_repository(worker).create(
+        ToolSetupRunV1(
+            run_id="run-keep",
+            team_id=TEAM,
+            person_id=OWNER.person_id,
+            task_id=task_id,
+            agent_id=worker.id,
+            agent_type=worker.named_agent_type,
+            tool_ids=("cli:github",),
+            pieces=(RunPieceV1(piece_id="sign_in", tool_id="cli:github", kind="sign_in", status="waiting", attempt=1),),
+        )
+    )
+
+    set_agent_ref(worker)
+    with acting_as(worker):
+        out = json.loads(
+            tools.request_access(
+                level="read",
+                reason="Check schedules",
+                tool_context=Context("tu-acc"),
+                tool_id="fn:schedules",
+            )
+        )
+        wait_req = pending_durable_wait()
+    assert out["status"] == "waiting" and wait_req is not None
+
+    info = mgr.get_task_info(task_id)
+    with caplog.at_level(logging.INFO):
+        await durable_wait_runtime.pause_for_durable_wait(
+            worker, wait_request=wait_req, task=info.task, msg_meta=info.meta
+        )
+
+    assert "event=durable_wait_deferred_to_setup_run" in caplog.text
+    blocker = get_human_interaction_blocker(mgr, task_id)
+    assert blocker == {"kind": SETUP_RUN_BLOCKER, "run_id": "run-keep"}
+    assert mgr.get_task_info(task_id).state == ProgressState.WAITING
+
+
+def test_c18_question_turn_allows_non_waiting_request_access_and_withdraws_waiting_request(
+    storage, tmp_path
+) -> None:
+    """C18: in a non-pausable turn (TaskQuery), already-held and hand-down request_access succeed,
+    while a request that would pause withdraws its Inbox request and refuses in plain language."""
+
+    from custom_messages.contracts.access_v2 import GrantV1
+
+    worker = make_agent(storage, tmp_path)
+    store = access_runtime.runtime_requests(worker).service.store
+    # Give TeamLead a delegable grant on fn:publishing (for OWNER) so hand-down succeeds automatically.
+    store.create(
+        GrantV1(
+            grant_id="grant_lead_pub",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing"),
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=datetime.now(timezone.utc),
+            for_person_id=OWNER.person_id,
+            delegation_depth=1,
+        )
+    )
+    # Give worker already-held task-scoped access to fn:web_research.
+    store.create(
+        GrantV1(
+            grant_id="grant_worker_web",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:web_research"),
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=datetime.now(timezone.utc),
+            for_person_id=OWNER.person_id,
+            task_id=worker.test_task_id,
+        )
+    )
+
+    set_agent_ref(worker)
+    with task_work(worker.test_task_id, can_pause=False):
+        held = json.loads(
+            tools.request_access(
+                level="read",
+                reason="Search web",
+                tool_context=Context("tu-1"),
+                tool_id="fn:web_research",
+            )
+        )
+        assert held["status"] == "already_held"
+        assert pending_durable_wait() is None
+
+        handed = json.loads(
+            tools.request_access(
+                level="read",
+                reason="Draft page",
+                tool_context=Context("tu-2"),
+                tool_id="fn:publishing",
+            )
+        )
+        assert handed["status"] == "granted"
+        assert pending_durable_wait() is None
+
+        refused = json.loads(
+            tools.request_access(
+                level="read",
+                reason="Inspect schedules",
+                tool_context=Context("tu-3"),
+                tool_id="fn:schedules",
+            )
+        )
+        assert refused["status"] == "refused"
+        assert "durable wait" not in refused["reason"].lower()
+        assert "question" in refused["reason"].lower() or "cannot wait" in refused["reason"].lower()
+        assert pending_durable_wait() is None
+
+    # No waiting request left orphaned in the Inbox store!
+    requests = store.list_requests(TEAM)
+    schedule_reqs = [r for r in requests if r.target.id == "fn:schedules"]
+    assert len(schedule_reqs) == 1
+    assert schedule_reqs[0].status == AccessRequestStatus.WITHDRAWN
+
+
+@pytest.mark.asyncio
+async def test_c20_llm_turn_executor_pauses_on_request_access_and_resumes_with_decision_note(
+    storage, tmp_path
+) -> None:
+    """C20: end-to-end LLMTurnExecutor + real Strands Agent + ChangesFirstToolExecutor + DurableWaitStopHook
+    for request_access -> DurableWaitPaused -> decision notice -> Turn 2 prompt carries the decision note."""
+
+    from collections import deque
+    from strands import Agent
+    from strands.models import Model
+    from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor, DurableWaitStopHook
+    from custom_agents.structured_llm_messages import (
+        StructuredAgentTurnDecision,
+        StructuredTaskPayload,
+        TaskResponseAction,
+    )
+    from custom_tools.runtime_context import DurableWaitPaused
+    from tests.test_runtime_owner_boundaries import build_turn_owner
+
+    worker = make_agent(storage, tmp_path)
+    task_id = worker.test_task_id
+    mgr = worker.task_manager
+    mgr.get_next_task_to_process()
+    mgr.update_main_task_state(task_id, ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat())
+    info = mgr.get_task_info(task_id)
+
+    turn2_prompts: list[str] = []
+
+    class _ScriptedAccessModel(Model):
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+            self.calls = 0
+
+        def update_config(self, **config) -> None:
+            pass
+
+        def get_config(self) -> dict:
+            return {"model_id": "scripted-access-model"}
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            self.calls += 1
+            if self.mode == "turn1":
+                yield {"messageStart": {"role": "assistant"}}
+                yield {
+                    "contentBlockStart": {
+                        "start": {"toolUse": {"toolUseId": "tu-acc-1", "name": "request_access"}}
+                    }
+                }
+                yield {
+                    "contentBlockDelta": {
+                        "delta": {
+                            "toolUse": {
+                                "input": json.dumps(
+                                    {
+                                        "tool_id": "fn:schedules",
+                                        "level": "read",
+                                        "reason": "Need schedule access",
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+            else:
+                for msg in messages:
+                    if msg.get("role") == "user":
+                        for blk in msg.get("content", []):
+                            if isinstance(blk, dict) and "text" in blk:
+                                turn2_prompts.append(blk["text"])
+                yield {"messageStart": {"role": "assistant"}}
+                yield {
+                    "contentBlockDelta": {
+                        "delta": {
+                            "text": json.dumps(
+                                {
+                                    "actions": [
+                                        {
+                                            "action_type": "task_response",
+                                            "task": {"answer": "Schedule check complete."},
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                }
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+
+        async def structured_output(self, output_model, prompt, system_prompt=None, **kwargs):
+            for msg in prompt if isinstance(prompt, list) else []:
+                if isinstance(msg, dict) and msg.get("role") == "user":
+                    for blk in msg.get("content", []):
+                        if isinstance(blk, dict) and "text" in blk:
+                            turn2_prompts.append(blk["text"])
+            yield {
+                "output": StructuredAgentTurnDecision(
+                    actions=[
+                        TaskResponseAction(
+                            task=StructuredTaskPayload(
+                                task_type=MessageMetaType.RESPONSE,
+                                answer="Schedule check complete.",
+                            )
+                        )
+                    ]
+                )
+            }
+
+    from custom_agents.default_tools import builtin_tool_catalog
+
+    catalog = builtin_tool_catalog()
+
+    def _make_strands(mode: str) -> Agent:
+        return Agent(
+            model=_ScriptedAccessModel(mode),
+            tools=[tools.request_access],
+            tool_executor=ChangesFirstToolExecutor(catalog.record_kind, pauses_turn_of=catalog.pauses_turn),
+            hooks=[DurableWaitStopHook()],
+            callback_handler=None,
+        )
+
+    committed: list[dict] = []
+    cleared: list[bool] = []
+    current_strands = [_make_strands("turn1")]
+
+    async def _pause(wait_request, task, msg_meta):
+        return await durable_wait_runtime.pause_for_durable_wait(
+            worker, wait_request=wait_request, task=task, msg_meta=msg_meta
+        )
+
+    executor, _ = build_turn_owner(
+        invoke=lambda *a, **k: None,
+        guidance=deque(["", "", "", ""]),
+        committed=committed,
+        cleared=cleared,
+        model=current_strands[0],
+        task_operations={
+            "get_task_info": mgr.get_task_info,
+            "append_history_entry": mgr.append_history_entry,
+            "read_runtime_resume_directive": mgr.read_runtime_resume_directive,
+            "release_turn_start_notes": lambda notes: None,
+            "record_turn_work": lambda *a, **k: None,
+        },
+        effect_overrides={
+            "pause_for_durable_wait": _pause,
+        },
+    )
+    # Swap executor._model to always return current_strands[0]
+    executor.model = lambda: current_strands[0]
+
+    set_agent_ref(worker)
+    with task_work(task_id):
+        res1 = await executor.process_llm_interaction(info.task, info.header, info.meta)
+
+    assert isinstance(res1, DurableWaitPaused)
+    assert res1.kind == ACCESS_REQUEST_BLOCKER
+    assert committed == [], "pausing turn did not commit a final answer"
+    blocker = get_human_interaction_blocker(mgr, task_id)
+    assert blocker is not None and blocker["kind"] == ACCESS_REQUEST_BLOCKER
+    request_id = blocker["access_request_id"]
+    assert mgr.get_task_info(task_id).state == ProgressState.WAITING
+
+    # Approve and deliver resolution notice.
+    access_runtime.runtime_requests(worker).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
+    await access_request_runtime.handle_access_request_resolved(
+        worker,
+        message=AccessRequestResolvedV1(message_id="m-c20", team_id=TEAM, request_id=request_id),
+        msg_header=MessageHeader(),
+        msg_meta=MessageMeta(),
+    )
+    assert get_human_interaction_blocker(mgr, task_id) is None
+    assert mgr.get_task_info(task_id).state == ProgressState.ACCEPTED
+    assert mgr.get_next_task_to_process() == task_id
+    mgr.update_main_task_state(task_id, ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat())
+
+    # Turn 2 runs on a fresh Strands agent through LLMTurnExecutor and receives the decision note in its prompt.
+    current_strands[0] = _make_strands("turn2")
+    with task_work(task_id):
+        res2 = await executor.process_llm_interaction(info.task, info.header, info.meta)
+
+    assert isinstance(res2, Task) and res2.answer == "done"
+    assert len(committed) == 1
+    combined_prompt = "\n".join(turn2_prompts)
+    assert "Your access request was decided while this task was paused." in combined_prompt
+    assert request_id in combined_prompt
+    assert "granted" in combined_prompt

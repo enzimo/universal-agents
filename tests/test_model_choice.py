@@ -473,3 +473,36 @@ def test_the_responses_suggestion_names_only_the_missing_step(values: dict[str, 
     suggestion = responses_suggestion("WebResearchAgent", values)
 
     assert (suggestion is None) if expected is None else (expected in suggestion and "request API" not in suggestion)
+
+
+@needs_cedar
+def test_c18_held_access_model_change_succeeds_in_a_non_pausable_question_turn(tmp_path: Path) -> None:
+    """C18: apply_change with held_access (model_choice) succeeds when can_pause=False (TaskQuery turn)."""
+
+    import asyncio
+    import json
+    from custom_tools.providers.changes import apply_change
+    from custom_tools.runtime_context import pending_durable_wait, task_work
+    from tests.change_approval_support import TASK_ID
+    from tests.task_work_support import set_agent_ref
+
+    agent = _agent(tmp_path)
+    _trusted(agent, owner(agent))
+    plan = _model_switch(agent)
+
+    set_agent_ref(agent)
+    with task_work(TASK_ID, can_pause=False):
+        applied = json.loads(
+            asyncio.run(
+                apply_change(
+                    change_id=plan["change_id"],
+                    reason="Switch model during question turn",
+                    tool_context=_NoPause(),
+                )
+            )
+        )
+        assert pending_durable_wait() is None
+
+    assert applied["status"] == "applied", applied
+    assert applied["approval"]["mode"] == "held_access"
+    assert agent.live.activated == [NEW_MODEL]

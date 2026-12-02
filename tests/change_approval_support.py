@@ -157,7 +157,7 @@ def run_apply_change(
     """Call apply_change as the agent in a fresh pausable turn."""
 
     active_call = call or ToolCall()
-    active_task_id = bound_task_id() or getattr(getattr(agent, "task_manager", None), "current_task_id", None) or TASK_ID
+    active_task_id = getattr(agent, "test_task_id", None) or bound_task_id() or TASK_ID
 
     def call_tool() -> str | dict[str, Any]:
         set_agent_ref(agent)

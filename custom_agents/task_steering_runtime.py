@@ -101,7 +101,6 @@ from custom_tools.tool_stop import ToolStop
 from custom_agents.turn_action_refusal import TurnActionRefused
 from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError, settle_failed_turn
 from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
-from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
 from custom_agents.task_human_interaction_blockers import (
     clear_answered_blocker,
     clear_human_interaction_blocker,
@@ -1091,19 +1090,7 @@ def _note_replaced_setup_answer(agent: Any, task_id: str, steering: TaskSteering
     pending = agent._pending_interrupt_responses.get(task_id)
     if pending is None:
         return
-    responses = [
-        item["response"]
-        for item in (pending.interrupt_responses or [])
-        if isinstance(item.get("response"), dict)
-    ]
-    if any(resp.get("kind") == TOOL_SETUP_RUN_RESPONSE_KIND for resp in responses):
-        agent._logger.warning(
-            "An answer replaced a held setup answer before the paused turn took it. "
-            "event=tool_setup_answer_replaced task_id=%s steering_id=%s replaced_steering_id=%s",
-            task_id,
-            steering.steering_id,
-            pending.steering_id,
-        )
+    return None
 
 
 def _format_interrupt_responses(steering: TaskSteering) -> str:
@@ -1179,11 +1166,9 @@ def _structured_answers(
 
 
 async def _answer_not_taken(agent: Any, task_id: str, steering: TaskSteering, *, why: str) -> None:
-    """An answer no paused turn can take: a setup-run answer resumes its task from a note."""
+    """No-op once setup runs use durable waits (removed with legacy interrupt steering in CP4)."""
 
-    from custom_agents.tool_setup_run_runtime import resume_without_paused_turn
-
-    await resume_without_paused_turn(agent, task_id, steering, why=why)
+    return None
 
 
 async def resume_interrupted_task_turn(agent: Any, task_id: str) -> Optional[Any]:
@@ -1436,10 +1421,6 @@ async def _finish_resumed_turn(
     return content
 
 
-def _is_setup_run(record: TaskSteeringInterruptRecord) -> bool:
-    return isinstance(record.reason, dict) and record.reason.get("kind") == TOOL_SETUP_RUN_KIND
-
-
 async def send_interrupt_request_for_result(
     agent: Any,
     *,
@@ -1476,10 +1457,7 @@ async def send_interrupt_request_for_result(
         )
         for interrupt in list(getattr(result, "interrupts", None) or [])
     ]
-    # Setup runs wait here until the setup workflow settles; only other
-    # interrupts ask the requester (the parent agent or the chat).
-    setup_runs = [record for record in interrupt_records if _is_setup_run(record)]
-    upstream_interrupts = [record for record in interrupt_records if not _is_setup_run(record)]
+    upstream_interrupts = list(interrupt_records)
     routing_key = None
     if upstream_interrupts:
         routing_key = await resolve_requester_routing_key(
@@ -1527,24 +1505,6 @@ async def send_interrupt_request_for_result(
         steering_id=steering.steering_id,
         start_notes=start_notes,
     )
-    staged_setup_run_ids: list[str] = []
-    if setup_runs:
-        # Stage setup runs (blocker record and run.interrupt_id) BEFORE
-        # ProgressState.WAITING is persisted, matching access requests and
-        # timed waits so a crash around WAITING never leaves an unblocked task.
-        from custom_agents.tool_setup_run_runtime import stage_run
-
-        for setup_run in setup_runs:
-            assert isinstance(setup_run.reason, dict)
-            staged_setup_run_ids.append(
-                await stage_run(
-                    agent,
-                    task_id=task.task_id,
-                    interrupt_id=setup_run.interrupt_id,
-                    reason=setup_run.reason,
-                    msg_meta=msg_meta,
-                )
-            )
     # Already set when the call paused (strands_parts.mark_paused), and kept by
     # a resumed turn's parts since their first pause; the session holds them now.
     strands.replace_before_next_turn = True
@@ -1567,13 +1527,6 @@ async def send_interrupt_request_for_result(
         ProgressState.WAITING,
         datetime.now(timezone.utc).isoformat(),
     )
-    if staged_setup_run_ids:
-        await _make_pause_durable(agent, task.task_id)
-    for run_id in staged_setup_run_ids:
-        # set_up_tools paused the turn (now waiting); trusted code announces the workflow and opens its pages.
-        from custom_agents.tool_setup_run_runtime import start_run
-
-        await start_run(agent, task_id=task.task_id, run_id=run_id)
     if routing_key is None:
         return steering
 

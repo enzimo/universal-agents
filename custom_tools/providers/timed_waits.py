@@ -179,6 +179,7 @@ async def _timed_wait(
             reason=payload,
             tool_name=tool_id_name,
             tool_use_id=tool_use_id,
+            cannot_pause_reason="This turn answers a question and cannot pause to wait. Finish answering the question now.",
         )
         return _json(
             {

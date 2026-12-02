@@ -47,6 +47,7 @@ from strands.types.tools import ToolResult, ToolUse
 from typing_extensions import override
 
 from custom_messages.enums import ChangeRecordKind
+from custom_agents.tool_step_results import NOT_RUN_TEXT, NOT_RUN_WAIT_TEXT
 from custom_tools.runtime_context import pending_durable_wait
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -56,14 +57,6 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-NOT_RUN_TEXT = (
-    "Not run: an earlier change in this step did not go through, so this call was skipped. "
-    "Send it again if it still makes sense."
-)
-NOT_RUN_WAIT_TEXT = (
-    "Not run: the turn paused to wait on an earlier tool call in this step, so this call was skipped. "
-    "Send it again when the task resumes if it still makes sense."
-)
 DURABLE_WAIT_END_TURN_TEXT = "Paused for durable wait."
 
 RecordKindOf = Callable[[str, Mapping[str, Any]], ChangeRecordKind | None]

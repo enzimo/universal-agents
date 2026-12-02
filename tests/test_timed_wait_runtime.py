@@ -1550,3 +1550,44 @@ async def test_failed_pause_flush_is_logged_and_keeps_the_pause(
     assert agent.task_manager.get_task_info(TASK_ID).state == ProgressState.WAITING
     assert get_human_interaction_blocker(agent.task_manager, TASK_ID)["kind"] == TIMED_WAIT_KIND
     assert agent._scheduler_wake.count == 1
+
+
+@pytest.mark.asyncio
+async def test_c16_requeued_accepted_task_holding_timed_wait_blocker_resumes_once_when_due(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C16: a task holding a timed-wait blocker in ACCEPTED (e.g. re-queued while waiting) resumes once when due."""
+
+    now_box = [BASE_TIME]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+    woken: list[Any] = []
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
+
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    mgr = agent.task_manager
+    mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    rec = timed_wait_record(
+        wait_id="wait-c16",
+        tool=WAIT_TOOL_NAME,
+        tool_use_id="tu-c16",
+        minutes=5,
+        reason="service warmup",
+        requested_at=BASE_TIME.isoformat(),
+        resume_at=(BASE_TIME + timedelta(minutes=5)).isoformat(),
+    )
+    record_human_interaction_blocker(mgr, TASK_ID, rec)
+    # Task transitioned to ACCEPTED (e.g. late guidance / deferred completion) while blocker stays intact.
+    mgr.update_main_task_state(TASK_ID, ProgressState.ACCEPTED, BASE_TIME.isoformat())
+    assert list(mgr.task_state.task_queue) == []
+
+    now_box[0] = BASE_TIME + timedelta(minutes=5, seconds=1)
+    assert await resume_due_timed_waits(agent) == 1
+
+    assert get_human_interaction_blocker(mgr, TASK_ID) is None
+    assert mgr.get_task_info(TASK_ID).state == ProgressState.ACCEPTED
+    assert list(mgr.task_state.task_queue) == [TASK_ID]
+    note = mgr.read_runtime_resume_directive(TASK_ID) or ""
+    assert "5-minute wait (service warmup) ended" in note
+    assert woken == [agent]
+    # Second pass is a no-op once blocker is cleared.
+    assert await resume_due_timed_waits(agent) == 0

@@ -44,7 +44,7 @@ from typing import Any, Protocol
 
 from custom_agents.task_runtime_state import TaskRuntimeState
 from custom_agents.timed_waits import TIMED_WAIT_KIND
-from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
+from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND
 from custom_messages.contracts.task_v1 import (
     ACCESS_REQUEST_ID_KEY,
     ACCESS_REQUEST_INTERRUPT_KIND,
@@ -55,6 +55,7 @@ from custom_messages.contracts.task_v1 import (
 ACCESS_REQUEST_BLOCKER = ACCESS_REQUEST_INTERRUPT_KIND
 SETUP_RUN_BLOCKER = TOOL_SETUP_RUN_KIND
 TIMED_WAIT_BLOCKER = TIMED_WAIT_KIND
+DURABLE_WAIT_STARTED_EVENT = "durable_wait_started"
 # Waits mapped to the record field that identifies one wait of that kind.
 _WAIT_ID_KEYS: Mapping[str, str] = {
     SETUP_RUN_BLOCKER: "run_id",
@@ -229,8 +230,6 @@ def _answers(blocker: Mapping[str, Any], response: Mapping[str, Any]) -> bool:
     if kind == ACCESS_REQUEST_BLOCKER:
         request_id = response.get(ACCESS_REQUEST_ID_KEY)
         return bool(request_id) and str(request_id) in blocker_request_ids(dict(blocker))
-    if kind == SETUP_RUN_BLOCKER:
-        return response.get("kind") == TOOL_SETUP_RUN_RESPONSE_KIND and response.get("run_id") == blocker.get("run_id")
     return False
 
 

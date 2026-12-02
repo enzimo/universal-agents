@@ -57,8 +57,8 @@ def sent(agent) -> list:
 async def github_run(tmp_path: Path, monkeypatch):
     lead = lead_agent(tmp_path)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
-    _call, raised = start(lead, [GITHUB], purpose=PURPOSE)
-    await pause_turn(lead, raised.interrupt)
+    _call, wait_req = start(lead, [GITHUB], purpose=PURPOSE)
+    await pause_turn(lead, wait_req)
     return lead
 
 
@@ -111,8 +111,8 @@ async def test_the_notice_reads_the_same_in_web_chat_telegram_and_discord(tmp_pa
 async def test_one_piece_gets_no_workflow_notice(tmp_path: Path, monkeypatch) -> None:
     lead = lead_agent(tmp_path, enabled=False)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
-    _call, raised = start(lead, [GITHUB])
-    await pause_turn(lead, raised.interrupt)
+    _call, wait_req = start(lead, [GITHUB])
+    await pause_turn(lead, wait_req)
 
     assert not [item for item in sent(lead) if isinstance(item, UserNotification)]
     assert len(sent_pages(lead)) == 1

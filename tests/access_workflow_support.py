@@ -21,7 +21,6 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from strands.interrupt import Interrupt, InterruptException
 from tests.tool_result_support import tool_json
 
 from access_control.changes import ChangeApproval
@@ -148,22 +147,14 @@ class ToolCall:
 
     def __init__(self, tool_use_id: str = "tooluse-batch", name: str = "request_access_workflow_approvals") -> None:
         self.tool_use = {"toolUseId": tool_use_id, "name": name}
-        self.response: Any = None
         self.reasons: list[dict[str, Any]] = []
         self.waits: list[Any] = []
-
-    def interrupt(self, name: str, reason: Any = None) -> Any:
-        # Kept only for set_up_tools until CP3 migrates tool_setup.py off Strands interrupts.
-        if self.response is not None:
-            return self.response
-        self.reasons.append(reason)
-        raise InterruptException(Interrupt(id=f"interrupt-{name}", name=name, reason=reason))
 
 
 def run_tool(agent: Any, tool: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
     """Call a tool function as the agent (async tools are run to completion)."""
 
-    active_task_id = bound_task_id() or getattr(agent, "test_task_id", None)
+    active_task_id = getattr(agent, "test_task_id", None) or bound_task_id()
     tool_ctx = kwargs.get("tool_context")
     if tool_ctx is None:
         for arg in args:

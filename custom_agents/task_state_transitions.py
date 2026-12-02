@@ -196,11 +196,17 @@ def _commit_note_accept_and_enqueue(
 ) -> bool:
     """Single-write atomic transition: optional blocker clear + directive + history + ACCEPTED + enqueue.
 
-    When ``wait_kind`` and ``wait_id`` are given, verifies that the task is in
-    ``ProgressState.WAITING`` and holds that exact wait blocker before removing
-    it. Otherwise requires a non-terminal tracked task. Commits every mutation
-    in one ``_persist_runtime_state()`` write and rolls back all state cleanly
-    on readiness failure, storage error, or custody loss.
+    When ``wait_kind`` and ``wait_id`` are given, verifies that the task holds
+    that exact wait blocker and is neither executing nor terminal before
+    removing it. Refusing while executing protects against an early decision
+    or timer firing before the pausing turn commits ``WAITING`` (the turn's
+    post-``WAITING`` check picks it up right after flush), while accepting
+    ``WAITING`` and runnable states (such as ``ACCEPTED`` after a wake-up
+    turn's answer was held back by a workflow or late guidance) ensures a
+    re-queued task that still holds its wait record resumes cleanly when the
+    wait ends. Otherwise requires a non-terminal tracked task. Commits every
+    mutation in one ``_persist_runtime_state()`` write and rolls back all state
+    cleanly on readiness failure, storage error, or custody loss.
     """
 
     task_info = manager.get_task_info(task_id)
@@ -213,9 +219,11 @@ def _commit_note_accept_and_enqueue(
         blocker = manager.task_state.human_interaction_blockers.get(task_id)
         if blocker is None or not is_wait_blocker(blocker, wait_kind, wait_id):
             return False
-        if task_info.state != ProgressState.WAITING:
+        if manager.is_terminal_state(task_info.state):
+            return False
+        if manager.is_executing_state(task_info.state):
             logger.info(
-                "Skipped wait resume because task is not WAITING yet (will be picked up once WAITING is durable). "
+                "Skipped wait resume while task is executing (will be picked up once WAITING is durable). "
                 "event=wait_resume_not_waiting task_id=%s kind=%s wait_id=%s state=%s",
                 task_id,
                 wait_kind,

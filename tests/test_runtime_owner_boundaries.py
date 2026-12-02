@@ -45,7 +45,15 @@ def unexpected(name):
 
 
 def build_turn_owner(
-    *, invoke, guidance, committed, cleared, task_operations=None, model=None, settings_overrides=None
+    *,
+    invoke,
+    guidance,
+    committed,
+    cleared,
+    task_operations=None,
+    effect_overrides=None,
+    model=None,
+    settings_overrides=None,
 ):
     """A real LLMTurnExecutor whose model is ``invoke`` (or a real Strands ``model``)."""
 
@@ -87,6 +95,7 @@ def build_turn_owner(
         execute_turn_decision_outbox=publish_result,
         emit_activity_event=lambda **kwargs: None,
     )
+    effects.update(effect_overrides or {})
     tasks = {item.name: unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks.update(
         runtime=TaskOperationRuntime(),

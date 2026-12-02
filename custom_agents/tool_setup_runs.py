@@ -75,9 +75,8 @@ from custom_messages.contracts.credentials_v1 import (
 from custom_messages.contracts.tool_setup_spec_v1 import EXTERNAL_STEP_BY_ADMINISTRATOR
 from secure_tools.auth_methods import tool_sign_in
 
-# The interrupt that pauses TeamLead's turn, and the task blocker it records.
+# The durable wait kind and task blocker recorded for a set_up_tools run.
 TOOL_SETUP_RUN_KIND = "tool_setup_run"
-TOOL_SETUP_RUN_RESPONSE_KIND = "tool_setup_run_finished"
 
 PIECE_ACCESS = "access"
 PAGE_KINDS = frozenset({TOOL_SETUP_SIGN_IN, TOOL_SETUP_ACCOUNT_LINK, TOOL_SETUP_TEAM_SIGN_IN_APP, TOOL_SETUP_EXTERNAL_STEP})
@@ -147,7 +146,6 @@ class ToolSetupRunV1(BaseModel):
     workflow_id: str | None = None
     # The person was told about the workflow in chat, once (tool_setup_run_runtime).
     workflow_announced: bool = False
-    interrupt_id: str | None = None
     status: RunStatus = RUN_WAITING
     stop_reason: str = ""
     pieces: tuple[RunPieceV1, ...] = ()
@@ -606,7 +604,6 @@ __all__ = [
     "RUN_WAITING",
     "RunPieceV1",
     "TOOL_SETUP_RUN_KIND",
-    "TOOL_SETUP_RUN_RESPONSE_KIND",
     "ToolSetupRunV1",
     "WORK_STEP_ID",
     "needs_workflow",

@@ -304,3 +304,55 @@ def test_holding_a_task_for_its_workflow_keeps_the_restart_note_it_has_not_read(
     directive = manager.read_runtime_resume_directive("task-lead")
     assert restart_note in directive
     assert "get_access_workflow" in directive
+
+
+@pytest.mark.asyncio
+async def test_c16_deferred_workflow_completion_while_holding_batch_blocker_resumes_when_decided(
+    lead, changes
+) -> None:
+    """C16: workflow batch pause -> wake-up turn held back by defer_workflow_completion (state ACCEPTED,
+    blocker kept, queue empty) -> approve both requests -> notices resume the task once with both decisions."""
+
+    _workflow_id, _ids, call, wait_req = start_batch(lead, changes)
+    manager = lead.task_manager
+    info = manager.get_task_info("task-lead")
+    await durable_wait_runtime.pause_for_durable_wait(
+        lead, wait_request=wait_req, task=info.task, msg_meta=info.meta
+    )
+    first, second = call.reasons[0]["access_request_ids"]
+    assert manager.get_task_info("task-lead").state == ProgressState.WAITING
+    assert get_human_interaction_blocker(manager, "task-lead") is not None
+
+    # Simulate wake-up turn holding the workflow batch blocker whose answer is deferred by defer_workflow_completion:
+    # state moves to ACCEPTED, blocker stays intact, queue is empty (task not yet enqueued).
+    assert defer_workflow_completion(manager, task_id="task-lead", team_id=TEAM) is True
+    assert manager.get_task_info("task-lead").state == ProgressState.ACCEPTED
+    assert get_human_interaction_blocker(manager, "task-lead") is not None
+    assert list(manager.task_state.task_queue) == []
+
+    # Approve both requests and deliver the resolution notices.
+    people_side(lead).decide(first, OWNER, AccessReviewChoice.APPROVE)
+    await access_request_runtime.handle_access_request_resolved(
+        lead,
+        message=AccessRequestResolvedV1(message_id=f"m-c16-{first}", team_id=TEAM, request_id=first),
+        msg_header=MessageHeader(),
+        msg_meta=MessageMeta(),
+    )
+    assert get_human_interaction_blocker(manager, "task-lead") is not None
+    assert list(manager.task_state.task_queue) == []
+
+    people_side(lead).decide(second, OWNER, AccessReviewChoice.APPROVE)
+    await access_request_runtime.handle_access_request_resolved(
+        lead,
+        message=AccessRequestResolvedV1(message_id=f"m-c16-{second}", team_id=TEAM, request_id=second),
+        msg_header=MessageHeader(),
+        msg_meta=MessageMeta(),
+    )
+
+    assert get_human_interaction_blocker(manager, "task-lead") is None
+    assert manager.get_task_info("task-lead").state == ProgressState.ACCEPTED
+    assert list(manager.task_state.task_queue) == ["task-lead"]
+    directive = manager.read_runtime_resume_directive("task-lead") or ""
+    assert first in directive and second in directive and "apply_change" in directive
+    await asyncio.wait_for(lead._pending_work_task, 2)
+    lead._continue_pending_work.assert_awaited()

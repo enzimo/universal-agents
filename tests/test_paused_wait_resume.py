@@ -29,7 +29,6 @@ from custom_agents.task_human_interaction_blockers import (
     remove_answer_mark,
 )
 from custom_agents.task_manager import TaskManager
-from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_RESPONSE_KIND
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringStatus, TaskSteeringType
@@ -124,15 +123,8 @@ def test_clear_answer_marks_clears_setup_marks(manager: TaskManager) -> None:
 @pytest.mark.parametrize(
     ("record", "answers", "resumed_ids", "answered_ids", "expected"),
     [
-        # Unmarked setup run is NOT cleared by answered_interrupt_ids alone (must match its run answer).
+        # Unmarked setup run is NOT cleared by answered_interrupt_ids alone.
         ({"kind": SETUP_RUN_BLOCKER, "run_id": "run-1", "interrupt_id": "i1"}, [], ["i1"], ["i1"], False),
-        (
-            {"kind": SETUP_RUN_BLOCKER, "run_id": "run-1", "interrupt_id": "i1"},
-            [("i1", {"kind": TOOL_SETUP_RUN_RESPONSE_KIND, "run_id": "run-1"})],
-            ["i1"],
-            ["i1"],
-            True,
-        ),
         # Access request is NOT cleared by answered_interrupt_ids alone.
         (
             {"kind": ACCESS_REQUEST_BLOCKER, "access_request_id": "req-1", "access_request_ids": ["req-1"], "interrupt_id": "i1"},
@@ -188,7 +180,7 @@ def _setup_steering(run_id: str = "run-1", interrupt_id: str = "i-setup") -> Tas
         steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
         target_task_id=TASK,
         target_agent_id=AGENT_ID,
-        interrupt_responses=[{"interrupt_id": interrupt_id, "response": {"kind": TOOL_SETUP_RUN_RESPONSE_KIND, "run_id": run_id}}],
+        interrupt_responses=[{"interrupt_id": interrupt_id, "response": {"kind": "setup_done", "run_id": run_id}}],
         status=TaskSteeringStatus.PENDING,
     )
 
