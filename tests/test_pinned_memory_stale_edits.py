@@ -730,3 +730,75 @@ def test_ensure_column_upgrades_existing_table_without_summary_columns(storage) 
         expected_record_digest=shown["record_digest"],
     )
     assert summarized["summary_text"] == SHORT_SUMMARY
+
+
+def test_acknowledge_summary_retry_cap_clears_job_id_once(storage) -> None:
+    service = _service(storage)
+    created = _run(service, COREMEM_BANK, "create", fact_text=LONG_FACT)["fact"]
+    mid = created["memory_id"]
+    digest = fact_text_sha256(LONG_FACT)
+
+    # Below cap: acknowledging does nothing and keeps summary_attempt_job_id intact.
+    for idx in (1, 2):
+        service.repository.record_summary_attempts(
+            bank=COREMEM_BANK,
+            team_id=TEAM,
+            expected_hashes={mid: digest},
+            review_job_id=f"job_{idx}",
+        )
+    assert (
+        service.repository.acknowledge_summary_retry_cap(
+            bank=COREMEM_BANK,
+            team_id=TEAM,
+            expected_hashes={mid: digest},
+            review_job_id="job_2",
+            max_attempts=3,
+        )
+        == []
+    )
+    row = next(item for item in service.repository.list_coremem(team_id=TEAM) if item.memory_id == mid)
+    assert row.summary_attempt_count == 2
+    assert row.summary_attempt_job_id == "job_2"
+
+    # Third attempt reaches cap: wrong job id is ignored; matching job id clears once.
+    service.repository.record_summary_attempts(
+        bank=COREMEM_BANK,
+        team_id=TEAM,
+        expected_hashes={mid: digest},
+        review_job_id="job_3",
+    )
+    assert (
+        service.repository.acknowledge_summary_retry_cap(
+            bank=COREMEM_BANK,
+            team_id=TEAM,
+            expected_hashes={mid: digest},
+            review_job_id="job_wrong",
+            max_attempts=3,
+        )
+        == []
+    )
+    assert (
+        service.repository.acknowledge_summary_retry_cap(
+            bank=COREMEM_BANK,
+            team_id=TEAM,
+            expected_hashes={mid: digest},
+            review_job_id="job_3",
+            max_attempts=3,
+        )
+        == [mid]
+    )
+    # Second acknowledgement is idempotent and returns empty list.
+    assert (
+        service.repository.acknowledge_summary_retry_cap(
+            bank=COREMEM_BANK,
+            team_id=TEAM,
+            expected_hashes={mid: digest},
+            review_job_id="job_3",
+            max_attempts=3,
+        )
+        == []
+    )
+    capped = next(item for item in service.repository.list_coremem(team_id=TEAM) if item.memory_id == mid)
+    assert capped.summary_attempt_count == 3
+    assert capped.summary_attempt_sha256 == digest
+    assert capped.summary_attempt_job_id is None

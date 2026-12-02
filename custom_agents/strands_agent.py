@@ -28,7 +28,6 @@ from custom_agents.task_runtime_ports import RuntimeMailboxDispatch
 import asyncio
 import contextlib
 import copy
-import json
 import logging
 import os
 import re
@@ -106,7 +105,10 @@ from custom_agents.memory_graph_embedding_profile_runtime import (
     build_embedding_profile_spec,
     ensure_memory_graph_embedding_profile,
 )
-from custom_agents.memory_review_runtime import memory_review_notification_instruction
+from custom_agents.memory_review_runtime import (
+    DISPATCHED_MEMORY_REVIEW_PLUGIN_IDS,
+    memory_review_task_problem_statement,
+)
 from custom_agents.memory_plugins.manager import MemoryPluginManager
 from runtime_settings.governance import MAX_RETENTION_DAYS
 from runtime_settings.memory import MemoryConfig
@@ -1661,6 +1663,7 @@ class UniversalAgent(BaseModel):
                 team_id=self.team_id,
                 named_agent_type=self.named_agent_type,
                 verified_person_of=verified_person_of,
+                is_team_lead=self.is_team_lead,
                 config=dict(self.memory_config or {}),
                 logger=self._logger,
                 memory_review_store=self._memory_review_store,
@@ -3846,7 +3849,7 @@ class UniversalAgent(BaseModel):
                     self._dispatch_memory_review_job, review_job
                 )
                 return
-        if getattr(review_job, "plugin_id", None) != "pinned_memory_review":
+        if getattr(review_job, "plugin_id", None) not in DISPATCHED_MEMORY_REVIEW_PLUGIN_IDS:
             return
         if self.named_agent_type == MEM_REVIEW_AGENT_TYPE:
             return
@@ -3922,20 +3925,11 @@ class UniversalAgent(BaseModel):
                 gateway_context = GatewayContext.model_validate(raw_gateway_context)
             except Exception:
                 gateway_context = None
-        notification_instruction = memory_review_notification_instruction(
-            self.memory_config
-        )
         task = Task(
             task_type=MessageMetaType.REQUEST,
-            problem_statement=(
-                "Review the queued memory job below. For conversation_window jobs, inspect the sliding "
-                "window, use overlap turns only as context, create or replace coremem/usermem only for "
-                "durable facts, and add per-turn topic tags with topic_tags(action='tag_turn') when useful. For coremem_audit "
-                "or usermem_audit jobs, inspect all supplied facts for validity, conflicts, and overlap; "
-                "replace or delete outdated facts through the memory tools so the event archive preserves "
-                f"the prior fact text and UTC validity dates. {notification_instruction} "
-                "Mark the review job complete, skipped, or failed when done.\n\n"
-                f"Memory review job:\n{json.dumps(payload, indent=2, sort_keys=True)}"
+            problem_statement=memory_review_task_problem_statement(
+                payload,
+                memory_config=self.memory_config,
             ),
         )
         review_job_id = str(getattr(review_job, "job_id", "") or "")

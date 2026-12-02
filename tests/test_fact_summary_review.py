@@ -1,0 +1,918 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from custom_agents.memory_plugins.manager import MemoryPluginManager
+from custom_agents.memory_review_runtime import (
+    FACT_SUMMARY_QUEUED_STALE_SECONDS,
+    FACT_SUMMARY_REVIEW_KIND,
+    FACT_SUMMARY_REVIEW_PLUGIN_ID,
+    MAX_FACTS_PER_SUMMARY_JOB,
+    MAX_FACT_SUMMARY_ATTEMPTS,
+    enqueue_fact_summary_review_job,
+    fact_summary_conversation_id,
+    memory_review_task_problem_statement,
+)
+from custom_agents.memory_review_store import MemoryReviewStore
+from custom_agents.pinned_memory_runtime import public_pinned_memory_fact
+from custom_agents.scheduled_runtime import prepare_memory_review_schedule
+from custom_agents.strands_agent import UniversalAgent
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+from custom_messages.system_schedules import STALE_CONVERSATION_SCHEDULE_NAME_PREFIX
+from custom_tools.providers.memory import memory, resolve_memory_review_job
+from storage.config import resolve_storage_settings
+from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK, SqlitePinnedMemoryRepository
+from storage.sqlite_connection import connect_sqlite
+from tests.change_approval_support import SignedTaskManager, use_signed_contexts
+from tests.memory_support import SYSTEM_MEMORY_WRITER
+from tests.task_work_support import set_agent_ref
+
+TEAM = "team_example"
+PERSON_A = "user_alpha"
+PERSON_B = "user_beta"
+BASE_NOW = datetime(2026, 11, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _long_fact(label: str) -> str:
+    return (
+        f"Synthetic deployment policy {label} for service alpha-omega: always run the preflight validation "
+        "checklist on staging cluster east-2 before promoting release candidates on Tuesday at 14:00 UTC, "
+        "verify at least 3 healthy replicas, confirm rollback snapshots from the prior 7 days are intact, "
+        "record the deployment approval ticket number in the release notes, verify database migration checksums "
+        "against the staging dry run, and notify the release coordinator channel if latency exceeds 250ms for more than 5 minutes."
+    )
+
+
+def _stores(tmp_path: Path) -> tuple[MemoryReviewStore, SqlitePinnedMemoryRepository, str]:
+    db_path = str(tmp_path / "fact_summary_review.db")
+    logger = logging.getLogger("test_fact_summary_review")
+    return (
+        MemoryReviewStore(db_path=db_path, logger=logger),
+        SqlitePinnedMemoryRepository(db_path, logger=logger),
+        db_path,
+    )
+
+
+def _add_core(repo: SqlitePinnedMemoryRepository, fact_text: str):
+    return repo.create_coremem(
+        team_id=TEAM,
+        fact_text=fact_text,
+        capacity=200,
+        valid_from_utc="2026-11-01T00:00:00+00:00",
+        writer=SYSTEM_MEMORY_WRITER,
+    ).fact
+
+
+def _add_user(repo: SqlitePinnedMemoryRepository, person_id: str, fact_text: str):
+    return repo.create_usermem(
+        canonical_user_id=person_id,
+        fact_text=fact_text,
+        capacity=500,
+        valid_from_utc="2026-11-01T00:00:00+00:00",
+        writer=SYSTEM_MEMORY_WRITER,
+    ).fact
+
+
+def _core_row(repo: SqlitePinnedMemoryRepository, memory_id: int):
+    return next(row for row in repo.list_coremem(team_id=TEAM) if row.memory_id == memory_id)
+
+
+def _user_row(repo: SqlitePinnedMemoryRepository, person_id: str, memory_id: int):
+    return next(row for row in repo.list_usermem(canonical_user_id=person_id) if row.memory_id == memory_id)
+
+
+def _turn_task(*, task_id: str = "task_lead_1", parent_task_id: str | None = None) -> Task:
+    return Task(
+        task_id=task_id,
+        parent_task_id=parent_task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Summarize recent rollout status.",
+    )
+
+
+def _turn_meta(
+    *,
+    requester_type: RequesterType | None = RequesterType.USER_REQUESTER,
+    conversation_id: str | None = "conv_real_private_123",
+    gateway_context: GatewayContext | None = None,
+) -> MessageMeta:
+    return MessageMeta(
+        requester_type=requester_type,
+        conversation_id=conversation_id,
+        gateway_context=gateway_context,
+    )
+
+
+def _reviewer_agent(
+    *,
+    review_store: MemoryReviewStore,
+    pinned_repo: SqlitePinnedMemoryRepository,
+    db_path: str,
+    person_id: str = PERSON_A,
+) -> SimpleNamespace:
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
+    return SimpleNamespace(
+        id="memreview_worker_1",
+        team_id=TEAM,
+        named_agent_type="MemReviewAgent",
+        _memory_review_store=review_store,
+        _pinned_memory_repository=pinned_repo,
+        _conversation_store=None,
+        memory_config={},
+        task_manager=SignedTaskManager(team_id=TEAM, person_id=person_id, storage_settings=storage),
+        authorization_config={"enabled": False},
+    )
+
+
+def test_fact_summary_queues_long_facts_for_lead_chat_and_timer_turns(tmp_path: Path) -> None:
+    review_store, pinned_repo, _ = _stores(tmp_path)
+    _add_core(pinned_repo, "Short team fact.")
+    for idx in range(MAX_FACTS_PER_SUMMARY_JOB + 3):
+        _add_core(pinned_repo, _long_fact(f"core-{idx}"))
+    _add_user(pinned_repo, PERSON_A, _long_fact("user-1"))
+
+    # Automatic creation off must NOT block fact-summary queuing.
+    cfg = {
+        "coremem": {"automatic_creation_enabled": False},
+        "usermem": {"automatic_creation_enabled": False},
+    }
+    meta = _turn_meta(
+        gateway_context=GatewayContext(
+            canonical_user_id=PERSON_A,
+            channel_name="telegram",
+            chat_id="chat_private_99",
+        )
+    )
+    core_ref = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="task_chat_1"),
+        msg_meta=meta,
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config=cfg,
+        bank=COREMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    assert core_ref is not None
+    assert core_ref.plugin_id == FACT_SUMMARY_REVIEW_PLUGIN_ID
+    expected_conv = fact_summary_conversation_id(team_id=TEAM, bank=COREMEM_BANK, canonical_user_id=PERSON_A)
+    assert core_ref.payload["review_kind"] == FACT_SUMMARY_REVIEW_KIND
+    assert core_ref.payload["bank"] == COREMEM_BANK
+    assert core_ref.payload["conversation_id"] == expected_conv
+    assert "conv_real_private_123" not in json.dumps(core_ref.payload)
+    assert "gateway_context" not in core_ref.payload
+    assert "fact_summary_max_chars" not in core_ref.payload
+    assert len(core_ref.payload["facts"]) == MAX_FACTS_PER_SUMMARY_JOB
+    assert all(entry["memory_id"] != 1 for entry in core_ref.payload["facts"])
+    assert all("fact_text_sha256" in entry and "record_digest" in entry for entry in core_ref.payload["facts"])
+
+    instructions = core_ref.payload["instructions"]
+    assert "names, numbers, dates, conditions, and preferences" in instructions
+    assert "add nothing" in instructions
+    assert "one or two short sentences" in instructions.lower()
+    assert "changed_since_read" in instructions
+    assert "read_memory_facts" in instructions
+    assert "Do not call notify_user" in instructions
+
+    stored = review_store.get_review_job(core_ref.job_id)
+    assert stored is not None
+    assert stored.conversation_id == expected_conv
+
+    # Timer request without a conversation_id also queues for usermem on team lead.
+    timer_meta = _turn_meta(requester_type=RequesterType.TIMER_REQUESTER, conversation_id=None)
+    user_ref = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="task_timer_1"),
+        msg_meta=timer_meta,
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config=cfg,
+        bank=USERMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    assert user_ref is not None
+    assert len(user_ref.payload["facts"]) == 1
+
+
+def test_fact_summary_guards_block_disabled_worker_subtask_unverified_and_write_disabled(tmp_path: Path) -> None:
+    review_store, pinned_repo, _ = _stores(tmp_path)
+    _add_core(pinned_repo, _long_fact("guarded"))
+
+    base_kwargs = {
+        "memory_review_store": review_store,
+        "pinned_memory_repository": pinned_repo,
+        "team_id": TEAM,
+        "named_agent_type": "TeamArchitect",
+        "agent_id": "lead_1",
+        "is_team_lead": True,
+        "task": _turn_task(),
+        "msg_meta": _turn_meta(),
+        "canonical_user_id": PERSON_A,
+        "task_status": "completed",
+        "memory_config": {},
+        "bank": COREMEM_BANK,
+        "now_utc": BASE_NOW.isoformat(),
+    }
+
+    assert enqueue_fact_summary_review_job(**(base_kwargs | {"memory_config": {"review": {"enabled": False}}})) is None
+    assert (
+        enqueue_fact_summary_review_job(
+            **(base_kwargs | {"memory_config": {"coremem": {"agent_write_tools_enabled": False}}})
+        )
+        is None
+    )
+    assert (
+        enqueue_fact_summary_review_job(
+            **(base_kwargs | {"memory_config": {"coremem": {"hydrate_into_context": False}}})
+        )
+        is None
+    )
+    assert enqueue_fact_summary_review_job(**(base_kwargs | {"memory_config": {"coremem": {"enabled": False}}})) is None
+    assert enqueue_fact_summary_review_job(**(base_kwargs | {"is_team_lead": False, "named_agent_type": "WorkerAgent"})) is None
+    assert enqueue_fact_summary_review_job(**(base_kwargs | {"named_agent_type": "MemReviewAgent"})) is None
+    assert enqueue_fact_summary_review_job(**(base_kwargs | {"task": _turn_task(parent_task_id="parent_1")})) is None
+    assert enqueue_fact_summary_review_job(**(base_kwargs | {"task_status": "failed"})) is None
+    assert enqueue_fact_summary_review_job(**(base_kwargs | {"canonical_user_id": None})) is None
+    assert review_store.list_review_jobs(owner_team_id=TEAM) == []
+
+
+def test_fact_summary_one_pending_per_bank_and_person_and_coremem_isolation(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    review_store, pinned_repo, db_path = _stores(tmp_path)
+    for idx in range(MAX_FACTS_PER_SUMMARY_JOB + 2):
+        _add_core(pinned_repo, _long_fact(f"team-{idx}"))
+
+    # Person A queues facts 1..10; their job stays queued (e.g. unsigned).
+    job_a = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="task_a1"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=COREMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    assert job_a is not None
+    assert [f["memory_id"] for f in job_a.payload["facts"]] == list(range(1, 11))
+
+    # Person A's second turn cannot create a second pending coremem job for Person A.
+    second_a = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="task_a2"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=COREMEM_BANK,
+        now_utc=(BASE_NOW + timedelta(minutes=5)).isoformat(),
+    )
+    assert second_a is None
+    assert _core_row(pinned_repo, 11).summary_attempt_count == 0
+
+    # Person B's turn IS NOT blocked by Person A's queued coremem job: B queues remaining facts 11..12.
+    job_b1 = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="task_b1"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_B,
+        task_status="completed",
+        memory_config={},
+        bank=COREMEM_BANK,
+        now_utc=(BASE_NOW + timedelta(minutes=5)).isoformat(),
+    )
+    assert job_b1 is not None
+    assert [f["memory_id"] for f in job_b1.payload["facts"]] == [11, 12]
+
+    # Complete Person B's first job so Person B has no pending coremem job, then age Person A's job past 2h.
+    review_store.claim_review_job(
+        job_b1.job_id,
+        owner_team_id=TEAM,
+        owner_named_agent_type="MemReviewAgent",
+        claimer_agent_id="memreview_1",
+    )
+    review_store.mark_review_job_completed(job_b1.job_id, claimer_agent_id="memreview_1")
+
+    stale_created = (BASE_NOW - timedelta(seconds=FACT_SUMMARY_QUEUED_STALE_SECONDS + 60)).isoformat()
+    with connect_sqlite(db_path) as conn:
+        conn.execute(
+            "UPDATE memory_review_jobs SET created_at = ? WHERE review_job_id = ?",
+            (stale_created, job_a.job_id),
+        )
+        conn.commit()
+
+    # Person A still has their own pending job, so A still queues nothing.
+    assert (
+        enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=_turn_task(task_id="task_a3"),
+            msg_meta=_turn_meta(),
+            canonical_user_id=PERSON_A,
+            task_status="completed",
+            memory_config={},
+            bank=COREMEM_BANK,
+            now_utc=BASE_NOW.isoformat(),
+        )
+        is None
+    )
+
+    # Person B picks up Person A's stale-queued coremem facts 1..10 for attempt 2 with a WARNING log.
+    with caplog.at_level(logging.WARNING, logger="custom_agents.memory_review_runtime"):
+        job_b2 = enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=_turn_task(task_id="task_b2"),
+            msg_meta=_turn_meta(),
+            canonical_user_id=PERSON_B,
+            task_status="completed",
+            memory_config={},
+            bank=COREMEM_BANK,
+            now_utc=BASE_NOW.isoformat(),
+        )
+    assert job_b2 is not None
+    assert [f["memory_id"] for f in job_b2.payload["facts"]] == list(range(1, 11))
+    assert _core_row(pinned_repo, 1).summary_attempt_count == 2
+    assert _core_row(pinned_repo, 1).summary_attempt_job_id == job_b2.job_id
+    assert "event=fact_summary_requeue" in caplog.text
+    assert "reason=prior_job_stale_queued" in caplog.text
+
+
+def test_fact_summary_completed_summarized_and_declined_and_requeues_after_text_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    use_signed_contexts(monkeypatch)
+    review_store, pinned_repo, db_path = _stores(tmp_path)
+    fact1 = _add_user(pinned_repo, PERSON_A, _long_fact("summarize-me"))
+    fact2 = _add_user(pinned_repo, PERSON_A, _long_fact("decline-me"))
+
+    job_ref = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    assert job_ref is not None
+    assert [f["memory_id"] for f in job_ref.payload["facts"]] == [fact1.memory_id, fact2.memory_id]
+
+    reviewer = _reviewer_agent(
+        review_store=review_store,
+        pinned_repo=pinned_repo,
+        db_path=db_path,
+        person_id=PERSON_A,
+    )
+    set_agent_ref(reviewer)
+    try:
+        sum_raw = memory(
+            action="summarize",
+            bank=USERMEM_BANK,
+            memory_id=fact1.memory_id,
+            record_digest=job_ref.payload["facts"][0]["record_digest"],
+            summary_text="Run staging east-2 preflight Tuesday 14:00 UTC with 3 replicas and 7-day rollback snapshots.",
+        )
+        assert json.loads(sum_raw)["ok"] is True
+
+        with caplog.at_level(logging.WARNING, logger="custom_tools.providers.memory"):
+            res_raw = resolve_memory_review_job(review_job_id=job_ref.job_id, status="completed")
+        assert json.loads(res_raw)["status"] == "completed"
+    finally:
+        set_agent_ref(None)
+
+    assert "event=fact_summary_declined" in caplog.text
+    assert f"memory_ids=[{fact2.memory_id}]" in caplog.text
+
+    # Neither summarized fact1 nor declined fact2 is queued again.
+    assert (
+        enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=_turn_task(task_id="task_after_done"),
+            msg_meta=_turn_meta(),
+            canonical_user_id=PERSON_A,
+            task_status="completed",
+            memory_config={},
+            bank=USERMEM_BANK,
+            now_utc=BASE_NOW.isoformat(),
+        )
+        is None
+    )
+
+    # Tag-only edit on declined fact2 keeps it declined.
+    cur2 = _user_row(pinned_repo, PERSON_A, fact2.memory_id)
+    pinned_repo.replace_usermem(
+        canonical_user_id=PERSON_A,
+        memory_id=fact2.memory_id,
+        tags=["ops"],
+        expected_record_digest=public_pinned_memory_fact(cur2)["record_digest"],
+        writer=SYSTEM_MEMORY_WRITER,
+    )
+    assert (
+        enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=_turn_task(task_id="task_after_tag_edit"),
+            msg_meta=_turn_meta(),
+            canonical_user_id=PERSON_A,
+            task_status="completed",
+            memory_config={},
+            bank=USERMEM_BANK,
+            now_utc=BASE_NOW.isoformat(),
+        )
+        is None
+    )
+
+    # Changing fact2's text clears declined/attempts and queues fact2 fresh.
+    cur2 = _user_row(pinned_repo, PERSON_A, fact2.memory_id)
+    pinned_repo.replace_usermem(
+        canonical_user_id=PERSON_A,
+        memory_id=fact2.memory_id,
+        fact_text=_long_fact("decline-me-v2"),
+        expected_record_digest=public_pinned_memory_fact(cur2)["record_digest"],
+        writer=SYSTEM_MEMORY_WRITER,
+    )
+    requeued = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="task_after_text_edit"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    assert requeued is not None
+    assert [f["memory_id"] for f in requeued.payload["facts"]] == [fact2.memory_id]
+
+    # Resolving a job as skipped also marks its unsummarized facts declined (final for v2).
+    caplog.clear()
+    set_agent_ref(reviewer)
+    try:
+        with caplog.at_level(logging.WARNING, logger="custom_tools.providers.memory"):
+            skipped_raw = resolve_memory_review_job(
+                review_job_id=requeued.job_id,
+                status="skipped",
+                error_text="cannot summarize safely",
+            )
+    finally:
+        set_agent_ref(None)
+    assert json.loads(skipped_raw)["status"] == "skipped"
+    assert "event=fact_summary_declined" in caplog.text
+    assert "status=skipped" in caplog.text
+    assert (
+        enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=_turn_task(task_id="task_after_skipped"),
+            msg_meta=_turn_meta(),
+            canonical_user_id=PERSON_A,
+            task_status="completed",
+            memory_config={},
+            bank=USERMEM_BANK,
+            now_utc=BASE_NOW.isoformat(),
+        )
+        is None
+    )
+
+
+def test_fact_summary_failed_job_retries_up_to_cap_then_stops_without_spam(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    use_signed_contexts(monkeypatch)
+    review_store, pinned_repo, db_path = _stores(tmp_path)
+    _add_user(pinned_repo, PERSON_A, _long_fact("flaky-provider"))
+    reviewer = _reviewer_agent(
+        review_store=review_store,
+        pinned_repo=pinned_repo,
+        db_path=db_path,
+        person_id=PERSON_A,
+    )
+
+    for attempt in range(1, MAX_FACT_SUMMARY_ATTEMPTS + 1):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            job_ref = enqueue_fact_summary_review_job(
+                memory_review_store=review_store,
+                pinned_memory_repository=pinned_repo,
+                team_id=TEAM,
+                named_agent_type="TeamArchitect",
+                agent_id="lead_1",
+                is_team_lead=True,
+                task=_turn_task(task_id=f"task_attempt_{attempt}"),
+                msg_meta=_turn_meta(),
+                canonical_user_id=PERSON_A,
+                task_status="completed",
+                memory_config={},
+                bank=USERMEM_BANK,
+                now_utc=BASE_NOW.isoformat(),
+            )
+            assert job_ref is not None
+            if attempt > 1:
+                assert "event=fact_summary_requeue" in caplog.text
+                assert "reason=prior_job_failed" in caplog.text
+            set_agent_ref(reviewer)
+            try:
+                res = json.loads(
+                    resolve_memory_review_job(
+                        review_job_id=job_ref.job_id,
+                        status="failed",
+                        error_text="provider timeout",
+                    )
+                )
+            finally:
+                set_agent_ref(None)
+            assert res["status"] == "failed"
+            assert "event=fact_summary_job_failed" in caplog.text
+            if attempt < MAX_FACT_SUMMARY_ATTEMPTS:
+                assert "event=fact_summary_retry_cap_reached" not in caplog.text
+            else:
+                assert "event=fact_summary_retry_cap_reached" in caplog.text
+
+    # Subsequent turns do not queue a 4th attempt and emit no further warnings.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        fourth = enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=_turn_task(task_id="task_attempt_4"),
+            msg_meta=_turn_meta(),
+            canonical_user_id=PERSON_A,
+            task_status="completed",
+            memory_config={},
+            bank=USERMEM_BANK,
+            now_utc=BASE_NOW.isoformat(),
+        )
+    assert fourth is None
+    assert caplog.records == []
+
+
+def test_fact_summary_expired_deleted_and_claim_expired_jobs_retry_up_to_cap(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    review_store, pinned_repo, db_path = _stores(tmp_path)
+    _add_core(pinned_repo, _long_fact("lost-jobs"))
+
+    # Attempt 1: claimed and claim expires without resolve; Person B picks up on expired claim.
+    j1 = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="t1"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=COREMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    assert j1 is not None
+    review_store.claim_review_job(
+        j1.job_id,
+        owner_team_id=TEAM,
+        owner_named_agent_type="MemReviewAgent",
+        claimer_agent_id="memreview_1",
+    )
+    expired_claim = (BASE_NOW - timedelta(minutes=10)).isoformat()
+    with connect_sqlite(db_path) as conn:
+        conn.execute(
+            "UPDATE memory_review_jobs SET claim_expires_at = ? WHERE review_job_id = ?",
+            (expired_claim, j1.job_id),
+        )
+        conn.commit()
+
+    # Attempt 2: Person B picks up coremem fact after Person A's claim expired; then Person B's job is deleted.
+    with caplog.at_level(logging.WARNING, logger="custom_agents.memory_review_runtime"):
+        j2 = enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=_turn_task(task_id="t2"),
+            msg_meta=_turn_meta(),
+            canonical_user_id=PERSON_B,
+            task_status="completed",
+            memory_config={},
+            bank=COREMEM_BANK,
+            now_utc=BASE_NOW.isoformat(),
+        )
+    assert j2 is not None
+    assert "reason=prior_job_claim_expired" in caplog.text
+    with connect_sqlite(db_path) as conn:
+        conn.execute("DELETE FROM memory_review_jobs WHERE review_job_id = ?", (j2.job_id,))
+        conn.commit()
+
+    # Attempt 3: re-queued after deleted job; then marked expired/archived.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="custom_agents.memory_review_runtime"):
+        j3 = enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=_turn_task(task_id="t3"),
+            msg_meta=_turn_meta(),
+            canonical_user_id=PERSON_B,
+            task_status="completed",
+            memory_config={},
+            bank=COREMEM_BANK,
+            now_utc=BASE_NOW.isoformat(),
+        )
+    assert j3 is not None
+    assert "reason=prior_job_missing" in caplog.text
+    with connect_sqlite(db_path) as conn:
+        conn.execute("UPDATE memory_review_jobs SET status = 'expired' WHERE review_job_id = ?", (j3.job_id,))
+        conn.commit()
+
+    # Scan after 3rd attempt expired logs cap-reached ONCE and queues nothing.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="custom_agents.memory_review_runtime"):
+        j4 = enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=_turn_task(task_id="t4"),
+            msg_meta=_turn_meta(),
+            canonical_user_id=PERSON_B,
+            task_status="completed",
+            memory_config={},
+            bank=COREMEM_BANK,
+            now_utc=BASE_NOW.isoformat(),
+        )
+    assert j4 is None
+    assert "event=fact_summary_retry_cap_reached" in caplog.text
+    assert "reason=prior_job_expired" in caplog.text
+
+    # Next turn stays silent and does not re-queue.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="custom_agents.memory_review_runtime"):
+        j5 = enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=_turn_task(task_id="t5"),
+            msg_meta=_turn_meta(),
+            canonical_user_id=PERSON_A,
+            task_status="completed",
+            memory_config={},
+            bank=COREMEM_BANK,
+            now_utc=BASE_NOW.isoformat(),
+        )
+    assert j5 is None
+    assert caplog.records == []
+
+
+def test_memory_plugin_manager_lead_enqueues_and_dispatches_worker_does_not(tmp_path: Path) -> None:
+    review_store, pinned_repo, _ = _stores(tmp_path)
+    _add_core(pinned_repo, _long_fact("mgr-core"))
+    _add_user(pinned_repo, PERSON_A, _long_fact("mgr-user"))
+
+    request = SimpleNamespace(
+        task_info=SimpleNamespace(task=_turn_task(), meta=_turn_meta()),
+        task_status="completed",
+    )
+
+    worker_dispatched: list[object] = []
+    worker_manager = MemoryPluginManager(
+        agent_id="worker_1",
+        team_id=TEAM,
+        named_agent_type="WebResearchAgent",
+        verified_person_of=lambda _meta: PERSON_A,
+        is_team_lead=False,
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        review_job_sink=worker_dispatched.append,
+    )
+    assert worker_manager.enqueue_review_jobs(request) == []
+    assert worker_dispatched == []
+
+    lead_dispatched: list[object] = []
+    lead_manager = MemoryPluginManager(
+        agent_id="lead_1",
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        verified_person_of=lambda _meta: PERSON_A,
+        is_team_lead=True,
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        review_job_sink=lead_dispatched.append,
+    )
+    queued = lead_manager.enqueue_review_jobs(request)
+    assert len(queued) == 2
+    assert {job.payload["bank"] for job in queued} == {COREMEM_BANK, USERMEM_BANK}
+    assert all(job.plugin_id == FACT_SUMMARY_REVIEW_PLUGIN_ID for job in queued)
+    assert len(lead_dispatched) == 2
+
+
+def test_dispatch_and_scheduled_pickup_for_fact_summary_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    review_store, pinned_repo, _ = _stores(tmp_path)
+    _add_user(pinned_repo, PERSON_A, _long_fact("dispatch-a"))
+    _add_user(pinned_repo, PERSON_B, _long_fact("dispatch-b"))
+    job_a = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="task_a"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    job_b = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="task_b"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_B,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    assert job_a is not None and job_b is not None
+
+    # 1. Verify _publish_memory_review_task dispatches fact_summary with summary-only prompt and no real gateway_context.
+    sent: list[dict[str, object]] = []
+    signed_calls: list[dict[str, object]] = []
+
+    def _fake_sign(_agent, meta, *, person_id: str, review_job_id: str):
+        signed_calls.append(
+            {
+                "person_id": person_id,
+                "review_job_id": review_job_id,
+                "conversation_id": meta.conversation_id,
+                "gateway_context": meta.gateway_context,
+            }
+        )
+        return meta
+
+    monkeypatch.setattr("custom_agents.strands_agent.sign_memory_review", _fake_sign)
+
+    dummy_lead = SimpleNamespace(
+        id="lead_1",
+        name="TeamArchitect",
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        named_agent_type_queue_map={},
+        memory_config={},
+        _logger=logging.getLogger("test_dispatch"),
+        _verify_delegation_target=AsyncMock(return_value=True),
+        team_comms=SimpleNamespace(
+            send_message=AsyncMock(side_effect=lambda **kwargs: sent.append(kwargs))
+        ),
+    )
+    dummy_lead._memory_review_task_ttl_seconds = (
+        lambda: UniversalAgent._memory_review_task_ttl_seconds(dummy_lead)
+    )
+    dummy_lead._publish_memory_review_task = (
+        lambda rj, pl, rk: UniversalAgent._publish_memory_review_task(dummy_lead, rj, pl, rk)
+    )
+
+    scheduled_coros: list[object] = []
+
+    def _capture_owned_task(_agent, factory, *, name: str):
+        scheduled_coros.append((name, factory()))
+
+    monkeypatch.setattr("custom_agents.strands_agent.start_owned_task", _capture_owned_task)
+
+    async def _dispatch_and_run() -> None:
+        UniversalAgent._dispatch_memory_review_job(dummy_lead, job_a)
+        assert len(scheduled_coros) == 1
+        _name, coro = scheduled_coros[0]
+        await coro
+
+    asyncio.run(_dispatch_and_run())
+    assert len(signed_calls) == 1
+    assert signed_calls[0]["person_id"] == PERSON_A
+    assert signed_calls[0]["gateway_context"] is None
+    assert signed_calls[0]["conversation_id"] == fact_summary_conversation_id(
+        team_id=TEAM, bank=USERMEM_BANK, canonical_user_id=PERSON_A
+    )
+    assert len(sent) == 1
+    envelope = sent[0]["message"]
+    prompt = envelope.msg_content.problem_statement
+    assert prompt == memory_review_task_problem_statement(dict(job_a.payload), memory_config={})
+    assert "fact-summary memory review job" in prompt
+    assert 'notify_user(target=' not in prompt
+
+    # 2. Verify stale-conversation scheduled review picks up PERSON_A's pending fact_summary job only (not PERSON_B's).
+    reviewer_for_schedule = SimpleNamespace(
+        id="memreview_sched_1",
+        team_id=TEAM,
+        named_agent_type="MemReviewAgent",
+        memory_config={},
+        _memory_review_store=review_store,
+        _conversation_store=None,
+        _pinned_memory_repository=pinned_repo,
+        _logger=logging.getLogger("test_schedule_pickup"),
+    )
+    scheduled_msg = ScheduledMessage(
+        schedule_id="sched_stale_alpha",
+        schedule_name=f"{STALE_CONVERSATION_SCHEDULE_NAME_PREFIX}_{PERSON_A}",
+        management_class=ScheduleManagementClass.SYSTEM,
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="stale review"),
+        payload_meta=MessageMeta(
+            requester_type=RequesterType.TIMER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id=PERSON_A),
+        ),
+    )
+    prepared = prepare_memory_review_schedule(reviewer_for_schedule, "sched_stale_alpha", scheduled_msg)
+    assert job_a.job_id in prepared.payload.problem_statement
+    assert job_b.job_id not in prepared.payload.problem_statement

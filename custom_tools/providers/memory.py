@@ -36,6 +36,10 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 from strands import tool
 
 from access_control.ownership import PRIVATE_UPDATE
+from custom_agents.memory_review_runtime import (
+    FACT_SUMMARY_REVIEW_KIND,
+    MAX_FACT_SUMMARY_ATTEMPTS,
+)
 from custom_agents.pinned_memory_runtime import PINNED_MEMORY_BANKS, PinnedMemoryCommand
 from custom_messages.enums import ChangeRefusal
 from custom_tools.action_inputs import actions, input_problem
@@ -54,11 +58,13 @@ from custom_tools.tool_results import failed
 from topic_tags import normalize_topic_tag, normalize_topic_tags
 from storage.change_ledger import ChangeRefused
 from storage.pinned_memory_repository import (
+    COREMEM_BANK,
     USERMEM_BANK,
     PinnedMemoryCapacityError,
     PinnedMemoryConflictError,
     PinnedMemoryInputError,
     PinnedMemoryNotFoundError,
+    fact_text_sha256,
 )
 
 logger = logging.getLogger(__name__)
@@ -560,6 +566,103 @@ def _mark_reviewed_turns(agent: Any, job: Any, review_job_id: str, status: str) 
     )
 
 
+def _expected_fact_summary_hashes(facts: Any) -> dict[int, str]:
+    expected: dict[int, str] = {}
+    if not isinstance(facts, list):
+        return expected
+    for item in facts:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("memory_id")
+        if raw_id is None or isinstance(raw_id, bool):
+            continue
+        digest = str(item.get("fact_text_sha256") or "").strip()
+        if not digest and item.get("fact_text") is not None:
+            digest = fact_text_sha256(str(item["fact_text"]))
+        if digest:
+            expected[int(raw_id)] = digest
+    return expected
+
+
+def _mark_failed_fact_summary_job(
+    *,
+    repo: Any,
+    bank: str,
+    scope_team_id: str,
+    scope_user_id: str,
+    review_job_id: str,
+    expected_hashes: dict[int, str],
+) -> None:
+    logger.warning(
+        "Fact summary review job failed. event=fact_summary_job_failed "
+        "bank=%s review_job_id=%s memory_ids=%s",
+        bank,
+        review_job_id,
+        sorted(expected_hashes),
+    )
+    if repo is None or not expected_hashes:
+        return
+    capped_ids = repo.acknowledge_summary_retry_cap(
+        bank=bank,
+        team_id=scope_team_id,
+        canonical_user_id=scope_user_id,
+        expected_hashes=expected_hashes,
+        review_job_id=review_job_id,
+        max_attempts=MAX_FACT_SUMMARY_ATTEMPTS,
+    )
+    if capped_ids:
+        logger.warning(
+            "Fact summary retries reached maximum attempts for current version. "
+            "event=fact_summary_retry_cap_reached bank=%s review_job_id=%s "
+            "max_attempts=%s memory_ids=%s",
+            bank,
+            review_job_id,
+            MAX_FACT_SUMMARY_ATTEMPTS,
+            capped_ids,
+        )
+
+
+def _mark_reviewed_fact_summaries(agent: Any, job: Any, review_job_id: str, status: str) -> None:
+    """Record a fact-summary review job's outcome on the facts it listed."""
+    source_payload = dict(job.source_payload or {})
+    if source_payload.get("review_kind") != FACT_SUMMARY_REVIEW_KIND:
+        return
+    bank = str(source_payload.get("bank") or "").strip().lower()
+    if bank not in {COREMEM_BANK, USERMEM_BANK}:
+        return
+    expected_hashes = _expected_fact_summary_hashes(source_payload.get("facts"))
+    repo = getattr(agent, "_pinned_memory_repository", None)
+    scope_team_id = str(job.owner_team_id or "") if bank == COREMEM_BANK else ""
+    scope_user_id = str(source_payload.get("canonical_user_id") or "") if bank == USERMEM_BANK else ""
+    if status == "failed":
+        _mark_failed_fact_summary_job(
+            repo=repo,
+            bank=bank,
+            scope_team_id=scope_team_id,
+            scope_user_id=scope_user_id,
+            review_job_id=review_job_id,
+            expected_hashes=expected_hashes,
+        )
+        return
+    if repo is None or not expected_hashes:
+        return
+    declined_ids = repo.mark_summary_declined(
+        bank=bank,
+        team_id=scope_team_id,
+        canonical_user_id=scope_user_id,
+        expected_hashes=expected_hashes,
+    )
+    if declined_ids:
+        logger.warning(
+            "Fact summary job left facts unsummarized; marked declined for current version. "
+            "event=fact_summary_declined bank=%s review_job_id=%s status=%s memory_ids=%s",
+            bank,
+            review_job_id,
+            status,
+            declined_ids,
+        )
+
+
 @tool
 def resolve_memory_review_job(
     review_job_id: str, status: str = "completed", error_text: str = ""
@@ -593,6 +696,7 @@ def resolve_memory_review_job(
             return json.dumps(refusal)
         _finish_review_job(agent, store, review_job_id, normalized_status, error_text)
         _mark_reviewed_turns(agent, job, review_job_id, normalized_status)
+        _mark_reviewed_fact_summaries(agent, job, review_job_id, normalized_status)
         updated = store.get_review_job(review_job_id)
         return json.dumps(
             {

@@ -9,6 +9,7 @@ from custom_agents.memory_plugins.base import MemoryHydrationSection, MemoryPlug
 from custom_agents.memory_plugins.config import normalize_memory_config, plugin_settings
 from custom_agents.memory_plugins.maintenance import (
     DomainTopicTaggerPlugin,
+    FactSummaryReviewPlugin,
     MemoryNotificationPlugin,
     PinnedMemoryPrunerPlugin,
     PinnedMemoryReviewPlugin,
@@ -32,6 +33,7 @@ class MemoryPluginManager:
         team_id: Optional[str],
         named_agent_type: Optional[str],
         verified_person_of: VerifiedPersonOf,
+        is_team_lead: bool = False,
         config: Optional[dict[str, Any]] = None,
         logger: Optional[logging.Logger] = None,
         memory_review_store: Any = None,
@@ -50,6 +52,7 @@ class MemoryPluginManager:
         self.team_id = team_id
         self.named_agent_type = named_agent_type
         self.verified_person_of = verified_person_of
+        self.is_team_lead = bool(is_team_lead)
         self.config = normalize_memory_config(config)
         self.logger = logger or logging.getLogger(__name__)
         self.memory_review_store = memory_review_store
@@ -72,6 +75,17 @@ class MemoryPluginManager:
                 agent_id=self.agent_id,
                 memory_config=self.config,
                 verified_person_of=self.verified_person_of,
+            ),
+            FactSummaryReviewPlugin(
+                memory_review_store=self.memory_review_store,
+                pinned_memory_repository=self.pinned_memory_repository,
+                team_id=self.team_id,
+                named_agent_type=self.named_agent_type,
+                agent_id=self.agent_id,
+                is_team_lead=self.is_team_lead,
+                memory_config=self.config,
+                verified_person_of=self.verified_person_of,
+                logger=self.logger,
             ),
             DomainTopicTaggerPlugin(
                 conversation_store=self.conversation_store,

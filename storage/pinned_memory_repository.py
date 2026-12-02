@@ -359,6 +359,17 @@ class PinnedMemoryRepository(Protocol):
         expected_hashes: Mapping[int, str],
     ) -> list[int]: ...
 
+    def acknowledge_summary_retry_cap(
+        self,
+        *,
+        bank: str,
+        team_id: str = "",
+        canonical_user_id: str = "",
+        expected_hashes: Mapping[int, str],
+        review_job_id: str,
+        max_attempts: int,
+    ) -> list[int]: ...
+
     def prune_expired(self, *, now_utc: Optional[str] = None) -> int: ...
 
     def get_event(self, event_id: str) -> Optional[PinnedMemoryEventRow]: ...
@@ -752,6 +763,59 @@ class _RelationalPinnedMemoryRepository:
                 )
                 declined_ids.append(int(memory_id))
         return declined_ids
+
+    def acknowledge_summary_retry_cap(
+        self,
+        *,
+        bank: str,
+        team_id: str = "",
+        canonical_user_id: str = "",
+        expected_hashes: Mapping[int, str],
+        review_job_id: str,
+        max_attempts: int,
+    ) -> list[int]:
+        """Clear ``summary_attempt_job_id`` once a capped fact's final attempt ends, returning capped ids.
+
+        Checking ``summary_attempt_job_id == review_job_id`` under the write lock
+        ensures the cap-reached warning is emitted once per fact version even
+        under concurrent readers.
+        """
+        if not expected_hashes or not review_job_id:
+            return []
+        b = self._dialect.bind
+        capped_ids: list[int] = []
+        with self._write() as conn:
+            for memory_id, expected_hash in expected_hashes.items():
+                row = self._get_row(
+                    conn,
+                    bank=bank,
+                    team_id=team_id,
+                    canonical_user_id=canonical_user_id,
+                    memory_id=int(memory_id),
+                )
+                if row is None or not hmac.compare_digest(fact_text_sha256(str(row["fact_text"])), expected_hash):
+                    continue
+                if self._row_to_fact(row).has_current_summary():
+                    continue
+                attempt_hash = row["summary_attempt_sha256"]
+                attempt_count = int(row["summary_attempt_count"] or 0)
+                if (
+                    not attempt_hash
+                    or not hmac.compare_digest(str(attempt_hash), expected_hash)
+                    or attempt_count < int(max_attempts)
+                    or str(row["summary_attempt_job_id"] or "") != review_job_id
+                ):
+                    continue
+                conn.execute(
+                    f"""
+                    UPDATE pinned_memory_facts_active
+                    SET summary_attempt_job_id = NULL
+                    WHERE bank = {b} AND team_id = {b} AND canonical_user_id = {b} AND memory_id = {b}
+                    """,
+                    (bank, team_id, canonical_user_id, int(memory_id)),
+                )
+                capped_ids.append(int(memory_id))
+        return capped_ids
 
     def prune_expired(self, *, now_utc: Optional[str] = None) -> int:
         """Remove every fact that expired by ``now_utc``, recording an expiry event for each.

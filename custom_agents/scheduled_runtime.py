@@ -37,7 +37,9 @@ from custom_agents.internal_improvement_runtime import (
     prepare_internal_improvement_schedule_for_manager,
 )
 from custom_agents.memory_review_runtime import (
+    CONVERSATION_WINDOW_REVIEW_KIND,
     COREMEM_AUDIT_REVIEW_KIND,
+    FACT_SUMMARY_REVIEW_KIND,
     USERMEM_AUDIT_REVIEW_KIND,
     enqueue_pinned_memory_audit_job,
     enqueue_stale_conversation_review_jobs,
@@ -1105,14 +1107,20 @@ def prepare_memory_review_schedule(
 
     # A crash after creating review jobs but before admitting the occurrence
     # must reuse the saved jobs. Claimed jobs are retained for outcome review.
+    # The person's stale-conversation schedule also picks up pending fact-summary
+    # jobs made for that person whose post-turn dispatch was missed or unsigned.
+    allowed_review_kinds = {review_kind}
+    if review_kind == CONVERSATION_WINDOW_REVIEW_KIND:
+        allowed_review_kinds.add(FACT_SUMMARY_REVIEW_KIND)
     known_ids = {job.job_id for job in jobs}
     for job in agent._memory_review_store.list_review_jobs(limit=1000, owner_team_id=agent.team_id, owner_named_agent_type=MEM_REVIEW_AGENT_TYPE, pending_only=True):
+        job_review_kind = job.source_payload.get("review_kind")
         if (
             job.owner_team_id == agent.team_id
             and job.owner_named_agent_type == MEM_REVIEW_AGENT_TYPE
             and job.status in {"queued", "claimed"}
-            and job.source_payload.get("review_kind") == review_kind
-            and (review_kind == COREMEM_AUDIT_REVIEW_KIND or job.source_payload.get("canonical_user_id") == owner)
+            and job_review_kind in allowed_review_kinds
+            and (job_review_kind == COREMEM_AUDIT_REVIEW_KIND or job.source_payload.get("canonical_user_id") == owner)
         ):
             known_ids.add(job.review_job_id)
     prepared = scheduled_message.model_copy(deep=True)
