@@ -48,6 +48,8 @@ class TaskInfo:
         *,
         owner_person_id: Optional[str],
         protocol1_custody: bool = False,
+        protocol1_root_task_id: Optional[str] = None,
+        protocol1_origin: Optional[str] = None,
         awaiting_custody: bool = False,
         awaiting_custody_since: Optional[str] = None,
         custody_token: Optional[int] = None,
@@ -61,6 +63,12 @@ class TaskInfo:
         self.state = ProgressState.ACCEPTED
         self.restored_runtime_updated_at: Optional[str] = None
         self.protocol1_custody: bool = bool(protocol1_custody)
+        self.protocol1_root_task_id: Optional[str] = (
+            str(protocol1_root_task_id).strip() or None if protocol1_root_task_id is not None else None
+        )
+        self.protocol1_origin: Optional[str] = (
+            str(protocol1_origin).strip() or None if protocol1_origin is not None else None
+        )
         self.awaiting_custody: bool = bool(awaiting_custody)
         self.awaiting_custody_since: Optional[str] = awaiting_custody_since
         self.custody_token: Optional[int] = int(custody_token) if custody_token is not None else None
@@ -84,6 +92,8 @@ class TaskInfo:
         restored_runtime_updated_at: Optional[str] = None,
         *,
         protocol1_custody: bool = False,
+        protocol1_root_task_id: Optional[str] = None,
+        protocol1_origin: Optional[str] = None,
         awaiting_custody: bool = False,
         awaiting_custody_since: Optional[str] = None,
         custody_token: Optional[int] = None,
@@ -103,6 +113,12 @@ class TaskInfo:
         instance.state = state
         instance.restored_runtime_updated_at = restored_runtime_updated_at
         instance.protocol1_custody = bool(protocol1_custody)
+        instance.protocol1_root_task_id = (
+            str(protocol1_root_task_id).strip() or None if protocol1_root_task_id is not None else None
+        )
+        instance.protocol1_origin = (
+            str(protocol1_origin).strip() or None if protocol1_origin is not None else None
+        )
         instance.awaiting_custody = bool(awaiting_custody)
         instance.awaiting_custody_since = awaiting_custody_since
         instance.custody_token = int(custody_token) if custody_token is not None else None

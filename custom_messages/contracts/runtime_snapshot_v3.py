@@ -31,6 +31,8 @@ class TaskSnapshotRecord(SnapshotRecord):
     # and the task's first model turn waits while awaiting_custody is True until
     # custody.confirmed arrives from team_services.
     protocol1_custody: bool = False
+    protocol1_root_task_id: Optional[str] = None
+    protocol1_origin: Optional[str] = None
     awaiting_custody: bool = False
     awaiting_custody_since: Optional[str] = None
     custody_token: Optional[int] = Field(default=None, ge=1)

@@ -622,6 +622,8 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
         p1_meta,
         owner_person_id=None,
         protocol1_custody=True,
+        protocol1_root_task_id="task_root_1",
+        protocol1_origin="delegation",
         awaiting_custody=True,
         awaiting_custody_since=format_timestamp(NOW),
     )
@@ -658,6 +660,8 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
     snap = decode_runtime_snapshot(raw_row.runtime_state_json)
     assert len(snap.tasks) == 1
     assert snap.tasks[0].protocol1_custody is True
+    assert snap.tasks[0].protocol1_root_task_id == "task_root_1"
+    assert snap.tasks[0].protocol1_origin == "delegation"
     assert snap.tasks[0].awaiting_custody is True
     restored = restore_snapshot_state(
         [SnapshotSource(owner_agent_id="worker_1", updated_at=raw_row.updated_at, snapshot=snap)],
@@ -668,6 +672,8 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
     )
     restored_info = restored.task_state.tasks["task_p1_pool"]
     assert restored_info.protocol1_custody is True and restored_info.awaiting_custody is True
+    assert restored_info.protocol1_root_task_id == "task_root_1"
+    assert restored_info.protocol1_origin == "delegation"
 
     # 3. Admit a legacy (7b) task alongside it: legacy task DOES claim runtime_task_custody,
     # and get_next_task_to_process skips the awaiting_custody p1 task to run the ready legacy task!

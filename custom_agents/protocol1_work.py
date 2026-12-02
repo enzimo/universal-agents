@@ -1930,6 +1930,7 @@ class AgentProtocol1WorkBridge:
                 exc,
             )
             raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+        admission_started_at = self._clock()
         status = await self._invoke_on_agent_loop(
             lambda: self._on_task_request(decoded, delivery.admission)
         )
@@ -1945,9 +1946,11 @@ class AgentProtocol1WorkBridge:
                         root_task_id=decoded.root_task_id,
                         parent_task_id=decoded.parent_task_id,
                         origin=decoded.origin,
+                        admitted_at=admission_started_at,
+                        fresh_admission=True,
                     )
                 )
-            if custody_outcome != "dropped":
+            if custody_outcome == "awaiting":
                 await self.send_task_claimed(
                     task_id=decoded.task_id,
                     reply_target=decoded.reply_target,
@@ -4048,7 +4051,7 @@ async def _fail_expired_delegated_task_request(
     team_id: str,
     logger: logging.Logger,
 ) -> None:
-    """Close an expired unsent delegated ``task.request`` via ``end_unpublished_delegation`` (Step 1 open point)."""
+    """Close an expired unsent delegated ``task.request`` via ``end_unpublished_delegation`` (Step 1 / C27)."""
 
     raw_work = body.get("work")
     work: Mapping[str, Any] = raw_work if isinstance(raw_work, Mapping) else {}
@@ -4067,14 +4070,17 @@ async def _fail_expired_delegated_task_request(
         copy_published,
         entry.last_error or "expired",
     )
-    if owner_agent is None or not task_id or not parent_task_id:
-        return
-    task_manager = getattr(owner_agent, "task_manager", None)
-    if task_manager is None:
+    if not task_id or not parent_task_id:
         return
     from custom_agents.delegated_work_runtime import end_unpublished_delegation
 
     async def _close_delegation() -> None:
+        task_manager = getattr(owner_agent, "task_manager", None)
+        if task_manager is None:
+            raise RuntimeError(
+                f"Owner agent has no task_manager to handle expired task.request "
+                f"(task_id={task_id}, parent_task_id={parent_task_id})."
+            )
         outcome = await _run_task_manager_op(
             task_manager,
             lambda: end_unpublished_delegation(
@@ -4084,6 +4090,7 @@ async def _fail_expired_delegated_task_request(
                 error=entry.last_error or "expired",
             ),
         )
+        ended = bool(getattr(outcome, "ended", False))
         logger.info(
             "Processed expired unsent delegated task.request locally. "
             "event=agent_protocol1_delegated_task_expired_settled team_id=%s task_id=%s "
@@ -4092,15 +4099,21 @@ async def _fail_expired_delegated_task_request(
             task_id,
             parent_task_id,
             copy_published,
-            bool(getattr(outcome, "ended", False)),
+            ended,
             getattr(outcome, "claimed_by", None) or "-",
         )
+        if ended:
+            resume_parent = getattr(owner_agent, "_resume_parent_task_if_ready", None)
+            if callable(resume_parent):
+                result = resume_parent(parent_task_id)
+                if inspect.isawaitable(result):
+                    await result
+            elif hasattr(owner_agent, "_pending_work_requested") and hasattr(owner_agent, "_should_exit"):
+                from custom_agents.pending_work_runtime import schedule_pending_work
 
-    raw_loop: Any = getattr(owner_agent, "_runtime_loop", _MISSING_RUNTIME_LOOP)
-    current_loop = asyncio.get_running_loop()
-    if raw_loop is _MISSING_RUNTIME_LOOP or raw_loop is None or raw_loop is current_loop:
-        await _close_delegation()
-    elif not raw_loop.is_closed() and raw_loop.is_running():
+                schedule_pending_work(owner_agent)
+
+    try:
         await _run_on_owner_agent_loop(
             owner_agent,
             _close_delegation,
@@ -4109,6 +4122,18 @@ async def _fail_expired_delegated_task_request(
             request_id=entry.message_id,
             logger=logger,
         )
+    except Exception:
+        logger.warning(
+            "Could not process expired delegated task.request on owner agent loop; will retry. "
+            "event=agent_protocol1_delegated_task_expired_retry team_id=%s task_id=%s "
+            "parent_task_id=%s message_id=%s",
+            team_id,
+            task_id,
+            parent_task_id,
+            entry.message_id,
+            exc_info=True,
+        )
+        raise
 
 
 async def handle_agent_outbox_expired(

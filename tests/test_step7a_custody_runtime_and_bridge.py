@@ -289,6 +289,8 @@ async def test_pool_delegation_decision43_and_custody_confirmed_handshake(tmp_pa
             owner_person_id=decoded.canonical_user_id,
             replay_admission=admission,
             protocol1_custody=True,
+            protocol1_root_task_id=decoded.root_task_id,
+            protocol1_origin=decoded.origin,
             awaiting_custody=True,
             awaiting_custody_since=format_timestamp(clock.now),
         )
@@ -497,6 +499,8 @@ async def test_early_custody_buffer_moved_drop_timeout_handback_and_startup_rear
             owner_person_id=decoded.canonical_user_id,
             replay_admission=admission,
             protocol1_custody=True,
+            protocol1_root_task_id=decoded.root_task_id,
+            protocol1_origin=decoded.origin,
             awaiting_custody=True,
             awaiting_custody_since=format_timestamp(clock.now),
         )
@@ -1109,7 +1113,17 @@ async def test_handle_agent_outbox_expired_delegated_task_request_ends_unpublish
         MessageHeader(from_agent_id="lead_1", to_routing_path="Researcher", agent_signature=""),
         MessageMeta(from_agent_name="lead_1", to_named_agent_type="Researcher", is_response_requested=True),
     ) is not None
-    fake_lead = SimpleNamespace(id="lead_1", team_id=TEAM, task_manager=manager, _runtime_loop=None)
+    resumed_parents: list[str] = []
+
+    async def _resume_parent(parent_id: str) -> None:
+        resumed_parents.append(parent_id)
+
+    fake_lead = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        task_manager=manager,
+        _resume_parent_task_if_ready=_resume_parent,
+    )
     del_repo = delegated_tasks(fake_lead)
     record_publication(
         fake_lead,
@@ -1176,6 +1190,7 @@ async def test_handle_agent_outbox_expired_delegated_task_request_ends_unpublish
     sub_info = manager.get_task_info("sub_exp")
     assert sub_info is not None and sub_info.state == ProgressState.FAILED
     assert del_repo.get(TEAM, "sub_exp").status == DELEGATED_FAILED
+    assert resumed_parents == ["parent_exp"]
     assert any("copy_published=True" in rec.getMessage() for rec in caplog.records)
 
 
@@ -1258,3 +1273,846 @@ async def test_durable_receiver_handles_handler_frame_refused_and_custody_token_
         )
     )
     assert _task_custody_version_for(legacy_agent, "t_legacy") == 2
+
+
+@pytest.mark.asyncio
+async def test_c24_restart_rearm_and_admission_window_custody_confirmed_for_pool_and_system_work(
+    tmp_path: Path,
+) -> None:
+    """C24: persisted protocol1_root_task_id/origin survive restart rearm and admission window; remaining==0 times out directly."""
+
+    from custom_agents.runtime_snapshot_codec import SnapshotSource, restore_snapshot_state
+    from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
+    from storage.runtime_state_repository import create_runtime_state_repository
+
+    clock = _FakeClock(NOW)
+    env = _build_identities(tmp_path / "trust", clock)
+    trust: TrustStore = env["trust"]
+    gw_id: HostIdentity = env["gw"]
+    ts_id: HostIdentity = env["ts"]
+    worker_id: HostIdentity = env["worker"]
+
+    db_path = tmp_path / "c24_rearm.db"
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    worker_scope = f"agent:{TEAM}:worker_1"
+
+    # Worker 1 admits three awaiting_custody tasks and persists runtime snapshots:
+    # (1) delegated pool subtask whose root_task_id lives on the lead (not in worker_tm.task_state.tasks),
+    # (2) tokenless system_work task,
+    # (3) expired-while-down task whose awaiting_custody_since already exceeded ack_wait_seconds.
+    tm_before = TaskManager(storage_settings=storage)
+    tm_before.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
+    assert tm_before.add_task(
+        Task(
+            task_id="sub_rearm_pool",
+            parent_task_id="root_on_lead",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Delegated pool subtask",
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1", agent_signature=""),
+        MessageMeta(from_agent_name="lead_1", is_response_requested=True),
+        owner_person_id=None,
+        protocol1_custody=True,
+        protocol1_root_task_id="root_on_lead",
+        protocol1_origin="delegation",
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(clock.now),
+    )
+    assert tm_before.add_task(
+        Task(
+            task_id="sys_rearm_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="System maintenance work",
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1", agent_signature=""),
+        MessageMeta(from_agent_name="lead_1", is_response_requested=True),
+        owner_person_id=None,
+        protocol1_custody=True,
+        protocol1_root_task_id="sys_rearm_1",
+        protocol1_origin="system_work",
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(clock.now),
+    )
+    assert tm_before.add_task(
+        Task(
+            task_id="sub_expired_down",
+            parent_task_id="root_on_lead",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Expired while worker was down",
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1", agent_signature=""),
+        MessageMeta(from_agent_name="lead_1", is_response_requested=True),
+        owner_person_id=None,
+        protocol1_custody=True,
+        protocol1_root_task_id="root_on_lead",
+        protocol1_origin="delegation",
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(clock.now - timedelta(seconds=120)),
+    )
+
+    # Restore into a fresh TaskManager simulating restart.
+    repo = create_runtime_state_repository(storage)
+    rows = repo.load_task_runtime_by_owner("worker_1")
+    sources = [
+        SnapshotSource(
+            owner_agent_id="worker_1",
+            updated_at=row.updated_at,
+            snapshot=decode_runtime_snapshot(row.runtime_state_json),
+        )
+        for row in rows
+    ]
+    tm_after = TaskManager(storage_settings=storage)
+    tm_after.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
+    restored = restore_snapshot_state(
+        sources,
+        cancelled=set(),
+        plans_enabled=False,
+        objectives_enabled=False,
+        logger=tm_after._logger,
+    )
+    tm_after.task_state.tasks.update(restored.task_state.tasks)
+    tm_after.task_state.task_queue.extend(restored.task_state.task_queue)
+
+    confirmed: list[str] = []
+    dropped: list[tuple[str, str]] = []
+    timeout_handbacks: list[tuple[str, str, str]] = []
+    recovered_claims: list[tuple[str, str, str, Optional[str], bool]] = []
+
+    async def _on_timeout_handback(tid: str, rt: str, rid: str) -> None:
+        timeout_handbacks.append((tid, rt, rid))
+
+    coordinator = Protocol1CustodyCoordinator(
+        agent_id="worker_1",
+        task_manager=tm_after,
+        on_timeout_handback=_on_timeout_handback,
+        on_confirmed=confirmed.append,
+        on_dropped=lambda tid, reason: dropped.append((tid, reason)),
+        ack_wait_seconds=60.0,
+        clock=clock,
+    )
+
+    async def _send_recovered(tid: str, rt: str, rid: str, pid: Optional[str]) -> None:
+        # Verify _awaiting_meta was already populated BEFORE send_recovered_claim runs.
+        recovered_claims.append((tid, rt, rid, pid, tid in coordinator._awaiting_meta))
+
+    rearmed = await coordinator.rearm_awaiting_tasks_on_startup(send_recovered_claim=_send_recovered)
+    # Only the 2 live awaiting tasks are re-armed; the already-expired task times out directly with no recovered claim.
+    assert rearmed == 2
+    assert {row[0] for row in recovered_claims} == {"sub_rearm_pool", "sys_rearm_1"}
+    assert all(meta_present for *_, meta_present in recovered_claims)
+    assert tm_after.get_task_info("sub_expired_down") is None
+    assert timeout_handbacks == [("sub_expired_down", "agent", "lead_1")]
+    assert ("sub_expired_down", CONFIRMATION_TIMEOUT_REASON) in dropped
+
+    worker_bridge = create_agent_protocol1_work_bridge(
+        team_id=TEAM,
+        agent_id="worker_1",
+        agent_role="worker",
+        custody_coordinator=coordinator,
+        outbox_repository=outbox_repo,
+        replay_ledger=Protocol1ReplayLedger(storage, receiver_scope=worker_scope),
+        js=_FakeJetStream(),
+        owner_scope=f"host:{TEAM}:worker-host-1",
+        identity_provider=lambda: worker_id,
+        on_task_request=lambda _d, _a: asyncio.sleep(0, result=ReplayStatus.NEW),
+        person_resolver=lambda pref: "usr_alice" if pref == "p-alice11111111111111111" else None,
+        clock=clock,
+    )
+
+    # 1. Deliver valid custody.confirmed (bound_to.id == 'root_on_lead') for the restarted pool subtask.
+    root_auth = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref="p-alice11111111111111111",
+        root_task_id="root_on_lead",
+        request_id="req_rearm",
+        issued=clock.now,
+    )
+    pool_conf = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.confirmed",
+        team=TEAM,
+        body={
+            "task_id": "sub_rearm_pool",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        authority=root_auth,
+        issued_at=clock.now,
+    )
+    assert await worker_bridge.handle_control_delivery(
+        _make_delivery(
+            trust,
+            pool_conf,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+            receiver_scope=worker_scope,
+            now=clock.now,
+        )
+    ) is ReplayStatus.NEW
+    pool_info = tm_after.get_task_info("sub_rearm_pool")
+    assert pool_info is not None and pool_info.awaiting_custody is False
+    assert pool_info.owner_person_id == "usr_alice"
+    assert "sub_rearm_pool" in confirmed
+
+    # 2. Deliver valid tokenless custody.confirmed for the restarted system_work task.
+    sys_conf = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.confirmed",
+        team=TEAM,
+        body={
+            "task_id": "sys_rearm_1",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        issued_at=clock.now,
+    )
+    assert await worker_bridge.handle_control_delivery(
+        _make_delivery(
+            trust,
+            sys_conf,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+            receiver_scope=worker_scope,
+            now=clock.now,
+        )
+    ) is ReplayStatus.NEW
+    sys_info = tm_after.get_task_info("sys_rearm_1")
+    assert sys_info is not None and sys_info.awaiting_custody is False
+    assert "sys_rearm_1" in confirmed
+
+    # 3. Admission-window race: custody.confirmed arrives after TaskInfo commit, BEFORE register_awaiting_task.
+    assert tm_after.add_task(
+        Task(
+            task_id="sub_admit_win",
+            parent_task_id="root_on_lead",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Admission window race",
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1", agent_signature=""),
+        MessageMeta(from_agent_name="lead_1", is_response_requested=True),
+        owner_person_id=None,
+        protocol1_custody=True,
+        protocol1_root_task_id="root_on_lead",
+        protocol1_origin="delegation",
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(clock.now),
+    )
+    win_conf = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.confirmed",
+        team=TEAM,
+        body={
+            "task_id": "sub_admit_win",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        authority=root_auth,
+        issued_at=clock.now,
+    )
+    assert await worker_bridge.handle_control_delivery(
+        _make_delivery(
+            trust,
+            win_conf,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+            receiver_scope=worker_scope,
+            now=clock.now,
+        )
+    ) is ReplayStatus.NEW
+    # Subsequent register_awaiting_task sees the task is already confirmed and arms no timer.
+    assert await coordinator.register_awaiting_task(
+        "sub_admit_win",
+        reply_target="agent",
+        reply_id="lead_1",
+        root_task_id="root_on_lead",
+        parent_task_id="root_on_lead",
+        origin="delegation",
+        fresh_admission=True,
+    ) == "confirmed"
+    assert coordinator.active_timer_count == 0
+
+    # 4. Unpersisted subtask whose parent lives on another agent never misreports task_id as root_task_id.
+    from custom_agents.protocol1_custody_runtime import _resolve_root_task_id
+
+    assert tm_after.add_task(
+        Task(
+            task_id="sub_unpersisted_root",
+            parent_task_id="root_on_lead",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Legacy subtask snapshot without protocol1_root_task_id",
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1", agent_signature=""),
+        MessageMeta(from_agent_name="lead_1", is_response_requested=True),
+        owner_person_id=None,
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(clock.now),
+    )
+    unpersisted_info = tm_after.get_task_info("sub_unpersisted_root")
+    assert unpersisted_info is not None
+    assert _resolve_root_task_id(tm_after, unpersisted_info, None) is None
+    await coordinator.close()
+
+
+@pytest.mark.asyncio
+async def test_c25_late_custody_after_drop_does_not_corrupt_or_strand_redispatched_task(
+    tmp_path: Path,
+) -> None:
+    """C25: late attempt-1 custody.confirmed or custody.moved never corrupts or strands attempt-2 redispatch."""
+
+    clock = _FakeClock(NOW)
+    env = _build_identities(tmp_path / "trust", clock)
+    trust: TrustStore = env["trust"]
+    gw_id: HostIdentity = env["gw"]
+    ts_id: HostIdentity = env["ts"]
+    lead_id: HostIdentity = env["lead"]
+    lead_agent: str = env["lead_agent"]
+    worker_id: HostIdentity = env["worker"]
+    worker_type: str = env["worker_agent_type"]
+
+    db_path = tmp_path / "c25_redispatch.db"
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    lead_js = _FakeJetStream()
+    worker_js = _FakeJetStream()
+    worker_scope = f"agent:{TEAM}:worker_1"
+    worker_replay = Protocol1ReplayLedger(storage, receiver_scope=worker_scope)
+
+    worker_tm = TaskManager(storage_settings=storage)
+    worker_tm.set_owner_identity("worker_1", "Worker 1", TEAM, worker_type)
+    confirmed: list[str] = []
+    dropped: list[tuple[str, str]] = []
+
+    coordinator = Protocol1CustodyCoordinator(
+        agent_id="worker_1",
+        task_manager=worker_tm,
+        on_timeout_handback=lambda _tid, _rt, _rid: asyncio.sleep(0),
+        on_confirmed=confirmed.append,
+        on_dropped=lambda tid, reason: dropped.append((tid, reason)),
+        ack_wait_seconds=0.03,
+        clock=clock,
+    )
+
+    async def _admit(decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
+        task_req = decoded.envelope.msg_content
+        assert isinstance(task_req, Task)
+        _, status = admit_task_with_replay(
+            worker_tm,
+            task_req,
+            decoded.envelope.msg_header,
+            decoded.envelope.msg_meta,
+            owner_person_id=decoded.canonical_user_id,
+            replay_admission=admission,
+            protocol1_custody=True,
+            protocol1_root_task_id=decoded.root_task_id,
+            protocol1_origin=decoded.origin,
+            awaiting_custody=True,
+            awaiting_custody_since=format_timestamp(clock.now),
+        )
+        return status
+
+    lead_bridge = create_agent_protocol1_work_bridge(
+        team_id=TEAM,
+        agent_id=lead_agent,
+        agent_role="lead",
+        outbox_repository=outbox_repo,
+        replay_ledger=Protocol1ReplayLedger(storage, receiver_scope=f"lead:{TEAM}"),
+        js=lead_js,
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        identity_provider=lambda: lead_id,
+        on_task_request=lambda _d, _a: asyncio.sleep(0, result=ReplayStatus.NEW),
+        clock=clock,
+    )
+    worker_bridge = create_agent_protocol1_work_bridge(
+        team_id=TEAM,
+        agent_id="worker_1",
+        agent_role="worker",
+        pool_agent_type=worker_type,
+        pool_ready=lambda: True,
+        custody_coordinator=coordinator,
+        outbox_repository=outbox_repo,
+        replay_ledger=worker_replay,
+        js=worker_js,
+        owner_scope=f"host:{TEAM}:worker-host-1",
+        identity_provider=lambda: worker_id,
+        on_task_request=_admit,
+        person_resolver=lambda pref: "usr_alice" if pref == "p-alice11111111111111111" else None,
+        clock=clock,
+    )
+
+    root_auth = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref="p-alice11111111111111111",
+        root_task_id="root_c25",
+        request_id="req_c25",
+        issued=clock.now,
+    )
+
+    async def _dispatch_pool_to_worker(tid: str) -> None:
+        before = len(lead_js.published)
+        await lead_bridge.send_delegated_task_request(
+            task=Task(task_id=tid, parent_task_id="root_c25", task_type=MessageMetaType.REQUEST, problem_statement=tid),
+            target_kind="pool",
+            target_id=worker_type,
+            root_task_id="root_c25",
+            authority=root_auth,
+        )
+        prim_subj, prim_bytes, prim_headers = lead_js.published[before + 1]
+        delivery = _make_delivery(
+            trust,
+            SimpleNamespace(frame_text=prim_bytes.decode("utf-8"), subject=prim_subj, headers=prim_headers),
+            receiver=Receiver(INSTALLATION, TEAM, "pool", worker_type, worker_id.runtime, agent_role="worker"),
+            receiver_scope=worker_scope,
+            now=clock.now,
+        )
+        assert await worker_bridge.handle_pool_delivery(delivery) is ReplayStatus.NEW
+
+    # --- Case 1: Late custody.confirmed after timeout, then redispatch (attempt 2) ---
+    await _dispatch_pool_to_worker("sub_c25_conf")
+    await asyncio.sleep(0.06)
+    assert worker_tm.get_task_info("sub_c25_conf") is None
+    assert ("sub_c25_conf", CONFIRMATION_TIMEOUT_REASON) in dropped
+
+    # Delayed attempt-1 custody.confirmed (token=1, seq=1) arrives AFTER drop -> discarded, NOT buffered!
+    late_conf = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.confirmed",
+        team=TEAM,
+        body={
+            "task_id": "sub_c25_conf",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        authority=root_auth,
+        issued_at=clock.now,
+    )
+    assert await worker_bridge.handle_control_delivery(
+        _make_delivery(
+            trust,
+            late_conf,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+            receiver_scope=worker_scope,
+            now=clock.now,
+        )
+    ) is ReplayStatus.NEW
+    assert coordinator.buffered_event_count == 0
+
+    # Requester redispatches attempt 2 -> worker admits awaiting_custody=True and sends attempt-2 task.claimed.
+    clock.advance(5)
+    pub_before_a2 = len(worker_js.published)
+    await _dispatch_pool_to_worker("sub_c25_conf")
+    a2_info = worker_tm.get_task_info("sub_c25_conf")
+    assert a2_info is not None and a2_info.awaiting_custody is True and a2_info.custody_token is None
+    assert len(worker_js.published) == pub_before_a2 + 2  # copy + primary task.claimed sent for attempt 2
+    assert "sub_c25_conf" not in confirmed
+
+    # Attempt-2 custody.confirmed (token=2, seq=4) succeeds cleanly.
+    a2_conf = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.confirmed",
+        team=TEAM,
+        body={
+            "task_id": "sub_c25_conf",
+            "custody_token": 2,
+            "sequence": 4,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        authority=root_auth,
+        issued_at=clock.now,
+    )
+    assert await worker_bridge.handle_control_delivery(
+        _make_delivery(
+            trust,
+            a2_conf,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+            receiver_scope=worker_scope,
+            now=clock.now,
+        )
+    ) is ReplayStatus.NEW
+    a2_info = worker_tm.get_task_info("sub_c25_conf")
+    assert a2_info is not None and a2_info.awaiting_custody is False and a2_info.custody_token == 2
+    assert confirmed == ["sub_c25_conf"]
+
+    # --- Case 2: Late custody.moved after timeout/drop (and even pre-buffered before fresh admission) ---
+    await _dispatch_pool_to_worker("sub_c25_moved")
+    await asyncio.sleep(0.06)
+    assert worker_tm.get_task_info("sub_c25_moved") is None
+
+    late_moved = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.moved",
+        team=TEAM,
+        body={"task_id": "sub_c25_moved", "custody_token": 1, "sequence": 2, "reason": "claimed_elsewhere"},
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        issued_at=clock.now,
+    )
+    assert await worker_bridge.handle_control_delivery(
+        _make_delivery(
+            trust,
+            late_moved,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+            receiver_scope=worker_scope,
+            now=clock.now,
+        )
+    ) is ReplayStatus.NEW
+    assert coordinator.buffered_event_count == 0
+
+    # Also test a stale custody.moved that WAS buffered (e.g. after restart when _dropped_at is empty)
+    # before a fresh pool admission arrives -> fresh_admission=True discards it and still sends task.claimed!
+    pre_moved = sign_durable_frame(
+        identity=ts_id,
+        kind="custody.moved",
+        team=TEAM,
+        body={"task_id": "sub_c25_moved_restart", "custody_token": 1, "sequence": 2, "reason": "claimed_elsewhere"},
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        issued_at=clock.now,
+    )
+    assert await worker_bridge.handle_control_delivery(
+        _make_delivery(
+            trust,
+            pre_moved,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", worker_id.runtime, agent_role="worker"),
+            receiver_scope=worker_scope,
+            now=clock.now,
+        )
+    ) is ReplayStatus.NEW
+    assert coordinator.buffered_event_count == 1
+
+    clock.advance(5)
+    pub_before_m2 = len(worker_js.published)
+    await _dispatch_pool_to_worker("sub_c25_moved_restart")
+    m2_info = worker_tm.get_task_info("sub_c25_moved_restart")
+    assert m2_info is not None and m2_info.awaiting_custody is True
+    # Must NOT have dropped attempt 2 or skipped task.claimed!
+    assert len(worker_js.published) == pub_before_m2 + 2
+    assert coordinator.buffered_event_count == 0
+    await coordinator.close()
+
+
+@pytest.mark.asyncio
+async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_stale_token(
+    tmp_path: Path,
+) -> None:
+    """C26: verify_requester_task_handback handles STATE_QUEUED lag, post-redispatch redeliveries, spoofs, and stale tokens."""
+
+    clock = _FakeClock(NOW)
+    db_path = tmp_path / "c26_handback.db"
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    custody_repo = TeamCustodyRepository(storage)
+    lead_tm = TaskManager(storage_settings=storage)
+    lead_tm.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
+    fake_lead = SimpleNamespace(id="lead_1", team_id=TEAM, task_manager=lead_tm)
+    del_repo = delegated_tasks(fake_lead)
+    record_publication(
+        fake_lead,
+        subtask_id="sub_c26",
+        parent_task_id="root_c26",
+        named_agent_type="Researcher",
+        target_agent_name=None,
+        publish_sequence=None,
+    )
+
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="sub_c26",
+            root_task_id="root_c26",
+            parent_task_id="root_c26",
+            request_id="req_c26",
+            task_number=1,
+            origin="delegation",
+            requester_id="lead_1",
+            requester_target="agent",
+            target_kind="pool",
+            target_id="Researcher",
+            dispatch_message_id="msg_c26_1",
+            authority_token=None,
+            person_ref="p-alice11111111111111111",
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
+    )
+
+    def _hb(
+        sender: str,
+        *,
+        disposition: str = "not_started",
+        token: Optional[int] = None,
+    ) -> DecodedTaskHandback:
+        return DecodedTaskHandback(
+            handback_id=f"hb_{sender}_{token}",
+            task_id="sub_c26",
+            disposition=disposition,
+            launch_id=f"host-{sender}",
+            reason=CONFIRMATION_TIMEOUT_REASON,
+            custody_token=token,
+            interrupted_at=None,
+            scheduler_errors=(),
+            actions=(),
+            sender_agent_id=sender,
+            sender_runtime_id=f"host-{sender}",
+        )
+
+    # Case 1: team_services lagged so row is still STATE_QUEUED -> not_started with token=None defers,
+    # while interrupted/token-bearing handback is refused as not_holder.
+    with pytest.raises(DeferDelivery):
+        verify_requester_task_handback(custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_1", token=None))
+    with pytest.raises(DeliveryRefused) as q_bad:
+        verify_requester_task_handback(
+            custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_1", disposition="interrupted", token=1)
+        )
+    assert q_bad.value.reason == "not_holder"
+
+    # Worker 1 claims (token=1), hands back (STATE_HANDED_BACK, prior_holder='worker_1'), requester redispatches -> STATE_QUEUED.
+    custody_repo.process_claim(
+        team_id=TEAM,
+        task_id="sub_c26",
+        claimant_agent_id="worker_1",
+        claimant_runtime_id="host-worker_1",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=clock.now,
+    )
+    custody_repo.record_task_handback_copy(
+        team_id=TEAM,
+        task_id="sub_c26",
+        sender_agent_id="worker_1",
+        disposition="not_started",
+        handback_custody_token=None,
+        now=clock.now,
+    )
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="sub_c26",
+            root_task_id="root_c26",
+            parent_task_id="root_c26",
+            request_id="req_c26",
+            task_number=1,
+            origin="delegation",
+            requester_id="lead_1",
+            requester_target="agent",
+            target_kind="pool",
+            target_id="Researcher",
+            dispatch_message_id="msg_c26_2",
+            authority_token=None,
+            person_ref="p-alice11111111111111111",
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
+    )
+
+    # Case 2: After redispatch back to STATE_QUEUED (prior_holder='worker_1'), redelivered handback returns False.
+    assert verify_requester_task_handback(custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_1", token=None)) is False
+
+    # Case 3: Worker 2 claims attempt 2 (STATE_CLAIMED, holder='worker_2', prior_holder='worker_1', token=2).
+    # Prior holder redelivery returns False; unrelated worker_3 is refused as not_holder!
+    custody_repo.process_claim(
+        team_id=TEAM,
+        task_id="sub_c26",
+        claimant_agent_id="worker_2",
+        claimant_runtime_id="host-worker_2",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=clock.now,
+    )
+    assert verify_requester_task_handback(custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_1", token=1)) is False
+    with pytest.raises(DeliveryRefused) as spoof_exc:
+        verify_requester_task_handback(custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_3", token=2))
+    assert spoof_exc.value.reason == "not_holder"
+
+    # Case 4: Stale custody_token rejected with DeliveryRefused('stale_custody') on BOTH STATE_CLAIMED and STATE_HANDED_BACK.
+    with pytest.raises(DeliveryRefused) as stale_claimed:
+        verify_requester_task_handback(
+            custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_2", disposition="interrupted", token=1)
+        )
+    assert stale_claimed.value.reason == "stale_custody"
+    assert stale_claimed.value.current_custody_token == 2
+    with pytest.raises(DeliveryRefused) as none_claimed:
+        verify_requester_task_handback(
+            custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_2", disposition="not_started", token=None)
+        )
+    assert none_claimed.value.reason == "stale_custody"
+
+    # Valid attempt-2 handback (token=2) defers while claimed, then succeeds once team_services commits handed_back.
+    with pytest.raises(DeferDelivery):
+        verify_requester_task_handback(
+            custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_2", disposition="interrupted", token=2)
+        )
+    custody_repo.record_task_handback_copy(
+        team_id=TEAM,
+        task_id="sub_c26",
+        sender_agent_id="worker_2",
+        disposition="interrupted",
+        handback_custody_token=2,
+        now=clock.now,
+    )
+    with pytest.raises(DeliveryRefused) as stale_hb:
+        verify_requester_task_handback(
+            custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_2", disposition="interrupted", token=1)
+        )
+    assert stale_hb.value.reason == "stale_custody"
+    del_repo.record_claim(
+        team_id=TEAM,
+        task_id="sub_c26",
+        worker_agent_id="worker_2",
+        worker_agent_name="Worker 2",
+        claimed_at=clock.now,
+    )
+    assert verify_requester_task_handback(
+        custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_2", disposition="interrupted", token=2)
+    ) is True
+
+
+@pytest.mark.asyncio
+async def test_c27_expired_delegated_task_request_retries_unavailable_loop_and_wakes_parent(
+    tmp_path: Path,
+) -> None:
+    """C27: expired delegated task.request raises retryable RuntimeError when agent/loop unavailable and wakes parent when ready."""
+
+    db_path = tmp_path / "c27_expired.db"
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    manager = TaskManager(storage_settings=storage)
+    manager.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
+    parent = Task(task_id="parent_c27", task_type=MessageMetaType.REQUEST, problem_statement="Parent")
+    assert manager.add_task(
+        parent,
+        MessageHeader(from_agent_id="gateway", to_routing_path="lead_1", agent_signature=""),
+        MessageMeta(from_agent_name="gateway", is_response_requested=True),
+        owner_person_id="usr_alice",
+    )
+    sub = Task(task_id="sub_c27", parent_task_id="parent_c27", task_type=MessageMetaType.REQUEST, problem_statement="Sub")
+    assert manager.add_subtask(
+        "parent_c27",
+        sub,
+        MessageHeader(from_agent_id="lead_1", to_routing_path="Researcher", agent_signature=""),
+        MessageMeta(from_agent_name="lead_1", to_named_agent_type="Researcher", is_response_requested=True),
+    ) is not None
+    base_lead = SimpleNamespace(id="lead_1", team_id=TEAM, task_manager=manager)
+    del_repo = delegated_tasks(base_lead)
+    record_publication(
+        base_lead,
+        subtask_id="sub_c27",
+        parent_task_id="parent_c27",
+        named_agent_type="Researcher",
+        target_agent_name=None,
+        publish_sequence=None,
+    )
+
+    body = build_delegated_task_request_body(
+        task_id="sub_c27",
+        target_kind="pool",
+        target_id="Researcher",
+        instructions="Sub",
+        root_task_id="parent_c27",
+        reply_target="agent",
+        reply_id="lead_1",
+        parent_task_id="parent_c27",
+    )
+    entry = DurableOutboxEntry(
+        message_id="msg_c27",
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        team_id=TEAM,
+        kind="task.request",
+        task_id="sub_c27",
+        root_task_id="parent_c27",
+        correlation={"task_id": "sub_c27", "parent_task_id": "parent_c27", "agent_id": "lead_1"},
+        primary_subject=f"ua.v1.{TEAM}.work.pool.Researcher",
+        primary_headers={},
+        primary_frame_text=json.dumps({"kind": "task.request", "body": body}),
+        primary_idempotency_key="idem_c27",
+        primary_published_at_utc=None,
+        copy_message_id="msg_c27_copy",
+        copy_subject=f"ua.v1.{TEAM}.work.team",
+        copy_headers={},
+        copy_frame_text="{}",
+        copy_idempotency_key="idem_c27_copy",
+        copy_published_at_utc=NOW,
+        status="expired",
+        attempt_count=3,
+        next_attempt_at_utc=NOW,
+        created_at_utc=NOW - timedelta(minutes=5),
+        expires_at_utc=NOW,
+        authority_expires_at_utc=NOW,
+        effective_expires_at_utc=NOW,
+        last_error_code="timeout",
+        last_error="primary publish timed out",
+        last_logged_reason=None,
+        last_logged_at_utc=None,
+        expired_at_utc=NOW,
+        failure_reported_at_utc=None,
+        report_attempt_count=0,
+        next_report_at_utc=None,
+        updated_at_utc=NOW,
+    )
+
+    # 1. Missing owner_agent raises retryable RuntimeError and leaves subtask untouched.
+    with pytest.raises(RuntimeError):
+        await handle_agent_outbox_expired(
+            entry,
+            team_id=TEAM,
+            outbox_provider=lambda: None,
+            agent_lookup=lambda _aid: None,
+        )
+    assert del_repo.get(TEAM, "sub_c27").status == DELEGATED_QUEUED
+
+    # 2. Stopped or None _runtime_loop raises retryable RuntimeError and leaves subtask untouched.
+    stopped_loop = asyncio.new_event_loop()
+    stopped_loop.close()
+    for bad_loop in (None, stopped_loop):
+        lead_stopped = SimpleNamespace(id="lead_1", team_id=TEAM, task_manager=manager, _runtime_loop=bad_loop)
+        with pytest.raises(RuntimeError):
+            await handle_agent_outbox_expired(
+                entry,
+                team_id=TEAM,
+                outbox_provider=lambda: None,
+                agent_lookup=lambda _aid, _a=lead_stopped: _a,
+            )
+    assert del_repo.get(TEAM, "sub_c27").status == DELEGATED_QUEUED
+
+    # 3. Once the owner agent's loop is running, recovery closes the delegation and wakes the waiting parent.
+    resumed: list[str] = []
+
+    async def _resume_parent(parent_id: str) -> None:
+        resumed.append(parent_id)
+
+    live_lead = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        task_manager=manager,
+        _runtime_loop=asyncio.get_running_loop(),
+        _resume_parent_task_if_ready=_resume_parent,
+    )
+    await handle_agent_outbox_expired(
+        entry,
+        team_id=TEAM,
+        outbox_provider=lambda: None,
+        agent_lookup=lambda _aid: live_lead,
+    )
+    assert manager.get_task_info("sub_c27").state == ProgressState.FAILED
+    assert del_repo.get(TEAM, "sub_c27").status == DELEGATED_FAILED
+    assert resumed == ["parent_c27"]
