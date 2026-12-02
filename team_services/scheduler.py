@@ -43,6 +43,7 @@ from custom_agents.schedule_store import (
 )
 from custom_agents.task_context_runtime import inactive_owner
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
+from custom_messages.enums import SystemScheduleKind
 from custom_messages.system_schedules import is_system_work_kind
 from custom_messages.wire.authority_bindings import (
     AuthorityTokenRecord,
@@ -79,6 +80,13 @@ class PermitPassResult:
     issued: list[str] = field(default_factory=list)
     renewed: list[str] = field(default_factory=list)
     refused: dict[str, str] = field(default_factory=dict)
+
+
+_MEMORY_REVIEW_KINDS = frozenset({
+    SystemScheduleKind.MEMORY_REVIEW_COREMEM,
+    SystemScheduleKind.MEMORY_REVIEW_USERMEM,
+    SystemScheduleKind.MEMORY_REVIEW_STALE_CONVERSATIONS,
+})
 
 
 def _is_system_work(schedule: ScheduledMessage) -> bool:
@@ -175,10 +183,25 @@ class SchedulerOperations:
         body = verified.raw["body"]
         request_id = str(body["request_id"])
         schedule_id = str(body["schedule_id"])
-        claim_token = str(body["claim_token"])
+        raw_claim_token = body.get("claim_token")
+        claim_token = str(raw_claim_token) if isinstance(raw_claim_token, str) and raw_claim_token else None
+        raw_purpose = body.get("claim_purpose")
+        claim_purpose = str(raw_purpose) if isinstance(raw_purpose, str) and raw_purpose else "claim"
+        raw_root_task_id = body.get("root_task_id")
+        requested_root_task_id = (
+            str(raw_root_task_id) if isinstance(raw_root_task_id, str) and raw_root_task_id else None
+        )
         scheduled_job_id = str(body["scheduled_job_id"])
         heartbeat_item_id = body.get("heartbeat_item_id")
         asking_agent = verified.frame.issuer.agent
+        certificate = getattr(verified, "certificate", None)
+        session = getattr(verified, "session", None)
+        sender_roles = frozenset(certificate.roles) if certificate is not None else frozenset()
+        session_role = (
+            str(session.agent_role)
+            if session is not None and isinstance(getattr(session, "agent_role", None), str)
+            else None
+        )
         now = self._clock().astimezone(timezone.utc)
 
         try:
@@ -186,9 +209,13 @@ class SchedulerOperations:
                 request_id=request_id,
                 schedule_id=schedule_id,
                 claim_token=claim_token,
+                claim_purpose=claim_purpose,
+                requested_root_task_id=requested_root_task_id,
                 scheduled_job_id=scheduled_job_id,
                 heartbeat_item_id=str(heartbeat_item_id) if heartbeat_item_id else None,
                 asking_agent=str(asking_agent) if asking_agent else "",
+                sender_roles=sender_roles,
+                session_role=session_role,
                 now=now,
             )
         except Exception:
@@ -229,10 +256,14 @@ class SchedulerOperations:
         *,
         request_id: str,
         schedule_id: str,
-        claim_token: str,
+        claim_token: Optional[str],
+        claim_purpose: str,
+        requested_root_task_id: Optional[str],
         scheduled_job_id: str,
         heartbeat_item_id: Optional[str],
         asking_agent: str,
+        sender_roles: frozenset[str],
+        session_role: Optional[str],
         now: datetime,
     ) -> dict[str, Any]:
         identity = self._identity_fn()
@@ -244,10 +275,37 @@ class SchedulerOperations:
         schedule = self._store.get_scheduled_message(schedule_id)
         if schedule is None:
             return {"outcome": "not_found", "message": f"Schedule {schedule_id} was not found."}
-        if not self._store.holds_claim(
-            schedule_id, claim_token=claim_token, claimer_agent_id=asking_agent, now=now
-        ):
-            return {"outcome": "claim_not_held", "message": "The schedule claim is not held by this agent."}
+
+        if claim_purpose == "claim":
+            if not claim_token or not self._store.holds_claim(
+                schedule_id, claim_token=claim_token, claimer_agent_id=asking_agent, now=now
+            ):
+                return {"outcome": "claim_not_held", "message": "The schedule claim is not held by this agent."}
+        elif claim_purpose in ("lead_memory_review", "lead_owner_escalation"):
+            # C04: non-claim signing is restricted strictly to lead sessions on lead_host.
+            if "lead_host" not in sender_roles or session_role != "lead":
+                return {
+                    "outcome": "claim_not_held",
+                    "message": "Only a lead session on a lead host may request non-claim run context signing.",
+                }
+            if schedule_stopped_reason(schedule, now) is not None:
+                return {"outcome": "schedule_stopped", "message": "The schedule is paused, turned off, or ended."}
+            kind = effective_system_schedule_kind(schedule)
+            if claim_purpose == "lead_memory_review":
+                if not is_system_managed_schedule(schedule) or kind not in _MEMORY_REVIEW_KINDS:
+                    return {
+                        "outcome": "claim_not_held",
+                        "message": "lead_memory_review signing requires an active memory-review system schedule.",
+                    }
+            else:
+                if not (is_system_managed_schedule(schedule) and _is_system_work(schedule)):
+                    return {
+                        "outcome": "claim_not_held",
+                        "message": "lead_owner_escalation signing requires an active maintenance system schedule.",
+                    }
+        else:
+            return {"outcome": "claim_not_held", "message": f"Unsupported claim_purpose {claim_purpose!r}."}
+
         if schedule_stopped_reason(schedule, now) is not None:
             return {"outcome": "schedule_stopped", "message": "The schedule is paused, turned off, or ended."}
 
@@ -259,8 +317,31 @@ class SchedulerOperations:
         if target_error is not None:
             return target_error
 
-        root_task_id = f"run_{uuid4().hex}"
+        root_task_id = requested_root_task_id or f"run_{uuid4().hex}"
         owner_id = owner_canonical_user_id_for_schedule(schedule)
+        if claim_purpose == "lead_owner_escalation":
+            # Maintenance escalations act for the schedule's active vouched administrator owner (C04).
+            if not owner_id:
+                return {"outcome": "owner_inactive", "message": "The maintenance schedule has no owner."}
+            owner: PersonNow = self._people.person(owner_id)
+            if inactive_owner(owner, schedule_id=scheduled_job_id) or not owner.active:
+                return {"outcome": "owner_inactive", "message": "The schedule's owner is not active."}
+            person_ref = _person_ref_of(self._people, owner_id)
+            if person_ref is None:
+                return {"outcome": "owner_inactive", "message": "The schedule's owner has no person reference."}
+            if not is_schedule_vouched(schedule_id, schedule, store=self._store):
+                return {"outcome": "claim_not_held", "message": "The maintenance schedule owner is not vouched."}
+            token = root_task_token(
+                identity,
+                team=self._team_id,
+                root_task_id=root_task_id,
+                request_id=f"{SCHEDULE_RUN_CONTEXT_PREFIX}{uuid4().hex}",
+                person_ref=person_ref,
+                schedule_id=scheduled_job_id,
+                issued=now,
+            )
+            return {"outcome": "ok", "system_work": False, "authority": token}
+
         if _is_system_work(schedule) or not owner_id:
             token = root_task_token(
                 identity,
@@ -272,7 +353,7 @@ class SchedulerOperations:
                 issued=now,
             )
             return {"outcome": "ok", "system_work": True, "authority": token}
-        owner: PersonNow = self._people.person(owner_id)
+        owner = self._people.person(owner_id)
         if inactive_owner(owner, schedule_id=scheduled_job_id) or not owner.active:
             return {"outcome": "owner_inactive", "message": "The schedule's owner is not active."}
         person_ref = _person_ref_of(self._people, owner_id)

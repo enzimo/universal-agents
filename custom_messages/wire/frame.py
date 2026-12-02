@@ -930,11 +930,15 @@ def _verify_binding(raw: Mapping[str, Any], frame: Frame, spec: KindSpec, sender
     binding = next((item for item in spec.authority_binding if item.type == bound.type), None)
     if binding is None:
         raise FrameRefused("bad_authority", f"{spec.name} takes no token bound to a {bound.type}", at="/authority/bound_to/type")
-    if is_schedule_permit_binding(bound.id) and spec.name != "schedules.install":
+    bound_request_id = getattr(bound, "request_id", None)
+    if spec.name != "schedules.install" and (
+        is_schedule_permit_binding(bound.id)
+        or (isinstance(bound_request_id, str) and is_schedule_permit_binding(bound_request_id))
+    ):
         raise FrameRefused(
             "bad_authority",
             f"a schedule permit token is not accepted on {spec.name}",
-            at="/authority/bound_to/id",
+            at="/authority/bound_to/id" if is_schedule_permit_binding(bound.id) else "/authority/bound_to/request_id",
         )
     if binding.senders is not None:
         presenters = set(binding.senders) & set(spec.senders_by_target.get(frame.audience.target, spec.senders))

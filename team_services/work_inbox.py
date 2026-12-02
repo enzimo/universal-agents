@@ -52,6 +52,7 @@ from storage.blob_index_repository import AllowedRequestHolderRole
 from storage.protocol1_durable_repository import DurableOutboxEntry, Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from team_services.blobs import BlobService
+from team_services.custody import TeamCustodyService
 from team_services.service import OperationFamily
 
 _LOGGER = logging.getLogger(__name__)
@@ -109,6 +110,7 @@ class TeamWorkInbox:
         outbox_repository: Protocol1DurableOutboxRepository,
         replay_ledger: Protocol1ReplayLedger,
         blobs: Optional[BlobService] = None,
+        custody: Optional[TeamCustodyService] = None,
         outbox: Optional[Protocol1DurableOutbox] = None,
         on_expired: Optional[ExpiredCallback] = None,
         refresh_trust_fn: Optional[Callable[[], Any]] = None,
@@ -123,6 +125,7 @@ class TeamWorkInbox:
         self._outbox_repository = outbox_repository
         self._replay_ledger = replay_ledger
         self._blobs = blobs
+        self._custody = custody
         self._outbox = outbox
         self._on_expired = on_expired
         self._refresh_trust_fn = refresh_trust_fn
@@ -132,14 +135,22 @@ class TeamWorkInbox:
         self._logger = logger
 
     def family(self) -> OperationFamily:
-        """Expose this durable work inbox as a background runner + upkeep for ``team_services.process``."""
+        """Expose this durable work inbox as a background runner, startup prepare, and upkeep."""
 
-        return OperationFamily(handlers={}, run=self.run, upkeep=self.maintain)
+        return OperationFamily(handlers={}, run=self.run, upkeep=self.maintain, prepare=self.prepare)
+
+    async def prepare(self) -> None:
+        """Reconcile ``UA1_TEAM_VIEW_<team>`` task entries under the team lock before serving."""
+
+        if self._custody is not None:
+            await self._custody.prepare()
 
     async def maintain(self, *, outbox_retention: timedelta = timedelta(days=1)) -> None:
-        """Prune completed outbox entries and expired replay-ledger rows (F14 / DI-8)."""
+        """Prune completed outbox entries, expire unsent task copies, and flush dirty team-view rows."""
 
         now = self._clock()
+        if self._custody is not None:
+            await self._custody.maintain()
         await asyncio.to_thread(
             self._outbox_repository.prune_completed,
             older_than_utc=now - outbox_retention,
@@ -166,9 +177,29 @@ class TeamWorkInbox:
         if kind == "delivery.receipt":
             return await self._handle_delivery_receipt(delivery)
         if kind == "task.request":
+            if self._custody is not None:
+                return await self._custody.handle_task_request_copy(delivery)
             return await self._handle_task_request_copy(delivery)
+        if kind == "task.claimed":
+            if self._custody is not None:
+                return await self._custody.handle_task_claimed(delivery)
+            raise DeliveryRefused("task_unknown")
         if kind == "task.result":
+            if self._custody is not None:
+                return await self._custody.handle_task_result_copy(delivery)
             return await self._handle_task_result_copy(delivery)
+        if kind == "task.handback":
+            if self._custody is not None:
+                return await self._custody.handle_task_handback_copy(delivery)
+            raise DeliveryRefused("task_unknown")
+        if kind == "task.progress":
+            if self._custody is not None:
+                return await self._custody.handle_task_progress_copy(delivery)
+            raise DeliveryRefused("task_unknown")
+        if kind == "task.account":
+            if self._custody is not None:
+                return await self._custody.handle_task_account_copy(delivery)
+            raise DeliveryRefused("task_unknown")
         if kind == "delivery.refused":
             return await self._handle_delivery_refused(delivery)
         self._logger.warning(
@@ -201,6 +232,8 @@ class TeamWorkInbox:
             replay_admission=delivery.admission,
         )
         if status is ReplayStatus.NEW:
+            if self._custody is not None and task_id:
+                await self._custody.handle_delivery_receipt_cleanup(task_id)
             if updated_turn is None:
                 self._logger.warning(
                     "Protocol 1 delivery.receipt did not match a conversation turn. "

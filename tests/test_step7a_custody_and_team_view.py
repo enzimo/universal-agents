@@ -1,0 +1,1522 @@
+"""Unit, concurrency, PostgreSQL, and 0.9 upgrade tests for Step 7a Checkpoint 2:
+team-services custody store, UA1_TEAM_VIEW_<team> task writer, TeamWorkInbox custody
+integration, expired-unsent copy sweep, person departure cleanup, #227 F18 holder
+checks on schedules.install, and run_context.sign root_task_id / claim_purpose.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Optional
+
+import pytest
+from nats.js.errors import KeyNotFoundError, KeyWrongLastSequenceError
+
+from access_control.people_directory import PeopleDirectory
+from custom_agents.conversation_store import ConversationStore
+from custom_agents.schedule_store import ScheduleStore
+from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
+from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire.frame import FrameRefused
+from custom_messages.wire.models import MISSING
+from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
+from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from custom_transport.protocol1.durable_receiver import (
+    DeferDelivery,
+    DeliveryRefused,
+    DurableDelivery,
+)
+from custom_transport.protocol1.state_records import StateRecords, require_record_key
+from custom_transport.protocol1.trust_state import PersistentTrustStore
+from storage.access_repository import AccessRepository
+from storage.config import SqliteStorageSettings, StorageSettings
+from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.runtime_state_repository import create_runtime_state_repository
+from storage.schedule_occurrences import ScheduleOccurrenceV1
+from storage.task_custody_repository import CUSTODY_TABLE as LEGACY_TABLE
+from storage.task_custody_repository import ensure_schema as ensure_legacy_custody_schema
+from storage.team_custody_repository import (
+    LEGACY_MIGRATION_REQUESTER,
+    STATE_CANCELLED,
+    STATE_CLAIMED,
+    STATE_COMPLETED,
+    STATE_EXPIRED_UNSENT,
+    STATE_FAILED,
+    STATE_HANDED_BACK,
+    STATE_QUEUED,
+    NewTaskCustodyRequest,
+    TeamCustodyRepository,
+)
+from team_services.custody import TeamCustodyService
+from team_services.dead_letters import TeamPersonDepartureService
+from team_services.scheduler import SchedulerOperations
+from team_services.schedules import ScheduleOperations
+from team_services.team_view import TeamViewTaskWriter, team_view_task_key
+from team_services.work_inbox import TeamWorkInbox
+from tests.broker_access_support import (
+    broker_gateway_identity,
+    broker_people_store,
+    broker_person_ref,
+    broker_scheduler_identity,
+    forget_task_context_keys,
+)
+from tests.message_contract_support import NOW as FIXTURE_NOW
+from tests.scheduled_run_support import _verified_team_frame
+from tests.test_pinned_memory_stale_edits import BACKENDS
+from tests.test_pinned_memory_stale_edits import _storage as backend_storage
+from tests.test_protocol1_durable_receiver import (
+    INSTALLATION,
+    TEAM,
+    _build_trust_and_hosts,
+    _FakeClock,
+    example_identity,
+)
+
+NOW = FIXTURE_NOW
+
+
+def _make_identities(tmp_path: Path, clock: _FakeClock) -> tuple[PersistentTrustStore, Any, Any, Any]:
+    store, gw_id, lead_id, _, _, _ = _build_trust_and_hosts(tmp_path, clock)
+    services_id = example_identity("team-services-1", "test-services-key-1", 2)
+    persistent = PersistentTrustStore(store, tmp_path / "services-trust.json")
+    return persistent, services_id, gw_id, lead_id
+
+
+class _InMemoryKVEntry:
+    def __init__(self, key: str, value: bytes, revision: int) -> None:
+        self.key = key
+        self.value = value
+        self.revision = revision
+
+
+class _InMemoryKVBucket:
+    def __init__(self) -> None:
+        self.entries: dict[str, tuple[int, bytes]] = {}
+        self.next_rev = 1
+        self.fail_puts = False
+
+    async def put(self, key: str, value: bytes) -> int:
+        if self.fail_puts:
+            raise RuntimeError("simulated transient KV failure")
+        rev = self.next_rev
+        self.next_rev += 1
+        self.entries[key] = (rev, value)
+        return rev
+
+    async def get(self, key: str) -> _InMemoryKVEntry:
+        found = self.entries.get(key)
+        if found is None:
+            raise KeyNotFoundError()
+        return _InMemoryKVEntry(key, found[1], found[0])
+
+    async def delete(self, key: str, *, last: Optional[int] = None) -> None:
+        found = self.entries.get(key)
+        if found is None:
+            raise KeyNotFoundError()
+        if last is not None and found[0] != last:
+            raise KeyWrongLastSequenceError()
+        del self.entries[key]
+
+
+class _InMemoryKVJetStream:
+    def __init__(self) -> None:
+        self.buckets: dict[str, _InMemoryKVBucket] = {}
+        self.published: list[tuple[str, bytes, dict[str, str]]] = []
+
+    async def key_value(self, name: str) -> _InMemoryKVBucket:
+        return self.buckets.setdefault(name, _InMemoryKVBucket())
+
+    async def publish(
+        self,
+        subject: str,
+        payload: bytes,
+        *,
+        headers: Optional[dict[str, str]] = None,
+        timeout: float = 5.0,
+    ) -> Any:
+        _ = timeout
+        self.published.append((subject, payload, dict(headers or {})))
+        return SimpleNamespace(stream="UA1_TEST", seq=len(self.published))
+
+
+class _InMemoryStateRecords(StateRecords):
+    """StateRecords backed by ``_InMemoryKVJetStream`` with direct key listing."""
+
+    async def keys(self, record: str, prefix: str, *, team: Optional[str] = None) -> list[str]:
+        bucket_name = self._bucket_name(record, team=team)
+        bucket = await self._js.key_value(bucket_name)
+        return sorted(k for k in bucket.entries if k.startswith(prefix))
+
+
+def _make_outbox(
+    storage: StorageSettings,
+    identity: Any,
+    js: Any,
+    clock: _FakeClock,
+) -> tuple[Protocol1DurableOutboxRepository, Protocol1DurableOutbox]:
+    repo = Protocol1DurableOutboxRepository(storage)
+    outbox = Protocol1DurableOutbox(
+        repo,
+        js,
+        owner_scope=f"team_services:{TEAM}",
+        identity_provider=lambda: identity,
+        clock=lambda: clock.now,
+    )
+    return repo, outbox
+
+
+def _admission(message_id: str, *, kind: str = "task.claimed", digest: Optional[str] = None) -> ReplayAdmission:
+    return ReplayAdmission(
+        receiver_scope=f"team~{TEAM}",
+        installation=INSTALLATION,
+        runtime="worker-host-1",
+        membership_epoch=1,
+        message_id=message_id,
+        kind=kind,
+        frame_digest=digest or f"digest_{message_id}",
+        idempotency_key=f"{kind}:{message_id}",
+        admitted_at_utc=NOW,
+        keep_until_utc=NOW + timedelta(days=7),
+    )
+
+
+def _delivery_from_signed(
+    *,
+    verified: Any,
+    now: datetime,
+    scope: str = f"team~{TEAM}",
+) -> DurableDelivery:
+    return DurableDelivery(
+        verified=verified,
+        admission=ReplayAdmission.from_verified(scope, verified, now=now),
+        message=SimpleNamespace(metadata=SimpleNamespace(sequence=SimpleNamespace(stream=1), num_delivered=1)),
+        stored_at=now,
+        arrived_on=f"ua.v1.{TEAM}.sender.work.team",
+    )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_custody_repository_racing_pool_claims_single_winner_and_atomic_outbox(
+    backend: str, tmp_path: Path
+) -> None:
+    """SQLite BEGIN IMMEDIATE + PostgreSQL SELECT FOR UPDATE: exactly one winner on racing pool claims."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        clock = _FakeClock(NOW)
+        _, services_id, _, _ = _make_identities(tmp_path / "trust", clock)
+        js = _InMemoryKVJetStream()
+        outbox_repo, outbox = _make_outbox(storage, services_id, js, clock)
+        custody = TeamCustodyRepository(storage)
+
+        auth_token = {"token_id": "tok_pool_1", "person": "person_ada", "bound_to": {"type": "root_task", "id": "task_root_1"}}
+        status, row, changed = custody.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="task_pool_race",
+                root_task_id="task_root_1",
+                parent_task_id="task_root_1",
+                request_id="req_1",
+                task_number=2,
+                origin="delegation",
+                requester_id="lead",
+                requester_target="agent",
+                target_kind="pool",
+                target_id="researcher",
+                dispatch_message_id="msg_dispatch_1",
+                authority_token=auth_token,
+                person_ref="person_ada",
+                schedule_id=None,
+                objective_id="obj_1",
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW,
+            ),
+            replay_admission=_admission("msg_dispatch_1", kind="task.request"),
+        )
+        assert status is ReplayStatus.NEW and changed is True
+        assert row is not None and row.state == STATE_QUEUED and row.authority_token == auth_token
+
+        def _race_claim(idx: int) -> Any:
+            agent_id = f"researcher-{idx}"
+            window = {"renewed_by": "host_record", "seconds": 300}
+            audience = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": agent_id}
+            return custody.process_claim(
+                team_id=TEAM,
+                task_id="task_pool_race",
+                claimant_agent_id=agent_id,
+                claimant_runtime_id=f"worker-host-{idx}",
+                claimant_agent_type="researcher",
+                claimant_roles=frozenset({"worker_host"}),
+                claimant_agent_types=frozenset({"researcher"}),
+                claimant_session_role="worker",
+                custody_window=window,
+                now=NOW + timedelta(seconds=1),
+                replay_admission=_admission(f"claim_{idx}"),
+                build_confirmed_outbox=lambda rec: outbox.prepare_entry(
+                    kind="custody.confirmed",
+                    team=TEAM,
+                    body={
+                        "task_id": rec.task_id,
+                        "custody_token": rec.custody_token,
+                        "sequence": rec.custody_sequence,
+                        "reason": "claimed",
+                        "custody_window": window,
+                    },
+                    audience=audience,
+                ),
+                build_moved_outbox=lambda rec, reason: outbox.prepare_entry(
+                    kind="custody.moved",
+                    team=TEAM,
+                    body={
+                        "task_id": rec.task_id,
+                        "custody_token": rec.custody_token,
+                        "sequence": rec.custody_sequence,
+                        "reason": reason,
+                    },
+                    audience=audience,
+                ),
+            )
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            outcomes = list(pool.map(_race_claim, range(1, 7)))
+
+        winners = [o for o in outcomes if o.decision == "confirmed"]
+        losers = [o for o in outcomes if o.decision == "claimed_elsewhere"]
+        assert len(winners) == 1
+        assert len(losers) == 5
+
+        winner = winners[0]
+        assert winner.record is not None
+        assert winner.record.custody_token == 1
+        assert winner.record.custody_sequence == 1
+        assert winner.outbox_entry is not None and winner.outbox_entry.kind == "custody.confirmed"
+        assert outbox_repo.get(winner.outbox_entry.message_id) is not None
+
+        for loser in losers:
+            assert loser.outbox_entry is not None and loser.outbox_entry.kind == "custody.moved"
+            assert outbox_repo.get(loser.outbox_entry.message_id) is not None
+            assert loser.record is not None
+            assert loser.record.holder_agent_id == winner.record.holder_agent_id
+            assert loser.record.custody_token == 1
+
+        # Sequences across the 6 outcomes are strictly unique 1..6.
+        assert sorted(o.record.custody_sequence for o in outcomes if o.record is not None) == [1, 2, 3, 4, 5, 6]
+
+        # Idempotent retry by the winner with a fresh claim message_id keeps custody_token=1 and advances sequence.
+        winner_agent = winner.record.holder_agent_id
+        assert winner_agent is not None
+        retry = custody.process_claim(
+            team_id=TEAM,
+            task_id="task_pool_race",
+            claimant_agent_id=winner_agent,
+            claimant_runtime_id=winner.record.holder_runtime_id or "worker-host-1",
+            claimant_agent_type="researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"researcher"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=NOW + timedelta(seconds=2),
+            replay_admission=_admission("claim_winner_retry"),
+        )
+        assert retry.decision == "already_holder"
+        assert retry.record is not None and retry.record.custody_token == 1 and retry.record.custody_sequence == 7
+
+        # Exact replay duplicate emits no new transition or outbox entry.
+        dup = custody.process_claim(
+            team_id=TEAM,
+            task_id="task_pool_race",
+            claimant_agent_id=winner_agent,
+            claimant_runtime_id=winner.record.holder_runtime_id or "worker-host-1",
+            claimant_agent_type="researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"researcher"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=NOW + timedelta(seconds=3),
+            replay_admission=_admission("claim_winner_retry"),
+        )
+        assert dup.decision == "duplicate" and dup.outbox_entry is None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
+    backend: str, tmp_path: Path
+) -> None:
+    """Claims rule 2, C01 omitted-token handback & edge failure, C03 provenance scrub, Step 1 expiry, departure."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        clock = _FakeClock(NOW)
+        _, services_id, _, _ = _make_identities(tmp_path / "trust", clock)
+        js = _InMemoryKVJetStream()
+        outbox_repo, outbox = _make_outbox(storage, services_id, js, clock)
+        custody = TeamCustodyRepository(storage)
+
+        # 1. Delegated agent task: wrong agent refused by Claims rule 2; right agent confirms.
+        custody.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="task_deleg_1",
+                root_task_id="task_root_1",
+                parent_task_id="task_root_1",
+                request_id="req_1",
+                task_number=2,
+                origin="delegation",
+                requester_id="lead",
+                requester_target="agent",
+                target_kind="agent",
+                target_id="worker_a",
+                dispatch_message_id="msg_d1",
+                authority_token={"token_id": "tok_1"},
+                person_ref="person_ada",
+                schedule_id="sched_1",
+                objective_id=None,
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW,
+            )
+        )
+        bad_claim = custody.process_claim(
+            team_id=TEAM,
+            task_id="task_deleg_1",
+            claimant_agent_id="worker_b",
+            claimant_runtime_id="worker-host-2",
+            claimant_agent_type="researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"researcher"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=NOW,
+        )
+        assert bad_claim.decision == "invalid_claimant"
+
+        ok_claim = custody.process_claim(
+            team_id=TEAM,
+            task_id="task_deleg_1",
+            claimant_agent_id="worker_a",
+            claimant_runtime_id="worker-host-1",
+            claimant_agent_type="researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"researcher"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=NOW,
+        )
+        assert ok_claim.decision == "confirmed"
+
+        # Non-holder handback and interrupted omitted-token handback are refused.
+        refused_hb = custody.record_task_handback_copy(
+            team_id=TEAM,
+            task_id="task_deleg_1",
+            sender_agent_id="worker_b",
+            disposition="not_started",
+            handback_custody_token=None,
+            now=NOW,
+        )
+        assert refused_hb.refusal_code == "not_holder"
+
+        refused_interrupted = custody.record_task_handback_copy(
+            team_id=TEAM,
+            task_id="task_deleg_1",
+            sender_agent_id="worker_a",
+            disposition="interrupted",
+            handback_custody_token=None,
+            now=NOW,
+        )
+        assert refused_interrupted.refusal_code == "stale_custody"
+
+        # C01: initial not_started handback with omitted custody_token succeeds and releases holder.
+        hb_ok = custody.record_task_handback_copy(
+            team_id=TEAM,
+            task_id="task_deleg_1",
+            sender_agent_id="worker_a",
+            disposition="not_started",
+            handback_custody_token=None,
+            now=NOW + timedelta(seconds=60),
+        )
+        assert hb_ok.applied is True and hb_ok.record is not None
+        assert hb_ok.record.state == STATE_HANDED_BACK and hb_ok.record.holder_agent_id is None
+
+        # Redispatch with new dispatch_message_id re-queues; re-claim gets custody_token=2.
+        _, requeued, changed = custody.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="task_deleg_1",
+                root_task_id="task_root_1",
+                parent_task_id="task_root_1",
+                request_id="req_1",
+                task_number=2,
+                origin="delegation",
+                requester_id="lead",
+                requester_target="agent",
+                target_kind="agent",
+                target_id="worker_a",
+                dispatch_message_id="msg_d2",
+                authority_token={"token_id": "tok_1"},
+                person_ref="person_ada",
+                schedule_id="sched_1",
+                objective_id=None,
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW + timedelta(seconds=61),
+            )
+        )
+        assert changed is True and requeued is not None and requeued.state == STATE_QUEUED
+        reclaimed = custody.process_claim(
+            team_id=TEAM,
+            task_id="task_deleg_1",
+            claimant_agent_id="worker_a",
+            claimant_runtime_id="worker-host-1",
+            claimant_agent_type="researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"researcher"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=NOW + timedelta(seconds=62),
+        )
+        assert reclaimed.decision == "confirmed" and reclaimed.record is not None and reclaimed.record.custody_token == 2
+
+        # C01: omitted custody_token handback is REFUSED when custody_token > 1.
+        refused_hb2 = custody.record_task_handback_copy(
+            team_id=TEAM,
+            task_id="task_deleg_1",
+            sender_agent_id="worker_a",
+            disposition="not_started",
+            handback_custody_token=None,
+            now=NOW + timedelta(seconds=63),
+        )
+        assert refused_hb2.refusal_code == "stale_custody"
+
+        # Stale custody_token on task.result refused; valid token completes, scrubs authority_token, keeps provenance (C03).
+        stale_res = custody.record_task_result_copy(
+            team_id=TEAM,
+            task_id="task_deleg_1",
+            sender_agent_id="worker_a",
+            sender_is_team_services=False,
+            outcome_state="completed",
+            outcome_custody_token=1,
+            now=NOW + timedelta(seconds=64),
+        )
+        assert stale_res.refusal_code == "stale_custody"
+
+        done = custody.record_task_result_copy(
+            team_id=TEAM,
+            task_id="task_deleg_1",
+            sender_agent_id="worker_a",
+            sender_is_team_services=False,
+            outcome_state="completed",
+            outcome_custody_token=2,
+            now=NOW + timedelta(seconds=65),
+        )
+        assert done.applied is True and done.record is not None
+        assert done.record.state == STATE_COMPLETED
+        assert done.record.authority_token is None
+        assert done.record.holder_agent_id == "worker_a"
+        assert done.record.person_ref == "person_ada"
+        assert done.record.schedule_id == "sched_1"
+        assert done.record.root_task_id == "task_root_1"
+        assert done.record.should_delete_team_view(NOW + timedelta(seconds=65)) is True
+
+        # 2. Edge-bound root task confirmation-timeout handback emits failed task.result to edge (C01).
+        custody.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="task_root_edge",
+                root_task_id="task_root_edge",
+                parent_task_id=None,
+                request_id="req_edge_1",
+                task_number=1,
+                origin="person_request",
+                requester_id="web",
+                requester_target="edge",
+                target_kind="agent",
+                target_id="lead",
+                dispatch_message_id="msg_edge_1",
+                authority_token={"token_id": "tok_edge"},
+                person_ref="person_ada",
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW,
+                delivery_ref="dr_web_1234567890abcdef",
+                conversation_id="conv_web_1",
+            )
+        )
+        custody.process_claim(
+            team_id=TEAM,
+            task_id="task_root_edge",
+            claimant_agent_id="lead",
+            claimant_runtime_id="lead-host-1",
+            claimant_agent_type="TeamArchitect",
+            claimant_roles=frozenset({"lead_host"}),
+            claimant_agent_types=frozenset(),
+            claimant_session_role="lead",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=NOW,
+        )
+        edge_hb = custody.record_task_handback_copy(
+            team_id=TEAM,
+            task_id="task_root_edge",
+            sender_agent_id="lead",
+            disposition="not_started",
+            handback_custody_token=None,
+            now=NOW + timedelta(seconds=60),
+            build_edge_failure_outbox=lambda rec: outbox.prepare_entry(
+                kind="task.result",
+                team=TEAM,
+                body={
+                    "task_id": rec.task_id,
+                    "delivery_ref": rec.delivery_ref,
+                    "conversation_id": rec.conversation_id,
+                    "sequence": 1,
+                    "outcome": {
+                        "state": "failed",
+                        "custody_token": rec.custody_token,
+                        "failure": {"category": "error", "message": "Confirmation timed out."},
+                    },
+                },
+                audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": rec.requester_id},
+            ),
+        )
+        assert edge_hb.applied is True and edge_hb.record is not None
+        assert edge_hb.record.state == STATE_FAILED
+        assert edge_hb.outbox_entry is not None and edge_hb.outbox_entry.kind == "task.result"
+        assert outbox_repo.get(edge_hb.outbox_entry.message_id) is not None
+
+        # 3. Step 1 expired-unsent copy sweep and late-claim withdrawal.
+        custody.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="task_exp_1",
+                root_task_id="task_exp_1",
+                parent_task_id=None,
+                request_id="req_exp_1",
+                task_number=1,
+                origin="delegation",
+                requester_id="lead",
+                requester_target="agent",
+                target_kind="pool",
+                target_id="researcher",
+                dispatch_message_id="msg_exp_1",
+                authority_token={"token_id": "tok_exp"},
+                person_ref="person_ada",
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=NOW + timedelta(seconds=10),
+                now=NOW,
+            )
+        )
+        assert custody.expire_unsent_copies(team_id=TEAM, now=NOW + timedelta(seconds=35)) == []
+        expired = custody.expire_unsent_copies(team_id=TEAM, now=NOW + timedelta(seconds=45))
+        assert [r.task_id for r in expired] == ["task_exp_1"]
+        assert expired[0].state == STATE_EXPIRED_UNSENT and expired[0].authority_token is None
+
+        late_claim = custody.process_claim(
+            team_id=TEAM,
+            task_id="task_exp_1",
+            claimant_agent_id="researcher-1",
+            claimant_runtime_id="worker-host-1",
+            claimant_agent_type="researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"researcher"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=NOW + timedelta(seconds=50),
+        )
+        assert late_claim.decision == "withdrawn"
+
+        # 4. Person departure cancels open rows and scrubs tokens.
+        custody.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="task_depart_1",
+                root_task_id="task_depart_1",
+                parent_task_id=None,
+                request_id="req_dep_1",
+                task_number=1,
+                origin="person_request",
+                requester_id="web",
+                requester_target="edge",
+                target_kind="agent",
+                target_id="lead",
+                dispatch_message_id="msg_dep_1",
+                authority_token={"token_id": "tok_dep"},
+                person_ref="person_bo",
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW,
+            )
+        )
+        departed = custody.depart_person_tasks(team_id=TEAM, person_ref="person_bo", now=NOW + timedelta(seconds=5))
+        assert [r.task_id for r in departed] == ["task_depart_1"]
+        assert departed[0].state == STATE_CANCELLED and departed[0].authority_token is None
+
+
+def test_legacy_runtime_custody_migration_and_get_task_custody_precedence(tmp_path: Path) -> None:
+    """0.9 SQLite upgrade: runtime_task_custody migrates idempotently and team_services_task_custody takes precedence."""
+
+    db_path = tmp_path / "upgrade_09.db"
+    with sqlite3.connect(db_path) as conn:
+        ensure_legacy_custody_schema(conn)
+        conn.execute(
+            f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (TEAM, "legacy_task_1", "lead_old", "TeamArchitect", format_timestamp(NOW)),
+        )
+        conn.commit()
+
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    custody = TeamCustodyRepository(storage)
+    migrated = custody.get(TEAM, "legacy_task_1")
+    assert migrated is not None
+    assert migrated.state == STATE_CLAIMED
+    assert migrated.holder_agent_id == "lead_old"
+    assert migrated.holder_agent_type == "TeamArchitect"
+    assert migrated.custody_token == 1
+    assert migrated.requester_id == LEGACY_MIGRATION_REQUESTER
+    assert custody.holds_root_task(TEAM, "lead_old", "legacy_task_1") is True
+
+    # Re-opening is strictly idempotent and preserves protocol 1 rows.
+    custody2 = TeamCustodyRepository(storage)
+    assert custody2.get(TEAM, "legacy_task_1") is not None
+
+    # RuntimeStateRepository.get_task_custody reads team_services_task_custody first, with legacy fallback.
+    custody.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="p1_task_1",
+            root_task_id="p1_task_1",
+            parent_task_id=None,
+            request_id="req_p1",
+            task_number=1,
+            origin="person_request",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead_new",
+            dispatch_message_id="msg_p1",
+            authority_token=None,
+            person_ref=None,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=None,
+            now=NOW,
+        )
+    )
+    custody.process_claim(
+        team_id=TEAM,
+        task_id="p1_task_1",
+        claimant_agent_id="lead_new",
+        claimant_runtime_id="lead-host-1",
+        claimant_agent_type="TeamArchitect",
+        claimant_roles=frozenset({"lead_host"}),
+        claimant_agent_types=frozenset(),
+        claimant_session_role="lead",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=NOW,
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (TEAM, "legacy_only_after_init", "worker_legacy", "Researcher", format_timestamp(NOW)),
+        )
+        conn.commit()
+
+    runtime_repo = create_runtime_state_repository(storage_settings=storage)
+    holders = runtime_repo.get_task_custody(TEAM, ["p1_task_1", "legacy_task_1", "legacy_only_after_init"])
+    assert holders["p1_task_1"].holder_agent_id == "lead_new"
+    assert holders["legacy_task_1"].holder_agent_id == "lead_old"
+    assert holders["legacy_only_after_init"].holder_agent_id == "worker_legacy"
+
+
+def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: Path) -> None:
+    """End-to-end TeamWorkInbox + TeamCustodyService + TeamViewTaskWriter + TeamPersonDepartureService."""
+
+    clock = _FakeClock(NOW)
+    trust, services_id, gw_id, lead_id = _make_identities(tmp_path / "trust", clock)
+
+    js = _InMemoryKVJetStream()
+    records = _InMemoryStateRecords(js, lambda: services_id, trust)
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "team.db")))
+    custody_repo = TeamCustodyRepository(storage)
+    outbox_repo, outbox = _make_outbox(storage, services_id, js, clock)
+    replay_ledger = Protocol1ReplayLedger(storage, receiver_scope=f"team~{TEAM}")
+    conversations = ConversationStore(
+        db_path=str(tmp_path / "team.db"),
+        storage_settings=storage,
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    team_view = TeamViewTaskWriter(
+        team_id=TEAM,
+        records_fn=lambda: records,
+        repository=custody_repo,
+        clock=lambda: clock.now,
+    )
+    custody_service = TeamCustodyService(
+        team_id=TEAM,
+        repository=custody_repo,
+        team_view=team_view,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALLATION,
+        clock=lambda: clock.now,
+    )
+    inbox = TeamWorkInbox(
+        team_id=TEAM,
+        live_fn=lambda: None,
+        conversations=conversations,
+        outbox_repository=outbox_repo,
+        replay_ledger=replay_ledger,
+        custody=custody_service,
+        outbox=outbox,
+        clock=lambda: clock.now,
+    )
+
+    # Key safety for special characters in record_id
+    special_task_id = "task:with/slashes:and:colons:1234567890"
+    special_key = team_view_task_key(TEAM, special_task_id)
+    assert special_key.startswith(f"{TEAM}.task.")
+    assert len(special_key.split(".")) == 3
+
+    async def scenario() -> None:
+        # 1. Early task.claimed before task.request copy raises DeferDelivery cleanly.
+        claim_frame = sign_durable_frame(
+            identity=lead_id,
+            kind="task.claimed",
+            team=TEAM,
+            body={"claim_id": "claim_early_1", "task_id": "task_root_web_1", "recovered": False},
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+            issued_at=clock.now,
+            agent="lead",
+        )
+        claim_verified = SimpleNamespace(
+            frame=SimpleNamespace(
+                kind="task.claimed",
+                message_id=claim_frame.message_id,
+                idempotency_key=claim_frame.idempotency_key,
+                issued_at=format_timestamp(clock.now),
+                expires_at=format_timestamp(claim_frame.expires_at_utc),
+                issuer=SimpleNamespace(
+                    installation=INSTALLATION,
+                    team=TEAM,
+                    runtime=lead_id.certificate.runtime,
+                    membership_epoch=lead_id.certificate.membership_epoch,
+                    agent="lead",
+                ),
+            ),
+            replay_key=SimpleNamespace(
+                installation=INSTALLATION,
+                runtime=lead_id.certificate.runtime,
+                membership_epoch=lead_id.certificate.membership_epoch,
+                message_id=claim_frame.message_id,
+            ),
+            frame_digest="digest_claim_1",
+            certificate=lead_id.certificate,
+            session=SimpleNamespace(agent_role="lead", agent_type="TeamArchitect"),
+            authority=None,
+            raw=json.loads(claim_frame.frame_text),
+        )
+        with pytest.raises(DeferDelivery):
+            await inbox.handle_delivery(_delivery_from_signed(verified=claim_verified, now=clock.now))
+
+        # 2. task.request copy from gateway creates queued custody and signed team_view entry (not_started).
+        ada_ref = "p-" + ("a" * 22)
+        bo_ref = "p-" + ("b" * 22)
+        gw_auth = root_task_token(
+            gw_id,
+            team=TEAM,
+            root_task_id="task_root_web_1",
+            request_id="req_web_1",
+            person_ref=ada_ref,
+            issued=clock.now,
+        )
+        req_body = {
+            "task_id": "task_root_web_1",
+            "target": {"kind": "agent", "id": "lead"},
+            "work": {
+                "origin": "person_request",
+                "reply_to": {"target": "edge", "id": "web"},
+                "root_task_id": "task_root_web_1",
+                "conversation_id": "conv_web_1",
+                "delivery_ref": "dr_web_1234567890abcdef",
+                "topology": "hub_and_spoke",
+            },
+            "instructions": "Summarize status.",
+        }
+        req_frame = sign_durable_frame(
+            identity=gw_id,
+            kind="task.request",
+            team=TEAM,
+            body=req_body,
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+            issued_at=clock.now,
+            authority=gw_auth,
+        )
+        req_verified = SimpleNamespace(
+            frame=SimpleNamespace(
+                kind="task.request",
+                message_id=req_frame.message_id,
+                idempotency_key=req_frame.idempotency_key,
+                issued_at=format_timestamp(clock.now),
+                expires_at=format_timestamp(req_frame.expires_at_utc),
+                issuer=SimpleNamespace(
+                    installation=INSTALLATION,
+                    team=TEAM,
+                    runtime=gw_id.certificate.runtime,
+                    membership_epoch=gw_id.certificate.membership_epoch,
+                    agent=None,
+                ),
+            ),
+            replay_key=SimpleNamespace(
+                installation=INSTALLATION,
+                runtime=gw_id.certificate.runtime,
+                membership_epoch=gw_id.certificate.membership_epoch,
+                message_id=req_frame.message_id,
+            ),
+            frame_digest="digest_req_1",
+            certificate=gw_id.certificate,
+            session=None,
+            authority=SimpleNamespace(
+                token=SimpleNamespace(
+                    person=ada_ref,
+                    schedule_id=None,
+                    bound_to=SimpleNamespace(type="root_task", id="task_root_web_1", request_id="req_web_1"),
+                )
+            ),
+            raw=json.loads(req_frame.frame_text),
+        )
+        assert await inbox.handle_delivery(_delivery_from_signed(verified=req_verified, now=clock.now)) is ReplayStatus.NEW
+
+        key = team_view_task_key(TEAM, "task_root_web_1")
+        stored = await records.read_report("team_view", key, now=clock.now)
+        assert stored is not None
+        require_record_key(stored.record, key)
+        assert stored.record.body.state == "not_started"
+        assert stored.record.body.holder is MISSING
+
+        # 3. Retried task.claimed now confirms custody, publishes custody.confirmed, and updates team_view.
+        clock.advance(1)
+        assert await inbox.handle_delivery(_delivery_from_signed(verified=claim_verified, now=clock.now)) is ReplayStatus.NEW
+        confirmed_publishes = [
+            json.loads(payload.decode("utf-8"))
+            for _subj, payload, hdrs in js.published
+            if hdrs.get("UA-Kind") == "custody.confirmed"
+        ]
+        assert len(confirmed_publishes) == 1
+        assert confirmed_publishes[0]["body"]["custody_token"] == 1
+        assert confirmed_publishes[0]["body"]["custody_window"] == {"renewed_by": "host_record", "seconds": 300}
+        assert confirmed_publishes[0]["authority"]["person"] == ada_ref
+
+        stored_claimed = await records.read_report("team_view", key, now=clock.now)
+        assert stored_claimed is not None
+        assert stored_claimed.record.body.holder == "lead"
+        assert stored_claimed.record.body.custody_token == 1
+        assert stored_claimed.record.body.state == "accepted"
+
+        # 4. Non-holder task.result is refused with DeliveryRefused("not_holder").
+        bad_res_verified = SimpleNamespace(
+            frame=SimpleNamespace(
+                kind="task.result",
+                message_id="msg_bad_res",
+                idempotency_key="task.result:bad",
+                issued_at=format_timestamp(clock.now),
+                expires_at=format_timestamp(clock.now + timedelta(hours=1)),
+                issuer=SimpleNamespace(
+                    installation=INSTALLATION,
+                    team=TEAM,
+                    runtime="worker-host-2",
+                    membership_epoch=1,
+                    agent="impostor",
+                ),
+            ),
+            replay_key=SimpleNamespace(
+                installation=INSTALLATION,
+                runtime="worker-host-2",
+                membership_epoch=1,
+                message_id="msg_bad_res",
+            ),
+            frame_digest="digest_bad_res",
+            certificate=lead_id.certificate,
+            session=SimpleNamespace(agent_role="worker", agent_type="researcher"),
+            authority=None,
+            raw={
+                "body": {
+                    "task_id": "task_root_web_1",
+                    "sequence": 1,
+                    "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "inline", "text": "spoof"}},
+                }
+            },
+        )
+        with pytest.raises(DeliveryRefused) as exc_not_holder:
+            await inbox.handle_delivery(_delivery_from_signed(verified=bad_res_verified, now=clock.now))
+        assert exc_not_holder.value.reason == "not_holder"
+
+        # 5. Valid holder task.result keeps edge team_view entry (state='completed', holder='lead') until receipt!
+        clock.advance(2)
+        ok_res_verified = SimpleNamespace(
+            frame=SimpleNamespace(
+                kind="task.result",
+                message_id="msg_ok_res",
+                idempotency_key="task.result:ok",
+                issued_at=format_timestamp(clock.now),
+                expires_at=format_timestamp(clock.now + timedelta(hours=1)),
+                issuer=SimpleNamespace(
+                    installation=INSTALLATION,
+                    team=TEAM,
+                    runtime=lead_id.certificate.runtime,
+                    membership_epoch=lead_id.certificate.membership_epoch,
+                    agent="lead",
+                ),
+            ),
+            replay_key=SimpleNamespace(
+                installation=INSTALLATION,
+                runtime=lead_id.certificate.runtime,
+                membership_epoch=lead_id.certificate.membership_epoch,
+                message_id="msg_ok_res",
+            ),
+            frame_digest="digest_ok_res",
+            certificate=lead_id.certificate,
+            session=SimpleNamespace(agent_role="lead", agent_type="TeamArchitect"),
+            authority=None,
+            raw={
+                "body": {
+                    "task_id": "task_root_web_1",
+                    "sequence": 1,
+                    "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "inline", "text": "done"}},
+                }
+            },
+        )
+        assert await inbox.handle_delivery(_delivery_from_signed(verified=ok_res_verified, now=clock.now)) is ReplayStatus.NEW
+        stored_done = await records.read_report("team_view", key, now=clock.now)
+        assert stored_done is not None
+        assert stored_done.record.body.state == "completed"
+        assert stored_done.record.body.holder == "lead"
+        assert stored_done.record.body.custody_token == 1
+
+        # 6. delivery.receipt deletes the edge team_view entry immediately.
+        clock.advance(1)
+        receipt_verified = SimpleNamespace(
+            frame=SimpleNamespace(
+                kind="delivery.receipt",
+                message_id="msg_receipt_1",
+                idempotency_key="delivery.receipt:1",
+                issued_at=format_timestamp(clock.now),
+                expires_at=format_timestamp(clock.now + timedelta(hours=1)),
+                issuer=SimpleNamespace(
+                    installation=INSTALLATION,
+                    team=TEAM,
+                    runtime=gw_id.certificate.runtime,
+                    membership_epoch=gw_id.certificate.membership_epoch,
+                    agent=None,
+                ),
+            ),
+            replay_key=SimpleNamespace(
+                installation=INSTALLATION,
+                runtime=gw_id.certificate.runtime,
+                membership_epoch=gw_id.certificate.membership_epoch,
+                message_id="msg_receipt_1",
+            ),
+            frame_digest="digest_receipt_1",
+            certificate=gw_id.certificate,
+            session=None,
+            authority=None,
+            raw={
+                "issued_at": format_timestamp(clock.now),
+                "body": {
+                    "receipt_id": "rcpt_1",
+                    "task_id": "task_root_web_1",
+                    "conversation_id": "conv_web_1",
+                    "via": "immediate",
+                },
+            },
+        )
+        assert await inbox.handle_delivery(_delivery_from_signed(verified=receipt_verified, now=clock.now)) is ReplayStatus.NEW
+        assert await records.read_report("team_view", key, now=clock.now) is None
+
+        # 7. Transient KV failure leaves team_view_dirty=1 and startup/upkeep reconciles + deletes orphan keys.
+        bucket = await js.key_value(f"UA1_TEAM_VIEW_{TEAM}")
+        orphan_key = team_view_task_key(TEAM, "orphan_crashed_task")
+        await bucket.put(orphan_key, b"{}")
+        bucket.fail_puts = True
+        custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="task_dirty_1",
+                root_task_id="task_dirty_1",
+                parent_task_id=None,
+                request_id="req_dirty_1",
+                task_number=1,
+                origin="delegation",
+                requester_id="lead",
+                requester_target="agent",
+                target_kind="agent",
+                target_id="worker_1",
+                dispatch_message_id="msg_dirty_1",
+                authority_token=None,
+                person_ref=bo_ref,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=clock.now + timedelta(hours=1),
+                now=clock.now,
+            )
+        )
+        dirty_rec = custody_repo.get(TEAM, "task_dirty_1")
+        assert dirty_rec is not None and dirty_rec.team_view_dirty is True
+        bucket.fail_puts = False
+        published, deleted = await team_view.reconcile_startup(now=clock.now + timedelta(seconds=1))
+        assert published >= 1 and deleted >= 1
+        assert orphan_key not in bucket.entries
+        assert await records.read_report("team_view", team_view_task_key(TEAM, "task_dirty_1"), now=clock.now) is not None
+
+        # 8. Person departure via TeamPersonDepartureService cancels person_bo's task and removes its team_view key.
+        access = AccessRepository(storage)
+        access.record_person(
+            TeamPersonV1(
+                team_id=TEAM,
+                person_id="bo",
+                person_ref=bo_ref,
+                standing=PersonStanding.DISABLED,
+                roles=(),
+                changed_at_utc=clock.now,
+            )
+        )
+        class _EmptyDlqLive:
+            class _NC:
+                async def request(self, subject: str, payload: bytes = b"", timeout: float = 5.0) -> Any:
+                    _ = (subject, payload, timeout)
+                    return SimpleNamespace(
+                        data=json.dumps(
+                            {"state": {"messages": 0, "first_seq": 0, "last_seq": 0}}
+                        ).encode("utf-8")
+                    )
+
+            nc = _NC()
+
+        departure = TeamPersonDepartureService(
+            team_id=TEAM,
+            live_fn=lambda: _EmptyDlqLive(),  # type: ignore[arg-type,return-value]
+            people=PeopleDirectory(access, TEAM),
+            custody=custody_service,
+            clock=lambda: clock.now + timedelta(seconds=2),
+        )
+        dep_reply = await departure.delete_person_data(bo_ref)
+        assert dep_reply.outcome == "ok"
+        assert await records.read_report("team_view", team_view_task_key(TEAM, "task_dirty_1"), now=clock.now) is None
+        departed_row = custody_repo.get(TEAM, "task_dirty_1")
+        assert departed_row is not None and departed_row.state == STATE_CANCELLED
+
+    asyncio.run(scenario())
+
+
+def test_f18_schedules_install_holder_checks_for_root_task_run_permit_and_owner_permit(tmp_path: Path) -> None:
+    """#227 F18: schedules.install enforces holder checks for gateway root_task, run permits, and owner permits."""
+
+    forget_task_context_keys()
+    try:
+        live_now = datetime.now(timezone.utc)
+        storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f18.db")))
+        people_store = broker_people_store()
+        people_store.register(TEAM, "ada", roles=("owner",))
+        store = ScheduleStore(db_path=str(tmp_path / "f18.db"), storage_settings=storage)
+        custody_repo = TeamCustodyRepository(storage)
+        runtime_repo = create_runtime_state_repository(storage_settings=storage)
+        ops = ScheduleOperations(
+            store,
+            PeopleDirectory(people_store, TEAM),
+            None,
+            lambda person: bool(set(person.roles) & {"owner", "admin"}),
+            lambda: live_now,
+            logging.getLogger("test.f18"),
+            custody_repository=custody_repo,
+            runtime_state_repository=runtime_repo,
+        )
+
+        gw_id = broker_gateway_identity(TEAM)
+        sched_id = broker_scheduler_identity(TEAM)
+        ada_ref = broker_person_ref("ada")
+
+        def _body(req_id: str, sid: str) -> dict[str, Any]:
+            return {
+                "request_id": req_id,
+                "schedule_id": sid,
+                "mode": "create",
+                "management_class": "user",
+                "timing": {"kind": "interval", "interval_ms": 600_000},
+                "repeat_count": 0,
+                "enabled": True,
+                "action": {"type": "task", "instruction": {"type": "inline", "text": "Run check."}},
+            }
+
+        # 1. Gateway root_task token: refused for non-holder, accepted for current holder, refused once closed.
+        gw_tok = root_task_token(
+            gw_id, team=TEAM, root_task_id="task_f18_root", request_id="req_f18_root", person_ref=ada_ref, issued=live_now
+        )
+        non_holder_frame = _verified_team_frame(
+            "schedules.install", _body("req-f18-1", "sched_f18_1"), sender_agent="impostor_agent", authority=gw_tok, team=TEAM
+        )
+        with pytest.raises(FrameRefused) as refused_1:
+            ops.answer(non_holder_frame)
+        assert refused_1.value.code == "bad_authority"
+
+        custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="task_f18_root",
+                root_task_id="task_f18_root",
+                parent_task_id=None,
+                request_id="req_f18_root",
+                task_number=1,
+                origin="person_request",
+                requester_id="web",
+                requester_target="edge",
+                target_kind="agent",
+                target_id="lead_1",
+                dispatch_message_id="msg_f18_1",
+                authority_token=gw_tok,
+                person_ref=ada_ref,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=live_now + timedelta(hours=1),
+                now=live_now,
+            )
+        )
+        custody_repo.process_claim(
+            team_id=TEAM,
+            task_id="task_f18_root",
+            claimant_agent_id="lead_1",
+            claimant_runtime_id="lead-host-1",
+            claimant_agent_type="TeamArchitect",
+            claimant_roles=frozenset({"lead_host"}),
+            claimant_agent_types=frozenset(),
+            claimant_session_role="lead",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=live_now,
+        )
+        holder_frame = _verified_team_frame(
+            "schedules.install", _body("req-f18-2", "sched_f18_user"), sender_agent="lead_1", authority=gw_tok, team=TEAM
+        )
+        installed = ops.answer(holder_frame)
+        assert installed["outcome"] == "ok" and installed["state"] == "installed"
+
+        # 2. Standing run permit: refused for non-holder, accepted via unfinished ScheduleOccurrenceV1 (check b).
+        run_permit = schedule_permit_token(
+            sched_id, team=TEAM, schedule_id="sched_f18_user", person_ref=ada_ref, owner_permit=False, issued=live_now
+        )
+        bad_run_frame = _verified_team_frame(
+            "schedules.install",
+            _body("req-f18-3", "sched_from_permit"),
+            sender_agent="worker_other",
+            authority=run_permit,
+            team=TEAM,
+        )
+        with pytest.raises(FrameRefused) as refused_2:
+            ops.answer(bad_run_frame)
+        assert refused_2.value.code == "bad_authority"
+
+        occ = ScheduleOccurrenceV1(
+            occurrence_id="occ_f18_1",
+            schedule_id="sched_f18_user",
+            team_id=TEAM,
+            agent_id="worker_holder",
+            owner_canonical_user_id="ada",
+            named_agent_type="Researcher",
+            execution_digest="digest_occ_1",
+            task_id="task_occ_1",
+            due_at=live_now.isoformat(),
+            admitted_at_utc=live_now.isoformat(),
+            claim_token="claim_f18_1",
+            state="admitted",
+            finished_at_utc=None,
+        )
+        with store.worker_records._connect() as conn:
+            conn.execute(
+                """INSERT INTO schedule_occurrences
+                   (occurrence_id, schedule_id, task_id, team_id, owner_id, agent_id,
+                    state, due_at, admitted_at, finished_at, payload_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    occ.occurrence_id,
+                    occ.schedule_id,
+                    occ.task_id,
+                    occ.team_id,
+                    occ.owner_canonical_user_id,
+                    occ.agent_id,
+                    occ.state,
+                    live_now.isoformat(),
+                    live_now.isoformat(),
+                    None,
+                    occ.model_dump_json(),
+                ),
+            )
+            conn.commit()
+        ok_run_frame = _verified_team_frame(
+            "schedules.install",
+            _body("req-f18-4", "sched_from_permit"),
+            sender_agent="worker_holder",
+            authority=run_permit,
+            team=TEAM,
+        )
+        permit_reply = ops.answer(ok_run_frame)
+        assert permit_reply["outcome"] == "ok" and permit_reply["state"] == "installed"
+
+        # 3. Standing owner permit: refused for worker session or non-lead host; accepted for lead_host + lead session
+        # on an active system-managed schedule (and refused as not_allowed if backing schedule is a user schedule).
+        from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+
+        sys_sched = ScheduledMessage(
+            schedule_id="sched_sys_maint",
+            management_class=ScheduleManagementClass.SYSTEM,
+            system_schedule_kind=SystemScheduleKind.INTERNAL_IMPROVEMENT,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Maintain team."),
+            payload_meta=MessageMeta(
+                from_agent_name="user",
+                gateway_context=GatewayContext(canonical_user_id="ada"),
+            ),
+            interval_ms=3_600_000,
+            claim_team_id=TEAM,
+            owner_canonical_user_id="ada",
+        )
+        store.add(sys_sched, claim_team_id=TEAM, owner_vouched=True)
+        owner_permit = schedule_permit_token(
+            sched_id, team=TEAM, schedule_id="sched_sys_maint", person_ref=ada_ref, owner_permit=True, issued=live_now
+        )
+        worker_owner_frame = _verified_team_frame(
+            "schedules.install",
+            _body("req-f18-5", "sched_from_owner"),
+            sender_agent="worker_1",
+            authority=owner_permit,
+            team=TEAM,
+            sender_roles=frozenset({"worker_host"}),
+            session_agent_role="worker",
+        )
+        with pytest.raises(FrameRefused) as refused_3:
+            ops.answer(worker_owner_frame)
+        assert refused_3.value.code == "bad_authority"
+
+        lead_owner_frame = _verified_team_frame(
+            "schedules.install",
+            _body("req-f18-6", "sched_from_owner"),
+            sender_agent="lead_1",
+            authority=owner_permit,
+            team=TEAM,
+            sender_roles=frozenset({"lead_host"}),
+            session_agent_role="lead",
+        )
+        owner_reply = ops.answer(lead_owner_frame)
+        assert owner_reply["outcome"] == "ok" and owner_reply["state"] == "installed"
+
+        # Owner permit pointing at a non-system user schedule is refused even for lead_host + lead session.
+        user_owner_permit = schedule_permit_token(
+            sched_id, team=TEAM, schedule_id="sched_f18_user", person_ref=ada_ref, owner_permit=True, issued=live_now
+        )
+        bad_source_frame = _verified_team_frame(
+            "schedules.install",
+            _body("req-f18-7", "sched_from_bad_owner"),
+            sender_agent="lead_1",
+            authority=user_owner_permit,
+            team=TEAM,
+            sender_roles=frozenset({"lead_host"}),
+            session_agent_role="lead",
+        )
+        bad_source_reply = ops.answer(bad_source_frame)
+        assert bad_source_reply["outcome"] == "not_allowed"
+    finally:
+        forget_task_context_keys()
+
+
+def test_scheduler_run_context_sign_root_task_id_and_claim_purpose_authorization(tmp_path: Path) -> None:
+    """C04 / tweak #4: run_context.sign binds caller root_task_id and enforces lead-only claim_purpose rules."""
+
+    forget_task_context_keys()
+    try:
+        live_now = datetime.now(timezone.utc)
+        storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "sched.db")))
+        people_store = broker_people_store()
+        people_store.register(TEAM, "ada", roles=("owner",))
+        store = ScheduleStore(db_path=str(tmp_path / "sched.db"), storage_settings=storage)
+        sched_id = broker_scheduler_identity(TEAM)
+        scheduler = SchedulerOperations(
+            store,
+            PeopleDirectory(people_store, TEAM),
+            TEAM,
+            identity_fn=lambda: sched_id,
+            verifier_fn=lambda: None,
+            heartbeat_store_fn=lambda: None,  # type: ignore[arg-type,return-value]
+            clock=lambda: live_now,
+            logger=logging.getLogger("test.scheduler_c04"),
+        )
+
+        from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+
+        ada_meta = MessageMeta(
+            from_agent_name="user",
+            gateway_context=GatewayContext(canonical_user_id="ada"),
+        )
+        # Seed a user schedule, a MEMORY_REVIEW system schedule, and an INTERNAL_IMPROVEMENT maintenance schedule.
+        user_sched = ScheduledMessage(
+            schedule_id="sched_user_1",
+            management_class=ScheduleManagementClass.USER,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="User job."),
+            payload_meta=ada_meta,
+            interval_ms=3_600_000,
+            claim_team_id=TEAM,
+            owner_canonical_user_id="ada",
+            next_fire_at=(live_now - timedelta(minutes=1)).isoformat(),
+        )
+        mem_sched = ScheduledMessage(
+            schedule_id="sched_mem_1",
+            management_class=ScheduleManagementClass.SYSTEM,
+            system_schedule_kind=SystemScheduleKind.MEMORY_REVIEW_USERMEM,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Review memory."),
+            payload_meta=ada_meta,
+            interval_ms=3_600_000,
+            claim_team_id=TEAM,
+            owner_canonical_user_id="ada",
+        )
+        maint_sched = ScheduledMessage(
+            schedule_id="sched_maint_1",
+            management_class=ScheduleManagementClass.SYSTEM,
+            system_schedule_kind=SystemScheduleKind.INTERNAL_IMPROVEMENT,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Improve team."),
+            payload_meta=ada_meta,
+            interval_ms=3_600_000,
+            claim_team_id=TEAM,
+            owner_canonical_user_id="ada",
+        )
+        store.add(user_sched, claim_team_id=TEAM, owner_vouched=True)
+        store.add(mem_sched, claim_team_id=TEAM, owner_vouched=True)
+        store.add(maint_sched, claim_team_id=TEAM, owner_vouched=True)
+        with sqlite3.connect(tmp_path / "sched.db") as conn:
+            conn.execute(
+                "UPDATE scheduled_messages SET next_fire_at = ? WHERE schedule_id = ?",
+                ((live_now - timedelta(minutes=1)).isoformat(), "sched_user_1"),
+            )
+            conn.commit()
+
+        claimed = store.claim_next_due(
+            claimer_agent_id="worker_1",
+            claimer_named_agent_type=None,
+            claimer_team_id=TEAM,
+            allow_unscoped=True,
+        )
+        assert claimed is not None and claimed["schedule_id"] == "sched_user_1"
+        assert claimed["claim_token"] is not None
+
+        def _sign_frame(
+            body: dict[str, Any],
+            *,
+            agent: str,
+            roles: frozenset[str],
+            session_role: str,
+        ) -> Any:
+            return SimpleNamespace(
+                frame=SimpleNamespace(kind="run_context.sign", issuer=SimpleNamespace(agent=agent)),
+                certificate=SimpleNamespace(roles=roles),
+                session=SimpleNamespace(agent_role=session_role),
+                raw={"body": body},
+            )
+
+        # 1. Standard claim with caller-supplied root_task_id binds token.bound_to.id exactly.
+        claim_reply = scheduler.answer(
+            _sign_frame(
+                {
+                    "request_id": "req_sign_1",
+                    "schedule_id": "sched_user_1",
+                    "claim_token": claimed["claim_token"],
+                    "root_task_id": "task_bound_exact_1",
+                    "scheduled_job_id": "sched_user_1",
+                    "conversation_id": "conv_1",
+                },
+                agent="worker_1",
+                roles=frozenset({"worker_host"}),
+                session_role="worker",
+            )
+        )
+        assert claim_reply["outcome"] == "ok"
+        assert claim_reply["authority"]["bound_to"]["id"] == "task_bound_exact_1"
+
+        # 2. lead_memory_review: worker refused; lead on user schedule refused; lead on MEMORY_REVIEW succeeds.
+        worker_mem = scheduler.answer(
+            _sign_frame(
+                {
+                    "request_id": "req_sign_2",
+                    "schedule_id": "sched_mem_1",
+                    "claim_purpose": "lead_memory_review",
+                    "root_task_id": "task_mem_exact_1",
+                    "scheduled_job_id": "sched_mem_1",
+                    "conversation_id": "conv_1",
+                },
+                agent="worker_1",
+                roles=frozenset({"worker_host"}),
+                session_role="worker",
+            )
+        )
+        assert worker_mem["outcome"] == "claim_not_held"
+
+        lead_wrong_sched = scheduler.answer(
+            _sign_frame(
+                {
+                    "request_id": "req_sign_3",
+                    "schedule_id": "sched_user_1",
+                    "claim_purpose": "lead_memory_review",
+                    "root_task_id": "task_mem_exact_2",
+                    "scheduled_job_id": "sched_user_1",
+                    "conversation_id": "conv_1",
+                },
+                agent="lead_1",
+                roles=frozenset({"lead_host"}),
+                session_role="lead",
+            )
+        )
+        assert lead_wrong_sched["outcome"] == "claim_not_held"
+
+        lead_mem_ok = scheduler.answer(
+            _sign_frame(
+                {
+                    "request_id": "req_sign_4",
+                    "schedule_id": "sched_mem_1",
+                    "claim_purpose": "lead_memory_review",
+                    "root_task_id": "task_mem_exact_3",
+                    "scheduled_job_id": "sched_mem_1",
+                    "conversation_id": "conv_1",
+                },
+                agent="lead_1",
+                roles=frozenset({"lead_host"}),
+                session_role="lead",
+            )
+        )
+        assert lead_mem_ok["outcome"] == "ok"
+        assert lead_mem_ok["system_work"] is False
+        assert lead_mem_ok["authority"]["bound_to"]["id"] == "task_mem_exact_3"
+        assert lead_mem_ok["authority"]["person"] == broker_person_ref("ada")
+
+        # 3. lead_owner_escalation: lead on active maintenance schedule gets owner's person_ref bound to root_task_id.
+        lead_esc_ok = scheduler.answer(
+            _sign_frame(
+                {
+                    "request_id": "req_sign_5",
+                    "schedule_id": "sched_maint_1",
+                    "claim_purpose": "lead_owner_escalation",
+                    "root_task_id": "task_esc_exact_1",
+                    "scheduled_job_id": "sched_maint_1",
+                    "conversation_id": "conv_1",
+                },
+                agent="lead_1",
+                roles=frozenset({"lead_host"}),
+                session_role="lead",
+            )
+        )
+        assert lead_esc_ok["outcome"] == "ok"
+        assert lead_esc_ok["system_work"] is False
+        assert lead_esc_ok["authority"]["bound_to"]["id"] == "task_esc_exact_1"
+        assert lead_esc_ok["authority"]["person"] == broker_person_ref("ada")
+    finally:
+        forget_task_context_keys()

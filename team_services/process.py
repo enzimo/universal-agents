@@ -63,13 +63,17 @@ from default_values import TRANSPORT_DEFAULTS
 from installation_authority.expected_hosts import read_expected_hosts, validate_expected_host_edges
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+from storage.runtime_state_repository import create_runtime_state_repository
+from storage.team_custody_repository import TeamCustodyRepository
 from team_services.blobs import BlobOperations, BlobService
+from team_services.custody import TeamCustodyService
 from team_services.dead_letters import (
     DeadLetterService,
     Protocol1AdminNoticeSender,
     TeamPersonDataOperations,
     TeamPersonDepartureService,
 )
+from team_services.team_view import TeamViewTaskWriter
 from team_services.work_inbox import TeamWorkInbox
 from team_services.lock import LockLost, SingleInstanceLock
 from team_services.knowledge import KnowledgeOperations
@@ -399,6 +403,8 @@ def team_operations(
     heartbeat_source_id = config.heartbeat.source_id or operational_id(
         HEARTBEAT_SOURCE_ID_PREFIX, config.instance_name
     )
+    custody_repo = TeamCustodyRepository(storage)
+    runtime_state_repo = create_runtime_state_repository(storage_settings=storage, logger=_LOGGER)
     schedules = ScheduleOperations(
         schedule_store,
         people,
@@ -416,6 +422,8 @@ def team_operations(
             heartbeat_source_id=heartbeat_source_id,
             default_timezone=config.user.timezone,
         ),
+        custody_repository=custody_repo,
+        runtime_state_repository=runtime_state_repo,
     )
     families: list[OperationFamily] = [memory.family(), knowledge.family(), topics.family(), schedules.family()]
     if blob_service is not None:
@@ -485,6 +493,23 @@ def team_operations(
             clock=clock,
             logger=_LOGGER,
         )
+        team_view_writer = TeamViewTaskWriter(
+            team_id=team_id,
+            records_fn=lambda: host.records,
+            repository=custody_repo,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        custody_service = TeamCustodyService(
+            team_id=team_id,
+            repository=custody_repo,
+            team_view=team_view_writer,
+            outbox_fn=lambda: shared_outbox,
+            installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+            blobs=blob_service,
+            clock=clock,
+            logger=_LOGGER,
+        )
         work_inbox = TeamWorkInbox(
             team_id=team_id,
             live_fn=lambda: host.live,
@@ -492,6 +517,7 @@ def team_operations(
             outbox_repository=outbox_repo,
             replay_ledger=replay_ledger,
             blobs=blob_service,
+            custody=custody_service,
             outbox=shared_outbox,
             on_expired=_on_team_outbox_expired,
             refresh_trust_fn=host.refresh_trust,
@@ -515,6 +541,7 @@ def team_operations(
             live_fn=lambda: host.live,
             people=people,
             blobs=blob_service,
+            custody=custody_service,
             access_repository=access_repo,
             clock=clock,
             logger=_LOGGER,

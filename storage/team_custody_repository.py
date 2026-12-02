@@ -1,0 +1,1533 @@
+"""Team-services authoritative task custody store (``team_services_task_custody``).
+
+Step 7a moves task custody onto ``team_services`` across SQLite (``BEGIN IMMEDIATE``)
+and PostgreSQL (``SELECT ... FOR UPDATE``):
+
+- Every ``task.request`` copy on ``work.team`` creates (or re-queues after handback)
+  a custody row holding the task's routing target, requester, ``copy_expires_at``, and
+  verified ``AuthorityToken`` JSON (required by Decision 43 for pool tasks whose primary
+  frame carries no token).
+- Racing ``task.claimed`` frames serialize on the task's row inside the same database
+  transaction as replay admission (``protocol1_replay_ledger``) and outbound frame
+  persistence (``protocol1_durable_outbox``), guaranteeing exactly one confirmed winner
+  and ensuring no crash can commit a claim while losing its ``custody.confirmed`` or
+  ``custody.moved`` reply.
+- Every state change that affects ``UA1_TEAM_VIEW_<team>`` bumps ``team_view_sequence``
+  and sets ``team_view_dirty = 1`` inside the SQL transaction; after the signed KV write
+  or delete succeeds, compare-and-set clears ``team_view_dirty = 0`` so transient KV
+  errors self-heal on upkeep or startup reconciliation.
+- Forward migration from legacy ``runtime_task_custody`` runs idempotently during schema
+  setup (``INSERT ... ON CONFLICT (team_id, task_id) DO NOTHING``) so 0.9 upgrades keep
+  active holders visible to holder checks and ``RuntimeStateRepository.get_task_custody``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Iterable, Literal, Mapping, Optional
+
+from storage.config import StorageSettings
+from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
+from storage.protocol1_durable_repository import (
+    DurableOutboxEntry,
+    NewDurableOutboxEntry,
+    ensure_outbox_table,
+    insert_outbox_entry_in_tx,
+)
+from storage.protocol1_replay_ledger import (
+    ReplayAdmission,
+    ReplayStatus,
+    ensure_replay_ledger_table,
+    record_replay,
+)
+from storage.schema_setup import begin_schema_setup
+from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
+from storage.sqlite_connection import connect_sqlite
+
+_LOGGER = logging.getLogger(__name__)
+
+TEAM_CUSTODY_TABLE = "team_services_task_custody"
+LEGACY_CUSTODY_TABLE = "runtime_task_custody"
+LEGACY_MIGRATION_REQUESTER = "legacy_migration"
+
+STATE_QUEUED = "queued"
+STATE_CLAIMED = "claimed"
+STATE_HANDED_BACK = "handed_back"
+STATE_COMPLETED = "completed"
+STATE_PARTIAL = "partial"
+STATE_FAILED = "failed"
+STATE_CANCELLED = "cancelled"
+STATE_REJECTED = "rejected"
+STATE_EXPIRED_UNSENT = "expired_unsent"
+
+OPEN_CUSTODY_STATES = frozenset({STATE_QUEUED, STATE_CLAIMED, STATE_HANDED_BACK})
+TERMINAL_CUSTODY_STATES = frozenset(
+    {STATE_COMPLETED, STATE_PARTIAL, STATE_FAILED, STATE_CANCELLED, STATE_REJECTED, STATE_EXPIRED_UNSENT}
+)
+EDGE_TERMINAL_VIEW_TTL_SECONDS = 300
+
+ClaimDecision = Literal[
+    "confirmed",
+    "already_holder",
+    "claimed_elsewhere",
+    "withdrawn",
+    "missing",
+    "invalid_claimant",
+    "duplicate",
+    "conflict",
+]
+
+CustodyRefusalCode = Literal[
+    "edge_not_allowed",
+    "not_holder",
+    "stale_custody",
+    "task_unknown",
+    "task_closed",
+]
+
+_PROGRESS_FOR_OUTCOME: Mapping[str, str] = {
+    "completed": "completed",
+    "partial": "partial",
+    "failed": "failed",
+    "cancelled": "cancelled",
+    "rejected": "abandoned",
+    "paused": "paused",
+}
+
+_PROGRESS_FOR_TASK_PROGRESS: Mapping[str, str] = {
+    "working": "in_progress",
+    "waiting": "waiting",
+    "blocked": "waiting",
+    "holding": "paused",
+}
+
+_SELECT_COLUMNS = """
+    team_id,
+    task_id,
+    root_task_id,
+    parent_task_id,
+    request_id,
+    task_number,
+    origin,
+    requester_id,
+    requester_target,
+    target_kind,
+    target_id,
+    dispatch_message_id,
+    state,
+    progress_state,
+    holder_agent_id,
+    holder_runtime_id,
+    holder_agent_type,
+    prior_holder_agent_id,
+    custody_token,
+    custody_sequence,
+    custody_window_json,
+    authority_token_json,
+    person_ref,
+    schedule_id,
+    objective_id,
+    delivery_ref,
+    conversation_id,
+    team_view_sequence,
+    team_view_dirty,
+    team_view_delete_after,
+    copy_expires_at,
+    created_at,
+    claimed_at,
+    updated_at,
+    ended_at
+"""
+
+
+def _utc(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _iso_utc(moment: datetime) -> str:
+    return _utc(moment).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _opt_iso(moment: Optional[datetime]) -> Optional[str]:
+    return None if moment is None else _iso_utc(moment)
+
+
+def _parse_utc(raw: str) -> datetime:
+    return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def _opt_parse_utc(raw: Any) -> Optional[datetime]:
+    return None if raw is None else _parse_utc(str(raw))
+
+
+def _json_dumps(value: Optional[Mapping[str, Any]]) -> Optional[str]:
+    if value is None:
+        return None
+    return json.dumps(dict(value), sort_keys=True, separators=(",", ":"))
+
+
+@dataclass(frozen=True)
+class TeamTaskCustodyRecord:
+    """One authoritative custody row in ``team_services_task_custody``."""
+
+    team_id: str
+    task_id: str
+    root_task_id: str
+    parent_task_id: Optional[str]
+    request_id: str
+    task_number: int
+    origin: str
+    requester_id: str
+    requester_target: str
+    target_kind: str
+    target_id: str
+    dispatch_message_id: str
+    state: str
+    progress_state: str
+    holder_agent_id: Optional[str]
+    holder_runtime_id: Optional[str]
+    holder_agent_type: Optional[str]
+    prior_holder_agent_id: Optional[str]
+    custody_token: int
+    custody_sequence: int
+    custody_window_json: Optional[str]
+    authority_token_json: Optional[str]
+    person_ref: Optional[str]
+    schedule_id: Optional[str]
+    objective_id: Optional[str]
+    delivery_ref: Optional[str]
+    conversation_id: Optional[str]
+    team_view_sequence: int
+    team_view_dirty: bool
+    team_view_delete_after: Optional[datetime]
+    copy_expires_at: Optional[datetime]
+    created_at: datetime
+    claimed_at: Optional[datetime]
+    updated_at: datetime
+    ended_at: Optional[datetime]
+
+    @property
+    def custody_window(self) -> Optional[dict[str, Any]]:
+        if not self.custody_window_json:
+            return None
+        loaded = json.loads(self.custody_window_json)
+        return dict(loaded) if isinstance(loaded, Mapping) else None
+
+    @property
+    def authority_token(self) -> Optional[dict[str, Any]]:
+        if not self.authority_token_json:
+            return None
+        loaded = json.loads(self.authority_token_json)
+        return dict(loaded) if isinstance(loaded, Mapping) else None
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.state in TERMINAL_CUSTODY_STATES
+
+    @property
+    def is_open(self) -> bool:
+        return self.state in OPEN_CUSTODY_STATES
+
+    def should_delete_team_view(self, now: datetime) -> bool:
+        """Whether this row's ``UA1_TEAM_VIEW_<team>`` entry should be deleted at ``now``."""
+
+        if self.requester_id == LEGACY_MIGRATION_REQUESTER:
+            return True
+        if self.state == STATE_EXPIRED_UNSENT:
+            return True
+        if not self.is_terminal:
+            return False
+        if self.requester_target != "edge":
+            return True
+        if self.team_view_delete_after is None:
+            return True
+        return self.team_view_delete_after <= _utc(now)
+
+
+@dataclass(frozen=True)
+class NewTaskCustodyRequest:
+    """Data extracted from a verified ``task.request`` copy on ``work.team``."""
+
+    team_id: str
+    task_id: str
+    root_task_id: str
+    parent_task_id: Optional[str]
+    request_id: str
+    task_number: int
+    origin: str
+    requester_id: str
+    requester_target: str
+    target_kind: str
+    target_id: str
+    dispatch_message_id: str
+    authority_token: Optional[Mapping[str, Any]]
+    person_ref: Optional[str]
+    schedule_id: Optional[str]
+    objective_id: Optional[str]
+    copy_expires_at: Optional[datetime]
+    now: datetime
+    delivery_ref: Optional[str] = None
+    conversation_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class CustodyClaimOutcome:
+    """Result of atomically resolving one ``task.claimed`` frame on ``team_services``."""
+
+    decision: ClaimDecision
+    record: Optional[TeamTaskCustodyRecord]
+    outbox_entry: Optional[DurableOutboxEntry]
+    replay_status: ReplayStatus
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class CustodyTransitionResult:
+    """Result of atomically applying a holder-checked custody transition."""
+
+    applied: bool
+    record: Optional[TeamTaskCustodyRecord]
+    outbox_entry: Optional[DurableOutboxEntry]
+    replay_status: ReplayStatus
+    refusal_code: Optional[CustodyRefusalCode] = None
+    refusal_reason: str = ""
+
+
+def _row_to_record(row: Any) -> TeamTaskCustodyRecord:
+    return TeamTaskCustodyRecord(
+        team_id=str(row["team_id"]),
+        task_id=str(row["task_id"]),
+        root_task_id=str(row["root_task_id"]),
+        parent_task_id=None if row["parent_task_id"] is None else str(row["parent_task_id"]),
+        request_id=str(row["request_id"]),
+        task_number=int(row["task_number"]),
+        origin=str(row["origin"]),
+        requester_id=str(row["requester_id"]),
+        requester_target=str(row["requester_target"]),
+        target_kind=str(row["target_kind"]),
+        target_id=str(row["target_id"]),
+        dispatch_message_id=str(row["dispatch_message_id"]),
+        state=str(row["state"]),
+        progress_state=str(row["progress_state"]),
+        holder_agent_id=None if row["holder_agent_id"] is None else str(row["holder_agent_id"]),
+        holder_runtime_id=None if row["holder_runtime_id"] is None else str(row["holder_runtime_id"]),
+        holder_agent_type=None if row["holder_agent_type"] is None else str(row["holder_agent_type"]),
+        prior_holder_agent_id=(
+            None if row["prior_holder_agent_id"] is None else str(row["prior_holder_agent_id"])
+        ),
+        custody_token=int(row["custody_token"]),
+        custody_sequence=int(row["custody_sequence"]),
+        custody_window_json=(
+            None if row["custody_window_json"] is None else str(row["custody_window_json"])
+        ),
+        authority_token_json=(
+            None if row["authority_token_json"] is None else str(row["authority_token_json"])
+        ),
+        person_ref=None if row["person_ref"] is None else str(row["person_ref"]),
+        schedule_id=None if row["schedule_id"] is None else str(row["schedule_id"]),
+        objective_id=None if row["objective_id"] is None else str(row["objective_id"]),
+        delivery_ref=None if row["delivery_ref"] is None else str(row["delivery_ref"]),
+        conversation_id=None if row["conversation_id"] is None else str(row["conversation_id"]),
+        team_view_sequence=int(row["team_view_sequence"]),
+        team_view_dirty=bool(int(row["team_view_dirty"] or 0)),
+        team_view_delete_after=_opt_parse_utc(row["team_view_delete_after"]),
+        copy_expires_at=_opt_parse_utc(row["copy_expires_at"]),
+        created_at=_parse_utc(row["created_at"]),
+        claimed_at=_opt_parse_utc(row["claimed_at"]),
+        updated_at=_parse_utc(row["updated_at"]),
+        ended_at=_opt_parse_utc(row["ended_at"]),
+    )
+
+
+def _legacy_table_exists(conn: Any, dialect: SqlDialect) -> bool:
+    if dialect == POSTGRES:
+        row = conn.execute("SELECT to_regclass(%s)", (LEGACY_CUSTODY_TABLE,)).fetchone()
+        return row is not None and row[0] is not None
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (LEGACY_CUSTODY_TABLE,),
+    ).fetchone()
+    return row is not None
+
+
+def migrate_legacy_runtime_custody(conn: Any, dialect: SqlDialect) -> int:
+    """Idempotently copy existing ``runtime_task_custody`` rows into ``team_services_task_custody``.
+
+    Safe to re-run on every start (``ON CONFLICT (team_id, task_id) DO NOTHING``) without
+    mutating already-tracked protocol 1 custody rows.
+    """
+
+    if not _legacy_table_exists(conn, dialect):
+        return 0
+    cursor = conn.execute(
+        f"""INSERT INTO {TEAM_CUSTODY_TABLE} (
+                team_id,
+                task_id,
+                root_task_id,
+                parent_task_id,
+                request_id,
+                task_number,
+                origin,
+                requester_id,
+                requester_target,
+                target_kind,
+                target_id,
+                dispatch_message_id,
+                state,
+                progress_state,
+                holder_agent_id,
+                holder_runtime_id,
+                holder_agent_type,
+                prior_holder_agent_id,
+                custody_token,
+                custody_sequence,
+                custody_window_json,
+                authority_token_json,
+                person_ref,
+                schedule_id,
+                objective_id,
+                delivery_ref,
+                conversation_id,
+                team_view_sequence,
+                team_view_dirty,
+                team_view_delete_after,
+                copy_expires_at,
+                created_at,
+                claimed_at,
+                updated_at,
+                ended_at
+            )
+            SELECT
+                team_id,
+                task_id,
+                task_id,
+                NULL,
+                task_id,
+                1,
+                'person_request',
+                '{LEGACY_MIGRATION_REQUESTER}',
+                'edge',
+                'agent',
+                holder_agent_id,
+                'legacy_' || task_id,
+                '{STATE_CLAIMED}',
+                'in_progress',
+                holder_agent_id,
+                NULL,
+                holder_named_agent_type,
+                NULL,
+                1,
+                1,
+                '{{"renewed_by":"host_record","seconds":300}}',
+                NULL,
+                NULL,
+                NULL,
+                NULL,
+                NULL,
+                NULL,
+                0,
+                0,
+                NULL,
+                NULL,
+                claimed_at,
+                claimed_at,
+                claimed_at,
+                NULL
+            FROM {LEGACY_CUSTODY_TABLE}
+            WHERE 1=1
+            ON CONFLICT (team_id, task_id) DO NOTHING"""
+    )
+    migrated = int(cursor.rowcount or 0)
+    if migrated > 0:
+        _LOGGER.info(
+            "Migrated legacy runtime_task_custody rows into team_services_task_custody. "
+            "event=team_custody_legacy_migrated count=%d",
+            migrated,
+        )
+    return migrated
+
+
+def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
+    """Create ``team_services_task_custody`` and indexes on ``conn`` and run forward migration."""
+
+    begin_schema_setup(conn, __name__)
+    conn.execute(
+        f"""CREATE TABLE IF NOT EXISTS {TEAM_CUSTODY_TABLE} (
+            team_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            root_task_id TEXT NOT NULL,
+            parent_task_id TEXT,
+            request_id TEXT NOT NULL,
+            task_number INTEGER NOT NULL DEFAULT 1,
+            origin TEXT NOT NULL,
+            requester_id TEXT NOT NULL,
+            requester_target TEXT NOT NULL,
+            target_kind TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            dispatch_message_id TEXT NOT NULL,
+            state TEXT NOT NULL,
+            progress_state TEXT NOT NULL DEFAULT 'not_started',
+            holder_agent_id TEXT,
+            holder_runtime_id TEXT,
+            holder_agent_type TEXT,
+            prior_holder_agent_id TEXT,
+            custody_token INTEGER NOT NULL DEFAULT 0,
+            custody_sequence INTEGER NOT NULL DEFAULT 0,
+            custody_window_json TEXT,
+            authority_token_json TEXT,
+            person_ref TEXT,
+            schedule_id TEXT,
+            objective_id TEXT,
+            delivery_ref TEXT,
+            conversation_id TEXT,
+            team_view_sequence INTEGER NOT NULL DEFAULT 0,
+            team_view_dirty INTEGER NOT NULL DEFAULT 0,
+            team_view_delete_after TEXT,
+            copy_expires_at TEXT,
+            created_at TEXT NOT NULL,
+            claimed_at TEXT,
+            updated_at TEXT NOT NULL,
+            ended_at TEXT,
+            PRIMARY KEY (team_id, task_id)
+        )"""
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{TEAM_CUSTODY_TABLE}_holder "
+        f"ON {TEAM_CUSTODY_TABLE}(team_id, holder_agent_id)"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{TEAM_CUSTODY_TABLE}_root "
+        f"ON {TEAM_CUSTODY_TABLE}(team_id, root_task_id)"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{TEAM_CUSTODY_TABLE}_expiry "
+        f"ON {TEAM_CUSTODY_TABLE}(team_id, state, copy_expires_at)"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{TEAM_CUSTODY_TABLE}_dirty "
+        f"ON {TEAM_CUSTODY_TABLE}(team_id, team_view_dirty)"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{TEAM_CUSTODY_TABLE}_person "
+        f"ON {TEAM_CUSTODY_TABLE}(team_id, person_ref)"
+    )
+    migrate_legacy_runtime_custody(conn, dialect)
+
+
+def _claimant_matches_target(
+    row: TeamTaskCustodyRecord,
+    *,
+    claimant_agent_id: str,
+    claimant_agent_type: Optional[str],
+    claimant_roles: frozenset[str],
+    claimant_agent_types: frozenset[str],
+    claimant_session_role: Optional[str],
+) -> bool:
+    """Claims rule 2: claimant must match the addressed agent or a pool its host runs."""
+
+    if row.target_kind == "agent":
+        if claimant_agent_id == row.target_id:
+            return True
+        # Gone-lead takeover for person requests: a replacement lead session on lead_host may claim.
+        return (
+            row.origin == "person_request"
+            and claimant_session_role == "lead"
+            and "lead_host" in claimant_roles
+        )
+    if row.target_kind == "pool":
+        return (
+            bool(claimant_agent_type)
+            and claimant_agent_type == row.target_id
+            and row.target_id in claimant_agent_types
+        )
+    return False
+
+
+class TeamCustodyRepository:
+    """SQLite and PostgreSQL storage for ``team_services_task_custody``."""
+
+    def __init__(self, settings: StorageSettings) -> None:
+        self.settings = settings
+        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
+        if not settings.postgres_dsn and not settings.sqlite_path:
+            raise ValueError("TeamCustodyRepository requires configured storage.")
+        ensure_storage_parent_dir(settings.sqlite_path)
+        with self._connect() as conn:
+            ensure_team_custody_schema(conn, self.dialect)
+            ensure_replay_ledger_table(conn, self.dialect)
+            ensure_outbox_table(conn, self.dialect)
+            conn.commit()
+
+    def _connect(self) -> Any:
+        if self.settings.postgres_dsn:
+            return connect_postgres(self.settings.postgres_dsn)
+        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
+
+    def _lock_clause(self) -> str:
+        return " FOR UPDATE" if self.dialect == POSTGRES else ""
+
+    def _select_one(
+        self,
+        conn: Any,
+        team_id: str,
+        task_id: str,
+        *,
+        for_update: bool = False,
+    ) -> Optional[TeamTaskCustodyRecord]:
+        p = self.dialect.bind
+        lock = self._lock_clause() if for_update else ""
+        row = conn.execute(
+            f"SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE} "
+            f"WHERE team_id = {p} AND task_id = {p}{lock}",
+            (team_id, task_id),
+        ).fetchone()
+        return None if row is None else _row_to_record(row)
+
+    def close(self) -> None:
+        """Lifecycle symmetry with other team_services repositories."""
+
+    # -- Reads -----------------------------------------------------------------------
+
+    def get(self, team_id: str, task_id: str) -> Optional[TeamTaskCustodyRecord]:
+        with self._connect() as conn:
+            return self._select_one(conn, team_id, task_id)
+
+    def get_many(self, team_id: str, task_ids: Iterable[str]) -> dict[str, TeamTaskCustodyRecord]:
+        ids = sorted({str(task_id) for task_id in task_ids if task_id})
+        if not ids:
+            return {}
+        p = self.dialect.bind
+        placeholders = ",".join(p for _ in ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE} "
+                f"WHERE team_id = {p} AND task_id IN ({placeholders})",
+                (team_id, *ids),
+            ).fetchall()
+        return {str(row["task_id"]): _row_to_record(row) for row in rows}
+
+    def holds_root_task(self, team_id: str, agent_id: str, root_task_id: str) -> bool:
+        """Whether ``agent_id`` currently holds an open claimed task under ``root_task_id`` (#227 F18)."""
+
+        if not agent_id or not root_task_id:
+            return False
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""SELECT 1 FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND state = {p}
+                      AND holder_agent_id = {p}
+                      AND (root_task_id = {p} OR task_id = {p})
+                    LIMIT 1""",
+                (team_id, STATE_CLAIMED, agent_id, root_task_id, root_task_id),
+            ).fetchone()
+        return row is not None
+
+    def holds_schedule_task(self, team_id: str, agent_id: str, schedule_id: str) -> bool:
+        """Whether ``agent_id`` currently holds an open claimed task for ``schedule_id`` (#227 F18)."""
+
+        if not agent_id or not schedule_id:
+            return False
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""SELECT 1 FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND state = {p}
+                      AND holder_agent_id = {p}
+                      AND schedule_id = {p}
+                    LIMIT 1""",
+                (team_id, STATE_CLAIMED, agent_id, schedule_id),
+            ).fetchone()
+        return row is not None
+
+    def list_active_team_view_rows(self, team_id: str, *, now: datetime) -> list[TeamTaskCustodyRecord]:
+        """Return every row that should currently have an entry in ``UA1_TEAM_VIEW_<team>``."""
+
+        p = self.dialect.bind
+        now_text = _iso_utc(now)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND requester_id != {p}
+                      AND (
+                        state IN ({p}, {p}, {p})
+                        OR (
+                            requester_target = 'edge'
+                            AND state IN ({p}, {p}, {p}, {p}, {p})
+                            AND team_view_delete_after IS NOT NULL
+                            AND team_view_delete_after > {p}
+                        )
+                      )""",
+                (
+                    team_id,
+                    LEGACY_MIGRATION_REQUESTER,
+                    STATE_QUEUED,
+                    STATE_CLAIMED,
+                    STATE_HANDED_BACK,
+                    STATE_COMPLETED,
+                    STATE_PARTIAL,
+                    STATE_FAILED,
+                    STATE_CANCELLED,
+                    STATE_REJECTED,
+                    now_text,
+                ),
+            ).fetchall()
+        return [_row_to_record(row) for row in rows]
+
+    def list_dirty_team_view_rows(self, team_id: str, *, limit: int = 200) -> list[TeamTaskCustodyRecord]:
+        """Return rows whose latest SQL state has not yet been mirrored to ``UA1_TEAM_VIEW_<team>``."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND team_view_dirty = 1
+                    ORDER BY updated_at ASC, task_id ASC
+                    LIMIT {p}""",
+                (team_id, max(1, int(limit))),
+            ).fetchall()
+        return [_row_to_record(row) for row in rows]
+
+    def list_due_terminal_team_view_deletes(
+        self, team_id: str, *, now: datetime, limit: int = 200
+    ) -> list[TeamTaskCustodyRecord]:
+        """Return terminal edge-bound rows whose 300s fallback team-view TTL has elapsed."""
+
+        p = self.dialect.bind
+        now_text = _iso_utc(now)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND requester_target = 'edge'
+                      AND state IN ({p}, {p}, {p}, {p}, {p})
+                      AND team_view_delete_after IS NOT NULL
+                      AND team_view_delete_after <= {p}
+                    ORDER BY team_view_delete_after ASC, task_id ASC
+                    LIMIT {p}""",
+                (
+                    team_id,
+                    STATE_COMPLETED,
+                    STATE_PARTIAL,
+                    STATE_FAILED,
+                    STATE_CANCELLED,
+                    STATE_REJECTED,
+                    now_text,
+                    max(1, int(limit)),
+                ),
+            ).fetchall()
+        return [_row_to_record(row) for row in rows]
+
+    def clear_terminal_team_view_deadline(
+        self, team_id: str, task_id: str, *, expected_sequence: int
+    ) -> bool:
+        """Clear ``team_view_delete_after`` and ``team_view_dirty`` after deleting a terminal KV key."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"""UPDATE {TEAM_CUSTODY_TABLE}
+                    SET team_view_dirty = 0,
+                        team_view_delete_after = NULL
+                    WHERE team_id = {p}
+                      AND task_id = {p}
+                      AND team_view_sequence = {p}""",
+                (team_id, task_id, expected_sequence),
+            )
+            conn.commit()
+        return int(cursor.rowcount or 0) == 1
+
+    def mark_team_view_synced(self, team_id: str, task_id: str, *, expected_sequence: int) -> bool:
+        """Clear ``team_view_dirty`` only if ``team_view_sequence`` has not advanced since read."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"""UPDATE {TEAM_CUSTODY_TABLE}
+                    SET team_view_dirty = 0
+                    WHERE team_id = {p}
+                      AND task_id = {p}
+                      AND team_view_sequence = {p}""",
+                (team_id, task_id, expected_sequence),
+            )
+            conn.commit()
+        return int(cursor.rowcount or 0) == 1
+
+    # -- Writes ----------------------------------------------------------------------
+
+    def record_task_request_copy(
+        self,
+        req: NewTaskCustodyRequest,
+        *,
+        replay_admission: Optional[ReplayAdmission] = None,
+    ) -> tuple[ReplayStatus, Optional[TeamTaskCustodyRecord], bool]:
+        """Atomically record a ``task.request`` copy on ``work.team`` (or re-queue after handback)."""
+
+        p = self.dialect.bind
+        now_text = _iso_utc(req.now)
+        auth_json = _json_dumps(req.authority_token)
+        copy_exp_text = _opt_iso(req.copy_expires_at)
+
+        with self._connect() as conn:
+            conn.begin_write()
+            if replay_admission is not None:
+                status = record_replay(conn, self.dialect, replay_admission)
+                if status is not ReplayStatus.NEW:
+                    existing = self._select_one(conn, req.team_id, req.task_id)
+                    conn.commit()
+                    return status, existing, False
+            else:
+                status = ReplayStatus.NEW
+
+            # Insert first with ON CONFLICT DO NOTHING so concurrent PG transactions lock cleanly.
+            inserted = conn.execute(
+                f"""INSERT INTO {TEAM_CUSTODY_TABLE} (
+                        team_id, task_id, root_task_id, parent_task_id, request_id, task_number,
+                        origin, requester_id, requester_target, target_kind, target_id,
+                        dispatch_message_id, state, progress_state,
+                        holder_agent_id, holder_runtime_id, holder_agent_type, prior_holder_agent_id,
+                        custody_token, custody_sequence, custody_window_json, authority_token_json,
+                        person_ref, schedule_id, objective_id, delivery_ref, conversation_id,
+                        team_view_sequence, team_view_dirty, team_view_delete_after,
+                        copy_expires_at, created_at, claimed_at, updated_at, ended_at
+                    ) VALUES (
+                        {", ".join([p] * 35)}
+                    ) ON CONFLICT (team_id, task_id) DO NOTHING""",
+                (
+                    req.team_id,
+                    req.task_id,
+                    req.root_task_id,
+                    req.parent_task_id,
+                    req.request_id,
+                    int(req.task_number),
+                    req.origin,
+                    req.requester_id,
+                    req.requester_target,
+                    req.target_kind,
+                    req.target_id,
+                    req.dispatch_message_id,
+                    STATE_QUEUED,
+                    "not_started",
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                    0,
+                    None,
+                    auth_json,
+                    req.person_ref,
+                    req.schedule_id,
+                    req.objective_id,
+                    req.delivery_ref,
+                    req.conversation_id,
+                    1,
+                    1,
+                    None,
+                    copy_exp_text,
+                    now_text,
+                    None,
+                    now_text,
+                    None,
+                ),
+            )
+            if int(inserted.rowcount or 0) == 1:
+                stored = self._select_one(conn, req.team_id, req.task_id)
+                conn.commit()
+                return status, stored, True
+
+            existing = self._select_one(conn, req.team_id, req.task_id, for_update=True)
+            assert existing is not None
+            if existing.state == STATE_HANDED_BACK and existing.dispatch_message_id != req.dispatch_message_id:
+                new_auth_json = auth_json if auth_json is not None else existing.authority_token_json
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET dispatch_message_id = {p},
+                            target_kind = {p},
+                            target_id = {p},
+                            state = {p},
+                            progress_state = 'not_started',
+                            holder_agent_id = NULL,
+                            holder_runtime_id = NULL,
+                            holder_agent_type = NULL,
+                            custody_window_json = NULL,
+                            authority_token_json = {p},
+                            copy_expires_at = {p},
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (
+                        req.dispatch_message_id,
+                        req.target_kind,
+                        req.target_id,
+                        STATE_QUEUED,
+                        new_auth_json,
+                        copy_exp_text,
+                        now_text,
+                        req.team_id,
+                        req.task_id,
+                    ),
+                )
+                updated = self._select_one(conn, req.team_id, req.task_id)
+                conn.commit()
+                return status, updated, True
+
+            conn.commit()
+            return status, existing, False
+
+    def process_claim(
+        self,
+        *,
+        team_id: str,
+        task_id: str,
+        claimant_agent_id: str,
+        claimant_runtime_id: str,
+        claimant_agent_type: Optional[str],
+        claimant_roles: frozenset[str],
+        claimant_agent_types: frozenset[str],
+        claimant_session_role: Optional[str],
+        custody_window: Mapping[str, Any],
+        now: datetime,
+        clock_skew_seconds: int = 30,
+        replay_admission: Optional[ReplayAdmission] = None,
+        build_confirmed_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
+        build_moved_outbox: Optional[Callable[[TeamTaskCustodyRecord, str], NewDurableOutboxEntry]] = None,
+    ) -> CustodyClaimOutcome:
+        """Atomically resolve a ``task.claimed`` frame under row lock with outbox persistence."""
+
+        p = self.dialect.bind
+        now_utc = _utc(now)
+        now_text = _iso_utc(now_utc)
+        window_json = _json_dumps(custody_window)
+
+        with self._connect() as conn:
+            conn.begin_write()
+            row = self._select_one(conn, team_id, task_id, for_update=True)
+            if row is None:
+                conn.rollback()
+                return CustodyClaimOutcome("missing", None, None, ReplayStatus.NEW, "task_request_copy_not_recorded")
+
+            if not _claimant_matches_target(
+                row,
+                claimant_agent_id=claimant_agent_id,
+                claimant_agent_type=claimant_agent_type,
+                claimant_roles=claimant_roles,
+                claimant_agent_types=claimant_agent_types,
+                claimant_session_role=claimant_session_role,
+            ):
+                conn.rollback()
+                return CustodyClaimOutcome(
+                    "invalid_claimant",
+                    row,
+                    None,
+                    ReplayStatus.NEW,
+                    f"claimant {claimant_agent_id} does not match {row.target_kind}:{row.target_id}",
+                )
+
+            if replay_admission is not None:
+                status = record_replay(conn, self.dialect, replay_admission)
+                if status is ReplayStatus.DUPLICATE:
+                    conn.commit()
+                    return CustodyClaimOutcome("duplicate", row, None, status)
+                if status is ReplayStatus.CONFLICT:
+                    conn.commit()
+                    return CustodyClaimOutcome("conflict", row, None, status)
+            else:
+                status = ReplayStatus.NEW
+
+            # Lazily detect an expired unsent copy before confirming any claim (Step 1 open point).
+            copy_expired = (
+                row.state == STATE_EXPIRED_UNSENT
+                or (
+                    row.state == STATE_QUEUED
+                    and row.copy_expires_at is not None
+                    and row.copy_expires_at + timedelta(seconds=clock_skew_seconds) < now_utc
+                )
+            )
+            if copy_expired:
+                new_seq = row.custody_sequence + 1
+                if row.state == STATE_QUEUED:
+                    conn.execute(
+                        f"""UPDATE {TEAM_CUSTODY_TABLE}
+                            SET state = {p},
+                                progress_state = 'abandoned',
+                                authority_token_json = NULL,
+                                custody_sequence = {p},
+                                team_view_sequence = team_view_sequence + 1,
+                                team_view_dirty = 1,
+                                team_view_delete_after = {p},
+                                ended_at = {p},
+                                updated_at = {p}
+                            WHERE team_id = {p} AND task_id = {p}""",
+                        (STATE_EXPIRED_UNSENT, new_seq, now_text, now_text, now_text, team_id, task_id),
+                    )
+                else:
+                    conn.execute(
+                        f"""UPDATE {TEAM_CUSTODY_TABLE}
+                            SET custody_sequence = {p},
+                                updated_at = {p}
+                            WHERE team_id = {p} AND task_id = {p}""",
+                        (new_seq, now_text, team_id, task_id),
+                    )
+                updated = self._select_one(conn, team_id, task_id)
+                assert updated is not None
+                outbox_entry = (
+                    insert_outbox_entry_in_tx(conn, self.dialect, build_moved_outbox(updated, "withdrawn"))
+                    if build_moved_outbox is not None
+                    else None
+                )
+                conn.commit()
+                return CustodyClaimOutcome("withdrawn", updated, outbox_entry, status, "copy_expired_unsent")
+
+            if row.is_terminal:
+                new_seq = row.custody_sequence + 1
+                move_reason = "cancelled" if row.state == STATE_CANCELLED else "claimed_elsewhere"
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET custody_sequence = {p},
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (new_seq, now_text, team_id, task_id),
+                )
+                updated = self._select_one(conn, team_id, task_id)
+                assert updated is not None
+                outbox_entry = (
+                    insert_outbox_entry_in_tx(conn, self.dialect, build_moved_outbox(updated, move_reason))
+                    if build_moved_outbox is not None
+                    else None
+                )
+                conn.commit()
+                return CustodyClaimOutcome("claimed_elsewhere", updated, outbox_entry, status, row.state)
+
+            if row.state in (STATE_QUEUED, STATE_HANDED_BACK):
+                new_token = row.custody_token + 1
+                new_seq = row.custody_sequence + 1
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET state = {p},
+                            progress_state = 'accepted',
+                            holder_agent_id = {p},
+                            holder_runtime_id = {p},
+                            holder_agent_type = {p},
+                            custody_token = {p},
+                            custody_sequence = {p},
+                            custody_window_json = {p},
+                            claimed_at = {p},
+                            updated_at = {p},
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (
+                        STATE_CLAIMED,
+                        claimant_agent_id,
+                        claimant_runtime_id,
+                        claimant_agent_type,
+                        new_token,
+                        new_seq,
+                        window_json,
+                        now_text,
+                        now_text,
+                        team_id,
+                        task_id,
+                    ),
+                )
+                updated = self._select_one(conn, team_id, task_id)
+                assert updated is not None
+                outbox_entry = (
+                    insert_outbox_entry_in_tx(conn, self.dialect, build_confirmed_outbox(updated))
+                    if build_confirmed_outbox is not None
+                    else None
+                )
+                conn.commit()
+                return CustodyClaimOutcome("confirmed", updated, outbox_entry, status)
+
+            # row.state == STATE_CLAIMED
+            if row.holder_agent_id == claimant_agent_id:
+                new_seq = row.custody_sequence + 1
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET custody_sequence = {p},
+                            custody_window_json = {p},
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (new_seq, window_json, now_text, team_id, task_id),
+                )
+                updated = self._select_one(conn, team_id, task_id)
+                assert updated is not None
+                outbox_entry = (
+                    insert_outbox_entry_in_tx(conn, self.dialect, build_confirmed_outbox(updated))
+                    if build_confirmed_outbox is not None
+                    else None
+                )
+                conn.commit()
+                return CustodyClaimOutcome("already_holder", updated, outbox_entry, status)
+
+            # Racing loser: winner keeps custody_token and holder_agent_id untouched.
+            new_seq = row.custody_sequence + 1
+            conn.execute(
+                f"""UPDATE {TEAM_CUSTODY_TABLE}
+                    SET custody_sequence = {p},
+                        updated_at = {p}
+                    WHERE team_id = {p} AND task_id = {p}""",
+                (new_seq, now_text, team_id, task_id),
+            )
+            updated = self._select_one(conn, team_id, task_id)
+            assert updated is not None
+            outbox_entry = (
+                insert_outbox_entry_in_tx(conn, self.dialect, build_moved_outbox(updated, "claimed_elsewhere"))
+                if build_moved_outbox is not None
+                else None
+            )
+            conn.commit()
+            return CustodyClaimOutcome("claimed_elsewhere", updated, outbox_entry, status)
+
+    def record_task_result_copy(
+        self,
+        *,
+        team_id: str,
+        task_id: str,
+        sender_agent_id: Optional[str],
+        sender_is_team_services: bool,
+        outcome_state: str,
+        outcome_custody_token: Optional[int],
+        now: datetime,
+        replay_admission: Optional[ReplayAdmission] = None,
+    ) -> CustodyTransitionResult:
+        """Enforce holder + custody_token and transition custody on a ``task.result`` copy."""
+
+        p = self.dialect.bind
+        now_utc = _utc(now)
+        now_text = _iso_utc(now_utc)
+
+        with self._connect() as conn:
+            conn.begin_write()
+            row = self._select_one(conn, team_id, task_id, for_update=True)
+            if row is None:
+                # Untracked local-only tasks (for example local scheduled runs) have no custody row.
+                if replay_admission is not None:
+                    status = record_replay(conn, self.dialect, replay_admission)
+                else:
+                    status = ReplayStatus.NEW
+                conn.commit()
+                return CustodyTransitionResult(False, None, None, status)
+
+            if not sender_is_team_services:
+                if not sender_agent_id or row.holder_agent_id != sender_agent_id:
+                    conn.rollback()
+                    return CustodyTransitionResult(
+                        False,
+                        row,
+                        None,
+                        ReplayStatus.NEW,
+                        refusal_code="not_holder",
+                        refusal_reason=f"sender {sender_agent_id!r} is not holder {row.holder_agent_id!r}",
+                    )
+                if (
+                    outcome_custody_token is not None
+                    and row.custody_token > 0
+                    and int(outcome_custody_token) != row.custody_token
+                ):
+                    conn.rollback()
+                    return CustodyTransitionResult(
+                        False,
+                        row,
+                        None,
+                        ReplayStatus.NEW,
+                        refusal_code="stale_custody",
+                        refusal_reason=(
+                            f"custody_token {outcome_custody_token} does not match current {row.custody_token}"
+                        ),
+                    )
+
+            if replay_admission is not None:
+                status = record_replay(conn, self.dialect, replay_admission)
+                if status is not ReplayStatus.NEW:
+                    conn.commit()
+                    return CustodyTransitionResult(False, row, None, status)
+            else:
+                status = ReplayStatus.NEW
+
+            progress = _PROGRESS_FOR_OUTCOME.get(outcome_state, row.progress_state)
+            if outcome_state in TERMINAL_CUSTODY_STATES:
+                delete_after = (
+                    now_utc + timedelta(seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS)
+                    if row.requester_target == "edge"
+                    else now_utc
+                )
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET state = {p},
+                            progress_state = {p},
+                            authority_token_json = NULL,
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            team_view_delete_after = {p},
+                            ended_at = {p},
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (outcome_state, progress, _iso_utc(delete_after), now_text, now_text, team_id, task_id),
+                )
+            else:
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET progress_state = {p},
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (progress, now_text, team_id, task_id),
+                )
+            updated = self._select_one(conn, team_id, task_id)
+            conn.commit()
+            return CustodyTransitionResult(True, updated, None, status)
+
+    def record_task_handback_copy(
+        self,
+        *,
+        team_id: str,
+        task_id: str,
+        sender_agent_id: Optional[str],
+        disposition: str,
+        handback_custody_token: Optional[int],
+        now: datetime,
+        replay_admission: Optional[ReplayAdmission] = None,
+        build_edge_failure_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
+    ) -> CustodyTransitionResult:
+        """Enforce holder + C01 omitted-token guard and transition custody on ``task.handback``."""
+
+        p = self.dialect.bind
+        now_utc = _utc(now)
+        now_text = _iso_utc(now_utc)
+
+        with self._connect() as conn:
+            conn.begin_write()
+            row = self._select_one(conn, team_id, task_id, for_update=True)
+            if row is None:
+                conn.rollback()
+                return CustodyTransitionResult(
+                    False, None, None, ReplayStatus.NEW, refusal_code="task_unknown", refusal_reason="task not found"
+                )
+            if not sender_agent_id or row.holder_agent_id != sender_agent_id:
+                conn.rollback()
+                return CustodyTransitionResult(
+                    False,
+                    row,
+                    None,
+                    ReplayStatus.NEW,
+                    refusal_code="not_holder",
+                    refusal_reason=f"sender {sender_agent_id!r} is not holder {row.holder_agent_id!r}",
+                )
+            if handback_custody_token is None:
+                # C01: omitted custody_token is valid ONLY for unconfirmed initial not_started handback.
+                if not (disposition == "not_started" and row.state == STATE_CLAIMED and row.custody_token == 1):
+                    conn.rollback()
+                    return CustodyTransitionResult(
+                        False,
+                        row,
+                        None,
+                        ReplayStatus.NEW,
+                        refusal_code="stale_custody",
+                        refusal_reason="omitted custody_token is allowed only for initial claimed not_started handback",
+                    )
+            elif int(handback_custody_token) != row.custody_token:
+                conn.rollback()
+                return CustodyTransitionResult(
+                    False,
+                    row,
+                    None,
+                    ReplayStatus.NEW,
+                    refusal_code="stale_custody",
+                    refusal_reason=(
+                        f"handback custody_token {handback_custody_token} does not match current {row.custody_token}"
+                    ),
+                )
+
+            if replay_admission is not None:
+                status = record_replay(conn, self.dialect, replay_admission)
+                if status is not ReplayStatus.NEW:
+                    conn.commit()
+                    return CustodyTransitionResult(False, row, None, status)
+            else:
+                status = ReplayStatus.NEW
+
+            if row.requester_target == "edge" and disposition == "not_started":
+                # C01: edge-bound root tasks never strand in handed_back; emit signed failed task.result.
+                delete_after = now_utc + timedelta(seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS)
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET state = {p},
+                            progress_state = 'failed',
+                            authority_token_json = NULL,
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            team_view_delete_after = {p},
+                            ended_at = {p},
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (STATE_FAILED, _iso_utc(delete_after), now_text, now_text, team_id, task_id),
+                )
+                updated = self._select_one(conn, team_id, task_id)
+                assert updated is not None
+                outbox_entry = (
+                    insert_outbox_entry_in_tx(conn, self.dialect, build_edge_failure_outbox(updated))
+                    if build_edge_failure_outbox is not None
+                    else None
+                )
+                conn.commit()
+                return CustodyTransitionResult(True, updated, outbox_entry, status)
+
+            conn.execute(
+                f"""UPDATE {TEAM_CUSTODY_TABLE}
+                    SET state = {p},
+                        progress_state = 'not_started',
+                        prior_holder_agent_id = holder_agent_id,
+                        holder_agent_id = NULL,
+                        holder_runtime_id = NULL,
+                        holder_agent_type = NULL,
+                        custody_window_json = NULL,
+                        team_view_sequence = team_view_sequence + 1,
+                        team_view_dirty = 1,
+                        updated_at = {p}
+                    WHERE team_id = {p} AND task_id = {p}""",
+                (STATE_HANDED_BACK, now_text, team_id, task_id),
+            )
+            updated = self._select_one(conn, team_id, task_id)
+            conn.commit()
+            return CustodyTransitionResult(True, updated, None, status)
+
+    def record_task_progress_or_account_copy(
+        self,
+        *,
+        team_id: str,
+        task_id: str,
+        sender_agent_id: Optional[str],
+        custody_token: Optional[int],
+        progress_state: Optional[str],
+        now: datetime,
+        replay_admission: Optional[ReplayAdmission] = None,
+    ) -> CustodyTransitionResult:
+        """Enforce holder + custody_token on ``task.progress`` / ``task.account`` copies."""
+
+        p = self.dialect.bind
+        now_text = _iso_utc(now)
+
+        with self._connect() as conn:
+            conn.begin_write()
+            row = self._select_one(conn, team_id, task_id, for_update=True)
+            if row is None:
+                conn.rollback()
+                return CustodyTransitionResult(
+                    False, None, None, ReplayStatus.NEW, refusal_code="task_unknown", refusal_reason="task not found"
+                )
+            if not sender_agent_id or row.holder_agent_id != sender_agent_id:
+                conn.rollback()
+                return CustodyTransitionResult(
+                    False,
+                    row,
+                    None,
+                    ReplayStatus.NEW,
+                    refusal_code="not_holder",
+                    refusal_reason=f"sender {sender_agent_id!r} is not holder {row.holder_agent_id!r}",
+                )
+            if custody_token is not None and row.custody_token > 0 and int(custody_token) != row.custody_token:
+                conn.rollback()
+                return CustodyTransitionResult(
+                    False,
+                    row,
+                    None,
+                    ReplayStatus.NEW,
+                    refusal_code="stale_custody",
+                    refusal_reason=f"custody_token {custody_token} does not match current {row.custody_token}",
+                )
+            if replay_admission is not None:
+                status = record_replay(conn, self.dialect, replay_admission)
+                if status is not ReplayStatus.NEW:
+                    conn.commit()
+                    return CustodyTransitionResult(False, row, None, status)
+            else:
+                status = ReplayStatus.NEW
+
+            mapped = _PROGRESS_FOR_TASK_PROGRESS.get(progress_state or "", progress_state or row.progress_state)
+            if row.state == STATE_CLAIMED:
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET progress_state = {p},
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (mapped, now_text, team_id, task_id),
+                )
+            updated = self._select_one(conn, team_id, task_id)
+            conn.commit()
+            return CustodyTransitionResult(True, updated, None, status)
+
+    def mark_delivery_receipt(
+        self,
+        *,
+        team_id: str,
+        task_id: str,
+        now: datetime,
+    ) -> Optional[TeamTaskCustodyRecord]:
+        """Schedule immediate ``UA1_TEAM_VIEW_<team>`` deletion when gateway acknowledges delivery."""
+
+        p = self.dialect.bind
+        now_text = _iso_utc(now)
+        with self._connect() as conn:
+            conn.begin_write()
+            row = self._select_one(conn, team_id, task_id, for_update=True)
+            if row is None or not row.is_terminal:
+                conn.commit()
+                return None
+            conn.execute(
+                f"""UPDATE {TEAM_CUSTODY_TABLE}
+                    SET team_view_delete_after = {p},
+                        team_view_sequence = team_view_sequence + 1,
+                        team_view_dirty = 1,
+                        updated_at = {p}
+                    WHERE team_id = {p} AND task_id = {p}""",
+                (now_text, now_text, team_id, task_id),
+            )
+            updated = self._select_one(conn, team_id, task_id)
+            conn.commit()
+            return updated
+
+    def expire_unsent_copies(
+        self,
+        *,
+        team_id: str,
+        now: datetime,
+        clock_skew_seconds: int = 30,
+        limit: int = 200,
+    ) -> list[TeamTaskCustodyRecord]:
+        """Transition expired unclaimed ``queued`` copies to ``expired_unsent`` (Step 1 open point)."""
+
+        p = self.dialect.bind
+        now_utc = _utc(now)
+        now_text = _iso_utc(now_utc)
+        cutoff_text = _iso_utc(now_utc - timedelta(seconds=clock_skew_seconds))
+        expired: list[TeamTaskCustodyRecord] = []
+
+        with self._connect() as conn:
+            conn.begin_write()
+            lock = self._lock_clause()
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND state = {p}
+                      AND copy_expires_at IS NOT NULL
+                      AND copy_expires_at < {p}
+                    ORDER BY copy_expires_at ASC, task_id ASC
+                    LIMIT {p}{lock}""",
+                (team_id, STATE_QUEUED, cutoff_text, max(1, int(limit))),
+            ).fetchall()
+            for raw_row in rows:
+                task_id = str(raw_row["task_id"])
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET state = {p},
+                            progress_state = 'abandoned',
+                            authority_token_json = NULL,
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            team_view_delete_after = {p},
+                            ended_at = {p},
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p} AND state = {p}""",
+                    (STATE_EXPIRED_UNSENT, now_text, now_text, now_text, team_id, task_id, STATE_QUEUED),
+                )
+                updated = self._select_one(conn, team_id, task_id)
+                if updated is not None and updated.state == STATE_EXPIRED_UNSENT:
+                    expired.append(updated)
+            conn.commit()
+        return expired
+
+    def depart_person_tasks(
+        self,
+        *,
+        team_id: str,
+        person_ref: str,
+        now: datetime,
+    ) -> list[TeamTaskCustodyRecord]:
+        """Cancel all open custody rows for a departed person and mark their team view entries for removal."""
+
+        if not person_ref:
+            return []
+        p = self.dialect.bind
+        now_text = _iso_utc(now)
+        affected: list[TeamTaskCustodyRecord] = []
+
+        with self._connect() as conn:
+            conn.begin_write()
+            lock = self._lock_clause()
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND person_ref = {p}
+                      AND (state IN ({p}, {p}, {p}) OR team_view_delete_after IS NOT NULL)
+                    ORDER BY task_id ASC{lock}""",
+                (team_id, person_ref, STATE_QUEUED, STATE_CLAIMED, STATE_HANDED_BACK),
+            ).fetchall()
+            for raw_row in rows:
+                task_id = str(raw_row["task_id"])
+                state = str(raw_row["state"])
+                next_state = STATE_CANCELLED if state in OPEN_CUSTODY_STATES else state
+                next_progress = "cancelled" if state in OPEN_CUSTODY_STATES else str(raw_row["progress_state"])
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET state = {p},
+                            progress_state = {p},
+                            authority_token_json = NULL,
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            team_view_delete_after = {p},
+                            ended_at = COALESCE(ended_at, {p}),
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (next_state, next_progress, now_text, now_text, now_text, team_id, task_id),
+                )
+                updated = self._select_one(conn, team_id, task_id)
+                if updated is not None:
+                    affected.append(updated)
+            conn.commit()
+        return affected
+
+
+__all__ = [
+    "ClaimDecision",
+    "CustodyClaimOutcome",
+    "CustodyTransitionResult",
+    "EDGE_TERMINAL_VIEW_TTL_SECONDS",
+    "LEGACY_CUSTODY_TABLE",
+    "LEGACY_MIGRATION_REQUESTER",
+    "NewTaskCustodyRequest",
+    "OPEN_CUSTODY_STATES",
+    "STATE_CANCELLED",
+    "STATE_CLAIMED",
+    "STATE_COMPLETED",
+    "STATE_EXPIRED_UNSENT",
+    "STATE_FAILED",
+    "STATE_HANDED_BACK",
+    "STATE_PARTIAL",
+    "STATE_QUEUED",
+    "STATE_REJECTED",
+    "TEAM_CUSTODY_TABLE",
+    "TERMINAL_CUSTODY_STATES",
+    "TeamCustodyRepository",
+    "TeamTaskCustodyRecord",
+    "ensure_team_custody_schema",
+    "migrate_legacy_runtime_custody",
+]

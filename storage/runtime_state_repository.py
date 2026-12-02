@@ -135,6 +135,14 @@ class RuntimeStateRepository(Protocol):
     def clear_task_runtime(self, owner_agent_id: str) -> None: ...
 
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]: ...
+    def holds_local_scheduled_run(
+        self,
+        team_id: str,
+        agent_id: str,
+        *,
+        schedule_id: Optional[str],
+        root_task_id: Optional[str] = None,
+    ) -> bool: ...
 
     def get_task_runtime_team_id(self, owner_agent_id: str) -> Optional[str]: ...
 
@@ -825,9 +833,115 @@ class _RelationalRuntimeStateRepository:
         self._delete_rows("active_task_runtime", [owner_agent_id], "active task runtime")
 
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]:
-        """Who holds each of these tasks (``storage.task_custody_repository``)."""
+        """Who holds each of these tasks (``team_services_task_custody`` first, then legacy ``runtime_task_custody``)."""
+        ids = sorted({str(task_id) for task_id in task_ids if task_id})
+        if not ids:
+            return {}
+        found: dict[str, TaskCustodyRow] = {}
         with self._connect() as conn:
-            return custody.read_rows(conn, self._dialect, team_id, task_ids)
+            team_table_exists = (
+                conn.execute("SELECT to_regclass(%s)", ("team_services_task_custody",)).fetchone()[0] is not None
+                if self._dialect == POSTGRES
+                else conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_services_task_custody'"
+                ).fetchone()
+                is not None
+            )
+            if team_table_exists:
+                p = self._dialect.bind
+                placeholders = ",".join(p for _ in ids)
+                rows = conn.execute(
+                    f"""SELECT team_id, task_id, holder_agent_id, holder_agent_type,
+                               COALESCE(claimed_at, created_at)
+                        FROM team_services_task_custody
+                        WHERE team_id = {p}
+                          AND state = 'claimed'
+                          AND holder_agent_id IS NOT NULL
+                          AND task_id IN ({placeholders})""",
+                    (team_id, *ids),
+                ).fetchall()
+                for row in rows:
+                    found[str(row[1])] = TaskCustodyRow(
+                        team_id=str(row[0]),
+                        task_id=str(row[1]),
+                        holder_agent_id=str(row[2]),
+                        holder_named_agent_type=None if row[3] is None else str(row[3]),
+                        claimed_at=str(row[4]),
+                    )
+            missing = [task_id for task_id in ids if task_id not in found]
+            if missing:
+                found.update(custody.read_rows(conn, self._dialect, team_id, missing))
+        return found
+
+    def holds_local_scheduled_run(
+        self,
+        team_id: str,
+        agent_id: str,
+        *,
+        schedule_id: Optional[str],
+        root_task_id: Optional[str] = None,
+    ) -> bool:
+        """Whether ``agent_id`` holds an active local scheduled run in runtime state/custody (#227 F18, C02)."""
+
+        if not team_id or not agent_id:
+            return False
+        if root_task_id:
+            with self._connect() as conn:
+                legacy = custody.read_rows(conn, self._dialect, team_id, [root_task_id]).get(root_task_id)
+                if legacy is not None and legacy.holder_agent_id == agent_id:
+                    return True
+        terminal = {"completed", "partial", "failed", "cancelled", "rejected", "abandoned"}
+        for snapshot in self.load_task_runtime_by_owner(agent_id):
+            if snapshot.team_id != team_id:
+                continue
+            try:
+                state = json.loads(snapshot.runtime_state_json)
+            except Exception:
+                continue
+            if not isinstance(state, dict):
+                continue
+            tasks = state.get("tasks")
+            if not isinstance(tasks, dict):
+                continue
+            delegated = set(state.get("subtask_to_parent_map", {}).keys()) if isinstance(
+                state.get("subtask_to_parent_map"), dict
+            ) else set()
+            for tid, entry in tasks.items():
+                if tid in delegated or not isinstance(entry, dict):
+                    continue
+                task_state = str(entry.get("state") or "").lower()
+                if task_state in terminal:
+                    continue
+                if root_task_id and tid == root_task_id:
+                    return True
+                meta = entry.get("meta")
+                if not isinstance(meta, dict):
+                    continue
+                gw_ctx = meta.get("gateway_context")
+                if schedule_id and isinstance(gw_ctx, dict):
+                    if gw_ctx.get("schedule_id") == schedule_id or gw_ctx.get("scheduled_job_id") == schedule_id:
+                        return True
+                    sched_run = gw_ctx.get("schedule_run")
+                    if isinstance(sched_run, dict):
+                        permit = sched_run.get("permit")
+                        if isinstance(permit, dict) and permit.get("schedule_id") == schedule_id:
+                            return True
+                    gw_task_ctx = gw_ctx.get("task_context")
+                    if isinstance(gw_task_ctx, dict) and gw_task_ctx.get("schedule_id") == schedule_id:
+                        return True
+                run_id = meta.get("schedule_run_identity")
+                if schedule_id and isinstance(run_id, dict) and run_id.get("schedule_id") == schedule_id:
+                    return True
+                task_ctx = meta.get("task_context")
+                if isinstance(task_ctx, dict):
+                    if schedule_id and task_ctx.get("schedule_id") == schedule_id:
+                        return True
+                    bound = task_ctx.get("bound_to")
+                    if root_task_id and isinstance(bound, dict) and bound.get("id") == root_task_id:
+                        return True
+                    if root_task_id and task_ctx.get("task_context_id") == root_task_id:
+                        return True
+        return False
 
     def get_task_runtime_team_id(self, owner_agent_id: str) -> Optional[str]:
         try:

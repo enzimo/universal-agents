@@ -67,7 +67,8 @@ from custom_messages.enums import (
 )
 from custom_messages.system_schedules import SystemScheduleScope, system_schedule_spec
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import VerifiedFrame, body_model
+from custom_messages.wire.frame import AUTHORITY_AT, VerifiedFrame, body_model
+from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.blobs import BlobCorrupted, BlobTooLarge
@@ -77,6 +78,8 @@ from custom_transport.protocol1.knowledge_blobs import (
     decode_text_content,
 )
 from storage.operation_outcomes import CommandOutcome
+from storage.runtime_state_repository import RuntimeStateRepository, create_runtime_state_repository
+from storage.team_custody_repository import TeamCustodyRepository
 from team_services.outcomes import CommandOnce
 from team_services.people import CommandPerson, InstallActorCheck, command_person, schedule_install_actor
 from team_services.service import OperationFamily
@@ -135,6 +138,8 @@ class ScheduleOperations:
         on_schedule_installed: Optional[Callable[[str], Any]] = None,
         conversations: Any = None,
         install_defaults: Optional[ScheduleInstallDefaults] = None,
+        custody_repository: Optional[TeamCustodyRepository] = None,
+        runtime_state_repository: Optional[RuntimeStateRepository] = None,
     ) -> None:
         self._store = store
         self._people = people
@@ -146,6 +151,21 @@ class ScheduleOperations:
         self._on_schedule_installed = on_schedule_installed
         self._conversations = conversations
         self._install_defaults = install_defaults or ScheduleInstallDefaults()
+        storage_settings = getattr(store, "_storage_settings", None)
+        self._custody_repository = (
+            custody_repository
+            if custody_repository is not None
+            else (TeamCustodyRepository(storage_settings) if storage_settings is not None else None)
+        )
+        self._runtime_state_repository = (
+            runtime_state_repository
+            if runtime_state_repository is not None
+            else (
+                create_runtime_state_repository(storage_settings=storage_settings)
+                if storage_settings is not None
+                else None
+            )
+        )
 
     def family(self) -> OperationFamily:
         return OperationFamily({kind: self.handle for kind in SCHEDULE_KINDS}, frozenset(SCHEDULE_KINDS),
@@ -259,6 +279,8 @@ class ScheduleOperations:
         resolved_instruction: Optional[str],
     ) -> dict[str, Any]:
         actor = schedule_install_actor(verified, self._people, self._logger)
+        if actor.from_agent and actor.person is not None:
+            self._check_agent_holder(actor, self._clock())
         once = None
         if actor.person_id is not None:
             outcome = CommandOutcome(
@@ -326,6 +348,108 @@ class ScheduleOperations:
                     )
         return reply
 
+    def _check_agent_holder(self, actor: InstallActorCheck, now: datetime) -> None:
+        """Enforce #227 F18 holder checks on root_task tokens and standing permits presented to schedules.install."""
+
+        assert actor.person is not None
+        team_id = actor.person.team_id
+        agent_id = (actor.agent_id or "").strip()
+
+        if actor.is_owner_permit:
+            if not (actor.is_lead_host and actor.session_agent_role == "lead"):
+                self._logger.warning(
+                    "Refused owner permit on schedules.install from non-lead session or non-lead host. "
+                    "event=team_schedule_install_owner_permit_refused team=%s agent=%s is_lead_host=%s session_role=%s",
+                    team_id,
+                    agent_id or "-",
+                    actor.is_lead_host,
+                    actor.session_agent_role or "-",
+                )
+                raise FrameRefused(
+                    "bad_authority",
+                    "Only a lead session on a lead host may present an owner permit for schedule installation.",
+                    at=AUTHORITY_AT,
+                )
+            return
+
+        if not agent_id:
+            raise FrameRefused(
+                "bad_authority",
+                "An agent presenting a root-task token or schedule permit must name its agent session.",
+                at=AUTHORITY_AT,
+            )
+
+        if actor.gateway_signed_token:
+            root_task_id = actor.bound_root_task_id or ""
+            holds = bool(
+                root_task_id
+                and self._custody_repository is not None
+                and self._custody_repository.holds_root_task(team_id, agent_id, root_task_id)
+            )
+            if not holds:
+                self._logger.warning(
+                    "Refused gateway root_task token on schedules.install from non-holder agent. "
+                    "event=team_schedule_install_non_holder_refused team=%s agent=%s root_task_id=%s",
+                    team_id,
+                    agent_id,
+                    root_task_id or "-",
+                )
+                raise FrameRefused(
+                    "bad_authority",
+                    "Only the current holder of this root task may present its token for schedule installation.",
+                    at=AUTHORITY_AT,
+                )
+            return
+
+        backing_schedule_id = actor.permit_schedule_id or actor.source_schedule_id
+        if not backing_schedule_id:
+            raise FrameRefused(
+                "bad_authority",
+                "Scheduled run tokens and permits must name their backing schedule.",
+                at=AUTHORITY_AT,
+            )
+
+        holds_custody = bool(
+            self._custody_repository is not None
+            and (
+                (
+                    actor.bound_root_task_id
+                    and self._custody_repository.holds_root_task(team_id, agent_id, actor.bound_root_task_id)
+                )
+                or self._custody_repository.holds_schedule_task(team_id, agent_id, backing_schedule_id)
+            )
+        )
+        if holds_custody:
+            return
+        if any(
+            occ.agent_id == agent_id
+            for occ in self._store.worker_records.unfinished_occurrences(backing_schedule_id, team_id)
+        ):
+            return
+        if self._store.holds_active_claim(backing_schedule_id, claimer_agent_id=agent_id, now=now):
+            return
+        if self._runtime_state_repository is not None and self._runtime_state_repository.holds_local_scheduled_run(
+            team_id,
+            agent_id,
+            schedule_id=backing_schedule_id,
+            root_task_id=actor.bound_root_task_id,
+        ):
+            return
+
+        self._logger.warning(
+            "Refused scheduled run token/permit on schedules.install from non-holder agent. "
+            "event=team_schedule_install_schedule_holder_refused team=%s agent=%s schedule_id=%s root_task_id=%s",
+            team_id,
+            agent_id,
+            backing_schedule_id,
+            actor.bound_root_task_id or "-",
+        )
+        raise FrameRefused(
+            "bad_authority",
+            "Only the active holder of this scheduled run may present its token or permit for schedule installation.",
+            at=AUTHORITY_AT,
+        )
+
     def _check_permit_source(self, actor: InstallActorCheck, now: datetime) -> None:
         if actor.person is None:
             return
@@ -338,6 +462,7 @@ class ScheduleOperations:
             or source.claim_team_id != actor.person.team_id
             or owner_canonical_user_id_for_schedule(source) != actor.person.person_id
             or schedule_stopped_reason(source, now) is not None
+            or (actor.is_owner_permit and not is_system_managed_schedule(source))
             or not (
                 self._store.is_owner_vouched(backing_schedule_id)
                 or is_system_managed_schedule(source)

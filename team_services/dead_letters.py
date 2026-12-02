@@ -2387,6 +2387,7 @@ class TeamPersonDepartureService:
         live_fn: Callable[[], Optional[LiveHost]],
         people: PeopleDirectory,
         blobs: Optional[BlobService] = None,
+        custody: Optional[Any] = None,
         access_repository: Optional[AccessRepository] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         delete_budget_seconds: float = DEFAULT_DELETE_BUDGET_SECONDS,
@@ -2398,6 +2399,7 @@ class TeamPersonDepartureService:
         self._live_fn = live_fn
         self._people = people
         self._blobs = blobs
+        self._custody = custody
         self._access = access_repository
         self._clock = clock
         self._delete_budget_seconds = max(0.0, float(delete_budget_seconds))
@@ -2557,6 +2559,17 @@ class TeamPersonDepartureService:
             if refused is not None:
                 run.initial_reply = refused
                 return refused
+
+            if self._custody is not None:
+                try:
+                    await self._custody.depart_person(run.person_ref)
+                except Exception:
+                    self._logger.exception(
+                        "Departed-person task custody cleanup raised unexpectedly; continuing dead-letter scan. "
+                        "event=team_delete_person_data_custody_failed team=%s person_id=%s",
+                        self._team_id,
+                        run.person_id,
+                    )
 
             # F4/FA-2: Always run the dead-letter raw-copy scan even when blob deletion reported an error,
             # preserving pending blob retries and returning combined counts.

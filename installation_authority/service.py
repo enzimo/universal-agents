@@ -122,7 +122,12 @@ from custom_transport.protocol1.dead_letters import (
 from custom_transport.protocol1.mapping_check import PartitionMappingError, check_partition_mapping
 from custom_transport.protocol1.host_keys import AuthorityKeys, HostKeys
 from custom_transport.protocol1.identity import HostIdentity
-from custom_transport.protocol1.joining import AUTHORITY_RUNTIME as AUTHORITY_RUNTIME, AUTHORITY_SERVICE_ID, HostProfile
+from custom_transport.protocol1.joining import (
+    AUTHORITY_RUNTIME as AUTHORITY_RUNTIME,
+    AUTHORITY_SERVICE_ID,
+    HostProfile,
+    certificate_agent_types,
+)
 from custom_transport.protocol1.live import LiveHost, ReplyWithAfterFlush, Unsupported, utc_now
 from custom_transport.protocol1.nats_jwt import NatsSigningKey, encode_user_jwt, user_credential_bytes
 from custom_transport.protocol1.nkeys import public_key_bytes
@@ -457,7 +462,7 @@ class InstallationAuthority:
         for expected in expected_hosts.values():
             if not (set(expected.roles) & _PARTITION_OWNING_ROLES):
                 continue
-            allowed_types = self._allowed_agent_types(expected)
+            allowed_types = certificate_agent_types(self._allowed_agent_types(expected), self.logger)
             if not allowed_types:
                 continue
             for team in expected.teams:
@@ -481,11 +486,11 @@ class InstallationAuthority:
         teams: Iterable[str],
         agent_types: Iterable[str],
     ) -> None:
-        """Ensure worker pool consumers exist for every granted agent type when a lead/worker host joins or renews."""
+        """Ensure worker pool consumers exist for every valid granted agent type when a lead/worker host joins or renews."""
 
         if self._topology is None or not (set(roles) & _PARTITION_OWNING_ROLES):
             return
-        pools = tuple(sorted(set(agent_types)))
+        pools = tuple(sorted(certificate_agent_types(agent_types, self.logger)))
         if not pools:
             return
         for team in sorted(set(teams)):
@@ -1181,6 +1186,8 @@ class InstallationAuthority:
             (self._forget_due(now), self.forget, "authority_forget_failed",
              f"in {int(FORGET_INTERVAL.total_seconds() // 3600)} hours"),
             (self._dlq_sweep_due(now), self._sweep_delivery_limits_step, "authority_dlq_sweep_failed", next_check),
+            (self._pool_reconcile_due(), self._reconcile_catalog_pools_step,
+             "authority_pool_reconcile_failed", next_check),
         )
         for due, step, event, again in steps:
             if not due:
@@ -1209,6 +1216,27 @@ class InstallationAuthority:
         return bool(self._teams) and (
             self._dlq_swept_at is None or now - self._dlq_swept_at >= DLQ_SWEEP_INTERVAL
         )
+
+    def _pool_reconcile_due(self) -> bool:
+        return self._topology is not None and bool(self._teams)
+
+    async def _reconcile_catalog_pools_step(self, now: datetime) -> None:
+        """Ensure pool consumers for dynamically added catalog specialists (Step 7a, C10)."""
+
+        _ = now
+        if self._topology is None or not self._teams:
+            return
+        expected_hosts = read_expected_hosts(self.layout.trust_expected_hosts_path)
+        catalog_hosts = {
+            runtime: expected
+            for runtime, expected in expected_hosts.items()
+            if expected.agent_types_from_catalog and (set(expected.roles) & _PARTITION_OWNING_ROLES)
+        }
+        if not catalog_hosts:
+            return
+        pools_by_team = self._initial_pools_by_team(catalog_hosts, teams=self._teams)
+        for team, pools in sorted(pools_by_team.items()):
+            await self._topology.ensure_pool_consumers(team, pools)
 
     def dead_letter_setter(self) -> DeadLetterSetter:
         """Build a ``DeadLetterSetter`` for this authority (routes ``_install`` traffic to its first served team)."""
@@ -1989,10 +2017,13 @@ class InstallationAuthority:
                 }
 
             await self._ensure_gateway_edges(expected, tuple(body["teams"]))
+            join_pool_types = set(body["agent_types"])
+            if expected is not None and expected.agent_types_from_catalog:
+                join_pool_types.update(self._allowed_agent_types(expected))
             await self._ensure_pool_consumers(
                 tuple(body["roles"]),
                 tuple(body["teams"]),
-                tuple(body["agent_types"]),
+                join_pool_types,
             )
 
             bootstrap_revoke_until: Optional[int] = None
@@ -2465,10 +2496,13 @@ class InstallationAuthority:
 
         if not give_up:
             await self._ensure_gateway_edges(expected, tuple(sorted(certificate.teams)))
+            renew_pool_types = set(agent_types)
+            if expected is not None and expected.agent_types_from_catalog:
+                renew_pool_types.update(self._allowed_agent_types(expected))
             await self._ensure_pool_consumers(
                 certificate.roles,
                 tuple(sorted(certificate.teams)),
-                agent_types,
+                renew_pool_types,
             )
 
         request = CertificateRequest(runtime=certificate.runtime, teams=tuple(sorted(certificate.teams)),

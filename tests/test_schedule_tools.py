@@ -1932,6 +1932,8 @@ async def test_schedule_install_client_separate_installs_get_distinct_request_id
             changed_at_utc=now,
         )
     )
+    from tests.scheduled_run_support import seed_test_task_custody
+
     operations = ScheduleOperations(
         agent._schedule_store,
         PeopleDirectory(access, "team_1"),
@@ -1939,6 +1941,13 @@ async def test_schedule_install_client_separate_installs_get_distinct_request_id
         lambda _person: True,
         lambda: datetime.now(timezone.utc),
         logging.getLogger("test.c51_installs"),
+    )
+    assert operations._custody_repository is not None
+    seed_test_task_custody(
+        operations._custody_repository,
+        team_id="team_1",
+        task_id=str(token["bound_to"]["id"]),
+        holder_agent_id="lead_1",
     )
 
     sent_request_ids: list[str] = []

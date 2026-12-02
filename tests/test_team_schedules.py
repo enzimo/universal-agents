@@ -1267,6 +1267,18 @@ async def test_agent_schedules_install_enforces_seen_version_ownership_blobs_and
         )
 
         async def _send(body: dict[str, Any], token: dict[str, Any]) -> dict[str, Any]:
+            from tests.scheduled_run_support import seed_test_task_custody
+
+            bound_id = str(token.get("bound_to", {}).get("id") or "")
+            sched_id_tok = token.get("schedule_id")
+            if bound_id and bound.schedule_ops._custody_repository is not None:
+                seed_test_task_custody(
+                    bound.schedule_ops._custody_repository,
+                    team_id=TEAM,
+                    task_id=bound_id,
+                    holder_agent_id="lead_1",
+                    schedule_id=str(sched_id_tok) if isinstance(sched_id_tok, str) and sched_id_tok else None,
+                )
             frame = _verified_team_frame("schedules.install", body, sender_agent="lead_1", authority=token, team=TEAM)
             return checked_reply("schedules.install", await bound.schedule_ops.handle(frame))
 
@@ -1501,6 +1513,18 @@ async def test_schedules_install_13c5_vouching_rules_for_gateway_run_and_owner_p
         )
 
         async def _send(body: dict[str, Any], token: dict[str, Any]) -> dict[str, Any]:
+            from tests.scheduled_run_support import seed_test_task_custody
+
+            bound_id = str(token.get("bound_to", {}).get("id") or "")
+            sched_id_tok = token.get("schedule_id")
+            if bound_id and bound.schedule_ops._custody_repository is not None:
+                seed_test_task_custody(
+                    bound.schedule_ops._custody_repository,
+                    team_id=TEAM,
+                    task_id=bound_id,
+                    holder_agent_id="lead_1",
+                    schedule_id=str(sched_id_tok) if isinstance(sched_id_tok, str) and sched_id_tok else None,
+                )
             frame = _verified_team_frame("schedules.install", body, sender_agent="lead_1", authority=token, team=TEAM)
             return checked_reply("schedules.install", await bound.schedule_ops.handle(frame))
 
@@ -2056,6 +2080,18 @@ async def test_scheduled_runs_install_agent_person_system_kinds_and_refuse_team_
         )
 
         async def _send(body: dict[str, Any], token: dict[str, Any]) -> dict[str, Any]:
+            from tests.scheduled_run_support import seed_test_task_custody
+
+            bound_id = str(token.get("bound_to", {}).get("id") or "")
+            sched_id_tok = token.get("schedule_id")
+            if bound_id and bound.schedule_ops._custody_repository is not None:
+                seed_test_task_custody(
+                    bound.schedule_ops._custody_repository,
+                    team_id=TEAM,
+                    task_id=bound_id,
+                    holder_agent_id="lead_1",
+                    schedule_id=str(sched_id_tok) if isinstance(sched_id_tok, str) and sched_id_tok else None,
+                )
             frame = _verified_team_frame("schedules.install", body, sender_agent="lead_1", authority=token, team=TEAM)
             return checked_reply("schedules.install", await bound.schedule_ops.handle(frame))
 
