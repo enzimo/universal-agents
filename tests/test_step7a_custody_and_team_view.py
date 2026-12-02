@@ -467,6 +467,8 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
                 objective_id=None,
                 copy_expires_at=NOW + timedelta(hours=1),
                 now=NOW + timedelta(seconds=61),
+                has_reassignment=True,
+                reassignment_prior_holder="worker_a",
             )
         )
         assert changed is True and requeued is not None and requeued.state == STATE_QUEUED
@@ -519,6 +521,8 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
                 objective_id=None,
                 copy_expires_at=NOW + timedelta(hours=1),
                 now=NOW + timedelta(seconds=63, milliseconds=100),
+                has_reassignment=True,
+                reassignment_prior_holder="worker_a",
             )
         )
         assert changed3 is True and requeued3 is not None and requeued3.state == STATE_QUEUED
@@ -2739,7 +2743,7 @@ def test_f1_f2_work_team_request_role_validation_and_requeue_authority_guard(tmp
             )
         assert exc_bad_person.value.reason == "not_holder"
 
-        # F1(c): Authorized requester re-queue WITH matching authority token succeeds.
+        # F1(c): Authorized requester re-queue WITH matching authority token and reassignment succeeds.
         await service.handle_task_request_copy(
             _deliv(
                 identity=lead_id,
@@ -2755,6 +2759,12 @@ def test_f1_f2_work_team_request_role_validation_and_requeue_authority_guard(tmp
                         "topology": "hub_and_spoke",
                     },
                     "instructions": "legit requeue",
+                    "reassignment": {
+                        "prior_holder": "worker_1",
+                        "prior_disposition": "not_started",
+                        "interruption_count": 1,
+                        "actions": [],
+                    },
                 },
                 cert_roles=("lead_host",),
                 agent="lead_1",
@@ -4080,7 +4090,16 @@ def test_c40_lead_host_dispatches_and_redispatches_edge_scheduled_pool_task(tmp_
             _deliv(
                 identity=lead_id,
                 kind="task.request",
-                body=req_body,
+                body={
+                    **req_body,
+                    "reassignment": {
+                        "handback_id": "hb_c40_1",
+                        "prior_holder": "worker_1",
+                        "prior_disposition": "not_started",
+                        "interruption_count": 1,
+                        "actions": [],
+                    },
+                },
                 cert_roles=("lead_host",),
                 agent="lead_1",
                 session_role="lead",

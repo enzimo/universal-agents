@@ -852,6 +852,8 @@ async def test_requester_holder_verification_helpers_and_bridge_routing(tmp_path
             objective_id=None,
             copy_expires_at=clock.now + timedelta(minutes=10),
             now=clock.now,
+            has_reassignment=True,
+            reassignment_prior_holder="worker_1",
         ),
     )
     custody_repo.process_claim(
@@ -1966,6 +1968,9 @@ async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_st
             objective_id=None,
             copy_expires_at=clock.now + timedelta(minutes=10),
             now=clock.now,
+            has_reassignment=True,
+            reassignment_prior_holder="worker_1",
+            reassignment_handback_id="hb_worker_1_None",
         )
     )
 
@@ -2056,6 +2061,8 @@ async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_st
             objective_id=None,
             copy_expires_at=clock.now + timedelta(minutes=10),
             now=clock.now,
+            has_reassignment=True,
+            reassignment_prior_holder="worker_2",
         )
     )
     custody_repo.process_claim(
@@ -2987,6 +2994,9 @@ async def test_f12_f24_timeout_handback_cancels_claim_handles_early_queued_compe
             objective_id=None,
             copy_expires_at=clock.now + timedelta(minutes=20),
             now=clock.now + timedelta(seconds=62),
+            has_reassignment=True,
+            reassignment_prior_holder="worker_1",
+            reassignment_handback_id="hb_f12_1",
         )
     )
     dup_h1 = DecodedTaskHandback(
@@ -3643,6 +3653,9 @@ async def test_c43_early_queued_timeout_handback_advances_custody_token_for_atte
             objective_id=None,
             copy_expires_at=clock.now + timedelta(minutes=20),
             now=clock.now + timedelta(seconds=65),
+            has_reassignment=True,
+            reassignment_prior_holder="worker_1",
+            reassignment_handback_id="hb_c43_1",
         )
     )
     manager.add_task(

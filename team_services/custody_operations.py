@@ -1,0 +1,787 @@
+"""Team-services ``custody.decide`` request/reply handler on ``svc.team`` (A4, C04).
+
+Handles:
+- ``decision.type == "reassign"`` to a placed agent (``to.target == "agent"``) or worker
+  pool (``to.target == "pool"``), enforcing:
+  - sender role and authority rules (``gateway`` command token + owner/admin, ``lead_host``
+    verified lead session + matching ``root_task`` token if presented, ``worker_host``
+    same-type self-takeover of ``STATE_CLAIMED`` work);
+  - custody window + clock tolerance and host/session liveness (bypassed only on retired
+    host, ended holder ``agent_session``, pre-upgrade legacy row, handed-back row, or
+    authorized gateway ``override``);
+  - live target verification against ``UA1_PLACEMENT``, open ``agent_session`` in
+    ``UA1_CERTS``, and target host certificate ``connection_class`` (README "Custody
+    windows", C04);
+  - omitting expired stored authority tokens when issuing ``custody.confirmed(reassigned)``
+    (C04);
+  - atomic commit with ``protocol1_durable_outbox`` (``custody.moved`` + ``custody.confirmed``)
+    and ``CommandOutcome`` retry idempotency (storing ``custody_window_open`` and other
+    final refusals while never caching transient errors).
+- ``decision.type == "adopt_late_work"`` -> returns ``late_work_not_found`` (Phase 4).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Mapping, Optional
+
+from access_control.people import is_administrator
+from access_control.people_directory import PeopleDirectory
+from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire.frame import VerifiedFrame, body_model
+from custom_messages.wire.refusals import FrameRefused
+from custom_messages.wire.trust import AgentSession, HostCertificate, VerifiedRecord
+from custom_messages.wire.values import parse_timestamp
+from custom_transport.protocol1.state_records import StateRecords
+from custom_transport.protocol1.trust_state import PersistentTrustStore
+from storage.operation_outcomes import CommandOutcome, OutcomeAlreadyStored, OutcomeKeyTaken
+from storage.protocol1_durable_repository import NewDurableOutboxEntry
+from storage.team_custody_repository import (
+    CustodyDecideRefused,
+    LEGACY_MIGRATION_REQUESTER,
+    STATE_CLAIMED,
+    TeamTaskCustodyRecord,
+)
+from team_services.custody import (
+    CLOCK_SKEW_SECONDS,
+    CONNECTED_CUSTODY_WINDOW_SECONDS,
+    TeamCustodyService,
+    custody_window_for_host,
+    live_authority_token,
+)
+from team_services.service import OperationFamily
+from team_services.sessions import AGENT_SESSION, PLACEMENT, placement_key, session_key
+
+_LOGGER = logging.getLogger(__name__)
+
+CUSTODY_DECIDE_KIND = "custody.decide"
+_MESSAGE_MAX = 500
+
+
+@dataclass(frozen=True)
+class _ResolvedTarget:
+    agent_id: str
+    runtime_id: str
+    agent_type: str
+    session_id: str
+    connection_class: str
+
+
+@dataclass(frozen=True)
+class _SenderContext:
+    agent_id: Optional[str]
+    is_gateway: bool
+    is_lead: bool
+    is_worker: bool
+    agent_type: Optional[str]
+
+
+def _utc(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _message(outcome: str, message: str, **extra: Any) -> dict[str, Any]:
+    text = (message or "").strip() or "No details."
+    if len(text) > _MESSAGE_MAX:
+        text = text[: _MESSAGE_MAX - 1] + "…"
+    return {"outcome": outcome, "message": text, **extra}
+
+
+def _validate_reply(reply: dict[str, Any]) -> dict[str, Any]:
+    body_model("custody.decide.reply")[0].validate_python(reply)
+    return reply
+
+
+def _places_session(placement: VerifiedRecord, session: AgentSession) -> bool:
+    return bool(
+        placement.body.host == session.runtime
+        and placement.body.placed_at == format_timestamp(session.started_at)
+    )
+
+
+def _sender_context(verified: VerifiedFrame) -> _SenderContext:
+    cert = verified.certificate
+    roles = frozenset(cert.roles) if cert is not None else frozenset()
+    session = verified.session
+    raw_agent = verified.frame.issuer.agent
+    agent_id = str(raw_agent).strip() if isinstance(raw_agent, str) and raw_agent.strip() else None
+    is_gateway = "gateway" in roles
+    is_lead = "lead_host" in roles and session is not None and session.agent_role == "lead"
+    is_worker = (
+        ("worker_host" in roles or "lead_host" in roles)
+        and not is_lead
+        and session is not None
+        and bool(agent_id)
+    )
+    agent_type = (
+        str(session.agent_type)
+        if session is not None and isinstance(getattr(session, "agent_type", None), str) and session.agent_type
+        else None
+    )
+    return _SenderContext(
+        agent_id=agent_id,
+        is_gateway=is_gateway,
+        is_lead=is_lead,
+        is_worker=is_worker,
+        agent_type=agent_type,
+    )
+
+
+class CustodyOperations:
+    """Answers ``custody.decide`` on ``svc.team`` with stored outcomes and custody-window enforcement."""
+
+    def __init__(
+        self,
+        *,
+        team_id: str,
+        custody_service: TeamCustodyService,
+        people: PeopleDirectory,
+        records_fn: Callable[[], Optional[StateRecords]],
+        trust_fn: Callable[[], Optional[PersistentTrustStore]],
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        logger: logging.Logger = _LOGGER,
+    ) -> None:
+        self._team_id = team_id
+        self._custody = custody_service
+        self._repository = custody_service.repository
+        self._people = people
+        self._records_fn = records_fn
+        self._trust_fn = trust_fn
+        self._clock = clock
+        self._logger = logger
+        self._last_host_issued_at: dict[str, datetime] = {}
+
+    def family(self) -> OperationFamily:
+        return OperationFamily(
+            handlers={CUSTODY_DECIDE_KIND: self.handle},
+            side_by_side=frozenset({CUSTODY_DECIDE_KIND}),
+            upkeep=self.purge_outcomes,
+        )
+
+    async def purge_outcomes(self) -> None:
+        purged = await asyncio.to_thread(self._repository.purge_command_outcomes, self._clock())
+        if purged:
+            self._logger.info(
+                "Deleted old stored custody.decide replies. "
+                "event=team_custody_outcomes_purged team=%s count=%d",
+                self._team_id,
+                purged,
+            )
+
+    def _derive_person_id(
+        self,
+        verified: VerifiedFrame,
+        row: Optional[TeamTaskCustodyRecord],
+    ) -> str:
+        """Deterministic non-null ``CommandOnce`` ``person_id`` even when authority is omitted (C04)."""
+
+        if verified.authority is not None and verified.authority.token.person:
+            person_ref = str(verified.authority.token.person)
+            person = self._people.person_by_ref(person_ref)
+            if person is not None:
+                return person.person_id
+            return f"ref:{person_ref}"
+        if row is not None and row.person_ref:
+            person = self._people.person_by_ref(row.person_ref)
+            if person is not None:
+                return person.person_id
+            return f"ref:{row.person_ref}"
+        return f"system:{self._team_id}"
+
+    async def _store_and_return_refusal(
+        self,
+        outcome: CommandOutcome,
+        reply: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Persist a final refusal outcome before replying; transient DB errors propagate unstored."""
+
+        _validate_reply(reply)
+        stored = await asyncio.to_thread(self._repository.save_command_refusal, outcome, reply)
+        if stored is None:
+            return reply
+        try:
+            return outcome.answer_from(stored)
+        except OutcomeKeyTaken as exc:
+            return _message("not_allowed", str(exc))
+
+    def _authorize_sender_and_row(
+        self,
+        *,
+        verified: VerifiedFrame,
+        sender: _SenderContext,
+        row: Optional[TeamTaskCustodyRecord],
+        decision: Mapping[str, Any],
+        override: Optional[Mapping[str, Any]],
+    ) -> Optional[dict[str, Any]]:
+        """Return a final refusal reply if sender/override/binding rules reject this command, else None."""
+
+        # 1. Override and gateway command-token checks run even before task lookup.
+        if override is not None:
+            if not sender.is_gateway:
+                return _message(
+                    "not_allowed",
+                    "Only the gateway with a person's command token may override a custody window.",
+                )
+        if sender.is_gateway:
+            if (
+                verified.authority is None
+                or getattr(verified.authority.token.bound_to, "type", None) != "command"
+                or not verified.authority.token.person
+            ):
+                return _message(
+                    "not_allowed",
+                    "Gateway custody.decide commands require a verified person command token.",
+                )
+            person = self._people.person_by_ref(str(verified.authority.token.person))
+            if person is None or not person.active:
+                return _message("not_allowed", "The command's person is not active on this team.")
+            if row is not None:
+                is_owner = row.person_ref is not None and str(verified.authority.token.person) == row.person_ref
+                if not (is_owner or is_administrator(person.roles)):
+                    return _message(
+                        "not_allowed",
+                        "Only the request's person or a team administrator may move this task.",
+                    )
+            return None
+
+        if decision.get("type") == "adopt_late_work":
+            if not sender.is_lead:
+                return _message("not_allowed", "Only the team lead or gateway may adopt late work.")
+            return None
+
+        if not (sender.is_lead or sender.is_worker):
+            return _message("not_allowed", "Sender role is not permitted to call custody.decide.")
+
+        if row is None:
+            return _message("not_found", f"Task {verified.raw['body']['task_id']} was not found.")
+
+        if verified.authority is not None:
+            bound_id = getattr(verified.authority.token.bound_to, "id", None)
+            if bound_id != row.root_task_id:
+                return _message(
+                    "not_own_request",
+                    "Authority token does not match this task's root_task_id.",
+                )
+
+        if sender.is_worker:
+            if row.is_terminal or row.stop_requested:
+                return _message(
+                    "request_closed",
+                    f"Task {row.task_id} is already closed or stopping (state={row.state}).",
+                )
+            to = decision.get("to")
+            if (
+                not isinstance(to, Mapping)
+                or to.get("target") != "agent"
+                or str(to.get("agent") or "") != sender.agent_id
+            ):
+                return _message(
+                    "not_allowed",
+                    "A worker host may only take over a task for its own agent.",
+                )
+            if row.state != STATE_CLAIMED:
+                return _message(
+                    "not_allowed",
+                    f"Worker self-takeover requires an active claimed task (state={row.state}).",
+                )
+            if not sender.agent_type or row.holder_agent_type != sender.agent_type:
+                return _message(
+                    "not_allowed",
+                    "Worker self-takeover requires a matching agent type.",
+                )
+            if row.holder_agent_id == sender.agent_id:
+                return _message("not_allowed", "This agent already holds the task.")
+
+        return None
+
+    async def _holder_host_retired(
+        self,
+        row: TeamTaskCustodyRecord,
+        *,
+        installation: str,
+        trust: PersistentTrustStore,
+    ) -> bool:
+        runtime = row.holder_runtime_id
+        if not runtime:
+            return False
+        certs = trust.store.certificates_of_runtime(installation, runtime)
+        return bool(certs) and trust.store.revoked(certs[-1])
+
+    async def _holder_session_ended(
+        self,
+        row: TeamTaskCustodyRecord,
+        *,
+        installation: str,
+        records: Optional[StateRecords],
+        trust: PersistentTrustStore,
+        now: datetime,
+    ) -> bool:
+        sess_id = row.holder_session_id
+        if not sess_id:
+            return False
+        if records is not None:
+            with contextlib.suppress(FrameRefused):
+                await records.take_trust_record(
+                    AGENT_SESSION,
+                    session_key(installation, self._team_id, sess_id),
+                    now=now,
+                )
+        sess = trust.store.agent_session(installation, self._team_id, sess_id)
+        return sess is not None and sess.ends_at <= now
+
+    async def _check_custody_window_open(
+        self,
+        row: TeamTaskCustodyRecord,
+        *,
+        installation: str,
+        records: Optional[StateRecords],
+        trust: Optional[PersistentTrustStore],
+        now: datetime,
+    ) -> Optional[dict[str, Any]]:
+        """Return a ``custody_window_open`` reply if the current holder's window is still open."""
+
+        if row.state != STATE_CLAIMED or row.requester_id == LEGACY_MIGRATION_REQUESTER:
+            return None
+
+        if trust is not None:
+            if await self._holder_host_retired(row, installation=installation, trust=trust):
+                return None
+            if await self._holder_session_ended(
+                row,
+                installation=installation,
+                records=records,
+                trust=trust,
+                now=now,
+            ):
+                return None
+
+        window = row.custody_window or {
+            "renewed_by": "host_record",
+            "seconds": CONNECTED_CUSTODY_WINDOW_SECONDS,
+        }
+        if window.get("renewed_by") == "reconnection":
+            ends_at = parse_timestamp(str(window["ends_at"]))
+            window_end = ends_at + timedelta(seconds=CLOCK_SKEW_SECONDS)
+            if now < window_end:
+                return _message(
+                    "custody_window_open",
+                    "The current holder's reconnection custody window is still open.",
+                    window_ends_at=format_timestamp(window_end),
+                )
+            return None
+
+        seconds = int(window.get("seconds") or CONNECTED_CUSTODY_WINDOW_SECONDS)
+        holder_runtime = row.holder_runtime_id
+        if holder_runtime and records is not None:
+            try:
+                stored_host = await records.read_report("host", holder_runtime, now=now)
+            except FrameRefused as refused:
+                if refused.code == "revoked":
+                    return None
+                stored_host = None
+            if stored_host is not None:
+                issued = parse_timestamp(stored_host.record.document.issued_at)
+                prev = self._last_host_issued_at.get(holder_runtime)
+                if prev is None or issued > prev:
+                    self._last_host_issued_at[holder_runtime] = issued
+
+        candidates = [row.claimed_at or row.updated_at]
+        if holder_runtime and holder_runtime in self._last_host_issued_at:
+            candidates.append(self._last_host_issued_at[holder_runtime])
+        latest_issued = max(candidates)
+        window_end = latest_issued + timedelta(seconds=seconds + CLOCK_SKEW_SECONDS)
+        if now < window_end:
+            return _message(
+                "custody_window_open",
+                "The current holder's host_record custody window is still open.",
+                window_ends_at=format_timestamp(window_end),
+            )
+        return None
+
+    async def _find_open_session_for_placement(
+        self,
+        *,
+        installation: str,
+        target_agent: str,
+        placement: VerifiedRecord,
+        verified: VerifiedFrame,
+        records: StateRecords,
+        trust: PersistentTrustStore,
+        now: datetime,
+    ) -> Optional[AgentSession]:
+        if (
+            verified.session is not None
+            and verified.session.team == self._team_id
+            and verified.session.agent == target_agent
+            and verified.session.ends_at > now
+            and _places_session(placement, verified.session)
+        ):
+            return verified.session
+
+        def _search_loaded() -> Optional[AgentSession]:
+            matching = [
+                sess
+                for sess in trust.store._sessions.values()
+                if sess.installation == installation
+                and sess.team == self._team_id
+                and sess.agent == target_agent
+                and sess.ends_at > now
+                and _places_session(placement, sess)
+            ]
+            if not matching:
+                return None
+            return max(matching, key=lambda item: item.started_at)
+
+        found = _search_loaded()
+        if found is not None:
+            return found
+
+        prefix = f"session.{installation}.{self._team_id}."
+        for key in await records.keys(AGENT_SESSION, prefix, team=self._team_id):
+            with contextlib.suppress(FrameRefused):
+                await records.take_trust_record(AGENT_SESSION, key, now=now)
+        return _search_loaded()
+
+    async def _resolve_host_certificate(
+        self,
+        *,
+        installation: str,
+        runtime: str,
+        host_epoch: int,
+        records: StateRecords,
+        trust: PersistentTrustStore,
+        now: datetime,
+    ) -> Optional[HostCertificate]:
+        cert = trust.store.host_certificate(installation, runtime, host_epoch)
+        if cert is None:
+            cert_key = f"host.{installation}.{runtime}.{host_epoch}"
+            with contextlib.suppress(FrameRefused):
+                await records.take_trust_record("certificate", cert_key, now=now)
+            cert = trust.store.host_certificate(installation, runtime, host_epoch)
+        if cert is None:
+            # Fall back to newest valid certificate for runtime if renewed since placement.
+            for candidate in reversed(trust.store.certificates_of_runtime(installation, runtime)):
+                if candidate.membership_epoch >= host_epoch and candidate.valid_at(now):
+                    cert = candidate
+                    break
+        if cert is None or trust.store.revoked(cert) or not cert.valid_at(now):
+            return None
+        return cert
+
+    async def _resolve_target_agent(
+        self,
+        *,
+        target_agent: str,
+        installation: str,
+        verified: VerifiedFrame,
+        records: StateRecords,
+        trust: PersistentTrustStore,
+        now: datetime,
+    ) -> tuple[Optional[_ResolvedTarget], Optional[dict[str, Any]]]:
+        """Verify target placement (UA1_PLACEMENT), open session (UA1_CERTS), and host connection_class (C04)."""
+
+        try:
+            stored_placement = await records.read_report(
+                PLACEMENT,
+                placement_key(self._team_id, target_agent),
+                now=now,
+            )
+        except FrameRefused as refused:
+            self._logger.warning(
+                "Target agent placement failed verification during custody.decide. "
+                "event=custody_decide_target_placement_refused team=%s target=%s code=%s",
+                self._team_id,
+                target_agent,
+                refused.code,
+            )
+            return None, _message("not_allowed", f"Target agent {target_agent} has no valid placement.")
+
+        if stored_placement is None:
+            return None, _message("not_allowed", f"Target agent {target_agent} has no active placement.")
+
+        placement = stored_placement.record
+        session = await self._find_open_session_for_placement(
+            installation=installation,
+            target_agent=target_agent,
+            placement=placement,
+            verified=verified,
+            records=records,
+            trust=trust,
+            now=now,
+        )
+        if session is None:
+            return None, _message("not_allowed", f"Target agent {target_agent} has no open session.")
+
+        cert = await self._resolve_host_certificate(
+            installation=installation,
+            runtime=str(placement.body.host),
+            host_epoch=int(placement.body.host_epoch),
+            records=records,
+            trust=trust,
+            now=now,
+        )
+        if cert is None:
+            return None, _message(
+                "not_allowed",
+                f"Target host {placement.body.host} certificate is unavailable or revoked.",
+            )
+
+        return (
+            _ResolvedTarget(
+                agent_id=target_agent,
+                runtime_id=str(placement.body.host),
+                agent_type=session.agent_type,
+                session_id=session.session,
+                connection_class=str(cert.connection_class),
+            ),
+            None,
+        )
+
+    async def handle(self, verified: VerifiedFrame) -> dict[str, Any]:
+        """Handle one verified ``custody.decide`` request on ``svc.team``."""
+
+        now = _utc(self._clock())
+        body = verified.raw["body"]
+        task_id = str(body["task_id"])
+        seen_custody_token = int(body["seen_custody_token"])
+        decision = body["decision"]
+        override = body.get("override")
+        sender = _sender_context(verified)
+
+        row = await asyncio.to_thread(self._repository.get, self._team_id, task_id)
+        person_id = await asyncio.to_thread(self._derive_person_id, verified, row)
+        outcome = CommandOutcome(
+            team_id=self._team_id,
+            retry_key=str(verified.raw["idempotency_key"]),
+            person_id=person_id,
+            kind=CUSTODY_DECIDE_KIND,
+            body_digest=str(verified.raw["body_digest"]),
+            now=now,
+            reply_for=_validate_reply,
+            logger=self._logger,
+        )
+
+        # 1. Answer repeats immediately from stored outcome before re-checking live state.
+        stored = await asyncio.to_thread(self._repository.stored_command_outcome, outcome)
+        if stored is not None:
+            try:
+                return outcome.answer_from(stored)
+            except OutcomeKeyTaken as exc:
+                return _message("not_allowed", str(exc))
+
+        # 2. Validate sender role, override rules, and authority binding.
+        auth_refusal = await asyncio.to_thread(
+            self._authorize_sender_and_row,
+            verified=verified,
+            sender=sender,
+            row=row,
+            decision=decision,
+            override=override,
+        )
+        if auth_refusal is not None:
+            return await self._store_and_return_refusal(outcome, auth_refusal)
+
+        # 3. Phase 4 adopt_late_work is not implemented in this release.
+        if decision.get("type") == "adopt_late_work":
+            return await self._store_and_return_refusal(
+                outcome,
+                _message("late_work_not_found", "No adoptable late work was found for this task."),
+            )
+
+        if row is None:
+            return await self._store_and_return_refusal(
+                outcome,
+                _message("not_found", f"Task {task_id} was not found."),
+            )
+
+        if row.is_terminal or row.stop_requested:
+            return await self._store_and_return_refusal(
+                outcome,
+                _message(
+                    "request_closed",
+                    f"Task {task_id} is already closed or stopping (state={row.state}).",
+                ),
+            )
+        if row.custody_token < 1:
+            return await self._store_and_return_refusal(
+                outcome,
+                _message("not_allowed", f"Task {task_id} has not been claimed yet."),
+            )
+        if seen_custody_token != row.custody_token:
+            return await self._store_and_return_refusal(
+                outcome,
+                _message(
+                    "stale_custody",
+                    f"Seen custody_token {seen_custody_token} does not match current {row.custody_token}.",
+                    current_custody_token=int(row.custody_token),
+                ),
+            )
+
+        outbox = self._custody._outbox_fn()
+        installation = self._custody._installation_fn()
+        records = self._records_fn()
+        trust = self._trust_fn()
+        if outbox is None or not installation:
+            raise RuntimeError("team_services outbox or installation identity is not ready for custody.decide")
+
+        # 4. Enforce custody window + host/session liveness unless gateway override is present.
+        if override is None:
+            window_refusal = await self._check_custody_window_open(
+                row,
+                installation=installation,
+                records=records,
+                trust=trust,
+                now=now,
+            )
+            if window_refusal is not None:
+                return await self._store_and_return_refusal(outcome, window_refusal)
+
+        # 5. Resolve target (agent placement/session/host connection_class vs pool).
+        to = decision["to"]
+        target_kind = str(to["target"])
+        resolved_target: Optional[_ResolvedTarget] = None
+        new_window: Optional[dict[str, Any]] = None
+        if target_kind == "agent":
+            if records is None or trust is None:
+                raise RuntimeError("StateRecords and TrustStore are required to verify target agent placement")
+            resolved_target, target_refusal = await self._resolve_target_agent(
+                target_agent=str(to["agent"]),
+                installation=installation,
+                verified=verified,
+                records=records,
+                trust=trust,
+                now=now,
+            )
+            if target_refusal is not None or resolved_target is None:
+                return await self._store_and_return_refusal(
+                    outcome,
+                    target_refusal or _message("not_allowed", "Target agent could not be verified."),
+                )
+            target_id = resolved_target.agent_id
+            new_window = custody_window_for_host(resolved_target.connection_class, now)
+        else:
+            target_id = str(to["pool"])
+
+        same_type_self_takeover = (
+            target_kind == "agent"
+            and sender.agent_id == target_id
+            and resolved_target is not None
+            and row.holder_agent_type is not None
+            and resolved_target.agent_type == row.holder_agent_type
+        )
+        moved_reason = "adopted_elsewhere" if same_type_self_takeover else "reassigned"
+
+        def _build_moved(
+            _old_row: TeamTaskCustodyRecord,
+            old_holder: str,
+            old_token: int,
+            moved_seq: int,
+        ) -> NewDurableOutboxEntry:
+            return outbox.prepare_entry(
+                kind="custody.moved",
+                team=self._team_id,
+                body={
+                    "task_id": task_id,
+                    "custody_token": max(1, int(old_token)),
+                    "sequence": int(moved_seq),
+                    "reason": moved_reason,
+                },
+                audience={
+                    "installation": installation,
+                    "team": self._team_id,
+                    "target": "agent",
+                    "id": old_holder,
+                },
+                correlation={"task_id": task_id, "former_holder": old_holder, "reason": moved_reason},
+            )
+
+        def _build_confirmed(updated: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
+            assert new_window is not None
+            return outbox.prepare_entry(
+                kind="custody.confirmed",
+                team=self._team_id,
+                body={
+                    "task_id": updated.task_id,
+                    "custody_token": int(updated.custody_token),
+                    "sequence": int(updated.custody_sequence),
+                    "reason": "reassigned",
+                    "custody_window": new_window,
+                },
+                audience={
+                    "installation": installation,
+                    "team": self._team_id,
+                    "target": "agent",
+                    "id": target_id,
+                },
+                authority=live_authority_token(updated.authority_token, now),
+                correlation={"task_id": updated.task_id, "holder": target_id, "reason": "reassigned"},
+            )
+
+        # 6. Commit custody transfer + outbox frames + stored CommandOutcome atomically.
+        try:
+            result = await asyncio.to_thread(
+                self._repository.decide_custody_reassign,
+                team_id=self._team_id,
+                task_id=task_id,
+                seen_custody_token=seen_custody_token,
+                target_kind="agent" if target_kind == "agent" else "pool",
+                target_id=target_id,
+                new_holder_runtime_id=resolved_target.runtime_id if resolved_target is not None else None,
+                new_holder_agent_type=resolved_target.agent_type if resolved_target is not None else None,
+                new_holder_session_id=resolved_target.session_id if resolved_target is not None else None,
+                new_custody_window=new_window,
+                now=now,
+                command_outcome=outcome,
+                require_claimed_state=sender.is_worker,
+                expected_holder_agent_type=sender.agent_type if sender.is_worker else None,
+                build_moved_outbox=_build_moved,
+                build_confirmed_outbox=_build_confirmed if target_kind == "agent" else None,
+            )
+        except OutcomeAlreadyStored as already:
+            return already.reply
+        except OutcomeKeyTaken as taken:
+            return _message("not_allowed", str(taken))
+        except CustodyDecideRefused as refused:
+            stored_after = await asyncio.to_thread(self._repository.stored_command_outcome, outcome)
+            if stored_after is not None:
+                try:
+                    return outcome.answer_from(stored_after)
+                except OutcomeKeyTaken as taken:
+                    return _message("not_allowed", str(taken))
+            extra: dict[str, Any] = {}
+            if refused.current_custody_token is not None:
+                extra["current_custody_token"] = max(1, int(refused.current_custody_token))
+            return await self._store_and_return_refusal(
+                outcome,
+                _message(refused.outcome, refused.message, **extra),
+            )
+
+        # 7. Mirror to UA1_TEAM_VIEW_<team> FIRST, then publish custody.moved / custody.confirmed.
+        await self._custody._sync_view_best_effort(result.record, now)
+        for entry in result.outbox_entries:
+            await self._custody._publish_entry_best_effort(entry)
+
+        self._logger.info(
+            "Reassigned task custody via custody.decide. event=team_custody_decided "
+            "team=%s task_id=%s target=%s:%s custody_token=%d moved_reason=%s override=%s",
+            self._team_id,
+            task_id,
+            target_kind,
+            target_id,
+            result.record.custody_token,
+            moved_reason,
+            override is not None,
+        )
+        return result.reply
+
+
+__all__ = [
+    "CUSTODY_DECIDE_KIND",
+    "CustodyOperations",
+]

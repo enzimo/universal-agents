@@ -43,6 +43,7 @@ from access_control.entities import agent_role_resolver
 from access_control.people_directory import PeopleDirectory
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_messages.wire.frame import Receiver
+from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 from custom_transport.protocol1.blobs import blob_store_handle
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
@@ -67,12 +68,14 @@ from storage.runtime_state_repository import create_runtime_state_repository
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.blobs import BlobOperations, BlobService
 from team_services.custody import TeamCustodyService
+from team_services.custody_operations import CustodyOperations
 from team_services.dead_letters import (
     DeadLetterService,
     Protocol1AdminNoticeSender,
     TeamPersonDataOperations,
     TeamPersonDepartureService,
 )
+from team_services.stream_withdrawal import StreamWithdrawalService
 from team_services.team_view import TeamViewTaskWriter
 from team_services.work_inbox import TeamWorkInbox
 from team_services.lock import LockLost, SingleInstanceLock
@@ -501,6 +504,16 @@ def team_operations(
             clock=clock,
             logger=_LOGGER,
         )
+        stream_withdrawal = StreamWithdrawalService(
+            team_id=team_id,
+            nc_fn=lambda: host.nc if host.live is not None else None,
+            partition_count_fn=lambda: (
+                int(getattr(host.live.trust.store, "partition_count", DEFAULT_PARTITION_COUNT))
+                if host.live is not None
+                else DEFAULT_PARTITION_COUNT
+            ),
+            logger=_LOGGER,
+        )
         custody_service = TeamCustodyService(
             team_id=team_id,
             repository=custody_repo,
@@ -509,9 +522,21 @@ def team_operations(
             installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
             blobs=blob_service,
             people=people,
+            stream_withdrawal=stream_withdrawal,
+            schedule_store=schedule_store,
             clock=clock,
             logger=_LOGGER,
         )
+        custody_operations = CustodyOperations(
+            team_id=team_id,
+            custody_service=custody_service,
+            people=people,
+            records_fn=lambda: host.records,
+            trust_fn=lambda: host.live.trust if host.live is not None else None,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        families.append(custody_operations.family())
         work_inbox = TeamWorkInbox(
             team_id=team_id,
             live_fn=lambda: host.live,

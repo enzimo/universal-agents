@@ -203,6 +203,10 @@ class TeamWorkInbox:
             if self._custody is not None:
                 return await self._custody.handle_task_account_copy(delivery)
             raise DeliveryRefused("task_unknown")
+        if kind == "task.stop":
+            if self._custody is not None:
+                return await self._custody.handle_task_stop_copy(delivery)
+            raise DeliveryRefused("task_unknown")
         if kind == "delivery.refused":
             return await self._handle_delivery_refused(delivery)
         self._logger.warning(

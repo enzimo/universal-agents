@@ -9,7 +9,7 @@ PROTOCOL = '1.0-pre'
 # The digest of the contract these files were generated from, which a host compares with a
 # peer's while the label is a pre-release (README, "Versions"). Generated files are not
 # contract sources, so naming it here does not change it.
-CONTRACT_SHA256 = 'f2b46ee72698171272a5045207fbe452a9ced9b28fef82d6f68e007cd33060bd'
+CONTRACT_SHA256 = '8be42c67e4e0a507034aa5325700649b0ee38b759505468905c277b590633e73'
 SIGNING_DOMAIN = 'universal-agents/message-frame/v1'
 STATE_SIGNING_DOMAIN = 'universal-agents/state-record/v1'
 AUTHORITY_TOKEN_DOMAIN = 'universal-agents/authority-token/v1'
@@ -433,13 +433,13 @@ KINDS: dict[str, KindSpec] = {
         body_model=models.CustodyDecideBodyAdapter,
         reply_model=models.CustodyDecideReplyAdapter,
         reply_errors=('not_found', 'stale_custody', 'custody_window_open', 'late_work_not_found', 'request_closed', 'not_own_request', 'not_allowed'),
-        senders=('lead_host', 'gateway'),
+        senders=('lead_host', 'worker_host', 'gateway'),
         senders_by_target={},
         receivers=('team_services',),
         expiry_seconds=30,
-        authority='required',
+        authority='optional',
         authority_by_target={},
-        authority_binding=(TokenBinding(type='root_task', at=None, senders=('lead_host',)), TokenBinding(type='command', at='/body/request_id', senders=('gateway',))),
+        authority_binding=(TokenBinding(type='root_task', at=None, senders=('lead_host', 'worker_host')), TokenBinding(type='command', at='/body/request_id', senders=('gateway',))),
         body_rules=(),
         execution_slot=False,
         accepted_while_paused=True,
@@ -3414,8 +3414,8 @@ KINDS: dict[str, KindSpec] = {
     'task.stop': KindSpec(
         name='task.stop',
         delivery_class='durable',
-        addresses={'agent': 'work.control.{agent}', 'edge': 'work.edge.{edge}'},
-        copies=(),
+        addresses={'agent': 'work.control.{agent}', 'edge': 'work.edge.{edge}', 'team_services': 'work.team'},
+        copies=('team_services',),
         idempotency=('/body/task_id', '/body/stop_id'),
         body_model=models.TaskStopBodyAdapter,
         reply_model=None,
