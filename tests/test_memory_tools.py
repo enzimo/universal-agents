@@ -510,6 +510,39 @@ def test_memory_logs_unexpected_store_fault_at_error_level_with_exc_info(agent, 
     assert "event=pinned_memory_request_refused" not in caplog.text
 
 
+@pytest.mark.parametrize("bank", ["coremem", "usermem"])
+def test_memory_create_capacity_reached_logs_refusal_not_error(agent, bank: str, caplog) -> None:
+    limit_key = "max_facts_per_team" if bank == "coremem" else "max_facts_per_user"
+    agent.memory_config = {bank: {limit_key: 1}}
+    first = call(memory, action="create", bank=bank, fact_text="First fact fills the single slot.")
+    assert first["ok"] is True
+
+    with caplog.at_level(logging.WARNING, logger="custom_tools.providers.memory"):
+        raw = memory(action="create", bank=bank, fact_text="Second fact exceeds the limit.")
+    assert raw["status"] == "error"
+    payload = json.loads(result_text(raw))
+    assert payload["ok"] is False
+    assert payload["error_code"] == "capacity_reached"
+    assert "capacity is full" in payload["message"]
+    warning_records = [rec for rec in caplog.records if rec.levelno == logging.WARNING]
+    error_records = [rec for rec in caplog.records if rec.levelno >= logging.ERROR]
+    assert len(warning_records) == 1
+    assert "event=pinned_memory_request_refused" in warning_records[0].message
+    assert "reason=capacity_reached" in warning_records[0].message
+    assert error_records == []
+
+
+def test_memory_tool_description_stays_within_base_size_budget() -> None:
+    spec = memory.tool_spec
+    assert len(spec["description"]) <= 2124
+    assert len(json.dumps(spec)) <= 3852
+    assert "summarize" in spec["description"]
+    prompt_text = Path("ua_definitions/agent_definitions/prompts/memory_review.md").read_text(encoding="utf-8")
+    assert "## Fact Summaries" in prompt_text
+    assert 'memory(action="summarize"' in prompt_text
+    assert "read_memory_facts" in prompt_text
+
+
 # -- topic tags ----------------------------------------------------------------------
 
 

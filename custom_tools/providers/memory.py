@@ -55,6 +55,7 @@ from topic_tags import normalize_topic_tag, normalize_topic_tags
 from storage.change_ledger import ChangeRefused
 from storage.pinned_memory_repository import (
     USERMEM_BANK,
+    PinnedMemoryCapacityError,
     PinnedMemoryConflictError,
     PinnedMemoryInputError,
     PinnedMemoryNotFoundError,
@@ -184,53 +185,50 @@ def memory(
 ) -> str | dict[str, Any]:
     """Read and change pinned memory facts: the team's (coremem) or the person's (usermem).
 
-    coremem holds facts every person on the team sees; usermem holds durable
-    facts about the person this task works for. Each fact has a numeric
-    memory_id and a record_digest that names its current version; each change
-    returns an event_id that undo reverses. A deleted fact's number is given
-    to the next new fact.
+    coremem holds facts every team member sees; usermem holds durable facts
+    about the person this task works for. Each fact has a numeric memory_id
+    and a record_digest naming its current version; each change returns an
+    event_id that undo reverses. A deleted fact's number is reused by the
+    next new fact.
 
     Actions:
-    - `list`: the active facts; `start` and `end` pick rows (1 to 50 by default), `sort` orders them.
+    - `list`: active facts; `start` and `end` pick rows (1 to 50 default), `sort` orders them.
     - `create`: add one fact (`fact_text`), optionally with `tags`, `valid_from_utc`, `invalid_after_utc`
       and `metadata`.
-    - `replace`: change fact `memory_id`: any of `fact_text`, `tags`, `valid_from_utc`, `invalid_after_utc`
-      and `metadata`; `invalid_after_utc="never"` clears its expiry. Needs `record_digest`.
-    - `delete`: remove fact `memory_id`. Needs `record_digest`.
-    - `undo`: reverse a create, replace, delete or expiry by its `event_id`, while the fact is still as that
-      change left it.
-    - `summarize`: store a short `summary_text` for long fact `memory_id` without changing the fact, its
-      `record_digest`, undo history or the change ledger. Needs `record_digest`.
+    - `replace`: change `memory_id`: any of `fact_text`, `tags`, `valid_from_utc`, `invalid_after_utc`
+      (`"never"` clears expiry) and `metadata`. Needs `record_digest`.
+    - `delete`: remove `memory_id`. Needs `record_digest`.
+    - `undo`: reverse a create, replace, delete or expiry by `event_id` while the fact is still as left.
+    - `summarize`: store `summary_text` for `memory_id`. Needs `record_digest`.
 
-    `record_digest` is the fact's record_digest in the result you based the change on: a `list`,
-    `read_memory_facts`, or your own create or replace. Facts shown in your instructions carry none; read or
-    list them first. If the fact changed after you read it (another request edited it, or deleted it and its
-    number now names another fact), the call is refused with `changed_since_read` and nothing changes: read or
-    list again and decide with the current fact.
+    `record_digest` comes from `list`, `read_memory_facts`, or your own create or replace; facts in your
+    instructions carry none, so read or list first. If the fact changed since you read it (edited, or
+    deleted and its number reused), the call is refused with `changed_since_read` and nothing changes:
+    read or list again and decide with the current fact.
 
-    While this request runs, someone else may change a fact too: another of the person's requests, one of
-    their scheduled jobs, the person in Settings, or for coremem another team member. Your next change to
-    that fact is refused once with `change_conflict`, a `case_id` and a `brief`: who changed which fields
-    (fact_text, tags, metadata, valid_from_utc, invalid_after_utc) and when, the values now and your planned
-    ones. After that you may change only the fields their change did not set. A change to the same fields,
-    or a delete, is refused with `needs_person_decision`: leave the fact as it is and tell the person in
-    your reply what changed and what you planned. Creating a fact is never refused this way.
+    While this request runs, another of the person's requests, their scheduled jobs, Settings, or for
+    coremem another team member may change a fact. Your next change is refused once with
+    `change_conflict`, `case_id` and `brief` (who changed which of fact_text, tags, metadata,
+    valid_from_utc, invalid_after_utc and when, current and planned values). After that you may change
+    only untouched fields; changing the same fields or deleting is refused with `needs_person_decision`:
+    leave the fact as is and tell the person in your reply what changed and what you planned. Creating
+    is never refused this way.
 
     Args:
         action: What to do; see Actions.
-        bank: coremem for the team's facts, usermem for the person's.
-        memory_id: The fact to replace, delete or summarize.
-        record_digest: The record_digest of fact memory_id as you read it (replace, delete and summarize).
-        fact_text: The fact, as one durable statement.
-        summary_text: Short summary for summarize (shorter than the fact and within the configured limit).
+        bank: coremem (team) or usermem (this person).
+        memory_id: Fact to replace, delete or summarize.
+        record_digest: Fact's record_digest as read (replace, delete, summarize).
+        fact_text: Fact, as one durable statement.
+        summary_text: Summary text for summarize.
         tags: Topic tags for the fact.
-        valid_from_utc: When the fact starts to hold, ISO 8601 UTC.
-        invalid_after_utc: When the fact stops holding, ISO 8601 UTC ("never" with replace clears it).
-        metadata: Structured details to keep with the fact.
-        event_id: The change to undo, from an earlier result.
-        start: The first row to list, from 1.
-        end: The last row to list.
-        sort: How listed facts are ordered.
+        valid_from_utc: Start time, ISO 8601 UTC.
+        invalid_after_utc: Expiry time, ISO 8601 UTC ("never" with replace clears it).
+        metadata: Structured details for the fact.
+        event_id: Change to undo, from an earlier result.
+        start: First row to list, from 1.
+        end: Last row to list.
+        sort: Row order for list.
     """
 
     agent = get_agent_ref()
@@ -290,6 +288,8 @@ def memory(
         return _refuse_memory(action, bank, memory_id, "invalid_input", str(exc), agent=agent)
     except PinnedMemoryNotFoundError as exc:
         return _refuse_memory(action, bank, memory_id, "not_found", str(exc), agent=agent)
+    except PinnedMemoryCapacityError as exc:
+        return _refuse_memory(action, bank, memory_id, "capacity_reached", str(exc), agent=agent)
     except Exception as exc:  # noqa: BLE001 - the model gets the reason and may try again
         logger.error(
             "Failed memory request. event=pinned_memory_request_failed "
