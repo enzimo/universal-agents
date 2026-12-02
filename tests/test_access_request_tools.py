@@ -1220,3 +1220,177 @@ async def test_c20_llm_turn_executor_pauses_on_request_access_and_resumes_with_d
     assert "Your access request was decided while this task was paused." in combined_prompt
     assert request_id in combined_prompt
     assert "granted" in combined_prompt
+
+
+@pytest.mark.asyncio
+async def test_f2_resume_waiting_task_toctou_does_not_drop_newly_merged_second_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F2: _resume_waiting_task and _access_waits bail while IN_PROGRESS, and a suspended
+    resume_from_note(wait_id=req1) cannot clear a newly merged [req1, req2] blocker whose wait_id is req2."""
+
+    from datetime import datetime, timezone
+
+    from custom_agents import access_request_runtime, paused_wait_resume
+    from custom_agents.task_human_interaction_blockers import (
+        ACCESS_REQUEST_BLOCKER,
+        get_human_interaction_blocker,
+        is_wait_blocker,
+    )
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
+
+    manager = TaskManager(db_path=str(tmp_path / "tasks.db"))
+    manager.set_owner_identity("agent-lead", "Lead", "team-1", "TeamArchitect")
+    task_id = "task-f2-race"
+    task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Two access waits.")
+    assert manager.add_task(task, MessageHeader(from_agent_id="gateway"), MessageMeta(conversation_id="c-1"), owner_person_id="user-1")
+    assert manager.get_next_task_to_process() == task_id
+    manager.update_main_task_state(task_id, ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat())
+
+    # Task starts with an existing [req1] blocker while wake-up turn is IN_PROGRESS.
+    manager.task_state.human_interaction_blockers[task_id] = {
+        "kind": ACCESS_REQUEST_BLOCKER,
+        "wait_id": "req-1",
+        "access_request_id": "req-1",
+        "access_request_ids": ["req-1"],
+    }
+    manager._persist_runtime_state()
+
+    req1 = AccessRequestV1(
+        request_id="req-1",
+        team_id="team-1",
+        kind=AccessRequestKind.ACCESS,
+        requester_agent_id="agent-lead",
+        requester_agent_type="TeamArchitect",
+        person_id="user-1",
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="team-1/TeamArchitect"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+        level=AccessLevel.READ,
+        reason="Need GitHub",
+        task_id=task_id,
+        status=AccessRequestStatus.GRANTED,
+        created_at_utc=datetime.now(timezone.utc),
+    )
+    agent = SimpleNamespace(
+        id="agent-lead",
+        named_agent_type="TeamArchitect",
+        team_id="team-1",
+        task_manager=manager,
+    )
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", lambda _a: None)
+
+    # 1. While IN_PROGRESS, _access_waits skips the task and _resume_waiting_task bails early.
+    assert access_request_runtime._access_waits(agent) == []
+    assert await access_request_runtime._resume_waiting_task(agent, req1) is False
+    assert get_human_interaction_blocker(manager, task_id) is not None
+
+    # 2. Simulate the exact TOCTOU: task merges [req-1, req-2] with wait_id='req-2' and commits WAITING;
+    #    is_wait_blocker and resume_from_note(wait_id='req-1') MUST NOT match or clear the merged blocker!
+    merged_blocker = {
+        "kind": ACCESS_REQUEST_BLOCKER,
+        "wait_id": "req-2",
+        "access_request_id": "req-2",
+        "access_request_ids": ["req-1", "req-2"],
+    }
+    manager.task_state.human_interaction_blockers[task_id] = merged_blocker
+    manager.update_main_task_state(task_id, ProgressState.WAITING, datetime.now(timezone.utc).isoformat())
+
+    assert is_wait_blocker(merged_blocker, ACCESS_REQUEST_BLOCKER, "req-1") is False
+    assert is_wait_blocker(merged_blocker, ACCESS_REQUEST_BLOCKER, "req-2") is True
+    assert await paused_wait_resume.resume_from_note(
+        agent,
+        task_id=task_id,
+        kind=ACCESS_REQUEST_BLOCKER,
+        wait_id="req-1",
+        note="Stale resume for req-1",
+        history="Stale resume",
+        history_details={"event": "access_request_task_resume"},
+    ) is False
+    assert manager.get_task_info(task_id).state == ProgressState.WAITING
+    assert get_human_interaction_blocker(manager, task_id)["wait_id"] == "req-2"
+
+
+def test_f7_proposal_resume_directive_distinguishes_applied_failed_and_denied() -> None:
+    """F7: decision_response includes applied/apply_error and _resume_directive never claims
+    failed or denied proposal items were applied."""
+
+    from datetime import datetime, timezone
+
+    from access_control.proposals import ACCESS_PROPOSAL_KIND
+    from custom_agents.access_request_runtime import _resume_directive, decision_response
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        ChangeProposalV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+
+    now = datetime.now(timezone.utc)
+    proposal = ChangeProposalV1(
+        change_id="prop-1",
+        kind=ACCESS_PROPOSAL_KIND,
+        title="Add Portainer tool",
+        summary="Add Portainer tool",
+        effect=("Add http:portainer",),
+        plan_digest="sha256:prop1",
+    )
+
+    def _make(status: AccessRequestStatus, *, applied_at=None, apply_error: str = "") -> AccessRequestV1:
+        return AccessRequestV1(
+            request_id="req-prop-1",
+            team_id="team-1",
+            kind=AccessRequestKind.CHANGE,
+            change=proposal,
+            requester_agent_id="agent-lead",
+            requester_agent_type="TeamArchitect",
+            person_id="user-1",
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="team-1/TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:access_proposals"),
+            level=AccessLevel.WRITE,
+            reason="Add tool",
+            task_id="task-1",
+            status=status,
+            applied_at_utc=applied_at,
+            apply_error=apply_error,
+            created_at_utc=now,
+        )
+
+    applied_req = _make(AccessRequestStatus.GRANTED, applied_at=now)
+    assert decision_response(applied_req)["applied"] is True
+    assert "apply_error" not in decision_response(applied_req)
+    d_applied = _resume_directive(SimpleNamespace(), applied_req, ["req-prop-1"])
+    assert "approved and applied" in d_applied
+
+    failed_req = _make(AccessRequestStatus.GRANTED, applied_at=None, apply_error="broker write failed")
+    resp_failed = decision_response(failed_req)
+    assert resp_failed["applied"] is False
+    assert resp_failed["apply_error"] == "broker write failed"
+    d_failed = _resume_directive(SimpleNamespace(), failed_req, ["req-prop-1"])
+    assert "failed or did not complete" in d_failed
+    assert "items were not applied" in d_failed
+    assert "broker write failed" in d_failed
+    assert "have already been applied" not in d_failed
+
+    denied_req = _make(AccessRequestStatus.DENIED)
+    assert decision_response(denied_req)["applied"] is False
+    d_denied = _resume_directive(SimpleNamespace(), denied_req, ["req-prop-1"])
+    assert "not approved" in d_denied and "nothing was applied" in d_denied
+    assert "have already been applied" not in d_denied

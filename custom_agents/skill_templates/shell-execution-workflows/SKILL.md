@@ -126,9 +126,11 @@ Use this skill before calling the Universal Agents `shell` tool.
   Ask for the smallest `lifetime` that fits: `one_time` for one command, `task`
   for this task, or the default `until_revoked` when the work recurs. A
   one-time `code:unconfined` grant covers one unconfined command.
-- When TeamLead may hand the access on, you get it at once. Otherwise your task
-  pauses until a person decides in the Inbox, and the call returns the
-  decision. Never ask people to grant access in chat.
+- When TeamLead may hand the access on, you get it at once. Otherwise the call
+  returns `status: "waiting"` and your task pauses until a person decides in
+  the Inbox, then resumes on a fresh turn with a note stating the decision (do
+  not call `request_access` a second time). Never ask people to grant access in
+  chat.
 - Retry the exact command only when the result says `granted`. An approval for
   reading only does not cover a command that needs write access, and an
   approval for this task only ends with the task.

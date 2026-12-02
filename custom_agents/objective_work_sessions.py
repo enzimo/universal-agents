@@ -89,6 +89,34 @@ _TERMINAL_SESSION_STATES = {
 }
 
 
+MAX_IN_FLIGHT_EFFECTS = 20
+MAX_IN_FLIGHT_EFFECT_CHARS = 500
+
+
+def _bound_in_flight_effects(existing: List[str], additions: List[str]) -> List[str]:
+    """Deduplicate and bound ``in_flight_effects`` item length and count (keeping newest)."""
+
+    def _clip(text: str) -> str:
+        stripped = text.strip()
+        if len(stripped) <= MAX_IN_FLIGHT_EFFECT_CHARS:
+            return stripped
+        return stripped[: MAX_IN_FLIGHT_EFFECT_CHARS - 3].rstrip() + "..."
+
+    merged: List[str] = []
+    seen: set[str] = set()
+    for raw in (*existing, *additions):
+        if not raw or not raw.strip():
+            continue
+        clipped = _clip(raw)
+        if clipped in seen:
+            continue
+        seen.add(clipped)
+        merged.append(clipped)
+    if len(merged) > MAX_IN_FLIGHT_EFFECTS:
+        return merged[-MAX_IN_FLIGHT_EFFECTS:]
+    return merged
+
+
 class ObjectiveWorkSessionCoordinator:
     """Applies opt-in work-session policy without changing ordinary task flow."""
 
@@ -1292,10 +1320,10 @@ class ObjectiveWorkSessionCoordinator:
         if checkpoint is None:
             return None
         existing = list(checkpoint.in_flight_effects)
-        added = [item for item in cleaned if item not in existing]
-        if not added:
+        bounded = _bound_in_flight_effects(existing, cleaned)
+        if bounded == existing:
             return checkpoint
-        updated = checkpoint.model_copy(update={"in_flight_effects": [*existing, *added]})
+        updated = checkpoint.model_copy(update={"in_flight_effects": bounded})
         repo.save_checkpoint(updated)
         return updated
 
@@ -1317,7 +1345,7 @@ class ObjectiveWorkSessionCoordinator:
              if getattr(getattr(step, "status", None), "value", None) in {"planned", "in_progress", "blocked"}),
             None,
         )
-        cleaned_effects = [item.strip() for item in (in_flight_effects or []) if item and item.strip()]
+        cleaned_effects = _bound_in_flight_effects([], list(in_flight_effects or ()))
         return self.checkpoint(
             session.session_id,
             health=ObjectiveHealthDisposition.NEEDS_HUMAN if self.missing_required_skills(session) else ObjectiveHealthDisposition.AT_RISK,

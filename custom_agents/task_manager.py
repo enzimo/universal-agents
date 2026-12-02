@@ -3691,7 +3691,6 @@ class TaskManager(
                 task_info.update_state(new_state, timestamp)
                 task_info.task.execution_history.append(state_entry)
                 apply_task_state_tracking(self, task_info, new_state, timestamp)
-                self._sync_plan_from_task(task_id, create=False)
                 self._persist_runtime_state()
             except Exception:
                 rollback_task_state_change(
@@ -3714,14 +3713,41 @@ class TaskManager(
             if self.get_task_info(task_id) is not task_info:
                 return False
 
-            apply_task_state_tracking(self, task_info, new_state, timestamp)
-
-            self._sync_plan_from_task(task_id, create=False)
-            self._persist_runtime_state()
+            tracking_checkpoint = self.runtime_snapshot_coordinator.state.checkpoint()
+            previous_queue = deque(self.task_state.task_queue)
+            previous_waiting = set(self.task_state.waiting_top_level_task_ids)
+            previous_final_review = set(self.plan_state.final_review_pending_task_ids)
+            committed_states_count = len(task_info.task.task_state)
+            try:
+                apply_task_state_tracking(self, task_info, new_state, timestamp)
+                self._persist_runtime_state()
+            except Exception:
+                rollback_task_state_change(
+                    self,
+                    task_info,
+                    previous_state=task_info.state,
+                    attempted_state=new_state,
+                    previous_states_count=committed_states_count,
+                    checkpoint=tracking_checkpoint,
+                    previous_queue=previous_queue,
+                    previous_waiting=previous_waiting,
+                    previous_final_review=previous_final_review,
+                )
+                raise
         # Saving may release just this task while successfully saving the rest.
         # Its old holder must then skip terminal effects and report no transition.
         if self.get_task_info(task_id) is not task_info:
             return False
+        try:
+            self._sync_plan_from_task(task_id, create=False)
+        except Exception:
+            self._logger.warning(
+                "Plan sync failed after task state persisted. event=plan_sync_after_state_change_failed "
+                "task_id=%s state=%s",
+                task_id,
+                new_state.value,
+                exc_info=True,
+            )
         if self.is_terminal_state(new_state) and not self.is_terminal_state(
             previous_state
         ):

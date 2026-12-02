@@ -1031,3 +1031,61 @@ def test_apply_by_agreement_rolls_back_mcp_servers_batches_data_folders_and_isol
     finally:
         access_runtime._runtime_access.cache_clear()
         set_agent_ref(None)
+
+
+def test_f4_submit_and_wait_refuses_before_building_mcp_or_saving_proposal_on_unpausable_or_incompatible_wait(
+    world,
+) -> None:
+    """F4: on an unpausable turn or an incompatible existing wait, both mcp_connections(action='propose')
+    and propose_access_change refuse before creating any PENDING MCP connection or saving any Inbox request."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from custom_agents.providers.mcp_connections import MCPConnectionAdministration
+    from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND
+    from custom_tools.providers.capabilities import mcp_connections
+    from custom_tools.runtime_context import task_work
+
+    lead, _requests, _gate, instance, service = world
+    config = GatewayInstanceConfig.create(
+        instance_name="f4-test", instance_root=str(instance), team_id=TEAM, timezone="UTC"
+    )
+    config_path = instance / "instance_config.yaml"
+    config.save(config_path)
+    lead.instance_config_path = config_path
+    set_agent_ref(lead)
+    mcp_store = MCPConnectionAdministration.for_instance_config(
+        GatewayInstanceConfig.load_for_process(str(lead.instance_config_path))
+    ).store
+
+    for case_name, ctx_kwargs in (
+        ("unpausable", {"can_pause": False}),
+        ("incompatible_wait", {"can_pause": True, "existing_wait_kind": TOOL_SETUP_RUN_KIND}),
+    ):
+        with task_work("task-lead-1", **ctx_kwargs):
+            mcp_res = json.loads(
+                asyncio.run(
+                    mcp_connections(
+                        action="propose",
+                        connection_name=f"leaked_{case_name}",
+                        endpoint=f"https://{case_name}.example.test/mcp",
+                        reason="Should refuse before creating pending MCP record",
+                        tool_context=Context(f"tu-mcp-{case_name}"),
+                    )
+                )
+            )
+        assert mcp_res["status"] == "refused", (case_name, mcp_res)
+        assert list(mcp_store.list_records()) == [], f"PENDING MCP connection leaked in {case_name}"
+
+        with task_work("task-lead-1", **ctx_kwargs):
+            prop_res = json.loads(
+                asyncio.run(
+                    propose_access_change(
+                        title=f"Should refuse ({case_name})",
+                        reason="Should refuse before saving proposal",
+                        tool_context=Context(f"tu-prop-{case_name}"),
+                        tools=[PORTAINER],
+                    )
+                )
+            )
+        assert prop_res["status"] == "refused", (case_name, prop_res)
+        assert service.store.list_requests(TEAM) == [], f"Proposal request leaked in {case_name}"

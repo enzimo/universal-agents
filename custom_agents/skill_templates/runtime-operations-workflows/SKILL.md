@@ -606,10 +606,12 @@ control files manually:
    on). Takes effect now.") with Approve and Deny in their chat, and the full
    detail in the Inbox; you do not write that summary.
 5. Call `apply_change(change_id, reason)`. With authorization on, a person
-   approves the exact plan in the Inbox and your task waits; the change is
-   applied when they approve, and the call returns the result. With
-   authorization off, get the person's agreement in the conversation first and
-   call `apply_change(change_id, reason, confirmed=true)`. `confirmed` is your
+   approves the exact plan in the Inbox and your task pauses with
+   `status: "waiting"`. When they approve, the task resumes on a fresh turn
+   with a note telling you to call `apply_change(change_id, reason)` again;
+   that call finds the saved approval by `change_id`, applies the plan once,
+   and returns the result. With authorization off, get the person's agreement
+   in the conversation first and call `apply_change(change_id, reason, confirmed=true)`. `confirmed` is your
    statement that they agreed; it never counts as approval when
    authorization is on.
    Model choice is the exception: a plan that changes only an agent's
@@ -1565,8 +1567,11 @@ schedule or task controls when the intent is to pause work or cancel execution.
 
 ### Report the actual access decision
 
-`request_access` returns the decision itself. Report what was decided,
-including a narrower approval such as read only or this task only. Check
+`request_access` returns immediately when TeamLead can hand the access on, or
+returns `status: "waiting"` and pauses the task until a person decides in the
+Inbox, at which point the task resumes on a fresh turn with a note stating the
+decision. Report what was decided, including a narrower approval such as read
+only or this task only. Check
 `list_my_access` before a later retry; a past approval does not prove current
 access, because access can expire or be revoked.
 

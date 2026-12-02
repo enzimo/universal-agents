@@ -148,13 +148,14 @@ sides of every action: **the agent side and the person the task works for.**
   standard everyday tools, sandboxed code execution, MCP servers, and knowledge
   review. Blocks take effect immediately and always override grants.
 - **Approval-driven changes and durable waits:** Agents request missing access
-  through `request_access`. All waiting tools (`request_access`, `apply_change`,
-  `request_access_workflow_approvals`, `propose_access_change`, `set_up_tools`,
-  `wait`, `long_wait`) record a durable wait blocker and end their turn cleanly
-  into `WAITING` with zero sticky in-process Strands session state in RAM; once
-  delegated, approved, completed, or timed out, the task resumes onto a fresh
-  turn through one unified durable resume path (`resume_from_note`) identical to
-  restart and cross-worker recovery. Team-wide proposals—new web API tools, tool
+  through `request_access`. All waiting operations (`request_access`,
+  `apply_change`, `request_access_workflow_approvals`, `propose_access_change`,
+  `mcp_connections(action="propose")`, `set_up_tools`, `wait`, `long_wait`)
+  record a durable wait blocker and end their turn cleanly into `WAITING` with
+  zero sticky in-process Strands session state in RAM; once delegated, approved,
+  completed, or timed out, the task resumes onto a fresh turn through one
+  unified durable resume path (`resume_from_note`) identical to restart and
+  cross-worker recovery. Team-wide proposals—new web API tools, tool
   removals, grants, blocks, data folders, hosted MCP servers, and account
   links—go through `propose_access_change`. Platform changes (runtime settings,
   restarts, specialists, team skills, managed services, SSH targets) are staged

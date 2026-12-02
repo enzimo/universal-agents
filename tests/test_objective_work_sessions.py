@@ -2302,3 +2302,151 @@ def test_resumed_objective_work_turn_below_limit_receives_reduced_limits(
     )
     assert persisted is not None
     assert manager.objective_work_coordinator.remaining_work_tool_calls(persisted) == 15
+
+
+def test_f6_finish_checkpointed_session_preserves_unread_notes_and_bounds_in_flight_effects(
+    tmp_path: Path,
+) -> None:
+    """F6: _finish_checkpointed_work_session persists unread directives/guidance into checkpoint.in_flight_effects
+    and hands start_notes to the outbox, and in_flight_effects is bounded by item length and count."""
+
+    from custom_agents.objective_work_sessions import (
+        MAX_IN_FLIGHT_EFFECT_CHARS,
+        MAX_IN_FLIGHT_EFFECTS,
+    )
+    from custom_agents.structured_llm_messages import (
+        StructuredAgentTurnDecision,
+        StructuredTaskPayload,
+        TaskResponseAction,
+    )
+    from custom_tools.runtime_context import task_work
+
+    manager = _manager(tmp_path, policy=True)
+    task, objective = _objective(manager)
+    coord = manager.objective_work_coordinator
+    coord.enable_policy(
+        objective.objective_id,
+        profile_name="daily",
+        accepted_by_task_id=task.task_id,
+        acceptance_summary="Use bounded work windows.",
+    )
+    session = coord.start_session(objective.objective_id, task_id=task.task_id)
+    coord.record_skill_activation(task.task_id, "long-horizon-plan-execution")
+    checkpoint = coord.degraded_checkpoint(session, reason="Budget reached.")
+    session = manager.objective_work_repository.get_session(
+        session.session_id, owner_agent_id=session.owner_agent_id
+    )
+    assert session is not None and session.status == ObjectiveWorkSessionStatus.CHECKPOINTED
+
+    # 1. Verify _finish_checkpointed_work_session captures unread directive + late guidance and hands start_notes.
+    manager.append_runtime_resume_directive(task.task_id, "Approved late change chg-99.")
+    outbox_calls: list[dict[str, Any]] = []
+
+    async def fake_outbox(**kwargs: Any):
+        outbox_calls.append(kwargs)
+        return Task(task_id=task.task_id, task_type=MessageMetaType.RESPONSE, answer="Closed cleanly.")
+
+    from dataclasses import replace
+
+    executor = _work_session_executor(
+        manager,
+        invoke=AsyncMock(side_effect=AssertionError("checkpointed root must not invoke model")),
+        guidance=["- Please note final caveat."],
+    )
+    executor.effects = replace(
+        executor.effects,
+        prepare_objective_work_completion=lambda _c, _m, _s: StructuredAgentTurnDecision(
+            actions=[
+                TaskResponseAction(
+                    task=StructuredTaskPayload(
+                        task_type=MessageMetaType.RESPONSE, answer="Closed cleanly."
+                    )
+                )
+            ]
+        ),
+        execute_turn_decision_outbox=fake_outbox,
+    )
+    meta = MessageMeta(conversation_id="conversation", objective_work_session_id=session.session_id)
+    with task_work(task.task_id):
+        out = asyncio.run(executor.process_llm_interaction(task, MessageHeader(), meta))
+
+    assert isinstance(out, Task) and out.answer == "Closed cleanly."
+    assert len(outbox_calls) == 1
+    assert outbox_calls[0]["start_notes"] is not None
+    assert outbox_calls[0]["start_notes"].resume_directive == "Approved late change chg-99."
+    reloaded_cps = manager.objective_work_repository.list_checkpoints(
+        objective.objective_id, owner_agent_id=session.owner_agent_id
+    )
+    saved_cp = next(cp for cp in reloaded_cps if cp.checkpoint_id == checkpoint.checkpoint_id)
+    assert "Approved late change chg-99." in saved_cp.in_flight_effects
+    assert "Requester guidance: - Please note final caveat." in saved_cp.in_flight_effects
+
+    # 2. Verify in_flight_effects bounds item length and count across repeated wake-ups.
+    many_long = [f"item-{i}-" + ("x" * (MAX_IN_FLIGHT_EFFECT_CHARS + 120)) for i in range(30)]
+    bounded = coord.record_in_flight_effects(session, many_long)
+    assert bounded is not None
+    assert len(bounded.in_flight_effects) == MAX_IN_FLIGHT_EFFECTS
+    assert all(len(entry) <= MAX_IN_FLIGHT_EFFECT_CHARS for entry in bounded.in_flight_effects)
+    assert bounded.in_flight_effects[-1].startswith("item-29-")
+
+
+def test_f6_direct_strands_interrupt_replaces_corrupted_agent_in_main_and_checkpoint_passes(
+    tmp_path: Path,
+) -> None:
+    """F6: a direct Strands interrupt exception or activated _interrupt_state replaces the corrupted
+    Strands agent immediately in both _invoke_model and the checkpoint-only Objective pass."""
+
+    from strands.interrupt import Interrupt, InterruptException
+
+    from custom_agents.sdk.strands.turn import UnexpectedStrandsInterruptError
+    from custom_tools.runtime_context import task_work
+
+    manager = _manager(tmp_path, policy=True)
+    task, objective = _objective(manager)
+    coord = manager.objective_work_coordinator
+    coord.enable_policy(
+        objective.objective_id,
+        profile_name="daily",
+        accepted_by_task_id=task.task_id,
+        acceptance_summary="Use bounded work windows.",
+    )
+    session = coord.start_session(objective.objective_id, task_id=task.task_id)
+    coord.record_skill_activation(task.task_id, "long-horizon-plan-execution")
+
+    # 1. Direct InterruptException in _invoke_model -> replaces corrupted agent and raises UnexpectedStrandsInterruptError.
+    replaced_main: list[str] = []
+
+    async def raise_direct_interrupt(_prompt: Any, **_kwargs: Any):
+        raise InterruptException(Interrupt(id="int-1", name="unexpected", reason="boom"))
+
+    from dataclasses import replace
+
+    exec_main = _work_session_executor(manager, invoke=raise_direct_interrupt, guidance=[""])
+    exec_main.effects = replace(
+        exec_main.effects,
+        replace_corrupted_strands_agent=lambda: replaced_main.append("replaced"),
+    )
+    meta = MessageMeta(conversation_id="conversation", objective_work_session_id=session.session_id)
+    with task_work(task.task_id):
+        with pytest.raises(UnexpectedStrandsInterruptError):
+            asyncio.run(exec_main.process_llm_interaction(task, MessageHeader(), meta))
+    assert replaced_main == ["replaced"]
+
+    # 2. Direct InterruptException in checkpoint-only pass -> replaces corrupted agent and falls back to degraded checkpoint.
+    session = manager.objective_work_repository.get_session(
+        session.session_id, owner_agent_id=session.owner_agent_id
+    )
+    assert session is not None
+    session.total_tokens_used = 45_000
+    manager.objective_work_repository.save_session(session)
+
+    replaced_cp: list[str] = []
+    exec_cp = _work_session_executor(manager, invoke=raise_direct_interrupt, guidance=[""])
+    exec_cp.effects = replace(
+        exec_cp.effects,
+        replace_corrupted_strands_agent=lambda: replaced_cp.append("replaced"),
+    )
+    with task_work(task.task_id):
+        out_cp = asyncio.run(exec_cp.process_llm_interaction(task, MessageHeader(), meta))
+    assert isinstance(out_cp, Task)
+    assert replaced_cp == ["replaced"]

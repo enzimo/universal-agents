@@ -1069,27 +1069,32 @@ def _find_removed_strands_interrupt_violations(source: str, relative: str) -> li
     tree = ast.parse(source)
     violations: list[str] = []
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "interrupt"
-        ):
-            violations.append(f"{relative}:{node.lineno} call .interrupt()")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if node.name in _REMOVED_STRANDS_INTERRUPT_SYMBOLS:
                 violations.append(f"{relative}:{node.lineno} def {node.name}")
+        elif isinstance(node, ast.arg):
+            if node.arg in _REMOVED_STRANDS_INTERRUPT_SYMBOLS:
+                violations.append(f"{relative}:{node.lineno} arg {node.arg}")
+        elif isinstance(node, ast.keyword):
+            if node.arg in _REMOVED_STRANDS_INTERRUPT_SYMBOLS:
+                violations.append(f"{relative}:{node.lineno} kw {node.arg}")
         elif isinstance(node, ast.Name):
             if node.id in _REMOVED_STRANDS_INTERRUPT_SYMBOLS:
                 violations.append(f"{relative}:{node.lineno} name {node.id}")
         elif isinstance(node, ast.Attribute):
-            if node.attr in _REMOVED_STRANDS_INTERRUPT_SYMBOLS:
+            if node.attr == "interrupt":
+                violations.append(f"{relative}:{node.lineno} attr .interrupt")
+            elif node.attr in _REMOVED_STRANDS_INTERRUPT_SYMBOLS:
                 violations.append(f"{relative}:{node.lineno} attr .{node.attr}")
         elif isinstance(node, ast.ImportFrom):
             module_parts = set((node.module or "").split("."))
             if module_parts & _REMOVED_STRANDS_INTERRUPT_MODULES:
                 violations.append(f"{relative}:{node.lineno} import {node.module}")
             for alias in node.names:
-                if alias.name in _REMOVED_STRANDS_INTERRUPT_SYMBOLS:
+                if (
+                    alias.name in _REMOVED_STRANDS_INTERRUPT_SYMBOLS
+                    or alias.name in _REMOVED_STRANDS_INTERRUPT_MODULES
+                ):
                     violations.append(f"{relative}:{node.lineno} import {alias.name}")
         elif isinstance(node, ast.Import):
             for alias in node.names:
@@ -1103,6 +1108,8 @@ def _find_removed_strands_interrupt_violations(source: str, relative: str) -> li
                 and relative not in _OLD_ACCESS_GRANT_USES_ALLOWED
             ):
                 violations.append(f"{relative}:{node.lineno} string access_grant_uses")
+            elif "tool_use_key" in node.value:
+                violations.append(f"{relative}:{node.lineno} string tool_use_key")
     return violations
 
 
@@ -1126,8 +1133,10 @@ def test_strands_interrupt_boundary_checker_catches_planted_violations() -> None
 
     planted = [
         ("custom_tools/providers/sample.py", "def f(tool_context):\n    tool_context.interrupt('id', reason={})\n"),
+        ("custom_tools/providers/sample.py", "async def f(tool_context):\n    await asyncio.to_thread(tool_context.interrupt, 'id')\n"),
         ("custom_agents/sample.py", "from strands.types.exceptions import InterruptException\n"),
         ("custom_agents/sample.py", "from custom_agents.sdk.strands.paused_tool_calls import PausedToolCalls\n"),
+        ("custom_agents/sample.py", "from custom_agents.sdk.strands import paused_tool_calls\n"),
         ("custom_agents/sample.py", "x = agent._interrupted_turn_sessions\n"),
         ("custom_agents/sample.py", "x = getattr(agent, '_pending_interrupt_responses', None)\n"),
         ("custom_agents/sample.py", "x = getattr(agent, '_interrupted_turn_sessions', {})\n"),
@@ -1135,7 +1144,10 @@ def test_strands_interrupt_boundary_checker_catches_planted_violations() -> None
         ("custom_agents/sample.py", "k = TaskSteeringType.INTERRUPT_REQUEST\n"),
         ("custom_agents/sample.py", "payload = {'type': 'interrupt_request'}\n"),
         ("custom_agents/sample.py", "op = call_operation_id(agent, strands_agent, 'tu_1')\n"),
+        ("custom_agents/sample.py", "def f(call_operation_id=None):\n    return None\n"),
+        ("custom_agents/sample.py", "decide(call_operation_id='x')\n"),
         ("storage/access_repository.py", "SQL = 'CREATE TABLE access_grant_uses (grant_id TEXT)'\n"),
+        ("storage/access_repository.py", "SQL = 'SELECT tool_use_key FROM access_requests'\n"),
     ]
     for relative, snippet in planted:
         found = _find_removed_strands_interrupt_violations(snippet, relative)

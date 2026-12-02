@@ -64,6 +64,9 @@ def decision_response(request: AccessRequestV1) -> dict[str, Any]:
     if request.change is not None:
         payload["change_id"] = request.change.change_id
         payload["change_kind"] = request.change.kind
+        payload["applied"] = request.applied_at_utc is not None
+        if request.apply_error:
+            payload["apply_error"] = request.apply_error
     return payload
 
 
@@ -150,10 +153,26 @@ def _resume_directive(agent: Any, request: AccessRequestV1, waited: list[str]) -
     summary = json.dumps(decision_response(request), sort_keys=True)
     if request.change is not None:
         if request.change.kind == ACCESS_PROPOSAL_KIND:
+            if (
+                request.status is AccessRequestStatus.GRANTED
+                and request.applied_at_utc is not None
+                and not request.apply_error
+            ):
+                return (
+                    "Your access proposal was approved and applied while this task was paused. "
+                    "Call get_proposal_status if you need full details, follow any reviewer note, "
+                    "and continue the task: " + summary
+                )
+            if request.status is AccessRequestStatus.GRANTED:
+                return (
+                    "Your access proposal was approved while this task was paused, but applying it "
+                    "failed or did not complete (items were not applied). Read apply_error, call "
+                    "get_proposal_status if you need full details, and report the failure instead of "
+                    "assuming the proposal took effect: " + summary
+                )
             return (
-                "Your access proposal was decided while this task was paused. Approved proposal items have "
-                "already been applied; call get_proposal_status if you need full details, follow any reviewer note, "
-                "and continue the task: " + summary
+                "Your access proposal was not approved while this task was paused (nothing was applied). "
+                "Follow any reviewer note and continue the task without the denied items: " + summary
             )
         if request.status is AccessRequestStatus.GRANTED:
             return (
@@ -207,14 +226,24 @@ async def _resume_waiting_task(agent: Any, request: AccessRequestV1) -> bool:
     if task_info is None or await run(manager.is_terminal_state, task_info.state):
         await run(partial(clear_human_interaction_blocker, manager), task_id)
         return False
+    if await run(manager.is_executing_state, task_info.state):
+        logger.info(
+            "Skipped access wait resume while task is executing (will be picked up once WAITING commits). "
+            "event=access_decision_task_executing request_id=%s task_id=%s state=%s",
+            request.request_id,
+            task_id,
+            task_info.state.value,
+        )
+        return False
     if await _batch_still_waiting(agent, request, waited):
         return False
     directive = await run(partial(_resume_directive, agent, request, waited))
+    wait_id = str(blocker.get("wait_id") or request.request_id)
     return await paused_wait_resume.resume_from_note(
         agent,
         task_id=task_id,
         kind=ACCESS_REQUEST_BLOCKER,
-        wait_id=request.request_id,
+        wait_id=wait_id,
         note=directive,
         history="Access request decided; the task resumes.",
         history_details={
@@ -261,7 +290,7 @@ def _access_waits(agent: Any) -> list[tuple[str, list[str]]]:
     manager = agent.task_manager
     waits = []
     for info in manager.list_task_infos():
-        if manager.is_terminal_state(info.state):
+        if manager.is_terminal_state(info.state) or manager.is_executing_state(info.state):
             continue
         blocker = get_human_interaction_blocker(manager, info.task.task_id)
         if blocker and blocker.get("kind") == ACCESS_REQUEST_BLOCKER:

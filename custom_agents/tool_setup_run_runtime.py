@@ -434,6 +434,23 @@ async def advance(agent: Any, run_id: str, header: Any = None, meta: Any = None,
             await _save(agent, run.model_copy(update={"status": RUN_STOPPED, "stop_reason": "task_ended"}))
             logger.info("A setup run ended with its task. event=tool_setup_run_task_ended run_id=%s", run_id)
             return False
+        is_executing = await manager.operations_runtime.run(manager.is_executing_state, task_info.state)
+        blocker = await manager.operations_runtime.run(
+            partial(get_human_interaction_blocker, manager), run.task_id
+        )
+        if is_executing or not is_setup_run_blocker(blocker, run_id):
+            settled = settle(run)
+            if settled.status != run.status:
+                await _save(agent, settled)
+            logger.info(
+                "Deferred setup-run page opening while pausing turn is still committing WAITING. "
+                "event=tool_setup_run_advance_deferred run_id=%s task_id=%s state=%s has_blocker=%s",
+                run_id,
+                run.task_id,
+                task_info.state.value,
+                is_setup_run_blocker(blocker, run_id),
+            )
+            return False
         for piece in openable(run):
             run = await _open(agent, run, piece, task_info)
         settled = settle(run)

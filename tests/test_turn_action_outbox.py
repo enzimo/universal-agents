@@ -2843,3 +2843,56 @@ def test_timed_wait_defer_and_refuse_branches_release_start_notes_atomically(
         assert note not in new_note
         assert "wait" in new_note.lower()
     assert reloaded.read_partial_tool_call_limit(parent.task_id) is None
+
+
+def test_f5_update_main_task_state_syncs_plan_after_persist_and_rolls_back_else_branch_on_persist_failure(
+    tmp_path, monkeypatch
+) -> None:
+    """F5: _sync_plan_from_task runs only AFTER _persist_runtime_state succeeds (warning-only on error),
+    and a failed _persist_runtime_state in the else branch rolls back tracking mutations cleanly."""
+
+    manager = _make_task_manager(tmp_path)
+    parent = _add_active_parent_task(manager)
+    assert manager.task_state.current_in_progress_task_id == parent.task_id
+
+    events: list[str] = []
+    real_persist = manager._persist_runtime_state
+    real_sync = manager._sync_plan_from_task
+
+    # 1. Fail on _persist_runtime_state in the else branch (after _save_task_state_change):
+    #    _sync_plan_from_task must NOT have been called yet, and tracking mutations must roll back.
+    persist_calls = {"n": 0}
+
+    def fail_on_else_persist():
+        persist_calls["n"] += 1
+        events.append(f"persist:{persist_calls['n']}")
+        raise RuntimeError("transient persist failure")
+
+    def record_sync(task_id: str, create: bool = False):
+        events.append("sync_plan")
+        return real_sync(task_id, create=create)
+
+    monkeypatch.setattr(manager, "_persist_runtime_state", fail_on_else_persist)
+    monkeypatch.setattr(manager, "_sync_plan_from_task", record_sync)
+
+    with pytest.raises(RuntimeError, match="transient persist failure"):
+        manager.update_main_task_state(parent.task_id, ProgressState.WAITING, _now())
+
+    assert "sync_plan" not in events, "_sync_plan_from_task must not run before _persist_runtime_state succeeds"
+    # Tracking rolled back: execution slot and waiting_top_level_task_ids restored to pre-tracking state.
+    assert manager.task_state.current_in_progress_task_id == parent.task_id
+    assert parent.task_id not in manager.task_state.waiting_top_level_task_ids
+
+    # 2. On normal persist success, _sync_plan_from_task runs AFTER persist, and a failure inside
+    #    _sync_plan_from_task logs a warning without failing or rolling back the persisted transition.
+    events.clear()
+    monkeypatch.setattr(manager, "_persist_runtime_state", lambda: (events.append("persist"), real_persist())[1])
+
+    def failing_sync(task_id: str, create: bool = False):
+        events.append("sync_plan")
+        raise RuntimeError("plan repo hiccup")
+
+    monkeypatch.setattr(manager, "_sync_plan_from_task", failing_sync)
+    assert manager.update_main_task_state(parent.task_id, ProgressState.IN_PROGRESS, _now()) is True
+    assert events[-1] == "sync_plan" and "persist" in events[:-1]
+    assert manager.get_task_info(parent.task_id).state == ProgressState.IN_PROGRESS

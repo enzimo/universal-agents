@@ -841,19 +841,21 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
 
 
 def submit_and_wait(agent: Any, build: Callable[[], AccessProposalV1], tool_context: ToolContext) -> dict[str, Any]:
-    """Submit the proposal ``build`` returns (once per tool call) and pause durably until an administrator decides.
+    """Check wait eligibility, submit the proposal ``build`` returns, and pause durably until an administrator decides.
 
-    A call with a reused tool-use id finds its request by its tool-use id and
-    does not build the proposal again (``build`` may record things, such as a
-    new MCP connection).
+    Checks ``check_can_start_durable_wait`` inside ``durable_wait_reservation()``
+    before calling ``build()`` or ``_submit()`` so an unpausable turn or an
+    incompatible existing wait never leaks an orphaned PENDING MCP connection
+    or saved proposal plan/Inbox card.
     """
 
     from custom_agents.access_runtime import runtime_requests
-    from custom_tools.runtime_context import DurableWaitRefused
+    from custom_tools.runtime_context import DurableWaitRefused, check_can_start_durable_wait
 
     tool_use_id = str(tool_context.tool_use.get("toolUseId") or "")
     tool_name = str(tool_context.tool_use.get("name") or "propose_access_change")
     with durable_wait_reservation():
+        check_can_start_durable_wait(ACCESS_REQUEST_INTERRUPT_KIND)
         request = _submit(agent, build(), tool_context)
         if request.status is AccessRequestStatus.WAITING:
             try:

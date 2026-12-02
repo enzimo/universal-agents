@@ -91,9 +91,10 @@ Step = list[tuple[str, dict[str, Any]]] | str
 class StepsModel(Model):
     """Scripted Strands model that records every message history it reads."""
 
-    def __init__(self, steps: list[Step]) -> None:
+    def __init__(self, steps: list[Step], *, structured_decision: Any = None) -> None:
         self.steps = steps
         self.inputs: list[str] = []
+        self._structured_decision = structured_decision
 
     def update_config(self, **config: Any) -> None:
         pass
@@ -102,13 +103,16 @@ class StepsModel(Model):
         return {"model_id": "scripted"}
 
     async def structured_output(self, *args: Any, **kwargs: Any):
-        raise AssertionError("No structured output call expected")
-        yield
+        if self._structured_decision is None:
+            raise AssertionError("No structured output call expected")
+        yield {"output": self._structured_decision}
 
     async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
         self.inputs.append(json.dumps(messages, default=str))
         step_index = len(self.inputs)
-        assert step_index <= len(self.steps), f"model called {step_index} times, only {len(self.steps)} scripted"
+        assert step_index <= len(self.steps), (
+            f"model called {step_index} times, only {len(self.steps)} scripted; last={messages[-1]!r}"
+        )
         step = self.steps[step_index - 1]
         yield {"messageStart": {"role": "assistant"}}
         if isinstance(step, str):
@@ -247,57 +251,136 @@ async def test_guidance_hook_respects_steering_disabled_and_before_tools_flag(
 async def test_a3_guidance_arriving_during_durable_wait_is_read_before_resumed_apply_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A3: mid-turn user guidance arriving while a task waits for approval is delivered to the resumed
-    fresh turn before any resumed apply_change or other tool call executes."""
+    """A3 / F11: mid-turn user guidance arriving while a task waits for approval is delivered to a real
+    resumed Strands Agent (with RuntimeSteeringPlugin, AccessDecisionHook, ChangesFirstToolExecutor,
+    DurableWaitStopHook, and real apply_change) before any resumed apply_change executes."""
+
+    from access_control.changes import ChangeApproval, ChangeProposalV1
+    from access_control.entities import PersonPrincipal
+    from access_control.requests import AccessReviewChoice
+    from custom_agents import access_request_runtime, access_runtime, change_approvals
+    from custom_agents.access_runtime import AccessDecisionHook
+    from custom_agents.context_engine.base import AssembledContext
+    from custom_agents.default_tools import builtin_tool_catalog
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        GrantLifetime,
+        GrantV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from custom_tools.providers.changes import apply_change as real_apply_change
+    from custom_tools.runtime_context import pending_durable_wait, set_agent_ref
+    from storage.access_repository import AccessRepository
+    from tests.broker_access_support import context_signer, context_verify_keys
+
+    binary = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
+    if not binary.is_file():
+        pytest.skip("build ua-cedar-authorizer first (cargo build)")
+
+    owner = PersonPrincipal("user-1", "team-1", ("owner",))
+    applied_changes: list[str] = []
+
+    class _RecordingAdapter:
+        def describe(self, _agent: Any, change_id: str) -> ChangeProposalV1:
+            return ChangeProposalV1(
+                change_id=change_id,
+                kind="runtime_settings",
+                title=f"Apply {change_id}",
+                summary=f"Apply {change_id}",
+                effect=(f"Apply {change_id}",),
+                plan_digest=f"sha256:{change_id}",
+            )
+
+        def apply(self, _agent: Any, change_id: str, approval: ChangeApproval) -> dict[str, Any]:
+            applied_changes.append(change_id)
+            return {"status": "applied", "change_id": change_id}
+
+    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
+    monkeypatch.setattr(change_approvals, "change_adapter", lambda _cid: _RecordingAdapter())
+    access_runtime._runtime_access.cache_clear()
 
     manager, host = _runtime_host(tmp_path)
+    storage = manager.storage_settings
+    repo = AccessRepository(storage)
+    signed = context_signer().issue(team_id="team-1", person_id=owner.person_id, person_roles=owner.roles)
+    # Give TeamArchitect standard fn:changes access so real AccessDecisionHook allows apply_change.
+    repo.create(
+        GrantV1(
+            grant_id="grant_lead_changes",
+            team_id="team-1",
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="team-1/TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:changes"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.UNTIL_REVOKED,
+            for_person_id=owner.person_id,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=owner.person_id),
+            created_at_utc=datetime.now(timezone.utc),
+        )
+    )
+    host.is_team_lead = True
+    host.access_role = "team_lead"
+    host.authorization_config = {"enabled": True, "cedar_binary_path": str(binary)}
+    host.instance_root = None
+    info = manager.get_task_info(TASK)
+    assert info is not None
+    info.meta.gateway_context = SimpleNamespace(task_context=signed)
+
     wakes: list[Any] = []
     monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", wakes.append)
+    catalog = builtin_tool_catalog()
 
-    # Turn 1: model calls staged_apply_change(action='wait') -> durable wait pauses the turn.
-    turn1_model = StepsModel([[("staged_apply_change", {"change_id": "chg-1", "action": "wait"})]])
-    sdk_turn1 = _strands_agent(host, turn1_model)
+    def _real_strands_agent(model: StepsModel) -> Agent:
+        return Agent(
+            model=model,
+            tools=[real_apply_change],
+            callback_handler=None,
+            hooks=[RuntimeSteeringPlugin(host), AccessDecisionHook(host), DurableWaitStopHook()],
+            tool_executor=ChangesFirstToolExecutor(catalog.record_kind, pauses_turn_of=catalog.pauses_turn),
+        )
+
+    # Turn 1: real Strands Agent calls real apply_change -> submits real Inbox request & pauses durably.
+    turn1_model = StepsModel([[("apply_change", {"change_id": "chg-1", "reason": "Apply requested change"})]])
+    sdk_turn1 = _real_strands_agent(turn1_model)
     host._strands_parts = strands_parts(sdk_turn1)
     host._strands_agent = sdk_turn1
 
-    info = manager.get_task_info(TASK)
-    with task_work(TASK):
-        await invoke_with_tool_stop(
-            sdk_turn1,
-            "Stage and apply chg-1.",
-            tool_stop=ToolStop(agent_id="lead", task_id=TASK),
-            invoke_kwargs={},
-            callback_handler=lambda **_: None,
-            logger=LOGGER,
-        )
-        from custom_tools.runtime_context import pending_durable_wait
-
-        wait_req = pending_durable_wait()
+    set_agent_ref(host)
+    try:
+        with task_work(TASK):
+            await invoke_with_tool_stop(
+                sdk_turn1,
+                "Apply chg-1.",
+                tool_stop=ToolStop(agent_id="lead", task_id=TASK),
+                invoke_kwargs={},
+                callback_handler=lambda **_: None,
+                logger=LOGGER,
+            )
+            wait_req = pending_durable_wait()
+    finally:
+        set_agent_ref(None)
     assert wait_req is not None
     await durable_wait_runtime.pause_for_durable_wait(
         host, wait_request=wait_req, task=info.task, msg_meta=info.meta
     )
     assert manager.get_task_info(TASK).state == ProgressState.WAITING
+    assert applied_changes == []
 
     # While waiting for approval, the user sends mid-turn guidance to cancel instead of applying.
     await _send_guidance(host, GUIDANCE, key="steer-during-wait")
 
-    # Approval arrives -> task resumes onto a fresh turn via resume_from_note.
-    assert await paused_wait_resume.resume_from_note(
-        host,
-        task_id=TASK,
-        kind="access_request",
-        wait_id="req-chg-1",
-        note="Access request req-chg-1 for chg-1 was approved. Continue the task.",
-        history="Access request req-chg-1 approved.",
-        history_details={"event": "access_request_resolved", "request_id": "req-chg-1"},
+    # Owner approves the change request -> real access_request_runtime resumes the task onto ACCEPTED.
+    decided = access_runtime.runtime_requests(host).decide(
+        wait_req.wait_id, owner, AccessReviewChoice.APPROVE, note="Approved if still needed."
     )
+    assert await access_request_runtime._resume_waiting_task(host, decided) is True
     assert manager.get_task_info(TASK).state == ProgressState.ACCEPTED
     assert wakes == [host]
 
-    # Turn 2 runs through real LLMTurnExecutor: prompt must carry BOTH the approval note AND
-    # the waiting guidance BEFORE any model step or apply_change call can run.
-    prompts_seen: list[str] = []
+    # Turn 2 runs through real LLMTurnExecutor + REAL Strands Agent (with RuntimeSteeringPlugin,
+    # AccessDecisionHook, ChangesFirstToolExecutor, DurableWaitStopHook, and real apply_change).
     decision = StructuredAgentTurnDecision(
         actions=[
             TaskResponseAction(
@@ -308,18 +391,27 @@ async def test_a3_guidance_arriving_during_durable_wait_is_read_before_resumed_a
             )
         ]
     )
-
-    async def invoke_turn2(prompt_input: Any, **_kwargs: Any) -> Any:
-        text = prompt_input if isinstance(prompt_input, str) else json.dumps(prompt_input, default=str)
-        prompts_seen.append(text)
-        # Model reads the guidance in its prompt and chooses NOT to call apply_change.
-        return SimpleNamespace(stop_reason="end_turn", structured_output=decision)
-
-    from custom_agents.context_engine.base import AssembledContext
-
-    turn2_sdk = SimpleNamespace(invoke_async=invoke_turn2, messages=[], callback_handler=None)
-    host._strands_parts = strands_parts(turn2_sdk)
-    host._strands_agent = turn2_sdk
+    turn2_model = StepsModel(
+        [
+            [
+                (
+                    "ModelAgentTurnDecision",
+                    {
+                        "actions": [
+                            {
+                                "action_type": "task_response",
+                                "task": {"answer": "Skipped apply_change per user guidance."},
+                            }
+                        ]
+                    },
+                )
+            ]
+        ],
+        structured_decision=decision,
+    )
+    sdk_turn2 = _real_strands_agent(turn2_model)
+    host._strands_parts = strands_parts(sdk_turn2)
+    host._strands_agent = sdk_turn2
     host._context_engine = SimpleNamespace(
         assemble=lambda request: AssembledContext(
             sections=[],
@@ -361,15 +453,18 @@ async def test_a3_guidance_arriving_during_durable_wait_is_read_before_resumed_a
     host._consumed_task_steering_ids.pop(TASK, None)
     executor = turn_executor_for(host)
     info = manager.get_task_info(TASK)
-    with task_work(TASK):
-        result = await executor.process_llm_interaction(info.task, info.header, info.meta)
+    set_agent_ref(host)
+    try:
+        with task_work(TASK):
+            result = await executor.process_llm_interaction(info.task, info.header, info.meta)
+    finally:
+        set_agent_ref(None)
 
     assert isinstance(result, Task) and result.answer == "Skipped apply_change per user guidance."
-    assert len(prompts_seen) == 1
-    assert "Access request req-chg-1 for chg-1 was approved" in prompts_seen[0]
-    assert GUIDANCE in prompts_seen[0]
-    # apply_change was only called with action='wait' in Turn 1, NEVER applied in Turn 2.
-    assert CALLS == ["apply_change:chg-1:wait"]
+    assert len(turn2_model.inputs) == 1
+    assert "chg-1" in turn2_model.inputs[0] and "Approved if still needed." in turn2_model.inputs[0]
+    assert GUIDANCE in turn2_model.inputs[0]
+    assert applied_changes == [], "real apply_change must never have applied chg-1 after user guidance cancelled it"
 
 
 @pytest.mark.asyncio
@@ -407,31 +502,39 @@ async def test_a3_late_guidance_arriving_during_resumed_turn_cancels_apply_chang
 
 
 @pytest.mark.asyncio
-async def test_guidance_read_before_durable_wait_stays_visible_on_resumed_turn_until_decision(
+async def test_f1_proactive_guidance_consumed_before_durable_wait_is_not_replayed_after_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C25: guidance read by Turn 1 before pausing on a durable wait stays available to the fresh resumed
-    Turn 2 (since no durable decision batch was recorded yet) until Turn 2 records its decision."""
+    """F1: proactive guidance read by Turn 1 before committing a durable wait is retired on the
+    committed durable-wait boundary and is NOT replayed on resumed turns (in-process or post-restart),
+    while guidance read by a turn that crashed before committing any boundary is still preserved."""
+
+    from custom_agents.task_steering_runtime import (
+        _saved_proactive_guidance,
+        consume_pending_proactive_guidance_message,
+    )
+    from custom_tools.runtime_context import DurableWaitRequest
 
     manager, host = _runtime_host(tmp_path)
     monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", lambda _agent: None)
     await _send_guidance(host, "Use the concise summary format.", key="steer-before-wait")
 
-    # Turn 1 reads the guidance and then pauses on a durable wait without recording a decision batch.
-    from custom_agents.task_steering_runtime import consume_pending_proactive_guidance_message
-
+    # Turn 1 reads the guidance (writes GUIDANCE_APPLIED_EVENT).
     read_turn1 = await consume_pending_proactive_guidance_message(host, TASK)
     assert "Use the concise summary format." in read_turn1
 
-    info = manager.get_task_info(TASK)
-    from custom_tools.runtime_context import DurableWaitRequest
+    # Before any durable wait or decision batch commits, a crash recovery still retains the guidance.
+    pending_before_commit, _seen = _saved_proactive_guidance(manager.get_task_info(TASK))
+    assert "steer-before-wait" in pending_before_commit
 
+    # Turn 1 commits a durable wait (records DURABLE_WAIT_STARTED_EVENT) and pauses cleanly.
+    info = manager.get_task_info(TASK)
     await durable_wait_runtime.pause_for_durable_wait(
         host,
         wait_request=DurableWaitRequest(
             kind="access_request",
-            wait_id="req-keep-guide",
-            reason={"kind": "access_request", "access_request_id": "req-keep-guide"},
+            wait_id="req-retire-guide",
+            reason={"kind": "access_request", "access_request_id": "req-retire-guide"},
             tool_name="request_access",
         ),
         task=info.task,
@@ -441,23 +544,73 @@ async def test_guidance_read_before_durable_wait_stays_visible_on_resumed_turn_u
         host,
         task_id=TASK,
         kind="access_request",
-        wait_id="req-keep-guide",
+        wait_id="req-retire-guide",
         note="Access granted.",
         history="Access granted.",
-        history_details={"event": "access_request_resolved", "request_id": "req-keep-guide"},
+        history_details={"event": "access_request_resolved", "request_id": "req-retire-guide"},
     )
 
-    # Fresh Turn 2 clears in-process consumed ids -> still receives the guidance because Turn 1 had no decision batch.
-    host._consumed_task_steering_ids.pop(TASK, None)
-    read_turn2 = await consume_pending_proactive_guidance_message(host, TASK)
-    assert "Use the concise summary format." in read_turn2
-
-    # Once Turn 2 records a durable decision batch, the guidance is retired.
-    batch = manager.create_turn_action_batch(TASK, [{"action_type": "task_response"}])
-    manager.append_history_entry(
-        TASK,
-        "Turn action batch prepared.",
-        details={"event": "turn_action_batch_prepared", "batch_id": batch.batch_id},
-    )
+    # Fresh in-process Turn 2 clears _consumed_task_steering_ids -> guidance is NOT replayed!
     host._consumed_task_steering_ids.pop(TASK, None)
     assert await consume_pending_proactive_guidance_message(host, TASK) == ""
+
+    # Simulate process restart: reload a brand-new TaskManager from the same SQLite DB -> still NOT replayed!
+    restarted_manager = TaskManager(db_path=str(tmp_path / "tasks.db"))
+    restarted_manager.set_owner_identity("lead", "Lead", "team-1", "TeamArchitect")
+    restarted_manager.restore_runtime_state()
+    pending_after_restart, _seen2 = _saved_proactive_guidance(restarted_manager.get_task_info(TASK))
+    assert pending_after_restart == {}
+
+    # Also verify timed_wait_started, tool_setup_run_started, and timed_wait_refused_at_start all retire read_by_turn.
+    for boundary_event in ("timed_wait_started", "tool_setup_run_started", "timed_wait_refused_at_start"):
+        key = f"steer-{boundary_event}"
+        await _send_guidance(host, f"Guidance for {boundary_event}", key=key)
+        assert f"Guidance for {boundary_event}" in await consume_pending_proactive_guidance_message(host, TASK)
+        manager.append_history_entry(TASK, f"Committed {boundary_event}", details={"event": boundary_event})
+        pending_now, _ = _saved_proactive_guidance(manager.get_task_info(TASK))
+        assert key not in pending_now
+
+
+@pytest.mark.asyncio
+async def test_f12_concurrent_sibling_guidance_consumption_writes_single_applied_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F12: two concurrent sibling tool calls calling consume_pending_proactive_guidance_message
+    race safely: exactly one receives the guidance and exactly one GUIDANCE_APPLIED_EVENT is written."""
+
+    import asyncio
+
+    from custom_agents import task_steering_runtime
+    from custom_agents.task_steering_runtime import (
+        GUIDANCE_APPLIED_EVENT,
+        consume_pending_proactive_guidance_message,
+    )
+
+    manager, host = _runtime_host(tmp_path)
+    await _send_guidance(host, "Stop sibling tools now.", key="steer-concurrent")
+
+    original_guidance_block = task_steering_runtime._guidance_block
+
+    async def slow_guidance_block(agent: Any, task_id: str, guidance: list[TaskSteering], openable: frozenset[str]) -> str:
+        await asyncio.sleep(0.02)
+        return await original_guidance_block(agent, task_id, guidance, openable)
+
+    monkeypatch.setattr(task_steering_runtime, "_guidance_block", slow_guidance_block)
+
+    res1, res2 = await asyncio.gather(
+        consume_pending_proactive_guidance_message(host, TASK),
+        consume_pending_proactive_guidance_message(host, TASK),
+    )
+    non_empty = [r for r in (res1, res2) if r]
+    assert len(non_empty) == 1
+    assert "Stop sibling tools now." in non_empty[0]
+
+    info = manager.get_task_info(TASK)
+    assert info is not None
+    applied_events = [
+        e for e in info.task.execution_history
+        if isinstance(e.details, dict)
+        and e.details.get("event") == GUIDANCE_APPLIED_EVENT
+        and e.details.get("dedupe_key") == "steer-concurrent"
+    ]
+    assert len(applied_events) == 1

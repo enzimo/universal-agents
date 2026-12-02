@@ -61,7 +61,10 @@ def is_wait_blocker(blocker: Mapping[str, Any] | None, kind: str, wait_id: str |
     if kind == ACCESS_REQUEST_BLOCKER:
         if wait_id is None:
             return True
-        return wait_id == blocker.get("wait_id") or wait_id in blocker_request_ids(dict(blocker))
+        blocker_wait_id = blocker.get("wait_id")
+        if blocker_wait_id is not None:
+            return bool(wait_id == blocker_wait_id)
+        return wait_id in blocker_request_ids(dict(blocker))
     id_key = _WAIT_ID_KEYS.get(kind)
     if not id_key:
         return False

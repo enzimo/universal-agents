@@ -34,6 +34,7 @@ import asyncio
 import logging
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Sequence
+from weakref import WeakValueDictionary
 
 from strands.hooks import BeforeToolCallEvent, HookRegistry
 
@@ -47,7 +48,11 @@ from custom_agents.execution_lanes import is_parallel_lane
 from custom_agents.message_routing import resolve_requester_routing_key
 from custom_agents.prompt_context_sanitization import render_replied_message_lines
 from custom_agents.sent_files_runtime import keep_sent_files
-from custom_agents.task_human_interaction_blockers import clear_human_interaction_blocker
+from custom_agents.task_human_interaction_blockers import (
+    DURABLE_WAIT_STARTED_EVENT,
+    clear_human_interaction_blocker,
+)
+from custom_agents.timed_waits import TIMED_WAIT_STARTED_EVENT
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -645,11 +650,21 @@ async def handle_task_steering_message(
     )
 
 
+_DURABLE_WAIT_BOUNDARY_EVENTS = frozenset(
+    {
+        DURABLE_WAIT_STARTED_EVENT,
+        TIMED_WAIT_STARTED_EVENT,
+        "tool_setup_run_started",
+        "timed_wait_refused_at_start",
+    }
+)
+
+
 def _saved_proactive_guidance(
     task_info: Any,
     batch_exists: Callable[[str], bool] = lambda _batch_id: False,
 ) -> tuple[dict[str, TaskSteering], set[str]]:
-    """Keep guidance until the turn that read it records a durable decision."""
+    """Keep guidance until the turn that read it records a durable decision or durable wait."""
 
     pending: dict[str, TaskSteering] = {}
     seen: set[str] = set()
@@ -657,7 +672,10 @@ def _saved_proactive_guidance(
     for entry in getattr(getattr(task_info, "task", None), "execution_history", []) or []:
         details = entry.details or {}
         event = details.get("event")
-        if event == "turn_action_batch_prepared" and batch_exists(details.get("batch_id", "")):
+        if (
+            (event == "turn_action_batch_prepared" and batch_exists(details.get("batch_id", "")))
+            or event in _DURABLE_WAIT_BOUNDARY_EVENTS
+        ):
             for key in read_by_turn:
                 pending.pop(key, None)
             read_by_turn.clear()
@@ -673,6 +691,20 @@ def _saved_proactive_guidance(
         elif "steering" in details:
             pending[key] = TaskSteering.model_validate(details["steering"])
     return pending, seen
+
+
+def _guidance_consume_lock(agent: Any, task_id: str) -> asyncio.Lock:
+    """Per-task lock preventing concurrent sibling tool calls from consuming the same guidance twice."""
+
+    locks = getattr(agent, "_proactive_guidance_consume_locks", None)
+    if locks is None:
+        locks = WeakValueDictionary()
+        agent._proactive_guidance_consume_locks = locks
+    lock = locks.get(task_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[task_id] = lock
+    return lock
 
 
 def _pending_guidance_state(manager: Any, task_id: str) -> tuple[dict[str, TaskSteering], frozenset[str]]:
@@ -694,33 +726,39 @@ async def consume_pending_proactive_guidance_message(
 
     if not task_id:
         return ""
-    saved, openable = await agent.task_manager.operations_runtime.run(
-        partial(_pending_guidance_state, agent.task_manager), task_id
-    )
-    if not hasattr(agent, "_consumed_task_steering_ids"):
-        agent._consumed_task_steering_ids = {}
-    consumed = agent._consumed_task_steering_ids.setdefault(task_id, set())
-    guidance_by_key = {
-        item.idempotency_key or item.steering_id: item
-        for item in agent._pending_proactive_task_steering.get(task_id, [])
-    }
-    guidance_by_key.update(saved)
-    guidance_by_key = {key: item for key, item in guidance_by_key.items() if key not in consumed}
-    guidance = list(guidance_by_key.values())
-    if not guidance:
-        return ""
-    text = await _guidance_block(agent, task_id, guidance, openable)
-    consumed.update(guidance_by_key)
-    remaining = [
-        item
-        for item in agent._pending_proactive_task_steering.get(task_id, [])
-        if (item.idempotency_key or item.steering_id) not in guidance_by_key
-    ]
-    if remaining:
-        agent._pending_proactive_task_steering[task_id] = remaining
-    else:
-        agent._pending_proactive_task_steering.pop(task_id, None)
-    return text
+    async with _guidance_consume_lock(agent, task_id):
+        saved, openable = await agent.task_manager.operations_runtime.run(
+            partial(_pending_guidance_state, agent.task_manager), task_id
+        )
+        if not hasattr(agent, "_consumed_task_steering_ids"):
+            agent._consumed_task_steering_ids = {}
+        consumed = agent._consumed_task_steering_ids.setdefault(task_id, set())
+        guidance_by_key = {
+            item.idempotency_key or item.steering_id: item
+            for item in agent._pending_proactive_task_steering.get(task_id, [])
+        }
+        guidance_by_key.update(saved)
+        guidance_by_key = {key: item for key, item in guidance_by_key.items() if key not in consumed}
+        guidance = list(guidance_by_key.values())
+        if not guidance:
+            return ""
+        claimed_keys = set(guidance_by_key)
+        consumed.update(claimed_keys)
+        try:
+            text = await _guidance_block(agent, task_id, guidance, openable)
+        except Exception:
+            consumed.difference_update(claimed_keys)
+            raise
+        remaining = [
+            item
+            for item in agent._pending_proactive_task_steering.get(task_id, [])
+            if (item.idempotency_key or item.steering_id) not in claimed_keys
+        ]
+        if remaining:
+            agent._pending_proactive_task_steering[task_id] = remaining
+        else:
+            agent._pending_proactive_task_steering.pop(task_id, None)
+        return text
 
 
 class RuntimeSteeringPlugin:

@@ -900,3 +900,103 @@ async def test_c24_stage_run_returns_false_when_blocker_write_loses_custody_and_
     start_run_mock.assert_not_awaited()
     assert manager.get_task_info(TASK) is None
     assert get_human_interaction_blocker(manager, TASK) is None
+
+
+@pytest.mark.asyncio
+async def test_f3_early_access_decision_during_in_progress_setup_does_not_open_pages_before_waiting(
+    lead, woken, monkeypatch
+) -> None:
+    """F3: an early AccessRequestResolvedV1 arriving while set_up_tools's pausing turn is still
+    IN_PROGRESS (or before SETUP_RUN_BLOCKER is recorded) settles state only and does NOT open
+    setup pages until WAITING and the blocker commit."""
+
+    from custom_agents.tool_setup_runs import (
+        PENDING,
+        PIECE_ACCESS,
+        WAITING,
+        RunPieceV1,
+        ToolSetupRunV1,
+    )
+    from custom_messages.contracts.credentials_v1 import TOOL_SETUP_SIGN_IN
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+
+    manager = lead.task_manager
+    manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
+    run = ToolSetupRunV1(
+        run_id="run-f3-early",
+        team_id=str(lead.team_id),
+        person_id="user-1",
+        person_roles=("owner",),
+        task_id=TASK,
+        agent_id="agent-lead",
+        agent_type="TeamArchitect",
+        tool_ids=("cli:github",),
+        level="write",
+        pieces=(
+            RunPieceV1(
+                piece_id="access:cli:github",
+                tool_id="cli:github",
+                kind=PIECE_ACCESS,
+                status=WAITING,
+                request_id="req-f3-1",
+            ),
+            RunPieceV1(
+                piece_id="sign_in:cli:github",
+                tool_id="cli:github",
+                kind=TOOL_SETUP_SIGN_IN,
+                status=PENDING,
+                depends_on=("access:cli:github",),
+            ),
+        ),
+    )
+    run_repository(lead).create(run)
+
+    opened_pages: list[str] = []
+
+    async def record_open(agent, cur_run, piece, task_info):
+        opened_pages.append(piece.piece_id)
+        return cur_run.with_piece(piece.model_copy(update={"status": WAITING, "attempt": 1}))
+
+    monkeypatch.setattr(tool_setup_run_runtime, "_open", record_open)
+
+    decided = AccessRequestV1(
+        request_id="req-f3-1",
+        team_id=str(lead.team_id),
+        kind=AccessRequestKind.ACCESS,
+        requester_agent_id="agent-lead",
+        requester_agent_type="TeamArchitect",
+        person_id="user-1",
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{lead.team_id}/TeamArchitect"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+        level=AccessLevel.WRITE,
+        reason="Need GitHub",
+        task_id=TASK,
+        status=AccessRequestStatus.GRANTED,
+        created_at_utc=datetime.now(timezone.utc),
+    )
+    info = manager.get_task_info(TASK)
+
+    # Early decision arrives while task is still IN_PROGRESS and has no SETUP_RUN_BLOCKER yet.
+    handled = await tool_setup_run_runtime.on_access_decided(lead, decided, info.header, info.meta)
+    assert handled is True
+    assert opened_pages == [], "advance() must NOT open setup pages while the pausing turn is IN_PROGRESS"
+    saved = run_repository(lead).get("run-f3-early")
+    assert saved is not None and saved.piece("access:cli:github").status == DONE
+
+    # Once the pausing turn persists SETUP_RUN_BLOCKER and transitions to WAITING, advance opens the page.
+    manager.task_state.human_interaction_blockers[TASK] = {
+        "kind": TOOL_SETUP_RUN_KIND,
+        "run_id": "run-f3-early",
+    }
+    manager.update_main_task_state(TASK, ProgressState.WAITING, _now())
+    await tool_setup_run_runtime.advance(lead, "run-f3-early", info.header, info.meta)
+    assert opened_pages == ["sign_in:cli:github"]

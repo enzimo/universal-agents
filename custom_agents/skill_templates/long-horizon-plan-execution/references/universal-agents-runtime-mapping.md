@@ -52,7 +52,9 @@ page for two or more things (each page shows on its step, and trusted code
 marks the step from the page result), and pauses the task until the pages end
 instead of treating tool approval as a set-up account. An expired page is
 offered again by itself, up to three pages per tool and kind; a closed page or
-a denial ends the setup, and the call returns per tool whether it is ready.
+a denial ends the setup, and the task resumes on a fresh turn with a note
+reporting per tool whether it is ready (or the call returns immediately if
+everything was already ready).
 
 A published access workflow belongs to its source Task and is a view over its
 access requests. Staging its changes or closing the local execution plan does

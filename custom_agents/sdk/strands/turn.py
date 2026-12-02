@@ -246,6 +246,18 @@ def _objective_work_yield_response(
     )
 
 
+def _is_unexpected_strands_interrupt(exc: BaseException | None, model: Any) -> bool:
+    """Whether Strands raised an interrupt or left its internal ``_interrupt_state`` activated."""
+
+    if exc is not None:
+        from strands.interrupt import Interrupt
+
+        if isinstance(getattr(exc, "interrupt", None), Interrupt):
+            return True
+    interrupt_state = getattr(model, "_interrupt_state", None)
+    return bool(getattr(interrupt_state, "activated", False))
+
+
 async def _checkpoint_and_yield_objective_work_session(
     *,
     model: Agent,
@@ -261,6 +273,7 @@ async def _checkpoint_and_yield_objective_work_session(
     tool_stop: ToolStop,
     task_context_prompt: str = "",
     unread_boundary_notes: Sequence[str] = (),
+    replace_corrupted_agent: Optional[Callable[[], None]] = None,
 ) -> Task:
     """Produce a saved, checkpoint-only, or degraded checkpoint and return the yield Task.
 
@@ -327,6 +340,15 @@ async def _checkpoint_and_yield_objective_work_session(
                 callback_handler=checkpoint_callback,
                 logger=logger,
             )
+            if (
+                getattr(checkpoint_result, "stop_reason", None) == "interrupt"
+                or _is_unexpected_strands_interrupt(None, model)
+            ):
+                if replace_corrupted_agent is not None:
+                    replace_corrupted_agent()
+                raise UnexpectedStrandsInterruptError(
+                    f"Unexpected Strands interrupt during checkpoint-only pass on session {session.session_id}."
+                )
             checkpoint_usage, checkpoint_cycles, _ = _objective_work_invocation_usage(
                 checkpoint_result, model=model
             )
@@ -352,6 +374,12 @@ async def _checkpoint_and_yield_objective_work_session(
             )
             model_wrote_checkpoint = checkpoint is not None
         except Exception as exc:
+            if (
+                not isinstance(exc, UnexpectedStrandsInterruptError)
+                and _is_unexpected_strands_interrupt(exc, model)
+                and replace_corrupted_agent is not None
+            ):
+                replace_corrupted_agent()
             logger.warning(
                 "Checkpoint-only Objective invocation failed; using deterministic degraded checkpoint. "
                 "event=objective_work_checkpoint_invocation_failed session_id=%s "
@@ -404,6 +432,7 @@ async def _finalize_objective_work_invocation(
     active_task_id: Optional[str],
     tool_stop: ToolStop,
     durable_wait_requested: bool = False,
+    replace_corrupted_agent: Optional[Callable[[], None]] = None,
 ) -> Optional[Task]:
     """Account one bounded invocation and produce a durable-yield response if needed.
 
@@ -484,6 +513,7 @@ async def _finalize_objective_work_invocation(
         msg_content=msg_content,
         active_task_id=active_task_id,
         tool_stop=tool_stop,
+        replace_corrupted_agent=replace_corrupted_agent,
     )
 
 
@@ -2366,6 +2396,7 @@ class LLMTurnExecutor:
             tool_stop=self._require_tool_stop(turn),
             task_context_prompt=turn.full_prompt,
             unread_boundary_notes=turn.unread_boundary_notes,
+            replace_corrupted_agent=self.effects.replace_corrupted_strands_agent,
         )
 
     async def _run_prepared_turn(self, turn: _TurnState) -> ContentType | DurableWaitPaused:
@@ -2563,6 +2594,29 @@ class LLMTurnExecutor:
             or not session.checkpoint_id
         ):
             return None
+        runtime_resume_directive = await self.tasks.runtime.run(
+            self.tasks.read_runtime_resume_directive, content.task_id
+        )
+        partial_tool_call_limit = await self.tasks.runtime.run(
+            self.tasks.read_partial_tool_call_limit, content.task_id
+        )
+        start_notes = TurnStartNotes.read(
+            content.task_id, runtime_resume_directive, partial_tool_call_limit
+        )
+        unread_notes: list[str] = []
+        if runtime_resume_directive and runtime_resume_directive.strip():
+            unread_notes.append(runtime_resume_directive.strip())
+        queued_guidance = await self.effects.consume_pending_proactive_guidance_message(
+            content.task_id
+        )
+        if queued_guidance and queued_guidance.strip():
+            unread_notes.append(
+                f"{_REQUESTER_GUIDANCE_BOUNDARY_PREFIX} {queued_guidance.strip()}"
+            )
+        if unread_notes:
+            await self.tasks.runtime.run(
+                coordinator.record_in_flight_effects, session, unread_notes
+            )
         decision = await self.tasks.runtime.run(
             self.effects.prepare_objective_work_completion, content, meta, session,
         )
@@ -2570,6 +2624,7 @@ class LLMTurnExecutor:
             decision=decision, incoming_content=content,
             incoming_header=header, incoming_meta=meta,
             structured_output_details=None,
+            start_notes=start_notes,
         )
 
     async def _prepare_turn(self, turn: _TurnState) -> ContentType | None:
@@ -2916,7 +2971,10 @@ class LLMTurnExecutor:
                         callback_handler=turn.callback_handler,
                         logger=self.logger,
                     )
-                    if getattr(turn.result, "stop_reason", None) == "interrupt":
+                    if (
+                        getattr(turn.result, "stop_reason", None) == "interrupt"
+                        or _is_unexpected_strands_interrupt(None, model)
+                    ):
                         # Strands interrupts are unsupported (all waiting
                         # tools use durable waits). Discard the interrupted
                         # Strands agent immediately so no later turn sees a
@@ -2938,6 +2996,12 @@ class LLMTurnExecutor:
                 except Exception as invoke_error:
                     if isinstance(invoke_error, UnexpectedStrandsInterruptError):
                         raise
+                    if _is_unexpected_strands_interrupt(invoke_error, self.model()):
+                        self.effects.replace_corrupted_strands_agent()
+                        raise UnexpectedStrandsInterruptError(
+                            f"Unexpected Strands interrupt raised on task {turn.active_task_id or '-'}; "
+                            "Strands interrupts are no longer supported (use durable waits)."
+                        ) from invoke_error
                     if pending_durable_wait() is not None:
                         # Never call the model again once a tool has already requested a
                         # durable wait: go straight to saving the pause in _complete_turn.
@@ -3393,6 +3457,7 @@ class LLMTurnExecutor:
                 active_task_id=turn.active_task_id,
                 tool_stop=self._require_tool_stop(turn),
                 durable_wait_requested=wait_request is not None,
+                replace_corrupted_agent=self.effects.replace_corrupted_strands_agent,
             )
             if work_yield_response is not None:
                 return work_yield_response
