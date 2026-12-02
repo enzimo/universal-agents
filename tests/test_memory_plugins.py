@@ -246,7 +246,7 @@ def test_fact_summary_per_type_override_validates_ordering_on_merged_settings(tm
     from config_loader import CONFIG_SCHEMA_VERSION, Config, load_config, resolve_agent_type_settings
     from runtime_settings.agents import AgentRuntimeOverrideSettings
 
-    # Partial override setting only max=600 is valid on its own (C08: do not compare against built-in 400).
+    # A per-type override may set only one bound, so ordering is checked against the merged team settings.
     override = AgentRuntimeOverrideSettings(memory={"review": {"fact_summary_max_chars": 600}})
     assert override.memory == {"review": {"fact_summary_max_chars": 600}}
 
@@ -269,16 +269,38 @@ def test_fact_summary_per_type_override_validates_ordering_on_merged_settings(tm
     assert valid_instance.agent.memory["review"]["fact_summary_min_chars"] == 1000
     assert valid_instance.agent_types["TeamLead"].agent.memory["review"]["fact_summary_max_chars"] == 600
 
-    # Merged instance config: team default min=400 + per-type override max=600 fails.
+    # Merged instance config: an invalid per-type override names the offending agent type and base source.
     invalid = GatewayInstanceConfig.create(
         instance_name="alpha",
         instance_root=str(tmp_path / "inst2"),
         team_id="team_a",
         timezone="UTC",
     ).to_yaml_dict()
-    invalid["agent_types"] = {"TeamLead": {"agent": {"memory": {"review": {"fact_summary_max_chars": 600}}}}}
-    with pytest.raises(ValueError, match="must be less than"):
+    invalid["agent_types"] = {
+        "TeamLead": {"agent": {"memory": {"review": {"fact_summary_max_chars": 200}}}},
+        "WebResearchAgent": {"agent": {"memory": {"review": {"fact_summary_max_chars": 600}}}},
+    }
+    with pytest.raises(
+        ValueError,
+        match=r"agent_types\.WebResearchAgent\.agent\.memory\.review\.fact_summary_max_chars \(600\) must be less than fact_summary_min_chars \(400, from agent\.memory\.review\)",
+    ):
         GatewayInstanceConfig.model_validate(invalid)
+
+    # Merged instance config: a per-type min below the team max names the agent type and team source too.
+    invalid_min = GatewayInstanceConfig.create(
+        instance_name="alpha",
+        instance_root=str(tmp_path / "inst3"),
+        team_id="team_a",
+        timezone="UTC",
+    ).to_yaml_dict()
+    invalid_min["agent_types"] = {
+        "WebResearchAgent": {"agent": {"memory": {"review": {"fact_summary_min_chars": 200}}}},
+    }
+    with pytest.raises(
+        ValueError,
+        match=r"fact_summary_max_chars \(240, from agent\.memory\.review\) must be less than agent_types\.WebResearchAgent\.agent\.memory\.review\.fact_summary_min_chars \(200\)",
+    ):
+        GatewayInstanceConfig.model_validate(invalid_min)
 
     # Generic config.yaml loader + resolve_agent_type_settings: valid cross-layer merge succeeds.
     valid_yaml = {
@@ -293,15 +315,22 @@ def test_fact_summary_per_type_override_validates_ordering_on_merged_settings(tm
     assert resolved["memory_config"]["review"]["fact_summary_min_chars"] == 1000
     assert resolved["memory_config"]["review"]["fact_summary_max_chars"] == 600
 
-    # Generic config.yaml loader + resolve_agent_type_settings: invalid cross-layer merge fails fast.
+    # Generic config.yaml loader + resolve_agent_type_settings: invalid per-type override names the offending type.
     invalid_yaml = {
         "schema_version": CONFIG_SCHEMA_VERSION,
         "agent": {"memory": {"review": {"fact_summary_min_chars": 400}}},
-        "agent_types": {"TeamLead": {"agent": {"memory": {"review": {"fact_summary_max_chars": 600}}}}},
+        "agent_types": {
+            "TeamLead": {"agent": {"memory": {"review": {"fact_summary_max_chars": 200}}}},
+            "WebResearchAgent": {"agent": {"memory": {"review": {"fact_summary_max_chars": 600}}}},
+        },
     }
     invalid_path = tmp_path / "invalid_config.yaml"
     invalid_path.write_text(yaml.safe_dump(invalid_yaml, sort_keys=False), encoding="utf-8")
-    with pytest.raises(ValueError, match="must be less than"):
+    expected_msg = (
+        r"agent_types\.WebResearchAgent\.agent\.memory\.review\.fact_summary_max_chars \(600\) "
+        r"must be less than fact_summary_min_chars \(400, from agent\.memory\.review\)"
+    )
+    with pytest.raises(ValueError, match=expected_msg):
         load_config(str(invalid_path), search_default_paths=False)
-    with pytest.raises(ValueError, match="must be less than"):
+    with pytest.raises(ValueError, match=expected_msg):
         resolve_agent_type_settings(Config(invalid_yaml), agent_type="TeamLead")

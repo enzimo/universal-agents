@@ -17,7 +17,7 @@ from runtime_settings.access_workflows import AccessWorkflowSettings
 from runtime_settings.agent_types import AgentTypeRuntimeSettings
 from runtime_settings.agents import TOOL_LIST_FIELDS, AgentRuntimeDefaultsSettings
 from runtime_settings.common import _merge_missing_defaults
-from runtime_settings.memory import validate_merged_memory_config
+from runtime_settings.memory import validate_agent_type_memory_config, validate_merged_memory_config
 from runtime_settings.models import InstanceEmbeddingSettings, InstanceLLMSettings
 from runtime_settings.network import NetworkSettings
 from runtime_settings.transport import TransportSettings
@@ -82,11 +82,7 @@ def validate_memory_configurations(sections: dict[str, Any]) -> None:
             continue
         if not isinstance(raw_override_memory, dict):
             raise ValueError(f"agent_types.{type_name}.agent.memory must be a mapping.")
-        merged = _merge_missing_defaults(
-            copy.deepcopy(raw_override_memory),
-            copy.deepcopy(base_memory),
-        )
-        validate_merged_memory_config(merged)
+        validate_agent_type_memory_config(base_memory, type_name, raw_override_memory)
 
 
 def normalize_runtime_sections(sections: dict[str, Any]) -> dict[str, Any]:

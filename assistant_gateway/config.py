@@ -61,7 +61,7 @@ from runtime_settings.legacy_layout import (
 )
 from runtime_settings.appearance import UISettings
 from runtime_settings.common import _merge_missing_defaults, _normalized_optional_string
-from runtime_settings.memory import validate_merged_memory_config
+from runtime_settings.memory import validate_agent_type_memory_config
 from runtime_settings.execution import ExecutionControlSettings
 from runtime_settings.worker_pools import move_worker_capacity_settings
 from runtime_settings.governance import (
@@ -2179,14 +2179,10 @@ class GatewayInstanceConfig(BaseModel):
             if base_agent is not None
             else copy.deepcopy(AGENT_DEFAULTS.memory.value)
         )
-        for type_settings in value.values():
+        for type_name, type_settings in value.items():
             if type_settings.agent.memory is None:
                 continue
-            merged = _merge_missing_defaults(
-                copy.deepcopy(type_settings.agent.memory),
-                copy.deepcopy(base_memory),
-            )
-            validate_merged_memory_config(merged)
+            validate_agent_type_memory_config(base_memory, type_name, type_settings.agent.memory)
         return value
 
     @property
