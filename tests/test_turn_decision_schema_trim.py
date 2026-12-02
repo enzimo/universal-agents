@@ -46,6 +46,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
+from pydantic import ValidationError
 from strands.models._strict_schema import ensure_strict_json_schema
 from strands.models.anthropic import AnthropicModel
 from strands.models.bedrock import BedrockModel
@@ -76,11 +77,18 @@ from custom_agents.structured_llm_messages import (
     ModelWorkerTurnDecision,
     ScheduleMessageAction,
     StructuredAgentTurnDecision,
+    _HIDDEN_CONTRACT_SCHEMA_FIELDS,
     _strip_schema_titles,
+    _validate_hidden_contract_schema_fields,
 )
 from custom_agents import turn_action_outbox_runtime
+from custom_messages.contracts.credentials_v1 import (
+    SecureCredentialCollectionRequest,
+    SignupAutomationRequest,
+)
+from custom_messages.contracts.routing_v1 import ManagerEscalationContext
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.contracts.task_v1 import Task, TaskQuery
+from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskQuery
 from custom_messages.enums import MessageMetaType
 from scripts.measure_turn_decision_schemas import (
     count_schema_titles,
@@ -1088,7 +1096,12 @@ def _run_golden_case(case: GoldenCase) -> dict[str, Any]:
     parsed = case.model_cls.model_validate(case.payload)
     if isinstance(parsed, FireworksModelAgentTurnDecision):
         canonical = parsed.to_model_agent_turn_decision()
-        assert isinstance(canonical, ModelAgentTurnDecision)
+        expected_canonical_cls = (
+            ModelWorkerTurnDecision
+            if isinstance(parsed, CompatibleWorkerTurnDecision)
+            else ModelAgentTurnDecision
+        )
+        assert type(canonical) is expected_canonical_cls
     runtime_decision = parsed.to_runtime_decision()
     incoming = _make_incoming(case.incoming_kind)
     agent = _RepairCaptureAgent(is_team_lead=case.is_team_lead)
@@ -1235,6 +1248,29 @@ def test_dict_branch_accepts_worker_and_lead_turn_decisions() -> None:
     )
     assert lead_cred is not None
     assert lead_cred.actions[0].secure_credential_collection_request.credential_key == "acme_dict"
+
+    # A model-shaped batch (delegate_task without runtime task_type) falls back to the
+    # role's model decision class: lead accepts credential actions, worker rejects them.
+    mixed_cred_batch = {
+        "selected_message_type": "AgentTurnDecision",
+        "actions": [
+            {
+                "action_type": "delegate_task",
+                "task": {"problem_statement": "Check status."},
+                "target_named_agent_type": "WebResearchAgent",
+            },
+            lead_cred_dict["actions"][0],
+        ],
+    }
+    lead_mixed = turn_action_outbox_runtime._turn_decision_from_structured_output(
+        lead_agent, mixed_cred_batch
+    )
+    assert lead_mixed is not None
+    assert len(lead_mixed.actions) == 2
+    with pytest.raises(ValidationError):
+        turn_action_outbox_runtime._turn_decision_from_structured_output(
+            worker_agent, mixed_cred_batch
+        )
 
 
 def _action_properties_by_type(schema_json: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -1388,12 +1424,40 @@ def test_strip_schema_titles_preserves_property_named_title_and_leaves_runtime_s
         "title": "RootTitle",
         "type": "object",
         "properties": {
-            "title": {"title": "FieldTitle", "type": "string", "description": "Keep field."},
+            "title": {
+                "title": "FieldTitle",
+                "type": "string",
+                "description": "Keep field.",
+                "default": {"title": "default_data_title"},
+                "const": {"title": "const_data_title"},
+                "enum": [{"title": "enum_data_title"}],
+                "examples": [{"title": "example_data_title"}],
+            },
+            "default": {
+                "title": "PropertyNamedDefault",
+                "type": "string",
+            },
             "nested": {
                 "title": "NestedTitle",
                 "type": "object",
                 "properties": {"name": {"title": "Name", "type": "string"}},
+                "patternProperties": {
+                    "title": {"title": "PatternTitle", "type": "string"}
+                },
             },
+        },
+        "discriminator": {
+            "propertyName": "action_type",
+            "mapping": {
+                "title": "#/$defs/title",
+                "noop": "#/$defs/ModelNoOpAction",
+            },
+        },
+        "$defs": {
+            "title": {"title": "DefTitle", "type": "object"},
+        },
+        "definitions": {
+            "title": {"title": "LegacyDefTitle", "type": "object"},
         },
     }
     stripped = _strip_schema_titles(sample)
@@ -1402,10 +1466,122 @@ def test_strip_schema_titles_preserves_property_named_title_and_leaves_runtime_s
     assert stripped["properties"]["title"] == {
         "type": "string",
         "description": "Keep field.",
+        "default": {"title": "default_data_title"},
+        "const": {"title": "const_data_title"},
+        "enum": [{"title": "enum_data_title"}],
+        "examples": [{"title": "example_data_title"}],
     }
+    assert stripped["properties"]["default"] == {"type": "string"}
     assert stripped["properties"]["nested"]["properties"]["name"] == {"type": "string"}
+    assert stripped["properties"]["nested"]["patternProperties"]["title"] == {
+        "type": "string"
+    }
+    assert stripped["discriminator"]["mapping"] == {
+        "title": "#/$defs/title",
+        "noop": "#/$defs/ModelNoOpAction",
+    }
+    assert stripped["$defs"]["title"] == {"type": "object"}
+    assert stripped["definitions"]["title"] == {"type": "object"}
     # Internal runtime decision models must not be modified by model-facing schema trimming.
     assert count_schema_titles(StructuredAgentTurnDecision.model_json_schema()) > 0
+
+
+def test_hidden_fields_absent_from_model_schemas_and_visible_on_internal_contracts() -> None:
+    lead_raw = ModelAgentTurnDecision.model_json_schema()
+    worker_raw = ModelWorkerTurnDecision.model_json_schema()
+    compat_lead_raw = CompatibleModelAgentTurnDecision.model_json_schema()
+    compat_worker_raw = CompatibleWorkerTurnDecision.model_json_schema()
+    fireworks_raw = FireworksModelAgentTurnDecision.model_json_schema()
+
+    lead_defs = lead_raw["$defs"]
+    worker_defs = worker_raw["$defs"]
+
+    # SkipJsonSchema fields on Model* classes: hidden in schema, kept in validation.
+    assert "message_class" not in lead_defs["ModelTaskAnswer"]["properties"]
+    assert "message_class" not in worker_defs["ModelTaskAnswer"]["properties"]
+    assert "created_at" not in lead_defs["ModelScheduledMessagePayload"]["properties"]
+    assert "created_at" not in worker_defs["ModelScheduledMessagePayload"]["properties"]
+    assert "next_fire_at" in lead_defs["ModelScheduledMessagePayload"]["properties"]
+    assert "enabled" in lead_defs["ModelScheduledMessagePayload"]["properties"]
+    assert (
+        "one-time"
+        in lead_defs["ModelScheduledMessagePayload"]["properties"]["next_fire_at"][
+            "description"
+        ]
+    )
+
+    # Role-scoped delegate_task.manager_escalation: hidden on TeamLead, visible on Workers.
+    assert "manager_escalation" not in lead_defs["ModelDelegateTaskAction"]["properties"]
+    assert "manager_escalation" in worker_defs["ModelWorkerDelegateTaskAction"]["properties"]
+    assert (
+        "manager_escalation"
+        not in compat_lead_raw["$defs"]["CompatibleModelTurnAction"]["properties"]
+    )
+    assert (
+        "manager_escalation"
+        not in fireworks_raw["$defs"]["FireworksModelTurnAction"]["properties"]
+    )
+    assert (
+        "manager_escalation"
+        in compat_worker_raw["$defs"]["CompatibleWorkerTurnAction"]["properties"]
+    )
+
+    # after_action_report stays on both roles (TeamLead answers worker escalations).
+    assert "after_action_report" in lead_defs["ModelTaskResponseAction"]["properties"]
+    assert "after_action_report" in worker_defs["ModelTaskResponseAction"]["properties"]
+
+    # Embedded contract models: hidden fields omitted from model-facing schemas,
+    # kept on the contract classes' own schemas, and reader-used fields stay visible.
+    assert set(_HIDDEN_CONTRACT_SCHEMA_FIELDS.keys()) == {
+        AfterActionReport,
+        ManagerEscalationContext,
+        SecureCredentialCollectionRequest,
+        SignupAutomationRequest,
+    }
+    for contract_cls, hidden_fields in _HIDDEN_CONTRACT_SCHEMA_FIELDS.items():
+        contract_schema_props = contract_cls.model_json_schema()["properties"]
+        assert hidden_fields <= set(contract_schema_props.keys())
+        lead_def_props = lead_defs[contract_cls.__name__]["properties"]
+        assert hidden_fields.isdisjoint(lead_def_props.keys())
+
+    # ManagerEscalationContext keeps all 6 reader-used origin/source fields visible (C01).
+    escalation_props = worker_defs["ManagerEscalationContext"]["properties"]
+    for kept in (
+        "escalation_type",
+        "original_requester",
+        "source_schedule_id",
+        "source_task_id",
+        "source_agent_id",
+        "source_agent_name",
+        "source_named_agent_type",
+        "target_specialist_type",
+        "choice_mode",
+        "choices",
+        "proposed_config_changes",
+    ):
+        assert kept in escalation_props
+    assert "escalation_id" not in escalation_props
+
+    # Hiding request_type on SecureCredentialCollectionRequest prunes orphaned MessageMetaType
+    # from Compatible/Fireworks $defs.
+    assert "MessageMetaType" not in compat_lead_raw.get("$defs", {})
+    assert "MessageMetaType" not in fireworks_raw.get("$defs", {})
+    # Runtime contract schema keeps every field untouched.
+    runtime_defs = StructuredAgentTurnDecision.model_json_schema()["$defs"]
+    assert "created_at" in runtime_defs["StructuredScheduledMessagePayload"]["properties"]
+    assert "report_id" in runtime_defs["AfterActionReport"]["properties"]
+    assert "parent_task_id" in runtime_defs["SecureCredentialCollectionRequest"]["properties"]
+
+
+def test_hidden_contract_field_validation_rejects_stale_or_required_names() -> None:
+    with pytest.raises(ValueError, match="does not exist"):
+        _validate_hidden_contract_schema_fields(
+            {AfterActionReport: frozenset({"nonexistent_field"})}
+        )
+    with pytest.raises(ValueError, match="required and cannot be hidden"):
+        _validate_hidden_contract_schema_fields(
+            {AfterActionReport: frozenset({"summary"})}
+        )
 
 
 def test_discriminated_union_and_compatible_action_types_intact() -> None:

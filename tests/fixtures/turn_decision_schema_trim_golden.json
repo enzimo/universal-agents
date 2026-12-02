@@ -41,6 +41,7 @@
           "fields": [],
           "flow": "credential_collection",
           "message_class": "SecureCredentialCollectionRequest",
+          "parent_task_id": "task_in_top",
           "purpose": "Read Acme data.",
           "request_type": "request",
           "save_template_variant_on_approval": false,
@@ -50,9 +51,7 @@
         }
       }
     ],
-    "repairs": [
-      "secure_credential_request_parent_task_id_filled"
-    ],
+    "repairs": [],
     "runtime_decision": {
       "actions": [
         {
@@ -609,6 +608,7 @@
           "automation_steps": [],
           "credential_key": "acme_signup",
           "message_class": "SignupAutomationRequest",
+          "parent_task_id": "task_in_top",
           "password_field_name": "password",
           "request_type": "request",
           "service_name": "Acme",
@@ -619,9 +619,7 @@
         }
       }
     ],
-    "repairs": [
-      "signup_automation_request_parent_task_id_filled"
-    ],
+    "repairs": [],
     "runtime_decision": {
       "actions": [
         {
@@ -2383,6 +2381,7 @@
           ],
           "flow": "credential_collection",
           "message_class": "SecureCredentialCollectionRequest",
+          "parent_task_id": "task_in_top",
           "purpose": "Query Acme Cloud status.",
           "request_type": "request",
           "save_template_variant_on_approval": false,
@@ -2393,9 +2392,7 @@
         }
       }
     ],
-    "repairs": [
-      "secure_credential_request_parent_task_id_filled"
-    ],
+    "repairs": [],
     "runtime_decision": {
       "actions": [
         {
@@ -2479,6 +2476,7 @@
           "credential_key": "acme_account",
           "desired_username": "acme-bot",
           "message_class": "SignupAutomationRequest",
+          "parent_task_id": "task_in_top",
           "password_field_name": "password",
           "request_type": "request",
           "service_name": "Acme Cloud",
@@ -2489,9 +2487,7 @@
         }
       }
     ],
-    "repairs": [
-      "signup_automation_request_parent_task_id_filled"
-    ],
+    "repairs": [],
     "runtime_decision": {
       "actions": [
         {

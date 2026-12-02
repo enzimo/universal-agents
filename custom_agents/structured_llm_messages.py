@@ -4,7 +4,8 @@ Structured payload contracts used for Strands structured output.
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Dict, List, Literal, Optional, Union
+from collections.abc import Mapping
+from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 from pydantic.json_schema import (
@@ -14,7 +15,7 @@ from pydantic.json_schema import (
     JsonSchemaValue,
     SkipJsonSchema,
 )
-from pydantic_core import CoreSchema
+from pydantic_core import CoreSchema, core_schema
 
 from custom_messages.enums import (
     RecoverablePauseTrigger,
@@ -240,19 +241,77 @@ COMPATIBLE_WORKER_TURN_DECISION_FORCE_PROMPT = _turn_decision_force_prompt(
 
 
 _SCHEMA_IDENTIFIER_MAP_KEYS = frozenset(
-    {"properties", "$defs", "definitions", "patternProperties"}
+    {"properties", "$defs", "definitions", "patternProperties", "mapping"}
 )
+_SCHEMA_LITERAL_DATA_KEYS = frozenset({"default", "const", "enum", "examples"})
+
+# Contract fields hidden from model-facing JSON Schemas only (Pydantic validation,
+# defaults, and internal contracts stay unchanged). Each entry must name an optional
+# or defaulted field on the contract class; _validate_hidden_contract_schema_fields
+# fails fast if a contract field is renamed, removed, or becomes required.
+_HIDDEN_CONTRACT_SCHEMA_FIELDS: Mapping[type[BaseModel], frozenset[str]] = {
+    AfterActionReport: frozenset(
+        {
+            "report_id",
+            "message_class",
+            "source_task_id",
+            "parent_task_id",
+            "source_agent_id",
+            "source_agent_name",
+            "source_named_agent_type",
+        }
+    ),
+    ManagerEscalationContext: frozenset({"escalation_id"}),
+    SecureCredentialCollectionRequest: frozenset(
+        {
+            "message_class",
+            "credential_request_id",
+            "request_type",
+            "parent_task_id",
+        }
+    ),
+    SignupAutomationRequest: frozenset(
+        {
+            "message_class",
+            "signup_request_id",
+            "request_type",
+            "parent_task_id",
+        }
+    ),
+}
 
 
-def _strip_schema_titles(node: Any, *, in_identifier_map: bool = False) -> Any:
-    """Remove JSON Schema ``title`` annotations without touching identifier map keys."""
+def _validate_hidden_contract_schema_fields(
+    hidden_fields_by_model: Mapping[type[BaseModel], frozenset[str]],
+) -> None:
+    """Fail fast if a presentation-only hide entry names a missing or required field."""
 
+    for model_cls, field_names in hidden_fields_by_model.items():
+        for field_name in sorted(field_names):
+            field_info = model_cls.model_fields.get(field_name)
+            if field_info is None:
+                raise ValueError(
+                    f"Hidden schema field {model_cls.__name__}.{field_name} does not exist."
+                )
+            if field_info.is_required():
+                raise ValueError(
+                    f"Hidden schema field {model_cls.__name__}.{field_name} is required and cannot be hidden."
+                )
+
+
+_validate_hidden_contract_schema_fields(_HIDDEN_CONTRACT_SCHEMA_FIELDS)
+
+
+def _strip_schema_titles_value(node: Any, *, in_identifier_map: bool = False) -> Any:
     if isinstance(node, dict):
         out: dict[str, Any] = {}
         for key, value in node.items():
             if not in_identifier_map and key == "title":
                 continue
-            out[key] = _strip_schema_titles(
+            if not in_identifier_map and key in _SCHEMA_LITERAL_DATA_KEYS:
+                out[key] = value
+                continue
+            out[key] = _strip_schema_titles_value(
                 value,
                 in_identifier_map=(
                     not in_identifier_map and key in _SCHEMA_IDENTIFIER_MAP_KEYS
@@ -260,16 +319,107 @@ def _strip_schema_titles(node: Any, *, in_identifier_map: bool = False) -> Any:
             )
         return out
     if isinstance(node, list):
-        return [_strip_schema_titles(item, in_identifier_map=False) for item in node]
+        return [_strip_schema_titles_value(item, in_identifier_map=False) for item in node]
     return node
+
+
+def _strip_schema_titles(schema: JsonSchemaValue) -> JsonSchemaValue:
+    """Remove JSON Schema ``title`` annotations without touching names or literal data."""
+
+    out: JsonSchemaValue = {}
+    for key, value in schema.items():
+        if key == "title":
+            continue
+        if key in _SCHEMA_LITERAL_DATA_KEYS:
+            out[key] = value
+            continue
+        out[key] = _strip_schema_titles_value(
+            value,
+            in_identifier_map=(key in _SCHEMA_IDENTIFIER_MAP_KEYS),
+        )
+    return out
+
+
+def _collect_def_refs(node: Any, seen: set[str], *, ref_prefix: str) -> None:
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith(ref_prefix):
+            seen.add(ref[len(ref_prefix) :])
+        for key, value in node.items():
+            if key in _SCHEMA_LITERAL_DATA_KEYS:
+                continue
+            _collect_def_refs(value, seen, ref_prefix=ref_prefix)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_def_refs(item, seen, ref_prefix=ref_prefix)
+
+
+def _prune_unreferenced_defs(
+    schema: JsonSchemaValue, *, ref_prefix: str
+) -> JsonSchemaValue:
+    """Drop ``$defs`` entries no longer reachable after presentation-only field hiding."""
+
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict) or not defs:
+        return schema
+
+    root_without_defs = {key: value for key, value in schema.items() if key != "$defs"}
+    reachable: set[str] = set()
+    pending: set[str] = set()
+    _collect_def_refs(root_without_defs, pending, ref_prefix=ref_prefix)
+    while pending:
+        name = pending.pop()
+        if name in reachable or name not in defs:
+            continue
+        reachable.add(name)
+        _collect_def_refs(defs[name], pending, ref_prefix=ref_prefix)
+
+    if len(reachable) == len(defs):
+        return schema
+
+    out: JsonSchemaValue = dict(schema)
+    kept_defs = {name: value for name, value in defs.items() if name in reachable}
+    if kept_defs:
+        out["$defs"] = kept_defs
+    else:
+        out.pop("$defs", None)
+    return out
 
 
 class _TurnDecisionJsonSchema(GenerateJsonSchema):
     """Presentation-only JSON Schema generator for model-facing turn decisions.
 
-    Strips Pydantic's automatic ``title`` annotations from the generated schema
+    Strips Pydantic's automatic ``title`` annotations and hides runtime-owned
+    fields on embedded contract models (``_HIDDEN_CONTRACT_SCHEMA_FIELDS``)
     while leaving internal message contracts and Pydantic validation unchanged.
     """
+
+    hidden_contract_fields: Mapping[type[BaseModel], frozenset[str]] = (
+        _HIDDEN_CONTRACT_SCHEMA_FIELDS
+    )
+
+    def model_schema(self, schema: core_schema.ModelSchema) -> JsonSchemaValue:
+        json_schema = super().model_schema(schema)
+        model_cls = schema["cls"]
+        if not (isinstance(model_cls, type) and issubclass(model_cls, BaseModel)):
+            return json_schema
+        hidden = self.hidden_contract_fields.get(model_cls)
+        if not hidden:
+            return json_schema
+        _validate_hidden_contract_schema_fields({model_cls: hidden})
+        target = self.resolve_ref_schema(json_schema)
+        properties = target.get("properties")
+        if isinstance(properties, dict):
+            for field_name in hidden:
+                properties.pop(field_name, None)
+        required = target.get("required")
+        if isinstance(required, list):
+            kept_required = [name for name in required if name not in hidden]
+            if kept_required:
+                target["required"] = kept_required
+            else:
+                target.pop("required", None)
+        return json_schema
 
     def generate(
         self,
@@ -277,11 +427,22 @@ class _TurnDecisionJsonSchema(GenerateJsonSchema):
         mode: JsonSchemaMode = "validation",
     ) -> JsonSchemaValue:
         json_schema = super().generate(schema, mode=mode)
+        if "{model}" in self.ref_template:
+            ref_prefix = self.ref_template.split("{model}", 1)[0]
+            json_schema = _prune_unreferenced_defs(json_schema, ref_prefix=ref_prefix)
         return _strip_schema_titles(json_schema)
 
 
 class _ModelTurnSchemaBase(BaseModel):
-    """Base class for model-facing turn-decision models using ``_TurnDecisionJsonSchema``."""
+    """Base class for model-facing turn-decision models using ``_TurnDecisionJsonSchema``.
+
+    Strands (``convert_pydantic_to_tool_spec``) and the provider libraries
+    (Anthropic, Bedrock, Gemini) call ``cls.model_json_schema()`` with no
+    arguments, so swapping the default generator on the class is the only way
+    the trimmed schema reaches every provider path. Every model-facing
+    turn-decision and payload class must inherit from this base so it receives
+    the presentation-only generator.
+    """
 
     @classmethod
     def model_json_schema(
@@ -345,7 +506,7 @@ class ModelTaskAnswer(_ModelTurnSchemaBase):
 
     model_config = ConfigDict(extra="forbid")
 
-    message_class: Literal["TaskAnswer"] = Field(
+    message_class: SkipJsonSchema[Literal["TaskAnswer"]] = Field(
         default="TaskAnswer", description="Task Answer"
     )
     answer: str = Field(description="The final answer string.")
@@ -456,8 +617,13 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
         description="Optional cron expression.",
     )
     repeat_count: Optional[int] = Field(default=1, description="Optional repeat count. `null` means infinite.")
-    next_fire_at: Optional[str] = Field(default=None, description="Optional next-fire timestamp.")
-    created_at: Optional[str] = Field(default=None, description="Optional created-at timestamp.")
+    next_fire_at: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-8601 UTC timestamp for the next (or one-time) fire time.",
+    )
+    created_at: SkipJsonSchema[Optional[str]] = Field(
+        default=None, description="Optional created-at timestamp."
+    )
     enabled: Optional[bool] = Field(default=True, description="Optional enabled flag.")
 
     def to_structured_scheduled_message_payload(self) -> StructuredScheduledMessagePayload:
@@ -780,7 +946,7 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
         le=10080,
         description="Optional. Minutes after which you want to look at this request's delegated tasks again even if not all are done (for example to answer with partial results or stop slow ones). Without it you are woken when every delegated task has ended, or earlier if one fails after automatic retries.",
     )
-    manager_escalation: Optional[ManagerEscalationContext] = Field(
+    manager_escalation: SkipJsonSchema[Optional[ManagerEscalationContext]] = Field(
         default=None,
         description="Optional worker-origin metadata when delegating to TeamArchitect.",
     )
@@ -802,6 +968,20 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
             manager_escalation=self.manager_escalation,
             attachment_ids=self.attachment_ids,
         )
+
+
+# TeamLead never escalates to itself, so ModelDelegateTaskAction hides
+# manager_escalation from TeamLead's JSON Schema (while still accepting it if
+# supplied). Specialists use delegate_task with manager_escalation when they
+# must pass explicit attachment_ids to TeamArchitect, so the worker subclass
+# keeps the field visible in the schema.
+class ModelWorkerDelegateTaskAction(ModelDelegateTaskAction):
+    """Slim model-facing runtime action for delegated Task requests."""
+
+    manager_escalation: Optional[ManagerEscalationContext] = Field(
+        default=None,
+        description="Optional worker-origin metadata when delegating to TeamArchitect.",
+    )
 
 
 class ModelManagerEscalationAction(_ModelTurnSchemaBase):
@@ -1014,7 +1194,7 @@ WORKER_EXCLUDED_ACTION_TYPES = frozenset(
 
 ModelWorkerTurnAction = Annotated[
     Union[
-        ModelDelegateTaskAction,
+        ModelWorkerDelegateTaskAction,
         ModelManagerEscalationAction,
         ModelTaskResponseAction,
         ModelTaskQueryAction,
@@ -1131,7 +1311,9 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
         default=None,
         description="Optional minutes after which to look at delegated work again before all of it ends.",
     )
-    manager_escalation: Optional[Dict[str, Any]] = Field(default=None, description="Optional manager escalation metadata.")
+    manager_escalation: SkipJsonSchema[Optional[Dict[str, Any]]] = Field(
+        default=None, description="Optional manager escalation metadata."
+    )
     escalation: Optional[Dict[str, Any]] = Field(default=None, description="Manager escalation payload.")
     suppress_outbound_dispatch: Optional[bool] = Field(default=None, description="Suppress eligible timer reply delivery.")
     after_action_report: Optional[Dict[str, Any]] = Field(default=None, description="Optional follow-up report payload.")
@@ -1213,6 +1395,10 @@ class FireworksModelAgentTurnDecision(_ModelTurnSchemaBase):
     the canonical model-facing turn decision.
     """
 
+    _canonical_decision_model: ClassVar[type[ModelAgentTurnDecision]] = (
+        ModelAgentTurnDecision
+    )
+
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra=_require_agent_turn_decision_selector,
@@ -1237,16 +1423,20 @@ class FireworksModelAgentTurnDecision(_ModelTurnSchemaBase):
         if not self.actions:
             raise ValueError("actions must contain at least one action.")
         try:
-            ModelAgentTurnDecision.model_validate(self.model_dump(exclude_none=True))
+            self._canonical_decision_model.model_validate(
+                self.model_dump(exclude_none=True)
+            )
         except ValidationError as exc:
             raise ValueError(
-                "Action batch does not satisfy the canonical ModelAgentTurnDecision contract: "
+                f"Action batch does not satisfy the canonical {self._canonical_decision_model.__name__} contract: "
                 f"{exc}"
             ) from exc
         return self
 
     def to_model_agent_turn_decision(self) -> ModelAgentTurnDecision:
-        return ModelAgentTurnDecision.model_validate(self.model_dump(exclude_none=True))
+        return self._canonical_decision_model.model_validate(
+            self.model_dump(exclude_none=True)
+        )
 
     def to_runtime_decision(self) -> "StructuredAgentTurnDecision":
         return self.to_model_agent_turn_decision().to_runtime_decision()
@@ -1277,6 +1467,10 @@ CompatibleWorkerTurnActionType = Literal[
 ]
 
 
+# Keeps manager_escalation visible for specialists that attach explicit
+# attachment_ids when escalating via delegate_task, while hiding the two
+# TeamLead-only credential/signup fields (kept as SkipJsonSchema[None] because
+# the parent's validator reads them).
 class CompatibleWorkerTurnAction(CompatibleModelTurnAction):
     """``CompatibleModelTurnAction`` for specialists (see ``ModelWorkerTurnDecision``).
 
@@ -1290,12 +1484,19 @@ class CompatibleWorkerTurnAction(CompatibleModelTurnAction):
             "task_query, schedule_message, or noop."
         )
     )
+    manager_escalation: Optional[Dict[str, Any]] = Field(
+        default=None, description="Optional manager escalation metadata."
+    )
     secure_credential_collection_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
     signup_automation_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
 
 
 class CompatibleWorkerTurnDecision(CompatibleModelAgentTurnDecision):
     """``CompatibleModelAgentTurnDecision`` for specialists."""
+
+    _canonical_decision_model: ClassVar[type[ModelAgentTurnDecision]] = (
+        ModelWorkerTurnDecision
+    )
 
     actions: List[CompatibleWorkerTurnAction] = Field(  # type: ignore[assignment]
         description="Ordered runtime actions. Each action completes before the next action begins.",

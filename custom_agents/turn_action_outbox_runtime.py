@@ -40,6 +40,7 @@ from custom_agents.structured_llm_messages import (
     DelegateTaskAction,
     FireworksModelAgentTurnDecision,
     ModelAgentTurnDecision,
+    ModelWorkerTurnDecision,
     NoOpAction,
     ScheduleMessageAction,
     SecureCredentialCollectionAction,
@@ -218,6 +219,21 @@ def _comms_message_from_turn_action(self, action: TurnAction) -> Optional[CommsM
     return None
 
 
+def _supply_task_query_reply_linkage(query: TaskQuery, incoming: ContentType) -> None:
+    if isinstance(incoming, Task) and query.parent_task_id is None:
+        query.parent_task_id = incoming.task_id
+        return
+    if not isinstance(incoming, TaskQuery):
+        return
+    if query.parent_task_id is None:
+        query.parent_task_id = incoming.parent_task_id
+    if (
+        query.query_type == MessageMetaType.RESPONSE
+        and "task_query_id" not in query.model_fields_set
+    ):
+        query.task_query_id = incoming.task_query_id
+
+
 def _supply_reply_linkage(action: TurnAction, incoming: ContentType) -> None:
     """Set omitted runtime ids before durable serialization and before dispatch.
 
@@ -225,25 +241,22 @@ def _supply_reply_linkage(action: TurnAction, incoming: ContentType) -> None:
     mismatches stay visible to the later correction and anomaly recorder.
     """
 
-    if isinstance(action, TaskResponseAction) and isinstance(incoming, Task):
+    if isinstance(action, TaskQueryAction):
+        _supply_task_query_reply_linkage(action.task_query, incoming)
+        return
+    if not isinstance(incoming, Task):
+        return
+    if isinstance(action, TaskResponseAction):
         if action.task.task_id is None:
             action.task.task_id = incoming.task_id
         if incoming.parent_task_id and action.task.parent_task_id is None:
             action.task.parent_task_id = incoming.parent_task_id
-        return
-    if not isinstance(action, TaskQueryAction):
-        return
-    query = action.task_query
-    if isinstance(incoming, Task) and query.parent_task_id is None:
-        query.parent_task_id = incoming.task_id
-    elif isinstance(incoming, TaskQuery):
-        if query.parent_task_id is None:
-            query.parent_task_id = incoming.parent_task_id
-        if (
-            query.query_type == MessageMetaType.RESPONSE
-            and "task_query_id" not in query.model_fields_set
-        ):
-            query.task_query_id = incoming.task_query_id
+    elif isinstance(action, SecureCredentialCollectionAction):
+        if action.secure_credential_collection_request.parent_task_id is None:
+            action.secure_credential_collection_request.parent_task_id = incoming.task_id
+    elif isinstance(action, SignupAutomationAction):
+        if action.signup_automation_request.parent_task_id is None:
+            action.signup_automation_request.parent_task_id = incoming.task_id
 
 
 def _enum_value(value: Any) -> Any:
@@ -667,6 +680,28 @@ def _should_suppress_unrequested_agent_response(
     )
 
 
+def _validate_turn_decision_dict(
+    structured_output: Dict[str, Any], *, is_team_lead: Optional[bool]
+) -> Optional[StructuredAgentTurnDecision]:
+    if (
+        structured_output.get("selected_message_type") != "AgentTurnDecision"
+        and "actions" not in structured_output
+    ):
+        return None
+    model_decision_cls = (
+        ModelWorkerTurnDecision if is_team_lead is False else ModelAgentTurnDecision
+    )
+    try:
+        return StructuredAgentTurnDecision.model_validate(structured_output)
+    except ValidationError as runtime_error:
+        try:
+            return model_decision_cls.model_validate(
+                structured_output
+            ).to_runtime_decision()
+        except ValidationError:
+            raise runtime_error
+
+
 def _turn_decision_from_structured_output(
     self, structured_output: Any
 ) -> Optional[StructuredAgentTurnDecision]:
@@ -677,19 +712,11 @@ def _turn_decision_from_structured_output(
     if isinstance(structured_output, ModelAgentTurnDecision):
         return structured_output.to_runtime_decision()
     if isinstance(structured_output, dict):
-        if (
-            structured_output.get("selected_message_type") == "AgentTurnDecision"
-            or "actions" in structured_output
-        ):
-            try:
-                return StructuredAgentTurnDecision.model_validate(structured_output)
-            except ValidationError as runtime_error:
-                try:
-                    return ModelAgentTurnDecision.model_validate(
-                        structured_output
-                    ).to_runtime_decision()
-                except ValidationError:
-                    raise runtime_error
+        is_team_lead = getattr(self, "is_team_lead", None)
+        return _validate_turn_decision_dict(
+            structured_output,
+            is_team_lead=is_team_lead if isinstance(is_team_lead, bool) else None,
+        )
     return None
 
 

@@ -1442,6 +1442,115 @@ def test_model_facing_query_response_defaults_are_not_repairs_after_outbox_stora
     )
 
 
+@pytest.mark.parametrize(
+    ("action_payload", "payload_key", "repair_code"),
+    [
+        (
+            {
+                "action_type": "secure_credential_collection_request",
+                "secure_credential_collection_request": {
+                    "service_name": "Acme Cloud",
+                    "credential_key": "acme_api_token",
+                    "purpose": "Query Acme Cloud.",
+                },
+            },
+            "secure_credential_collection_request",
+            "secure_credential_request_parent_task_id_filled",
+        ),
+        (
+            {
+                "action_type": "signup_automation_request",
+                "signup_automation_request": {
+                    "service_name": "Acme Cloud",
+                    "signup_url": "https://acme.example.com/signup",
+                    "credential_key": "acme_signup",
+                },
+            },
+            "signup_automation_request",
+            "signup_automation_request_parent_task_id_filled",
+        ),
+    ],
+    ids=["secure_credential_collection", "signup_automation"],
+)
+def test_credential_and_signup_actions_persist_parent_task_id_across_restart_without_repair(
+    tmp_path,
+    action_payload,
+    payload_key,
+    repair_code,
+) -> None:
+    """_supply_reply_linkage persists parent_task_id in the outbox and avoids repair anomalies."""
+    from custom_agents.strands_agent import TurnActionRecoveryScheduled
+
+    manager = _make_task_manager(tmp_path)
+    parent = _add_active_parent_task(manager)
+    info = manager.get_task_info(parent.task_id)
+    assert info is not None
+    agent = _make_agent(
+        tmp_path,
+        task_manager=manager,
+        turn_action_outbox={
+            "max_auto_attempts": 3,
+            "initial_retry_delay_seconds": 0.0,
+            "max_retry_delay_seconds": 0.0,
+            "retry_jitter_ratio": 0.0,
+        },
+    )
+    agent.team_comms.send_message = AsyncMock(
+        side_effect=TimeoutError("broker publish timed out before restart")
+    )
+
+    model_decision = ModelAgentTurnDecision.model_validate({"actions": [action_payload]})
+    decision = agent._turn_decision_from_structured_output(model_decision)
+    assert decision is not None
+
+    with pytest.raises(TurnActionRecoveryScheduled):
+        asyncio.run(
+            agent._execute_turn_decision_outbox(
+                decision=decision,
+                incoming_content=parent,
+                incoming_header=info.header,
+                incoming_meta=info.meta,
+            )
+        )
+
+    batch = next(iter(manager.execution_state.turn_action_batches.values()))
+    (stored,) = manager.list_turn_action_records(batch.batch_id)
+    assert stored.payload_json["action"][payload_key]["parent_task_id"] == parent.task_id
+    assert repair_code not in agent._runtime_repair_anomaly_counts
+
+    # Simulate a process restart: reload the same SQLite outbox DB on a fresh TaskManager/agent.
+    restarted_manager = _make_task_manager(tmp_path)
+    restarted_manager.restore_runtime_state()
+    restarted_record = restarted_manager.get_turn_action_record(stored.action_id)
+    assert restarted_record is not None
+    assert (
+        restarted_record.payload_json["action"][payload_key]["parent_task_id"]
+        == parent.task_id
+    )
+    restarted_manager.mark_turn_action_record(
+        restarted_record.action_id,
+        next_retry_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+    )
+    restarted_agent = _make_agent(tmp_path, task_manager=restarted_manager)
+    published_messages = []
+
+    async def record_send_message(*, message, routing_key):
+        published_messages.append((message, routing_key))
+
+    restarted_agent.team_comms.send_message = AsyncMock(side_effect=record_send_message)
+
+    retried = asyncio.run(restarted_agent._drain_due_turn_action_outbox())
+
+    assert retried is True
+    assert len(published_messages) == 1
+    dispatched_envelope, _ = published_messages[0]
+    assert dispatched_envelope.msg_content.parent_task_id == parent.task_id
+    assert repair_code not in restarted_agent._runtime_repair_anomaly_counts
+    completed_record = restarted_manager.get_turn_action_record(stored.action_id)
+    assert completed_record is not None
+    assert completed_record.status == "completed"
+
+
 def test_model_facing_task_response_preserves_gateway_metadata_and_route(
     tmp_path,
 ) -> None:
