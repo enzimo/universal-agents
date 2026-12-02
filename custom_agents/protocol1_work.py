@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Coroutine, Mapping, Optional, Sequence, TypeVar, get_args
 
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.credentials_v1 import (
     CREDENTIAL_DELETION_FLOWS,
     SecureCredentialCollectionRequest,
@@ -52,6 +53,7 @@ from custom_messages.contracts.credentials_v1 import (
 )
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.redispatch_v1 import TaskRedispatchNoticeV1
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import (
     DELIVERY_MODE_INTERACTIVE,
@@ -59,7 +61,7 @@ from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
 )
-from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
+from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskAnswer, TaskQuery
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
@@ -78,8 +80,40 @@ from custom_messages.wire.models import (
     CredentialVisibleKind,
     PersonNotifyBodyReasonCode,
 )
-from custom_messages.wire.queues import QueueConsumer, agent_consumers
+from custom_messages.wire.queues import QueueConsumer, agent_consumers, pool_consumer
 from custom_messages.wire.values import parse_timestamp
+from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
+from custom_agents.protocol1_delegation import (
+    DecodedAgentTaskQuestion,
+    DecodedCustodyConfirmed,
+    DecodedCustodyMoved,
+    DecodedDelegatedTaskResult,
+    DecodedTaskAccount,
+    DecodedTaskClaimed,
+    DecodedTaskHandback,
+    DecodedTaskProgress,
+    DecodedTaskReport,
+    build_delegated_task_request_body,
+    build_escalation_task_question_body,
+    build_lessons_report_body,
+    build_setup_task_question_body,
+    build_task_answer_body,
+    build_task_claimed_body,
+    build_task_handback_body,
+    build_task_progress_body,
+    build_worker_result_report_body,
+    decode_agent_task_question,
+    decode_custody_confirmed,
+    decode_custody_moved,
+    decode_delegated_task_result,
+    decode_reassignment_notice,
+    decode_task_account,
+    decode_task_claimed,
+    decode_task_handback,
+    decode_task_progress,
+    decode_task_report,
+    verify_task_request_target,
+)
 from custom_transport.base import FetchPolicy
 from custom_transport.protocol1.blobs import (
     BlobCorrupted,
@@ -112,11 +146,14 @@ from custom_transport.protocol1.work_blobs import (
     decode_protocol1_attachments,
     decode_root_request_blob,
     encode_long_text_blob,
+    encode_protocol1_attachment,
     encode_protocol1_notify_attachment,
+    encode_root_request_text,
     encode_template_variant_blob,
     normalize_blob_name,
     validate_protocol1_media_type,
 )
+from id_generation import new_id
 from storage.protocol1_durable_repository import DurableOutboxEntry, Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import (
     Protocol1ReplayLedger,
@@ -195,6 +232,10 @@ class DecodedProtocol1TaskRequest:
     canonical_user_id: Optional[str]
     taken_over_from_agent_id: Optional[str] = None
     stored_at: Optional[datetime] = None
+    parent_task_id: Optional[str] = None
+    objective_id: Optional[str] = None
+    from_pool: bool = False
+    reassignment_notice: Optional[TaskRedispatchNoticeV1] = None
 
     @property
     def reply_edge(self) -> Optional[str]:
@@ -331,6 +372,7 @@ def decode_task_request_envelope(
     instructions_override: Optional[str] = None,
     replied_message_override: Optional[Mapping[str, Any]] = None,
     stored_at: Optional[datetime] = None,
+    from_pool: bool = False,
 ) -> DecodedProtocol1TaskRequest:
     """Translate a verified protocol 1 ``task.request`` into an agent-internal ``MessageEnvelope``.
 
@@ -351,6 +393,8 @@ def decode_task_request_envelope(
     instructions = instructions_override if instructions_override is not None else str(body["instructions"])
     origin = str(work.get("origin") or "person_request")
     root_task_id = str(work.get("root_task_id") or task_id)
+    parent_task_id = _optional_str(work, "parent_task_id")
+    objective_id = _optional_str(work, "objective_id")
     reply_target, reply_id = _parse_work_reply_to(work)
     delivery_ref = _optional_str(work, "delivery_ref")
     if origin == "person_request" and (reply_target != "edge" or not delivery_ref):
@@ -368,9 +412,16 @@ def decode_task_request_envelope(
     )
     decoded_attachments = decode_protocol1_attachments(body.get("attachments"))
     raw_replied = replied_message_override if replied_message_override is not None else body.get("replied_message")
+    raw_reassignment = body.get("reassignment")
+    reassignment_notice = (
+        decode_reassignment_notice(raw_reassignment)
+        if isinstance(raw_reassignment, Mapping)
+        else None
+    )
 
     task = Task(
         task_id=task_id,
+        parent_task_id=parent_task_id,
         task_type=MessageMetaType.REQUEST,
         problem_statement=instructions,
         replied_message=_decode_replied_message(raw_replied),
@@ -400,11 +451,13 @@ def decode_task_request_envelope(
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
             conversation_id=conversation_id,
+            objective_id=objective_id,
             followup_to_task_id=follows_task_id,
             request_timezone=time_zone,
             requester_type=_requester_type_for_work(origin, delivery_mode),
             is_response_requested=True,
             gateway_context=gateway_context,
+            redispatch_notice=reassignment_notice,
         ),
     )
     return DecodedProtocol1TaskRequest(
@@ -422,6 +475,10 @@ def decode_task_request_envelope(
         canonical_user_id=canonical_user_id,
         taken_over_from_agent_id=taken_over_from_agent_id,
         stored_at=stored_at,
+        parent_task_id=parent_task_id,
+        objective_id=objective_id,
+        from_pool=from_pool,
+        reassignment_notice=reassignment_notice,
     )
 
 
@@ -1410,6 +1467,42 @@ ToolSetupResultAdmissionHandler = Callable[
     [DecodedProtocol1ToolSetupResult, ReplayAdmission],
     Awaitable[ReplayStatus],
 ]
+DelegatedTaskResultHandler = Callable[
+    [DecodedDelegatedTaskResult, VerifiedFrame, ReplayAdmission],
+    Awaitable[ReplayStatus],
+]
+AgentTaskQuestionHandler = Callable[
+    [DecodedAgentTaskQuestion, VerifiedFrame, ReplayAdmission],
+    Awaitable[ReplayStatus],
+]
+TaskClaimedHandler = Callable[
+    [DecodedTaskClaimed, VerifiedFrame, ReplayAdmission],
+    Awaitable[ReplayStatus],
+]
+TaskHandbackHandler = Callable[
+    [DecodedTaskHandback, VerifiedFrame, ReplayAdmission],
+    Awaitable[ReplayStatus],
+]
+TaskReportHandler = Callable[
+    [DecodedTaskReport, VerifiedFrame, ReplayAdmission],
+    Awaitable[ReplayStatus],
+]
+TaskProgressHandler = Callable[
+    [DecodedTaskProgress, VerifiedFrame, ReplayAdmission],
+    Awaitable[ReplayStatus],
+]
+TaskAccountHandler = Callable[
+    [DecodedTaskAccount, VerifiedFrame, ReplayAdmission],
+    Awaitable[ReplayStatus],
+]
+CustodyConfirmedHandler = Callable[
+    [DecodedCustodyConfirmed, VerifiedFrame, ReplayAdmission],
+    Awaitable[ReplayStatus],
+]
+CustodyMovedHandler = Callable[
+    [DecodedCustodyMoved, VerifiedFrame, ReplayAdmission],
+    Awaitable[ReplayStatus],
+]
 TaskAnswerAuthorizer = Callable[[VerifiedFrame, DecodedProtocol1TaskAnswer], Any]
 ControlDeliveryHandler = Callable[[DurableDelivery], Awaitable[ReplayStatus]]
 AgentLoopRunner = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
@@ -1444,10 +1537,23 @@ class AgentProtocol1WorkBridge:
         identity_provider: Callable[[], HostIdentity],
         on_task_request: TaskRequestAdmissionHandler,
         agent_role: Optional[str] = None,
+        pool_agent_type: Optional[str] = None,
+        pool_ready: Optional[Callable[[], Any]] = None,
+        custody_coordinator: Optional[Protocol1CustodyCoordinator] = None,
+        emit_claim_on_admit: Optional[bool] = None,
         on_task_answer: Optional[TaskAnswerAdmissionHandler] = None,
         validate_task_answer: Optional[TaskAnswerAuthorizer] = None,
         on_credential_form_result: Optional[CredentialFormResultAdmissionHandler] = None,
         on_tool_setup_result: Optional[ToolSetupResultAdmissionHandler] = None,
+        on_task_result: Optional[DelegatedTaskResultHandler] = None,
+        on_task_question: Optional[AgentTaskQuestionHandler] = None,
+        on_task_claimed: Optional[TaskClaimedHandler] = None,
+        on_task_handback: Optional[TaskHandbackHandler] = None,
+        on_task_report: Optional[TaskReportHandler] = None,
+        on_task_progress: Optional[TaskProgressHandler] = None,
+        on_task_account: Optional[TaskAccountHandler] = None,
+        on_custody_confirmed: Optional[CustodyConfirmedHandler] = None,
+        on_custody_moved: Optional[CustodyMovedHandler] = None,
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
         inbox_ready: Optional[Callable[[], Any]] = None,
         person_resolver: Optional[Callable[[str], Optional[str]]] = None,
@@ -1469,6 +1575,14 @@ class AgentProtocol1WorkBridge:
         self.team_id = team_id
         self.agent_id = agent_id
         self._agent_role = agent_role
+        self._pool_agent_type = pool_agent_type.strip() if isinstance(pool_agent_type, str) and pool_agent_type.strip() else None
+        self._pool_ready = pool_ready
+        self._custody_coordinator = custody_coordinator
+        self._emit_claim_on_admit = (
+            bool(emit_claim_on_admit)
+            if emit_claim_on_admit is not None
+            else custody_coordinator is not None
+        )
         self._outbox = outbox
         self._replay_ledger = replay_ledger
         self._identity_provider = identity_provider
@@ -1477,6 +1591,15 @@ class AgentProtocol1WorkBridge:
         self._validate_task_answer = validate_task_answer
         self._on_credential_form_result = on_credential_form_result
         self._on_tool_setup_result = on_tool_setup_result
+        self._on_task_result = on_task_result
+        self._on_task_question = on_task_question
+        self._on_task_claimed = on_task_claimed
+        self._on_task_handback = on_task_handback
+        self._on_task_report = on_task_report
+        self._on_task_progress = on_task_progress
+        self._on_task_account = on_task_account
+        self._on_custody_confirmed = on_custody_confirmed
+        self._on_custody_moved = on_custody_moved
         self._on_control_delivery = on_control_delivery
         self._inbox_ready = inbox_ready
         self._person_resolver = person_resolver
@@ -1540,6 +1663,42 @@ class AgentProtocol1WorkBridge:
 
         return bool(await self._invoke_on_agent_loop(_eval_ready))
 
+    async def _check_pool_ready(self) -> bool:
+        """Gate pool pulls on ``UA1_POOL_WORK_<team>`` by host drain state and ``may_take_pool_task``."""
+
+        if self._is_host_draining():
+            return False
+        if self._pool_ready is None:
+            return True
+        ready_fn = self._pool_ready
+
+        async def _eval_ready() -> bool:
+            result = ready_fn()
+            return bool(await result) if inspect.isawaitable(result) else bool(result)
+
+        return bool(await self._invoke_on_agent_loop(_eval_ready))
+
+    def _host_connection_class(self) -> str:
+        identity = self._identity_provider()
+        raw = getattr(getattr(identity, "certificate", None), "connection_class", None)
+        return str(raw).strip() if isinstance(raw, str) and raw.strip() else "connected"
+
+    async def handle_pool_delivery(self, delivery: DurableDelivery) -> ReplayStatus:
+        """Admit one verified protocol 1 ``task.request`` from ``pool~<team>~<agent_type>``."""
+
+        kind = delivery.verified.frame.kind
+        if kind != "task.request":
+            self._logger.warning(
+                "Agent pool receiver refused non-task.request protocol 1 kind. "
+                "event=agent_pool_unsupported_kind agent_id=%s pool=%s kind=%s message_id=%s",
+                self.agent_id,
+                self._pool_agent_type or "-",
+                kind,
+                delivery.verified.frame.message_id,
+            )
+            raise DeliveryRefused("task_unknown")
+        return await self._handle_task_request(delivery, from_pool=True)
+
     async def handle_inbox_delivery(
         self,
         delivery: DurableDelivery,
@@ -1551,6 +1710,16 @@ class AgentProtocol1WorkBridge:
         kind = delivery.verified.frame.kind
         if kind == "task.request":
             return await self._handle_task_request(
+                delivery,
+                taken_over_from_agent_id=taken_over_from_agent_id,
+            )
+        if kind == "task.result":
+            return await self._handle_delegated_task_result(
+                delivery,
+                taken_over_from_agent_id=taken_over_from_agent_id,
+            )
+        if kind == "task.question":
+            return await self._handle_agent_task_question(
                 delivery,
                 taken_over_from_agent_id=taken_over_from_agent_id,
             )
@@ -1590,6 +1759,82 @@ class AgentProtocol1WorkBridge:
             control_handler = self._on_control_delivery
             return await self._invoke_on_agent_loop(lambda: control_handler(delivery))
         kind = delivery.verified.frame.kind
+        if kind == "custody.confirmed":
+            connection_class = self._host_connection_class()
+            decoded_confirmed = decode_custody_confirmed(
+                delivery.verified,
+                connection_class=connection_class,
+            )
+            if self._on_custody_confirmed is not None:
+                confirmed_handler = self._on_custody_confirmed
+                return await self._invoke_on_agent_loop(
+                    lambda: confirmed_handler(decoded_confirmed, delivery.verified, delivery.admission)
+                )
+            if self._custody_coordinator is not None:
+                coordinator = self._custody_coordinator
+                await self._invoke_on_agent_loop(
+                    lambda: coordinator.handle_custody_confirmed(
+                        decoded_confirmed,
+                        delivery.verified,
+                        host_connection_class=connection_class,
+                        person_resolver=self._person_resolver,
+                    )
+                )
+            return self._replay_ledger.record_standalone(delivery.admission)
+        if kind == "custody.moved":
+            decoded_moved = decode_custody_moved(delivery.verified)
+            if self._on_custody_moved is not None:
+                moved_handler = self._on_custody_moved
+                return await self._invoke_on_agent_loop(
+                    lambda: moved_handler(decoded_moved, delivery.verified, delivery.admission)
+                )
+            if self._custody_coordinator is not None:
+                coordinator = self._custody_coordinator
+                await self._invoke_on_agent_loop(lambda: coordinator.handle_custody_moved(decoded_moved))
+            return self._replay_ledger.record_standalone(delivery.admission)
+        if kind == "task.claimed":
+            decoded_claimed = decode_task_claimed(delivery.verified)
+            if self._on_task_claimed is not None:
+                claimed_handler = self._on_task_claimed
+                return await self._invoke_on_agent_loop(
+                    lambda: claimed_handler(decoded_claimed, delivery.verified, delivery.admission)
+                )
+            return self._replay_ledger.record_standalone(delivery.admission)
+        if kind == "task.handback":
+            decoded_handback = decode_task_handback(delivery.verified)
+            if self._on_task_handback is not None:
+                handback_handler = self._on_task_handback
+                return await self._invoke_on_agent_loop(
+                    lambda: handback_handler(decoded_handback, delivery.verified, delivery.admission)
+                )
+            return self._replay_ledger.record_standalone(delivery.admission)
+        if kind == "task.report":
+            decoded_report = decode_task_report(
+                delivery.verified,
+                receiver_agent_id=self.agent_id,
+            )
+            if self._on_task_report is None:
+                raise DeliveryRefused("task_unknown", task_id=decoded_report.task_id)
+            report_handler = self._on_task_report
+            return await self._invoke_on_agent_loop(
+                lambda: report_handler(decoded_report, delivery.verified, delivery.admission)
+            )
+        if kind == "task.progress":
+            decoded_progress = decode_task_progress(delivery.verified)
+            if self._on_task_progress is not None:
+                progress_handler = self._on_task_progress
+                return await self._invoke_on_agent_loop(
+                    lambda: progress_handler(decoded_progress, delivery.verified, delivery.admission)
+                )
+            return self._replay_ledger.record_standalone(delivery.admission)
+        if kind == "task.account":
+            decoded_account = decode_task_account(delivery.verified)
+            if self._on_task_account is not None:
+                account_handler = self._on_task_account
+                return await self._invoke_on_agent_loop(
+                    lambda: account_handler(decoded_account, delivery.verified, delivery.admission)
+                )
+            return self._replay_ledger.record_standalone(delivery.admission)
         if kind == "delivery.refused":
             body = delivery.verified.raw.get("body")
             self._logger.warning(
@@ -1618,7 +1863,20 @@ class AgentProtocol1WorkBridge:
         delivery: DurableDelivery,
         *,
         taken_over_from_agent_id: Optional[str] = None,
+        from_pool: bool = False,
     ) -> ReplayStatus:
+        expected_kind = "pool" if from_pool else "agent"
+        expected_id = (
+            self._pool_agent_type
+            if from_pool
+            else (taken_over_from_agent_id or self.agent_id)
+        )
+        if expected_id:
+            verify_task_request_target(
+                delivery.verified,
+                expected_kind=expected_kind,
+                expected_id=expected_id,
+            )
         body = delivery.verified.raw.get("body")
         task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
         instructions_override: Optional[str] = None
@@ -1660,6 +1918,7 @@ class AgentProtocol1WorkBridge:
                 instructions_override=instructions_override,
                 replied_message_override=replied_override,
                 stored_at=delivery.stored_at,
+                from_pool=from_pool,
             )
         except (ValueError, UnknownPersonRefError) as exc:
             self._logger.warning(
@@ -1671,8 +1930,103 @@ class AgentProtocol1WorkBridge:
                 exc,
             )
             raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
-        return await self._invoke_on_agent_loop(
+        status = await self._invoke_on_agent_loop(
             lambda: self._on_task_request(decoded, delivery.admission)
+        )
+        if status is ReplayStatus.NEW and self._emit_claim_on_admit:
+            custody_outcome = "awaiting"
+            if self._custody_coordinator is not None:
+                coordinator = self._custody_coordinator
+                custody_outcome = await self._invoke_on_agent_loop(
+                    lambda: coordinator.register_awaiting_task(
+                        decoded.task_id,
+                        reply_target=decoded.reply_target,
+                        reply_id=decoded.reply_id,
+                        root_task_id=decoded.root_task_id,
+                        parent_task_id=decoded.parent_task_id,
+                        origin=decoded.origin,
+                    )
+                )
+            if custody_outcome != "dropped":
+                await self.send_task_claimed(
+                    task_id=decoded.task_id,
+                    reply_target=decoded.reply_target,
+                    reply_id=decoded.reply_id,
+                    parent_task_id=decoded.parent_task_id,
+                    recovered=taken_over_from_agent_id is not None,
+                )
+        return status
+
+    async def _handle_delegated_task_result(
+        self,
+        delivery: DurableDelivery,
+        *,
+        taken_over_from_agent_id: Optional[str] = None,
+    ) -> ReplayStatus:
+        _ = taken_over_from_agent_id
+        body = delivery.verified.raw.get("body")
+        task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
+        if self._on_task_result is None:
+            raise DeliveryRefused("task_unknown", task_id=task_id or None)
+        answer_text_override: Optional[str] = None
+        outcome = body.get("outcome") if isinstance(body, Mapping) else None
+        raw_answer = outcome.get("answer") if isinstance(outcome, Mapping) else None
+        raw_text_file = (
+            raw_answer.get("text_file")
+            if isinstance(raw_answer, Mapping) and raw_answer.get("form") == "file"
+            else None
+        )
+        if isinstance(raw_text_file, Mapping):
+            if self._blob_store is None:
+                self._logger.warning(
+                    "Agent refused delegated task.result with file answer because UA1_BLOBS is unavailable. "
+                    "event=agent_inbox_blob_store_unavailable agent_id=%s task_id=%s message_id=%s",
+                    self.agent_id,
+                    task_id or "-",
+                    delivery.verified.frame.message_id,
+                )
+                raise DeliveryRefused("task_unknown", task_id=task_id or None)
+            try:
+                answer_text_override = await decode_long_text_blob(self._blob_store, raw_text_file)
+            except (BlobCorrupted, BlobTooLarge, BlobDeleted, BlobNotFound) as exc:
+                self._logger.warning(
+                    "Agent refused delegated task.result because its answer text_file blob failed verification. "
+                    "event=agent_inbox_blob_refused agent_id=%s task_id=%s message_id=%s sha256=%s error=%s",
+                    self.agent_id,
+                    task_id or "-",
+                    delivery.verified.frame.message_id,
+                    raw_text_file.get("sha256", "-"),
+                    exc,
+                )
+                raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+        decoded = decode_delegated_task_result(
+            delivery.verified,
+            receiver_agent_id=self.agent_id,
+            answer_text_override=answer_text_override,
+        )
+        result_handler = self._on_task_result
+        return await self._invoke_on_agent_loop(
+            lambda: result_handler(decoded, delivery.verified, delivery.admission)
+        )
+
+    async def _handle_agent_task_question(
+        self,
+        delivery: DurableDelivery,
+        *,
+        taken_over_from_agent_id: Optional[str] = None,
+    ) -> ReplayStatus:
+        _ = taken_over_from_agent_id
+        body = delivery.verified.raw.get("body")
+        task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
+        if self._on_task_question is None:
+            raise DeliveryRefused("task_unknown", task_id=task_id or None)
+        decoded = decode_agent_task_question(
+            delivery.verified,
+            receiver_agent_id=self.agent_id,
+        )
+        question_handler = self._on_task_question
+        return await self._invoke_on_agent_loop(
+            lambda: question_handler(decoded, delivery.verified, delivery.admission)
         )
 
     async def _handle_task_answer(
@@ -2336,6 +2690,567 @@ class AgentProtocol1WorkBridge:
             },
         )
 
+    def _encode_task_attachments(
+        self,
+        raw_attachments: Sequence[UserTaskAttachment],
+    ) -> list[dict[str, Any]]:
+        encoded: list[dict[str, Any]] = []
+        for item in raw_attachments:
+            blob_ref = item.blob_ref() or item.to_blob_attachment().blob_ref()
+            if blob_ref is None:
+                raise ValueError(
+                    f"Task attachment {item.attachment_id!r} has no valid protocol 1 UA1_BLOBS reference."
+                )
+            encoded.append(encode_protocol1_attachment(item, blob_ref))
+        return encoded
+
+    async def send_delegated_task_request(
+        self,
+        *,
+        task: Task,
+        target_kind: str,
+        target_id: str,
+        root_task_id: str,
+        origin: str = "delegation",
+        reply_target: str = "agent",
+        reply_id: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        parent_task_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        objective_id: Optional[str] = None,
+        delivery_ref: Optional[str] = None,
+        delivery_mode: Optional[str] = None,
+        time_zone: Optional[str] = None,
+        parallel_thread: bool = False,
+        reassignment_notice: Optional[TaskRedispatchNoticeV1] = None,
+        attachments: Sequence[Mapping[str, Any]] = (),
+        schedule_run: Any = None,
+        blob_owner: Optional[BlobOwner] = None,
+        person_id: Optional[str] = None,
+        lifetime_seconds: Optional[int] = None,
+        deduplicate_unsent: bool = False,
+    ) -> PublishAttemptResult:
+        """Sign once and enqueue a delegated ``task.request`` to a named agent or worker pool.
+
+        Pool primaries carry NO authority token (Decision 43); the verified ``authority``
+        token travels only on the ``work.team`` copy via ``copy_authority`` and returns
+        exclusively to the winning claimant on ``custody.confirmed``.
+        """
+
+        if target_kind not in {"agent", "pool"}:
+            raise ValueError(f"Delegated task.request target_kind must be 'agent' or 'pool', got {target_kind!r}")
+        cleaned_target_id = str(target_id or "").strip()
+        if not cleaned_target_id:
+            raise ValueError("send_delegated_task_request requires a non-empty target_id")
+        resolved_reply_id = str(reply_id or self.agent_id).strip()
+        resolved_attachments = (
+            [dict(item) for item in attachments]
+            if attachments
+            else self._encode_task_attachments(task.attachments or ())
+        )
+        owner = blob_owner or blob_owner_from_authority(
+            authority,
+            schedule_run=schedule_run,
+            fallback_agent_id=self.agent_id,
+        )
+        inline_instructions, _, root_request_blob = await encode_root_request_text(
+            self._blob_store,
+            owner=owner,
+            instructions=str(task.problem_statement or ""),
+            replied_message=task.replied_message,
+            attachments=resolved_attachments,
+        )
+        body = build_delegated_task_request_body(
+            task_id=task.task_id,
+            target_kind=target_kind,
+            target_id=cleaned_target_id,
+            instructions=inline_instructions,
+            root_task_id=root_task_id,
+            origin=origin,
+            reply_target=reply_target,
+            reply_id=resolved_reply_id,
+            parent_task_id=parent_task_id if parent_task_id is not None else task.parent_task_id,
+            conversation_id=conversation_id,
+            objective_id=objective_id,
+            delivery_ref=delivery_ref,
+            delivery_mode=delivery_mode,
+            time_zone=time_zone,
+            instructions_blob_ref=root_request_blob,
+            attachments=resolved_attachments,
+            reassignment=reassignment_notice,
+        )
+        identity = self._identity_provider()
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": target_kind,
+            "id": cleaned_target_id,
+        }
+        # Decision 43: pool primary frames carry NO authority token; copy_authority puts it on work.team only.
+        primary_authority = None if target_kind == "pool" else authority
+        copy_authority = authority if target_kind == "pool" else None
+        return await self._outbox.enqueue_and_publish(
+            kind="task.request",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            agent=self.agent_id,
+            authority=primary_authority,
+            copy_authority=copy_authority,
+            lifetime_seconds=lifetime_seconds,
+            correlation={
+                "task_id": task.task_id,
+                "parent_task_id": parent_task_id if parent_task_id is not None else task.parent_task_id,
+                "root_task_id": root_task_id,
+                "agent_id": self.agent_id,
+                "target_kind": target_kind,
+                "target_id": cleaned_target_id,
+            },
+            deduplicate_unsent=deduplicate_unsent,
+        )
+
+    async def send_delegated_task_result(
+        self,
+        *,
+        task: Task,
+        requester_agent_id: str,
+        conversation_id: Optional[str] = None,
+        custody_version: int = 1,
+        sequence: int = 1,
+        summary: Optional[str] = None,
+        answer_text_blob: Optional[Mapping[str, Any]] = None,
+        artifacts: Sequence[Mapping[str, Any]] = (),
+        missing: Optional[str] = None,
+        cancel_reason: str = "stopped",
+        pause_trigger: str = "provider_overloaded",
+        pause_detail: Optional[str] = None,
+        failure_category: str = "error",
+        authority: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
+        blob_owner: Optional[BlobOwner] = None,
+        person_id: Optional[str] = None,
+    ) -> PublishAttemptResult:
+        """Sign once and enqueue (copy-first to ``work.team``) a delegated ``task.result`` to ``requester_agent_id``."""
+
+        cleaned_requester = str(requester_agent_id or "").strip()
+        if not cleaned_requester:
+            raise ValueError("send_delegated_task_result requires a non-empty requester_agent_id")
+        identity = self._identity_provider()
+        resolved_answer_blob = answer_text_blob
+        resolved_artifacts: Sequence[Mapping[str, Any]] = artifacts
+        state = _latest_progress_state(task)
+        if state in {ProgressState.COMPLETED, ProgressState.PARTIAL}:
+            if resolved_answer_blob is None:
+                raw_answer = _answer_text_from_task(task).strip()
+                if len(raw_answer) > _LONG_TEXT_MAX:
+                    owner = blob_owner or blob_owner_from_authority(
+                        authority,
+                        schedule_run=schedule_run,
+                        fallback_agent_id=self.agent_id,
+                    )
+                    resolved_answer_blob = await encode_long_text_blob(
+                        self._blob_store,
+                        raw_answer,
+                        owner=owner,
+                        name="answer.txt",
+                    )
+            if (
+                not resolved_artifacts
+                and isinstance(task.answer, TaskAnswer)
+                and task.answer.attachments
+            ):
+                resolved_artifacts = await self._upload_result_artifacts(
+                    task.answer.attachments,
+                    authority=authority,
+                    schedule_run=schedule_run,
+                    blob_owner=blob_owner,
+                    person_id=person_id,
+                )
+        body = build_task_result_body(
+            task=task,
+            delivery_ref=None,
+            conversation_id=conversation_id,
+            custody_version=custody_version,
+            sequence=sequence,
+            summary=summary,
+            answer_text_blob=resolved_answer_blob,
+            artifacts=resolved_artifacts,
+            missing=missing,
+            cancel_reason=cancel_reason,
+            pause_trigger=pause_trigger,
+            pause_detail=pause_detail,
+            failure_category=failure_category,
+            require_delivery_ref=False,
+        )
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": "agent",
+            "id": cleaned_requester,
+        }
+        return await self._outbox.enqueue_and_publish(
+            kind="task.result",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            agent=self.agent_id,
+            correlation={
+                "task_id": task.task_id,
+                "agent_id": self.agent_id,
+                "requester_agent_id": cleaned_requester,
+            },
+        )
+
+    async def send_task_claimed(
+        self,
+        *,
+        task_id: str,
+        reply_target: str,
+        reply_id: str,
+        parent_task_id: Optional[str] = None,
+        recovered: bool = False,
+        claim_id: Optional[str] = None,
+        deduplicate_unsent: bool = False,
+    ) -> PublishAttemptResult:
+        """Send ``task.claimed`` copy-first to ``work.team`` (plus ``work.control.<requester>`` for agent delegations)."""
+
+        identity = self._identity_provider()
+        resolved_claim_id = str(claim_id or new_id("claim")).strip()
+        body = build_task_claimed_body(
+            claim_id=resolved_claim_id,
+            task_id=task_id,
+            parent_task_id=parent_task_id,
+            recovered=recovered,
+        )
+        if reply_target == "agent" and reply_id.strip():
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "agent",
+                "id": reply_id.strip(),
+            }
+        else:
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "team_services",
+                "id": self.team_id,
+            }
+        return await self._outbox.enqueue_and_publish(
+            kind="task.claimed",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            agent=self.agent_id,
+            correlation={
+                "claim_id": resolved_claim_id,
+                "task_id": task_id,
+                "agent_id": self.agent_id,
+            },
+            deduplicate_unsent=deduplicate_unsent,
+        )
+
+    async def send_task_handback(
+        self,
+        *,
+        task_id: str,
+        disposition: str,
+        reason: str,
+        reply_target: str,
+        reply_id: str,
+        launch_id: Optional[str] = None,
+        custody_token: Optional[int] = None,
+        handback_id: Optional[str] = None,
+        interrupted_at: Optional[datetime] = None,
+        actions: Sequence[Any] = (),
+        scheduler_errors: Sequence[str] = (),
+        deduplicate_unsent: bool = False,
+    ) -> PublishAttemptResult:
+        """Send ``task.handback`` copy-first to ``work.team`` (plus ``work.control.<requester>`` for agent delegations)."""
+
+        identity = self._identity_provider()
+        resolved_handback_id = str(handback_id or new_id("handback")).strip()
+        resolved_launch_id = str(launch_id or identity.runtime).strip()
+        body = build_task_handback_body(
+            handback_id=resolved_handback_id,
+            task_id=task_id,
+            disposition=disposition,
+            launch_id=resolved_launch_id,
+            reason=reason,
+            custody_token=custody_token,
+            interrupted_at=interrupted_at,
+            actions=actions,
+            scheduler_errors=scheduler_errors,
+        )
+        if reply_target == "agent" and reply_id.strip():
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "agent",
+                "id": reply_id.strip(),
+            }
+        else:
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "team_services",
+                "id": self.team_id,
+            }
+        return await self._outbox.enqueue_and_publish(
+            kind="task.handback",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            agent=self.agent_id,
+            correlation={
+                "handback_id": resolved_handback_id,
+                "task_id": task_id,
+                "agent_id": self.agent_id,
+            },
+            deduplicate_unsent=deduplicate_unsent,
+        )
+
+    async def send_task_report(
+        self,
+        *,
+        recipient_agent_id: str,
+        lessons_report: Optional[AfterActionReport] = None,
+        worker_result_task: Optional[Task] = None,
+        source_task_id: Optional[str] = None,
+        summary: Optional[str] = None,
+        for_person: bool = True,
+        authority: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
+        blob_owner: Optional[BlobOwner] = None,
+        person_id: Optional[str] = None,
+    ) -> PublishAttemptResult:
+        """Send a ``task.report`` (``lessons`` or ``worker_result``) to ``work.control.<recipient_agent_id>``."""
+
+        cleaned_recipient = str(recipient_agent_id or "").strip()
+        if not cleaned_recipient:
+            raise ValueError("send_task_report requires a non-empty recipient_agent_id")
+        if lessons_report is not None:
+            body = build_lessons_report_body(lessons_report)
+            report_id = body["report_id"]
+        elif worker_result_task is not None:
+            resolved_source = str(source_task_id or worker_result_task.parent_task_id or "").strip()
+            encoded_attachments = self._encode_task_attachments(worker_result_task.attachments or ())
+            report_text = str(worker_result_task.problem_statement or "")
+            body = build_worker_result_report_body(
+                report_id=worker_result_task.task_id,
+                task_id=resolved_source,
+                summary=summary or report_text[:_SHORT_TEXT_MAX],
+                text=report_text,
+                attachments=encoded_attachments,
+            )
+            report_id = body["report_id"]
+        else:
+            raise ValueError("send_task_report requires either lessons_report or worker_result_task")
+        identity = self._identity_provider()
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": "agent",
+            "id": cleaned_recipient,
+        }
+        return await self._outbox.enqueue_and_publish(
+            kind="task.report",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            agent=self.agent_id,
+            correlation={
+                "report_id": report_id,
+                "task_id": body["task_id"],
+                "agent_id": self.agent_id,
+                "recipient_agent_id": cleaned_recipient,
+            },
+        )
+
+    async def send_agent_task_question(
+        self,
+        *,
+        recipient_agent_id: str,
+        query: Optional[TaskQuery] = None,
+        escalation_task: Optional[Task] = None,
+        escalation_context: Any = None,
+        setup_request: Optional[SecureCredentialCollectionRequest | SignupAutomationRequest] = None,
+        task_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        sequence: int = 1,
+        can_answer: str = "lead",
+    ) -> PublishAttemptResult:
+        """Send an agent-to-agent ``task.question`` (TaskQuery, blocking escalation, or worker setup request)."""
+
+        cleaned_recipient = str(recipient_agent_id or "").strip()
+        if not cleaned_recipient:
+            raise ValueError("send_agent_task_question requires a non-empty recipient_agent_id")
+        if query is not None:
+            body = build_task_question_body(
+                query=query,
+                task_id=task_id,
+                delivery_ref=None,
+                conversation_id=conversation_id,
+                sequence=sequence,
+                can_answer=can_answer,
+                require_delivery_ref=False,
+            )
+        elif escalation_task is not None and escalation_context is not None:
+            resolved_task_id = str(
+                task_id or getattr(escalation_context, "source_task_id", None) or escalation_task.parent_task_id or ""
+            ).strip()
+            body = build_escalation_task_question_body(
+                question_id=escalation_task.task_id,
+                task_id=resolved_task_id,
+                text=str(escalation_task.problem_statement or ""),
+                escalation=escalation_context,
+                sequence=sequence,
+            )
+        elif setup_request is not None:
+            resolved_task_id = str(task_id or setup_request.parent_task_id or "").strip()
+            body = build_setup_task_question_body(
+                setup_request,
+                task_id=resolved_task_id,
+                sequence=sequence,
+            )
+        else:
+            raise ValueError(
+                "send_agent_task_question requires query, (escalation_task + escalation_context), or setup_request"
+            )
+        identity = self._identity_provider()
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": "agent",
+            "id": cleaned_recipient,
+        }
+        return await self._outbox.enqueue_and_publish(
+            kind="task.question",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            agent=self.agent_id,
+            correlation={
+                "question_id": body["question_id"],
+                "task_id": body["task_id"],
+                "agent_id": self.agent_id,
+                "recipient_agent_id": cleaned_recipient,
+            },
+        )
+
+    async def send_task_answer(
+        self,
+        *,
+        recipient_agent_id: str,
+        question_id: str,
+        task_id: str,
+        text: str = "",
+        selected_choice_ids: Sequence[str] = (),
+        decision: Optional[str] = None,
+        attachments: Sequence[UserTaskAttachment] = (),
+        authority: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
+        blob_owner: Optional[BlobOwner] = None,
+        person_id: Optional[str] = None,
+    ) -> PublishAttemptResult:
+        """Send a protocol 1 ``task.answer`` reply back to a worker agent."""
+
+        cleaned_recipient = str(recipient_agent_id or "").strip()
+        if not cleaned_recipient:
+            raise ValueError("send_task_answer requires a non-empty recipient_agent_id")
+        resolved_text = str(text or "")
+        text_file_blob: Optional[dict[str, Any]] = None
+        if len(resolved_text) > _LONG_TEXT_MAX:
+            owner = blob_owner or blob_owner_from_authority(
+                authority,
+                schedule_run=schedule_run,
+                fallback_agent_id=self.agent_id,
+            )
+            text_file_blob = await encode_long_text_blob(
+                self._blob_store,
+                resolved_text,
+                owner=owner,
+                name="answer.txt",
+            )
+        encoded_attachments = self._encode_task_attachments(attachments)
+        body = build_task_answer_body(
+            question_id=question_id,
+            task_id=task_id,
+            text=None if text_file_blob is not None else resolved_text,
+            text_file=text_file_blob,
+            selected_choice_ids=selected_choice_ids,
+            decision=decision,
+            attachments=encoded_attachments,
+        )
+        identity = self._identity_provider()
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": "agent",
+            "id": cleaned_recipient,
+        }
+        return await self._outbox.enqueue_and_publish(
+            kind="task.answer",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            agent=self.agent_id,
+            authority=authority,
+            correlation={
+                "question_id": question_id,
+                "task_id": task_id,
+                "agent_id": self.agent_id,
+                "recipient_agent_id": cleaned_recipient,
+            },
+        )
+
+    async def send_task_progress(
+        self,
+        *,
+        task_id: str,
+        custody_token: int,
+        sequence: int,
+        state: str,
+        reply_target: str,
+        reply_id: str,
+        summary: Optional[str] = None,
+    ) -> PublishAttemptResult:
+        """Send ``task.progress`` copy-first to ``work.team`` (plus ``work.control.<requester>`` for agent delegations)."""
+
+        identity = self._identity_provider()
+        body = build_task_progress_body(
+            task_id=task_id,
+            custody_token=custody_token,
+            sequence=sequence,
+            status=(summary or state or "working").strip(),
+            state=state,
+        )
+        if reply_target == "agent" and reply_id.strip():
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "agent",
+                "id": reply_id.strip(),
+            }
+        else:
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "team_services",
+                "id": self.team_id,
+            }
+        return await self._outbox.enqueue_and_publish(
+            kind="task.progress",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            agent=self.agent_id,
+            correlation={
+                "task_id": task_id,
+                "agent_id": self.agent_id,
+            },
+        )
+
     def _replay_ledger_for_target(
         self,
         *,
@@ -2466,6 +3381,51 @@ class AgentProtocol1WorkBridge:
             partition_count=partition_count,
             taken_over=False,
             refresh_trust_fn=refresh_trust_fn,
+        )
+
+    def build_pool_receiver(
+        self,
+        *,
+        js: Any,
+        live: Any,
+        dead_letter_setter: DeadLetterSetter,
+        installation: str,
+        runtime_id: str,
+        refresh_trust_fn: Optional[Callable[[], Any]] = None,
+    ) -> Optional[Protocol1DurableReceiver]:
+        """Build the worker's ``pool~<team>~<agent_type>`` pull receiver on ``UA1_POOL_WORK_<team>`` (C09)."""
+
+        if not self._pool_agent_type:
+            return None
+        transport = contract_transport()
+        pool_qc = pool_consumer(transport, self.team_id, self._pool_agent_type)
+        receiver = Receiver(
+            installation,
+            self.team_id,
+            "pool",
+            self._pool_agent_type,
+            runtime_id,
+            agent_role=self._agent_role,
+        )
+        pool_spec = DurableConsumerSpec.from_queue_consumer(
+            pool_qc,
+            name=f"p1:pool:{self.team_id}:{self._pool_agent_type}:{self.agent_id}",
+            policy=FetchPolicy.CONTINUOUS,
+            ready=self._check_pool_ready,
+        )
+        return Protocol1DurableReceiver(
+            spec=pool_spec,
+            js=js,
+            live=live,
+            receiver=receiver,
+            handler=self.handle_pool_delivery,
+            replay_ledger=self._replay_ledger,
+            dead_letter_setter=dead_letter_setter,
+            outbox=self._outbox,
+            signer_agent_id=self.agent_id,
+            is_draining=self._is_host_draining,
+            refresh_trust_fn=refresh_trust_fn,
+            logger=self._logger,
         )
 
     async def drain_gone_agent_consumers(
@@ -2701,17 +3661,29 @@ class AgentProtocol1WorkBridge:
             partition_count=partition_count,
             refresh_trust_fn=refresh_trust_fn,
         )
+        pool_rx = self.build_pool_receiver(
+            js=js,
+            live=host.live,
+            dead_letter_setter=setter,
+            installation=installation,
+            runtime_id=runtime_id,
+            refresh_trust_fn=refresh_trust_fn,
+        )
         started_control = False
         started_inbox = False
+        started_pool = False
         gone_tasks: list[asyncio.Task[None]] = []
         self._started_gone_drains.clear()
         try:
             if not stop.is_set():
-                # Decision 54 & C30: start own control queue FIRST, then own inbox, then gone-lead drains.
+                # Decision 54 & C30: start own control queue FIRST, then own inbox, then pool, then gone-lead drains.
                 await control_rx.start()
                 started_control = True
                 await inbox_rx.start()
                 started_inbox = True
+                if pool_rx is not None:
+                    await pool_rx.start()
+                    started_pool = True
                 self._active_drain_ctx = {
                     "loop": asyncio.get_running_loop(),
                     "js": js,
@@ -2743,10 +3715,16 @@ class AgentProtocol1WorkBridge:
                 for task in gone_tasks:
                     task.cancel()
                 await asyncio.gather(*gone_tasks, return_exceptions=True)
+            if started_pool and pool_rx is not None:
+                await pool_rx.stop()
             if started_inbox:
                 await inbox_rx.stop()
             if started_control:
                 await control_rx.stop()
+            if self._custody_coordinator is not None:
+                coordinator = self._custody_coordinator
+                with contextlib.suppress(Exception):
+                    await self._invoke_on_agent_loop(coordinator.close)
             if drain_task is not None:
                 # Wait briefly for in-flight publishes to finish cleanly instead of aborting them (F7).
                 await self._outbox.wait_in_flight(timeout=5.0)
@@ -3051,7 +4029,7 @@ async def _fail_expired_credential_form_request(
 
 
 _EXPIRED_AGENT_OUTBOX_KINDS = frozenset(
-    {"task.result", "task.question", "credential.form.request", "tool.setup.request"}
+    {"task.request", "task.result", "task.question", "credential.form.request", "tool.setup.request"}
 )
 _EXPIRED_OUTBOX_NOTICE_TEXT: Mapping[str, str] = {
     "task.result": "The final answer for your task could not be delivered before it expired.",
@@ -3059,6 +4037,78 @@ _EXPIRED_OUTBOX_NOTICE_TEXT: Mapping[str, str] = {
     "credential.form.request": "A secure credential form request for your task could not be delivered before it expired.",
     "tool.setup.request": "A tool setup request for your task could not be delivered before it expired.",
 }
+
+
+async def _fail_expired_delegated_task_request(
+    owner_agent: Any,
+    *,
+    entry: DurableOutboxEntry,
+    body: Mapping[str, Any],
+    task_id: str,
+    team_id: str,
+    logger: logging.Logger,
+) -> None:
+    """Close an expired unsent delegated ``task.request`` via ``end_unpublished_delegation`` (Step 1 open point)."""
+
+    raw_work = body.get("work")
+    work: Mapping[str, Any] = raw_work if isinstance(raw_work, Mapping) else {}
+    parent_task_id = str(
+        work.get("parent_task_id") or entry.correlation.get("parent_task_id") or ""
+    ).strip()
+    copy_published = entry.copy_published_at_utc is not None
+    logger.warning(
+        "Delegated protocol 1 task.request expired unsent before reaching its target. "
+        "event=agent_protocol1_delegated_task_expired_unsent team_id=%s task_id=%s "
+        "parent_task_id=%s message_id=%s copy_published=%s reason=%s",
+        team_id,
+        task_id or "-",
+        parent_task_id or "-",
+        entry.message_id,
+        copy_published,
+        entry.last_error or "expired",
+    )
+    if owner_agent is None or not task_id or not parent_task_id:
+        return
+    task_manager = getattr(owner_agent, "task_manager", None)
+    if task_manager is None:
+        return
+    from custom_agents.delegated_work_runtime import end_unpublished_delegation
+
+    async def _close_delegation() -> None:
+        outcome = await _run_task_manager_op(
+            task_manager,
+            lambda: end_unpublished_delegation(
+                owner_agent,
+                subtask_id=task_id,
+                parent_task_id=parent_task_id,
+                error=entry.last_error or "expired",
+            ),
+        )
+        logger.info(
+            "Processed expired unsent delegated task.request locally. "
+            "event=agent_protocol1_delegated_task_expired_settled team_id=%s task_id=%s "
+            "parent_task_id=%s copy_published=%s ended=%s claimed_by=%s",
+            team_id,
+            task_id,
+            parent_task_id,
+            copy_published,
+            bool(getattr(outcome, "ended", False)),
+            getattr(outcome, "claimed_by", None) or "-",
+        )
+
+    raw_loop: Any = getattr(owner_agent, "_runtime_loop", _MISSING_RUNTIME_LOOP)
+    current_loop = asyncio.get_running_loop()
+    if raw_loop is _MISSING_RUNTIME_LOOP or raw_loop is None or raw_loop is current_loop:
+        await _close_delegation()
+    elif not raw_loop.is_closed() and raw_loop.is_running():
+        await _run_on_owner_agent_loop(
+            owner_agent,
+            _close_delegation,
+            kind=entry.kind,
+            task_id=task_id,
+            request_id=entry.message_id,
+            logger=logger,
+        )
 
 
 async def handle_agent_outbox_expired(
@@ -3104,6 +4154,16 @@ async def handle_agent_outbox_expired(
             reply_edge = parts[6]
 
     owner_agent = agent_lookup(source_agent_id)
+    if entry.kind == "task.request":
+        await _fail_expired_delegated_task_request(
+            owner_agent,
+            entry=entry,
+            body=body,
+            task_id=task_id,
+            team_id=team_id,
+            logger=logger,
+        )
+        return
     if entry.kind == "tool.setup.request":
         await _fail_expired_tool_setup_run_piece(
             owner_agent,
@@ -3260,10 +4320,23 @@ def create_agent_protocol1_work_bridge(
     identity_provider: Callable[[], HostIdentity],
     on_task_request: TaskRequestAdmissionHandler,
     agent_role: Optional[str] = None,
+    pool_agent_type: Optional[str] = None,
+    pool_ready: Optional[Callable[[], Any]] = None,
+    custody_coordinator: Optional[Protocol1CustodyCoordinator] = None,
+    emit_claim_on_admit: Optional[bool] = None,
     on_task_answer: Optional[TaskAnswerAdmissionHandler] = None,
     validate_task_answer: Optional[TaskAnswerAuthorizer] = None,
     on_credential_form_result: Optional[CredentialFormResultAdmissionHandler] = None,
     on_tool_setup_result: Optional[ToolSetupResultAdmissionHandler] = None,
+    on_task_result: Optional[DelegatedTaskResultHandler] = None,
+    on_task_question: Optional[AgentTaskQuestionHandler] = None,
+    on_task_claimed: Optional[TaskClaimedHandler] = None,
+    on_task_handback: Optional[TaskHandbackHandler] = None,
+    on_task_report: Optional[TaskReportHandler] = None,
+    on_task_progress: Optional[TaskProgressHandler] = None,
+    on_task_account: Optional[TaskAccountHandler] = None,
+    on_custody_confirmed: Optional[CustodyConfirmedHandler] = None,
+    on_custody_moved: Optional[CustodyMovedHandler] = None,
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
     inbox_ready: Optional[Callable[[], Any]] = None,
     person_resolver: Optional[Callable[[str], Optional[str]]] = None,
@@ -3320,10 +4393,23 @@ def create_agent_protocol1_work_bridge(
         identity_provider=identity_provider,
         on_task_request=on_task_request,
         agent_role=agent_role,
+        pool_agent_type=pool_agent_type,
+        pool_ready=pool_ready,
+        custody_coordinator=custody_coordinator,
+        emit_claim_on_admit=emit_claim_on_admit,
         on_task_answer=on_task_answer,
         validate_task_answer=validate_task_answer,
         on_credential_form_result=on_credential_form_result,
         on_tool_setup_result=on_tool_setup_result,
+        on_task_result=on_task_result,
+        on_task_question=on_task_question,
+        on_task_claimed=on_task_claimed,
+        on_task_handback=on_task_handback,
+        on_task_report=on_task_report,
+        on_task_progress=on_task_progress,
+        on_task_account=on_task_account,
+        on_custody_confirmed=on_custody_confirmed,
+        on_custody_moved=on_custody_moved,
         on_control_delivery=on_control_delivery,
         inbox_ready=inbox_ready,
         person_resolver=person_resolver,
@@ -3431,9 +4517,13 @@ def _task_custody_version_for(agent: Any, task_id: str) -> int:
         return 1
     try:
         info = task_manager.get_task_info(task_id)
-        version = getattr(info, "custody_version", None) if info is not None else None
-        if isinstance(version, int) and version >= 1:
-            return version
+        if info is not None:
+            token = getattr(info, "custody_token", None)
+            if isinstance(token, int) and not isinstance(token, bool) and token >= 1:
+                return token
+            version = getattr(info, "custody_version", None)
+            if isinstance(version, int) and not isinstance(version, bool) and version >= 1:
+                return version
     except Exception:  # noqa: BLE001 - default to minimum valid protocol 1 custody_token=1
         pass
     return 1
@@ -3963,18 +5053,27 @@ def build_agent_protocol1_work_bridge(
 __all__ = [
     "AgentLoopRunner",
     "AgentProtocol1WorkBridge",
+    "AgentTaskQuestionHandler",
     "ControlDeliveryHandler",
     "CredentialFormResultAdmissionHandler",
+    "CustodyConfirmedHandler",
+    "CustodyMovedHandler",
     "DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS",
     "DecodedProtocol1CredentialFormResult",
     "DecodedProtocol1TaskAnswer",
     "DecodedProtocol1TaskRequest",
     "DecodedProtocol1ToolSetupResult",
+    "DelegatedTaskResultHandler",
     "PROTOCOL1_CREDENTIAL_FIELD_KINDS",
     "PROTOCOL1_CREDENTIAL_VALUE_SOURCES",
     "PROTOCOL1_CREDENTIAL_VISIBLE_KINDS",
     "PROTOCOL1_NOTIFY_REASON_CODES",
+    "TaskAccountHandler",
     "TaskAnswerAdmissionHandler",
+    "TaskClaimedHandler",
+    "TaskHandbackHandler",
+    "TaskProgressHandler",
+    "TaskReportHandler",
     "TaskRequestAdmissionHandler",
     "ToolSetupResultAdmissionHandler",
     "UnknownPersonRefError",

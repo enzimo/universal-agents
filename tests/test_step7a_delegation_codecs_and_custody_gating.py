@@ -757,3 +757,332 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
     assert list(manager.task_state.task_queue) == []
     assert _legacy_custody_rows() == [("task_legacy_7b", "worker_1")]
     assert may_take_pool_task(fake_worker) is True
+
+
+def test_c21_custody_timeout_race_legacy_guard_and_existing_task_context_preservation(
+    tmp_path: Path,
+) -> None:
+    """C21: guard legacy tasks, prevent timeout-after-confirmation drops, and preserve existing task_context."""
+
+    from custom_messages.contracts.routing_v1 import GatewayContext
+    from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+
+    db_path = tmp_path / "c21.db"
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    manager = TaskManager(storage_settings=storage)
+    manager.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
+    clock = _FakeClock(NOW)
+    _, gw_id, _, _, _, _ = _build_trust_and_hosts(tmp_path / "trust_c21", clock)
+    auth_a = AuthorityTokenRecord.model_validate(
+        root_task_token(
+            gw_id,
+            team=TEAM,
+            person_ref="p-alice11111111111111111",
+            root_task_id="task_root_a",
+            request_id="req_a",
+            issued=clock.now,
+        )
+    )
+    auth_b = AuthorityTokenRecord.model_validate(
+        root_task_token(
+            gw_id,
+            team=TEAM,
+            person_ref="p-bob2222222222222222222",
+            root_task_id="task_root_b",
+            request_id="req_b",
+            issued=clock.now,
+        )
+    )
+
+    # 1. Legacy task is refused by both confirm_protocol1_custody and drop_unconfirmed_protocol1_task.
+    legacy = Task(task_id="task_legacy_guard", task_type=MessageMetaType.REQUEST, problem_statement="Legacy")
+    assert manager.add_task(
+        legacy,
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", agent_signature=""),
+        MessageMeta(from_agent_name="lead_1", is_response_requested=True),
+        owner_person_id="usr_alice",
+    )
+    assert manager.confirm_protocol1_custody(
+        "task_legacy_guard",
+        custody_token=1,
+        sequence=1,
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+    ) is False
+    assert manager.drop_unconfirmed_protocol1_task(
+        "task_legacy_guard",
+        sequence=1,
+        require_unconfirmed=False,
+    ) is False
+    legacy_info = manager.get_task_info("task_legacy_guard")
+    assert legacy_info is not None and legacy_info.protocol1_custody is False
+
+    # 2. Named protocol 1 subtask with existing owner_person_id and task_context preserves BOTH on confirm.
+    named_task = Task(
+        task_id="task_named_c21",
+        parent_task_id="task_root_a",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Named",
+    )
+    assert manager.add_task(
+        named_task,
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", agent_signature=""),
+        MessageMeta(
+            from_agent_name="lead_1",
+            is_response_requested=True,
+            gateway_context=GatewayContext(task_context=auth_a, canonical_user_id="usr_alice"),
+        ),
+        owner_person_id="usr_alice",
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=format_timestamp(NOW),
+    )
+    assert manager.confirm_protocol1_custody(
+        "task_named_c21",
+        custody_token=1,
+        sequence=1,
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        owner_person_id="usr_bob",
+        task_context=auth_b,
+    ) is True
+    confirmed = manager.get_task_info("task_named_c21")
+    assert confirmed is not None
+    assert confirmed.owner_person_id == "usr_alice"
+    assert confirmed.meta.gateway_context is not None
+    assert confirmed.meta.gateway_context.task_context == auth_a
+
+    # 3. Racing timeout (sequence=None) after custody.confirmed NEVER drops the confirmed task.
+    assert manager.drop_unconfirmed_protocol1_task("task_named_c21", sequence=None) is False
+    assert manager.drop_unconfirmed_protocol1_task(
+        "task_named_c21", sequence=None, require_unconfirmed=False
+    ) is False
+    assert manager.drop_unconfirmed_protocol1_task(
+        "task_named_c21", sequence=2, require_unconfirmed=True
+    ) is False
+    assert manager.get_task_info("task_named_c21") is not None
+
+    # 4. Explicit custody.moved with sequence > custody_sequence and require_unconfirmed=False drops it.
+    assert manager.drop_unconfirmed_protocol1_task(
+        "task_named_c21", sequence=1, require_unconfirmed=False
+    ) is False
+    assert manager.drop_unconfirmed_protocol1_task(
+        "task_named_c21", sequence=2, require_unconfirmed=False
+    ) is True
+    assert manager.get_task_info("task_named_c21") is None
+
+
+def test_c22_decode_delegated_task_result_all_outcomes_and_errors_propagation(tmp_path: Path) -> None:
+    """C22: decode_delegated_task_result populates task.errors, paused detail/trigger, and file refs."""
+
+    from custom_messages.wire.trust import sign_state
+
+    clock = _FakeClock(NOW)
+    trust, _, lead_id, _, _, _ = _build_trust_and_hosts(tmp_path / "trust_c22", clock)
+    services_id = example_identity("team-services-1", "test-services-key-1", 2)
+    worker_id = example_identity("worker-host-1", "test-worker-key-1", 3)
+    worker_agent_type = next(iter(sorted(worker_id.certificate.agent_types)))
+    worker_session = sign_state(
+        {
+            "record": "agent_session",
+            "protocol": "1.0-pre",
+            "key": f"session.{INSTALLATION}.{TEAM}.s-worker-c22",
+            "writer": {
+                "type": "host",
+                "installation": INSTALLATION,
+                "runtime": services_id.certificate.runtime,
+                "membership_epoch": services_id.certificate.membership_epoch,
+                "key_id": services_id.keys.key_id,
+            },
+            "sequence": 1,
+            "issued_at": format_timestamp(clock.now),
+            "expires_at": format_timestamp(clock.now + timedelta(days=7)),
+            "body": {
+                "session": "s-worker-c22",
+                "installation": INSTALLATION,
+                "team": TEAM,
+                "agent": "worker_1",
+                "agent_type": worker_agent_type,
+                "agent_role": "worker",
+                "runtime": worker_id.certificate.runtime,
+                "placement_revision": 1,
+                "started_at": format_timestamp(clock.now),
+                "ends_at": format_timestamp(clock.now + timedelta(days=7)),
+            },
+        },
+        services_id.keys.application_key,
+    )
+    trust.add(json.dumps(worker_session, separators=(",", ":")).encode("utf-8"), now=clock.now)
+    worker_id = worker_id.with_session("worker_1", "s-worker-c22")
+    lead_agent = next(iter(sorted(lead_id.sessions)))
+    receiver = Receiver(INSTALLATION, TEAM, "agent", lead_agent, lead_id.runtime)
+
+    def _decode_outcome(task_id: str, outcome: dict[str, Any], **kwargs: Any) -> Any:
+        signed = sign_durable_frame(
+            identity=worker_id,
+            kind="task.result",
+            team=TEAM,
+            body={"task_id": task_id, "sequence": 1, "outcome": outcome},
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": lead_agent},
+            issued_at=clock.now,
+            agent="worker_1",
+        )
+        verified = _verify(trust, signed, receiver=receiver, now=clock.now)
+        return decode_delegated_task_result(verified, receiver_agent_id=lead_agent, **kwargs)
+
+    # 1. failed with explicit message
+    dec_failed = _decode_outcome(
+        "sub_fail_msg",
+        {"state": "failed", "custody_token": 1, "failure": {"category": "error", "message": "upstream 502"}},
+    )
+    assert dec_failed.progress_state is ProgressState.FAILED
+    assert dec_failed.envelope.msg_content.errors == ["upstream 502"]
+    assert dec_failed.envelope.msg_content.answer.answer == "upstream 502"
+
+    # 2. failed with omitted optional message falls back to failure.category
+    dec_failed_cat = _decode_outcome(
+        "sub_fail_cat",
+        {"state": "failed", "custody_token": 1, "failure": {"category": "deadline_reached"}},
+    )
+    assert dec_failed_cat.envelope.msg_content.errors == ["deadline_reached"]
+    assert dec_failed_cat.envelope.msg_content.answer.answer == "deadline_reached"
+
+    # 3. partial with form=="file" + answer_text_override preserves BOTH answer_text_file and outcome.missing
+    file_ref = {
+        "sha256": "A" * 43,
+        "size": 4096,
+        "media_type": "text/plain",
+        "name": "partial.txt",
+    }
+    dec_partial = _decode_outcome(
+        "sub_partial",
+        {
+            "state": "partial",
+            "custody_token": 2,
+            "answer": {"form": "file", "text_file": file_ref},
+            "missing": "Appendix C was not available.",
+        },
+        answer_text_override="Loaded partial file text.",
+    )
+    assert dec_partial.progress_state is ProgressState.PARTIAL
+    assert dec_partial.answer_text_file == file_ref
+    assert dec_partial.envelope.msg_content.answer.answer == "Loaded partial file text."
+    assert dec_partial.envelope.msg_content.errors == ["Appendix C was not available."]
+
+    # 4. cancelled preserves wire reason in errors and answer
+    dec_cancelled = _decode_outcome(
+        "sub_cancelled",
+        {"state": "cancelled", "custody_token": 1, "reason": "parent_ended"},
+    )
+    assert dec_cancelled.progress_state is ProgressState.CANCELLED
+    assert dec_cancelled.envelope.msg_content.errors == ["parent_ended"]
+    assert dec_cancelled.envelope.msg_content.answer.answer == "parent_ended"
+
+    # 5. paused reads detail or falls back to trigger (not nonexistent outcome.reason)
+    dec_paused_detail = _decode_outcome(
+        "sub_paused_detail",
+        {
+            "state": "paused",
+            "custody_token": 1,
+            "trigger": "provider_overloaded",
+            "detail": "Provider returned 529.",
+        },
+    )
+    assert dec_paused_detail.progress_state is ProgressState.PAUSED
+    assert dec_paused_detail.envelope.msg_content.answer.answer == "Provider returned 529."
+    assert dec_paused_detail.envelope.msg_content.errors is None
+
+    dec_paused_trigger = _decode_outcome(
+        "sub_paused_trigger",
+        {"state": "paused", "custody_token": 1, "trigger": "context_budget_exceeded"},
+    )
+    assert dec_paused_trigger.envelope.msg_content.answer.answer == "context_budget_exceeded"
+    assert dec_paused_trigger.envelope.msg_content.errors is None
+
+    # 6. yielded & rejected
+    dec_yielded = _decode_outcome(
+        "sub_yielded",
+        {"state": "yielded", "custody_token": 1, "reason": "handoff requested"},
+    )
+    assert dec_yielded.envelope.msg_content.answer.answer == "handoff requested"
+    assert dec_yielded.envelope.msg_content.errors is None
+
+    dec_rejected = _decode_outcome(
+        "sub_rejected",
+        {"state": "rejected", "reason": "queue_full", "detail": "Worker queue at capacity."},
+    )
+    assert dec_rejected.progress_state is ProgressState.FAILED
+    assert dec_rejected.envelope.msg_content.errors == ["Worker queue at capacity."]
+
+    # 7. End-to-end check: TaskManager.update_subtask_status propagates failed errors into parent_task_info.
+    db_path = tmp_path / "c22_tm.db"
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    manager = TaskManager(storage_settings=storage)
+    manager.set_owner_identity(lead_agent, "TeamArchitect", TEAM, "TeamArchitect")
+    parent = Task(task_id="parent_c22", task_type=MessageMetaType.REQUEST, problem_statement="Parent")
+    assert manager.add_task(
+        parent,
+        MessageHeader(from_agent_id="gateway", to_routing_path=lead_agent, agent_signature=""),
+        MessageMeta(from_agent_name="gateway", is_response_requested=True),
+        owner_person_id="usr_alice",
+    )
+    sub = Task(
+        task_id="sub_fail_msg",
+        parent_task_id="parent_c22",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Sub",
+    )
+    sub_info = manager.add_subtask(
+        "parent_c22",
+        sub,
+        MessageHeader(from_agent_id=lead_agent, to_routing_path="worker_1", agent_signature=""),
+        MessageMeta(from_agent_name=lead_agent, to_agent_name="Worker 1", is_response_requested=True),
+    )
+    assert sub_info is not None
+    sub_info.state = dec_failed.progress_state
+    sub_info.task.errors = dec_failed.envelope.msg_content.errors
+    manager.bubble_subtask_result("parent_c22", "sub_fail_msg")
+    parent_info = manager.get_task_info("parent_c22")
+    assert parent_info is not None
+    assert parent_info.task.errors and any("upstream 502" in err for err in parent_info.task.errors)
+
+
+def test_c23_is_protocol1_custody_payload_ignores_nested_dict_true(tmp_path: Path) -> None:
+    """C23: legacy tasks whose nested details contain {'protocol1_custody': True} are NOT misclassified."""
+
+    from custom_messages.contracts.task_v1 import TaskHistoryEntry
+    from storage.runtime_state_repository import _is_protocol1_custody_payload
+
+    db_path = tmp_path / "c23.db"
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    manager = TaskManager(storage_settings=storage)
+    manager.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
+
+    tricky_legacy = Task(
+        task_id="task_legacy_nested_p1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Inspect protocol1_custody metadata",
+        execution_history=[
+            TaskHistoryEntry(
+                summary="Logged diagnostic payload",
+                details={"nested": {"protocol1_custody": True}},
+            )
+        ],
+    )
+    assert manager.add_task(
+        tricky_legacy,
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", agent_signature=""),
+        MessageMeta(from_agent_name="lead_1", is_response_requested=True),
+        owner_person_id="usr_alice",
+    )
+
+    info = manager.get_task_info("task_legacy_nested_p1")
+    assert info is not None and info.protocol1_custody is False
+    snap_json = capture_task(info).model_dump_json()
+    assert '"protocol1_custody":true' in snap_json.replace(" ", "")
+    assert _is_protocol1_custody_payload(snap_json) is False
+
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT task_id, holder_agent_id FROM runtime_task_custody WHERE team_id = ?",
+            (TEAM,),
+        ).fetchall()
+    assert rows == [("task_legacy_nested_p1", "worker_1")]

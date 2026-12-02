@@ -53,17 +53,15 @@ from .table_columns import ensure_column
 
 
 def _is_protocol1_custody_payload(payload: str) -> bool:
-    """Whether a serialized ``TaskSnapshotRecord`` JSON string has ``protocol1_custody=True``."""
+    """Whether a serialized ``TaskSnapshotRecord`` JSON string has top-level ``protocol1_custody=True``."""
 
-    if '"protocol1_custody":true' in payload:
-        return True
-    if '"protocol1_custody"' not in payload:
+    if not payload:
         return False
     try:
         parsed = json.loads(payload)
     except (ValueError, TypeError):
         return False
-    return bool(isinstance(parsed, dict) and parsed.get("protocol1_custody"))
+    return isinstance(parsed, dict) and parsed.get("protocol1_custody") is True
 
 
 def _legacy_executed_task_ids(records: Mapping[tuple[str, str], str]) -> set[str]:

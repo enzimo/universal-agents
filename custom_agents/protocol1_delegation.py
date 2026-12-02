@@ -132,7 +132,7 @@ def _sanitize_choice_id(raw: str, index: int) -> str:
 def _require_team_services_sender(verified: VerifiedFrame, *, kind: str) -> None:
     if verified.certificate is None or "team_services" not in verified.certificate.roles:
         raise FrameRefused(
-            "unauthorized",
+            "wrong_sender",
             f"{kind} requires a team_services host certificate",
             at="/issuer",
         )
@@ -416,7 +416,7 @@ def decode_task_claimed(verified: VerifiedFrame) -> DecodedTaskClaimed:
         raise FrameRefused("invalid_body", "task.claimed body must be an object", at="/body")
     issuer_agent = verified.frame.issuer.agent
     if not isinstance(issuer_agent, str) or not issuer_agent.strip():
-        raise FrameRefused("unauthorized", "task.claimed requires an agent issuer", at="/issuer/agent")
+        raise FrameRefused("wrong_sender", "task.claimed requires an agent issuer", at="/issuer/agent")
     claimant_agent_type = verified.session.agent_type if verified.session is not None else None
     return DecodedTaskClaimed(
         claim_id=str(body["claim_id"]),
@@ -586,7 +586,7 @@ def decode_task_handback(verified: VerifiedFrame) -> DecodedTaskHandback:
         raise FrameRefused("invalid_body", "task.handback body must be an object", at="/body")
     issuer_agent = verified.frame.issuer.agent
     if not isinstance(issuer_agent, str) or not issuer_agent.strip():
-        raise FrameRefused("unauthorized", "task.handback requires an agent issuer", at="/issuer/agent")
+        raise FrameRefused("wrong_sender", "task.handback requires an agent issuer", at="/issuer/agent")
     raw_token = body.get("custody_token")
     token = int(raw_token) if isinstance(raw_token, int) and not isinstance(raw_token, bool) else None
     raw_interrupted = body.get("interrupted_at")
@@ -672,29 +672,48 @@ def decode_delegated_task_result(
     custody_token = int(raw_token) if isinstance(raw_token, int) and not isinstance(raw_token, bool) else None
     answer_text_file: Optional[dict[str, Any]] = None
     answer_text = ""
+    errors: Optional[list[str]] = None
 
-    if answer_text_override is not None:
-        answer_text = answer_text_override
-    elif outcome_state in {"completed", "partial"}:
+    if outcome_state in {"completed", "partial"}:
         ans = outcome.get("answer")
         if isinstance(ans, Mapping):
-            if ans.get("form") == "text":
-                answer_text = str(ans.get("text") or "")
-            elif ans.get("form") == "file" and isinstance(ans.get("text_file"), Mapping):
+            if ans.get("form") == "file" and isinstance(ans.get("text_file"), Mapping):
                 answer_text_file = dict(ans["text_file"])
+            if answer_text_override is not None:
+                answer_text = answer_text_override
+            elif ans.get("form") == "text":
+                answer_text = str(ans.get("text") or "")
+            elif answer_text_file is not None:
                 answer_text = _optional_str(body, "summary") or ""
+        elif answer_text_override is not None:
+            answer_text = answer_text_override
+        if outcome_state == "partial":
+            missing_text = _optional_str(outcome, "missing")
+            if missing_text:
+                errors = [missing_text]
     elif outcome_state == "failed":
         failure = outcome.get("failure")
-        if isinstance(failure, Mapping):
-            answer_text = str(failure.get("message") or "")
+        failure_text = (
+            (_optional_str(failure, "message") or _optional_str(failure, "category") or "Task failed.")
+            if isinstance(failure, Mapping)
+            else "Task failed."
+        )
+        answer_text = answer_text_override if answer_text_override is not None else failure_text
+        errors = [failure_text]
     elif outcome_state == "cancelled":
-        answer_text = str(outcome.get("detail") or outcome.get("reason") or "Task cancelled.")
+        cancel_text = _optional_str(outcome, "reason") or "Task cancelled."
+        answer_text = answer_text_override if answer_text_override is not None else cancel_text
+        errors = [cancel_text]
     elif outcome_state == "paused":
-        answer_text = str(outcome.get("reason") or "Task paused.")
+        paused_text = _optional_str(outcome, "detail") or _optional_str(outcome, "trigger") or "Task paused."
+        answer_text = answer_text_override if answer_text_override is not None else paused_text
     elif outcome_state == "yielded":
-        answer_text = str(outcome.get("reason") or _optional_str(body, "summary") or "Task yielded.")
+        yielded_text = _optional_str(outcome, "reason") or _optional_str(body, "summary") or "Task yielded."
+        answer_text = answer_text_override if answer_text_override is not None else yielded_text
     elif outcome_state == "rejected":
-        answer_text = str(outcome.get("detail") or outcome.get("reason") or "Task rejected.")
+        rejected_text = _optional_str(outcome, "detail") or _optional_str(outcome, "reason") or "Task rejected."
+        answer_text = answer_text_override if answer_text_override is not None else rejected_text
+        errors = [rejected_text]
 
     raw_artifacts = outcome.get("artifacts")
     artifact_refs = (
@@ -716,6 +735,7 @@ def decode_delegated_task_result(
         problem_statement="",
         task_state=[(progress_state, timestamp)],
         answer=TaskAnswer(answer=answer_text, summary=_optional_str(body, "summary") or ""),
+        errors=errors,
         attachments=decoded_attachments,
     )
     envelope = MessageEnvelope(

@@ -4233,14 +4233,13 @@ class TaskManager(
         from custom_messages.contracts.routing_v1 import GatewayContext
 
         info = self.task_state.tasks.get(task_id)
-        if info is None:
+        if info is None or not info.protocol1_custody:
             return False
         seq = int(sequence)
         if seq <= int(getattr(info, "custody_sequence", 0) or 0):
             return False
 
         prev_state = (
-            info.protocol1_custody,
             info.awaiting_custody,
             info.awaiting_custody_since,
             info.custody_token,
@@ -4249,7 +4248,6 @@ class TaskManager(
             info.owner_person_id,
             info.meta.gateway_context.model_copy(deep=True) if info.meta.gateway_context is not None else None,
         )
-        info.protocol1_custody = True
         info.awaiting_custody = False
         info.awaiting_custody_since = None
         info.custody_token = int(custody_token)
@@ -4264,7 +4262,7 @@ class TaskManager(
                     task_context=task_context,
                     canonical_user_id=info.owner_person_id,
                 )
-            else:
+            elif gw.task_context is None:
                 update: dict[str, Any] = {"task_context": task_context}
                 if info.owner_person_id is not None and not gw.canonical_user_id:
                     update["canonical_user_id"] = info.owner_person_id
@@ -4273,7 +4271,6 @@ class TaskManager(
             self._persist_runtime_state()
         except Exception:
             (
-                info.protocol1_custody,
                 info.awaiting_custody,
                 info.awaiting_custody_since,
                 info.custody_token,
@@ -4290,11 +4287,20 @@ class TaskManager(
         task_id: str,
         *,
         sequence: Optional[int] = None,
+        require_unconfirmed: bool = True,
     ) -> bool:
-        """Drop a local protocol 1 task on ``custody.moved`` or confirmation timeout without archiving it."""
+        """Drop a local protocol 1 task on ``custody.moved`` or confirmation timeout without archiving it.
+
+        When ``require_unconfirmed`` is true or ``sequence`` is ``None`` (the confirmation-wait
+        timeout path), only tasks still ``awaiting_custody`` are dropped so a racing timeout
+        never removes an already-confirmed or running task. Callers handling ``custody.moved``
+        for an already-confirmed task pass ``sequence=<int>`` with ``require_unconfirmed=False``.
+        """
 
         info = self.task_state.tasks.get(task_id)
-        if info is None:
+        if info is None or not info.protocol1_custody:
+            return False
+        if (require_unconfirmed or sequence is None) and not info.awaiting_custody:
             return False
         if sequence is not None and int(sequence) <= int(getattr(info, "custody_sequence", 0) or 0):
             return False

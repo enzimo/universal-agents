@@ -686,6 +686,13 @@ class Protocol1DurableReceiver:
             except DeferDelivery as deferred:
                 await self._handle_deferred_delivery(delivery, deferred)
                 return
+            except FrameRefused as refused:
+                await self._handle_frame_refused(
+                    delivery.message,
+                    raw_bytes=bytes(delivery.message.data),
+                    refused=refused,
+                )
+                return
         finally:
             stop_wpi.set()
             wpi_task.cancel()
