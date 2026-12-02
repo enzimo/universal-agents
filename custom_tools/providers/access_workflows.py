@@ -439,10 +439,10 @@ def _submit_batch(workflow_id: str, change_ids: list[str], reason: str, tool_con
         entries, created_waiting = _submit_changes(batch, reason)
         try:
             waiting = _pause_until_decided(batch, entries, tool_context)
-        except DurableWaitRefused:
+        except DurableWaitRefused as exc:
             for req_id in created_waiting:
                 try:
-                    batch.requests.withdraw(req_id, why="Turn cannot pause to wait for a person.")
+                    batch.requests.withdraw(req_id, why=str(exc))
                 except HandDownRefused:
                     pass
             raise

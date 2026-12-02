@@ -63,6 +63,12 @@ class UnexpectedStrandsInterruptError(RuntimeError):
     """A model turn returned an unsupported Strands interrupt instead of a durable wait."""
 
 
+UNEXPECTED_STRANDS_INTERRUPT_MESSAGE = (
+    "This request stopped because of an internal fault while a tool was running. "
+    "Send it again if you still need it."
+)
+
+
 # A turn that raises one of these handed its task on (outbox recovery paused
 # it, or model failover queued it again); the task is not failed.
 TURN_HANDED_OFF = (TurnActionRecoveryScheduled, ProviderFailoverRequeued)
@@ -88,6 +94,8 @@ def task_runtime_error_message(error: Exception) -> str:
         return error.requester_message
     if isinstance(error, (ProviderTimeoutError, ObjectiveWorkCompletionError, ProviderLimitExhausted, TaskWaitLimitReached)):
         return str(error)
+    if isinstance(error, UnexpectedStrandsInterruptError):
+        return UNEXPECTED_STRANDS_INTERRUPT_MESSAGE
     if isinstance(error, MaxTokensReachedException):
         return f"Runtime error: {MODEL_OUTPUT_LIMIT_MESSAGE}"
     return f"Runtime error: {error}"

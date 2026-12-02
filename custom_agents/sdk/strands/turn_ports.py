@@ -288,8 +288,8 @@ class EmitActivityEventOperation(Protocol):
     ) -> None: ...
 
 
-class EnsureFreshStrandsAgentForNewTurnOperation(Protocol):
-    def __call__(self, *, task_id: Optional[str]) -> bool: ...
+class BindTurnStrandsAgentOperation(Protocol):
+    def __call__(self, *, task_id: Optional[str]) -> None: ...
 
 
 class GetTaskInfoOperation(Protocol):
@@ -335,6 +335,7 @@ class PauseForDurableWaitOperation(Protocol):
         wait_request: DurableWaitRequest,
         task: Task,
         msg_meta: MessageMeta,
+        start_notes: Optional[TurnStartNotes] = ...,
     ) -> DurableWaitPaused: ...
 
 
@@ -388,7 +389,7 @@ class TurnRuntimeEffects:
         ConsumePendingProactiveGuidanceMessageOperation
     )
     emit_activity_event: EmitActivityEventOperation
-    ensure_fresh_strands_agent_for_new_turn: EnsureFreshStrandsAgentForNewTurnOperation
+    bind_turn_strands_agent: BindTurnStrandsAgentOperation
     handle_provider_failure: HandleProviderFailureOperation
     refresh_persistent_llm_override: RefreshPersistentLlmOverrideOperation
     refresh_runtime_llm_selection: RefreshRuntimeLlmSelectionOperation
@@ -397,7 +398,7 @@ class TurnRuntimeEffects:
     transform_result: Callable[[ContentType, AgentResult], AgentResult]
     publish: PublishTurnMessage
     pause_for_durable_wait: PauseForDurableWaitOperation
-    replace_corrupted_strands_agent: ReplaceCorruptedStrandsAgentOperation = lambda: None
+    replace_corrupted_strands_agent: ReplaceCorruptedStrandsAgentOperation
 
 
 class PublishTurnMessage(Protocol):
@@ -422,4 +423,4 @@ class TurnTaskOperations:
     is_plan_step_task: IsPlanStepTaskOperation
     summarize_task_history_markdown: SummarizeTaskHistoryMarkdownOperation
     objective_work_coordinator: ObjectiveWorkSessionCoordinator | None
-    get_human_interaction_blocker: Callable[[str], Optional[Dict[str, Any]]] = lambda _task_id: None
+    get_human_interaction_blocker: Callable[[str], Optional[Dict[str, Any]]]

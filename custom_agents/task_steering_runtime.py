@@ -72,11 +72,11 @@ GUIDANCE_ACCEPTED_EVENT = "task_steering_proactive_guidance_accepted"
 GUIDANCE_APPLIED_EVENT = "task_steering_proactive_guidance_applied"
 
 
-def ensure_fresh_strands_agent_for_new_turn(
+def bind_turn_strands_agent(
     agent: Any,
     *,
     task_id: Optional[str],
-) -> bool:
+) -> None:
     """Bind the turn's work record to its lane's Strands agent parts."""
 
     work = current_task_work()
@@ -89,16 +89,18 @@ def ensure_fresh_strands_agent_for_new_turn(
         from custom_agents.execution_lanes_runtime import strands_parts_for_lane
 
         work.strands = strands_parts_for_lane(agent, lane)
-        return False
+        return
     work.strands = agent._strands_parts
-    return False
 
 
 def replace_strands_agent_for_current_turn(agent: Any) -> None:
-    """Immediately discard and replace the current lane's Strands agent (C06).
+    """Discard and replace the current lane's Strands agent for future turns (C06).
 
     Called if a Strands invocation unexpectedly returns ``stop_reason ==
     "interrupt"`` so no later turn can reuse a paused SDK agent instance.
+    Leaves ``work.strands`` on the failing turn intact so ``fail_task_after_turn_error``
+    still archives the failing turn's transcript and parallel lanes never fall
+    back to the main lane's agent during error cleanup (C27).
     """
 
     lane = current_lane()
@@ -108,8 +110,6 @@ def replace_strands_agent_for_current_turn(agent: Any) -> None:
         state = getattr(agent, "_parallel_lanes", None)
         if state is not None:
             state.parts.pop(lane, None)
-        if work is not None:
-            work.strands = None
         agent._logger.warning(
             "[%s] Discarded parallel-lane Strands agent after unexpected interrupt. "
             "event=strands_agent_replaced_after_unexpected_interrupt task_id=%s lane=%s",
@@ -121,8 +121,6 @@ def replace_strands_agent_for_current_turn(agent: Any) -> None:
     previous = getattr(agent, "_strands_agent", None)
     agent._create_strands_agent()
     replacement = getattr(agent, "_strands_agent", None)
-    if work is not None:
-        work.strands = getattr(agent, "_strands_parts", None)
     agent._logger.warning(
         "[%s] Replaced main Strands agent after unexpected interrupt. "
         "event=strands_agent_replaced_after_unexpected_interrupt task_id=%s "

@@ -170,9 +170,14 @@ def _names(agent: Any, run: ToolSetupRunV1) -> dict[str, str]:
 
 
 async def stage_run(
-    agent: Any, *, task_id: str, reason: dict[str, Any], msg_meta: Any
+    agent: Any,
+    *,
+    task_id: str,
+    reason: dict[str, Any],
+    msg_meta: Any,
+    release_notes: Any = None,
 ) -> tuple[str, bool]:
-    """Persist the setup-run blocker and history entry atomically before ``ProgressState.WAITING`` is saved.
+    """Persist the setup-run blocker, history entry, and optional start-note release before ``WAITING``.
 
     Returns ``(run_id, recorded)`` where ``recorded`` is False if the task left
     this agent's custody or became terminal during the write. Saving the record
@@ -208,6 +213,7 @@ async def stage_run(
                 },
                 entry_type=TaskHistoryType.QUERY_EVENT,
                 importance=TaskHistoryImportance.HIGH,
+                release_notes=release_notes,
             )
         )
     )

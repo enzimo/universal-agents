@@ -27,7 +27,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND
 from runtime_hosting.turn_context import turn_scoped
+
+# Durable wait kind identifiers shared across tool providers and agent runtime.
+TOOL_SETUP_RUN_KIND = "tool_setup_run"
+TIMED_WAIT_KIND = "timed_wait"
 
 if TYPE_CHECKING:
     from custom_agents.strands_agent import UniversalAgent
@@ -175,41 +180,27 @@ DEFAULT_CANNOT_PAUSE_REASON = (
 # creates external Inbox requests, runs, or workflows (C22).
 _INCOMPATIBLE_WAIT_REASONS: dict[tuple[str, str], str] = {
     (
-        "tool_setup_run",
-        "access_request",
+        TOOL_SETUP_RUN_KIND,
+        ACCESS_REQUEST_INTERRUPT_KIND,
     ): (
         "This task is already waiting for tool setup to finish. End this turn; "
         "the task continues when setup ends, and you can ask then."
     ),
     (
-        "tool_setup_run",
-        "tool_setup_run",
+        TOOL_SETUP_RUN_KIND,
+        TOOL_SETUP_RUN_KIND,
     ): (
         "This task is already waiting for tool setup to finish. End this turn; "
         "the task continues when setup ends, and you can start another setup then."
     ),
     (
-        "access_request",
-        "tool_setup_run",
+        ACCESS_REQUEST_INTERRUPT_KIND,
+        TOOL_SETUP_RUN_KIND,
     ): (
         "This task is already waiting for an access decision. End this turn; "
         "the task continues when that decision arrives, and you can set up tools then."
     ),
 }
-
-
-def can_pause_turn() -> bool:
-    """Whether the active task turn is allowed to pause and wait."""
-
-    work = _task_work.get()
-    return bool(work is not None and work.task_id and work.can_pause)
-
-
-def existing_wait_kind() -> str | None:
-    """The wait kind the active task already holds at turn start, or None."""
-
-    work = _task_work.get()
-    return work.existing_wait_kind if work is not None else None
 
 
 def _check_can_start_durable_wait_locked(

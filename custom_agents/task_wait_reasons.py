@@ -161,12 +161,10 @@ class SavedWork:
     """One agent's saved work with the records the rules read indexed once.
 
     Built per check, so one pass is linear in the size of the snapshot rather
-    than scanning every map for every task. ``owner_agent_id`` is the agent
-    process that saved it; the snapshot itself does not name it.
+    than scanning every map for every task.
     """
 
     snapshot: RuntimeSnapshotV3
-    owner_agent_id: str
     tasks: Mapping[str, TaskSnapshotRecord]
     queued: frozenset[str]
     parents_with_open_delegations: frozenset[str]
@@ -188,7 +186,6 @@ class SavedWork:
         cls,
         snapshot: RuntimeSnapshotV3,
         *,
-        owner_agent_id: str,
         now: datetime | None = None,
     ) -> SavedWork:
         moment = (now or utc_now()).astimezone(timezone.utc)
@@ -215,7 +212,6 @@ class SavedWork:
                 latest[batch.source_task_id] = (batch_moment, batch.status)
         return cls(
             snapshot=snapshot,
-            owner_agent_id=owner_agent_id,
             tasks=tasks,
             queued=frozenset(snapshot.task_queue),
             parents_with_open_delegations=frozenset(

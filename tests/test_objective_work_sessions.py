@@ -6,6 +6,7 @@ import logging
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -1517,3 +1518,332 @@ def test_a_fired_work_session_opens_inside_one_task_operation(tmp_path: Path) ->
     stored = manager.get_objective(objective.objective_id)
     assert ObjectiveEventType.WORK_SESSION_STARTED in [event.event_type for event in stored.event_log]
     assert manager.get_task_info("task_work_window_lane").meta.objective_work_session_id
+
+
+# -- C02 & C15: Objective work-session enforcement across durable waits ------------------------
+
+
+def _work_session_executor(
+    manager: TaskManager,
+    *,
+    invoke: Any,
+    model: Any = None,
+    guidance: list[str] | None = None,
+    pause_calls: list[Any] | None = None,
+    committed: list[Any] | None = None,
+):
+    from collections import deque
+    from custom_agents.durable_wait_runtime import DurableWaitPaused
+    from tests.test_runtime_owner_boundaries import build_turn_owner
+
+    guidance_queue = deque(guidance or [""])
+    pauses = pause_calls if pause_calls is not None else []
+    commits = committed if committed is not None else []
+
+    async def fake_pause(**kwargs):
+        pauses.append(kwargs)
+        req = kwargs["wait_request"]
+        return DurableWaitPaused(task_id=kwargs["task"].task_id, kind=req.kind, wait_id=req.wait_id)
+
+    executor, _ = build_turn_owner(
+        invoke=invoke,
+        model=model,
+        guidance=guidance_queue,
+        committed=commits,
+        cleared=[],
+        task_operations={
+            "runtime": manager.operations_runtime,
+            "objective_work_coordinator": manager.objective_work_coordinator,
+            "read_runtime_resume_directive": manager.read_runtime_resume_directive,
+            "read_partial_tool_call_limit": manager.read_partial_tool_call_limit,
+            "release_turn_start_notes": manager.release_turn_start_notes,
+            "record_turn_work": manager.record_turn_work,
+            "count_started_waits": manager.count_started_waits,
+            "get_task_info": manager.get_task_info,
+            "get_human_interaction_blocker": lambda task_id: manager.task_state.human_interaction_blockers.get(task_id),
+        },
+        effect_overrides={
+            "pause_for_durable_wait": fake_pause,
+        },
+    )
+    return executor
+
+
+def test_c02_objective_work_session_keeps_durable_pause_at_boundary_and_yields_before_model_on_resume(
+    tmp_path: Path,
+) -> None:
+    """C02: Turn 1 pauses at its budget boundary (keeping the pause and recording usage);
+    Turn 2 yields at the pre-model boundary without running material work and forwards
+    the resume directive + mid-turn guidance into the checkpoint-only pass."""
+
+    from custom_agents.durable_wait_runtime import DurableWaitPaused
+    from custom_tools.runtime_context import request_durable_wait, task_work
+
+    manager = _manager(tmp_path, policy=True)
+    task, objective = _objective(manager)
+    manager.objective_work_coordinator.enable_policy(
+        objective.objective_id,
+        profile_name="daily",
+        accepted_by_task_id=task.task_id,
+        acceptance_summary="Use bounded work windows.",
+    )
+    session = manager.objective_work_coordinator.start_session(
+        objective.objective_id, task_id=task.task_id
+    )
+    manager.objective_work_coordinator.record_skill_activation(
+        task.task_id, "long-horizon-plan-execution"
+    )
+    meta = MessageMeta(conversation_id="conversation", objective_work_session_id=session.session_id)
+
+    # Turn 1: hits material-work token limit AND requests a durable wait -> keeps the pause.
+    async def turn1_invoke(prompt: Any, **_kwargs: Any):
+        request_durable_wait(
+            kind="access_request",
+            wait_id="req-obj-1",
+            reason={"kind": "access_request", "access_request_id": "req-obj-1"},
+            tool_name="request_access",
+        )
+        return SimpleNamespace(
+            stop_reason="limit_total_tokens",
+            metrics=SimpleNamespace(
+                latest_agent_invocation=SimpleNamespace(
+                    usage={"inputTokens": 35_000, "outputTokens": 5_000, "totalTokens": 40_000},
+                    cycles=[object()] * 8,
+                )
+            ),
+            structured_output=None,
+        )
+
+    pauses: list[Any] = []
+    exec1 = _work_session_executor(manager, invoke=turn1_invoke, guidance=[""], pause_calls=pauses)
+    with task_work(task.task_id):
+        out1 = asyncio.run(exec1.process_llm_interaction(task, MessageHeader(), meta))
+
+    assert isinstance(out1, DurableWaitPaused)
+    assert len(pauses) == 1
+    persisted = manager.objective_work_repository.get_session(
+        session.session_id, owner_agent_id=session.owner_agent_id
+    )
+    assert persisted is not None
+    assert persisted.status == ObjectiveWorkSessionStatus.YIELD_REQUESTED
+    assert persisted.total_tokens_used == 40_000
+
+    # Turn 2 resumes with a wait-decision note and mid-turn user guidance.
+    manager.append_runtime_resume_directive(task.task_id, "Access request req-obj-1 was granted.")
+    prompts_seen: list[str] = []
+
+    async def turn2_invoke(prompt: Any, **kwargs: Any):
+        text = prompt if isinstance(prompt, str) else str(prompt)
+        prompts_seen.append(text)
+        assert text.startswith("CHECKPOINT-ONLY BOUNDED OBJECTIVE PASS"), (
+            "must run checkpoint-only pass without starting material work"
+        )
+        assert kwargs["limits"] == {"turns": 2, "total_tokens": 10_000}
+        manager.objective_work_coordinator.checkpoint(
+            session.session_id,
+            observe="Approval arrived and user guidance was captured at boundary.",
+            orient="Material-work budget was already exhausted before resume.",
+            decide="Yield cleanly with OODA checkpoint.",
+            act="Record checkpoint.",
+            health=ObjectiveHealthDisposition.ON_TRACK,
+            evidence_delta=["req-obj-1 approved"],
+            next_subgoal="Act on approval in next session.",
+        )
+        return SimpleNamespace(
+            stop_reason="end_turn",
+            metrics=SimpleNamespace(
+                latest_agent_invocation=SimpleNamespace(
+                    usage={"inputTokens": 1_000, "outputTokens": 500, "totalTokens": 1_500},
+                    cycles=[object()],
+                )
+            ),
+        )
+
+    exec2 = _work_session_executor(
+        manager,
+        invoke=turn2_invoke,
+        guidance=["- Focus on the Europe region next."],
+    )
+    with task_work(task.task_id):
+        out2 = asyncio.run(exec2.process_llm_interaction(task, MessageHeader(), meta))
+
+    assert isinstance(out2, Task) and out2.task_type == MessageMetaType.RESPONSE
+    assert "objective_work_session_yield" in (out2.errors or [])
+    assert len(prompts_seen) == 1
+    assert "Access request req-obj-1 was granted." in prompts_seen[0]
+    assert "Focus on the Europe region next." in prompts_seen[0]
+    assert manager.read_runtime_resume_directive(task.task_id) is None
+    final_session = manager.objective_work_repository.get_session(
+        session.session_id, owner_agent_id=session.owner_agent_id
+    )
+    assert final_session is not None
+    assert final_session.status == ObjectiveWorkSessionStatus.CHECKPOINTED
+    assert final_session.total_tokens_used == 41_500
+
+
+def test_c02_objective_work_session_deadline_elapsed_during_durable_wait_yields_before_model(
+    tmp_path: Path,
+) -> None:
+    """C02: when safe_deadline_at passes while a task sits in a durable wait, the resumed turn
+    yields at the pre-model boundary without running material work."""
+
+    from datetime import datetime, timedelta, timezone
+    from custom_tools.runtime_context import task_work
+
+    manager = _manager(tmp_path, policy=True)
+    task, objective = _objective(manager)
+    manager.objective_work_coordinator.enable_policy(
+        objective.objective_id,
+        profile_name="daily",
+        accepted_by_task_id=task.task_id,
+        acceptance_summary="Use bounded work windows.",
+    )
+    session = manager.objective_work_coordinator.start_session(
+        objective.objective_id, task_id=task.task_id
+    )
+    manager.objective_work_coordinator.record_skill_activation(
+        task.task_id, "long-horizon-plan-execution"
+    )
+    # Reload after skill activation so saving the elapsed deadline preserves activated_skills.
+    session = manager.objective_work_repository.get_session(
+        session.session_id, owner_agent_id=session.owner_agent_id
+    )
+    assert session is not None
+    # Simulate safe_deadline_at passing while waiting on a durable wait.
+    past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    session.safe_deadline_at = past
+    manager.objective_work_repository.save_session(session)
+
+    meta = MessageMeta(conversation_id="conversation", objective_work_session_id=session.session_id)
+    calls: list[str] = []
+
+    async def checkpoint_only_invoke(prompt: Any, **_kwargs: Any):
+        calls.append(str(prompt))
+        assert str(prompt).startswith("CHECKPOINT-ONLY BOUNDED OBJECTIVE PASS")
+        manager.objective_work_coordinator.checkpoint(
+            session.session_id,
+            observe="Wall-clock safe deadline elapsed during wait.",
+            orient="No material work remaining.",
+            decide="Yield cleanly.",
+            act="Save checkpoint.",
+            health=ObjectiveHealthDisposition.ON_TRACK,
+            evidence_delta=[],
+            next_subgoal="Resume in next window.",
+        )
+        return SimpleNamespace(stop_reason="end_turn", metrics=None)
+
+    exec_resumed = _work_session_executor(manager, invoke=checkpoint_only_invoke, guidance=[""])
+    with task_work(task.task_id):
+        out = asyncio.run(exec_resumed.process_llm_interaction(task, MessageHeader(), meta))
+
+    assert isinstance(out, Task) and "objective_work_session_yield" in (out.errors or [])
+    assert len(calls) == 1
+    persisted = manager.objective_work_repository.get_session(
+        session.session_id, owner_agent_id=session.owner_agent_id
+    )
+    assert persisted is not None and persisted.status == ObjectiveWorkSessionStatus.CHECKPOINTED
+
+
+def test_c02_objective_work_session_resumed_turn_checks_required_skills_and_drops_decision(
+    tmp_path: Path,
+) -> None:
+    """C02/C25: a resumed turn with remaining budget still checks required skills at completion
+    and yields with a degraded checkpoint instead of delivering an unverified final decision."""
+
+    from custom_agents.structured_llm_messages import (
+        StructuredAgentTurnDecision,
+        StructuredTaskPayload,
+        TaskResponseAction,
+    )
+    from custom_tools.runtime_context import task_work
+
+    manager = _manager(tmp_path, policy=True)
+    task, objective = _objective(manager)
+    manager.objective_work_coordinator.enable_policy(
+        objective.objective_id,
+        profile_name="daily",
+        accepted_by_task_id=task.task_id,
+        acceptance_summary="Use bounded work windows.",
+    )
+    session = manager.objective_work_coordinator.start_session(
+        objective.objective_id, task_id=task.task_id
+    )
+    # Intentionally do NOT activate the required skill ("long-horizon-plan-execution").
+    meta = MessageMeta(conversation_id="conversation", objective_work_session_id=session.session_id)
+    decision = StructuredAgentTurnDecision(
+        actions=[TaskResponseAction(task=StructuredTaskPayload(task_type=MessageMetaType.RESPONSE, answer="Premature."))]
+    )
+
+    async def invoke_without_skills(_prompt: Any, **_kwargs: Any):
+        return SimpleNamespace(stop_reason="end_turn", structured_output=decision, metrics=None)
+
+    committed: list[Any] = []
+    executor = _work_session_executor(
+        manager, invoke=invoke_without_skills, guidance=["", ""], committed=committed
+    )
+    with task_work(task.task_id):
+        out = asyncio.run(executor.process_llm_interaction(task, MessageHeader(), meta))
+
+    assert committed == [], "final decision must be dropped when required skills were never activated"
+    assert isinstance(out, Task) and "objective_work_session_yield" in (out.errors or [])
+    assert any("long-horizon-plan-execution" in err for err in (out.errors or []))
+    snapshot = manager.objective_work_coordinator.snapshot(objective.objective_id)
+    assert snapshot["checkpoints"][0]["degraded"] is True
+
+
+def test_c15_objective_work_session_accounts_usage_when_invoke_raises_after_pending_wait(
+    tmp_path: Path,
+) -> None:
+    """C15: if Strands invoke raises after a tool already requested a durable wait (so turn.result
+    is None), _complete_turn still accounts elapsed time and tool calls to the Objective work session."""
+
+    from custom_agents.durable_wait_runtime import DurableWaitPaused
+    from custom_tools.runtime_context import request_durable_wait, task_work
+
+    manager = _manager(tmp_path, policy=True)
+    task, objective = _objective(manager)
+    manager.objective_work_coordinator.enable_policy(
+        objective.objective_id,
+        profile_name="daily",
+        accepted_by_task_id=task.task_id,
+        acceptance_summary="Use bounded work windows.",
+    )
+    session = manager.objective_work_coordinator.start_session(
+        objective.objective_id, task_id=task.task_id
+    )
+    manager.objective_work_coordinator.record_skill_activation(
+        task.task_id, "long-horizon-plan-execution"
+    )
+    meta = MessageMeta(conversation_id="conversation", objective_work_session_id=session.session_id)
+
+    fake_model = SimpleNamespace(callback_handler=None, messages=[])
+
+    async def invoke_wait_then_raise(_prompt: Any, **_kwargs: Any):
+        cb = fake_model.callback_handler
+        assert callable(cb), "invoke_with_tool_stop must attach the turn callback handler on the model"
+        cb(current_tool_use={"toolUseId": "tu-1", "name": "request_access"})
+        request_durable_wait(
+            kind="access_request",
+            wait_id="req-c15",
+            reason={"kind": "access_request", "access_request_id": "req-c15"},
+            tool_name="request_access",
+        )
+        raise RuntimeError("transient SDK teardown error after wait requested")
+
+    fake_model.invoke_async = invoke_wait_then_raise
+
+    pauses: list[Any] = []
+    executor = _work_session_executor(
+        manager, invoke=invoke_wait_then_raise, model=fake_model, guidance=[""], pause_calls=pauses
+    )
+    with task_work(task.task_id):
+        out = asyncio.run(executor.process_llm_interaction(task, MessageHeader(), meta))
+
+    assert isinstance(out, DurableWaitPaused)
+    assert len(pauses) == 1
+    persisted = manager.objective_work_repository.get_session(
+        session.session_id, owner_agent_id=session.owner_agent_id
+    )
+    assert persisted is not None
+    assert persisted.tool_calls_used == 1
+    assert persisted.active_seconds_used > 0.0

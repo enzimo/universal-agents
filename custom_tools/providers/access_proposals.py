@@ -888,12 +888,10 @@ def submit_and_wait(agent: Any, build: Callable[[], AccessProposalV1], tool_cont
                     tool_name=tool_name,
                     tool_use_id=tool_use_id,
                 )
-            except DurableWaitRefused:
+            except DurableWaitRefused as exc:
                 if existing is None:
                     try:
-                        runtime_requests(agent).withdraw(
-                            request.request_id, why="Turn cannot pause to wait for a person."
-                        )
+                        runtime_requests(agent).withdraw(request.request_id, why=str(exc))
                     except HandDownRefused:
                         pass
                 raise

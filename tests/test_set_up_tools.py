@@ -1121,7 +1121,7 @@ async def test_c22_llm_turn_executor_populates_existing_wait_kind_from_task_bloc
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
-    from custom_tools.runtime_context import existing_wait_kind
+    from custom_tools.runtime_context import current_task_work
     from tests.test_runtime_owner_boundaries import build_turn_owner
 
     observed: list[str | None] = []
@@ -1130,7 +1130,8 @@ async def test_c22_llm_turn_executor_populates_existing_wait_kind_from_task_bloc
     )
 
     async def invoke(prompt, **kwargs):
-        observed.append(existing_wait_kind())
+        work = current_task_work()
+        observed.append(work.existing_wait_kind if work is not None else None)
         return SimpleNamespace(stop_reason="end_turn", structured_output=decision)
 
     executor, _ = build_turn_owner(

@@ -63,8 +63,8 @@ def turn_executor_for(subject) -> LLMTurnExecutor:
         requeue_task_after_failover=lambda **kwargs: (
             model_failover_runtime.requeue_task_after_failover(subject, **kwargs)
         ),
-        ensure_fresh_strands_agent_for_new_turn=lambda **kwargs: (
-            task_steering_runtime.ensure_fresh_strands_agent_for_new_turn(
+        bind_turn_strands_agent=lambda **kwargs: (
+            task_steering_runtime.bind_turn_strands_agent(
                 subject, **kwargs
             )
         ),

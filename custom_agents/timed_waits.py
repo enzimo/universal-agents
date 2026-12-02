@@ -18,10 +18,8 @@ from typing import Any
 
 from custom_messages.contracts.schedule_v1 import ScheduledMessage, is_recurring_schedule
 from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY
+from custom_tools.runtime_context import TIMED_WAIT_KIND
 from runtime_settings.timed_waits import TimedWaitLimits
-
-# Durable wait / blocker record kind (defined once).
-TIMED_WAIT_KIND = "timed_wait"
 
 # Tool names and catalog tool ids.
 WAIT_TOOL_NAME = "wait"

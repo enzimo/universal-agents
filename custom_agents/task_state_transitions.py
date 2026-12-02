@@ -15,9 +15,11 @@ from custom_agents.execution_lanes import lane_for_task
 from custom_agents.task_human_interaction_blockers import is_wait_blocker
 from custom_agents.task_queue_safety import is_ready
 from custom_agents.task_runtime_state import (
+    TurnStartNotes,
     add_runtime_resume_directive,
-    restore_runtime_resume_directive,
-    snapshot_runtime_resume_directive,
+    release_turn_start_notes,
+    restore_turn_start_notes,
+    snapshot_turn_start_notes,
 )
 from custom_messages.contracts.task_v1 import TaskHistoryEntry
 from custom_messages.enums import (
@@ -130,10 +132,11 @@ def record_blocker_with_history(
     history_details: dict[str, Any],
     entry_type: TaskHistoryType = TaskHistoryType.QUERY_EVENT,
     importance: TaskHistoryImportance = TaskHistoryImportance.HIGH,
+    release_notes: TurnStartNotes | None = None,
 ) -> bool:
-    """Persist a task history entry and blocker record together in one runtime-state write.
+    """Persist a task history entry, blocker record, and optional start-note release in one write.
 
-    Rolls back both in-memory mutations if persistence raises (while this agent
+    Rolls back every in-memory mutation if persistence raises (while this agent
     still holds the same ``TaskInfo``), and returns ``False`` if custody of this
     task was released during the write (``TaskCustodyTakenOver``).
     """
@@ -154,8 +157,16 @@ def record_blocker_with_history(
 
     had_blocker = task_id in host.task_state.human_interaction_blockers
     previous_blocker = host.task_state.human_interaction_blockers.get(task_id)
+    notes_task_id = release_notes.task_id if release_notes is not None else task_id
+    previous_notes = (
+        snapshot_turn_start_notes(host.task_state, notes_task_id)
+        if release_notes is not None
+        else None
+    )
     task_info.task.execution_history.append(entry)
     host.task_state.human_interaction_blockers[task_id] = dict(blocker)
+    if release_notes is not None:
+        release_turn_start_notes(host.task_state, release_notes, host._logger)
     try:
         host._persist_runtime_state()
     except Exception:
@@ -166,8 +177,87 @@ def record_blocker_with_history(
                 host.task_state.human_interaction_blockers[task_id] = previous_blocker
             else:
                 host.task_state.human_interaction_blockers.pop(task_id, None)
+            if previous_notes is not None:
+                restore_turn_start_notes(host.task_state, notes_task_id, previous_notes)
         raise
     return bool(host.get_task_info(task_id) is task_info)
+
+
+def transition_task_to_waiting(
+    manager: Any,
+    task_id: str,
+    timestamp: str,
+    *,
+    release_notes: TurnStartNotes | None = None,
+) -> bool:
+    """Atomically transition ``task_id`` to ``WAITING`` and release ``release_notes`` in one write.
+
+    Used when a turn gives way to an existing wait record (so no new blocker is
+    written, but the turn's start notes must still be released atomically with
+    the state change and rolled back if persistence fails).
+    """
+
+    task_info = manager.get_task_info(task_id)
+    if task_info is None:
+        return False
+    if not manager.can_transition_task_state(task_id, ProgressState.WAITING):
+        return False
+    previous_state = task_info.state
+    state_entry = build_task_history_entry(
+        manager,
+        task_id,
+        f"State changed from {previous_state.value} to {ProgressState.WAITING.value}.",
+        entry_type=TaskHistoryType.STATE_CHANGE,
+        importance=TaskHistoryImportance.NORMAL,
+        timestamp=timestamp,
+        details={"from_state": previous_state.value, "to_state": ProgressState.WAITING.value},
+    )
+    if state_entry is None:
+        return False
+
+    notes_task_id = release_notes.task_id if release_notes is not None else task_id
+    previous_notes = (
+        snapshot_turn_start_notes(manager.task_state, notes_task_id)
+        if release_notes is not None
+        else None
+    )
+    previous_states_count = len(task_info.task.task_state)
+    previous_history_count = len(task_info.task.execution_history)
+    previous_queue = deque(manager.task_state.task_queue)
+    previous_waiting = set(manager.task_state.waiting_top_level_task_ids)
+    previous_current = manager.task_state.current_in_progress_task_id
+    previous_final_review = set(manager.plan_state.final_review_pending_task_ids)
+
+    try:
+        if release_notes is not None:
+            release_turn_start_notes(manager.task_state, release_notes, manager._logger)
+        task_info.update_state(ProgressState.WAITING, timestamp)
+        task_info.task.execution_history.append(state_entry)
+        apply_task_state_tracking(manager, task_info, ProgressState.WAITING, timestamp)
+        manager._persist_runtime_state()
+    except Exception:
+        if manager.get_task_info(task_id) is task_info:
+            if previous_notes is not None:
+                restore_turn_start_notes(manager.task_state, notes_task_id, previous_notes)
+            task_info.state = previous_state
+            del task_info.task.task_state[previous_states_count:]
+            del task_info.task.execution_history[previous_history_count:]
+            manager.task_state.task_queue = previous_queue
+            manager.task_state.waiting_top_level_task_ids = previous_waiting
+            manager.task_state.current_in_progress_task_id = previous_current
+            manager.plan_state.final_review_pending_task_ids = previous_final_review
+        raise
+    if manager.get_task_info(task_id) is not task_info:
+        return False
+    try:
+        manager._sync_plan_from_task(task_id, create=False)
+    except Exception:
+        logger.warning(
+            "Task moved to WAITING, but plan sync failed. event=wait_transition_plan_sync_failed task_id=%s",
+            task_id,
+            exc_info=True,
+        )
+    return True
 
 
 def _commit_note_accept_and_enqueue(
@@ -182,6 +272,7 @@ def _commit_note_accept_and_enqueue(
     entry_type: TaskHistoryType = TaskHistoryType.QUERY_EVENT,
     wait_kind: str | None = None,
     wait_id: str | None = None,
+    release_notes: TurnStartNotes | None = None,
 ) -> bool:
     """Single-write atomic transition: optional blocker clear + directive + history + ACCEPTED + enqueue.
 
@@ -249,7 +340,17 @@ def _commit_note_accept_and_enqueue(
     if note_entry is None or state_entry is None:
         return False
 
-    previous_directive = snapshot_runtime_resume_directive(manager.task_state, task_id)
+    previous_notes = snapshot_turn_start_notes(manager.task_state, task_id)
+    extra_notes_task_id = (
+        release_notes.task_id
+        if release_notes is not None and release_notes.task_id != task_id
+        else None
+    )
+    previous_extra_notes = (
+        snapshot_turn_start_notes(manager.task_state, extra_notes_task_id)
+        if extra_notes_task_id is not None
+        else None
+    )
     previous_states_count = len(task_info.task.task_state)
     previous_history_count = len(task_info.task.execution_history)
     previous_queue = deque(manager.task_state.task_queue)
@@ -262,7 +363,9 @@ def _commit_note_accept_and_enqueue(
             return
         if previous_blocker is not None:
             manager.task_state.human_interaction_blockers[task_id] = previous_blocker
-        restore_runtime_resume_directive(manager.task_state, task_id, previous_directive)
+        restore_turn_start_notes(manager.task_state, task_id, previous_notes)
+        if extra_notes_task_id is not None and previous_extra_notes is not None:
+            restore_turn_start_notes(manager.task_state, extra_notes_task_id, previous_extra_notes)
         task_info.state = previous_state
         del task_info.task.task_state[previous_states_count:]
         del task_info.task.execution_history[previous_history_count:]
@@ -274,6 +377,8 @@ def _commit_note_accept_and_enqueue(
     try:
         if previous_blocker is not None:
             manager.task_state.human_interaction_blockers.pop(task_id, None)
+        if release_notes is not None:
+            release_turn_start_notes(manager.task_state, release_notes, manager._logger)
         add_runtime_resume_directive(manager.task_state, task_id, note)
         task_info.task.execution_history.append(note_entry)
         task_info.update_state(ProgressState.ACCEPTED, timestamp)
@@ -370,8 +475,9 @@ def requeue_task_with_note(
     timestamp: str,
     front: bool = True,
     entry_type: TaskHistoryType = TaskHistoryType.QUERY_EVENT,
+    release_notes: TurnStartNotes | None = None,
 ) -> bool:
-    """Atomically save a directive and history entry, move to ACCEPTED, and enqueue in one write."""
+    """Atomically save a directive and history entry, release start notes, move to ACCEPTED, and enqueue."""
 
     return _commit_note_accept_and_enqueue(
         manager,
@@ -382,6 +488,7 @@ def requeue_task_with_note(
         timestamp=timestamp,
         front=front,
         entry_type=entry_type,
+        release_notes=release_notes,
     )
 
 
@@ -391,4 +498,5 @@ __all__ = [
     "record_blocker_with_history",
     "requeue_task_with_note",
     "resume_wait_from_note",
+    "transition_task_to_waiting",
 ]

@@ -82,7 +82,7 @@ def build_turn_owner(
         set_active_execution_context=lambda task_id: ToolStop(agent_id="independent", task_id=task_id),
         select_turn_model=lambda task_id: None,
         clear_active_execution_context=lambda: cleared.append(True),
-        ensure_fresh_strands_agent_for_new_turn=lambda **kwargs: False,
+        bind_turn_strands_agent=lambda **kwargs: None,
         reset_llm_conversation=lambda: None,
         refresh_skills_plugins=lambda: None,
         resolved_max_tool_calls_per_task=lambda: None,

@@ -1,10 +1,10 @@
 """Record changes run first in a model step; a failed one skips the step's later calls.
 
 Real pieces: Strands agents on the locked SDK version, with the executor
-(``custom_agents.sdk.strands.changes_first``), Strands' own interrupt, resume
-and structured-output handling, and a hook that denies a call the way the
-access hook does. Only the model is scripted. These tests also guard the
-private SDK names the executor uses.
+(``custom_agents.sdk.strands.changes_first``), durable wait stopping
+(``DurableWaitStopHook``), structured-output handling, and a hook that denies a
+call the way the access hook does. Only the model is scripted. These tests also
+guard the private SDK names the executor uses.
 """
 
 from __future__ import annotations
@@ -19,11 +19,9 @@ import pytest
 from pydantic import BaseModel
 from strands import Agent, tool
 from strands.hooks import BeforeToolCallEvent, HookProvider, HookRegistry
-from strands.interrupt import _InterruptState
 from strands.models.model import Model
 from strands.tools.executors import ConcurrentToolExecutor
 from strands.tools.executors._executor import ToolExecutor
-from strands.types.tools import ToolContext
 
 from custom_agents.default_tools import builtin_tool_catalog
 from custom_agents.sdk.strands.changes_first import (
@@ -65,13 +63,17 @@ def change_b() -> str:
     return "saved"
 
 
-@tool(context=True)
-def change_after_approval(tool_context: ToolContext) -> str:
-    """A record change that waits for a person's decision first."""
-    CALLS.append("change_after_approval:start")
-    answer = tool_context.interrupt("test-approval", reason={"why": "approval"})
-    CALLS.append(f"change_after_approval:{answer}")
-    return "saved after approval"
+@tool
+def change_after_approval() -> str:
+    """A record change that requests a durable wait for a person's decision first."""
+    CALLS.append("change_after_approval:wait")
+    request_durable_wait(
+        kind="access_request",
+        wait_id="req-approval-1",
+        reason={"kind": "access_request", "access_request_id": "req-approval-1"},
+        tool_name="change_after_approval",
+    )
+    return json.dumps({"status": "waiting", "request_id": "req-approval-1"})
 
 
 TOOLS = [read_note, change_a, change_b, change_after_approval]
@@ -211,30 +213,31 @@ def test_a_denied_other_call_does_not_stop_the_changes() -> None:
     assert results[0]["status"] == "error" and not not_run(results[0])
 
 
-def test_skipped_calls_never_run_after_a_paused_change_resumes() -> None:
-    agent = make_agent([("read_note", {}), ("change_after_approval", {}), ("change_b", {})])
+def test_skipped_calls_never_run_when_a_record_change_requests_a_durable_wait() -> None:
+    """C28: a record change that starts a durable wait runs first and skips later calls without Strands interrupts."""
+    CALLS.clear()
+    model = ScriptedModel([("read_note", {}), ("change_after_approval", {}), ("change_b", {})])
+    agent = Agent(
+        model=model,
+        tools=TOOLS,
+        callback_handler=None,
+        hooks=[DurableWaitStopHook()],
+        tool_executor=ChangesFirstToolExecutor(
+            record_kind_of,
+            pauses_turn_of=lambda name, _args: name == "change_after_approval",
+        ),
+    )
 
-    paused = asyncio.run(agent.invoke_async("go"))
+    with task_work("t-change-wait", can_pause=True):
+        paused = asyncio.run(agent.invoke_async("go"))
 
-    assert paused.stop_reason == "interrupt"
-    assert CALLS == ["change_after_approval:start"]
-    pending = agent._interrupt_state.pending_tool_execution
-    assert {result["toolUseId"] for result in pending.completed_tool_results} == {"call-0", "call-2"}
-    # A session manager stores the pause and restores it before the resume.
-    agent._interrupt_state = _InterruptState.from_dict(json.loads(json.dumps(agent._interrupt_state.to_dict())))
-
-    interrupt = paused.interrupts[0]
-    asyncio.run(agent.invoke_async([{"interruptResponse": {"interruptId": interrupt.id, "response": "approved"}}]))
-
-    # Strands starts the paused call again; the skipped calls never run.
-    assert CALLS == [
-        "change_after_approval:start",
-        "change_after_approval:start",
-        "change_after_approval:approved",
-    ]
+    assert paused.stop_reason == "end_turn"
+    assert model.steps == 1
+    assert CALLS == ["change_after_approval:wait"]
     results = {result["toolUseId"]: result for result in step_results(agent)}
-    assert not_run(results["call-0"]) and not_run(results["call-2"])
     assert results["call-1"]["status"] == "success"
+    assert results["call-0"]["status"] == "error" and results["call-0"]["content"][0]["text"] == NOT_RUN_WAIT_TEXT
+    assert results["call-2"]["status"] == "error" and results["call-2"]["content"][0]["text"] == NOT_RUN_WAIT_TEXT
 
 
 def test_a_turn_decision_skipped_with_the_step_is_asked_for_again() -> None:

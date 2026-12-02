@@ -336,10 +336,10 @@ def _decide_and_apply(
                     tool_name="apply_change",
                     tool_use_id=tool_use_id or "",
                 )
-            except DurableWaitRefused:
+            except DurableWaitRefused as exc:
                 if created_request:
                     try:
-                        requests.withdraw(request.request_id, why="Turn cannot pause to wait for a person.")
+                        requests.withdraw(request.request_id, why=str(exc))
                     except HandDownRefused:
                         pass
                 raise

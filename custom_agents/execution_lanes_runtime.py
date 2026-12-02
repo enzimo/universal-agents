@@ -388,7 +388,7 @@ def strands_parts_for_lane(agent: Any, lane: Optional[str]) -> StrandsParts:
     for its resume). It is dropped when the lane's worker ends
     (``run_parallel_lane``), or when another holder releases the lane while no
     worker runs for it (``release_lane``). The main agent is rotated at a turn's start
-    instead (``task_steering_runtime.ensure_fresh_strands_agent_for_new_turn``).
+    instead (``task_steering_runtime.bind_turn_strands_agent``).
     """
 
     main: StrandsParts = agent._strands_parts

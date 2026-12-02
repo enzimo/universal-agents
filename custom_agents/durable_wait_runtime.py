@@ -65,7 +65,8 @@ from custom_agents.task_human_interaction_blockers import (
     TIMED_WAIT_BLOCKER,
     get_human_interaction_blocker,
 )
-from custom_agents.task_state_transitions import record_blocker_with_history
+from custom_agents.task_runtime_state import TurnStartNotes
+from custom_agents.task_state_transitions import record_blocker_with_history, transition_task_to_waiting
 from custom_messages.contracts.routing_v1 import MessageMeta
 from custom_messages.contracts.task_v1 import (
     ACCESS_REQUEST_ID_KEY,
@@ -109,17 +110,24 @@ async def pause_for_durable_wait(
     wait_request: DurableWaitRequest,
     task: Task,
     msg_meta: MessageMeta,
+    start_notes: TurnStartNotes | None = None,
 ) -> DurableWaitPaused:
-    """Stage ``wait_request``, persist ``ProgressState.WAITING``, flush, and run post-WAITING hooks."""
+    """Stage ``wait_request``, release ``start_notes`` atomically with the wait save, persist ``WAITING``, flush, and run post-WAITING hooks."""
 
     task_id = task.task_id
     kind = wait_request.kind
     if kind == TIMED_WAIT_BLOCKER:
-        return await _pause_timed_wait(agent, task_id=task_id, wait_request=wait_request, msg_meta=msg_meta)
+        return await _pause_timed_wait(
+            agent, task_id=task_id, wait_request=wait_request, msg_meta=msg_meta, start_notes=start_notes
+        )
     if kind == ACCESS_REQUEST_BLOCKER:
-        return await _pause_access_request(agent, task_id=task_id, wait_request=wait_request, msg_meta=msg_meta)
+        return await _pause_access_request(
+            agent, task_id=task_id, wait_request=wait_request, msg_meta=msg_meta, start_notes=start_notes
+        )
     if kind == SETUP_RUN_BLOCKER:
-        return await _pause_setup_run(agent, task_id=task_id, wait_request=wait_request, msg_meta=msg_meta)
+        return await _pause_setup_run(
+            agent, task_id=task_id, wait_request=wait_request, msg_meta=msg_meta, start_notes=start_notes
+        )
     raise ValueError(f"Unsupported durable wait kind: {kind!r}")
 
 
@@ -159,6 +167,7 @@ async def _pause_timed_wait(
     task_id: str,
     wait_request: DurableWaitRequest,
     msg_meta: MessageMeta,
+    start_notes: TurnStartNotes | None = None,
 ) -> DurableWaitPaused:
     from custom_agents.timed_wait_runtime import finish_timed_wait, stage_timed_wait
 
@@ -168,12 +177,13 @@ async def _pause_timed_wait(
         wait_id=wait_request.wait_id,
         reason=wait_request.reason,
         msg_meta=msg_meta,
+        release_notes=start_notes,
     )
     if decision.action == "refuse":
         # Refused at start time (e.g. schedule next-run moved): atomically
-        # re-queue with a refusal note without charging budget or entering WAITING.
-        # Raises RuntimeError if re-queue failed on a still-tracked non-terminal task.
-        await finish_timed_wait(agent, decision)
+        # release start notes and re-queue with a refusal note without charging
+        # budget or entering WAITING.
+        await finish_timed_wait(agent, decision, release_notes=start_notes)
         await _ensure_task_not_stuck_in_progress(agent, task_id, "timed_wait_refuse")
         return DurableWaitPaused(task_id=task_id, kind=TIMED_WAIT_BLOCKER, wait_id=wait_request.wait_id)
     if decision.action == "record":
@@ -192,14 +202,17 @@ async def _pause_timed_wait(
         await finish_timed_wait(agent, decision)
         return DurableWaitPaused(task_id=task_id, kind=TIMED_WAIT_BLOCKER, wait_id=wait_request.wait_id)
     if decision.action == "defer" and decision.existing_blocker is not None:
-        # Keep the earlier wait record intact and return the task to WAITING on it
-        # rather than leaving it IN_PROGRESS to fail as orphaned.
+        # Keep the earlier wait record intact and atomically release start notes
+        # with the transition back to WAITING (C26).
         moved = bool(
             await agent.task_manager.operations_runtime.run(
-                agent.task_manager.update_main_task_state,
-                task_id,
-                ProgressState.WAITING,
-                datetime.now(timezone.utc).isoformat(),
+                partial(
+                    transition_task_to_waiting,
+                    agent.task_manager,
+                    task_id,
+                    datetime.now(timezone.utc).isoformat(),
+                    release_notes=start_notes,
+                )
             )
         )
         if not moved:
@@ -226,6 +239,7 @@ async def _pause_access_request(
     task_id: str,
     wait_request: DurableWaitRequest,
     msg_meta: MessageMeta,
+    start_notes: TurnStartNotes | None = None,
 ) -> DurableWaitPaused:
     run_ops = agent.task_manager.operations_runtime.run
     existing_blocker = await run_ops(partial(get_human_interaction_blocker, agent.task_manager), task_id)
@@ -287,6 +301,7 @@ async def _pause_access_request(
             },
             entry_type=TaskHistoryType.QUERY_EVENT,
             importance=TaskHistoryImportance.HIGH,
+            release_notes=start_notes,
         )
     )
     if not recorded:
@@ -317,6 +332,7 @@ async def _pause_setup_run(
     task_id: str,
     wait_request: DurableWaitRequest,
     msg_meta: MessageMeta,
+    start_notes: TurnStartNotes | None = None,
 ) -> DurableWaitPaused:
     from custom_agents.tool_setup_run_runtime import stage_run, start_run
 
@@ -325,6 +341,8 @@ async def _pause_setup_run(
     existing_blocker = await run_ops(partial(get_human_interaction_blocker, agent.task_manager), task_id)
     if existing_blocker is not None:
         existing_kind = str(existing_blocker.get("kind") or "")
+        # Idempotency guard: the same run_id may be re-staged on a retry, while any
+        # different setup run or an access wait must have been refused in-tool (C22).
         if existing_kind == SETUP_RUN_BLOCKER and str(existing_blocker.get("run_id") or "") != run_id:
             raise RuntimeError(
                 f"Task {task_id} already holds setup run {existing_blocker.get('run_id')!r} and cannot start {run_id!r}."
@@ -347,6 +365,7 @@ async def _pause_setup_run(
         task_id=task_id,
         reason=wait_request.reason,
         msg_meta=msg_meta,
+        release_notes=start_notes,
     )
     if not recorded:
         await _ensure_task_not_stuck_in_progress(agent, task_id, "setup_run_custody_lost")

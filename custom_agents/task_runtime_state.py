@@ -90,6 +90,33 @@ def restore_runtime_resume_directive(
         state.runtime_resume_directives.pop(task_id, None)
 
 
+def snapshot_turn_start_notes(
+    state: TaskRuntimeState, task_id: str
+) -> tuple[tuple[bool, Optional[str]], tuple[bool, Optional[int]]]:
+    """Capture both ``task_id`` start-note slots before an atomic mutation."""
+    return (
+        snapshot_runtime_resume_directive(state, task_id),
+        (
+            task_id in state.partial_tool_call_limit_overrides,
+            state.partial_tool_call_limit_overrides.get(task_id),
+        ),
+    )
+
+
+def restore_turn_start_notes(
+    state: TaskRuntimeState,
+    task_id: str,
+    snapshot: tuple[tuple[bool, Optional[str]], tuple[bool, Optional[int]]],
+) -> None:
+    """Restore both ``task_id`` start-note slots after a rolled-back mutation."""
+    directive_snapshot, (had_limit, previous_limit) = snapshot
+    restore_runtime_resume_directive(state, task_id, directive_snapshot)
+    if had_limit and previous_limit is not None:
+        state.partial_tool_call_limit_overrides[task_id] = previous_limit
+    else:
+        state.partial_tool_call_limit_overrides.pop(task_id, None)
+
+
 def add_runtime_resume_directive(
     state: TaskRuntimeState, task_id: str, directive: str
 ) -> bool:

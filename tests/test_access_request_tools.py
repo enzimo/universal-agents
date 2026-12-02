@@ -924,12 +924,14 @@ async def test_c22_wake_up_turn_request_access_refuses_when_setup_run_blocker_ex
     assert out["status"] == "refused"
     assert "tool setup" in out["reason"].lower()
     assert wait_req is None
-    pending_inbox = [
-        req
-        for req in access_runtime.runtime_requests(worker).service.store.list_requests(TEAM)
-        if req.status == AccessRequestStatus.WAITING
-    ]
+    all_inbox = access_runtime.runtime_requests(worker).service.store.list_requests(TEAM)
+    pending_inbox = [req for req in all_inbox if req.status == AccessRequestStatus.WAITING]
     assert pending_inbox == [], "refused access request must be withdrawn from Inbox"
+    # C28: withdrawal records the refusal's own reason (tool setup), not the question-turn default.
+    assert len(all_inbox) == 1
+    assert all_inbox[0].status == AccessRequestStatus.WITHDRAWN
+    assert "tool setup" in (all_inbox[0].decision_note or "").lower()
+    assert "cannot pause" not in (all_inbox[0].decision_note or "").lower()
     assert get_human_interaction_blocker(mgr, task_id) == {"kind": SETUP_RUN_BLOCKER, "run_id": "run-keep"}
 
     # Defense-in-depth: if an incompatible (tool_setup_run, access_request) ever reached the runtime, it raises.
@@ -1157,9 +1159,9 @@ async def test_c20_llm_turn_executor_pauses_on_request_access_and_resumes_with_d
     cleared: list[bool] = []
     current_strands = [_make_strands("turn1")]
 
-    async def _pause(wait_request, task, msg_meta):
+    async def _pause(wait_request, task, msg_meta, start_notes=None):
         return await durable_wait_runtime.pause_for_durable_wait(
-            worker, wait_request=wait_request, task=task, msg_meta=msg_meta
+            worker, wait_request=wait_request, task=task, msg_meta=msg_meta, start_notes=start_notes
         )
 
     executor, _ = build_turn_owner(

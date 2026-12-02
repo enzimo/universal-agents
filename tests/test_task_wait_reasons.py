@@ -77,13 +77,9 @@ def entry(minutes: float, **details: Any) -> TaskHistoryEntry:
     return TaskHistoryEntry(summary="event", timestamp=at(minutes), details=details)
 
 
-OWNER = "agent-lead"  # the agent process that saved the work
-
-
 def work(*records: TaskSnapshotRecord, now: datetime | None = None, **sections: Any) -> SavedWork:
     return SavedWork.from_snapshot(
         RuntimeSnapshotV3(schema_version=3, tasks=list(records), **sections),
-        owner_agent_id=OWNER,
         now=now or START,
     )
 

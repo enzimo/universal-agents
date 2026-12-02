@@ -362,7 +362,7 @@ from custom_agents.access_request_runtime import handle_access_request_resolved
 from custom_messages.contracts.worker_handback_v1 import WorkerTaskHandbackV1
 from custom_tools.comms_tools import TeamComms
 from custom_tools.tool_stop import ToolStop
-from custom_tools.runtime_context import TaskWork, current_task_work, task_work
+from custom_tools.runtime_context import DurableWaitPaused, TaskWork, current_task_work, task_work
 from custom_agents.strands_parts import StrandsParts, task_strands_messages, turn_strands_agent
 from custom_agents.tool_loading import LoadedTools
 from custom_agents.strands_agent_builder import build_strands_parts
@@ -6106,8 +6106,8 @@ class UniversalAgent(BaseModel):
                             self, **kwargs
                         )
                     ),
-                    ensure_fresh_strands_agent_for_new_turn=lambda **kwargs: (
-                        task_steering_runtime.ensure_fresh_strands_agent_for_new_turn(
+                    bind_turn_strands_agent=lambda **kwargs: (
+                        task_steering_runtime.bind_turn_strands_agent(
                             self, **kwargs
                         )
                     ),
@@ -6167,7 +6167,7 @@ class UniversalAgent(BaseModel):
 
     async def process_llm_interaction(
         self, msg_content: ContentType, msg_header: MessageHeader, msg_meta: MessageMeta
-    ) -> ContentType | durable_wait_runtime.DurableWaitPaused:
+    ) -> ContentType | DurableWaitPaused:
         """Run one model turn for ``msg_content`` inside its task's handling.
 
         The caller binds the task's work record (``runtime_context.task_work``)

@@ -73,10 +73,8 @@ from custom_messages.contracts.credentials_v1 import (
     ToolSetupResultV1,
 )
 from custom_messages.contracts.tool_setup_spec_v1 import EXTERNAL_STEP_BY_ADMINISTRATOR
+from custom_tools.runtime_context import TOOL_SETUP_RUN_KIND
 from secure_tools.auth_methods import tool_sign_in
-
-# The durable wait kind and task blocker recorded for a set_up_tools run.
-TOOL_SETUP_RUN_KIND = "tool_setup_run"
 
 PIECE_ACCESS = "access"
 PAGE_KINDS = frozenset({TOOL_SETUP_SIGN_IN, TOOL_SETUP_ACCOUNT_LINK, TOOL_SETUP_TEAM_SIGN_IN_APP, TOOL_SETUP_EXTERNAL_STEP})

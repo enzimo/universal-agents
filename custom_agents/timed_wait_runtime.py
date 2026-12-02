@@ -269,7 +269,14 @@ async def check_schedule_next_run(
 # -- begin -----------------------------------------------------------------------------------
 
 
-async def _refuse_at_start(agent: Any, *, task_id: str, wait_id: str, refusal: str) -> bool:
+async def _refuse_at_start(
+    agent: Any,
+    *,
+    task_id: str,
+    wait_id: str,
+    refusal: str,
+    release_notes: Any = None,
+) -> bool:
     """Atomically re-queue a task whose timed wait was refused at start time without charging budget."""
 
     logger.info(
@@ -298,6 +305,7 @@ async def _refuse_at_start(agent: Any, *, task_id: str, wait_id: str, refusal: s
             },
             timestamp=now_iso,
             front=True,
+            release_notes=release_notes,
         )
     )
     if requeued:
@@ -417,8 +425,13 @@ async def decide_timed_wait(
     )
 
 
-async def write_timed_wait(agent: Any, decision: TimedWaitDecision) -> bool:
-    """Persist the charge and blocker record for a decided timed wait in one write (before WAITING is saved).
+async def write_timed_wait(
+    agent: Any,
+    decision: TimedWaitDecision,
+    *,
+    release_notes: Any = None,
+) -> bool:
+    """Persist the charge, blocker record, and optional start-note release in one write (before WAITING).
 
     Caller holds ``_lock(agent, decision.task_id)``. Returns True when the
     record was written and this agent still holds the task.
@@ -435,6 +448,7 @@ async def write_timed_wait(agent: Any, decision: TimedWaitDecision) -> bool:
         record,
         history_summary=record["summary"],
         history_details=decision.history_details,
+        release_notes=release_notes,
     )
     if not written:
         return False
@@ -458,8 +472,9 @@ async def stage_timed_wait(
     wait_id: str,
     reason: dict[str, Any],
     msg_meta: Any,
+    release_notes: Any = None,
 ) -> TimedWaitDecision:
-    """Decide and persist a timed wait's charge and blocker before ``ProgressState.WAITING`` is saved."""
+    """Decide and persist a timed wait's charge, blocker, and start-note release before ``WAITING``."""
 
     async with _lock(agent, task_id):
         decision = await decide_timed_wait(
@@ -470,12 +485,17 @@ async def stage_timed_wait(
             msg_meta=msg_meta,
         )
         if decision.action == "record":
-            if not await write_timed_wait(agent, decision):
+            if not await write_timed_wait(agent, decision, release_notes=release_notes):
                 return TimedWaitDecision(action="skip", task_id=task_id, wait_id=wait_id)
         return decision
 
 
-async def finish_timed_wait(agent: Any, decision: TimedWaitDecision) -> bool:
+async def finish_timed_wait(
+    agent: Any,
+    decision: TimedWaitDecision,
+    *,
+    release_notes: Any = None,
+) -> bool:
     """Run post-``WAITING`` effects for a staged timed wait (wake scheduler, resume if already due, or refuse)."""
 
     if decision.action == "record":
@@ -499,6 +519,7 @@ async def finish_timed_wait(agent: Any, decision: TimedWaitDecision) -> bool:
                 task_id=decision.task_id,
                 wait_id=decision.wait_id,
                 refusal=decision.refusal or "The timed wait was refused at start time.",
+                release_notes=release_notes,
             )
     return False
 

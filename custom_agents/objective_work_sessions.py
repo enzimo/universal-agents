@@ -1034,11 +1034,14 @@ class ObjectiveWorkSessionCoordinator:
         if session.status != ObjectiveWorkSessionStatus.RUNNING:
             return True
         safe_deadline = self._parse_time(session.safe_deadline_at)
+        work_turns = max(1, session.budget.turns - session.budget.checkpoint_reserve_turns)
+        work_tokens = max(1, session.budget.total_tokens - session.budget.checkpoint_reserve_tokens)
+        work_tool_calls = max(1, session.budget.tool_calls - session.budget.checkpoint_reserve_tool_calls)
         return bool(
             (safe_deadline and datetime.now(timezone.utc) >= safe_deadline)
-            or session.turns_used >= session.budget.turns
-            or session.total_tokens_used >= session.budget.total_tokens
-            or session.tool_calls_used >= session.budget.tool_calls
+            or session.turns_used >= work_turns
+            or session.total_tokens_used >= work_tokens
+            or session.tool_calls_used >= work_tool_calls
         )
 
     def invocation_limits(self, session: ObjectiveWorkSession) -> Dict[str, int]:

@@ -682,9 +682,9 @@ async def test_c09_second_wait_on_fresh_turn_with_existing_blocker_returns_to_wa
         },
     )
 
-    async def pause_op(*, task: Task, msg_meta: MessageMeta, wait_request: Any) -> Any:
+    async def pause_op(*, task: Task, msg_meta: MessageMeta, wait_request: Any, start_notes: Any = None) -> Any:
         return await durable_wait_runtime.pause_for_durable_wait(
-            agent, task=task, msg_meta=msg_meta, wait_request=wait_request
+            agent, task=task, msg_meta=msg_meta, wait_request=wait_request, start_notes=start_notes
         )
 
     executor.effects = dataclasses.replace(executor.effects, pause_for_durable_wait=pause_op)
@@ -1383,9 +1383,9 @@ async def test_c06_exception_after_pending_wait_skips_retry_and_commits_pause(
         },
     )
 
-    async def pause_op(*, task: Task, msg_meta: MessageMeta, wait_request: Any) -> Any:
+    async def pause_op(*, task: Task, msg_meta: MessageMeta, wait_request: Any, start_notes: Any = None) -> Any:
         return await durable_wait_runtime.pause_for_durable_wait(
-            agent, task=task, msg_meta=msg_meta, wait_request=wait_request
+            agent, task=task, msg_meta=msg_meta, wait_request=wait_request, start_notes=start_notes
         )
 
     executor.effects = dataclasses.replace(executor.effects, pause_for_durable_wait=pause_op)
@@ -1453,9 +1453,9 @@ async def test_c08_turn_work_before_wait_excludes_durable_wait_sentinel_text(
         callback_handler=None,
     )
 
-    async def pause_op(*, task: Task, msg_meta: MessageMeta, wait_request: Any) -> Any:
+    async def pause_op(*, task: Task, msg_meta: MessageMeta, wait_request: Any, start_notes: Any = None) -> Any:
         return await durable_wait_runtime.pause_for_durable_wait(
-            agent, task=task, msg_meta=msg_meta, wait_request=wait_request
+            agent, task=task, msg_meta=msg_meta, wait_request=wait_request, start_notes=start_notes
         )
 
     executor.effects = dataclasses.replace(executor.effects, pause_for_durable_wait=pause_op)

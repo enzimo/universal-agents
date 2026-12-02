@@ -2622,3 +2622,217 @@ def test_a_recorded_batch_and_its_released_note_are_saved_together(tmp_path) -> 
     reloaded.restore_runtime_state()
     assert reloaded.get_turn_action_batch(batch.batch_id) is not None
     assert reloaded.read_runtime_resume_directive(parent.task_id) is None
+
+
+def test_c26_durable_wait_pause_cancelled_before_save_keeps_start_note_on_disk(tmp_path) -> None:
+    """C26 (Probe P): if a turn is cancelled before pause_for_durable_wait saves the wait record,
+    the resume note and partial limit it started from stay intact on disk for the restarted turn."""
+    import dataclasses
+    from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+    from custom_tools.runtime_context import request_durable_wait
+
+    manager = _make_task_manager(tmp_path)
+    parent = _add_active_parent_task(manager)
+    note = "Access request areq_1 was approved by the owner with the note: read-only until Friday."
+    manager.append_runtime_resume_directive(parent.task_id, note)
+    manager.record_partial_tool_call_limit(parent.task_id, 3)
+    agent = _make_agent(tmp_path, task_manager=manager)
+
+    async def model_call_wait(_prompt, **_kwargs):
+        request_durable_wait(
+            kind="timed_wait",
+            wait_id="tw_c26",
+            reason={"kind": "timed_wait", "minutes": 5, "reason": "wait"},
+            tool_name="wait",
+        )
+        return SimpleNamespace(stop_reason="end_turn", structured_output=None)
+
+    async def cancelled_before_save(**_kwargs):
+        raise asyncio.CancelledError()
+
+    executor = _turn_on_the_real_outbox(agent, manager, model_call_wait)
+    executor.effects = dataclasses.replace(executor.effects, pause_for_durable_wait=cancelled_before_save)
+    info = manager.get_task_info(parent.task_id)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(executor.process_llm_interaction(parent, info.header, info.meta))
+
+    reloaded = _make_task_manager(tmp_path)
+    reloaded.restore_runtime_state()
+    assert reloaded.read_runtime_resume_directive(parent.task_id) == note
+    assert reloaded.read_partial_tool_call_limit(parent.task_id) == 3
+    assert get_human_interaction_blocker(reloaded, parent.task_id) is None
+    assert reloaded.get_task_info(parent.task_id).state == ProgressState.IN_PROGRESS
+
+
+@pytest.mark.parametrize("wait_kind", ["access_request", "tool_setup_run", "timed_wait"])
+def test_c26_durable_wait_failed_persist_rolls_back_note_release_and_success_commits_both(
+    tmp_path, monkeypatch, wait_kind: str
+) -> None:
+    """C26: across all three wait kinds, a failed save rolls back both the blocker and the start-note
+    release, and a successful save persists both together atomically."""
+    from custom_agents import durable_wait_runtime
+    from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+    from custom_agents.task_runtime_state import TurnStartNotes
+    from custom_tools.runtime_context import DurableWaitRequest
+
+    manager = _make_task_manager(tmp_path)
+    parent = _add_active_parent_task(manager)
+    note = f"Earlier decision note before {wait_kind}."
+    manager.append_runtime_resume_directive(parent.task_id, note)
+    manager.record_partial_tool_call_limit(parent.task_id, 2)
+    agent = _make_agent(tmp_path, task_manager=manager)
+    info = manager.get_task_info(parent.task_id)
+    start_notes = TurnStartNotes(parent.task_id, resume_directive=note, partial_tool_call_limit=2)
+
+    if wait_kind == "access_request":
+        wait_req = DurableWaitRequest(
+            kind="access_request",
+            wait_id="areq_c26",
+            reason={"kind": "access_request", "access_request_id": "areq_c26"},
+            tool_name="request_access",
+        )
+    elif wait_kind == "tool_setup_run":
+        wait_req = DurableWaitRequest(
+            kind="tool_setup_run",
+            wait_id="run_c26",
+            reason={"kind": "tool_setup_run", "run_id": "run_c26", "summary": "Waiting for setup."},
+            tool_name="set_up_tools",
+        )
+    else:
+        wait_req = DurableWaitRequest(
+            kind="timed_wait",
+            wait_id="tw_c26_atomic",
+            reason={"kind": "timed_wait", "minutes": 5, "reason": "wait for deploy", "tool": "wait", "tool_use_id": "tu-1"},
+            tool_name="wait",
+        )
+
+    # First attempt: fail the runtime-state save -> BOTH blocker and start-note release roll back.
+    real_persist = manager._persist_runtime_state
+
+    def fail_persist():
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(manager, "_persist_runtime_state", fail_persist)
+    with pytest.raises(RuntimeError, match="disk full"):
+        asyncio.run(
+            durable_wait_runtime.pause_for_durable_wait(
+                agent,
+                wait_request=wait_req,
+                task=parent,
+                msg_meta=info.meta,
+                start_notes=start_notes,
+            )
+        )
+    assert get_human_interaction_blocker(manager, parent.task_id) is None
+    assert manager.read_runtime_resume_directive(parent.task_id) == note
+    assert manager.read_partial_tool_call_limit(parent.task_id) == 2
+
+    # Second attempt: save succeeds -> reloaded from disk has BOTH blocker AND released notes.
+    monkeypatch.setattr(manager, "_persist_runtime_state", real_persist)
+    if wait_kind == "tool_setup_run":
+        from custom_agents import tool_setup_run_runtime
+
+        monkeypatch.setattr(tool_setup_run_runtime, "start_run", AsyncMock())
+    elif wait_kind == "access_request":
+        from custom_agents import access_request_runtime
+
+        monkeypatch.setattr(access_request_runtime, "resume_if_all_decided", AsyncMock(return_value=False))
+
+    asyncio.run(
+        durable_wait_runtime.pause_for_durable_wait(
+            agent,
+            wait_request=wait_req,
+            task=parent,
+            msg_meta=info.meta,
+            start_notes=start_notes,
+        )
+    )
+    reloaded = _make_task_manager(tmp_path)
+    reloaded.restore_runtime_state()
+    blocker = get_human_interaction_blocker(reloaded, parent.task_id)
+    assert blocker is not None and blocker["kind"] == wait_kind
+    assert reloaded.read_runtime_resume_directive(parent.task_id) is None
+    assert reloaded.read_partial_tool_call_limit(parent.task_id) is None
+
+
+@pytest.mark.parametrize("branch", ["defer_existing_wait", "refuse_at_start"])
+def test_c26_timed_wait_defer_and_refuse_branches_release_start_notes_atomically(
+    tmp_path, monkeypatch, branch: str
+) -> None:
+    """C26: timed_wait defer (transition_task_to_waiting) and start-time refuse
+    (requeue_task_with_note) both roll back on persist failure and release start_notes atomically."""
+    from custom_agents import durable_wait_runtime
+    from custom_agents.task_runtime_state import TurnStartNotes
+    from custom_tools.runtime_context import DurableWaitRequest
+
+    manager = _make_task_manager(tmp_path)
+    parent = _add_active_parent_task(manager)
+    note = f"Earlier note before {branch}."
+    manager.append_runtime_resume_directive(parent.task_id, note)
+    manager.record_partial_tool_call_limit(parent.task_id, 4)
+    agent = _make_agent(tmp_path, task_manager=manager)
+    if branch == "defer_existing_wait":
+        # Seed a real existing blocker so timed_wait gives way via transition_task_to_waiting.
+        manager.task_state.human_interaction_blockers[parent.task_id] = {
+            "kind": "access_request",
+            "access_request_id": "areq_existing",
+        }
+        manager._persist_runtime_state()
+    else:
+        # Force timed_wait to refuse at start (next scheduled run overlap) so it takes requeue_task_with_note.
+        from custom_agents import timed_wait_runtime
+
+        monkeypatch.setattr(
+            timed_wait_runtime,
+            "check_schedule_next_run",
+            AsyncMock(return_value="next scheduled run fires in 1 minute"),
+        )
+        monkeypatch.setattr(timed_wait_runtime, "schedule_pending_work", lambda _a: None)
+
+    info = manager.get_task_info(parent.task_id)
+    start_notes = TurnStartNotes(parent.task_id, resume_directive=note, partial_tool_call_limit=4)
+    wait_req = DurableWaitRequest(
+        kind="timed_wait",
+        wait_id=f"tw_{branch}",
+        reason={"kind": "timed_wait", "minutes": 5, "reason": "check later", "tool": "wait", "tool_use_id": "tu-2"},
+        tool_name="wait",
+    )
+
+    real_persist = manager._persist_runtime_state
+    monkeypatch.setattr(manager, "_persist_runtime_state", lambda: (_ for _ in ()).throw(RuntimeError("disk full")))
+    with pytest.raises(RuntimeError, match="disk full"):
+        asyncio.run(
+            durable_wait_runtime.pause_for_durable_wait(
+                agent,
+                wait_request=wait_req,
+                task=parent,
+                msg_meta=info.meta,
+                start_notes=start_notes,
+            )
+        )
+    assert manager.get_task_info(parent.task_id).state == ProgressState.IN_PROGRESS
+    assert manager.read_runtime_resume_directive(parent.task_id) == note
+    assert manager.read_partial_tool_call_limit(parent.task_id) == 4
+
+    monkeypatch.setattr(manager, "_persist_runtime_state", real_persist)
+    asyncio.run(
+        durable_wait_runtime.pause_for_durable_wait(
+            agent,
+            wait_request=wait_req,
+            task=parent,
+            msg_meta=info.meta,
+            start_notes=start_notes,
+        )
+    )
+    reloaded = _make_task_manager(tmp_path)
+    reloaded.restore_runtime_state()
+    if branch == "defer_existing_wait":
+        assert reloaded.get_task_info(parent.task_id).state == ProgressState.WAITING
+        assert reloaded.read_runtime_resume_directive(parent.task_id) is None
+    else:
+        assert reloaded.get_task_info(parent.task_id).state == ProgressState.ACCEPTED
+        # Refusal replaced the old start note with the refusal note only (old note gone).
+        new_note = reloaded.read_runtime_resume_directive(parent.task_id) or ""
+        assert note not in new_note
+        assert "wait" in new_note.lower()
+    assert reloaded.read_partial_tool_call_limit(parent.task_id) is None
