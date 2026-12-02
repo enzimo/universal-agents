@@ -755,3 +755,17 @@ async def handle_protocol1_confirmation_timeout_handback(
     )
     return "redispatched"
 
+
+def register_confirmation_timeout_handback_hook() -> None:
+    """Register the protocol 1 confirmation-timeout handback handler (one-way import into ``protocol1_work``)."""
+
+    from custom_agents.protocol1_work import register_confirmation_timeout_handback_handler
+
+    register_confirmation_timeout_handback_handler(handle_protocol1_confirmation_timeout_handback)
+
+
+import sys as _sys  # noqa: E402
+
+if "custom_agents.protocol1_work" in _sys.modules:
+    register_confirmation_timeout_handback_hook()
+

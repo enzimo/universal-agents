@@ -845,8 +845,31 @@ async def _publish_handback(
             agent_signature="",
         ),
     )
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    send_p1_handback = getattr(bridge, "send_task_handback", None)
+    task_info = agent.task_manager.get_task_info(handed_back.task_id)
+    raw_token = getattr(task_info, "custody_token", None) if task_info is not None else None
+    custody_token = int(raw_token) if isinstance(raw_token, int) and raw_token > 0 else None
+    p1_handback_sent = not callable(send_p1_handback)
     while True:
         try:
+            if not p1_handback_sent and callable(send_p1_handback):
+                # Release authoritative team_services custody BEFORE TeamLead redispatches to the pool
+                # so the replacement worker's task.claim is not refused as claimed_elsewhere.
+                await send_p1_handback(
+                    task_id=handed_back.task_id,
+                    disposition=handed_back.disposition,
+                    reason=state.evidence.reason or "lease_lost",
+                    reply_target="team_services",
+                    reply_id=str(agent.team_id),
+                    launch_id=state.evidence.launch_id,
+                    custody_token=custody_token,
+                    handback_id=handback.handback_id,
+                    interrupted_at=state.evidence.lease_lost_at_utc,
+                    actions=handed_back.dispatched_actions,
+                    deduplicate_unsent=True,
+                )
+                p1_handback_sent = True
             await agent.team_comms.send_message(message=envelope, routing_key=routing_key)
         except asyncio.CancelledError:
             raise
@@ -893,6 +916,10 @@ async def _release_task(agent: Any, task_id: str) -> None:
     await agent.task_manager.operations_runtime.run(
         partial(agent.task_manager.remove_task, task_id)
     )
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    coordinator = getattr(bridge, "_custody_coordinator", None)
+    if coordinator is not None:
+        coordinator.record_task_closed(task_id)
 
 
 def _lead_routing_key(agent: Any) -> str:

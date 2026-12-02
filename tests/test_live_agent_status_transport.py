@@ -341,7 +341,7 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
             await delivery.ack()
 
         async def manager_work_handler(delivery) -> None:
-            if not isinstance(delivery.envelope.msg_content, Task):
+            if not isinstance(delivery.envelope.msg_content, (Task, ScheduledMessage)):
                 await delivery.ack()
                 return
             work_started.set()
@@ -367,10 +367,13 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
         try:
             await gateway.connect(start_services=False)
             blocking_task = MessageEnvelope(
-                msg_content=Task(
-                    task_id="task_live_blocking",
-                    task_type=MessageMetaType.REQUEST,
-                    problem_statement="Hold the manager work consumer open.",
+                msg_content=ScheduledMessage(
+                    schedule_id="sched_live_blocking",
+                    payload=Task(
+                        task_id="task_live_blocking",
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement="Hold the manager work consumer open.",
+                    ),
                 ),
                 msg_header=MessageHeader(
                     from_agent_id="live_test_gateway",

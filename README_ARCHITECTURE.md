@@ -290,10 +290,43 @@ each. They run in parallel on as many workers as the team allows:
   no outbox action is still trying to publish it
   (`event=delegated_record_never_published`); the record's age alone misjudged a
   busy or restarted requester.
-- **One holder per task.** NATS hands a task out again when its acknowledgement
-  does not arrive in time: the worker that took it stopped after saving it, or
-  NATS was unreachable for longer than the wait. Each task an agent executes has
-  one team-wide custody row (`runtime_task_custody`,
+- **One holder per task (protocol 1 team-services custody, Step 7a).**
+  Delegated tasks to named agents (`work.agent.<agent>`) and worker pools
+  (`work.pool.<type>` on `UA1_POOL_WORK_<team>`, with no authority token on the
+  pool frame and the signed root-task token on its copy-first `work.team` copy,
+  Decision 43), along with delegated outcomes, reports, questions, and answers
+  (`task.result`, `task.report`, `task.question`, `task.answer`, `task.progress`,
+  `task.account`), travel exclusively on signed protocol 1 frames
+  (`custom_agents/protocol1_delegation.py`, `custom_agents/protocol1_work.py`).
+  `team_services` is the single authority for protocol 1 task custody in
+  `team_services_task_custody` (`storage/team_custody_repository.py`,
+  `team_services/custody.py`, with row locking via `BEGIN IMMEDIATE` /
+  `SELECT ... FOR UPDATE` and an idempotent forward migration from
+  `runtime_task_custody`), and mirrors open tasks into signed
+  `UA1_TEAM_VIEW_<team>` entries (`team_services/team_view.py`). Hosts admit
+  protocol 1 tasks locally with `awaiting_custody=True` (zero writes to
+  `runtime_task_custody`), emit `task.claimed`, wait for `custody.confirmed`
+  (carrying `custody_token`, `custody_window`, and for pool work the verified
+  `AuthorityToken`) before starting the first model turn, drop losing pool
+  claims on `custody.moved` (`reason="claimed_elsewhere"`), and emit
+  `task.handback` (`disposition="not_started"`, omitting `custody_token`) if
+  confirmation never arrives within `ack_wait_seconds`
+  (`custom_agents/protocol1_custody_runtime.py`). `team_services`, hosts, and
+  the gateway (`assistant_gateway/team_view_tasks.py`,
+  `assistant_gateway/protocol1_work.py`) enforce holder and `custody_token`
+  checks and refuse non-holders with signed `delivery.refused`.
+  `custom_agents/worker_pool_controller.py` inspects `UA1_POOL_WORK_<team>`
+  solely through generated `CONSUMER.INFO` grants (`protocol1_pool_queue_state`)
+  and tracks backlog wait age across passes without `STREAM.MSG.GET` or
+  consumer creation. Legacy `runtime_task_custody` rows
+  (`storage/task_custody_repository.py`) remain only for not-yet-migrated Step
+  7b flows (lease-loss/drain handbacks and gone-holder runtime snapshot
+  takeovers) until Step 7b completes.
+- **Legacy 7b runtime custody (remaining until Step 7b).** NATS hands a task out
+  again when its acknowledgement does not arrive in time: the worker that took
+  it stopped after saving it, or NATS was unreachable for longer than the wait.
+  Each legacy non-protocol-1 task an agent executes has one team-wide custody
+  row (`runtime_task_custody`,
   `storage/task_custody_repository.py`), claimed in the transaction that saves
   the task and released when it leaves the agent's saved work. A worker that
   receives a copy another agent holds drops it while that agent is alive, and
@@ -3890,13 +3923,12 @@ A specialist that needs a credential, sign-in or account escalates
 (`manager_escalation`, `needs_user_input`); TeamLead sets it up with
 `set_up_tools` or its credential form and answers. TeamLead's credential forms
 and signups go to the person's chat even while it works on an escalation
-(`message_routing.requester_bound_primary_route`), like setup pages. A request
-that still reaches an agent (another release, a legacy output path) is answered
-with a non-terminal `SecureCredentialCollectionResult` telling the specialist to
-escalate (`task_message_runtime.refuse_credential_request_from_delegate`,
-`event=delegate_credential_request_refused`). Before, specialists were offered
-these actions, their requests reached the delegating agent, which dropped them as
-an unhandled type, and the specialist waited until the watchdog failed its task.
+(`message_routing.requester_bound_primary_route`), like setup pages. Worker
+credential and signup escalations routed to an agent travel as signed protocol 1
+`task.question` frames with `purpose.type="setup"` and `can_answer="lead"`
+(`custom_agents/protocol1_delegation.py`); legacy agent-to-agent
+`SecureCredentialCollectionRequest`, `SignupAutomationRequest`, and
+`SecureCredentialCollectionResult` wrapper paths were removed in Step 7a.
 
 **Effortless tool setup (owner's decision 2026-09-28).** TeamLead sets up the
 tools a request needs itself, in one trusted call, instead of telling the

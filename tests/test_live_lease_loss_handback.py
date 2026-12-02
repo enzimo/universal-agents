@@ -182,7 +182,7 @@ async def test_lost_lease_hands_the_running_task_to_another_worker(monkeypatch, 
 
     monkeypatch.setattr(wind_down, "_publish_handback", record_handback)
 
-    team_id = new_id("team_handback")
+    team_id = new_id("handback")
     task_id = new_id("handback_task")
     lead_llm = FakeStrandsAgent()
     shell_run = _ShellRun() if runs_shell_command else None

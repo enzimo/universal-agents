@@ -122,20 +122,51 @@ async def test_a_parallel_threads_request_runs_while_another_turn_is_held(tmp_pa
     object.__setattr__(agent, "_drain_due_turn_action_outbox", AsyncMock(return_value=False))
     agent._nats_transport_adapter = adapter
     reply = f"{team}_requester_response"
+    p1_handle = None
+    p1_streams: list[str] = []
     try:
-        await adapter.connect(reconcile_topology=True)
-        await adapter.subscribe_route(
-            name=f"{agent.id}:direct", routing_key=agent.id, handler=agent.on_nats_delivery,
-            durable_name=adapter.mapper.durable_name(f"agent_{agent.id}"),
+        from tests.live_protocol1_work_support import (
+            delete_live_protocol1_streams,
+            ensure_live_protocol1_streams,
+            publish_live_protocol1_task_question,
+            publish_live_protocol1_task_request,
+            start_live_agent_protocol1_work,
         )
+
+        await adapter.connect(reconcile_topology=True)
         await _subscribe_queue(adapter, name="responses", routing_key=reply, durable_name=adapter.mapper.durable_name("responses"))
         agent.team_comms = TeamComms(team_id=team, nats_adapter=adapter)
+        assert adapter._js is not None
+        p1_streams = await ensure_live_protocol1_streams(adapter._js, team, agent_ids=[agent.id])
+        p1_handle = await start_live_agent_protocol1_work(
+            agent, js=adapter._js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
+        )
 
-        await agent.team_comms.send_message(message=_request("ordinary", reply, agent.id, parallel=False), routing_key=agent.id)
+        await publish_live_protocol1_task_request(
+            js=adapter._js,
+            team_id=team,
+            manager_id=agent.id,
+            task_id="ordinary",
+            instructions="ordinary",
+            person_id="owner",
+            conversation_id="conversation_ordinary",
+            delivery_ref="dr_" + "P" * 43,
+            parallel_thread=False,
+        )
         await asyncio.wait_for(ordinary_held.wait(), 5)
 
         # The parallel request runs and finishes while the ordinary turn is held.
-        await agent.team_comms.send_message(message=_request("parallel", reply, agent.id, parallel=True), routing_key=agent.id)
+        await publish_live_protocol1_task_request(
+            js=adapter._js,
+            team_id=team,
+            manager_id=agent.id,
+            task_id="parallel",
+            instructions="parallel",
+            person_id="owner",
+            conversation_id="conversation_parallel",
+            delivery_ref="dr_" + "P" * 43,
+            parallel_thread=True,
+        )
         await _wait_until(lambda: "parallel" in finished, 5)
         assert frozenset({"ordinary", "parallel"}) in overlaps
         assert seen[("Task", "ordinary")] == ("ordinary", MAIN_LANE)
@@ -147,17 +178,15 @@ async def test_a_parallel_threads_request_runs_while_another_turn_is_held(tmp_pa
             task_query_id="query_1", parent_task_id="parallel", query_type=MessageMetaType.REQUEST,
             message="Which account should I use?",
         )
-        await agent.team_comms.send_message(
-            message=MessageEnvelope(
-                msg_content=question,
-                msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path=agent.id, response_routing_key=reply),
-                msg_meta=MessageMeta(
-                    from_agent_name="Worker",
-                    msg_correlation_id="corr_query",
-                    requester_type=RequesterType.AGENT_REQUESTER,
-                ),
-            ),
-            routing_key=agent.id,
+        await publish_live_protocol1_task_question(
+            js=adapter._js,
+            team_id=team,
+            target_agent_id=agent.id,
+            sender_agent_id="worker_1",
+            query=question,
+            task_id="parallel",
+            root_task_id="parallel",
+            person_id="owner",
         )
         await _wait_until(lambda: ("TaskQuery", "parallel") in seen, 5)
         assert seen[("TaskQuery", "parallel")] == ("parallel", parallel_lane("parallel"))
@@ -170,6 +199,10 @@ async def test_a_parallel_threads_request_runs_while_another_turn_is_held(tmp_pa
     finally:
         agent._should_exit.set()
         release_ordinary.set()
+        if p1_handle is not None:
+            await p1_handle.stop()
+        if p1_streams and adapter._js is not None:
+            await delete_live_protocol1_streams(adapter._js, p1_streams)
         for task in (getattr(agent, "_pending_work_task", None), *agent._owned_tasks):
             if task is not None:
                 task.cancel()

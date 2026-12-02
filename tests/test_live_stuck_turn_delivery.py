@@ -148,13 +148,18 @@ async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, mo
     object.__setattr__(agent, "_runtime_coordinator", idle_runtime_coordinator)
     agent._nats_transport_adapter = adapter
     reply = f"{team}_test_responses"
+    p1_handle = None
+    p1_streams: list[str] = []
     try:
-        await adapter.connect(reconcile_topology=True)
-        # The agent's own delivery handlers on its real work and operational subjects.
-        await adapter.subscribe_route(
-            name=f"{agent.id}:direct", routing_key=agent.id, handler=agent.on_nats_delivery,
-            durable_name=adapter.mapper.durable_name(f"agent_{agent.id}"),
+        from tests.live_protocol1_work_support import (
+            delete_live_protocol1_streams,
+            ensure_live_protocol1_streams,
+            publish_live_protocol1_task_request,
+            start_live_agent_protocol1_work,
         )
+
+        await adapter.connect(reconcile_topology=True)
+        # The agent's own protocol 1 work inbox and operational subject subscription.
         await adapter.subscribe_subject(
             name=f"{agent.id}:operational", subject=adapter.mapper.operational_subject(),
             handler=agent.on_nats_operational_delivery,
@@ -165,16 +170,31 @@ async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, mo
             durable_name=adapter.mapper.durable_name("responses"),
         )
         agent.team_comms = TeamComms(team_id=team, nats_adapter=adapter)
+        assert adapter._js is not None
+        p1_streams = await ensure_live_protocol1_streams(adapter._js, team, agent_ids=[agent.id])
+        p1_handle = await start_live_agent_protocol1_work(
+            agent, js=adapter._js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
+        )
 
-        await agent.team_comms.send_message(
-            message=_chat_task("first", reply, agent.id), routing_key=agent.id
+        await publish_live_protocol1_task_request(
+            js=adapter._js,
+            team_id=team,
+            manager_id=agent.id,
+            task_id="first",
+            instructions="first",
+            person_id="owner",
         )
         await asyncio.wait_for(provider.entered.wait(), 5)
         assert agent.is_executing
 
         # A message in another conversation: admitted to the task queue and acknowledged.
-        await agent.team_comms.send_message(
-            message=_chat_task("second", reply, agent.id), routing_key=agent.id
+        await publish_live_protocol1_task_request(
+            js=adapter._js,
+            team_id=team,
+            manager_id=agent.id,
+            task_id="second",
+            instructions="second",
+            person_id="owner",
         )
         await _wait_until(lambda: manager.get_task_info("second") is not None, 3)
 
@@ -221,6 +241,10 @@ async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, mo
     finally:
         agent._should_exit.set()
         provider.release.set()
+        if p1_handle is not None:
+            await p1_handle.stop()
+        if p1_streams and adapter._js is not None:
+            await delete_live_protocol1_streams(adapter._js, p1_streams)
         pending = getattr(agent, "_pending_work_task", None)
         if pending is not None:
             await asyncio.gather(pending, return_exceptions=True)

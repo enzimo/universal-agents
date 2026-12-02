@@ -1,6 +1,5 @@
 """Real JetStream admission claims and receipts waiting for the team lead."""
 
-import asyncio
 import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -13,8 +12,7 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
-from custom_tools.comms_tools import TeamComms
-from test_live_nats_replacement_semantics import _adapter, _subscribe_queue, _team
+from test_live_nats_replacement_semantics import _adapter, _team
 
 pytestmark = [pytest.mark.live, pytest.mark.integration, pytest.mark.nats, pytest.mark.asyncio]
 
@@ -100,21 +98,85 @@ async def test_delivery_receipt_waits_for_an_undiscovered_lead(tmp_path):
         await adapter.close()
 
 
-async def test_same_worker_reclaims_within_duplicate_window():
-    team = _team("claim_reentry")
+async def test_same_worker_reclaims_within_duplicate_window(tmp_path):
+    import json
+
+    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+
+    from custom_agents.protocol1_work import create_agent_protocol1_work_bridge
+    from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+    from custom_messages.wire.queues import agent_consumers
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        live_agent_identity,
+    )
+
+    team = _team("cre")
     adapter = _adapter(team)
     await adapter.connect(reconcile_topology=True)
-    comms = TeamComms(team_id=team, nats_adapter=adapter)
+    created_streams = await ensure_live_protocol1_streams(adapter._js, team, agent_ids=("lead",))
+    tr = contract_transport()
+    lead_control = next(
+        c for c in agent_consumers(tr, team, "lead", DEFAULT_PARTITION_COUNT)
+        if c.config["durable_name"].startswith("control~")
+    )
+    sub = await adapter._js.pull_subscribe(
+        lead_control.config["filter_subject"],
+        durable=lead_control.config["durable_name"],
+        stream=lead_control.stream,
+        config=ConsumerConfig(
+            durable_name=lead_control.config["durable_name"],
+            filter_subject=lead_control.config["filter_subject"],
+            ack_policy=AckPolicy.EXPLICIT,
+            deliver_policy=DeliverPolicy.ALL,
+        ),
+    )
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "claim.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"claim:{team}")
     try:
-        replies = await _subscribe_queue(adapter, name="claims", routing_key="lead", durable_name="claims")
-        agent = SimpleNamespace(id="worker", name="Worker", team_id=team, named_agent_type="ResearchAgent", team_comms=comms, _logger=logging.getLogger(__name__))
         for worker in ("worker", "other-worker", "worker"):
-            agent.id = worker
-            assert await send_task_claim(agent, task_id="child", parent_task_id="root", header=MessageHeader(response_routing_key="lead"), meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, is_response_requested=True))
-            delivery = await asyncio.wait_for(replies.get(), 3)
-            assert delivery.envelope.msg_content.worker_agent_id == worker
-            await delivery.ack()
+            identity = live_agent_identity(team, worker, is_lead=False, agent_type="ResearchAgent")
+            bridge = create_agent_protocol1_work_bridge(
+                team_id=team,
+                agent_id=worker,
+                outbox_repository=outbox_repo,
+                replay_ledger=replay_ledger,
+                js=adapter._js,
+                owner_scope=f"host:{team}:{identity.runtime}",
+                identity_provider=lambda _id=identity: _id,
+                on_task_request=lambda *_a, **_kw: None,
+                agent_role="worker",
+            )
+            agent = SimpleNamespace(
+                id=worker,
+                name="Worker",
+                team_id=team,
+                named_agent_type="ResearchAgent",
+                _protocol1_work_bridge=bridge,
+                _logger=logging.getLogger(__name__),
+            )
+            assert await send_task_claim(
+                agent,
+                task_id="child",
+                parent_task_id="root",
+                header=MessageHeader(response_routing_key="lead"),
+                meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, is_response_requested=True),
+            )
+            [msg] = await sub.fetch(batch=1, timeout=5)
+            frame = json.loads(msg.data.decode("utf-8"))
+            assert frame["kind"] == "task.claimed"
+            assert frame["issuer"]["agent"] == worker
+            assert frame["body"]["task_id"] == "child"
+            await msg.ack()
     finally:
+        await sub.unsubscribe()
+        await delete_live_protocol1_streams(adapter._js, created_streams)
         await adapter.close()
 
 

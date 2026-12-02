@@ -38,7 +38,12 @@ from custom_agents.protocol1_delegation import (
 )
 from custom_agents.protocol1_work import build_task_question_body, build_task_result_body
 from custom_agents.runtime_snapshot_codec import SnapshotSource, capture_task, restore_snapshot_state
-from custom_agents.task_manager import TaskManager, admit_task_with_replay
+from custom_agents.task_manager import (
+    TaskManager,
+    admit_task_with_replay,
+    confirm_protocol1_custody,
+    drop_unconfirmed_protocol1_task,
+)
 from custom_agents.task_queue_safety import QUEUE_REPAIR_EVENT, reconcile_queue
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
@@ -704,7 +709,8 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
             issued=clock.now,
         )
     )
-    assert manager.confirm_protocol1_custody(
+    assert confirm_protocol1_custody(
+        manager,
         "task_p1_pool",
         custody_token=1,
         sequence=1,
@@ -713,7 +719,8 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
         task_context=pool_auth,
     ) is True
     # Duplicate/stale sequence <= 1 is ignored.
-    assert manager.confirm_protocol1_custody(
+    assert confirm_protocol1_custody(
+        manager,
         "task_p1_pool",
         custody_token=1,
         sequence=1,
@@ -755,10 +762,10 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
     )
     assert may_take_pool_task(fake_worker) is False
     # Stale custody.moved (sequence <= 2) is ignored.
-    assert manager.drop_unconfirmed_protocol1_task("task_p1_lost", sequence=2) is False
+    assert drop_unconfirmed_protocol1_task(manager, "task_p1_lost", sequence=2) is False
     assert manager.get_task_info("task_p1_lost") is not None
     # Higher sequence drops the task cleanly without touching runtime_task_custody.
-    assert manager.drop_unconfirmed_protocol1_task("task_p1_lost", sequence=3) is True
+    assert drop_unconfirmed_protocol1_task(manager, "task_p1_lost", sequence=3) is True
     assert manager.get_task_info("task_p1_lost") is None
     assert list(manager.task_state.task_queue) == []
     assert _legacy_custody_rows() == [("task_legacy_7b", "worker_1")]
@@ -808,13 +815,15 @@ def test_c21_custody_timeout_race_legacy_guard_and_existing_task_context_preserv
         MessageMeta(from_agent_name="lead_1", is_response_requested=True),
         owner_person_id="usr_alice",
     )
-    assert manager.confirm_protocol1_custody(
+    assert confirm_protocol1_custody(
+        manager,
         "task_legacy_guard",
         custody_token=1,
         sequence=1,
         custody_window={"renewed_by": "host_record", "seconds": 300},
     ) is False
-    assert manager.drop_unconfirmed_protocol1_task(
+    assert drop_unconfirmed_protocol1_task(
+        manager,
         "task_legacy_guard",
         sequence=1,
         require_unconfirmed=False,
@@ -842,7 +851,8 @@ def test_c21_custody_timeout_race_legacy_guard_and_existing_task_context_preserv
         awaiting_custody=True,
         awaiting_custody_since=format_timestamp(NOW),
     )
-    assert manager.confirm_protocol1_custody(
+    assert confirm_protocol1_custody(
+        manager,
         "task_named_c21",
         custody_token=1,
         sequence=1,
@@ -857,21 +867,21 @@ def test_c21_custody_timeout_race_legacy_guard_and_existing_task_context_preserv
     assert confirmed.meta.gateway_context.task_context == auth_a
 
     # 3. Racing timeout (sequence=None) after custody.confirmed NEVER drops the confirmed task.
-    assert manager.drop_unconfirmed_protocol1_task("task_named_c21", sequence=None) is False
-    assert manager.drop_unconfirmed_protocol1_task(
-        "task_named_c21", sequence=None, require_unconfirmed=False
+    assert drop_unconfirmed_protocol1_task(manager, "task_named_c21", sequence=None) is False
+    assert drop_unconfirmed_protocol1_task(
+        manager, "task_named_c21", sequence=None, require_unconfirmed=False
     ) is False
-    assert manager.drop_unconfirmed_protocol1_task(
-        "task_named_c21", sequence=2, require_unconfirmed=True
+    assert drop_unconfirmed_protocol1_task(
+        manager, "task_named_c21", sequence=2, require_unconfirmed=True
     ) is False
     assert manager.get_task_info("task_named_c21") is not None
 
     # 4. Explicit custody.moved with sequence > custody_sequence and require_unconfirmed=False drops it.
-    assert manager.drop_unconfirmed_protocol1_task(
-        "task_named_c21", sequence=1, require_unconfirmed=False
+    assert drop_unconfirmed_protocol1_task(
+        manager, "task_named_c21", sequence=1, require_unconfirmed=False
     ) is False
-    assert manager.drop_unconfirmed_protocol1_task(
-        "task_named_c21", sequence=2, require_unconfirmed=False
+    assert drop_unconfirmed_protocol1_task(
+        manager, "task_named_c21", sequence=2, require_unconfirmed=False
     ) is True
     assert manager.get_task_info("task_named_c21") is None
 

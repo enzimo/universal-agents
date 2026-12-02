@@ -35,6 +35,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 
+from custom_agents.task_manager import (
+    confirm_protocol1_custody,
+    drop_unconfirmed_protocol1_task,
+)
 from custom_agents.protocol1_delegation import (
     DecodedCustodyConfirmed,
     DecodedCustodyMoved,
@@ -421,7 +425,8 @@ class Protocol1CustodyCoordinator:
 
         if buffered is not None:
             if buffered.kind == "moved":
-                dropped = self._task_manager.drop_unconfirmed_protocol1_task(
+                dropped = drop_unconfirmed_protocol1_task(
+                    self._task_manager,
                     task_id,
                     sequence=buffered.sequence,
                     require_unconfirmed=False,
@@ -452,7 +457,8 @@ class Protocol1CustodyCoordinator:
                 if arm_timer:
                     self.arm_confirmation_timer(task_id, delay_seconds=initial_delay_seconds)
                 return "awaiting"
-            applied = self._task_manager.confirm_protocol1_custody(
+            applied = confirm_protocol1_custody(
+                self._task_manager,
                 task_id,
                 custody_token=buffered.custody_token,
                 sequence=buffered.sequence,
@@ -508,7 +514,8 @@ class Protocol1CustodyCoordinator:
         info_seq = int(getattr(info, "custody_sequence", 0) or 0) if info is not None else 0
         info_token = int(getattr(info, "custody_token", 0) or 0) if info is not None else 0
         meta = self._awaiting_meta.get(task_id)
-        dropped = self._task_manager.drop_unconfirmed_protocol1_task(
+        dropped = drop_unconfirmed_protocol1_task(
+            self._task_manager,
             task_id,
             sequence=None,
             require_unconfirmed=True,
@@ -645,7 +652,8 @@ class Protocol1CustodyCoordinator:
             authority_bound_type=authority_bound_type,
             authority_root_task_id=authority_root_task_id,
         )
-        applied = self._task_manager.confirm_protocol1_custody(
+        applied = confirm_protocol1_custody(
+            self._task_manager,
             decoded.task_id,
             custody_token=decoded.custody_token,
             sequence=decoded.sequence,
@@ -721,7 +729,8 @@ class Protocol1CustodyCoordinator:
         if not info.protocol1_custody:
             return "ignored"
 
-        dropped = self._task_manager.drop_unconfirmed_protocol1_task(
+        dropped = drop_unconfirmed_protocol1_task(
+            self._task_manager,
             decoded.task_id,
             sequence=decoded.sequence,
             require_unconfirmed=False,

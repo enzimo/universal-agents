@@ -1454,9 +1454,21 @@ class AgentProcessHost:
 
         async def _ensure_on_host_loop() -> bool:
             msg_host = self.host
-            if msg_host is None or getattr(msg_host, "identity", None) is None:
+            if (
+                msg_host is None
+                or self._joined is None
+                or not self._joined.is_set()
+                or (hasattr(msg_host, "live") and msg_host.live is None)
+            ):
                 return False
-            certified = frozenset(getattr(msg_host.identity.certificate, "agent_types", ()) or ())
+            identity = (
+                getattr(msg_host.live, "identity", None)
+                if hasattr(msg_host, "live")
+                else getattr(msg_host, "identity", None)
+            )
+            if identity is None:
+                return False
+            certified = frozenset(getattr(identity.certificate, "agent_types", ()) or ())
             if cleaned in certified:
                 return True
             try:
@@ -2380,7 +2392,7 @@ def report_agent_state(agent: Any) -> None:
     from custom_agents.working_requests import working_request_ids
 
     host = process_host()
-    if host is None:
+    if host is None or not callable(getattr(host, "report", None)):
         return
     try:
         requests = working_request_ids(agent)
@@ -2406,7 +2418,7 @@ def report_restored_work(agent: Any) -> Optional[asyncio.Task[None]]:
     """
 
     host = process_host()
-    if host is None:
+    if not isinstance(host, AgentProcessHost):
         return None
     from custom_agents.team_directory import check_departed_targets
 
@@ -2460,7 +2472,7 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
     """
 
     host = process_host()
-    if host is None or host.team != getattr(agent, "team_id", None):
+    if not isinstance(host, AgentProcessHost) or host.team != getattr(agent, "team_id", None):
         return
     if "id" in getattr(agent, "model_fields_set", set()) or getattr(agent, "_worker_launch", None) is not None:
         return
@@ -2493,22 +2505,31 @@ def attach_agent(agent: Any, adapter: Any) -> None:
     """After the agent's connection opens: join this process's host with it (returns at once)."""
 
     host = process_host()
-    if host is None:
+    if not isinstance(host, AgentProcessHost):
         return
     try:
         work_bridge = getattr(agent, "_protocol1_work_bridge", None)
         if work_bridge is None and getattr(agent, "task_manager", None) is not None and getattr(agent, "deferred_inbox", None) is not None:
             from custom_agents.contract_drain_state import is_contract_draining
+            from custom_agents.delegated_work_runtime import register_expired_delegation_hook
             from custom_agents.pending_work_runtime import schedule_pending_work
-            from custom_agents.pool_intake import mailbox_has_room
+            from custom_agents.pool_intake import mailbox_has_room, register_pool_ready_hook
             from custom_agents.protocol1_work import (
                 build_agent_protocol1_work_bridge,
                 default_reply_edge_for_team,
                 dispatch_protocol1_outbound,
             )
+            from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
             from custom_agents.tool_setup_run_runtime import register_outbox_expiry_hook
+            from custom_agents.worker_handback_runtime import (
+                register_confirmation_timeout_handback_hook,
+            )
 
             register_outbox_expiry_hook()
+            register_expired_delegation_hook()
+            register_pool_root_finalizer_hook()
+            register_confirmation_timeout_handback_hook()
+            register_pool_ready_hook()
 
             gone_ids = tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
             work_bridge = build_agent_protocol1_work_bridge(
@@ -2543,7 +2564,7 @@ async def detach_agent(agent: Any, *, timeout_seconds: float = 5.0) -> None:
     """Before the agent's connection closes: close its session; the host's own agent stops the host."""
 
     host = process_host()
-    if host is None or host.loop is None:
+    if not isinstance(host, AgentProcessHost) or host.loop is None:
         return
     try:
         if host.loop is asyncio.get_running_loop():

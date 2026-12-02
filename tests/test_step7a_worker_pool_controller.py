@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -291,6 +292,94 @@ async def test_observe_defers_cleanly_while_protocol1_host_has_not_joined(
     assert controller.registered_types == {WORKER_TYPE}
     assert controller.queue_failures == {}
     assert agent._pool_missing_consumers_in_row == {}
+
+
+@pytest.mark.asyncio
+async def test_observe_and_rejoin_defer_on_unjoined_agent_process_host_with_nc_and_asserting_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C36: an AgentProcessHost whose MessageHost(nc) exists before join completes must defer cleanly without invoking MessageHost.identity."""
+
+    from custom_agents.agent_host import AgentProcessHost
+    from custom_transport.protocol1.host_runtime import HostProfile
+    from runtime_settings.instance_layout import InstanceLayout
+
+    class _AssertingMessageHost:
+        def __init__(self, nc: Any) -> None:
+            self.nc = nc
+            self.live: Any = None
+
+        @property
+        def identity(self) -> Any:
+            assert self.live is not None, "start() first"
+            return self.live.identity
+
+    js = _StrictConsumerInfoJS({})
+    msg_host = _AssertingMessageHost(_FakeNC(js))
+    unjoined_event = asyncio.Event()
+
+    class _UnjoinedAgentHost:
+        team = TEAM
+        _joined = unjoined_event
+        host = msg_host
+        rejoin_calls: list[str] = []
+
+        async def _on_host_loop(self, coro: Any) -> Any:
+            return await coro
+
+        async def ensure_pool_type_granted(self, agent_type: str) -> bool:
+            self.rejoin_calls.append(agent_type)
+            return False
+
+    host_stub = _UnjoinedAgentHost()
+    agent = _make_agent(tmp_path, host=host_stub)
+    monkeypatch.setattr(
+        "custom_agents.agent_instantiation_service.current_worker_limits",
+        lambda _agent: ScheduleWorkersConfig(),
+    )
+    controller = WorkerPoolController(agent)
+
+    # Case 1: _joined unset AND live is None (right after ensure_started(nc)).
+    observations, team_active, _ = await controller.observe(WorkerPoolsConfig())
+    assert observations == []
+    assert team_active == 0
+    assert js.calls == []
+    assert host_stub.rejoin_calls == []
+    assert controller.queue_failures == {}
+    assert agent._pool_missing_consumers_in_row == {}
+    assert await controller._rejoin_if_uncertified_pool_type(host_stub, WORKER_TYPE) is False
+    assert await controller._inspect_pool_queue(host_stub, WORKER_TYPE) is None
+    assert js.calls == []
+
+    # Case 2: live is populated right before _joined.set() — still unjoined, must still defer.
+    msg_host.live = SimpleNamespace(
+        identity=SimpleNamespace(certificate=SimpleNamespace(agent_types=(WORKER_TYPE,)))
+    )
+    observations2, _, _ = await controller.observe(WorkerPoolsConfig())
+    assert observations2 == []
+    assert js.calls == []
+    assert controller.queue_failures == {}
+    assert agent._pool_missing_consumers_in_row == {}
+
+    # Case 3: real AgentProcessHost.ensure_pool_type_granted returns False without triggering MessageHost.identity assertion.
+    real_host = AgentProcessHost(
+        layout=InstanceLayout(tmp_path / "inst"),
+        profile=HostProfile(runtime="lead_rt", teams=(TEAM,), roles=("lead_host",), agent_types=(WORKER_TYPE,)),
+        team=TEAM,
+    )
+    real_host.loop = asyncio.get_running_loop()
+    real_host._joined = asyncio.Event()
+    real_host.host = _AssertingMessageHost(_FakeNC(js))  # type: ignore[assignment]
+    assert await real_host.ensure_pool_type_granted(SPECIALIST_TYPE) is False
+
+    # Once _joined is set AND live is populated, observation runs normally.
+    unjoined_event.set()
+    js.responses[(f"UA1_POOL_WORK_{TEAM}", f"pool~{TEAM}~{WORKER_TYPE}")] = SimpleNamespace(
+        num_pending=1, num_waiting=0, num_ack_pending=0
+    )
+    observations3, _, _ = await controller.observe(WorkerPoolsConfig())
+    assert len(observations3) == 1
+    assert observations3[0].waiting == 1
 
 
 @pytest.mark.asyncio

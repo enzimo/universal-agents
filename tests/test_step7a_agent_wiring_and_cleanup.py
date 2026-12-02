@@ -43,6 +43,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
+from custom_agents.delegated_work_runtime import register_expired_delegation_hook
+from custom_agents.pool_intake import register_pool_ready_hook
+from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
+from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
 from custom_agents.protocol1_work import (
     build_agent_protocol1_work_bridge,
     dispatch_agent_protocol1_outbound,
@@ -115,6 +119,11 @@ from tests.test_step7a_custody_runtime_and_bridge import (
     _FakeJetStream,
     _build_identities,
 )
+
+register_expired_delegation_hook()
+register_pool_ready_hook()
+register_pool_root_finalizer_hook()
+register_confirmation_timeout_handback_hook()
 
 NOW = datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc)
 
@@ -424,6 +433,7 @@ async def test_build_agent_protocol1_work_bridge_step7a_handshake_escalation_and
     blocking escalation task.question/task.answer round-trip, terminal report provenance, and handback redispatch cap."""
 
     import json
+
 
     from access_control.authority_verifier import AuthorityTokenVerifier
     from custom_messages.wire.encoding import format_timestamp
@@ -1890,6 +1900,7 @@ async def test_c33_post_restart_decision43_pool_root_task_finalizes_via_get_turn
     """C33: After a worker restart (empty deferred_pool_root_tasks), _on_custody_confirmed uses
     ConversationStore.get_turn_by_task_id and calls finalize_confirmed_pool_root_task."""
 
+
     from access_control.authority_verifier import AuthorityTokenVerifier
     from custom_agents.conversation_store import ConversationStore
     from custom_agents.task_message_runtime import _handle_task_request
@@ -2062,3 +2073,368 @@ async def test_c33_post_restart_decision43_pool_root_task_finalizes_via_get_turn
     post_info = worker_tm.get_task_info(pool_root_id)
     assert post_info is not None and post_info.awaiting_custody is False and post_info.owner_person_id == "usr_alice"
     assert admitted_signals == [1]
+
+
+@pytest.mark.asyncio
+async def test_live_bug_regressions_delegated_result_parent_task_answer_and_lessons_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression coverage for production bugs caught during live-NATS verification:
+    1) Protocol 1 ``task.result`` omits ``parent_task_id`` on the wire, so ``_admit_delegated_result``
+       must enrich it from ``task_manager`` / ``delegated_repo`` / ``team_custody_repo`` and
+       ``_handle_task_response`` must unwrap ``TaskAnswer`` before constructing ``TaskResultUpdate``.
+    2) Protocol 1 ``task.report`` (``lessons``) must preserve ``verified.frame.issued_at`` as
+       ``MessageHeader.timestamp``, enrich ``parent_task_id``, and attach verified person provenance.
+    """
+    import json
+
+    from access_control.authority_verifier import AuthorityTokenVerifier
+    from custom_agents.task_message_runtime import _handle_task_response
+    from custom_messages.contracts.task_v1 import TaskAnswer
+
+    clock = _FakeClock()
+    ids = _build_identities(tmp_path, clock)
+    trust = ids["trust"]
+    lead_id = ids["lead"]
+    w1_id = ids["worker"]
+    gw_id = ids["gw"]
+    lead_agent_id = ids["lead_agent"]
+    pool_type = ids["worker_agent_type"]
+
+    storage = _sqlite(tmp_path, "live_reg_1.db")
+    access_repo = AccessRepository(storage)
+    access_repo.record_person(
+        TeamPersonV1(
+            person_ref="p-alice11111111111111111",
+            team_id=TEAM,
+            person_id="usr_alice",
+            roles=("member",),
+            standing=PersonStanding.ACTIVE,
+            changed_at_utc=clock.now,
+        )
+    )
+    verifier = AuthorityTokenVerifier(
+        trust=trust,
+        installation=INSTALLATION,
+        people=access_repo,
+    )
+    team_custody = TeamCustodyRepository(storage)
+    root_tok = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref="p-alice11111111111111111",
+        root_task_id="root_reg_1",
+        request_id="req_reg_1",
+        issued=clock.now,
+    )
+    lead_tm = TaskManager(storage_settings=storage)
+    lead_tm.runtime_state_store.set_authority_verifier(verifier)
+    lead_tm.set_owner_identity(lead_agent_id, "Lead", TEAM, "TeamArchitect")
+    lead_tm.add_task(
+        Task(task_id="root_reg_1", task_type=MessageMetaType.REQUEST, problem_statement="Root"),
+        MessageHeader(from_agent_id="gateway", to_routing_path=lead_agent_id),
+        MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            conversation_id="conv_reg_1",
+            gateway_context=GatewayContext(
+                canonical_user_id="usr_alice",
+                delivery_ref="edge:web:1",
+                task_context=AuthorityTokenRecord.model_validate(root_tok),
+            ),
+        ),
+        owner_person_id="usr_alice",
+    )
+    lead_tm.add_subtask(
+        "root_reg_1",
+        Task(task_id="sub_reg_1", parent_task_id="root_reg_1", task_type=MessageMetaType.REQUEST, problem_statement="Sub"),
+        MessageHeader(from_agent_id=lead_agent_id, to_routing_path=f"{TEAM}_{pool_type}", response_routing_key=lead_agent_id),
+        MessageMeta(
+            requester_type=RequesterType.AGENT_REQUESTER,
+            to_named_agent_type=pool_type,
+            gateway_context=GatewayContext(
+                canonical_user_id="usr_alice",
+                task_context=AuthorityTokenRecord.model_validate(root_tok),
+            ),
+        ),
+    )
+    team_custody.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="sub_reg_1",
+            root_task_id="root_reg_1",
+            parent_task_id="root_reg_1",
+            request_id="req_reg_1",
+            task_number=1,
+            origin="delegation",
+            requester_id=lead_agent_id,
+            requester_target="agent",
+            target_kind="pool",
+            target_id=pool_type,
+            dispatch_message_id="msg_reg_1",
+            authority_token=root_tok,
+            person_ref="p-alice11111111111111111",
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
+    )
+    team_custody.process_claim(
+        team_id=TEAM,
+        task_id="sub_reg_1",
+        claimant_agent_id="worker_1",
+        claimant_runtime_id=w1_id.runtime,
+        claimant_agent_type=pool_type,
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({pool_type}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=clock.now,
+    )
+
+    from tests.test_turn_action_outbox import _make_agent
+
+    recorded_aars: list[tuple[AfterActionReport, MessageHeader, MessageMeta]] = []
+    lead_agent = _make_agent(tmp_path / "lead", task_manager=lead_tm)
+    lead_agent.id = lead_agent_id
+    lead_agent.name = "Lead"
+    lead_agent.team_id = TEAM
+    lead_agent.is_team_lead = True
+    lead_agent.named_agent_type = "TeamArchitect"
+    lead_tm.set_owner_identity(lead_agent_id, "Lead", TEAM, "TeamArchitect")
+    lead_agent._authority_verifier = verifier
+    lead_agent._should_exit = asyncio.Event()
+    lead_inbox = lead_agent.deferred_inbox
+    monkeypatch.setattr(
+        lead_agent,
+        "_handle_after_action_report",
+        lambda *, report, msg_header, msg_meta: recorded_aars.append((report, msg_header, msg_meta)),
+    )
+    lead_host = SimpleNamespace(
+        team=TEAM,
+        profile=SimpleNamespace(runtime=lead_id.runtime),
+        host=SimpleNamespace(identity=lead_id, nc=None),
+        loop=None,
+    )
+    lead_bridge = build_agent_protocol1_work_bridge(
+        lead_agent,
+        lead_host,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: None,
+    )
+
+    # 1. Deliver delegated task.result (no parent_task_id on wire) -> enriched + TaskAnswer unwrapped cleanly.
+    res_signed = sign_durable_frame(
+        identity=w1_id,
+        kind="task.result",
+        team=TEAM,
+        body={
+            "task_id": "sub_reg_1",
+            "sequence": 1,
+            "outcome": {
+                "state": "completed",
+                "custody_token": 1,
+                "answer": {"form": "text", "text": "Structured worker answer."},
+            },
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": lead_agent_id},
+        agent="worker_1",
+        issued_at=clock.now,
+    )
+    assert await lead_bridge.handle_inbox_delivery(
+        _make_delivery(
+            trust,
+            res_signed,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", lead_agent_id, lead_id.runtime, agent_role="lead"),
+            receiver_scope=f"lead:{TEAM}",
+            now=clock.now,
+        )
+    ) is ReplayStatus.NEW
+    assert len(lead_inbox.messages) == 1
+    admitted_env = lead_inbox.messages[0]
+    assert isinstance(admitted_env.msg_content, Task)
+    assert admitted_env.msg_content.parent_task_id == "root_reg_1"
+    assert isinstance(admitted_env.msg_content.answer, TaskAnswer)
+
+    # Passing admitted_env through _handle_task_response must unwrap TaskAnswer into TaskResultUpdate(answer: str).
+    resumed: list[str] = []
+    lead_agent._resume_parent_task_if_ready = AsyncMock(side_effect=lambda pid: resumed.append(pid))
+    lead_agent._refresh_self_agent_state = AsyncMock()
+    await _handle_task_response(
+        lead_agent,
+        admitted_env.msg_content,
+        admitted_env.msg_header,
+        admitted_env.msg_meta,
+    )
+    sub_info = lead_tm.get_task_info("sub_reg_1")
+    assert sub_info is not None and sub_info.task.answer == "Structured worker answer."
+    assert resumed == ["root_reg_1"]
+
+    # 2. Deliver task.report (lessons) with an earlier signed issued_at -> preserves timestamp, parent_task_id, and provenance.
+    earlier = clock.now + timedelta(seconds=10)
+    verify_now = clock.now + timedelta(seconds=55)
+    aar_signed = sign_durable_frame(
+        identity=w1_id,
+        kind="task.report",
+        team=TEAM,
+        body={
+            "report_id": "rep_lessons_reg_1",
+            "task_id": "sub_reg_1",
+            "sequence": 1,
+            "for_person": False,
+            "summary": "Lesson learned from delegated work.",
+            "kind": {
+                "type": "lessons",
+                "importance": "high",
+                "durable_context": ["Keep timestamps from signed frame."],
+                "risks_or_followups": [],
+                "evidence": [],
+            },
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": lead_agent_id},
+        agent="worker_1",
+        issued_at=earlier,
+    )
+    assert await lead_bridge.handle_control_delivery(
+        _make_delivery(
+            trust,
+            aar_signed,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", lead_agent_id, lead_id.runtime, agent_role="lead"),
+            receiver_scope=f"lead:{TEAM}:control",
+            now=verify_now,
+        )
+    ) is ReplayStatus.NEW
+    assert len(recorded_aars) == 1
+    aar_obj, aar_header, aar_meta = recorded_aars[0]
+    assert aar_obj.parent_task_id == "root_reg_1"
+    assert aar_header.timestamp == json.loads(aar_signed.frame_bytes.decode("utf-8"))["issued_at"]
+    assert aar_meta.gateway_context is not None
+    assert aar_meta.gateway_context.canonical_user_id == "usr_alice"
+
+
+@pytest.mark.asyncio
+async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_delivery_receipt(
+    tmp_path: Path,
+) -> None:
+    """Regression coverage for production bugs caught during live-NATS verification:
+    3) ``lease_loss_wind_down._publish_handback`` sends protocol 1 ``task.handback`` to ``team_services``
+       before notifying TeamLead, and ``_release_task`` closes local custody tracking.
+    4) ``TeamWorkInbox._handle_delivery_receipt`` succeeds when ``conversations=None`` and triggers
+       custody cleanup for the delivered task.
+    """
+    from custom_agents.lease_loss_wind_down import (
+        LeaseLossWindDown,
+        _handed_back,
+        _publish_handback,
+        _release_task,
+    )
+    from custom_messages.contracts.worker_handback_v1 import (
+        HANDBACK_INTERRUPTED,
+        WIND_DOWN_LEASE_LOST,
+        WorkerLeaseLossEvidenceV1,
+    )
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+    from team_services.work_inbox import TeamWorkInbox
+
+    clock = _FakeClock()
+    ids = _build_identities(tmp_path, clock)
+    trust = ids["trust"]
+    gw_id = ids["gw"]
+    ts_id = ids["ts"]
+
+    # 3. Wind-down _publish_handback notifies team_services via protocol 1 before TeamLead, and _release_task closes coordinator.
+    events_order: list[str] = []
+    closed_tasks: list[str] = []
+
+    async def _fake_send_task_handback(**kwargs: Any) -> None:
+        events_order.append(f"p1:{kwargs['reply_target']}:{kwargs['task_id']}:{kwargs['disposition']}")
+
+    async def _fake_send_message(**kwargs: Any) -> None:
+        events_order.append(f"lead:{kwargs['routing_key']}")
+
+    storage = _sqlite(tmp_path, "live_reg_2.db")
+    tm = TaskManager(storage_settings=storage)
+    tm.set_owner_identity("worker_1", "Worker-1", TEAM, "WebResearchAgent")
+    task = Task(task_id="hb_task_1", task_type=MessageMetaType.REQUEST, problem_statement="Run report")
+    header = MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_WebResearchAgent", response_routing_key="lead_1")
+    meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, to_named_agent_type="WebResearchAgent")
+    tm.add_task(task, header, meta, owner_person_id="usr_alice")
+
+    bridge_stub = SimpleNamespace(
+        send_task_handback=AsyncMock(side_effect=_fake_send_task_handback),
+        _custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
+    )
+    worker_stub = SimpleNamespace(
+        id="worker_1",
+        name="Worker-1",
+        team_id=TEAM,
+        named_agent_type="WebResearchAgent",
+        task_manager=tm,
+        team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=_fake_send_message)),
+        _protocol1_work_bridge=bridge_stub,
+        _lease_loss_wind_down=None,
+        _logger=logging.getLogger("test.reg.wind_down"),
+    )
+    state = LeaseLossWindDown(
+        evidence=WorkerLeaseLossEvidenceV1(
+            launch_id="launch_reg_1",
+            cause=WIND_DOWN_LEASE_LOST,
+            reason="stale_launch_lease",
+            lease_lost_at_utc=clock.now,
+        ),
+        deadline=clock.now + timedelta(minutes=5),
+    )
+    worker_stub._lease_loss_wind_down = state
+    handed = _handed_back(task, header, meta, disposition=HANDBACK_INTERRUPTED, prior_state=ProgressState.IN_PROGRESS.value)
+    assert await _publish_handback(worker_stub, state, handed) is True
+    assert events_order == ["p1:team_services:hb_task_1:interrupted", f"lead:{TEAM}_TeamArchitect"]
+
+    await _release_task(worker_stub, "hb_task_1")
+    assert tm.get_task_info("hb_task_1") is None
+    assert closed_tasks == ["hb_task_1"]
+
+    # 4. TeamWorkInbox._handle_delivery_receipt works cleanly when conversations=None.
+    replay_ledger = Protocol1ReplayLedger(storage, receiver_scope=f"team~{TEAM}")
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    cleaned_tasks: list[str] = []
+    custody_stub = SimpleNamespace(
+        handle_delivery_receipt_cleanup=AsyncMock(side_effect=lambda tid: cleaned_tasks.append(tid))
+    )
+    inbox = TeamWorkInbox(
+        team_id=TEAM,
+        live_fn=lambda: None,
+        conversations=None,
+        outbox_repository=outbox_repo,
+        replay_ledger=replay_ledger,
+        custody=custody_stub,
+        outbox=None,
+        refresh_trust_fn=None,
+        owner_scope=f"team_services:{TEAM}",
+        clock=clock,
+        logger=logging.getLogger("test.reg.work_inbox"),
+    )
+    receipt_signed = sign_durable_frame(
+        identity=gw_id,
+        kind="delivery.receipt",
+        team=TEAM,
+        body={
+            "receipt_id": "rcpt_reg_1",
+            "delivered_message_id": "019a0000-0000-7000-8000-000000000001",
+            "task_id": "hb_task_1",
+            "conversation_id": "conv_reg_2",
+            "via": "immediate",
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+        issued_at=clock.now,
+    )
+    receipt_delivery = _make_delivery(
+        trust,
+        receipt_signed,
+        receiver=Receiver(INSTALLATION, TEAM, "team_services", TEAM, ts_id.runtime),
+        receiver_scope=f"team~{TEAM}",
+        now=clock.now,
+    )
+    assert await inbox._handle_delivery_receipt(receipt_delivery) is ReplayStatus.NEW
+    assert cleaned_tasks == ["hb_task_1"]

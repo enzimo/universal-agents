@@ -5204,6 +5204,15 @@ class UniversalAgent(BaseModel):
 
     async def connect(self):
         """Connect to NATS/JetStream and consume messages until exit."""
+        from custom_agents.delegated_work_runtime import register_expired_delegation_hook
+        from custom_agents.pool_intake import register_pool_ready_hook
+        from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
+        from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+
+        register_expired_delegation_hook()
+        register_pool_ready_hook()
+        register_pool_root_finalizer_hook()
+        register_confirmation_timeout_handback_hook()
         await self._connect_nats()
 
     async def on_nats_delivery(self, delivery: InboundDelivery) -> None:

@@ -33,6 +33,7 @@ execution slot.
 from __future__ import annotations
 
 import logging
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -211,6 +212,13 @@ def _persisted_result_holder(agent: Any, task_id: str, parent_id: str | None) ->
     custody = manager.runtime_state_store.get_task_custody(str(agent.team_id), [task_id]).get(task_id)
     if custody is not None:
         return True, custody.holder_agent_id
+    storage_settings = getattr(manager, "storage_settings", None)
+    if storage_settings is not None:
+        from storage.team_custody_repository import TeamCustodyRepository
+
+        team_custody = TeamCustodyRepository(storage_settings).get(str(agent.team_id), task_id)
+        if team_custody is not None and team_custody.holder_agent_id:
+            return True, team_custody.holder_agent_id
     archived = manager.get_task_from_db(task_id, include_all_agents=True)
     if archived is not None:
         matches = (
@@ -868,6 +876,18 @@ async def stop_delegated_task(
     return False
 
 
+def register_expired_delegation_hook() -> None:
+    """Register the expired delegated ``task.request`` handler (one-way import into ``protocol1_work``)."""
+
+    from custom_agents.protocol1_work import register_expired_delegation_handler
+
+    register_expired_delegation_handler(end_unpublished_delegation)
+
+
+if "custom_agents.protocol1_work" in sys.modules:
+    register_expired_delegation_hook()
+
+
 __all__ = [
     "NEVER_PUBLISHED_REASON",
     "TASK_ALREADY_ENDED_REASON",
@@ -882,6 +902,7 @@ __all__ = [
     "record_publication",
     "record_publish_sequence",
     "register_delegated_task_endings",
+    "register_expired_delegation_hook",
     "report_held_delegated_tasks",
     "send_task_claim",
     "send_worker_stop",

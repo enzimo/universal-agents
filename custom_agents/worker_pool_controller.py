@@ -628,6 +628,36 @@ class _HostNotJoinedError(RuntimeError):
     """Raised internally when a process's protocol 1 host is not connected yet."""
 
 
+def _host_is_joined(host: Any) -> bool:
+    """Whether ``host`` has completed ``host.join`` and holds a live NATS connection.
+
+    Matches ``AgentProcessHost.cannot_ask`` so startup passes before ``_joined`` is set
+    or while ``MessageHost.live`` is still ``None`` defer cleanly instead of querying
+    unprovisioned consumers or invoking ``MessageHost.identity``'s ``live is not None`` assertion.
+    """
+
+    joined_event = getattr(host, "_joined", None)
+    if joined_event is not None and not joined_event.is_set():
+        return False
+    msg_host = getattr(host, "host", None) if hasattr(host, "host") else host
+    if msg_host is None or getattr(msg_host, "nc", None) is None:
+        return False
+    if hasattr(msg_host, "live") and msg_host.live is None:
+        return False
+    return True
+
+
+def _host_identity(msg_host: Any) -> Any:
+    """Read a joined host's identity without invoking ``MessageHost.identity`` before ``live`` exists."""
+
+    if msg_host is None:
+        return None
+    if hasattr(msg_host, "live"):
+        live = msg_host.live
+        return getattr(live, "identity", None) if live is not None else None
+    return getattr(msg_host, "identity", None)
+
+
 class WorkerPoolController:
     def __init__(self, agent: Any) -> None:
         self.agent = agent
@@ -684,9 +714,9 @@ class WorkerPoolController:
             runner = host_loop_runner(host)
 
             async def _read_on_host_loop() -> Optional[ConsumerQueueState]:
-                msg_host = getattr(host, "host", None) if hasattr(host, "host") else host
-                if msg_host is None or getattr(msg_host, "nc", None) is None:
+                if not _host_is_joined(host):
                     raise _HostNotJoinedError(f"protocol 1 host for team {self.team_id} has not joined yet")
+                msg_host = getattr(host, "host", None) if hasattr(host, "host") else host
                 js = jetstream_for_host(msg_host)
                 return await protocol1_pool_queue_state(js, self.team_id, agent_type)
 
@@ -703,11 +733,13 @@ class WorkerPoolController:
     async def _rejoin_if_uncertified_pool_type(self, host: Any, agent_type: str) -> bool:
         """If ``agent_type`` is missing from ``host``'s certificate, proactively rejoin once (C10)."""
 
+        if not _host_is_joined(host):
+            return False
         ensure_fn = getattr(host, "ensure_pool_type_granted", None)
         if not callable(ensure_fn):
             return False
         msg_host = getattr(host, "host", None) if hasattr(host, "host") else host
-        identity = getattr(msg_host, "identity", None) if msg_host is not None else None
+        identity = _host_identity(msg_host)
         certificate = getattr(identity, "certificate", None)
         certified = frozenset(getattr(certificate, "agent_types", ()) or ())
         if agent_type in certified:
@@ -837,15 +869,13 @@ class WorkerPoolController:
         self.registered_types = set(self._worker_types(limits))
 
         host = self._protocol1_host()
-        if host is not None:
-            msg_host = getattr(host, "host", None) if hasattr(host, "host") else host
-            if msg_host is None or getattr(msg_host, "nc", None) is None:
-                logger.debug(
-                    "Protocol 1 host has not joined yet; deferring pool queue observation. "
-                    "event=worker_pool_host_not_joined team_id=%s",
-                    self.team_id,
-                )
-                return [], team_active, team
+        if host is not None and not _host_is_joined(host):
+            logger.debug(
+                "Protocol 1 host has not joined yet; deferring pool queue observation. "
+                "event=worker_pool_host_not_joined team_id=%s",
+                self.team_id,
+            )
+            return [], team_active, team
 
         observations = []
         for agent_type in sorted(self.registered_types):

@@ -222,6 +222,12 @@ class TeamWorkInbox:
         via = str(body.get("via") or "")
         delivered_at = str(verified.raw.get("issued_at") or format_timestamp(self._clock()))
 
+        if self._conversations is None:
+            status = await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
+            if status is ReplayStatus.NEW and self._custody is not None and task_id:
+                await self._custody.handle_delivery_receipt_cleanup(task_id)
+            return status
+
         updated_turn, status = await asyncio.to_thread(
             self._conversations.apply_protocol1_delivery_receipt,
             task_id=task_id,

@@ -536,10 +536,17 @@ needs custody state; the handler refuses as `bad_authority`. A token another hos
 from a queue therefore does nothing for that host.
 
 **A run's token.** A worker that claimed a due schedule itself asks for its run's token
-with `run_context.sign`. Only a scheduler signs a run's token, so a scheduler
+with `run_context.sign` (carrying `claim_token` and optionally `root_task_id` so the
+signed `root_task` token binds directly to `/body/work/root_task_id` when dispatched on
+protocol 1). A team lead host (`lead_host`) may also call `run_context.sign` with
+`claim_purpose` (`lead_memory_review` or `lead_owner_escalation`, without `claim_token`)
+so lead-initiated memory reviews and system-schedule escalations carry real per-run
+`root_task` tokens rather than standing permits (which `verify_frame` refuses outside
+`schedules.install`). Only a scheduler signs a run's token, so a scheduler
 answers it: the scheduler serves the team services' audience at its own address,
 `svc.scheduler` (`transport.yaml`), so it never hears the team services' requests.
-The scheduler checks the claim against the frame's `issuer.agent`, which the agent's
+The scheduler checks the claim (or the lead host's role, session, and active system
+schedule for non-claim purposes) against the frame's `issuer.agent`, which the agent's
 session confirms; a frame that names no agent is refused as `claim_not_held`. An `ok`
 answer carries the token, and its `system_work` is true exactly when the token names no
 person.
@@ -667,13 +674,22 @@ count a claim only when:
 1. its frame's agent session places the claiming agent on the sending host (`verify_frame`
    checks this);
 2. the task is one they hold a copy of, sent to that agent or to a worker pool that the
-   agent's host runs by the team's placements;
+   agent's host runs by the team's placements (`task.request` carries optional `body.target`
+   naming `{kind: "agent"|"pool"|"edge", id: ...}` so the `work.team` copy identifies the
+   exact target independently of its `team_services` audience, while primary receivers
+   cross-check `body.target` against their frame audience);
 3. no other claim for the task's current dispatch is recorded. The first recorded claim
    wins.
 
 A later claimant, for example a second host that received the same pool task after an
 acknowledgement deadline passed, gets `custody.moved` with reason `claimed_elsewhere` and
-the winner's custody token; it stops the task and sends no result. A claim that does not
+the winner's custody token; it stops the task and sends no result. If `custody.confirmed`
+never arrives within `ack_wait_seconds`, the claiming host drops its unstarted copy and
+sends `task.handback` with `disposition: "not_started"` and `custody_token` omitted
+(`custody_token` is required by `registry.yaml` only when `disposition` is `"interrupted"`).
+Open tasks are mirrored by `team_services` into signed `UA1_TEAM_VIEW_<team>` entries
+(`team_view.schema.json`, whose `task.requester` accepts `token_id` so both agent ids and
+gateway edge/runtime ids are represented uniformly). A claim that does not
 count gets no confirmation, and the team services record why. A claim whose task copy has
 not been recorded yet stays unacknowledged and is taken again after `ack_wait_seconds`; the
 sender publishes the copy first ("Durable copies"), so this happens only when the copy's own

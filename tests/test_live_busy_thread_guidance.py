@@ -272,11 +272,14 @@ async def _team(
     *turns: _Turn,
     request_timeout_seconds: float | None = None,
     configure: Callable[[GatewayInstanceConfig], None] | None = None,
+    pool_types: tuple[str, ...] = (),
+    enable_custody: bool = False,
 ) -> AsyncIterator[_Team]:
     from tests.live_protocol1_work_support import (
         delete_live_protocol1_streams,
         ensure_live_protocol1_streams,
         start_live_agent_protocol1_work,
+        start_live_team_services_custody,
     )
 
     team_id = new_id("busy")
@@ -315,9 +318,16 @@ async def _team(
         config.save(config_path)
         lead.instance_config_path = str(config_path)
         js = lead._ensure_nats_transport_adapter()._js
-        created_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=[manager_id])
+        created_streams = await ensure_live_protocol1_streams(
+            js, team_id, agent_ids=[manager_id], pool_types=pool_types, create_team_view=enable_custody
+        )
+        custody_handle = None
+        if enable_custody:
+            custody_handle = await start_live_team_services_custody(
+                js=js, team_id=team_id, storage_settings=lead.task_manager.storage_settings
+            )
         lead_p1 = await start_live_agent_protocol1_work(
-            lead, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
+            lead, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True, enable_custody=enable_custody
         )
         team = _Team(tmp_path=tmp_path, config=config, lead=lead, lead_model=lead_model, js=js)
         await team.start_gateway()
@@ -329,6 +339,8 @@ async def _team(
                     turn.release.set()
             await team.stop_gateway()
             await lead_p1.stop()
+            if custody_handle is not None:
+                await custody_handle.stop()
             await delete_live_protocol1_streams(js, created_streams)
             await _stop_agents(agents)
 

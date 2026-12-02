@@ -899,6 +899,7 @@ def decode_task_report(
                 idempotency_key=verified.frame.idempotency_key,
                 from_agent_id=sender_agent_id or verified.frame.issuer.runtime,
                 to_routing_path=receiver_agent_id,
+                timestamp=verified.frame.issued_at,
                 agent_signature="",
             ),
             msg_meta=MessageMeta(

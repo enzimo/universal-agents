@@ -20,6 +20,7 @@ from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from id_generation import new_id
@@ -132,7 +133,8 @@ async def test_live_worker_dispatches_result_saved_during_empty_check(tmp_path, 
     dispatched: list[str] = []
 
     async def record_dispatch(**kwargs):
-        dispatched.append(kwargs["msg_content"].task_id)
+        content = kwargs["msg_content"]
+        dispatched.append(getattr(content, "task_id", None) or content.payload.task_id)
 
     object.__setattr__(agent, "_dispatch_message", record_dispatch)
     async with LiveNatsClient(team_id, transport=resolve_live_transport_settings()) as client:
@@ -148,11 +150,15 @@ async def test_live_worker_dispatches_result_saved_during_empty_check(tmp_path, 
             await asyncio.wait_for(holding.wait(), timeout=10)
             assert agent.is_executing, "the drain holds the slot for its empty check"
 
-            result = Task(
-                task_type=MessageMetaType.RESPONSE,
-                task_id=new_id("task_id"),
-                parent_task_id="task_parent",
-                answers="done",
+            result_task_id = new_id("task_id")
+            result = ScheduledMessage(
+                schedule_id=f"sched_{result_task_id}",
+                payload=Task(
+                    task_type=MessageMetaType.REQUEST,
+                    task_id=result_task_id,
+                    parent_task_id="task_parent",
+                    problem_statement="done",
+                ),
             )
             await client.publish(
                 agent.id,
@@ -164,7 +170,7 @@ async def test_live_worker_dispatches_result_saved_during_empty_check(tmp_path, 
             )
             await _wait_until(lambda: len(agent.deferred_inbox) == 1, what="the result to be saved")
             release.set()
-            await _wait_until(lambda: dispatched == [result.task_id], what="the saved result to be handled")
+            await _wait_until(lambda: dispatched == [result_task_id], what="the saved result to be handled")
             assert len(agent.deferred_inbox) == 0
         finally:
             release.set()

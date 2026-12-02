@@ -87,7 +87,7 @@ from custom_messages.contracts.credentials_v1 import (
 )
 from custom_messages.contracts.envelope_v1 import CommsMessage, MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering, TaskQuery
+from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskSteering, TaskQuery
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
@@ -2386,11 +2386,13 @@ async def _handle_task_response(
 
     # Update subtask payload first; terminal state changes are compare-and-set
     # so a late timeout cannot overwrite a completed worker response.
+    raw_answer = sub_task_response.answer
+    normalized_answer = raw_answer.answer if isinstance(raw_answer, TaskAnswer) else raw_answer
     subtask_info = await self.task_manager.operations_runtime.run(
         self.task_manager.update_task_result,
         subtask_info.task.task_id,
         TaskResultUpdate(
-            answer=sub_task_response.answer,
+            answer=normalized_answer,
             errors=sub_task_response.errors,
             failure=sub_task_response.failure,
         ),
@@ -2568,3 +2570,17 @@ async def _handle_task_response(
         ):
             return
     await self._resume_parent_task_if_ready(parent_task_id)
+
+
+def register_pool_root_finalizer_hook() -> None:
+    """Register the confirmed pool root-task finalizer (one-way import into ``protocol1_work``)."""
+
+    from custom_agents.protocol1_work import register_pool_root_finalizer
+
+    register_pool_root_finalizer(finalize_confirmed_pool_root_task)
+
+
+import sys as _sys  # noqa: E402
+
+if "custom_agents.protocol1_work" in _sys.modules:
+    register_pool_root_finalizer_hook()

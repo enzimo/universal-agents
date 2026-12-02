@@ -3780,7 +3780,15 @@ def _unexpired_authority(
 
 
 ExpiredToolSetupHandler = Callable[[Any, ToolSetupResultV1, str], Awaitable[None]]
+ExpiredDelegationHandler = Callable[..., Any]
+PoolRootFinalizer = Callable[[Any, str], Awaitable[bool]]
+ConfirmationTimeoutHandbackHandler = Callable[..., Awaitable[Any]]
+PoolReadyChecker = Callable[[Any], bool]
 _EXPIRED_TOOL_SETUP_HANDLER: Optional[ExpiredToolSetupHandler] = None
+_EXPIRED_DELEGATION_HANDLER: Optional[ExpiredDelegationHandler] = None
+_POOL_ROOT_FINALIZER: Optional[PoolRootFinalizer] = None
+_CONFIRMATION_TIMEOUT_HANDBACK_HANDLER: Optional[ConfirmationTimeoutHandbackHandler] = None
+_POOL_READY_CHECKER: Optional[PoolReadyChecker] = None
 _MISSING_RUNTIME_LOOP = object()
 
 
@@ -3791,6 +3799,36 @@ def register_expired_tool_setup_handler(handler: Optional[ExpiredToolSetupHandle
     _EXPIRED_TOOL_SETUP_HANDLER = handler
 
 
+def register_expired_delegation_handler(handler: Optional[ExpiredDelegationHandler]) -> None:
+    """Register the higher-layer handler invoked when an outbound delegated ``task.request`` expires."""
+
+    global _EXPIRED_DELEGATION_HANDLER
+    _EXPIRED_DELEGATION_HANDLER = handler
+
+
+def register_pool_root_finalizer(handler: Optional[PoolRootFinalizer]) -> None:
+    """Register the higher-layer finalizer invoked after a pool root task receives ``custody.confirmed``."""
+
+    global _POOL_ROOT_FINALIZER
+    _POOL_ROOT_FINALIZER = handler
+
+
+def register_confirmation_timeout_handback_handler(
+    handler: Optional[ConfirmationTimeoutHandbackHandler],
+) -> None:
+    """Register the higher-layer handler invoked when a requester receives a ``not_started`` handback."""
+
+    global _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER
+    _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER = handler
+
+
+def register_pool_ready_checker(checker: Optional[PoolReadyChecker]) -> None:
+    """Register the higher-layer predicate determining whether a worker may pull from its pool consumer."""
+
+    global _POOL_READY_CHECKER
+    _POOL_READY_CHECKER = checker
+
+
 def _resolve_expired_tool_setup_handler() -> ExpiredToolSetupHandler:
     """Return the registered setup-run expiry handler, raising a retryable error if unregistered (F7)."""
 
@@ -3799,6 +3837,35 @@ def _resolve_expired_tool_setup_handler() -> ExpiredToolSetupHandler:
         raise RuntimeError(
             "Expired tool.setup.request handler is not registered yet; deferring expiry recovery for retry."
         )
+    return handler
+
+
+def _resolve_expired_delegation_handler() -> ExpiredDelegationHandler:
+    """Return the registered delegated ``task.request`` expiry handler, raising a retryable error if unregistered."""
+
+    handler = _EXPIRED_DELEGATION_HANDLER
+    if handler is None:
+        raise RuntimeError(
+            "Expired delegated task.request handler is not registered yet; deferring expiry recovery for retry."
+        )
+    return handler
+
+
+def _resolve_pool_root_finalizer() -> PoolRootFinalizer:
+    """Return the registered confirmed pool root-task finalizer."""
+
+    handler = _POOL_ROOT_FINALIZER
+    if handler is None:
+        raise RuntimeError("Confirmed pool root-task finalizer is not registered yet.")
+    return handler
+
+
+def _resolve_confirmation_timeout_handback_handler() -> ConfirmationTimeoutHandbackHandler:
+    """Return the registered protocol 1 confirmation-timeout handback handler."""
+
+    handler = _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER
+    if handler is None:
+        raise RuntimeError("Confirmation-timeout handback handler is not registered yet.")
     return handler
 
 
@@ -4076,7 +4143,7 @@ async def _fail_expired_delegated_task_request(
     )
     if not task_id or not parent_task_id:
         return
-    from custom_agents.delegated_work_runtime import end_unpublished_delegation
+    end_unpublished_delegation = _resolve_expired_delegation_handler()
 
     async def _close_delegation() -> None:
         task_manager = getattr(owner_agent, "task_manager", None)
@@ -5491,7 +5558,6 @@ def build_agent_protocol1_work_bridge(
     from assistant_gateway.config import GatewayInstanceConfig
     from custom_agents.agent_requests import agent_blob_store, blob_store_for_host, host_loop_runner
     from custom_agents.contract_drain_state import is_contract_draining
-    from custom_agents.pool_intake import may_take_pool_task
     from custom_agents.protocol1_custody_runtime import (
         CONFIRMATION_TIMEOUT_REASON,
         verify_report_or_question_holder,
@@ -5578,7 +5644,7 @@ def build_agent_protocol1_work_bridge(
                     if existing is None:
                         needs_root_finalize = True
         if needs_root_finalize:
-            from custom_agents.task_message_runtime import finalize_confirmed_pool_root_task
+            finalize_confirmed_pool_root_task = _resolve_pool_root_finalizer()
 
             ok = await finalize_confirmed_pool_root_task(agent, tid)
             if not ok:
@@ -5953,8 +6019,27 @@ def build_agent_protocol1_work_bridge(
             custody_token=decoded.custody_token,
             logger=agent_logger,
         )
+        envelope = decoded.envelope
+        if isinstance(envelope.msg_content, Task) and not envelope.msg_content.parent_task_id:
+            parent_task_id = agent.task_manager.get_parent_task_id(decoded.task_id)
+            if not parent_task_id and delegated_repo is not None:
+                delegated_rec = await asyncio.to_thread(delegated_repo.get, team_id, decoded.task_id)
+                if delegated_rec is not None and delegated_rec.parent_task_id:
+                    parent_task_id = delegated_rec.parent_task_id
+            if not parent_task_id and team_custody_repo is not None:
+                custody_rec = await asyncio.to_thread(team_custody_repo.get, team_id, decoded.task_id)
+                if custody_rec is not None and custody_rec.parent_task_id:
+                    parent_task_id = custody_rec.parent_task_id
+            if parent_task_id:
+                envelope = envelope.model_copy(
+                    update={
+                        "msg_content": envelope.msg_content.model_copy(
+                            update={"parent_task_id": parent_task_id}
+                        )
+                    }
+                )
         status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
-            decoded.envelope,
+            envelope,
             replay_admission=replay_admission,
         )
         if status is ReplayStatus.NEW:
@@ -6000,8 +6085,8 @@ def build_agent_protocol1_work_bridge(
             logger=agent_logger,
         )
         if should_redispatch and decoded.disposition == "not_started":
-            from custom_agents.worker_handback_runtime import (
-                handle_protocol1_confirmation_timeout_handback,
+            handle_protocol1_confirmation_timeout_handback = (
+                _resolve_confirmation_timeout_handback_handler()
             )
 
             await handle_protocol1_confirmation_timeout_handback(
@@ -6031,10 +6116,31 @@ def build_agent_protocol1_work_bridge(
             handler = getattr(agent, "_handle_after_action_report", None)
             lessons_content = decoded.lessons_envelope.msg_content
             if callable(handler) and isinstance(lessons_content, AfterActionReport):
+                if not lessons_content.parent_task_id:
+                    parent_id = agent.task_manager.get_parent_task_id(decoded.task_id)
+                    if not parent_id and getattr(provenance, "parent_task_id", None):
+                        parent_id = str(provenance.parent_task_id)
+                    if not parent_id and delegated_repo is not None:
+                        delegated_rec = await asyncio.to_thread(delegated_repo.get, team_id, decoded.task_id)
+                        if delegated_rec is not None and delegated_rec.parent_task_id:
+                            parent_id = delegated_rec.parent_task_id
+                    if parent_id:
+                        lessons_content = lessons_content.model_copy(
+                            update={"parent_task_id": parent_id}
+                        )
+                enriched_lessons_meta = _derive_escalation_provenance_meta(
+                    agent,
+                    team_id=team_id,
+                    worker_task_id=decoded.task_id,
+                    provenance=provenance,
+                    team_custody_repo=team_custody_repo,
+                    person_resolver=_person_resolver,
+                    base_meta=decoded.lessons_envelope.msg_meta or MessageMeta(),
+                )
                 res = handler(
                     report=lessons_content,
                     msg_header=decoded.lessons_envelope.msg_header,
-                    msg_meta=decoded.lessons_envelope.msg_meta,
+                    msg_meta=enriched_lessons_meta,
                 )
                 if inspect.isawaitable(res):
                     await res
@@ -6339,7 +6445,10 @@ def build_agent_protocol1_work_bridge(
             worker_pool_type = raw_pool_type
 
             def _pool_ready() -> bool:
-                return not is_contract_draining(agent) and may_take_pool_task(agent)
+                if is_contract_draining(agent):
+                    return False
+                checker = _POOL_READY_CHECKER
+                return bool(checker(agent)) if checker is not None else bool(inbox_ready())
 
             pool_ready_fn = _pool_ready
 

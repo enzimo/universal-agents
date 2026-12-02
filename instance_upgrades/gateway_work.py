@@ -66,7 +66,6 @@ from nats.js.errors import APIError, NotFoundError
 
 from access_control.people import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
-from custom_messages.contracts.credentials_v1 import is_legacy_delegate_credential_refusal
 from custom_messages.enums import RequesterType
 from custom_messages.wire.kinds import MAX_FRAME_BYTES
 from custom_transport.nats_topology import (
@@ -154,7 +153,7 @@ _DLQ_NOTICE_OVERHEAD_BYTES: Final[int] = 4096
 # Stage 2 = step 6b (credential form, manual signup, and tool setup work drain + retired SignupAutomationResult cleanup).
 CURRENT_UPGRADE_STAGE: Final[int] = 2
 
-# Old wrapper content classes moved to protocol 1 or deleted in steps 6a and 6b.
+# Old wrapper content classes moved to protocol 1 or deleted in steps 6a, 6b, and 7a.
 _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
     {
         "UserNotification",
@@ -163,6 +162,9 @@ _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
         "ToolSetupRequestV1",
         "ToolSetupResultV1",
         "SignupAutomationResult",
+        "SecureCredentialCollectionRequest",
+        "SecureCredentialCollectionResult",
+        "SignupAutomationRequest",
     }
 )
 _MOVED_GATEWAY_CLASSES: Final[frozenset[str]] = frozenset(
@@ -1454,18 +1456,17 @@ def classify_legacy_work_message(
     raw_bytes: bytes,
     prefix: str,
 ) -> tuple[bool, str]:
-    """Return ``(is_moved_in_step_6, message_class)`` for one message in ``<prefix>_WORK``.
+    """Return ``(is_moved_to_protocol1, message_class)`` for one message in ``<prefix>_WORK``.
 
     Every message on ``<prefix>.lead.work`` is set aside unconditionally because its consumer
-    is deleted in step 6a (leaving any message there would strand it unread). Always-gateway
+    is deleted in step 6a (leaving any message there would strand it unread). Always-moved
     classes (``UserNotification``, ``DeliveryReceipt``, ``AutomationMessage``,
-    ``ToolSetupRequestV1``, ``ToolSetupResultV1``, ``SignupAutomationResult``), all moved
-    step-6a/6b classes on ``<prefix>.gateway.*.response``, gateway person-requester ``Task`` /
-    ``TaskQuery`` envelopes, gateway-originated ``SecureCredentialCollectionRequest`` /
-    ``SignupAutomationRequest``, and every non-delegate-refusal ``SecureCredentialCollectionResult``
-    are set aside with ``upgrade_old_format``. Non-moved classes on remaining subjects
-    (delegation, stops, steering, and agent-to-agent delegate credential requests/refusals)
-    stay untouched in ``<prefix>_WORK`` until step 7a.
+    ``ToolSetupRequestV1``, ``ToolSetupResultV1``, ``SignupAutomationResult``,
+    ``SecureCredentialCollectionRequest``, ``SecureCredentialCollectionResult``,
+    ``SignupAutomationRequest``), all moved step-6a/6b classes on
+    ``<prefix>.gateway.*.response``, and gateway person-requester ``Task`` / ``TaskQuery``
+    envelopes are set aside with ``upgrade_old_format``. Remaining non-moved classes on
+    remaining subjects stay untouched in ``<prefix>_WORK`` until step 10.
     """
 
     summary = extract_old_envelope_summary(raw_bytes)
@@ -1481,40 +1482,7 @@ def classify_legacy_work_message(
         return False, msg_class
     if msg_class in ("Task", "TaskQuery") and _is_gateway_user_requester_envelope(raw_bytes, msg_class):
         return True, msg_class
-    if msg_class in (
-        "SecureCredentialCollectionRequest",
-        "SecureCredentialCollectionResult",
-        "SignupAutomationRequest",
-    ) and _is_moved_legacy_form_envelope(raw_bytes, msg_class):
-        return True, msg_class
     return False, msg_class
-
-
-def _is_moved_legacy_form_envelope(raw_bytes: bytes, msg_class: str) -> bool:
-    """Whether a queued form/signup message on an agent subject moved to protocol 1 in step 6b."""
-
-    try:
-        parsed = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return msg_class == "SecureCredentialCollectionResult"
-    if not isinstance(parsed, Mapping):
-        return msg_class == "SecureCredentialCollectionResult"
-    meta = parsed.get("msg_meta")
-    header = parsed.get("msg_header")
-    content = parsed.get("msg_content")
-    if msg_class == "SecureCredentialCollectionResult":
-        return not is_legacy_delegate_credential_refusal(content, meta, header)
-    requester_type = (
-        str(meta.get("requester_type") or "").strip().lower()
-        if isinstance(meta, Mapping)
-        else ""
-    )
-    from_agent_id = (
-        str(header.get("from_agent_id") or "").strip()
-        if isinstance(header, Mapping)
-        else ""
-    )
-    return requester_type == RequesterType.USER_REQUESTER.value or from_agent_id == "gateway"
 
 
 def _is_gateway_user_requester_envelope(raw_bytes: bytes, msg_class: str) -> bool:
