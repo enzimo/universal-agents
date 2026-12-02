@@ -40,7 +40,6 @@ from custom_agents.structured_llm_messages import (
     DelegateTaskAction,
     FireworksModelAgentTurnDecision,
     ModelAgentTurnDecision,
-    ModelWorkerTurnDecision,
     NoOpAction,
     ScheduleMessageAction,
     SecureCredentialCollectionAction,
@@ -680,28 +679,6 @@ def _should_suppress_unrequested_agent_response(
     )
 
 
-def _validate_turn_decision_dict(
-    structured_output: Dict[str, Any], *, is_team_lead: Optional[bool]
-) -> Optional[StructuredAgentTurnDecision]:
-    if (
-        structured_output.get("selected_message_type") != "AgentTurnDecision"
-        and "actions" not in structured_output
-    ):
-        return None
-    model_decision_cls = (
-        ModelWorkerTurnDecision if is_team_lead is False else ModelAgentTurnDecision
-    )
-    try:
-        return StructuredAgentTurnDecision.model_validate(structured_output)
-    except ValidationError as runtime_error:
-        try:
-            return model_decision_cls.model_validate(
-                structured_output
-            ).to_runtime_decision()
-        except ValidationError:
-            raise runtime_error
-
-
 def _turn_decision_from_structured_output(
     self, structured_output: Any
 ) -> Optional[StructuredAgentTurnDecision]:
@@ -712,11 +689,19 @@ def _turn_decision_from_structured_output(
     if isinstance(structured_output, ModelAgentTurnDecision):
         return structured_output.to_runtime_decision()
     if isinstance(structured_output, dict):
-        is_team_lead = getattr(self, "is_team_lead", None)
-        return _validate_turn_decision_dict(
-            structured_output,
-            is_team_lead=is_team_lead if isinstance(is_team_lead, bool) else None,
-        )
+        if (
+            structured_output.get("selected_message_type") == "AgentTurnDecision"
+            or "actions" in structured_output
+        ):
+            try:
+                return StructuredAgentTurnDecision.model_validate(structured_output)
+            except ValidationError as runtime_error:
+                try:
+                    return ModelAgentTurnDecision.model_validate(
+                        structured_output
+                    ).to_runtime_decision()
+                except ValidationError:
+                    raise runtime_error
     return None
 
 

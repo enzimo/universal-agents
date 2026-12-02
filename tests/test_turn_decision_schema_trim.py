@@ -46,7 +46,6 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
-from pydantic import ValidationError
 from strands.models._strict_schema import ensure_strict_json_schema
 from strands.models.anthropic import AnthropicModel
 from strands.models.bedrock import BedrockModel
@@ -77,8 +76,10 @@ from custom_agents.structured_llm_messages import (
     ModelWorkerTurnDecision,
     ScheduleMessageAction,
     StructuredAgentTurnDecision,
+    _CONTRACT_SCHEMA_DESCRIPTIONS,
     _HIDDEN_CONTRACT_SCHEMA_FIELDS,
     _strip_schema_titles,
+    _validate_contract_schema_descriptions,
     _validate_hidden_contract_schema_fields,
 )
 from custom_agents import turn_action_outbox_runtime
@@ -1249,8 +1250,8 @@ def test_dict_branch_accepts_worker_and_lead_turn_decisions() -> None:
     assert lead_cred is not None
     assert lead_cred.actions[0].secure_credential_collection_request.credential_key == "acme_dict"
 
-    # A model-shaped batch (delegate_task without runtime task_type) falls back to the
-    # role's model decision class: lead accepts credential actions, worker rejects them.
+    # Model-shaped batches fall back to the single canonical ModelAgentTurnDecision
+    # validator for both roles, matching base behavior without narrowing accepted inputs.
     mixed_cred_batch = {
         "selected_message_type": "AgentTurnDecision",
         "actions": [
@@ -1267,10 +1268,15 @@ def test_dict_branch_accepts_worker_and_lead_turn_decisions() -> None:
     )
     assert lead_mixed is not None
     assert len(lead_mixed.actions) == 2
-    with pytest.raises(ValidationError):
-        turn_action_outbox_runtime._turn_decision_from_structured_output(
-            worker_agent, mixed_cred_batch
-        )
+    worker_mixed = turn_action_outbox_runtime._turn_decision_from_structured_output(
+        worker_agent, mixed_cred_batch
+    )
+    assert worker_mixed is not None
+    assert _mask_generated(
+        worker_mixed.model_dump(mode="json"), mask_schedule_created_at=True
+    ) == _mask_generated(
+        lead_mixed.model_dump(mode="json"), mask_schedule_created_at=True
+    )
 
 
 def _action_properties_by_type(schema_json: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -1380,6 +1386,10 @@ def test_force_prompts_align_with_model_schema_fields(
     else:
         assert "never use `actions[].task.response`" in prompt
         assert "response" not in by_action["task_response"]["task"]["properties"]
+        expected_canonical_name = (
+            "ModelAgentTurnDecision" if is_team_lead else "ModelWorkerTurnDecision"
+        )
+        assert f"canonical {expected_canonical_name} contract" in prompt
 
     if is_team_lead:
         assert "`actions[].secure_credential_collection_request`" in prompt
@@ -1584,13 +1594,45 @@ def test_hidden_contract_field_validation_rejects_stale_or_required_names() -> N
         )
 
 
-def test_discriminated_union_and_compatible_action_types_intact() -> None:
-    lead_spec = convert_pydantic_to_tool_spec(ModelAgentTurnDecision)["inputSchema"]["json"]
-    worker_spec = convert_pydantic_to_tool_spec(ModelWorkerTurnDecision)["inputSchema"]["json"]
+def test_contract_schema_description_overrides_validate_and_leave_contracts_untouched() -> None:
+    with pytest.raises(ValueError, match="does not exist"):
+        _validate_contract_schema_descriptions(
+            {AfterActionReport: (None, {"nonexistent_field": "desc"})},
+            _HIDDEN_CONTRACT_SCHEMA_FIELDS,
+        )
+    with pytest.raises(ValueError, match="targets a hidden field"):
+        _validate_contract_schema_descriptions(
+            {AfterActionReport: (None, {"report_id": "desc"})},
+            _HIDDEN_CONTRACT_SCHEMA_FIELDS,
+        )
 
-    for spec, expected_types in (
+    # Every configured override targets a real, visible field, and leaves internal contracts untouched.
+    _validate_contract_schema_descriptions(
+        _CONTRACT_SCHEMA_DESCRIPTIONS, _HIDDEN_CONTRACT_SCHEMA_FIELDS
+    )
+    assert "intentionally advisory and non-blocking" in AfterActionReport.model_json_schema()[
+        "description"
+    ]
+    assert (
+        "When the person asks for a temporary credential"
+        in SecureCredentialCollectionRequest.model_json_schema()["properties"][
+            "expires_at"
+        ]["description"]
+    )
+    assert (
+        "Before 2026-10-20"
+        not in json.dumps(convert_pydantic_to_tool_spec(ModelAgentTurnDecision))
+    )
+    assert (
+        "Before 2026-10-20"
+        not in json.dumps(convert_pydantic_to_tool_spec(ModelWorkerTurnDecision))
+    )
+
+
+def test_discriminated_union_and_compatible_action_types_intact() -> None:
+    for model_cls, expected_types in (
         (
-            lead_spec,
+            ModelAgentTurnDecision,
             {
                 "delegate_task",
                 "manager_escalation",
@@ -1603,7 +1645,7 @@ def test_discriminated_union_and_compatible_action_types_intact() -> None:
             },
         ),
         (
-            worker_spec,
+            ModelWorkerTurnDecision,
             {
                 "delegate_task",
                 "manager_escalation",
@@ -1614,10 +1656,29 @@ def test_discriminated_union_and_compatible_action_types_intact() -> None:
             },
         ),
     ):
-        variants = spec["properties"]["actions"]["items"]["oneOf"]
+        raw_items = model_cls.model_json_schema()["properties"]["actions"]["items"]
+        spec_items = convert_pydantic_to_tool_spec(model_cls)["inputSchema"]["json"][
+            "properties"
+        ]["actions"]["items"]
+        assert "discriminator" not in raw_items
+        assert "discriminator" not in spec_items
+
+        variants = spec_items["oneOf"]
         assert isinstance(variants, list)
-        seen = {variant["properties"]["action_type"]["const"] for variant in variants}
-        assert seen == expected_types
+        consts: list[str] = []
+        for variant in variants:
+            tag_prop = variant["properties"]["action_type"]
+            assert "const" in tag_prop and isinstance(tag_prop["const"], str)
+            assert "default" not in tag_prop
+            consts.append(tag_prop["const"])
+        assert len(consts) == len(variants) == len(set(consts))
+        assert set(consts) == expected_types
+
+    # Runtime decision schema still keeps its own untouched Pydantic discriminator.
+    runtime_items = StructuredAgentTurnDecision.model_json_schema()["properties"][
+        "actions"
+    ]["items"]
+    assert "discriminator" in runtime_items
 
     for compat_cls, expected_types in (
         (
@@ -1808,6 +1869,12 @@ def test_measurement_script_reports_all_five_models() -> None:
     report = format_report(rows)
     assert "ModelAgentTurnDecision" in report
     assert "ModelWorkerTurnDecision" in report
+
+
+def test_turn_decision_schema_sizes_meet_targets() -> None:
+    by_name = {row.model_name: row for row in measure_all()}
+    assert by_name["ModelAgentTurnDecision"].schema_chars <= 20_000
+    assert by_name["ModelWorkerTurnDecision"].schema_chars <= 14_000
 
 
 def _write_golden_fixture() -> None:
