@@ -128,12 +128,18 @@ def test_every_service_result_shows_only_the_public_view(
         memory_id=memory_id,
         fact_text="Onboarding guide progress: completed through step_3.",
     )
+    summarized = run(
+        "summarize",
+        memory_id=memory_id,
+        summary_text="Onboarding at step_3.",
+        expected_record_digest=replaced["fact"]["record_digest"],
+    )
     shown = run("show", memory_id=memory_id)
     listed = run("list")
     undone = run("undo", event_id=replaced["event_id"])
     deleted = run("delete", memory_id=memory_id)
 
-    for result in (created, replaced, shown, listed, undone, deleted):
+    for result in (created, replaced, summarized, shown, listed, undone, deleted):
         _assert_public(result)
     assert shown["fact"]["fact_text"].endswith("step_3.")
     assert undone["fact"]["fact_text"].endswith("step_2.")

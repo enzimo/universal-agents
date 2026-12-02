@@ -306,6 +306,61 @@ def test_a_database_without_pinned_memories_is_refused(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.own_database
+def test_export_reads_older_database_without_summary_columns(tmp_path: Path) -> None:
+    """An older 23-column database lacking summary columns exports read-only without error."""
+    import sqlite3
+
+    old_dir = tmp_path / "legacy_db"
+    old_dir.mkdir()
+    database = old_dir / "task_history.db"
+    now = "2026-01-01T00:00:00+00:00"
+    with sqlite3.connect(database) as conn:
+        conn.execute(
+            """
+            CREATE TABLE pinned_memory_facts_active (
+                bank TEXT NOT NULL,
+                team_id TEXT NOT NULL DEFAULT '',
+                canonical_user_id TEXT NOT NULL DEFAULT '',
+                memory_id INTEGER NOT NULL,
+                fact_uuid TEXT NOT NULL UNIQUE,
+                fact_text TEXT NOT NULL,
+                valid_from_utc TEXT NOT NULL,
+                invalid_after_utc TEXT,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                source_conversation_id TEXT,
+                source_task_id TEXT,
+                source_turn_index INTEGER,
+                source_gateway_session_key TEXT,
+                source_channel_name TEXT,
+                source_chat_id TEXT,
+                source_thread_id TEXT,
+                created_by_kind TEXT NOT NULL,
+                created_by_id TEXT,
+                created_by_display_name TEXT,
+                created_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL,
+                source_key TEXT,
+                PRIMARY KEY (bank, team_id, canonical_user_id, memory_id)
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO pinned_memory_facts_active VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (COREMEM_BANK, OLD_TEAM, "", 1, "fact_old_1", "Legacy team fact.", now, None, '["ops"]', "{}", None, None, None, None, None, None, None, "user", "usr_ana", "Ana", now, now, None),
+        )
+        conn.commit()
+
+    out = tmp_path / "legacy_export.json"
+    before = _fingerprint(old_dir)
+    with _read_only(old_dir):
+        run_cli("export", "--sqlite", str(database), "--out", str(out))
+    assert _fingerprint(old_dir) == before
+    document = PinnedMemoryExportV1.model_validate_json(out.read_text(encoding="utf-8"))
+    assert [fact.fact_text for fact in document.facts] == ["Legacy team fact."]
+
+
 @pytest.mark.live
 @pytest.mark.postgres
 def test_export_reads_postgres_through_a_connection_file(tmp_path: Path) -> None:

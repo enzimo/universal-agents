@@ -159,3 +159,15 @@ def bank_automatic_creation_enabled(config: dict[str, Any] | None, bank: str) ->
 
 def bank_agent_write_tools_enabled(config: dict[str, Any] | None, bank: str) -> bool:
     return bool(memory_bank_settings(config, bank).get("agent_write_tools_enabled", True))
+
+
+def fact_summary_min_chars(config: dict[str, Any] | None) -> int:
+    normalized = normalize_memory_config(config)
+    review = dict(normalized.get("review") or {})
+    return int(review.get(FACT_SUMMARY_MIN_CHARS_KEY, DEFAULT_FACT_SUMMARY_MIN_CHARS))
+
+
+def fact_summary_max_chars(config: dict[str, Any] | None) -> int:
+    normalized = normalize_memory_config(config)
+    review = dict(normalized.get("review") or {})
+    return int(review.get(FACT_SUMMARY_MAX_CHARS_KEY, DEFAULT_FACT_SUMMARY_MAX_CHARS))

@@ -10,7 +10,9 @@ Design notes, so a later reader can map the structure to its reasons:
 
 - Only pinned memories move. The learned memory graph (``memory_claims`` and
   its tables) is derived state with embeddings tied to one embedding profile;
-  it is out of scope and the new instance learns it again.
+  it is out of scope and the new instance learns it again. Derived fact
+  summaries and summary tracking state on ``pinned_memory_facts_active`` are
+  likewise omitted on purpose and regenerated on the destination instance.
 - The export reads an instance that usually runs an earlier version, whose
   configuration this version refuses and whose files may use the old layout.
   So it never uses the refusing loaders: ``custom_agents.pinned_memory_source``

@@ -33,12 +33,16 @@ from custom_agents.pinned_memory_runtime import (
     PinnedMemoryCommand,
     PinnedMemoryRequestContext,
     PinnedMemoryService,
+    PinnedMemorySource,
 )
+from storage.change_ledger import ChangeWriter, ChangeWriterKind
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.pinned_memory_repository import (
     COREMEM_BANK,
     PinnedMemoryConflictError,
+    PinnedMemoryInputError,
     create_pinned_memory_repository,
+    fact_text_sha256,
     pinned_memory_record_digest_values,
 )
 
@@ -372,3 +376,342 @@ def test_a_person_s_own_command_still_changes_the_fact_by_number(storage) -> Non
     assert _texts(person, COREMEM_BANK) == {1: "Ships on Thursdays."}
     _run(person, COREMEM_BANK, "delete", memory_id=1)
     assert _texts(person, COREMEM_BANK) == {}
+
+
+# -- fact summaries: version-bound, ledger-free, and cleared on text change / undo ------------
+
+
+LONG_FACT = (
+    "Quarterly release readiness checklist for the platform operations group: freeze schema changes "
+    "two business days before cutover, run the automated backup verification drill against staging, "
+    "confirm alert routing for primary and secondary on-call rotations, verify rollback scripts "
+    "against a clean snapshot, notify partner teams forty-eight hours in advance, and archive the "
+    "post-release summary notes in the shared runbook folder before Monday noon UTC."
+)
+SHORT_SUMMARY = "Release checklist: freeze schema 2 days early, verify staging backup and rollback, notify partners 48h ahead."
+
+
+def _request_context(
+    *,
+    request_id: str = "",
+    person_id: str = PERSON,
+    actor_id: str = "agent_mem_review",
+    task_id: str = "task_summary_1",
+    kind: ChangeWriterKind = ChangeWriterKind.REQUEST,
+) -> PinnedMemoryRequestContext:
+    writer = ChangeWriter(kind, person_id=person_id, request_id=request_id if kind is ChangeWriterKind.REQUEST else "")
+    return PinnedMemoryRequestContext(
+        writer=writer,
+        team_id=TEAM,
+        canonical_user_id=person_id,
+        source=PinnedMemorySource(task_id=task_id),
+        actor=PinnedMemoryActor(kind="agent", id=actor_id),
+    )
+
+
+@pytest.mark.parametrize("bank", BANKS)
+def test_summarize_stores_version_bound_summary_without_changing_digest_undo_or_ledger(
+    storage, bank: str, caplog
+) -> None:
+    import logging
+    from datetime import datetime, timezone
+
+    from storage.change_ledger import ChangeRequestStore
+
+    requests = ChangeRequestStore(storage)
+    now = datetime.now(timezone.utc)
+    requests.open(team_id=TEAM, request_id="req_lead_1", person_id=PERSON, now=now)
+    requests.open(team_id=TEAM, request_id="req_review_1", person_id=PERSON, now=now)
+
+    lead_ctx = _request_context(request_id="req_lead_1", actor_id="agent_lead", task_id="task_lead_1")
+    review_ctx = _request_context(request_id="req_review_1", actor_id="agent_mem_review", task_id="task_rev_1")
+    person_ctx = _request_context(
+        actor_id=PERSON, task_id="task_person_1", kind=ChangeWriterKind.PERSON
+    )
+
+    service = _service(storage)
+    created = service.create(bank=bank, context=lead_ctx, fact_text=LONG_FACT)
+    digest_before = created["fact"]["record_digest"]
+    updated_before = created["fact"]["updated_at_utc"]
+    create_event_id = created["event_id"]
+
+    with caplog.at_level(logging.INFO):
+        summarized = service.summarize(
+            bank=bank,
+            context=review_ctx,
+            memory_id=1,
+            summary_text=f"  {SHORT_SUMMARY}\n",
+            expected_record_digest=digest_before,
+        )
+
+    assert summarized["ok"] is True
+    assert summarized["summary_text"] == SHORT_SUMMARY
+    assert summarized["record_digest"] == digest_before
+    assert summarized["fact"]["record_digest"] == digest_before
+    assert summarized["fact"]["updated_at_utc"] == updated_before
+
+    # Audit log names structured metadata and never prints fact or summary text.
+    saved_logs = [record.getMessage() for record in caplog.records if "event=pinned_memory_summary_saved" in record.getMessage()]
+    assert len(saved_logs) == 1
+    assert "agent_id=agent_mem_review" in saved_logs[0]
+    assert f"verified_person_id={PERSON}" in saved_logs[0]
+    assert "task_id=task_rev_1" in saved_logs[0]
+    assert f"bank={bank}" in saved_logs[0]
+    assert "memory_id=1" in saved_logs[0]
+    assert f"fact_text_sha256={fact_text_sha256(LONG_FACT)}" in saved_logs[0]
+    assert f"summary_length={len(SHORT_SUMMARY)}" in saved_logs[0]
+    assert SHORT_SUMMARY not in saved_logs[0]
+    assert "Quarterly release readiness" not in saved_logs[0]
+
+    # No new event was added to pinned_memory_fact_events.
+    latest_event = service.repository.get_latest_event(
+        bank=bank,
+        team_id=TEAM if bank == COREMEM_BANK else "",
+        canonical_user_id="" if bank == COREMEM_BANK else PERSON,
+        memory_id=1,
+    )
+    assert latest_event is not None and latest_event.event_id == create_event_id
+
+    # read_facts returns full text + current summary_text and per-id not_found.
+    read_result = service.read_facts(bank=bank, context=lead_ctx, memory_ids=[1, 99, 1])
+    assert [fact["memory_id"] for fact in read_result["facts"]] == [1]
+    assert read_result["facts"][0]["fact_text"] == LONG_FACT
+    assert read_result["facts"][0]["summary_text"] == SHORT_SUMMARY
+    assert read_result["not_found"] == [
+        {"memory_id": 99, "error_code": "not_found", "message": f"{bank} #99 was not found."}
+    ]
+
+    # A lead replace using the digest read BEFORE summarize still succeeds without conflict.
+    replaced = service.replace(
+        bank=bank,
+        context=lead_ctx,
+        memory_id=1,
+        tags=["release"],
+        expected_record_digest=digest_before,
+    )
+    assert replaced["fact"]["tags"] == ["release"]
+
+    # Re-summarize under the new digest, then verify a person's edit has no change-ledger conflict.
+    service.summarize(
+        bank=bank,
+        context=review_ctx,
+        memory_id=1,
+        summary_text=SHORT_SUMMARY,
+        expected_record_digest=replaced["fact"]["record_digest"],
+    )
+    person_service = _service(storage, origin="gateway")
+    person_edit = person_service.replace(bank=bank, context=person_ctx, memory_id=1, fact_text="Updated by person.")
+    assert person_edit["fact"]["fact_text"] == "Updated by person."
+    # Text changed -> summary was cleared.
+    after_read = service.read_facts(bank=bank, context=lead_ctx, memory_ids=[1])
+    assert after_read["facts"][0]["summary_text"] is None
+
+    # Undo of a fact that was summarized still succeeds and clears the summary.
+    second = service.create(bank=bank, context=lead_ctx, fact_text=LONG_FACT)
+    service.summarize(
+        bank=bank,
+        context=review_ctx,
+        memory_id=second["memory_id"],
+        summary_text=SHORT_SUMMARY,
+        expected_record_digest=second["fact"]["record_digest"],
+    )
+    undone = service.undo(bank=bank, context=lead_ctx, event_id=second["event_id"])
+    assert undone["deleted"] is True
+
+
+@pytest.mark.parametrize("bank", BANKS)
+def test_summarize_refuses_stale_digest_invalid_text_and_disabled_agent_writes(
+    storage, bank: str, caplog
+) -> None:
+    import logging
+
+    service = _service(storage)
+    created = _run(service, bank, "create", fact_text=LONG_FACT)["fact"]
+    digest = created["record_digest"]
+
+    # Missing record_digest.
+    with pytest.raises(PinnedMemoryInputError, match="record_digest"):
+        _run(service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY)
+
+    # Empty / whitespace summary.
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(PinnedMemoryInputError, match="non-empty"):
+            _run(service, bank, "summarize", memory_id=1, summary_text="   \n  ", expected_record_digest=digest)
+    assert any("event=pinned_memory_summary_refused reason=empty_summary" in r.getMessage() for r in caplog.records)
+
+    # Longer than configured fact_summary_max_chars (refusal states the configured limit).
+    narrow_service = PinnedMemoryService(
+        create_pinned_memory_repository(storage),
+        config={"review": {"fact_summary_min_chars": 400, "fact_summary_max_chars": 40}},
+        command_origin=AGENT_TOOL,
+    )
+    too_long = "x" * 41
+    with pytest.raises(PinnedMemoryInputError, match="maximum length of 40 characters"):
+        _run(narrow_service, bank, "summarize", memory_id=1, summary_text=too_long, expected_record_digest=digest)
+    assert all(too_long not in r.getMessage() for r in caplog.records)
+
+    # Summary not shorter than the fact text.
+    short_fact = _run(service, bank, "create", fact_text="Prefers morning standups.")["fact"]
+    with pytest.raises(PinnedMemoryInputError, match="must be shorter than the fact text"):
+        _run(
+            service,
+            bank,
+            "summarize",
+            memory_id=short_fact["memory_id"],
+            summary_text="Prefers morning standups.",
+            expected_record_digest=short_fact["record_digest"],
+        )
+
+    # Agent writes disabled for bank refuses summarize and names the setting.
+    disabled_service = PinnedMemoryService(
+        create_pinned_memory_repository(storage),
+        config={bank: {"agent_write_tools_enabled": False}},
+        command_origin=AGENT_TOOL,
+    )
+    with pytest.raises(PinnedMemoryInputError, match=f"agent\\.memory\\.{bank}\\.agent_write_tools_enabled=false"):
+        _run(disabled_service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY, expected_record_digest=digest)
+
+    # Stale record_digest after text change raises PinnedMemoryConflictError.
+    _change(service, bank, "replace", created, fact_text=LONG_FACT + " Extra detail.")
+    with pytest.raises(PinnedMemoryConflictError, match="changed after it was loaded"):
+        _run(service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY, expected_record_digest=digest)
+
+
+@pytest.mark.parametrize("bank", BANKS)
+def test_replace_undo_and_attempt_decline_tracking_on_summaries(storage, bank: str) -> None:
+    service = _service(storage)
+    repo = service.repository
+    team_id = TEAM if bank == COREMEM_BANK else ""
+    person_id = "" if bank == COREMEM_BANK else PERSON
+
+    created = _run(service, bank, "create", fact_text=LONG_FACT)["fact"]
+    text_hash = fact_text_sha256(LONG_FACT)
+
+    # Record two summary attempts for this exact text hash.
+    assert repo.record_summary_attempts(
+        bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}, review_job_id="job_1"
+    ) == 1
+    assert repo.record_summary_attempts(
+        bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}, review_job_id="job_2"
+    ) == 1
+    row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
+    assert (row.summary_attempt_sha256, row.summary_attempt_count, row.summary_attempt_job_id) == (text_hash, 2, "job_2")
+
+    # Declining marks unchanged unsummarized fact as declined.
+    declined = repo.mark_summary_declined(
+        bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}
+    )
+    assert declined == [1]
+    row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
+    assert row.summary_declined_sha256 == text_hash
+
+    # Saving a summary clears summary_declined_sha256; mark_summary_declined then skips it.
+    _run(service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY, expected_record_digest=created["record_digest"])
+    assert repo.mark_summary_declined(
+        bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}
+    ) == []
+
+    # Tag-only replace keeps the summary intact.
+    tag_replaced = _change(service, bank, "replace", created, fact_text=LONG_FACT, tags=["ops"])
+    row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
+    assert row.has_current_summary() and row.current_summary_text == SHORT_SUMMARY
+
+    # Undo of replace resets all summary columns to empty.
+    _run(service, bank, "undo", event_id=tag_replaced["event_id"])
+    row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
+    assert row.summary_text is None and row.summary_source_sha256 is None and row.summary_attempt_count == 0
+
+    # Re-summarize, delete, and undo delete -> restored fact has no summary.
+    refreshed = _run(service, bank, "show", memory_id=1)["fact"]
+    _run(service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY, expected_record_digest=refreshed["record_digest"])
+    deleted = _change(service, bank, "delete", refreshed)
+    _run(service, bank, "undo", event_id=deleted["event_id"])
+    row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
+    assert row.summary_text is None and row.summary_source_sha256 is None
+
+    # Text-changing replace clears summary and attempt counters.
+    refreshed = _run(service, bank, "show", memory_id=1)["fact"]
+    repo.record_summary_attempts(
+        bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}, review_job_id="job_3"
+    )
+    _run(service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY, expected_record_digest=refreshed["record_digest"])
+    _change(service, bank, "replace", refreshed, fact_text=LONG_FACT + " Revised.")
+    row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
+    assert row.summary_text is None
+    assert row.summary_source_sha256 is None
+    assert row.summary_attempt_sha256 is None
+    assert row.summary_attempt_count == 0
+    assert row.summary_attempt_job_id is None
+    assert row.summary_declined_sha256 is None
+
+
+@pytest.mark.own_database
+def test_ensure_column_upgrades_existing_table_without_summary_columns(storage) -> None:
+    """Opening the repository on an older 23-column table adds the 6 summary columns cleanly."""
+    from storage.backends import STORAGE_BACKEND_SQLITE
+    from storage.postgres_connection import connect_postgres
+    from storage.sqlite_connection import connect_sqlite
+
+    create_old_table_sql = """
+        CREATE TABLE pinned_memory_facts_active (
+            bank TEXT NOT NULL,
+            team_id TEXT NOT NULL DEFAULT '',
+            canonical_user_id TEXT NOT NULL DEFAULT '',
+            memory_id INTEGER NOT NULL,
+            fact_uuid TEXT NOT NULL UNIQUE,
+            fact_text TEXT NOT NULL,
+            valid_from_utc TEXT NOT NULL,
+            invalid_after_utc TEXT,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            source_conversation_id TEXT,
+            source_task_id TEXT,
+            source_turn_index INTEGER,
+            source_gateway_session_key TEXT,
+            source_channel_name TEXT,
+            source_chat_id TEXT,
+            source_thread_id TEXT,
+            created_by_kind TEXT NOT NULL,
+            created_by_id TEXT,
+            created_by_display_name TEXT,
+            created_at_utc TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL,
+            source_key TEXT,
+            PRIMARY KEY (bank, team_id, canonical_user_id, memory_id)
+        )
+    """
+    now = "2026-01-01T00:00:00+00:00"
+    if storage.backend == STORAGE_BACKEND_SQLITE:
+        with connect_sqlite(str(storage.sqlite_path)) as conn:
+            conn.execute(create_old_table_sql)
+            conn.execute(
+                "INSERT INTO pinned_memory_facts_active VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (COREMEM_BANK, TEAM, "", 1, "fact_legacy_1", LONG_FACT, now, None, "[]", "{}", None, None, None, None, None, None, None, "user", None, None, now, now, None),
+            )
+            conn.commit()
+    else:
+        with connect_postgres(str(storage.postgres_dsn)) as conn:
+            conn.execute(create_old_table_sql)
+            conn.execute(
+                "INSERT INTO pinned_memory_facts_active VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (COREMEM_BANK, TEAM, "", 1, "fact_legacy_1", LONG_FACT, now, None, "[]", "{}", None, None, None, None, None, None, None, "user", None, None, now, now, None),
+            )
+            conn.commit()
+
+    service = _service(storage)
+    rows = service.repository.list_coremem(team_id=TEAM)
+    assert len(rows) == 1
+    assert rows[0].summary_text is None
+    assert rows[0].summary_attempt_count == 0
+    assert rows[0].has_current_summary() is False
+
+    shown = _run(service, COREMEM_BANK, "show", memory_id=1)["fact"]
+    summarized = _run(
+        service,
+        COREMEM_BANK,
+        "summarize",
+        memory_id=1,
+        summary_text=SHORT_SUMMARY,
+        expected_record_digest=shown["record_digest"],
+    )
+    assert summarized["summary_text"] == SHORT_SUMMARY
