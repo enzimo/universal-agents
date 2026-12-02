@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -454,3 +455,72 @@ def test_synthetic_50_fact_fixture_achieves_size_reduction_targets(bank: str) ->
         f"Expected summaries to shrink {bank} further ({compact_before_chars} -> {compact_after_chars})"
     )
     assert reduction_after > reduction_before
+
+
+@pytest.mark.parametrize("bank", BANKS)
+def test_compact_hydration_keeps_full_text_when_summary_plus_marker_is_not_shorter(bank: str) -> None:
+    # Settings allow fact_summary_max_chars just below fact_summary_min_chars (e.g., 399 vs 400).
+    # Adding " [summary]" (10 chars) must never produce a line longer than or equal to the full fact.
+    fact_401 = "F" * 401
+    summary_399 = "S" * 399
+    summary_391 = "T" * 391  # 391 + len(" [summary]") == 401 (not strictly shorter)
+    summary_390 = "U" * 390  # 390 + len(" [summary]") == 400 (< 401: strictly shorter)
+    rows = [
+        _row(
+            bank=bank,
+            memory_id=1,
+            fact_text=fact_401,
+            summary_text=summary_399,
+            summary_source_sha256=fact_text_sha256(fact_401),
+        ),
+        _row(
+            bank=bank,
+            memory_id=2,
+            fact_text=fact_401,
+            summary_text=summary_391,
+            summary_source_sha256=fact_text_sha256(fact_401),
+        ),
+        _row(
+            bank=bank,
+            memory_id=3,
+            fact_text=fact_401,
+            summary_text=summary_390,
+            summary_source_sha256=fact_text_sha256(fact_401),
+        ),
+    ]
+    config = {
+        **DEFAULT_MEMORY_CONFIG,
+        "review": {
+            **DEFAULT_MEMORY_CONFIG["review"],
+            "fact_summary_min_chars": 400,
+            "fact_summary_max_chars": 399,
+        },
+    }
+
+    lines = _hydrate(bank, _StaticRepo(rows), timezone_name="UTC", config=config).splitlines()
+    assert lines[2] == f"[1] {fact_401} (since Nov 4, 2026)"
+    assert lines[3] == f"[2] {fact_401} (since Nov 4, 2026)"
+    assert lines[4] == f"[3] {summary_390} {FACT_SUMMARY_MARKER} (since Nov 4, 2026)"
+
+
+@pytest.mark.parametrize("bank", BANKS)
+def test_compact_hydration_logs_invalid_timezone_only_once_per_section(bank: str, caplog) -> None:
+    rows = [
+        _row(
+            bank=bank,
+            memory_id=index,
+            fact_text=f"Standing reminder #{index} for quarterly review.",
+            valid_from_utc="2026-11-04T02:00:00+00:00",
+            invalid_after_utc="2026-12-16T01:00:00+00:00",
+        )
+        for index in range(1, 5)
+    ]
+
+    with caplog.at_level(logging.WARNING):
+        rendered = _hydrate(bank, _StaticRepo(rows), timezone_name="Invalid/Timezone")
+
+    assert "(since Nov 4, 2026, until Dec 16, 2026)" in rendered
+    invalid_warnings = [
+        record for record in caplog.records if "event=user_timezone_invalid" in record.getMessage()
+    ]
+    assert len(invalid_warnings) == 1

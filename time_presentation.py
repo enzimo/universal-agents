@@ -45,6 +45,7 @@ def format_user_date(
     value: datetime | str | None,
     *,
     timezone_name: str | None = None,
+    display_timezone: ZoneInfo | None = None,
     empty: str = "-",
 ) -> str:
     """Render a stored timestamp as a short requester-local date (e.g. ``Nov 3, 2026``)."""
@@ -56,8 +57,8 @@ def format_user_date(
     if parsed is None:
         return "Unavailable"
 
-    display_timezone = _resolve_timezone(timezone_name)
-    local_value = parsed.astimezone(display_timezone)
+    resolved_timezone = display_timezone if display_timezone is not None else resolve_user_timezone(timezone_name)
+    local_value = parsed.astimezone(resolved_timezone)
     return f"{local_value.strftime('%b')} {local_value.day}, {local_value.year}"
 
 
@@ -87,7 +88,8 @@ def _parse_timestamp(value: datetime | str) -> datetime | None:
     return parsed
 
 
-def _resolve_timezone(timezone_name: str | None) -> ZoneInfo:
+def resolve_user_timezone(timezone_name: str | None) -> ZoneInfo:
+    """Resolve an IANA timezone name once, falling back to UTC with a single warning on invalid input."""
     normalized = str(timezone_name or "UTC").strip() or "UTC"
     try:
         return ZoneInfo(normalized)
@@ -98,3 +100,6 @@ def _resolve_timezone(timezone_name: str | None) -> ZoneInfo:
             normalized,
         )
         return ZoneInfo("UTC")
+
+
+_resolve_timezone = resolve_user_timezone

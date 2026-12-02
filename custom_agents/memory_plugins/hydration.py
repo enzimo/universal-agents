@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from custom_agents.memory_plugins.base import MemoryHydrationSection, MemoryPluginContext
 from custom_agents.memory_plugins.config import fact_summary_min_chars, plugin_settings
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK
-from time_presentation import format_user_date
+from time_presentation import format_user_date, resolve_user_timezone
 from topic_tags import TopicTagInputError, extract_topic_tags, normalize_topic_tag
 
 FACT_SUMMARY_MARKER = "[summary]"
@@ -20,21 +21,29 @@ def _single_line_text(value: str) -> str:
 def _format_compact_fact_line(
     row: Any,
     *,
-    timezone_name: str | None,
+    timezone_name: str | None = None,
+    display_timezone: ZoneInfo | None = None,
     min_summary_chars: int,
 ) -> str:
-    fact_text = str(row.fact_text or "")
+    raw_fact = str(row.fact_text or "")
+    single_line_fact = _single_line_text(raw_fact)
     current_summary = getattr(row, "current_summary_text", None)
-    use_summary = len(fact_text) > min_summary_chars and bool(current_summary)
-    body = _single_line_text(current_summary) if use_summary else _single_line_text(fact_text)
-    marker = f" {FACT_SUMMARY_MARKER}" if use_summary else ""
-    since_date = format_user_date(row.valid_from_utc, timezone_name=timezone_name)
+    single_line_summary = _single_line_text(current_summary) if current_summary else ""
+    summarized_text = f"{single_line_summary} {FACT_SUMMARY_MARKER}" if single_line_summary else ""
+    use_summary = (
+        len(raw_fact) > min_summary_chars
+        and bool(single_line_summary)
+        and len(summarized_text) < len(single_line_fact)
+    )
+    rendered_text = summarized_text if use_summary else single_line_fact
+    resolved_timezone = display_timezone if display_timezone is not None else resolve_user_timezone(timezone_name)
+    since_date = format_user_date(row.valid_from_utc, display_timezone=resolved_timezone)
     if row.invalid_after_utc:
-        until_date = format_user_date(row.invalid_after_utc, timezone_name=timezone_name)
+        until_date = format_user_date(row.invalid_after_utc, display_timezone=resolved_timezone)
         date_span = f"since {since_date}, until {until_date}"
     else:
         date_span = f"since {since_date}"
-    return f"[{row.memory_id}] {body}{marker} ({date_span})"
+    return f"[{row.memory_id}] {rendered_text} ({date_span})"
 
 
 def _render_compact_memory_section(
@@ -45,6 +54,7 @@ def _render_compact_memory_section(
     timezone_name: str | None,
     min_summary_chars: int,
 ) -> str:
+    display_timezone = resolve_user_timezone(timezone_name)
     lines = [
         heading,
         f'Use read_memory_facts(bank="{bank}", memory_ids=[...]) for full text of {FACT_SUMMARY_MARKER} facts, tags, or metadata.',
@@ -53,7 +63,7 @@ def _render_compact_memory_section(
         lines.append(
             _format_compact_fact_line(
                 row,
-                timezone_name=timezone_name,
+                display_timezone=display_timezone,
                 min_summary_chars=min_summary_chars,
             )
         )
