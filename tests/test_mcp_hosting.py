@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import contextvars
 import json
+import logging
 import os
 import signal
 import socket
@@ -1595,3 +1596,181 @@ async def test_a_sidecar_that_ignores_sigterm_is_killed_after_the_grace_period()
     await hosting_runtime._stop_process(process, grace_seconds=0.2)
 
     assert process.returncode == -signal.SIGKILL
+
+
+@pytest.mark.asyncio
+async def test_hosted_mcp_sidecar_log_rotates_and_bounds_disk_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert hosting_runtime.HOSTED_MCP_LOG_MAX_BYTES == 10 * 1024 * 1024
+    assert hosting_runtime.HOSTED_MCP_LOG_BACKUP_COUNT == 3
+
+    monkeypatch.setattr(hosting_runtime, "HOSTED_MCP_LOG_MAX_BYTES", 256)
+    config = _supervisor_config(tmp_path)
+    supervisor = MCPHostedProcessSupervisor(config)
+    definition = _saved(config, _echo_definition(_free_port(), lifecycle=HostedMCPLifecycle.RUNNING))
+    hosted_server_id = definition.hosted_server_id
+
+    # Exercise live continuous rotation through the real pipe drainer.
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "for i in range(40): print(f'sidecar-line-{i:03d}-' + 'x'*40, flush=True)",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    startup_buffer = hosting_runtime._StartupOutputBuffer()
+    log_root, log_parts = supervisor._log_target(hosted_server_id)
+    supervisor.paths.state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    await hosting_runtime._drain_sidecar_output(
+        hosted_server_id,
+        process.stdout,
+        log_root=log_root,
+        log_parts=log_parts,
+        startup_buffer=startup_buffer,
+    )
+    await process.wait()
+    startup_buffer.close()
+
+    active = supervisor.paths.logs / f"{hosted_server_id}.log"
+    backups = [supervisor.paths.logs / f"{hosted_server_id}.log.{i}" for i in range(1, 4)]
+    assert active.is_file()
+    assert all(path.is_file() for path in backups)
+    assert not (supervisor.paths.logs / f"{hosted_server_id}.log.4").exists()
+    for path in [active, *backups]:
+        assert path.stat().st_size <= 256
+        assert path.stat().st_mode & 0o077 == 0
+    assert not _held_open_by_this_process(active)
+
+
+@pytest.mark.asyncio
+async def test_hosted_mcp_start_refuses_symlinked_log_and_logs_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("protected", encoding="utf-8")
+
+    # Symlink at the log file itself
+    config1 = _supervisor_config(tmp_path / "case1")
+    definition1 = _saved(config1, _echo_definition(_free_port(), lifecycle=HostedMCPLifecycle.RUNNING))
+    supervisor1 = MCPHostedProcessSupervisor(config1)
+    supervisor1.paths.ensure()
+    (supervisor1.paths.logs / f"{definition1.hosted_server_id}.log").symlink_to(outside)
+
+    with pytest.raises(HostedMCPStartError, match="opening its log failed"):
+        await supervisor1.start(definition1.hosted_server_id)
+    assert outside.read_text(encoding="utf-8") == "protected"
+    assert definition1.hosted_server_id not in supervisor1._processes
+    assert not supervisor1._log_tasks
+
+    # Symlink at the logs/ directory itself
+    config2 = _supervisor_config(tmp_path / "case2")
+    definition2 = _saved(config2, _echo_definition(_free_port(), lifecycle=HostedMCPLifecycle.RUNNING))
+    supervisor2 = MCPHostedProcessSupervisor(config2)
+    supervisor2.paths.ensure()
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    supervisor2.paths.logs.rmdir()
+    supervisor2.paths.logs.symlink_to(outside_dir)
+
+    with pytest.raises(HostedMCPStartError, match="opening its log failed"):
+        await supervisor2.start(definition2.hosted_server_id)
+    assert not list(outside_dir.iterdir())
+    assert definition2.hosted_server_id not in supervisor2._processes
+
+
+@pytest.mark.asyncio
+async def test_hosted_mcp_drainer_keeps_draining_on_symlink_and_cleans_up_on_dead_stop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    config = _supervisor_config(tmp_path)
+    supervisor = MCPHostedProcessSupervisor(config)
+    definition = _saved(config, _echo_definition(_free_port(), lifecycle=HostedMCPLifecycle.RUNNING))
+    hosted_server_id = definition.hosted_server_id
+    supervisor.paths.ensure()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("untouched", encoding="utf-8")
+    (supervisor.paths.logs / f"{hosted_server_id}.log").symlink_to(outside)
+
+    # Emit >128 KiB (larger than typical OS pipe buffer) so a stalled drainer would deadlock.
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import sys; sys.stdout.write('z' * 200000); sys.stdout.flush()",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    startup_buffer = hosting_runtime._StartupOutputBuffer()
+    log_root, log_parts = supervisor._log_target(hosted_server_id)
+    with caplog.at_level(logging.WARNING):
+        drainer = asyncio.create_task(
+            hosting_runtime._drain_sidecar_output(
+                hosted_server_id,
+                process.stdout,
+                log_root=log_root,
+                log_parts=log_parts,
+                startup_buffer=startup_buffer,
+            )
+        )
+        supervisor._processes[hosted_server_id] = process
+        supervisor._log_tasks[hosted_server_id] = drainer
+        await asyncio.wait_for(process.wait(), timeout=5.0)
+        result = await supervisor.stop(hosted_server_id)
+
+    assert result["already_stopped"] is True
+    assert hosted_server_id not in supervisor._log_tasks
+    assert drainer.done()
+    assert outside.read_text(encoding="utf-8") == "untouched"
+    assert "event=mcp_host_sidecar_log_write_failed" in caplog.text
+    # Startup buffer kept only the newest 128 KiB tail.
+    assert len(startup_buffer.text()) == hosting_runtime._STARTUP_BUFFER_MAX_BYTES
+
+
+@pytest.mark.asyncio
+async def test_cancelling_start_during_drainer_eof_propagates_cancellation_and_records_no_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    config = _supervisor_config(tmp_path)
+    definition = _saved(config, _echo_definition(_free_port(), lifecycle=HostedMCPLifecycle.RUNNING))
+    hosted_server_id = definition.hosted_server_id
+    supervisor = MCPHostedProcessSupervisor(config)
+    drainer_waiting = asyncio.Event()
+    release_drainer = asyncio.Event()
+
+    async def slow_drainer(*_args: Any, **_kwargs: Any) -> None:
+        drainer_waiting.set()
+        await release_drainer.wait()
+
+    class _ExitedProcess:
+        pid = 424242
+        returncode = 1
+        stdout = None
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            return None
+
+        async def wait(self) -> int:
+            return 1
+
+    async def fake_spawn(*_args: Any, **_kwargs: Any) -> _ExitedProcess:
+        return _ExitedProcess()
+
+    monkeypatch.setattr(hosting_runtime, "_drain_sidecar_output", slow_drainer)
+    monkeypatch.setattr(hosting_runtime, "_DRAIN_EOF_GRACE_SECONDS", 5.0)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+
+    with caplog.at_level(logging.WARNING):
+        start_task = asyncio.create_task(supervisor.start(hosted_server_id))
+        await asyncio.wait_for(drainer_waiting.wait(), timeout=5.0)
+        # Allow start_task to enter _wait_ready -> _await_drainer_eof on the exited process.
+        await asyncio.sleep(0.05)
+        start_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_task
+    release_drainer.set()
+    await supervisor.close()
+
+    assert hosted_server_id not in supervisor._failed_starts
+    assert supervisor.store.start_failure(hosted_server_id) is None
+    assert "event=mcp_host_sidecar_start_cancelled" in caplog.text

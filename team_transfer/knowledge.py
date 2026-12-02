@@ -1,8 +1,11 @@
 """The ``knowledge`` section: the team's and each person's knowledge pages.
 
 Carried: pages, every revision, notes, links, the names of merged pages
-(redirects) and contributions
+(redirects) and remaining contributions
 (``storage.knowledge_repository.KNOWLEDGE_TRANSFER_TABLES``), with their ids.
+Decided contributions and resolved notes older than 180 days are pruned by
+automatic database row retention (``storage.retention_rules``), so exports carry
+only pending and unpruned records.
 
 Version 2 added redirects (a merged page's name leading to the page it was
 merged into).

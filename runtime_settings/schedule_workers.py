@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from custom_messages.contracts.schedule_worker_v1 import ScheduleWorkerRulesV1
 from default_values import AGENT_DEFAULTS
+from runtime_settings.governance import MAX_RETENTION_DAYS
 
 _DEFAULTS = AGENT_DEFAULTS.schedule_workers.value
 SCHEDULE_WORKER_ELIGIBILITY_PATH = "agent.schedule_workers.eligible_agent_types"
@@ -87,7 +88,19 @@ class ScheduleWorkersConfig(BaseModel):
         le=604800,
         description="A schedule's last run (a one-time reminder, or the last of a counted series) this late is turned off and its owner told it was missed, so it never arrives late.",
     )
-    retention_days: int = Field(default=_DEFAULTS["retention_days"], ge=1, le=365)
+    retention_days: int = Field(
+        default=_DEFAULTS["retention_days"],
+        ge=0,
+        le=MAX_RETENTION_DAYS,
+        description=(
+            "Days finished schedule run receipts (for both live and deleted schedules) "
+            "and terminal worker launch records are kept before hourly pruning removes "
+            "them; 0 keeps them forever. Unfinished receipts, each live schedule's "
+            "current next_fire_at replay receipt, and each live schedule's newest "
+            "finished receipt are always kept; unfinished receipts older than 7 days "
+            "are closed as expired."
+        ),
+    )
     defaults: ScheduleWorkerRulesV1 = Field(default_factory=ScheduleWorkerRulesV1)
 
     @model_validator(mode="after")

@@ -63,6 +63,7 @@ from custom_transport.protocol1.knowledge_blobs import (
     fit_list_rows,
     fit_reply_body,
 )
+from knowledge_base.milestones import NoticeSender
 from knowledge_base.records import (
     CODE_DISABLED,
     CODE_INVALID,
@@ -205,6 +206,7 @@ class KnowledgeOperations:
         blobs: Any = None,
         access_service: Optional[AccessService] = None,
         request_conflict_checks: bool = True,
+        send_notice_once: Optional[NoticeSender] = None,
     ) -> None:
         self._repository = repository
         self._people = people
@@ -215,7 +217,13 @@ class KnowledgeOperations:
         self._access_service = access_service
         self._request_conflict_checks = bool(request_conflict_checks)
         self._service = (
-            knowledge_service_for(repository, settings=settings, personal_memory=personal_memory, logger=logger)
+            knowledge_service_for(
+                repository,
+                settings=settings,
+                personal_memory=personal_memory,
+                send_notice_once=send_notice_once,
+                logger=logger,
+            )
             if repository is not None and settings.enabled else None
         )
         self._rules = SensitiveContentRules.from_patterns(

@@ -1946,7 +1946,7 @@ def _launch_until_after_preparation(tmp_path: Path, monkeypatch, prepare) -> tup
     config_path = _make_config(tmp_path).save(tmp_path / "instance" / "instance_config.yaml")
     steps: list[str] = []
     monkeypatch.setattr(lh, "acquire_process_run", lambda _path: steps.append("run lock") or SimpleNamespace())
-    monkeypatch.setattr(lh, "prepare_manager_database", lambda config: steps.append("prepare") or prepare(config))
+    monkeypatch.setattr(lh, "prepare_instance_databases", lambda config: steps.append("prepare") or prepare(config))
 
     def next_step(*_args, **_kwargs):
         steps.append("manifests")

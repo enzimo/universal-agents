@@ -691,7 +691,7 @@ class AgentDefaultValues:
             "max_consecutive_interruptions": 3,
             "review_interval_seconds": 3600.0,
             "missed_one_time_after_seconds": 3600.0,
-            "retention_days": 30,
+            "retention_days": 14,
             "defaults": {
                 "claim_wait_seconds": 30.0,
                 "startup_timeout_seconds": 120.0,
@@ -1173,6 +1173,11 @@ class GatewayDefaultValues:
         "Each person gets one Inbox notice when the data the team stores for them (chats, completed tasks, their files and folder) passes each multiple of this many gigabytes (1 GB = 1,000,000,000 bytes): 5, 10, 15 and so on. 0 turns these notices off.",
         onboarding_overridable=False,
     )
+    storage_warnings_team_step_gb: DefaultValue[int] = default_value(
+        5,
+        "Administrators get one silent Inbox notice when team-owned stored data (team knowledge pages and revisions, the memory graph, workspaces/team, and workspaces/agents) passes each multiple of this many gigabytes (1 GB = 1,000,000,000 bytes): 5, 10, 15 and so on. 0 turns these notices off.",
+        onboarding_overridable=False,
+    )
     storage_warnings_nearing_limit_percent: DefaultValue[int] = default_value(
         80,
         "The Status page warns, and administrators get an Inbox notice, when a disk the instance uses or the message server's storage is this full (percent of its limit).",
@@ -1545,6 +1550,36 @@ class ToolPolicyDefaultValues:
         "Days saved tool outputs are kept (oversized tool results, long tool output offloaded from "
         "conversations, research results and execution run folders) before maintenance deletes them; "
         "0 keeps them.",
+        onboarding_overridable=False,
+    )
+
+
+@dataclass(frozen=True)
+class RowRetentionDefaultValues:
+    """Defaults for grouped database row retention periods (0 keeps forever)."""
+
+    quiet_scheduled_runs_days: DefaultValue[int] = default_value(
+        14,
+        "Days quiet scheduled runs (timer runs that did not notify anyone) and their matching task "
+        "records are kept before maintenance prunes them; 0 keeps them forever.",
+        onboarding_overridable=False,
+    )
+    audit_history_days: DefaultValue[int] = default_value(
+        90,
+        "Days access refusals, grant history, decided access requests, after-action report reviews, "
+        "and gateway identity audit events are kept before retention prunes them; 0 keeps them forever.",
+        onboarding_overridable=False,
+    )
+    activity_events_days: DefaultValue[int] = default_value(
+        45,
+        "Days curated activity dashboard events are kept in the activity collector database before "
+        "retention prunes them; 0 keeps them forever.",
+        onboarding_overridable=False,
+    )
+    execution_records_days: DefaultValue[int] = default_value(
+        60,
+        "Days finished execution run attempts and unreferenced execution artifacts are kept before "
+        "maintenance prunes them; 0 keeps them forever.",
         onboarding_overridable=False,
     )
 
@@ -2120,6 +2155,7 @@ class ProjectDefaultValues:
     heartbeat: HeartbeatDefaultValues = HeartbeatDefaultValues()
     interactive_apps: InteractiveAppDefaultValues = InteractiveAppDefaultValues()
     tool_policy: ToolPolicyDefaultValues = ToolPolicyDefaultValues()
+    retention: RowRetentionDefaultValues = RowRetentionDefaultValues()
     voice: VoiceDefaultValues = VoiceDefaultValues()
     activity_collector: ActivityCollectorDefaultValues = (
         ActivityCollectorDefaultValues()
@@ -2149,6 +2185,7 @@ DELIVERY_DEFAULTS = DEFAULT_VALUES.delivery
 HEARTBEAT_DEFAULTS = DEFAULT_VALUES.heartbeat
 INTERACTIVE_APP_DEFAULTS = DEFAULT_VALUES.interactive_apps
 TOOL_POLICY_DEFAULTS = DEFAULT_VALUES.tool_policy
+RETENTION_DEFAULTS = DEFAULT_VALUES.retention
 VOICE_DEFAULTS = DEFAULT_VALUES.voice
 ACTIVITY_COLLECTOR_DEFAULTS = DEFAULT_VALUES.activity_collector
 OTEL_DEFAULTS = DEFAULT_VALUES.otel

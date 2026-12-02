@@ -118,6 +118,8 @@ def test_every_refused_value_names_the_setting_in_each_user_of_the_rule(wrong: o
         whole_number(wrong, name="x.y")
     with pytest.raises(ValidationError, match="gateway.storage_warnings.person_step_gb must be a whole number"):
         StorageWarningSettings(person_step_gb=wrong)
+    with pytest.raises(ValidationError, match="gateway.storage_warnings.team_step_gb must be a whole number"):
+        StorageWarningSettings(team_step_gb=wrong)
     assert whole_number(" 12 ", name="x.y", least=12, most=12) == 12
     with pytest.raises(ValueError, match="x.y must be at most 3, not 4"):
         whole_number(4, name="x.y", most=3)

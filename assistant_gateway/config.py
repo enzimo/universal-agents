@@ -64,6 +64,7 @@ from runtime_settings.execution import ExecutionControlSettings
 from runtime_settings.worker_pools import move_worker_capacity_settings
 from runtime_settings.governance import (
     AuthorizationSettings,
+    RowRetentionSettings,
     ToolPolicySettings,
     refuse_removed_access_settings,
 )
@@ -450,6 +451,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "gateway.users.removed_data_retention_days": "Days a removed person's folder, personal memory, own knowledge pages and conversations are held for /user restore before a maintenance run deletes them. 0 deletes them at the next maintenance run.",
     "gateway.storage_warnings": "When people hear that the data the team stores for them has grown, and when administrators hear that storage is filling up. Administrators can also change these in Settings > Team.",
     "gateway.storage_warnings.person_step_gb": "Each person gets one Inbox notice when their stored data (chats, completed tasks, their files and folder) passes each multiple of this many GB (1 GB = 1,000,000,000 bytes); the gateway and the manager measure it daily. 0 turns these notices off.",
+    "gateway.storage_warnings.team_step_gb": "Administrators get one silent Inbox notice when team-owned stored data (team knowledge pages and revisions, memory graph, workspaces/team, and workspaces/agents) passes each multiple of this many GB (1 GB = 1,000,000,000 bytes); the manager measures it daily. 0 turns these notices off.",
     "gateway.storage_warnings.nearing_limit_percent": "The Status page warns, and administrators get one Inbox notice, when a disk the instance uses or the message server's storage reaches this percent of its limit.",
     "gateway.storage_warnings.nearly_full_percent": "At this percent of its limit the Status page reports a problem and administrators get another notice. Must be above nearing_limit_percent.",
     "state": "Manager, task-history, schedule, and heartbeat state settings.",
@@ -606,6 +608,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.schedule_workers.eligible_agent_types": "TeamLead-managed automatic-start candidates; registered custom specialists may be added through runtime settings. Operator denies still win.",
     "agent.schedule_workers.default_startup_policy_enabled": "Give schedules for specialist types that ship with Universal Agents a default startup policy. Team-written types need eligible_agent_types. Grants no tool or credential access.",
     "agent.schedule_workers.defaults": "TeamLead-editable launch rules within the current operator ceilings.",
+    "agent.schedule_workers.retention_days": "Days finished schedule run receipts (for both live and deleted schedules) and ended worker start records are kept before hourly pruning removes them (14 by default; 0 keeps them forever). Unfinished receipts, each live schedule's current next_fire_at replay receipt, and each live schedule's newest finished receipt are always kept.",
     "agent.worker_pools": "Worker pools: trusted code starts workers while delegated tasks wait and no worker is free, up to each type's pool size; one limit covers delegated and scheduled work.",
     "agent.worker_pools.enabled": "Start workers automatically for waiting delegated tasks.",
     "agent.worker_pools.default_max_workers_per_type": "Pool size of each worker type until TeamArchitect sets another (inside the ceiling).",
@@ -920,6 +923,11 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "tool_policy": "Tool settings that are not access (access is given with grants).",
     "tool_policy.scratch_retention_days": "Days a file stays in a scratch/ folder (people's and agents/, including copies of files sent to people) before the internal-improvement maintenance run deletes it; 0 keeps them. Administrators can also change it in Settings > Team; it applies after a restart.",
     "tool_policy.output_retention_days": "Days saved tool outputs are kept after they were written before the internal-improvement maintenance run deletes them: oversized tool results (state/tool_results), long tool output offloaded from conversations (dbs/conversation_artifacts and their records), research results (research/ in people's folders and agents/) and execution run folders (agents/execution). Conversations, their summaries, task links and completed tasks stay. 0 keeps them; at most 3650. Administrators can also change it in Settings > Team; it applies after a restart.",
+    "retention": "Grouped database row retention periods in days; 0 keeps a group forever. First activation or re-activation after 0 runs a 3-day count-only dry run with one silent administrator Inbox notice.",
+    "retention.quiet_scheduled_runs_days": "Days quiet scheduled runs (timer runs that did not notify anyone) and their matching completed task records, turn tags, deltas, and snapshots are kept before maintenance prunes them (14 by default; 0 keeps them forever; at most 3650). Human chats and delivered/visible scheduled runs are always kept.",
+    "retention.audit_history_days": "Days access refusals, grant history, decided access requests, after-action report reviews, and gateway identity audit events are kept before retention prunes them (90 by default; 0 keeps them forever; at most 3650). Active/pending records and lasting grants stay.",
+    "retention.activity_events_days": "Days curated activity dashboard events are kept in the activity collector database before retention prunes them (45 by default; 0 keeps them forever; at most 3650).",
+    "retention.execution_records_days": "Days finished execution run attempts and unreferenced execution artifacts (state/execution_artifacts) are kept before maintenance prunes them (60 by default; 0 keeps them forever; at most 3650). Active attempts and any artifact still referenced by an execution table are kept.",
     "authorization": "Access checks: agents and people need grants for the tools they use.",
     "authorization.enabled": "Check every agent tool call and broker request against grants; false runs every tool without requests while the sandbox, broker and protected folders still apply.",
     "authorization.cedar_binary_path": "Optional path or command name of the ua-cedar-authorizer access evaluator; null finds it.",
@@ -1784,16 +1792,17 @@ class GatewayUsersSettings(BaseModel):
 
 
 class StorageWarningSettings(BaseModel):
-    """When people hear that the data the team stores for them has grown (``assistant_gateway.storage_usage``)."""
+    """When people and administrators hear that stored data has grown (``assistant_gateway.storage_usage``)."""
 
     person_step_gb: int = GATEWAY_DEFAULTS.storage_warnings_person_step_gb.value
+    team_step_gb: int = GATEWAY_DEFAULTS.storage_warnings_team_step_gb.value
     nearing_limit_percent: int = GATEWAY_DEFAULTS.storage_warnings_nearing_limit_percent.value
     nearly_full_percent: int = GATEWAY_DEFAULTS.storage_warnings_nearly_full_percent.value
 
-    @field_validator("person_step_gb", mode="before")
+    @field_validator("person_step_gb", "team_step_gb", mode="before")
     @classmethod
-    def _step_in_range(cls, value: Any) -> int:
-        name = "gateway.storage_warnings.person_step_gb"
+    def _step_in_range(cls, value: Any, info: Any) -> int:
+        name = f"gateway.storage_warnings.{info.field_name}"
         parsed = whole_number(value, name=name)
         if not 0 <= parsed <= MAX_STORAGE_WARNING_STEP_GB:
             raise ValueError(f"{name} must be from 0 (no notices) to {MAX_STORAGE_WARNING_STEP_GB}.")
@@ -2033,6 +2042,7 @@ class GatewayInstanceConfig(BaseModel):
     )
     launch: LaunchSettings = Field(default_factory=LaunchSettings)
     tool_policy: ToolPolicySettings = Field(default_factory=ToolPolicySettings)
+    retention: RowRetentionSettings = Field(default_factory=RowRetentionSettings)
     authorization: AuthorizationSettings = Field(default_factory=AuthorizationSettings)
     access_workflows: AccessWorkflowSettings = Field(default_factory=AccessWorkflowSettings)
     security_layer: SecurityLayerSettings = Field(default_factory=SecurityLayerSettings)

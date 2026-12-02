@@ -54,7 +54,13 @@ message. A change approved in the Inbox in the meantime still goes ahead. To
 stop it, decline it in the Inbox or stop the request.
 
 Use **New Chat** or `/new` to start separate work. Once a request finishes,
-your next message in its chat starts another request.
+your next message in its chat starts another request. Long conversations keep a
+rolling summary capped at the newest 40 entries per category so recent goals,
+decisions, and facts stay visible without unbounded growth. The first time a
+conversation's rolling summary exceeds 40 entries and begins trimming older
+items, an inline system notice appears in that chat suggesting that you start a
+new thread with `/new` or **New Chat**, or save long-term notes to a knowledge
+page.
 
 If several tasks ask questions in one chat, the questions wait in order.
 You see one question at a time, and your plain reply answers that question.
@@ -1403,18 +1409,26 @@ disappears once it is fixed:
   use the team's model keys and have no model of their own yet, a disk the
   instance uses, or the message server's storage, nearing its limit (80% by
   default), the bundled message server's disk having too little free space
-  and stored messages for the room its streams need at its next start, or
-  people's stored-data totals that are out of date, so they get no storage
-  notices.
-- **Note**: a deliberate choice worth knowing, such as access checks turned
-  off, people whose work goes to their own model provider, or a message
-  server that sets no limit for stored messages.
+  and stored messages for the room its streams need at its next start, people's
+  or team-owned stored-data totals that are out of date, or any long-term
+  storage growth threshold being crossed (a database reaching 10 GB and each
+  doubling with its top 10 largest tables in **Technical Details**, the
+  knowledge base reaching 10,000 pages or 1 GB of page and revision text,
+  `exports/` and `import/` combined reaching 5 GB, or a SQLite database still
+  in `auto_vacuum=NONE` over 10 MB with more than 30% free pages).
+- **Note**: a deliberate choice or informational summary worth knowing, such as
+  access checks turned off, people whose work goes to their own model provider,
+  a message server that sets no limit for stored messages, the latest
+  team-owned stored-data breakdown, or knowledge pages that have reached 20 or
+  more revisions (personal pages are listed only by opaque page ID).
 
-When new problems appear, administrators also get one Inbox notice that
-links to the page. Storage nearing its limit is told the same way, although
-it is only a warning, so there is time to make room: once when it reaches
-80%, and once more at 95%, not again on each check as the percentage changes.
-The bundled message server's room warning is told once too
+When new problems appear, administrators also get one silent Inbox notice that
+links to the page. Storage nearing its limit, the bundled message server's room
+warning, and the four storage growth/bloat warnings are told the same way,
+although they appear as warnings, so there is time to act: once when a
+threshold level is entered (for example at 80% disk use, 95% disk use, or
+10 GB / 20 GB / 40 GB database size), not again on each check or after a
+restart while the condition holds
 ([Storage notices](configuration.md#storage-notices)).
 If space is freed and the disk fills up again later, administrators hear
 again. A disk finding's **Technical Details** list the databases and their

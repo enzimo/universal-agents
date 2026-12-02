@@ -2739,6 +2739,10 @@ _SCHEMA_STATEMENTS = tuple(
     ON execution_run_attempts(team_id, status, lease_expires_at_utc, scheduled_for_utc)
     """,
     """
+    CREATE INDEX IF NOT EXISTS idx_execution_attempts_status_scheduled
+    ON execution_run_attempts(status, scheduled_for_utc)
+    """,
+    """
     CREATE TABLE IF NOT EXISTS execution_managed_services (
         service_id TEXT PRIMARY KEY,
         team_id TEXT NOT NULL,

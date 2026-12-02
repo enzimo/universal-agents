@@ -133,6 +133,7 @@ gateway:
     removed_data_retention_days: 7              # Days a removed person's folder, personal memory and conversations are held for /user restore; then a maintenance run deletes them.
   storage_warnings:                         # When people hear that the data the team stores for them has grown, and when administrators hear that storage is filling up. Administrators can also change these in Settings > Team.
     person_step_gb: 5                           # One Inbox notice to a person each time their stored data (chats, completed tasks, their files and folder) passes another multiple of this many GB (1 GB = 1,000,000,000 bytes); 0 turns these notices off.
+    team_step_gb: 5                             # One silent Inbox notice to administrators each time team-owned data (team knowledge pages and revisions, memory graph, workspaces/team, workspaces/agents) passes another multiple of this many GB; 0 turns these notices off.
     nearing_limit_percent: 80                   # The Status page warns, and administrators get one Inbox notice, when a disk the instance uses or the message server's storage is this full.
     nearly_full_percent: 95                     # At this percent full the Status page reports a problem and administrators get another notice; above nearing_limit_percent.
 
@@ -256,7 +257,7 @@ agent:
     max_consecutive_interruptions: 3            # Lost-lease interruptions in a row (per task, or per schedule) before the task is cancelled and the TeamLead investigates.
     review_interval_seconds: 3600               # How long a schedule may stay stuck before its owner (and administrators, when only they can fix it) are told in the Inbox and in chat.
     missed_one_time_after_seconds: 3600         # A schedule's last run this late (a one-time reminder, or the last of a counted series) is turned off and its owner told, so it never arrives late.
-    retention_days: 30                          # Terminal launch evidence retention; active custody is never pruned.
+    retention_days: 14                          # Days finished schedule run receipts (live and deleted schedules) and ended worker launch records are kept before hourly pruning; 0 keeps them forever. Unfinished receipts, current next_fire_at replay receipts, and each live schedule's newest finished receipt are always kept.
     defaults:
       claim_wait_seconds: 30                    # Zero permits startup as soon as the occurrence is due.
       startup_timeout_seconds: 120              # Thread startup is not readiness.
@@ -682,6 +683,12 @@ authorization:                                  # Access checks: agents and the 
 tool_policy:                                    # Tool settings that are not access; access is given with grants.
   scratch_retention_days: 21                    # Days a file stays in a scratch/ folder (each person's scratch/, which also holds the copies of files sent to them, and agents/scratch/) before the maintenance run deletes it; 0 keeps them. Administrators can also change it in Settings > Team; it applies after a restart.
   output_retention_days: 90                     # Days saved tool outputs are kept after they were written (oversized tool results, long tool output offloaded from conversations, research results, execution run folders) before the maintenance run deletes them; conversations and their summaries stay. 0 keeps them; at most 3650. Administrators can also change it in Settings > Team; it applies after a restart.
+
+retention:                                      # Grouped database row retention periods in days; 0 keeps a group forever. First activation or re-activation after 0 runs a 3-day count-only dry run with one silent admin Inbox notice. Administrators can also change these in Settings > Team > File Retention; changes apply after a restart.
+  quiet_scheduled_runs_days: 14                 # Quiet scheduled runs (timer runs that did not notify anyone) and their matching task records; human chats and delivered runs are always kept.
+  audit_history_days: 90                        # Access refusals, grant history, decided access requests, after-action report reviews, and gateway identity audit events; active/pending records and lasting grants stay.
+  activity_events_days: 45                      # Curated activity dashboard events in the activity collector database.
+  execution_records_days: 60                    # Finished execution run attempts and unreferenced execution artifacts (state/execution_artifacts).
 
 # Credential-owning secure tool broker / OpenShell integration. The broker always runs:
 # every credentialed tool call (web research, GitHub, Google, Hugging Face, X, MCP servers) goes through it.

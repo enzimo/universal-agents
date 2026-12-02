@@ -19,7 +19,7 @@ from assistant_gateway.inbound_attachments import resolve_inbound_attachment_cac
 from assistant_gateway.queue_capacity import build_queue_capacity
 from assistant_gateway.storage_capacity import StorageCapacity, build_storage_capacity
 from assistant_gateway.storage_usage import StorageUsageNotices, build_storage_usage_notices
-from assistant_gateway.upload_retention import UploadRetention
+from assistant_gateway.upload_retention import GatewayRowRetentionConfig, UploadRetention
 from assistant_gateway.history_cleanup import GatewayHistoryCleanup
 from assistant_gateway.application.knowledge_pages import GatewayKnowledgePages
 from assistant_gateway.application.request_agents_service import GatewayRequestAgents
@@ -534,6 +534,13 @@ def _stored_data(
         records=state_store.delivery_repository,
         uploads_dir=resolve_inbound_attachment_cache_dir(config),
         retention_days=config.interactive_apps.internal_website.attachments.retention_days,
+        attachment_copies_dir=config.layout.attachment_copies_dir,
+        row_retention=GatewayRowRetentionConfig(
+            storage_settings=config.state_storage_settings,
+            record_path=config.layout.row_retention_record_path("gateway"),
+            grace_state_path=config.layout.row_retention_record_path("manager"),
+            audit_history_days=config.retention.audit_history_days,
+        ),
     )
     usage = build_storage_usage_notices(
         config,
@@ -1906,7 +1913,7 @@ class UserGateway:
                 send_notice_once=self.access_inbox.send_notice_once,
                 stopped_receivers=resolved_manager_runtime.stopped_receivers,
                 storage=self.stored_data.capacity,
-                person_storage_totals=self.stored_data.usage.stale_finding,
+                person_storage_totals=self.stored_data.usage.status_findings,
                 jetstream_usage=resolved_manager_runtime.jetstream_usage,
                 queues=build_queue_capacity(config, storage=self.stored_data.capacity),
                 team_streams=lambda: resolved_manager_runtime.team_streams(config.manager.team_id),

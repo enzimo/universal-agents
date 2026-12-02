@@ -364,6 +364,102 @@ def test_the_configuration_refuses_more_than_ten_years_of_saved_tool_outputs(day
         ToolPolicySettings.model_validate({"output_retention_days": days})
 
 
+def test_saving_database_row_retention_settings_persists_all_five_groups_and_preserves_older_pages(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from assistant_gateway.application.file_retention_page import KEEP_SAVED_DAYS
+    from pydantic import ValidationError
+    from runtime_settings.governance import RowRetentionSettings
+    from runtime_settings.schedule_workers import ScheduleWorkersConfig
+
+    service, config, _ = _service(tmp_path, allowed=True)
+    initial = service.page(person_id="usr_admin")
+    assert initial.retention == FileRetention(
+        upload_days=90,
+        scratch_days=21,
+        output_days=90,
+        quiet_scheduled_runs_days=14,
+        audit_history_days=90,
+        activity_events_days=45,
+        schedule_receipts_days=14,
+        execution_records_days=60,
+    )
+
+    caplog.set_level(logging.INFO)
+    saved = service.save(
+        person_id="usr_admin",
+        upload_days=90,
+        scratch_days=21,
+        output_days=90,
+        quiet_scheduled_runs_days=0,
+        audit_history_days=180,
+        activity_events_days=30,
+        schedule_receipts_days=0,
+        execution_records_days=120,
+        **DEFAULT_WARNINGS,
+    )
+    assert saved.retention == FileRetention(
+        upload_days=90,
+        scratch_days=21,
+        output_days=90,
+        quiet_scheduled_runs_days=0,
+        audit_history_days=180,
+        activity_events_days=30,
+        schedule_receipts_days=0,
+        execution_records_days=120,
+    )
+    after = _saved(config)
+    assert after.retention.quiet_scheduled_runs_days == 0
+    assert after.retention.audit_history_days == 180
+    assert after.retention.activity_events_days == 30
+    assert after.agent.schedule_workers.retention_days == 0
+    assert after.retention.execution_records_days == 120
+    assert (
+        "quiet_scheduled_runs_days=14->0 audit_history_days=90->180 activity_events_days=45->30 "
+        "schedule_receipts_days=14->0 execution_records_days=60->120"
+    ) in caplog.text
+
+    # A save from an older open page that omits the new DB retention fields keeps the saved values.
+    kept = service.save(
+        person_id="usr_admin",
+        upload_days=60,
+        scratch_days=14,
+        output_days=90,
+        quiet_scheduled_runs_days=KEEP_SAVED_DAYS,
+        audit_history_days=KEEP_SAVED_DAYS,
+        activity_events_days=KEEP_SAVED_DAYS,
+        schedule_receipts_days=KEEP_SAVED_DAYS,
+        execution_records_days=KEEP_SAVED_DAYS,
+        **DEFAULT_WARNINGS,
+    )
+    assert kept.retention.quiet_scheduled_runs_days == 0
+    assert kept.retention.audit_history_days == 180
+    assert kept.retention.activity_events_days == 30
+    assert kept.retention.schedule_receipts_days == 0
+    assert kept.retention.execution_records_days == 120
+
+    # Invalid DB retention numbers are refused before anything is written.
+    previous = config.layout.instance_config_path.read_bytes()
+    with pytest.raises(FileRetentionInvalid, match="whole number|from 0"):
+        service.save(
+            person_id="usr_admin",
+            upload_days=60,
+            scratch_days=14,
+            output_days=90,
+            audit_history_days=-1,
+            **DEFAULT_WARNINGS,
+        )
+    assert config.layout.instance_config_path.read_bytes() == previous
+
+    # Config models allow 0..3650 and refuse out-of-range values.
+    assert RowRetentionSettings(quiet_scheduled_runs_days=0, audit_history_days=3650).audit_history_days == 3650
+    assert ScheduleWorkersConfig(retention_days=0).retention_days == 0
+    with pytest.raises(ValidationError):
+        RowRetentionSettings(activity_events_days=3651)
+    with pytest.raises(ValidationError):
+        ScheduleWorkersConfig(retention_days=-1)
+
+
 def test_saving_storage_warnings_changes_the_saved_file_and_the_running_checks(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -372,15 +468,23 @@ def test_saving_storage_warnings_changes_the_saved_file_and_the_running_checks(
 
     saved = _save(
         service, person_id="usr_admin", upload_days=90, scratch_days=21,
-        person_step_gb=0, nearing_limit_percent=70, nearly_full_percent=90,
+        person_step_gb=0, team_step_gb=12, nearing_limit_percent=70, nearly_full_percent=90,
     )
 
-    assert saved.warnings == StorageWarnings(person_step_gb=0, nearing_limit_percent=70, nearly_full_percent=90)
+    assert saved.warnings == StorageWarnings(
+        person_step_gb=0, team_step_gb=12, nearing_limit_percent=70, nearly_full_percent=90
+    )
     stored = _saved(config).gateway.storage_warnings
-    assert (stored.person_step_gb, stored.nearing_limit_percent, stored.nearly_full_percent) == (0, 70, 90)
+    assert (stored.person_step_gb, stored.team_step_gb, stored.nearing_limit_percent, stored.nearly_full_percent) == (
+        0, 12, 70, 90
+    )
     assert service._storage_usage.step_gb == 0, "people's notices stop from the next check"
+    assert service._storage_usage.team_step_gb == 12, "team notices follow the updated step live"
     assert (service._storage_capacity.nearing_limit_percent, service._storage_capacity.nearly_full_percent) == (70, 90)
-    assert "person_step_gb=5->0 nearing_limit_percent=80->70 nearly_full_percent=95->90" in caplog.text
+    assert (
+        "person_step_gb=5->0 team_step_gb=5->12 nearing_limit_percent=80->70 nearly_full_percent=95->90"
+        in caplog.text
+    )
     assert service.page(person_id="usr_admin").warnings == saved.warnings
 
 
@@ -391,6 +495,9 @@ def test_saving_storage_warnings_changes_the_saved_file_and_the_running_checks(
         ({"person_step_gb": 10_001}, "whole number of GB from 0"),
         ({"person_step_gb": "5"}, "whole number of GB from 0"),
         ({"person_step_gb": 2.5}, "whole number of GB from 0"),
+        ({"team_step_gb": -1}, "whole number of GB from 0"),
+        ({"team_step_gb": 10_001}, "whole number of GB from 0"),
+        ({"team_step_gb": "5"}, "whole number of GB from 0"),
         ({"nearing_limit_percent": 0}, "warning level must be a whole percent"),
         ({"nearly_full_percent": 101}, "problem level must be a whole percent"),
         ({"nearing_limit_percent": 95, "nearly_full_percent": 95}, "below the problem level"),

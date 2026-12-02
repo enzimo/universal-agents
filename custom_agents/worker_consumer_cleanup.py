@@ -58,7 +58,7 @@ Which lasting (route) mailbox and control consumers it removes
   hold one, so it is kept whatever the next rule says.
 - is gone by the one liveness rule (``custom_agents.agent_liveness``), with or
   without a start record: its start record ended or its process is gone, or,
-  when the record was already pruned (``retention_days``, 30 days by default),
+  when the record was already pruned (``retention_days``, 14 days by default),
   its own process or heartbeat says so. Until this was fixed (review of
   2026-11-20), owners without a start record were kept as configured, so the
   leftovers of workers that ended more than 30 days earlier stayed for good.

@@ -215,6 +215,7 @@ def test_a_previous_export_keeps_its_values_and_the_new_settings_keep_their_defa
     assert imported.tool_policy.output_retention_days == (0 if exported_version >= 7 else 90)
     assert imported.gateway.storage_warnings.model_dump() == {
         "person_step_gb": 7 if exported_version >= 8 else 5,
+        "team_step_gb": 5,
         "nearing_limit_percent": 80,
         "nearly_full_percent": 95,
     }
@@ -839,3 +840,127 @@ def test_version_19_export_drops_retired_ua_attachments_settings_in_v20(tmp_path
         "remote_copy_enabled",
     ):
         assert not hasattr(att_settings, retired)
+
+
+def test_version_20_export_upgrades_with_14_day_schedule_receipt_retention_and_v21_carries_choice(
+    tmp_path: Path,
+) -> None:
+    """Settings v21 lowers agent.schedule_workers.retention_days default from 30 to 14."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    class ExportedAsV20(SettingsSection):
+        schema_version = 20
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("heartbeat", "enabled"), value=False)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path, _config = _old_instance(tmp_path / "src-v20")
+    target = tmp_path / "from-v20"
+    plan = _import(_export(tmp_path / "src-v20", path, ExportedAsV20()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported_v20 = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported_v20.agent.schedule_workers.retention_days == 14
+
+    def set_retention_30(config: Any) -> None:
+        config.agent.schedule_workers.retention_days = 30
+
+    path2, _config2 = _old_instance(tmp_path / "src-v21", set_retention_30)
+    out2 = _export(tmp_path / "src-v21", path2)
+    assert {record.dotted: record.value for record in _records(out2)} == {
+        "agent.schedule_workers.retention_days": 30,
+    }
+    target2 = tmp_path / "to-v21"
+    plan2 = _import(out2, target2, dry_run=False)
+    assert not plan2.by_outcome(RecordOutcome.REFUSED)
+    imported_v21 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
+    assert imported_v21.agent.schedule_workers.retention_days == 30
+
+
+def test_version_21_export_upgrades_with_row_retention_defaults_and_v22_carries_choices(
+    tmp_path: Path,
+) -> None:
+    """Settings v22 adds top-level retention.* settings; v21 exports upgrade cleanly to defaults."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    class ExportedAsV21(SettingsSection):
+        schema_version = 21
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("heartbeat", "enabled"), value=False)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path, _config = _old_instance(tmp_path / "src-v21")
+    target = tmp_path / "from-v21"
+    plan = _import(_export(tmp_path / "src-v21", path, ExportedAsV21()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported_v21 = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported_v21.retention.quiet_scheduled_runs_days == 14
+    assert imported_v21.retention.audit_history_days == 90
+    assert imported_v21.retention.activity_events_days == 45
+    assert imported_v21.retention.execution_records_days == 60
+
+    def set_row_retention(config: Any) -> None:
+        config.retention.quiet_scheduled_runs_days = 0
+        config.retention.audit_history_days = 180
+        config.retention.activity_events_days = 30
+        config.retention.execution_records_days = 120
+        config.agent.schedule_workers.retention_days = 0
+
+    path2, _config2 = _old_instance(tmp_path / "src-v22", set_row_retention)
+    out2 = _export(tmp_path / "src-v22", path2)
+    assert {record.dotted: record.value for record in _records(out2)} == {
+        "retention.quiet_scheduled_runs_days": 0,
+        "retention.audit_history_days": 180,
+        "retention.activity_events_days": 30,
+        "retention.execution_records_days": 120,
+        "agent.schedule_workers.retention_days": 0,
+    }
+    target2 = tmp_path / "to-v22"
+    plan2 = _import(out2, target2, dry_run=False)
+    assert not plan2.by_outcome(RecordOutcome.REFUSED)
+    imported_v22 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
+    assert imported_v22.retention.quiet_scheduled_runs_days == 0
+    assert imported_v22.retention.audit_history_days == 180
+    assert imported_v22.retention.activity_events_days == 30
+    assert imported_v22.retention.execution_records_days == 120
+    assert imported_v22.agent.schedule_workers.retention_days == 0
+
+
+def test_version_22_export_upgrades_with_team_step_gb_default_and_v23_carries_choice(
+    tmp_path: Path,
+) -> None:
+    """Settings v23 adds gateway.storage_warnings.team_step_gb (default 5 GB, 0 off)."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    class ExportedAsV22(SettingsSection):
+        schema_version = 22
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("gateway", "storage_warnings", "person_step_gb"), value=9)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path, _config = _old_instance(tmp_path / "src-v22")
+    target = tmp_path / "from-v22"
+    plan = _import(_export(tmp_path / "src-v22", path, ExportedAsV22()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported_v22 = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported_v22.gateway.storage_warnings.person_step_gb == 9
+    assert imported_v22.gateway.storage_warnings.team_step_gb == 5
+
+    def set_team_step(config: Any) -> None:
+        config.gateway.storage_warnings.team_step_gb = 12
+
+    path2, _config2 = _old_instance(tmp_path / "src-v23", set_team_step)
+    out2 = _export(tmp_path / "src-v23", path2)
+    assert {record.dotted: record.value for record in _records(out2)} == {
+        "gateway.storage_warnings.team_step_gb": 12,
+    }
+    target2 = tmp_path / "to-v23"
+    plan2 = _import(out2, target2, dry_run=False)
+    assert not plan2.by_outcome(RecordOutcome.REFUSED)
+    imported_v23 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
+    assert imported_v23.gateway.storage_warnings.team_step_gb == 12

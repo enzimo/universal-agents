@@ -1407,7 +1407,13 @@ outputs written longer ago than `tool_policy.output_retention_days` (tool
 results, long tool output saved from conversations, research results and
 execution run folders; the run records the counts and bytes per kind; for the
 first 7 days after retention becomes active it only counts them, and
-administrators get an Inbox notice and a Status page note with the date), and
+administrators get an Inbox notice and a Status page note with the date), runs
+batched manager database row retention and fail-closed execution artifact
+mark-and-sweep (configured under `retention.*` in **Settings → Team → File
+Retention**, with a 3-day count-only dry run and one silent administrator Inbox
+notice on first activation or re-activation after 0; Status warns when any
+process goes more than 2 days without a successful pass; report any failed rule
+logged as `event=store_retention_failed` to TeamArchitect), and
 checks every schedule (`agent.schedule_maintenance.stale_schedules`): it deletes the own schedules of
 people removed from the team, and sends Inbox notices to owners about schedules
 that look unused (turned off for 30 days, paused more than 90 days ahead, for
@@ -1417,6 +1423,18 @@ schedules of removed people. A disabled or removed person's schedules never
 run. Each notice is sent once per list. The run only gets the counts. When a
 person asks about such a notice, explain it; they remove a schedule with
 `/delete schedule <id>` or keep it with `/resume schedule <id>`.
+
+Knowledge page revisions are kept forever (never pruned). The manager's daily
+storage-usage pass reconciles silent administrator Inbox notices when any page
+reaches 20, 50, or 100 revisions and measures team-owned data for step notices
+configured by `gateway.storage_warnings.team_step_gb` in **Settings → Team →
+File Retention**. On the Status page, administrators also see warnings (with
+one silent Inbox notice per threshold entry) for databases over 10 GB and each
+doubling (listing the top 10 largest tables), knowledge bases over 10,000 pages
+or 1 GB (plus a note for pages with 20+ revisions), `exports/` + `import/`
+combined over 5 GB (archive files are never auto-deleted), and SQLite
+`auto_vacuum=NONE` databases over 10 MB with >30% free pages needing
+`assistant_cli.py storage compact`.
 
 When `inspect_tool_result_artifact` or `web_artifact_inspect` answers
 `deleted_by_retention`, or a conversation's artifact list says an output was

@@ -609,7 +609,8 @@ threads. Background completion archives model messages only from that task's
 own work record. Optional model-generated summaries and compaction use fresh
 SDK history for every operation, while reusing the selected provider model.
 The saved conversation synopsis still carries earlier context forward: each
-compaction prompt includes that thread's prior synopsis and the next block of
+compaction prompt includes that thread's prior synopsis (bounded to the newest
+40 distinct entries per list before sending) and the next block of uncompacted
 turns. A fresh SDK agent removes only implicit history from earlier summary
 calls. `NullConversationManager` disables SDK history trimming, not retention,
 so reusing a summary agent would include another thread's prompts and answers.
@@ -756,6 +757,30 @@ timers sign their runs, are never checked against the row, and still finish
 at admission. Removing or turning off a schedule still ends a running last
 run's access at once. Moving a finishing one-time reminder, or making it
 repeat, gives it its runs back; any other edit leaves it finishing.
+
+Occurrence receipts (`schedule_occurrences`, `storage.schedule_occurrences`,
+`storage.schedule_worker_repository`) store indexed `state`, `due_at`,
+`admitted_at` and `finished_at` columns alongside `payload_json` (fixed-width
+UTC ISO-8601 strings, added in place via `ensure_column` on SQLite and
+PostgreSQL with batched `backfill_occurrences` for pre-upgrade rows). Partial
+indexes (`WHERE finished_at IS NULL` and `WHERE state IS NULL`) keep task-close
+lookups (`record_terminal_task`), custody transfers, unfinished-run checks and
+backfill independent of table history, while composite indexes on
+`(team_id, schedule_id, due_at)`, `(team_id, schedule_id, admitted_at)` and a
+covering partial index `(team_id, finished_at, occurrence_id, schedule_id)
+WHERE finished_at IS NOT NULL` serve schedule inspection, rerun guardrails and
+batched pruning. `ScheduleWorkerRepository.prune` runs at most once per hour
+from `ScheduleWorkerController.prune_if_due` (with a 60-second catch-up cadence
+while an upgrade backlog remains), never on every 5-second supervision tick:
+it backfills legacy rows in bounded batches, closes unfinished receipts older
+than 7 days (`access_control.identity.DEFAULT_CONTEXT_LIFETIME`) as
+`state="expired"`, deletes finished receipts older than
+`agent.schedule_workers.retention_days` (14 days by default) for both live and
+deleted schedules in bounded 500-row transactions while strictly keeping
+unfinished receipts, each live schedule's current `next_fire_at` replay receipt
+and each live schedule's newest closed and newest `state="finished"` receipts,
+cleans up deleted schedules' attempts, bindings and definition records via
+indexed `EXISTS`/`NOT EXISTS`, and logs `event=schedule_occurrences_pruned`.
 
 A schedule whose runs fail is reported once per problem
 (`custom_agents.scheduled_run_failures`). A top-level scheduled run's outcome
@@ -938,7 +963,7 @@ Five repairs keep work from getting stuck in the first place:
   fifth the lead gives up and logs `event=orphaned_work_takeover_gave_up` with
   the task ids. The give-up is not lasting: the lead starts no further
   replacement for that work until the attempt records are pruned
-  (`agent.schedule_workers.retention_days` after the last attempt ended, 30
+  (`agent.schedule_workers.retention_days` after the last attempt ended, 14
   days by default) and then begins a new series of five; an agent of the type
   that starts before then for another reason still adopts the work. A dead
   owner whose person is not known is logged once
@@ -1360,7 +1385,29 @@ The memory system has the five stores the README lists, which agents recall
 from (conversation history, user memory, team memory, the memory graph and the
 knowledge base), plus task history:
 
-- Conversation history stores durable threads and compaction boundaries. A
+- Conversation history stores durable threads and compaction boundaries. Each
+  rolling conversation synopsis caps every summary list (`goals`, `decisions`,
+  `rationales`, `constraints`, `active_assumptions`, `important_facts`,
+  `tool_results`, `artifacts`, `rejected_approaches`, `open_risks`, and
+  `open_questions`) at the newest 40 entries with newest-wins deduplication
+  (`custom_agents/conversation_compaction/synopsis.py`, `MAX_SYNOPSIS_LIST_ENTRIES = 40`),
+  renders the newest 8 entries per list (12 for `important_facts`) in
+  chronological order into `summary_markdown`, and shrinks any oversized legacy
+  synopsis rows on the next compaction. Prompt assembly and compaction read only
+  uncompacted turns after `summarized_through_turn_index` in SQL
+  (`get_recent_turns(..., after_turn_index=...)`, backed by the
+  `(conversation_id, turn_index)` index on SQLite and PostgreSQL). Each
+  `conversation_context_epochs` row stores compact per-epoch added deltas in
+  `summary_json` alongside the bounded `summary_markdown`, and creation
+  atomically trims the table to keep at most the newest 20 epochs per
+  conversation (`MAX_CONTEXT_EPOCHS_PER_CONVERSATION = 20`). The first time
+  compaction trims a summary list past 40 entries on an interactive user-facing
+  thread, the runtime claims `conversation_threads.summary_trim_warned_at` once
+  and sends a one-time inline system notice (`conversation_summary_trimmed` via
+  Protocol 1 `person.notify` -> `SYSTEM_NOTIFICATION_MESSAGE_TYPE` ->
+  `TRANSCRIPT_ROLE_SYSTEM`) suggesting starting a new thread or saving long-term
+  notes to a knowledge page; silent, system, and scheduled runs do not emit this
+  chat notice. A
   conversation and each of its turns belong to the person the task's signed
   context names, or, for a scheduled run, to the schedule's owner. A person id
   in the message fields alone never makes someone the owner. A new task
@@ -2282,12 +2329,97 @@ exist only with the maintenance schedule: with its interval at 0 it is never
 installed, which the manager logs at start (`event=retention_cleanup_off`). The manager
 does this because the outputs sit in `state/`, `dbs/` and people's folders,
 which the maintenance run cannot open; it is the side that writes all four.
-Conversations (transcripts, task links, turn and context summaries) and
-completed tasks are never deleted by it. The content-addressed execution
-artifacts in `state/execution_artifacts/` are left alone: one stored object can
-serve many owners' execution records, which are kept, and deleting one a
-record still names breaks every later read of it. Deleting them needs a
-retention period for those records and a record of which objects they name.
+Conversations (transcripts, human task links, turn and context summaries) and
+completed human tasks are never deleted by saved-output retention.
+
+**Shared database row retention and execution artifact sweep:** All four database
+owners (`manager`, `gateway`, `activity_collector`, and `adapter_client`) prune
+expired operational and audit rows through one shared declarative catalog
+(`storage/retention_rules.py`) and batched, time-budgeted executor
+(`storage/retention_runner.py`, SQLite and PostgreSQL compatible, acquiring each
+owning repository's PostgreSQL advisory write-lock key). Each monitored process
+writes only its own atomic run record (`state/retention_run_manager.json`,
+`state/retention_run_gateway.json`,
+`state/retention_run_activity_collector.json`) so processes never race; the
+Status page (`assistant_gateway/status_page.py`) warns when any active process
+goes more than two days without a successful pass (`row_retention_overdue:*`,
+skipping `activity_collector` when `retention.activity_events_days` is 0). On
+first activation (or re-activation after 0), row retention runs a 3-day
+count-only dry run (`ROW_RETENTION_GRACE_DAYS = 3`): the manager emits one
+silent administrator Inbox notice (`AccessNoticeKind.DATABASE_ROW_RETENTION`),
+persisting `active_since` only after notice storage succeeds, while gateway and
+activity collector read the manager's record read-only and stay in dry run until
+three full days elapse. Status displays a grace-period note
+(`row_retention_grace_period`) with dry-run counts until deletions start.
+
+- **Manager** (`storage/manager_retention.py`, `storage/execution_retention.py`,
+  run inside `trusted_cleanups_for_occurrence` every 6 hours): prunes finished
+  quiet scheduled runs (`requester_type='timer_req'`, `delivery_state`
+  `suppressed`/`not_applicable`, finished `task_status`, default 14d) together
+  with their `completed_tasks`, `conversation_turn_tags`, `task_turn_deltas`,
+  `task_state_snapshots`, and emptied timer-only `conversation_threads` (never
+  touching human chats or delivered/visible/pending scheduled runs); caps
+  remaining `task_state_snapshots` to the newest 1 per task ordered by
+  `(through_turn_index, created_at, snapshot_id)`; stops writing `ALLOWED`
+  decisions to `access_events` in `access_control/decisions.py` while keeping
+  structured `event=access_decision` logs, prunes historical `ALLOWED` rows plus
+  remaining `access_events`, decided `access_requests` (guarding unresolved
+  `access_decision_recoveries`, cascading `access_change_plans` and
+  `access_request_claims`), and closed `after_action_report_reviews`/`_batches`
+  after 90d; prunes terminal unleased `execution_run_attempts` after 60d and
+  performs a fail-closed mark-and-sweep of `state/execution_artifacts/` across
+  all 8 execution tables (`execution_code_artifacts`,
+  `execution_build_attestations`, `execution_revisions`,
+  `execution_ssh_interactions`, `execution_automation_jobs`,
+  `execution_run_attempts`, `execution_managed_services`,
+  `execution_interactive_sessions`), refreshing artifact mtime before
+  verification on dedup reuse in `FilesystemArtifactStore.put_bytes()`, sweeping
+  only unreferenced regular files older than `mark_started_at - 24h` via
+  `access_control.safe_open` (no symlinks, TOCTOU identity check, atomic empty
+  shard cleanup); and prunes internal bookkeeping tables (`delegated_tasks`/waits
+  7d, finished/redispatched `worker_task_handbacks` 30d,
+  `runtime_task_cancellations` 30d, ended task-bound `access_grants`/uses 90d
+  while keeping all lasting grants, read-by-all `access_notices`/reads 180d with
+  owner-to-admin effective roles and disabled direct-recipient guards, finished
+  `access_workflows_v2` and `tool_setup_runs` 180d, `knowledge_write_events` 90d,
+  decided `knowledge_contributions` and resolved `knowledge_notes` 180d while
+  always keeping `knowledge_pages` and `knowledge_revisions` forever (emitting
+  one silent administrator Inbox notice per `(page_id, milestone)` at 20, 50,
+  and 100 revisions via `knowledge_base/milestones.py` and the durable
+  `knowledge_revision_milestone_notices` marker table on write and during daily
+  manager reconciliation, anonymizing personal pages, and listing >=20-revision
+  pages on the Status page and in the Knowledge Curator's `knowledge_problems`
+  report), completed
+  `memory_review_jobs` and cleanup events 90d, and excess legacy
+  `conversation_context_epochs` beyond newest 20).
+- **Gateway** (`storage/gateway_retention.py`, run inside
+  `assistant_gateway/upload_retention.py`'s 6-hourly loop): prunes
+  `gateway_user_events` (90d), delivered `gateway_deliveries` (30d), closed
+  `gateway_questions` (90d), stale `gateway_held_guidance` whose target request
+  is no longer active (90d), finished sent `gateway_tool_setups` (90d), expired
+  `gateway_credential_collections` (90d), expired/used link codes and web
+  invites (30d), and revoked/expired `gateway_user_web_tokens` (90d), while
+  never touching `gateway_transcript_messages`, `gateway_requests`, or active
+  unexpired tokens.
+- **Activity collector** (`storage/activity_collector_repository.py`,
+  `activity_collector/service.py`): stops writing duplicate `full_event_json`
+  (storing `""` while reconstructing from scalar columns + `details_json` and
+  reading legacy `full_event_json` rows seamlessly), and prunes `activity_events`
+  older than `retention.activity_events_days` (default 45d) on a 6-hourly
+  background task.
+- **Adapter client ledger** (`assistant_gateway/adapter_host/client_state.py`,
+  `runtime.py`): prunes accepted inbox rows and completed, acknowledged delivery
+  rows older than 7 days on startup and once daily.
+- **SQLite incremental auto-vacuum & compaction** (`storage/sqlite_connection.py`,
+  `docker/launch_headless.py`, `assistant_cli.py storage compact`): new SQLite
+  databases enable `PRAGMA auto_vacuum = INCREMENTAL` before their first write.
+  At startup, `prepare_sqlite_database()` converts existing `auto_vacuum = 0`
+  databases once via `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` when free disk
+  headroom is at least `2 * (db + wal) + 50 MiB` (logging a warning and skipping
+  safely without failing startup if disk space is tight). After retention passes
+  delete rows, `incremental_vacuum_sqlite()` reclaims up to 500 freelist pages
+  outside write transactions; operators can also compact manually while stopped
+  with `assistant_cli.py storage compact`.
 
 The maintenance run itself is system work for no person and cannot open
 people's folders, which is why trusted code does the clean-ups. The run may use the shared `team/` and `agents/`
@@ -5139,22 +5271,65 @@ it deletes every file in `state/uploads` older than the cutoff, which also
 removes files left without a record, and the folders left empty. It shares the
 link-safe folder walk with the scratch cleanup (`old_file_cleanup.py`). The
 gateway is the only writer of `state/uploads`; agents work on their own copies.
-Administrators change the three retention numbers (chat uploads, scratch
-files, saved tool outputs), and the storage warnings
-(`gateway.storage_warnings`, below and in the Status page section), in
-Settings → Team → File Retention (`assistant_gateway/file_retention.py`). That
-is a `runtime_settings` change in the gateway's own controls, so
-`PersonChangeCheck` decides who may. The save changes only those fields of
-`instance_config.yaml`, keeps a backup as the configuration editor does, and
-is refused when the file changed meanwhile. Upload retention and the storage
-warnings apply from the next cleanup or check, because the gateway hands the
-new numbers to its running loops; scratch and saved output retention apply
-after a restart, because the manager reads its settings when it starts. The
-team transfer's settings section is version 7 for
-`tool_policy.output_retention_days`. The storage warnings share the page
-because both decide how the team's stored data stays in bounds: retention
-deletes what may go, and the warnings tell people and administrators about
-what stays.
+Administrators change file retention (chat uploads, scratch files, saved tool
+outputs), database record retention (`retention.quiet_scheduled_runs_days`,
+`retention.audit_history_days`, `retention.activity_events_days`,
+`agent.schedule_workers.retention_days`, `retention.execution_records_days`),
+and the storage warnings (`gateway.storage_warnings`, below and in the Status
+page section), in Settings → Team → File Retention
+(`assistant_gateway/file_retention.py`). That is a `runtime_settings` change in
+the gateway's own controls, so `PersonChangeCheck` decides who may. The save
+changes only those fields of `instance_config.yaml`, keeps a backup as the
+configuration editor does, and is refused when the file changed meanwhile.
+Upload retention and the storage warnings apply from the next cleanup or check,
+because the gateway hands the new numbers to its running loops, and schedule
+receipt retention (`agent.schedule_workers.retention_days`) applies at the next
+hourly check without a restart or 3-day dry run because the schedule worker
+controller reads `instance_config.yaml` live; scratch, saved output, and the
+four `retention.*` database record retention groups apply after a restart,
+because each process reads those retention settings when it starts. The team transfer's
+settings section is version 23 (adding `gateway.storage_warnings.team_step_gb`; version 22 added `retention.*`). The storage warnings share the
+page because both decide how the team's stored data stays in bounds: retention
+deletes what may go, and the warnings tell people and administrators about what
+stays.
+
+Additional runtime logs, leftover staging folders, and gateway memory bounds
+keep long-running instances from accumulating uncleaned files or unbounded
+process memory:
+
+- **Container and sidecar logs:** `docker-compose.yml` caps local Docker logs
+  for `ua`, `searxng`, `valkey-searxng`, and `crawl4ai` at 5 files of 50 MB
+  (250 MB per service, `json-file`). Hosted MCP server sidecar logs
+  (`runtime/mcp-hosting/state/logs/<server>.log`,
+  `secure_tool_broker/mcp_hosting_runtime.py`) rotate at 10 MiB keeping 3
+  backups (`0o600`) through a non-blocking broker pipe drainer, and the optional
+  context lifecycle recorder (`state/diagnostics/context_lifecycle.jsonl`,
+  `custom_agents/context_engine/plugins.py`) rotates at 50 MiB keeping 3
+  backups (`0o600`). Both use the shared link-safe, `flock`-serialized
+  `rotating_log.py` helper (`O_NOFOLLOW`, `O_NONBLOCK`, single-link regular-file
+  checks).
+- **Crashed attachment copies:** The gateway's upload-retention loop
+  (`assistant_gateway/upload_retention.py`) also sweeps orphaned private copies
+  in `state/attachment_copies` older than 1 day at startup and every six hours
+  (`assistant_gateway/attachments.py:sweep_orphaned_attachment_copies`),
+  independently of chat upload `retention_days` and without following symlinks.
+- **Manager trusted maintenance leftovers:** Each six-hour occurrence of
+  `trusted_cleanups_for_occurrence` (`custom_agents/internal_improvement_runtime.py`)
+  runs three link-safe sweeps before dispatching `InternalImprovementAgent` and
+  reports counts in logs and run instructions: `state/diagnostics/context_dumps`
+  older than `agent.debug.context_dump.retention_days` (14 days by default,
+  running even when `agent.debug.context_dump.enabled` is false,
+  `custom_agents/context_debug_dump.py:prune_context_dumps`), expired
+  never-applied `runtime/skill-installation` staging plans, quarantine folders,
+  and orphaned scan reports older than 7 days
+  (`custom_agents/skill_installation.py:prune_expired_skill_staging`), and
+  finished `runtime/team-import/review` folders older than 30 days after
+  `receipt.json` when no import is in progress and no file in the review folder
+  was modified within 30 days
+  (`team_transfer/review_cleanup.py:prune_finished_team_import_reviews`).
+- **Gateway seen-notice deduplication:** `GatewayActivityNoticeCoordinator`
+  (`assistant_gateway/application/activity_notices.py`) caps `_seen_event_ids`
+  at 10,000 IDs using an `OrderedDict` with O(1) FIFO eviction.
 
 Chat transcripts and completed tasks are kept indefinitely (owner's decision
 of 2026-10-27), so each person's stored data only grows, and each person hears
@@ -5210,8 +5385,23 @@ both processes' snapshots and identifies which one stopped measuring. A
 missing gateway snapshot waits for the initial 15-minute check before it can
 be reported; an already stale snapshot remains visible after a restart. The notices
 stay in the Inbox like all notices (decision D3); only stuck work is also sent
-to a chat, by a separate owner's decision. The team transfer's settings
-section is version 8 for `gateway.storage_warnings`.
+to a chat, by a separate owner's decision.
+
+Team-owned data (team knowledge pages and revisions, `memory_*` graph tables,
+`workspaces/team`, and `workspaces/agents`, walked without following links via
+`safe_open.folder_bytes`) follows the same daily split in a sibling
+`team_storage_usage` table (`storage/person_storage_usage_repository.py`): the
+manager measures those team totals once a day alongside per-person usage (and
+reconciles knowledge revision milestones in the same pass), while the gateway's
+`StorageUsageNotices` compares the team total against
+`gateway.storage_warnings.team_step_gb` (5 GB by default, 0 off). Each step
+crossed emits one silent administrator Inbox notice (`team_storage_usage:<team
+token>:<step>:<announcement>`), lowering the announced step when team data
+shrinks and skipping notices when the manager snapshot is missing or older than
+three days (`event=team_storage_usage_totals_stale`); the Status page shows
+both the team-owned data breakdown (note) and stale-measurement warnings. The
+team transfer's settings section is version 23 for
+`gateway.storage_warnings.team_step_gb`.
 
 A person can answer one earlier chat message with the channel's reply feature.
 That message often belongs to another conversation than the one the chat
@@ -6012,9 +6202,32 @@ team's protocol 1 work and dead-letter streams about 2.1 GiB at the default
 `transport.queues.max_bytes`, the installation's `OBJ_UA1_BLOBS` blob store
 stream 512 MiB (`transport.queues.max_bytes.blobs`), and the 0.9 dead-letter stream 64 MB, and the
 server refuses a new or changed stream in an account allowed less (the
-authority checks before it creates any, `installation_authority/queues.py`). People's
-stored-data totals that the manager stopped measuring are a warning on the
-page too (`StorageUsageNotices.stale_finding`).
+authority checks before it creates any, `installation_authority/queues.py`). People's and team-owned
+stored-data totals that stopped being measured are warnings on the page too,
+alongside a note showing the team-owned data breakdown
+(`StorageUsageNotices.status_findings`).
+
+`StorageCapacity` also runs four long-term growth and bloat checks
+(`assistant_gateway/storage_growth.py`) tracked in `StorageLevels` under
+`GROWTH_FINDING_PREFIX` (`storage_growth:`), each emitting one silent
+administrator Inbox notice on threshold entry via `tells_administrators` and
+never repeating across restarts or rechecks while the condition holds:
+(1) any SQLite (file + `-wal`, deduplicated by resolved path) or PostgreSQL
+database crossing 10 GB and each doubling (20, 40, 80 GB...), listing the top
+10 largest tables by bytes (SQLite `dbstat` joined with `sqlite_master` so
+table and index bytes sum together, with a safe non-virtual-table fallback if
+`dbstat` is absent; PostgreSQL `pg_total_relation_size`);
+(2) the knowledge base crossing 10,000 pages or 1 GB of page + revision text,
+paired with a Status `NOTE` listing pages with >=20 revisions (personal pages
+anonymized by opaque `page_id`);
+(3) `exports/` + `import/` combined crossing 5 GB (measured via
+`safe_open.folder_bytes` without ever deleting archive files); and
+(4) any SQLite database still in `auto_vacuum=NONE` with `freelist_count /
+page_count > 0.30` and file size > 10 MB, with `assistant_cli.py storage
+compact` instructions. Expensive table and KB text scans use a 1-hour
+single-flight TTL cache and open SQLite read-only (`?mode=ro`, `PRAGMA
+query_only = ON`, bounded busy timeout) under `read_only_repositories()` so
+disabled features never create tables.
 
 The bundled server's room has two findings of its own, because the
 percentages miss it (FA-2 of pull request 152's review). The server takes

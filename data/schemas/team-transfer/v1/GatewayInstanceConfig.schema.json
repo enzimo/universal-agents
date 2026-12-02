@@ -3751,6 +3751,41 @@
       "title": "ResourceLimitsV1",
       "type": "object"
     },
+    "RowRetentionSettings": {
+      "description": "Grouped database row retention periods in days; 0 keeps a group forever.",
+      "properties": {
+        "activity_events_days": {
+          "default": 45,
+          "maximum": 3650,
+          "minimum": 0,
+          "title": "Activity Events Days",
+          "type": "integer"
+        },
+        "audit_history_days": {
+          "default": 90,
+          "maximum": 3650,
+          "minimum": 0,
+          "title": "Audit History Days",
+          "type": "integer"
+        },
+        "execution_records_days": {
+          "default": 60,
+          "maximum": 3650,
+          "minimum": 0,
+          "title": "Execution Records Days",
+          "type": "integer"
+        },
+        "quiet_scheduled_runs_days": {
+          "default": 14,
+          "maximum": 3650,
+          "minimum": 0,
+          "title": "Quiet Scheduled Runs Days",
+          "type": "integer"
+        }
+      },
+      "title": "RowRetentionSettings",
+      "type": "object"
+    },
     "ScheduleWorkerRulesV1": {
       "additionalProperties": false,
       "properties": {
@@ -3924,9 +3959,10 @@
           "type": "number"
         },
         "retention_days": {
-          "default": 30,
-          "maximum": 365,
-          "minimum": 1,
+          "default": 14,
+          "description": "Days finished schedule run receipts (for both live and deleted schedules) and terminal worker launch records are kept before hourly pruning removes them; 0 keeps them forever. Unfinished receipts, each live schedule's current next_fire_at replay receipt, and each live schedule's newest finished receipt are always kept; unfinished receipts older than 7 days are closed as expired.",
+          "maximum": 3650,
+          "minimum": 0,
           "title": "Retention Days",
           "type": "integer"
         },
@@ -4266,7 +4302,7 @@
       "type": "object"
     },
     "StorageWarningSettings": {
-      "description": "When people hear that the data the team stores for them has grown (``assistant_gateway.storage_usage``).",
+      "description": "When people and administrators hear that stored data has grown (``assistant_gateway.storage_usage``).",
       "properties": {
         "nearing_limit_percent": {
           "default": 80,
@@ -4281,6 +4317,11 @@
         "person_step_gb": {
           "default": 5,
           "title": "Person Step Gb",
+          "type": "integer"
+        },
+        "team_step_gb": {
+          "default": 5,
+          "title": "Team Step Gb",
           "type": "integer"
         }
       },
@@ -4861,6 +4902,9 @@
     },
     "otel": {
       "$ref": "#/$defs/OTelSettings"
+    },
+    "retention": {
+      "$ref": "#/$defs/RowRetentionSettings"
     },
     "schema_version": {
       "default": 16,

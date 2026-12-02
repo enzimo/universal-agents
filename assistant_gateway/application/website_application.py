@@ -1322,7 +1322,13 @@ class FileRetentionApplication(Protocol):
         upload_days: object,
         scratch_days: object,
         output_days: object,
+        quiet_scheduled_runs_days: object = ...,
+        audit_history_days: object = ...,
+        activity_events_days: object = ...,
+        schedule_receipts_days: object = ...,
+        execution_records_days: object = ...,
         person_step_gb: object,
+        team_step_gb: object = ...,
         nearing_limit_percent: object,
         nearly_full_percent: object,
     ) -> FileRetentionPage:

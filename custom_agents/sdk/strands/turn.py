@@ -114,6 +114,9 @@ from custom_agents.conversation_attachments import (
     UploadFolder,
     locate_upload,
 )
+from custom_agents.conversation_runtime import (
+    maybe_notify_conversation_summary_trimmed,
+)
 from custom_messages.enums import ObjectiveWorkSessionStatus
 from custom_messages.enums import (
     MessageMetaType,
@@ -1608,6 +1611,36 @@ class LLMTurnExecutor:
             raise error
         return decision.allowed, tool_calls_started, decision
 
+    async def _notify_if_conversation_summary_trimmed(
+        self,
+        *,
+        compaction_result: Any,
+        request: Optional[ContextAssemblyRequest],
+    ) -> bool:
+        if compaction_result is None or not getattr(compaction_result, "summary_trimmed", False):
+            return False
+        if request is None:
+            return False
+        context_engine = self._require_context()
+        conversation_store = getattr(context_engine, "conversation_store", None)
+        incoming_content = getattr(request, "incoming_content", None)
+        incoming_meta = getattr(request, "incoming_meta", None)
+        incoming_header = getattr(request, "incoming_header", None)
+        return await maybe_notify_conversation_summary_trimmed(
+            conversation_store=conversation_store,
+            conversation_id=getattr(incoming_meta, "conversation_id", None),
+            compaction_result=compaction_result,
+            task_id=getattr(incoming_content, "task_id", None),
+            parent_task_id=getattr(incoming_content, "parent_task_id", None),
+            msg_meta=incoming_meta,
+            msg_header=incoming_header,
+            agent_id=self.settings.id,
+            agent_name=self.settings.name,
+            publish=self.effects.publish,
+            operations_runtime=self.tasks.runtime,
+            logger=self.logger,
+        )
+
     async def _assemble_context_with_recovery(
         self,
         *,
@@ -1634,6 +1667,10 @@ class LLMTurnExecutor:
                         self._require_context().compact,
                         ContextCompactionReason.OVERFLOW_RECOVERY,
                         request,
+                    )
+                    await self._notify_if_conversation_summary_trimmed(
+                        compaction_result=compaction_result,
+                        request=request,
                     )
                 except Exception as exc:
                     self.logger.warning(
@@ -2784,6 +2821,10 @@ class LLMTurnExecutor:
                     self._require_context().compact,
                     ContextCompactionReason.OVERFLOW_RECOVERY,
                     turn.context_request,
+                )
+                await self._notify_if_conversation_summary_trimmed(
+                    compaction_result=compaction_result,
+                    request=turn.context_request,
                 )
             except Exception as compact_error:
                 self.logger.warning(

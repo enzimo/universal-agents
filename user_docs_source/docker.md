@@ -1034,6 +1034,16 @@ Verify:
 - `python -m assistant_cli execution-job-list --config ...` can read the
   controller's team-scoped inventory.
 
+## Container Logs
+
+The supplied `docker-compose.yml` configures Docker's `json-file` logging driver
+with `max-size: "50m"` and `max-file: "5"` for all four services (`ua`,
+`searxng`, `valkey-searxng`, and `crawl4ai`). This caps local container logs at
+250 MB per service so long-running containers do not fill the host disk.
+Operators who need longer log retention should configure external log collection
+(such as `journald`, `syslog`, Fluent Bit, or a log shipper) or override the
+service `logging` settings in Compose.
+
 ## Common Failures
 
 - Missing instance: run `docker run ... onboard` first.

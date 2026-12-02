@@ -115,11 +115,14 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 from pathlib import Path
@@ -180,6 +183,29 @@ _LOGGER = logging.getLogger(__name__)
 # File paths already warned about a SQLite module that cannot turn off the
 # checkpoint on close (one warning per file and process, not per connection).
 _CHECKPOINT_ON_CLOSE_WARNED: set[str] = set()
+# Bounded pages reclaimed per post-prune incremental vacuum call.
+DEFAULT_INCREMENTAL_VACUUM_PAGES = 500
+# Minimum free disk headroom required before running a full SQLite VACUUM:
+# 2 * (db_bytes + wal_bytes) + 50 MiB, so compaction never exhausts the volume.
+VACUUM_HEADROOM_SIZE_MULTIPLIER = 2
+VACUUM_HEADROOM_MIN_BUFFER_BYTES = 50 * 1024 * 1024
+_ALLOWED_CHECKPOINT_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
+
+
+@dataclass(frozen=True)
+class SqliteCompactionResult:
+    """Outcome of compacting or migrating one SQLite database file."""
+
+    db_path: str
+    mode: str
+    auto_vacuum_before: int
+    auto_vacuum_after: int
+    before_bytes: int
+    after_bytes: int
+    reclaimed_bytes: int
+    pages_reclaimed: int = 0
+    skipped_reason: str | None = None
+    duration_seconds: float = 0.0
 
 
 @lru_cache(maxsize=2)
@@ -742,15 +768,18 @@ def configure_sqlite_connection(
 def prepare_sqlite_database(db_path: str, *, logger: logging.Logger | None = None) -> bool:
     """Prime a database's next write before several processes open it.
 
-    Switches a file that is not in WAL mode yet (including a new one) to WAL
-    and makes its first write, so the WAL exists before any service opens the
-    file (module docstring). The write sets ``user_version`` to the value it
-    already has: it writes one WAL frame and changes nothing the stores read.
-    This harmless write runs on every launch: WAL mode and even a large WAL
-    can survive an interrupted, uncommitted transaction without priming the
-    next write. SQLite decides which transactions committed; file size is not
-    evidence of that. Returns whether the file was prepared. Nothing is
-    created in read-only mode or for an in-memory path.
+    Switches a file that is not in WAL mode yet (including a new one) to WAL,
+    migrates an existing non-empty ``auto_vacuum=0`` (NONE) database to
+    ``auto_vacuum=INCREMENTAL`` via a one-time headroom-checked ``VACUUM`` +
+    ``wal_checkpoint(TRUNCATE)``, and makes its first write so the WAL exists
+    before any service opens the file (module docstring). The write sets
+    ``user_version`` to the value it already has: it writes one WAL frame and
+    changes nothing the stores read. This harmless write runs on every launch:
+    WAL mode and even a large WAL can survive an interrupted, uncommitted
+    transaction without priming the next write. SQLite decides which
+    transactions committed; file size is not evidence of that. Returns whether
+    the file was prepared. Nothing is created in read-only mode or for an
+    in-memory path.
 
     Call it only while no other process uses the file, as the headless
     launcher does before it starts the services.
@@ -767,6 +796,7 @@ def prepare_sqlite_database(db_path: str, *, logger: logging.Logger | None = Non
         _keep_wal_on_close(conn, db_path=db_path, logger=logger)
         conn.execute(f"PRAGMA busy_timeout = {DEFAULT_SQLITE_BUSY_TIMEOUT_MS}")
         configure_sqlite_connection(conn, db_path=db_path, logger=logger)
+        _migrate_auto_vacuum_if_needed(conn, db_path=db_path, logger=logger)
         version = int(_first_cell(conn.execute("PRAGMA user_version").fetchone()) or 0)
         conn.execute(f"PRAGMA user_version = {version}")
         conn.commit()
@@ -778,6 +808,379 @@ def prepare_sqlite_database(db_path: str, *, logger: logging.Logger | None = Non
         extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "prepare"},
     )
     return True
+
+
+def _sqlite_file_bytes(db_path: str) -> tuple[int, int]:
+    """Return ``(db_bytes, wal_bytes)`` on disk (0 when absent)."""
+
+    db_bytes = os.path.getsize(db_path) if os.path.exists(db_path) else 0
+    wal_path = f"{db_path}-wal"
+    wal_bytes = os.path.getsize(wal_path) if os.path.exists(wal_path) else 0
+    return db_bytes, wal_bytes
+
+
+@dataclass(frozen=True)
+class _VacuumHeadroom:
+    db_bytes: int
+    wal_bytes: int
+    required_bytes: int
+    free_bytes: int
+    sufficient: bool
+    tight_path: str | None = None
+    tight_free_bytes: int | None = None
+    tight_required_bytes: int | None = None
+
+
+def _effective_sqlite_temp_dir() -> Path:
+    """Return the temporary directory SQLite uses for VACUUM rebuilds."""
+
+    configured = os.environ.get("SQLITE_TMPDIR") or os.environ.get("TMPDIR")
+    return Path(configured) if configured else Path(tempfile.gettempdir())
+
+
+def _vacuum_headroom(db_path: str) -> _VacuumHeadroom:
+    """Check free space on both the DB filesystem and any separate SQLite temp filesystem (F3)."""
+
+    db_bytes, wal_bytes = _sqlite_file_bytes(db_path)
+    total_bytes = db_bytes + wal_bytes
+    required_bytes = VACUUM_HEADROOM_SIZE_MULTIPLIER * total_bytes + VACUUM_HEADROOM_MIN_BUFFER_BYTES
+    parent = Path(db_path).parent
+    target_dir = parent if parent.exists() else Path(".")
+    free_bytes = int(shutil.disk_usage(target_dir).free)
+    if free_bytes < required_bytes:
+        return _VacuumHeadroom(
+            db_bytes=db_bytes,
+            wal_bytes=wal_bytes,
+            required_bytes=required_bytes,
+            free_bytes=free_bytes,
+            sufficient=False,
+            tight_path=str(target_dir),
+            tight_free_bytes=free_bytes,
+            tight_required_bytes=required_bytes,
+        )
+
+    tmp_dir = _effective_sqlite_temp_dir()
+    db_dev: int | None = None
+    tmp_dev: int | None = None
+    try:
+        db_dev = os.stat(target_dir).st_dev
+        tmp_dev = os.stat(tmp_dir).st_dev
+    except OSError:
+        db_dev = None
+        tmp_dev = None
+    if db_dev is not None and tmp_dev is not None and tmp_dev != db_dev:
+        tmp_required = total_bytes + VACUUM_HEADROOM_MIN_BUFFER_BYTES
+        try:
+            tmp_free = int(shutil.disk_usage(tmp_dir).free)
+        except OSError:
+            tmp_free = 0
+        if tmp_free < tmp_required:
+            return _VacuumHeadroom(
+                db_bytes=db_bytes,
+                wal_bytes=wal_bytes,
+                required_bytes=required_bytes,
+                free_bytes=free_bytes,
+                sufficient=False,
+                tight_path=str(tmp_dir),
+                tight_free_bytes=tmp_free,
+                tight_required_bytes=tmp_required,
+            )
+
+    return _VacuumHeadroom(
+        db_bytes=db_bytes,
+        wal_bytes=wal_bytes,
+        required_bytes=required_bytes,
+        free_bytes=free_bytes,
+        sufficient=True,
+    )
+
+
+def _ensure_auto_vacuum_incremental_for_new_db(conn: sqlite3.Connection) -> None:
+    """Set ``auto_vacuum=INCREMENTAL`` on a fresh 0-page file before WAL writes page 1."""
+
+    if _first_int(conn.execute("PRAGMA auto_vacuum").fetchone()) != 0:
+        return
+    if _first_int(conn.execute("PRAGMA page_count").fetchone()) != 0:
+        return
+    conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+
+
+def _run_vacuum_and_truncate(conn: sqlite3.Connection, *, db_path: str) -> tuple[int, int]:
+    """Switch to ``auto_vacuum=INCREMENTAL``, ``VACUUM``, and truncate WAL so disk size shrinks."""
+
+    conn.commit()
+    conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+    conn.execute("VACUUM")
+    # In WAL mode with SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, VACUUM writes the
+    # compacted database into the WAL; TRUNCATE folds it back and shrinks .db.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    return _sqlite_file_bytes(db_path)
+
+
+def _migrate_auto_vacuum_if_needed(
+    conn: sqlite3.Connection,
+    *,
+    db_path: str,
+    logger: logging.Logger | None = None,
+) -> bool:
+    """Convert an existing non-empty ``auto_vacuum=0`` SQLite DB to INCREMENTAL once if disk headroom is safe."""
+
+    if _first_int(conn.execute("PRAGMA auto_vacuum").fetchone()) != 0:
+        return False
+    if _first_int(conn.execute("PRAGMA page_count").fetchone()) <= 0:
+        return False
+    log = logger or _LOGGER
+    headroom = _vacuum_headroom(db_path)
+    db_bytes = headroom.db_bytes
+    wal_bytes = headroom.wal_bytes
+    if not headroom.sufficient:
+        log.warning(
+            "Skipped one-time SQLite auto_vacuum=INCREMENTAL migration because free disk headroom is too tight; "
+            "the database will continue working normally. Free disk space and run `assistant_cli.py storage compact` "
+            "when ready. event=sqlite_auto_vacuum_migration_skipped reason=insufficient_disk_headroom "
+            "database=%s tight_path=%s db_bytes=%s wal_bytes=%s free_bytes=%s required_bytes=%s",
+            db_path,
+            headroom.tight_path,
+            db_bytes,
+            wal_bytes,
+            headroom.tight_free_bytes,
+            headroom.tight_required_bytes,
+            extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "auto_vacuum_migrate"},
+        )
+        return False
+    before_bytes = db_bytes + wal_bytes
+    started = time.perf_counter()
+    log.info(
+        "Starting one-time SQLite auto_vacuum=INCREMENTAL migration via VACUUM. "
+        "event=sqlite_auto_vacuum_migration_started database=%s before_bytes=%s db_bytes=%s wal_bytes=%s free_bytes=%s",
+        db_path,
+        before_bytes,
+        db_bytes,
+        wal_bytes,
+        headroom.free_bytes,
+        extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "auto_vacuum_migrate"},
+    )
+    try:
+        after_db_bytes, after_wal_bytes = _run_vacuum_and_truncate(conn, db_path=db_path)
+    except (sqlite3.OperationalError, OSError) as exc:
+        if conn.in_transaction:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+        log.warning(
+            "One-time SQLite auto_vacuum=INCREMENTAL migration failed; continuing startup on current auto_vacuum mode. "
+            "Free disk space and run `assistant_cli.py storage compact` when ready. "
+            "event=sqlite_auto_vacuum_migration_failed database=%s error=%s",
+            db_path,
+            exc,
+            extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "auto_vacuum_migrate"},
+        )
+        return False
+    after_bytes = after_db_bytes + after_wal_bytes
+    reclaimed_bytes = max(0, before_bytes - after_bytes)
+    duration = time.perf_counter() - started
+    log.info(
+        "Completed one-time SQLite auto_vacuum=INCREMENTAL migration. "
+        "event=sqlite_auto_vacuum_migration_completed database=%s duration_seconds=%.3f "
+        "before_bytes=%s after_bytes=%s reclaimed_bytes=%s auto_vacuum=%s",
+        db_path,
+        duration,
+        before_bytes,
+        after_bytes,
+        reclaimed_bytes,
+        _first_int(conn.execute("PRAGMA auto_vacuum").fetchone()),
+        extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "auto_vacuum_migrate"},
+    )
+    return True
+
+
+def incremental_vacuum_sqlite(
+    db_path: str,
+    *,
+    max_pages: int = DEFAULT_INCREMENTAL_VACUUM_PAGES,
+    logger: logging.Logger | None = None,
+) -> int:
+    """Reclaim up to ``max_pages`` freed pages on an incremental-vacuum SQLite DB without blocking readers."""
+
+    if repositories_are_read_only() or not _should_enable_wal(db_path) or not Path(db_path).is_file():
+        return 0
+    pages = max(1, int(max_pages))
+    log = logger or _LOGGER
+    with connect_sqlite(db_path, logger=log) as conn:
+        if _first_int(conn.execute("PRAGMA auto_vacuum").fetchone()) != 2:
+            return 0
+        freelist_before = _first_int(conn.execute("PRAGMA freelist_count").fetchone())
+        if freelist_before <= 0:
+            return 0
+        conn.commit()
+        # Consuming the cursor is required: SQLite steps one page per row fetched.
+        conn.execute(f"PRAGMA incremental_vacuum({pages})").fetchall()
+        conn.commit()
+        # Non-blocking passive checkpoint folds truncated pages into .db when no reader pins them.
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+        freelist_after = _first_int(conn.execute("PRAGMA freelist_count").fetchone())
+    reclaimed = max(0, freelist_before - freelist_after)
+    log.info(
+        "Reclaimed freed SQLite pages incrementally. event=sqlite_incremental_vacuum "
+        "database=%s pages_reclaimed=%s freelist_before=%s freelist_after=%s max_pages=%s",
+        db_path,
+        reclaimed,
+        freelist_before,
+        freelist_after,
+        pages,
+        extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "incremental_vacuum"},
+    )
+    return reclaimed
+
+
+def compact_sqlite_database(
+    db_path: str,
+    *,
+    full: bool = False,
+    allow_full: bool = True,
+    max_pages: int = DEFAULT_INCREMENTAL_VACUUM_PAGES,
+    checkpoint_mode: str = "TRUNCATE",
+    logger: logging.Logger | None = None,
+) -> SqliteCompactionResult:
+    """Compact one SQLite database file (full VACUUM + INCREMENTAL migration, or bounded incremental_vacuum)."""
+
+    if not _should_enable_wal(db_path):
+        raise ValueError(f"SQLite compaction requires a file database path, got {db_path!r}.")
+    if not Path(db_path).is_file():
+        raise FileNotFoundError(f"SQLite database does not exist: {db_path}")
+    normalized_checkpoint = str(checkpoint_mode or "TRUNCATE").strip().upper()
+    if normalized_checkpoint not in _ALLOWED_CHECKPOINT_MODES:
+        raise ValueError(f"Unsupported SQLite WAL checkpoint mode: {checkpoint_mode!r}")
+    pages = max(1, int(max_pages))
+    log = logger or _LOGGER
+    started = time.perf_counter()
+    headroom = _vacuum_headroom(db_path)
+    db_bytes = headroom.db_bytes
+    wal_bytes = headroom.wal_bytes
+    before_bytes = db_bytes + wal_bytes
+    if full:
+        close_held_open_databases()
+    conn = sqlite3.connect(db_path, timeout=DEFAULT_SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    try:
+        _keep_wal_on_close(conn, db_path=db_path, logger=log)
+        conn.execute(f"PRAGMA busy_timeout = {DEFAULT_SQLITE_BUSY_TIMEOUT_MS}")
+        configure_sqlite_connection(conn, db_path=db_path, logger=log)
+        auto_vacuum_before = _first_int(conn.execute("PRAGMA auto_vacuum").fetchone())
+        page_count = _first_int(conn.execute("PRAGMA page_count").fetchone())
+        needs_full = full or (auto_vacuum_before == 0 and page_count > 0)
+        if needs_full:
+            if not allow_full:
+                return SqliteCompactionResult(
+                    db_path=db_path,
+                    mode="skipped",
+                    auto_vacuum_before=auto_vacuum_before,
+                    auto_vacuum_after=auto_vacuum_before,
+                    before_bytes=before_bytes,
+                    after_bytes=before_bytes,
+                    reclaimed_bytes=0,
+                    skipped_reason="services_running",
+                    duration_seconds=time.perf_counter() - started,
+                )
+            if not headroom.sufficient:
+                log.warning(
+                    "Skipped SQLite compaction because free disk headroom is too tight. "
+                    "event=sqlite_compact_skipped reason=insufficient_disk_headroom "
+                    "database=%s tight_path=%s db_bytes=%s wal_bytes=%s free_bytes=%s required_bytes=%s",
+                    db_path,
+                    headroom.tight_path,
+                    db_bytes,
+                    wal_bytes,
+                    headroom.tight_free_bytes,
+                    headroom.tight_required_bytes,
+                    extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "compact"},
+                )
+                return SqliteCompactionResult(
+                    db_path=db_path,
+                    mode="skipped",
+                    auto_vacuum_before=auto_vacuum_before,
+                    auto_vacuum_after=auto_vacuum_before,
+                    before_bytes=before_bytes,
+                    after_bytes=before_bytes,
+                    reclaimed_bytes=0,
+                    skipped_reason="insufficient_disk_headroom",
+                    duration_seconds=time.perf_counter() - started,
+                )
+            close_held_open_databases()
+            after_db_bytes, after_wal_bytes = _run_vacuum_and_truncate(conn, db_path=db_path)
+            after_bytes = after_db_bytes + after_wal_bytes
+            auto_vacuum_after = _first_int(conn.execute("PRAGMA auto_vacuum").fetchone())
+            duration = time.perf_counter() - started
+            reclaimed = max(0, before_bytes - after_bytes)
+            log.info(
+                "Compacted SQLite database with VACUUM. event=sqlite_compact_completed mode=vacuum "
+                "database=%s duration_seconds=%.3f before_bytes=%s after_bytes=%s reclaimed_bytes=%s auto_vacuum=%s",
+                db_path,
+                duration,
+                before_bytes,
+                after_bytes,
+                reclaimed,
+                auto_vacuum_after,
+                extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "compact"},
+            )
+            return SqliteCompactionResult(
+                db_path=db_path,
+                mode="vacuum",
+                auto_vacuum_before=auto_vacuum_before,
+                auto_vacuum_after=auto_vacuum_after,
+                before_bytes=before_bytes,
+                after_bytes=after_bytes,
+                reclaimed_bytes=reclaimed,
+                duration_seconds=duration,
+            )
+        freelist_before = _first_int(conn.execute("PRAGMA freelist_count").fetchone())
+        if auto_vacuum_before == 2 and freelist_before > 0:
+            conn.commit()
+            conn.execute(f"PRAGMA incremental_vacuum({pages})").fetchall()
+            conn.commit()
+            conn.execute(f"PRAGMA wal_checkpoint({normalized_checkpoint})").fetchall()
+            freelist_after = _first_int(conn.execute("PRAGMA freelist_count").fetchone())
+            after_db_bytes, after_wal_bytes = _sqlite_file_bytes(db_path)
+            after_bytes = after_db_bytes + after_wal_bytes
+            duration = time.perf_counter() - started
+            reclaimed = max(0, before_bytes - after_bytes)
+            pages_reclaimed = max(0, freelist_before - freelist_after)
+            log.info(
+                "Compacted SQLite database incrementally. event=sqlite_compact_completed mode=incremental "
+                "database=%s duration_seconds=%.3f pages_reclaimed=%s before_bytes=%s after_bytes=%s reclaimed_bytes=%s",
+                db_path,
+                duration,
+                pages_reclaimed,
+                before_bytes,
+                after_bytes,
+                reclaimed,
+                extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "compact"},
+            )
+            return SqliteCompactionResult(
+                db_path=db_path,
+                mode="incremental",
+                auto_vacuum_before=auto_vacuum_before,
+                auto_vacuum_after=auto_vacuum_before,
+                before_bytes=before_bytes,
+                after_bytes=after_bytes,
+                reclaimed_bytes=reclaimed,
+                pages_reclaimed=pages_reclaimed,
+                duration_seconds=duration,
+            )
+        after_db_bytes, after_wal_bytes = _sqlite_file_bytes(db_path)
+        after_bytes = after_db_bytes + after_wal_bytes
+        return SqliteCompactionResult(
+            db_path=db_path,
+            mode="noop",
+            auto_vacuum_before=auto_vacuum_before,
+            auto_vacuum_after=_first_int(conn.execute("PRAGMA auto_vacuum").fetchone()),
+            before_bytes=before_bytes,
+            after_bytes=after_bytes,
+            reclaimed_bytes=max(0, before_bytes - after_bytes),
+            duration_seconds=time.perf_counter() - started,
+        )
+    finally:
+        conn.close()
 
 
 def _keep_wal_on_close(
@@ -843,6 +1246,9 @@ def _ensure_wal_mode(
         raise
     if journal_mode.lower() == "wal":
         return journal_mode
+    # Set auto_vacuum=INCREMENTAL on brand-new 0-page files before switching to
+    # WAL, because PRAGMA journal_mode=WAL writes page 1 and freezes auto_vacuum.
+    _ensure_auto_vacuum_incremental_for_new_db(conn)
     # Before the switch, so a new file's switch needs one disk flush fewer
     # while it holds the file's locks (module docstring). Not earlier: the
     # journal-mode read above is the open's first statement that waits for a
@@ -969,3 +1375,9 @@ def _first_cell(row: Any) -> str:
     if row is None:
         return ""
     return str(row[0])
+
+
+def _first_int(row: Any) -> int:
+    if row is None or row[0] is None:
+        return 0
+    return int(row[0])

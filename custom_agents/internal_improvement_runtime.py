@@ -45,6 +45,10 @@ import hashlib
 import logging
 from typing import Any, Mapping, Optional
 
+from custom_agents.context_debug_dump import (
+    merge_context_debug_dump_config,
+    prune_context_dumps,
+)
 from custom_agents.conversation_runtime import start_new_conversation
 from custom_agents.output_retention import (
     OutputRetentionResult,
@@ -53,9 +57,21 @@ from custom_agents.output_retention import (
     remove_old_outputs_and_record,
 )
 from custom_agents.scratch_retention import prune_scratch_folders
+from custom_agents.skill_installation import prune_expired_skill_staging
 from python_env_lifecycle import prune_request_environments
+from team_transfer.review_cleanup import prune_finished_team_import_reviews
 from custom_agents.scheduled_run_contexts import sign_system_run_async
-from default_values import AGENT_DEFAULTS, TOOL_POLICY_DEFAULTS
+from default_values import AGENT_DEFAULTS, RETENTION_DEFAULTS, TOOL_POLICY_DEFAULTS
+from storage.config import SqliteStorageSettings, StorageSettings
+from storage.execution_retention import build_execution_retention_handlers
+from storage.manager_retention import build_manager_retention_handlers
+from storage.retention_rules import RetentionProcess, RetentionSettingGroup, rules_for_owner
+from storage.retention_runner import (
+    RetentionPassResult,
+    ensure_row_retention_run_record,
+    grace_notice as row_retention_grace_notice,
+    run_retention_pass,
+)
 from custom_messages.contracts.runtime_v1 import (
     INTERNAL_IMPROVEMENT_AGENT_TYPE,
     TEAM_ARCHITECT_AGENT_TYPE,
@@ -381,7 +397,14 @@ async def enqueue_internal_improvement_job(
         f"{schedule_id}:{scheduled_message.next_fire_at or 'unknown'}".encode("utf-8")
     ).hexdigest()[:20]
     # Before the worker check, so a worker that cannot start never skips them.
-    scratch_sentence, outputs_sentence = await trusted_cleanups_for_occurrence(agent, schedule_id, occurrence_key)
+    (
+        scratch_sentence,
+        outputs_sentence,
+        context_dumps_sentence,
+        skill_staging_sentence,
+        import_reviews_sentence,
+        db_retention_sentence,
+    ) = await trusted_cleanups_for_occurrence(agent, schedule_id, occurrence_key)
     if not await ensure_maintenance_worker(agent, scheduled_message, occurrence_key):
         agent._logger.warning(
             "[%s] Could not verify or start an InternalImprovementAgent for schedule %s. "
@@ -410,6 +433,10 @@ async def enqueue_internal_improvement_job(
         f"{scratch_sentence}\n\n"
         f"{python_sentence}\n\n"
         f"{outputs_sentence}\n\n"
+        f"{context_dumps_sentence}\n\n"
+        f"{skill_staging_sentence}\n\n"
+        f"{import_reviews_sentence}\n\n"
+        f"{db_retention_sentence}\n\n"
         f"{schedules_sentence}\n\n"
         f"Canonical schedule_id: {schedule_id}\n"
         "Current compact schedule memory:\n"
@@ -475,27 +502,73 @@ async def enqueue_internal_improvement_job(
 _CLEANUPS_DONE_ATTRIBUTE = "_maintenance_cleanups_done"
 
 
-async def trusted_cleanups_for_occurrence(agent: Any, schedule_id: str, occurrence_key: str) -> tuple[str, str]:
-    """Scratch and saved output clean-ups, once per occurrence; their sentences for the run's instructions.
+async def trusted_cleanups_for_occurrence(
+    agent: Any, schedule_id: str, occurrence_key: str
+) -> tuple[str, str, str, str, str, str]:
+    """Trusted file and database clean-ups, once per occurrence; their sentences for the run's instructions.
 
     A retried occurrence (its worker did not start) gets the sentences of
     the clean-ups that already ran for it.
     """
 
     done = getattr(agent, _CLEANUPS_DONE_ATTRIBUTE, None)
-    if isinstance(done, tuple) and len(done) == 3 and done[0] == occurrence_key:
-        return done[1], done[2]
-    scratch_sentence = await prune_scratch_for_maintenance(agent, schedule_id)
-    outputs_sentence = await remove_old_outputs_for_maintenance(agent, schedule_id)
-    setattr(agent, _CLEANUPS_DONE_ATTRIBUTE, (occurrence_key, scratch_sentence, outputs_sentence))
-    return scratch_sentence, outputs_sentence
+    if (
+        isinstance(done, tuple)
+        and len(done) == 2
+        and done[0] == occurrence_key
+        and isinstance(done[1], tuple)
+        and len(done[1]) == 6
+    ):
+        return done[1]
+    sentences = (
+        await prune_scratch_for_maintenance(agent, schedule_id),
+        await remove_old_outputs_for_maintenance(agent, schedule_id),
+        await prune_context_dumps_for_maintenance(agent, schedule_id),
+        await prune_expired_skill_staging_for_maintenance(agent, schedule_id),
+        await prune_team_import_reviews_for_maintenance(agent, schedule_id),
+        await prune_database_rows_for_maintenance(agent, schedule_id),
+    )
+    setattr(agent, _CLEANUPS_DONE_ATTRIBUTE, (occurrence_key, sentences))
+    return sentences
+
+
+def _manager_row_retention_group_days(agent: Any) -> dict[str, int]:
+    """Effective configurable database row-retention days from ``agent.row_retention``."""
+
+    raw = dict(getattr(agent, "row_retention", None) or {})
+    return {
+        RetentionSettingGroup.QUIET_SCHEDULED_RUNS.value: int(
+            raw.get("quiet_scheduled_runs_days", RETENTION_DEFAULTS.quiet_scheduled_runs_days.value)
+        ),
+        RetentionSettingGroup.AUDIT_AND_ACCESS.value: int(
+            raw.get("audit_history_days", RETENTION_DEFAULTS.audit_history_days.value)
+        ),
+        RetentionSettingGroup.ACTIVITY_EVENTS.value: int(
+            raw.get("activity_events_days", RETENTION_DEFAULTS.activity_events_days.value)
+        ),
+        RetentionSettingGroup.EXECUTION_RECORDS.value: int(
+            raw.get("execution_records_days", RETENTION_DEFAULTS.execution_records_days.value)
+        ),
+    }
+
+
+def _manager_storage_settings(agent: Any, layout: Any) -> StorageSettings:
+    task_manager = getattr(agent, "task_manager", None)
+    configured = getattr(task_manager, "storage_settings", None)
+    if isinstance(configured, StorageSettings):
+        return configured
+    return StorageSettings(
+        backend="sqlite",
+        sqlite=SqliteStorageSettings(path=str(layout.task_database_path)),
+    )
 
 
 def note_trusted_cleanups_at_start(agent: Any) -> None:
-    """At manager start: start the saved output cleanup's record, and log when the clean-ups can never run."""
+    """At manager start: start retention run records, and log when the clean-ups can never run."""
 
     from custom_tools.workspace_scope import current_instance_layout
 
+    group_days = _manager_row_retention_group_days(agent)
     layout = current_instance_layout(agent)
     if layout is not None:
         try:
@@ -509,13 +582,26 @@ def note_trusted_cleanups_at_start(agent: Any) -> None:
                 "event=output_retention_record_failed",
                 agent.id,
             )
+        try:
+            ensure_row_retention_run_record(
+                layout.row_retention_record_path(RetentionProcess.MANAGER.value),
+                owner=RetentionProcess.MANAGER,
+                group_days=group_days,
+            )
+        except OSError:
+            agent._logger.exception(
+                "[%s] The record of the manager database row retention cleanup could not be started. "
+                "event=row_retention_record_failed",
+                agent.id,
+            )
     scratch_days = int(getattr(agent, "scratch_retention_days", 0) or 0)
     output_days = int(getattr(agent, "output_retention_days", 0) or 0)
-    if _review_interval_seconds(agent) <= 0 and (scratch_days > 0 or output_days > 0):
+    row_retention_enabled = any(days > 0 for days in group_days.values())
+    if _review_interval_seconds(agent) <= 0 and (scratch_days > 0 or output_days > 0 or row_retention_enabled):
         agent._logger.warning(
-            "[%s] The internal-improvement maintenance schedule is turned off, so old scratch files and saved "
-            "tool outputs are never deleted. event=retention_cleanup_off reason=maintenance_schedule_off "
-            "scratch_retention_days=%s output_retention_days=%s",
+            "[%s] The internal-improvement maintenance schedule is turned off, so old scratch files, saved "
+            "tool outputs, and manager database rows are never deleted. event=retention_cleanup_off "
+            "reason=maintenance_schedule_off scratch_retention_days=%s output_retention_days=%s",
             agent.id,
             scratch_days,
             output_days,
@@ -623,6 +709,186 @@ async def remove_old_outputs_for_maintenance(agent: Any, schedule_id: str) -> st
             "report it to TeamArchitect."
         )
     return result.instruction_sentence()
+
+
+async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> str:
+    """Clean old ``state/diagnostics/context_dumps`` even when debug dumping is disabled."""
+
+    from custom_tools.workspace_scope import current_instance_layout
+
+    dump_config = merge_context_debug_dump_config(
+        (getattr(agent, "debug", None) or {}).get("context_dump")
+    )
+    try:
+        retention_days = int(dump_config.get("retention_days") or 0)
+    except (TypeError, ValueError):
+        retention_days = 0
+    layout = current_instance_layout(agent)
+    if layout is None:
+        agent._logger.warning(
+            "[%s] Context debug dump cleanup did not run because this runtime has no instance folder layout. "
+            "event=context_dump_prune_skipped reason=no_instance_layout schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return "Context debug dump cleanup did not run because this runtime has no instance folder layout; report it."
+    try:
+        result = await asyncio.to_thread(
+            prune_context_dumps,
+            layout.diagnostics_dir / "context_dumps",
+            retention_days=retention_days,
+            logger=agent._logger,
+        )
+    except Exception:
+        agent._logger.exception(
+            "[%s] Context debug dump cleanup failed. event=context_dump_prune_failed schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Context debug dump cleanup failed before this review (manager log event=context_dump_prune_failed); "
+            "report it to TeamArchitect."
+        )
+    return result.instruction_sentence()
+
+
+async def prune_expired_skill_staging_for_maintenance(agent: Any, schedule_id: str) -> str:
+    """Remove expired, never-applied ``runtime/skill-installation`` staging artifacts older than 7 days."""
+
+    from custom_tools.workspace_scope import current_instance_layout
+
+    layout = current_instance_layout(agent)
+    if layout is None:
+        agent._logger.warning(
+            "[%s] Skill-installation staging cleanup did not run because this runtime has no instance folder layout. "
+            "event=skill_staging_prune_skipped reason=no_instance_layout schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Skill-installation staging cleanup did not run because this runtime has no instance folder layout; "
+            "report it."
+        )
+    try:
+        result = await asyncio.to_thread(
+            prune_expired_skill_staging,
+            layout.skill_installation_dir,
+        )
+    except Exception:
+        agent._logger.exception(
+            "[%s] Skill-installation staging cleanup failed. event=skill_staging_prune_failed schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Skill-installation staging cleanup failed before this review "
+            "(manager log event=skill_staging_prune_failed); report it to TeamArchitect."
+        )
+    return result.instruction_sentence()
+
+
+async def prune_team_import_reviews_for_maintenance(agent: Any, schedule_id: str) -> str:
+    """Remove finished ``runtime/team-import/review`` folders older than 30 days after the import receipt."""
+
+    from custom_tools.workspace_scope import current_instance_layout
+
+    layout = current_instance_layout(agent)
+    if layout is None:
+        agent._logger.warning(
+            "[%s] Team-import review cleanup did not run because this runtime has no instance folder layout. "
+            "event=team_import_review_prune_skipped reason=no_instance_layout schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Team-import review cleanup did not run because this runtime has no instance folder layout; "
+            "report it."
+        )
+    try:
+        result = await asyncio.to_thread(prune_finished_team_import_reviews, layout)
+    except Exception:
+        agent._logger.exception(
+            "[%s] Team-import review cleanup failed. event=team_import_review_prune_failed schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Team-import review cleanup failed before this review "
+            "(manager log event=team_import_review_prune_failed); report it to TeamArchitect."
+        )
+    return result.instruction_sentence()
+
+
+async def prune_database_rows_for_maintenance(agent: Any, schedule_id: str) -> str:
+    """Run batched manager database row retention and execution artifact mark-and-sweep."""
+
+    from custom_tools.workspace_scope import current_instance_layout
+
+    layout = current_instance_layout(agent)
+    if layout is None:
+        agent._logger.warning(
+            "[%s] Manager database row retention did not run because this runtime has no instance folder layout. "
+            "event=store_retention_skipped reason=no_instance_layout schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Manager database row retention did not run because this runtime has no instance folder layout; "
+            "report it."
+        )
+    settings = _manager_storage_settings(agent, layout)
+    group_days = _manager_row_retention_group_days(agent)
+    rules = rules_for_owner(RetentionProcess.MANAGER)
+    handlers = build_manager_retention_handlers(
+        settings,
+        extra_handlers=build_execution_retention_handlers(
+            settings,
+            artifacts_dir=layout.execution_artifacts_dir,
+        ),
+    )
+    try:
+        result = await asyncio.to_thread(
+            run_retention_pass,
+            owner=RetentionProcess.MANAGER,
+            rules=rules,
+            handlers=handlers,
+            group_days=group_days,
+            record_path=layout.row_retention_record_path(RetentionProcess.MANAGER.value),
+            sqlite_db_path=settings.sqlite_path,
+            notify_grace=lambda pass_result: tell_administrators_of_row_retention_grace_period(
+                agent, pass_result
+            ),
+        )
+    except Exception:
+        agent._logger.exception(
+            "[%s] Manager database row retention failed. event=store_retention_failed schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Manager database row retention failed before this review "
+            "(manager log event=store_retention_failed); report it to TeamArchitect."
+        )
+    return result.instruction_sentence()
+
+
+def tell_administrators_of_row_retention_grace_period(agent: Any, result: RetentionPassResult) -> None:
+    """One silent administrator Inbox notice per database row-retention grace window."""
+
+    from access_control.people import PERSON_ROLE_ADMIN
+    from custom_agents.access_runtime import send_runtime_notice_once
+    from custom_messages.contracts.access_v2 import AccessNoticeKind
+
+    notice_id, title, summary = row_retention_grace_notice(result)
+    send_runtime_notice_once(
+        agent,
+        notice_id=notice_id,
+        kind=AccessNoticeKind.DATABASE_ROW_RETENTION,
+        roles=(PERSON_ROLE_ADMIN,),
+        title=title,
+        summary=summary,
+        raise_on_error=True,
+    )
 
 
 def tell_administrators_of_grace_period(agent: Any, result: OutputRetentionResult) -> None:

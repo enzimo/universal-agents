@@ -820,10 +820,11 @@ class AccessService:
             "person_id": person.person_id if person else None,
             "task_id": task_id,
         }
-        try:
-            self.store.record_decision(self.team_id, detail, at=self.clock())
-        except Exception:  # noqa: BLE001 - audit failure must not hide the decision
-            logger.exception("Could not record an access decision. event=access_decision_record_failed")
+        if not decision.allowed:
+            try:
+                self.store.record_decision(self.team_id, detail, at=self.clock())
+            except Exception:  # noqa: BLE001 - audit failure must not hide the decision
+                logger.exception("Could not record an access decision. event=access_decision_record_failed")
         log = logger.info if decision.allowed else logger.warning
         log(
             "Access decision. event=access_decision allowed=%s tool_id=%s operation=%s level=%s agent_id=%s person_id=%s task_id=%s",

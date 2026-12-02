@@ -216,7 +216,12 @@ def _require_folder(located: LocatedTaskFile, parts: tuple[str, ...]) -> None:
 
 
 def _is_existing_directory(located: LocatedTaskFile) -> bool:
-    """Whether ``located`` is an existing non-symlink directory (unsafe paths return False so access runs first)."""
+    """Whether ``located`` is an existing non-symlink directory.
+
+    Call only after folder access for ``located`` has been authorized so disk
+    probes never leak directory existence to unauthorized callers. Unsafe paths
+    return False so the caller's normal file-staging checks reject them.
+    """
 
     try:
         info = safe_open.entry_status(located.root, located.parts)
@@ -336,18 +341,20 @@ class TaskFileStage:
             self._decide(folder_id, is_file=True, level=AccessLevel.READ, consume=True)
         self._inputs_consumed = True
 
-    def _stage_output_file(self, located: LocatedTaskFile) -> str:
+    def _stage_output_file(self, located: LocatedTaskFile, *, already_decided: bool = False) -> str:
         if not located.parts:
             raise TaskFileRejected(f"Give a file name inside the task folder: {located.folder_id}")
-        self._decide(located.folder_id, is_file=True, level=AccessLevel.WRITE, consume=False)
+        if not already_decided:
+            self._decide(located.folder_id, is_file=True, level=AccessLevel.WRITE, consume=False)
         _check_spelling_parts(self.scope.workspaces_dir, located.root, located.parts)
         _require_folder(located, located.parts[:-1])
         target = self._slot() / located.parts[-1]
         self._outputs.append((target, located, False))
         return str(target)
 
-    def _stage_output_directory(self, located: LocatedTaskFile) -> str:
-        self._decide(located.folder_id, is_file=False, level=AccessLevel.WRITE, consume=False)
+    def _stage_output_directory(self, located: LocatedTaskFile, *, already_decided: bool = False) -> str:
+        if not already_decided:
+            self._decide(located.folder_id, is_file=False, level=AccessLevel.WRITE, consume=False)
         _check_spelling_parts(self.scope.workspaces_dir, located.root, located.parts)
         _require_folder(located, located.parts)
         target = self._slot()
@@ -360,12 +367,31 @@ class TaskFileStage:
         return self._stage_output_file(self._locate_staged(raw))
 
     def output_path(self, raw: str) -> str:
-        """An output that may name an existing folder or a file inside one."""
+        """An output that may name an existing folder or a file inside one.
+
+        Authorizes the target before probing whether it is an existing directory
+        on disk so unauthorized callers cannot distinguish an existing directory
+        from a file or missing path inside an unreadable folder.
+        """
 
         located = self._locate_staged(raw)
-        if not located.parts or _is_existing_directory(located):
+        if not located.parts:
             return self._stage_output_directory(located)
-        return self._stage_output_file(located)
+        try:
+            self._decide(located.folder_id, is_file=True, level=AccessLevel.WRITE, consume=False)
+        except TaskFileRejected as file_denied:
+            # The caller cannot write a file in the parent folder, but may still
+            # hold WRITE access to ``located.folder_id`` itself as a subfolder.
+            try:
+                self._decide(located.folder_id, is_file=False, level=AccessLevel.WRITE, consume=False)
+            except TaskFileRejected:
+                raise file_denied from None
+            if _is_existing_directory(located):
+                return self._stage_output_directory(located, already_decided=True)
+            raise file_denied from None
+        if _is_existing_directory(located):
+            return self._stage_output_directory(located)
+        return self._stage_output_file(located, already_decided=True)
 
     def output_directory(self, raw: str) -> str:
         """A private folder for the CLI to write; its files are copied by ``publish``."""

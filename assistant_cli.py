@@ -1636,6 +1636,36 @@ def build_parser() -> argparse.ArgumentParser:
         "--yes", action="store_true", help="Apply the migration without prompting"
     )
 
+    storage_parser = subparsers.add_parser(
+        "storage",
+        help="Operator maintenance commands for instance SQLite databases",
+    )
+    storage_commands = storage_parser.add_subparsers(dest="storage_command", required=True)
+    storage_compact = storage_commands.add_parser(
+        "compact",
+        help="Compact SQLite databases (auto_vacuum=INCREMENTAL migration, full VACUUM, or bounded incremental_vacuum)",
+    )
+    storage_compact.add_argument(
+        "--config", required=True, help="Path to instance_config.yaml"
+    )
+    storage_compact.add_argument(
+        "--db",
+        choices=("all", "manager", "gateway", "activity"),
+        default="all",
+        help="Which database to compact (default: all configured SQLite databases)",
+    )
+    storage_compact.add_argument(
+        "--full",
+        action="store_true",
+        help="Run a full VACUUM even if auto_vacuum=INCREMENTAL is already enabled (requires services to be stopped)",
+    )
+    storage_compact.add_argument(
+        "--max-pages",
+        type=int,
+        default=500,
+        help="Maximum freed pages to reclaim per database in incremental mode (default: 500)",
+    )
+
     return parser
 
 
@@ -5718,6 +5748,126 @@ async def _onboard_web(args: argparse.Namespace) -> None:
     await run_onboarding_web(settings)
 
 
+def _storage_compact(args: argparse.Namespace) -> None:
+    """Compact configured SQLite instance databases safely from the operator CLI."""
+
+    from runtime_hosting.process_run import ProcessRunBusy, acquire_process_run
+    from storage.backends import STORAGE_BACKEND_SQLITE
+    from storage.sqlite_connection import compact_sqlite_database
+
+    config_path = _ensure_instance_config_ready(args.config)
+    config = GatewayInstanceConfig.load_for_process(config_path)
+    selected = str(getattr(args, "db", "all") or "all")
+    full = bool(getattr(args, "full", False))
+    max_pages = max(1, int(getattr(args, "max_pages", 500) or 500))
+
+    raw_targets: list[tuple[str, str, Callable[[], str | None]]] = []
+    if selected in {"all", "manager"}:
+        raw_targets.append(
+            ("manager", config.state.storage.backend, lambda: config.manager_storage_settings.sqlite_path)
+        )
+    if selected in {"all", "gateway"}:
+        raw_targets.append(
+            ("gateway", config.gateway.storage.backend, lambda: config.state_storage_settings.sqlite_path)
+        )
+    if selected in {"all", "activity"}:
+        raw_targets.append(
+            (
+                "activity",
+                config.activity_collector.storage.backend,
+                lambda: config.activity_collector_storage_settings.sqlite_path,
+            )
+        )
+
+    targets: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for label, backend, resolve_sqlite_path in raw_targets:
+        if backend != STORAGE_BACKEND_SQLITE:
+            print(f"{label}: skipped (backend is {backend}, not SQLite)")
+            continue
+        sqlite_path = resolve_sqlite_path()
+        if not sqlite_path:
+            print(f"{label}: skipped (no SQLite path configured)")
+            continue
+        resolved = Path(sqlite_path).expanduser().resolve()
+        if resolved in seen:
+            continue
+        if not resolved.is_file():
+            print(f"{label}: skipped (file does not exist: {resolved})")
+            continue
+        seen.add(resolved)
+        targets.append((label, resolved))
+
+    if not targets:
+        print("No existing SQLite databases to compact.")
+        return
+
+    run_lock = None
+    services_running = False
+    lock_unproven = False
+    try:
+        run_lock = acquire_process_run(config.layout.process_run_lock_path)
+    except ProcessRunBusy:
+        services_running = True
+        if full:
+            raise SystemExit(
+                "Cannot run full SQLite VACUUM while Universal Agents services are running. "
+                "Stop the instance first, then run `assistant_cli.py storage compact --full` again."
+            ) from None
+    else:
+        if run_lock is None or not run_lock.proven:
+            lock_unproven = True
+            if full:
+                raise SystemExit(
+                    "Cannot run full SQLite VACUUM because this filesystem cannot prove services "
+                    "are stopped via process_run.lock. Run without --full for safe incremental "
+                    "compaction instead."
+                )
+
+    can_run_full = not services_running and not lock_unproven
+    had_skipped = False
+    try:
+        checkpoint_mode = "TRUNCATE" if can_run_full else "PASSIVE"
+        for label, db_path in targets:
+            result = compact_sqlite_database(
+                str(db_path),
+                full=full,
+                allow_full=can_run_full,
+                max_pages=max_pages,
+                checkpoint_mode=checkpoint_mode,
+            )
+            if result.mode == "skipped":
+                had_skipped = True
+                if result.skipped_reason == "services_running":
+                    if lock_unproven:
+                        print(
+                            f"{label} ({db_path}): skipped (filesystem cannot prove services are stopped "
+                            "via process_run.lock; full VACUUM requires a proven exclusive lock)"
+                        )
+                    else:
+                        print(
+                            f"{label} ({db_path}): skipped (auto_vacuum=NONE needs one-time VACUUM while "
+                            "services are stopped)"
+                        )
+                else:
+                    print(
+                        f"{label} ({db_path}): skipped ({result.skipped_reason}; "
+                        f"current size {result.before_bytes} bytes)"
+                    )
+            else:
+                print(
+                    f"{label} ({db_path}): {result.mode} auto_vacuum={result.auto_vacuum_before}->{result.auto_vacuum_after} "
+                    f"bytes={result.before_bytes}->{result.after_bytes} reclaimed={result.reclaimed_bytes} "
+                    f"pages={result.pages_reclaimed} seconds={result.duration_seconds:.3f}"
+                )
+    finally:
+        if run_lock is not None and run_lock.fd is not None:
+            os.close(run_lock.fd)
+
+    if had_skipped:
+        raise SystemExit(2)
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
@@ -5730,6 +5880,10 @@ def main() -> None:
         return
     if args.command == "migrate-config":
         _migrate_config(args.config, assume_yes=args.yes)
+        return
+    if args.command == "storage":
+        if args.storage_command == "compact":
+            _storage_compact(args)
         return
     if args.command == "access":
         _access_command(args)

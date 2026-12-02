@@ -5073,6 +5073,23 @@ def test_failover_notification_is_presented_as_system_notification() -> None:
     assert GatewayDeliveryPresentation.render_envelope(envelope) == notification.text
 
 
+def test_conversation_summary_trimmed_notification_is_presented_as_system_notification() -> None:
+    notification = UserNotification(
+        text="This conversation's rolling summary has grown past 40 entries, so older summary items are now being trimmed.",
+        reason="conversation_summary_trimmed",
+    )
+    envelope = MessageEnvelope(
+        msg_content=notification,
+        msg_meta=MessageMeta(),
+        msg_header=MessageHeader(from_agent_id="manager", agent_signature=""),
+    )
+
+    assert (
+        GatewayDeliveryPresentation.message_type(notification) == "system_notification"
+    )
+    assert GatewayDeliveryPresentation.render_envelope(envelope) == notification.text
+
+
 def test_regular_user_notification_keeps_user_notification_type() -> None:
     notification = UserNotification(
         text="Background work finished.", reason="work_done"

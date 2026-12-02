@@ -16,7 +16,7 @@ from default_values import (
     STORAGE_DEFAULTS,
     TRANSPORT_DEFAULTS,
 )
-from runtime_settings.governance import ToolPolicySettings
+from runtime_settings.governance import RowRetentionSettings, ToolPolicySettings
 from runtime_settings.tool_presentation_contract import DEFAULT_TOOL_PRESENTATION
 from runtime_settings.values import deep_merge_dicts
 from runtime_settings.values import (
@@ -181,6 +181,7 @@ def _project_agent(
 ) -> dict[str, Any]:
     """Project resolved agent values without reading configuration again."""
     tool_policy = ToolPolicySettings.model_validate(dict(raw_config.get("tool_policy") or {}))
+    row_retention = RowRetentionSettings.model_validate(dict(raw_config.get("retention") or {}))
     return {
         "compaction_model_provider": llm_cfg.get(
             "compaction_model_provider", LLM_DEFAULTS.compaction_model_provider.value
@@ -219,6 +220,7 @@ def _project_agent(
         # to say an output was deleted under it.
         "scratch_retention_days": tool_policy.scratch_retention_days,
         "output_retention_days": tool_policy.output_retention_days,
+        "row_retention": row_retention.model_dump(mode="json"),
         "team_templates_path": str(resolved_team_templates_path),
         "team_composition_path": str(resolved_team_composition_path),
         "mcp_profiles": dict(raw_config.get("mcp_profiles") or {}),

@@ -1887,7 +1887,17 @@ async def test_file_retention_is_shown_to_members_and_saved_only_by_those_who_ma
     )
     saved_settings = config.layout.instance_config_path
     wanted_values = {
-        "upload_days": 30, "scratch_days": 7, "output_days": 60, "person_step_gb": 10, "nearing_limit_percent": 75,
+        "upload_days": 30,
+        "scratch_days": 7,
+        "output_days": 60,
+        "quiet_scheduled_runs_days": 21,
+        "audit_history_days": 120,
+        "activity_events_days": 30,
+        "schedule_receipts_days": 0,
+        "execution_records_days": 90,
+        "person_step_gb": 10,
+        "team_step_gb": 15,
+        "nearing_limit_percent": 75,
         "nearly_full_percent": 90,
     }
 
@@ -1921,15 +1931,29 @@ async def test_file_retention_is_shown_to_members_and_saved_only_by_those_who_ma
         )
         saved_payload = await saved.json()
         admin_view = await (await client.get("/api/web-chat/file-retention", headers=read_headers)).json()
-        # A page from before the saved-output setting sends only the other two numbers.
+        # A page from before the saved-output and row-retention settings sends only the original two numbers.
         without_outputs = await client.put(
             "/api/web-chat/file-retention", headers=write_headers, json={"upload_days": 30, "scratch_days": 7}
         )
         without_outputs_payload = await without_outputs.json()
 
     assert member_view == {
-        "status": "ok", "upload_days": 90, "scratch_days": 21, "output_days": 90, "max_days": 3650, "person_step_gb": 5,
-        "nearing_limit_percent": 80, "nearly_full_percent": 95, "max_step_gb": 10_000, "can_change": False,
+        "status": "ok",
+        "upload_days": 90,
+        "scratch_days": 21,
+        "output_days": 90,
+        "quiet_scheduled_runs_days": 14,
+        "audit_history_days": 90,
+        "activity_events_days": 45,
+        "schedule_receipts_days": 14,
+        "execution_records_days": 60,
+        "max_days": 3650,
+        "person_step_gb": 5,
+        "team_step_gb": 5,
+        "nearing_limit_percent": 80,
+        "nearly_full_percent": 95,
+        "max_step_gb": 10_000,
+        "can_change": False,
     }
     assert refused.status == 403
     assert refused_payload["error"] == "Only team administrators can change how long files are kept."
@@ -1938,17 +1962,38 @@ async def test_file_retention_is_shown_to_members_and_saved_only_by_those_who_ma
     assert invalid.status == 400
     assert saved.status == 200
     assert (saved_payload["upload_days"], saved_payload["scratch_days"], saved_payload["output_days"]) == (30, 7, 60)
+    assert (
+        saved_payload["quiet_scheduled_runs_days"],
+        saved_payload["audit_history_days"],
+        saved_payload["activity_events_days"],
+        saved_payload["schedule_receipts_days"],
+        saved_payload["execution_records_days"],
+    ) == (21, 120, 30, 0, 90)
     assert admin_view["can_change"] is True
     assert (admin_view["upload_days"], admin_view["scratch_days"], admin_view["output_days"]) == (30, 7, 60)
     reloaded = type(config).load_saved(config.config_path)
     assert reloaded.interactive_apps.internal_website.attachments.retention_days == 30
     assert reloaded.tool_policy.scratch_retention_days == 7
     assert reloaded.tool_policy.output_retention_days == 60
+    assert reloaded.retention.quiet_scheduled_runs_days == 21
+    assert reloaded.retention.audit_history_days == 120
+    assert reloaded.retention.activity_events_days == 30
+    assert reloaded.agent.schedule_workers.retention_days == 0
+    assert reloaded.retention.execution_records_days == 90
     assert without_outputs.status == 200 and without_outputs_payload["output_days"] == 60
+    assert without_outputs_payload["audit_history_days"] == 120
+    assert without_outputs_payload["schedule_receipts_days"] == 0
     assert uploads.retention_days == 30
-    assert (saved_payload["person_step_gb"], saved_payload["nearly_full_percent"]) == (10, 90)
-    assert (reloaded.gateway.storage_warnings.person_step_gb, reloaded.gateway.storage_warnings.nearing_limit_percent) == (10, 75)
-    assert usage.step_gb == 10 and capacity.nearing_limit_percent == 75
+    assert (saved_payload["person_step_gb"], saved_payload["team_step_gb"], saved_payload["nearly_full_percent"]) == (
+        10, 15, 90
+    )
+    assert without_outputs_payload["team_step_gb"] == 15
+    assert (
+        reloaded.gateway.storage_warnings.person_step_gb,
+        reloaded.gateway.storage_warnings.team_step_gb,
+        reloaded.gateway.storage_warnings.nearing_limit_percent,
+    ) == (10, 15, 75)
+    assert usage.step_gb == 10 and usage.team_step_gb == 15 and capacity.nearing_limit_percent == 75
 
 
 @pytest.mark.asyncio

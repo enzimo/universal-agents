@@ -32,6 +32,7 @@ from storage.protocol1_replay_ledger import (
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
+    CONVERSATION_TAG_WRITE_LOCK_KEY,
     PostgresConnection,
     connect_postgres,
     ensure_storage_parent_dir,
@@ -54,8 +55,8 @@ from .turn_attachments import (
     relocate_turn_attachment,
 )
 
-# A stable signed-bigint PostgreSQL advisory lock, shared by every tag writer.
-CONVERSATION_TAG_WRITE_LOCK_KEY = int.from_bytes(b"uatopics", "big")
+# Maximum number of context epochs retained per conversation (newest kept).
+MAX_CONTEXT_EPOCHS_PER_CONVERSATION = 20
 
 
 def utc_now_iso() -> str:
@@ -238,6 +239,20 @@ class ConversationRepository(Protocol):
         latest_task_id: Optional[str] = None,
     ) -> None: ...
 
+    def mark_summary_trim_warned(
+        self,
+        conversation_id: str,
+        *,
+        warned_at: Optional[str] = None,
+    ) -> bool: ...
+
+    def clear_summary_trim_warned(
+        self,
+        conversation_id: str,
+        *,
+        expected_warned_at: str,
+    ) -> bool: ...
+
     def get_turn_by_task_id(self, task_id: str) -> Optional[dict[str, Any]]: ...
 
     def get_latest_task_link(self, conversation_id: str) -> Optional[dict[str, Any]]: ...
@@ -362,6 +377,7 @@ class ConversationRepository(Protocol):
         limit: Optional[int] = None,
         *,
         include_pending_delivery: bool = True,
+        after_turn_index: Optional[int] = None,
     ) -> list[dict[str, Any]]: ...
 
     def offload_large_text(
@@ -588,12 +604,14 @@ class _RelationalConversationRepository:
                     last_compacted_at TEXT,
                     compaction_version INTEGER DEFAULT 1,
                     compactor_type TEXT,
-                    compaction_state_json TEXT
+                    compaction_state_json TEXT,
+                    summary_trim_warned_at TEXT
                 )
                 """
             )
             ensure_column(conn, "conversation_threads", "team_id", "TEXT", logger=self._logger)
             ensure_column(conn, "conversation_threads", "owner_canonical_user_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_threads", "summary_trim_warned_at", "TEXT", logger=self._logger)
             conn.execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS conversation_task_links (
@@ -793,6 +811,12 @@ class _RelationalConversationRepository:
             )
             conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_conversation_task_links_timer_quiet
+                ON conversation_task_links(requester_type, delivery_state, task_status, updated_at)
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_conversation_task_links_owner
                 ON conversation_task_links(owner_agent_id, updated_at DESC)
                 """
@@ -918,7 +942,8 @@ class _RelationalConversationRepository:
                        status, subject_preview, created_at, updated_at,
                        synopsis_json, synopsis_markdown, summarized_through_turn_index,
                        last_token_estimate, last_compacted_at, compaction_version,
-                       compactor_type, compaction_state_json, owner_canonical_user_id
+                       compactor_type, compaction_state_json, owner_canonical_user_id,
+                       summary_trim_warned_at
                 FROM conversation_threads
                 WHERE conversation_id = {self._dialect.bind}
                 """,
@@ -959,6 +984,7 @@ class _RelationalConversationRepository:
             "compaction_version": row["compaction_version"] or 1,
             "compactor_type": row["compactor_type"],
             "compaction_state": compaction_state,
+            "summary_trim_warned_at": row["summary_trim_warned_at"],
         }
 
     def update_thread_compaction(
@@ -1015,6 +1041,47 @@ class _RelationalConversationRepository:
                 params,
             )
             conn.commit()
+
+    def mark_summary_trim_warned(
+        self,
+        conversation_id: str,
+        *,
+        warned_at: Optional[str] = None,
+    ) -> bool:
+        """Atomically record that this thread's summary-trimmed notice was claimed once."""
+        bind = self._dialect.bind
+        timestamp = str(warned_at or utc_now_iso())
+        with self._write() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE conversation_threads
+                SET summary_trim_warned_at = {bind}, updated_at = {bind}
+                WHERE conversation_id = {bind}
+                  AND (summary_trim_warned_at IS NULL OR summary_trim_warned_at = '')
+                """,
+                (timestamp, utc_now_iso(), conversation_id),
+            )
+        return bool(cursor.rowcount)
+
+    def clear_summary_trim_warned(
+        self,
+        conversation_id: str,
+        *,
+        expected_warned_at: str,
+    ) -> bool:
+        """Roll back a failed notice claim only if the stored timestamp matches."""
+        bind = self._dialect.bind
+        with self._write() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE conversation_threads
+                SET summary_trim_warned_at = NULL, updated_at = {bind}
+                WHERE conversation_id = {bind}
+                  AND summary_trim_warned_at = {bind}
+                """,
+                (utc_now_iso(), conversation_id, expected_warned_at),
+            )
+        return bool(cursor.rowcount)
 
     def get_turn_by_task_id(self, task_id: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:
@@ -1783,6 +1850,7 @@ class _RelationalConversationRepository:
         limit: Optional[int] = None,
         *,
         include_pending_delivery: bool = True,
+        after_turn_index: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         query = f"""
             SELECT {{columns}}
@@ -1790,6 +1858,9 @@ class _RelationalConversationRepository:
             WHERE conversation_id = {self._dialect.bind}
         """.format(columns=TURN_SELECT_COLUMNS)
         params: list[Any] = [conversation_id]
+        if after_turn_index is not None:
+            query += f" AND turn_index > {self._dialect.bind}"
+            params.append(int(after_turn_index))
         if not include_pending_delivery:
             visible_states = sorted(MODEL_VISIBLE_TIMER_DELIVERY_STATES)
             placeholders = ", ".join([f"{self._dialect.bind}"] * len(visible_states))
@@ -2523,9 +2594,10 @@ class _RelationalConversationRepository:
         if resolved_owner is None:
             thread = self.get_thread(conversation_id) or {}
             resolved_owner = str(thread.get("owner_canonical_user_id") or "").strip() or None
-        with self._connect() as conn:
+        bind = self._dialect.bind
+        with self._write() as conn:
             row = conn.execute(
-                f"SELECT COALESCE(MAX(epoch_index), 0) FROM conversation_context_epochs WHERE conversation_id = {self._dialect.bind}",
+                f"SELECT COALESCE(MAX(epoch_index), 0) FROM conversation_context_epochs WHERE conversation_id = {bind}",
                 (conversation_id,),
             ).fetchone()
             epoch_index = int((row[0] or 0) + 1)
@@ -2538,7 +2610,7 @@ class _RelationalConversationRepository:
                     source_lengths_before_json, source_lengths_after_json,
                     pre_compact_estimated_tokens, post_compact_estimated_tokens,
                     compactor_type, created_by_agent_id, created_at, updated_at, error_text
-                ) VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind})
+                ) VALUES ({", ".join([bind] * 21)})
                 """,
                 (
                     context_epoch_id,
@@ -2564,7 +2636,20 @@ class _RelationalConversationRepository:
                     error_text,
                 ),
             )
-            conn.commit()
+            conn.execute(
+                f"""
+                DELETE FROM conversation_context_epochs
+                WHERE conversation_id = {bind}
+                  AND context_epoch_id NOT IN (
+                      SELECT context_epoch_id
+                      FROM conversation_context_epochs
+                      WHERE conversation_id = {bind}
+                      ORDER BY epoch_index DESC, created_at DESC, context_epoch_id DESC
+                      LIMIT {bind}
+                  )
+                """,
+                (conversation_id, conversation_id, MAX_CONTEXT_EPOCHS_PER_CONVERSATION),
+            )
         return self.get_context_epoch(context_epoch_id) or {}
 
     def get_latest_context_epoch(self, conversation_id: str) -> Optional[dict[str, Any]]:

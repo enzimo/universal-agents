@@ -1751,6 +1751,51 @@ class _RelationalGatewayStateRepository:
             )
             conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_gateway_user_events_created
+                ON gateway_user_events(created_at_utc)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_deliveries_status_delivered
+                ON gateway_deliveries(status, delivered_at, created_at)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_questions_status_closed
+                ON gateway_questions(status, closed_at, created_at)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_questions_closed_retention
+                ON gateway_questions(closed_at, created_at)
+                WHERE status != 'open'
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_user_web_tokens_status_exp
+                ON gateway_user_web_tokens(status, expires_at_utc)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_user_web_tokens_expires
+                ON gateway_user_web_tokens(expires_at_utc)
+                WHERE expires_at_utc IS NOT NULL
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_user_web_tokens_inactive
+                ON gateway_user_web_tokens(expires_at_utc, last_used_at_utc, created_at_utc)
+                WHERE status != 'active'
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_gateway_session_conversations_session
                 ON gateway_session_conversations(session_key, updated_at DESC, conversation_id ASC)
                 """

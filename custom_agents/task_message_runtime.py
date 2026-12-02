@@ -983,6 +983,8 @@ async def _handle_secure_credential_collection_result(
                 team_id=self.team_id,
                 named_agent_type=self.named_agent_type,
                 summary_generator=self._conversation_summary_generator,
+                publish=getattr(self, "_publish_turn_outbound", None),
+                agent_name=getattr(self, "name", None),
             )
             await self._notify_context_after_turn(
                 task_info=parent_task_info,
@@ -2128,6 +2130,8 @@ async def _apply_task_processing_result(
                     team_id=self.team_id,
                     named_agent_type=self.named_agent_type,
                     summary_generator=self._conversation_summary_generator,
+                    publish=getattr(self, "_publish_turn_outbound", None),
+                    agent_name=getattr(self, "name", None),
                 )
                 await self._notify_context_after_turn(
                     task_info=task_info,

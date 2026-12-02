@@ -38,7 +38,7 @@ from custom_messages.contracts.access_v2 import AccessNoticeKind
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.enums import SystemScheduleKind
 from knowledge_base.records import ActivityReport, RecentFreeze
-from knowledge_base.vocabulary import ContributionStatus, KnowledgeSpace
+from knowledge_base.vocabulary import LOWEST_REVISION_MILESTONE, ContributionStatus, KnowledgeSpace
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +122,14 @@ def _team_run(agent: Any, repository: Any, team_id: str) -> Optional[str]:
     }
     if not any(counts.values()):
         return None
-    listed = "; ".join(f"{label}: {count}" for label, count in counts.items())
+    # Include high-revision pages (20+ revisions) in the run prompt when other work exists,
+    # without waking the curator LLM daily on an otherwise quiet KB (revisions are never pruned).
+    summary_counts = dict(counts)
+    if problems.high_revision_pages:
+        summary_counts[f"high-revision pages ({LOWEST_REVISION_MILESTONE}+ revisions)"] = len(
+            problems.high_revision_pages
+        )
+    listed = "; ".join(f"{label}: {count}" for label, count in summary_counts.items())
     return (
         "Scheduled knowledge curation of the team pages; this run works for no person. "
         f"{listed}.\n"

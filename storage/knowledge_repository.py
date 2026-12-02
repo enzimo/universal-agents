@@ -48,6 +48,8 @@ from id_generation import new_id
 from knowledge_base.records import (
     ActivityReport,
     AgentActivity,
+    HighRevisionPage,
+    KnowledgeBaseStats,
     PageProblems,
     CODE_CONFLICT,
     CODE_EXISTS,
@@ -73,6 +75,7 @@ from knowledge_base.records import (
     CODE_WRITE_MISMATCH,
 )
 from knowledge_base.vocabulary import (
+    LOWEST_REVISION_MILESTONE,
     PAGE_STATE_ACTIONS,
     FREEZE_REASON_EDIT_WAR,
     ActorKind,
@@ -146,6 +149,16 @@ KNOWLEDGE_EVENTS_TABLE = "knowledge_write_events"
 KNOWLEDGE_EVENTS_PERSON_COLUMN = "work_person_id"
 KNOWLEDGE_RECEIPTS_TABLE = "knowledge_write_receipts"
 KNOWLEDGE_RECEIPTS_PERSON_COLUMN = "work_person_id"
+KNOWLEDGE_REVISION_MILESTONE_NOTICES_TABLE = "knowledge_revision_milestone_notices"
+
+_PAGE_TEXT_COLUMNS = ("title", "summary", "tags_json", "body")
+_REVISION_TEXT_COLUMNS = ("title", "summary", "tags_json", "body", "change_summary")
+
+
+def _is_missing_table_error(exc: Exception) -> bool:
+    if isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc).lower():
+        return True
+    return getattr(exc, "sqlstate", None) == "42P01"
 
 # Search widens from all words to any word only below this many results
 # (2026-10 benchmark: any-word searches over common words were 20-40x slower).
@@ -279,6 +292,24 @@ class KnowledgeRepository(Protocol):
     ) -> None: ...
 
     def page_problems(self, *, team_id: str, stale_before: datetime, limit: int) -> PageProblems: ...
+
+    def high_revision_pages(
+        self, *, team_id: str, min_revision: int = LOWEST_REVISION_MILESTONE, limit: int = 50
+    ) -> list[HighRevisionPage]: ...
+
+    def knowledge_base_stats(
+        self, *, team_id: str, min_revision: int = LOWEST_REVISION_MILESTONE, high_revision_limit: int = 50
+    ) -> KnowledgeBaseStats: ...
+
+    def team_knowledge_text_bytes(self, *, team_id: str) -> int: ...
+
+    def announced_revision_milestones(self, *, team_id: str) -> dict[str, int]: ...
+
+    def max_announced_revision_milestone(self, *, team_id: str, page_id: str) -> int: ...
+
+    def record_revision_milestone(
+        self, *, team_id: str, page_id: str, milestone: int, now: datetime
+    ) -> None: ...
 
     def export_rows(self, table: str) -> list[dict[str, Any]]: ...
 
@@ -486,6 +517,17 @@ class _RelationalKnowledgeRepository:
                 contribution_id TEXT NOT NULL DEFAULT '',
                 created_at_utc TEXT NOT NULL,
                 PRIMARY KEY (team_id, work_person_id, operation_id)
+            )
+            """,
+            # Durable marker of announced revision milestones (20/50/100) so restarts and
+            # 180-day access_notices pruning never re-announce an already-reported milestone.
+            f"""
+            CREATE TABLE IF NOT EXISTS {KNOWLEDGE_REVISION_MILESTONE_NOTICES_TABLE} (
+                team_id TEXT NOT NULL,
+                page_id TEXT NOT NULL,
+                milestone INTEGER NOT NULL,
+                announced_at_utc TEXT NOT NULL,
+                PRIMARY KEY (team_id, page_id, milestone)
             )
             """,
         ]
@@ -1792,12 +1834,190 @@ class _RelationalKnowledgeRepository:
                 """,
                 (team_id, team, PageStatus.ACTIVE.value, team_id, team, PageStatus.ACTIVE.value, int(limit)),
             ).fetchall()
+            # Curator team report covers active team pages at or above the lowest revision milestone (20),
+            # matching broken_links, stale_pages, and duplicate_pages status filtering.
+            high_rev = conn.execute(
+                f"""
+                SELECT slug, revision FROM knowledge_pages
+                WHERE team_id = {p} AND space = {p} AND status = {p} AND revision >= {p}
+                ORDER BY revision DESC, slug ASC LIMIT {p}
+                """,
+                (team_id, team, PageStatus.ACTIVE.value, LOWEST_REVISION_MILESTONE, int(limit)),
+            ).fetchall()
         return PageProblems(
             broken_links=[(f"{team}/{row[0]}", f"{team}/{row[1]}") for row in broken],
             stale_pages=[(f"{team}/{row[0]}", str(row[1])) for row in stale],
             pages_with_open_notes=[(f"{team}/{row[0]}", int(row[1])) for row in noted],
             duplicate_pages=[(f"{team}/{row[0]}", f"{team}/{row[1]}") for row in duplicates],
+            high_revision_pages=[(f"{team}/{row[0]}", int(row[1])) for row in high_rev],
         )
+
+    def high_revision_pages(
+        self, *, team_id: str, min_revision: int = LOWEST_REVISION_MILESTONE, limit: int = 50
+    ) -> list[HighRevisionPage]:
+        """All pages (team and personal, active and archived) at or above ``min_revision`` revisions."""
+
+        p = self._dialect.bind
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT page_id, team_id, space, slug, title, revision, status
+                    FROM knowledge_pages
+                    WHERE team_id = {p} AND revision >= {p}
+                    ORDER BY revision DESC, page_id ASC LIMIT {p}
+                    """,
+                    (team_id, int(min_revision), int(limit)),
+                ).fetchall()
+        except Exception as exc:
+            if _is_missing_table_error(exc):
+                return []
+            raise
+        return [self._high_revision_row(row) for row in rows]
+
+    @staticmethod
+    def _high_revision_row(row: Any) -> HighRevisionPage:
+        space = KnowledgeSpace(str(row[2]))
+        return HighRevisionPage(
+            page_id=str(row[0]),
+            team_id=str(row[1]),
+            space=space,
+            slug="" if space is KnowledgeSpace.PERSONAL else str(row[3]),
+            title="" if space is KnowledgeSpace.PERSONAL else str(row[4]),
+            revision=int(row[5]),
+            status=PageStatus(str(row[6])),
+        )
+
+    def knowledge_base_stats(
+        self, *, team_id: str, min_revision: int = LOWEST_REVISION_MILESTONE, high_revision_limit: int = 50
+    ) -> KnowledgeBaseStats:
+        """Total pages, UTF-8 text bytes (pages + revisions, active and archived), and high-revision pages."""
+
+        p = self._dialect.bind
+        page_expr = " + ".join(self._dialect.text_bytes(col) for col in _PAGE_TEXT_COLUMNS)
+        rev_expr = " + ".join(self._dialect.text_bytes(col) for col in _REVISION_TEXT_COLUMNS)
+        try:
+            with self._connect() as conn:
+                page_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*), COALESCE(SUM({page_expr}), 0),
+                           COALESCE(SUM(CASE WHEN revision >= {p} THEN 1 ELSE 0 END), 0)
+                    FROM knowledge_pages
+                    WHERE team_id = {p}
+                    """,
+                    (int(min_revision), team_id),
+                ).fetchone()
+                rev_row = conn.execute(
+                    f"SELECT COALESCE(SUM({rev_expr}), 0) FROM knowledge_revisions WHERE team_id = {p}",
+                    (team_id,),
+                ).fetchone()
+                high_rows = conn.execute(
+                    f"""
+                    SELECT page_id, team_id, space, slug, title, revision, status
+                    FROM knowledge_pages
+                    WHERE team_id = {p} AND revision >= {p}
+                    ORDER BY revision DESC, page_id ASC LIMIT {p}
+                    """,
+                    (team_id, int(min_revision), int(high_revision_limit)),
+                ).fetchall()
+        except Exception as exc:
+            if _is_missing_table_error(exc):
+                return KnowledgeBaseStats(
+                    page_count=0, text_bytes=0, high_revision_pages=(), high_revision_count=0
+                )
+            raise
+        page_count = int(page_row[0] or 0) if page_row else 0
+        page_bytes = int(page_row[1] or 0) if page_row else 0
+        high_revision_count = int(page_row[2] or 0) if page_row else 0
+        rev_bytes = int(rev_row[0] or 0) if rev_row else 0
+        high_pages = tuple(self._high_revision_row(row) for row in high_rows)
+        return KnowledgeBaseStats(
+            page_count=page_count,
+            text_bytes=page_bytes + rev_bytes,
+            high_revision_pages=high_pages,
+            high_revision_count=high_revision_count,
+        )
+
+    def team_knowledge_text_bytes(self, *, team_id: str) -> int:
+        """Total UTF-8 text bytes in team-space pages and all their revisions (active and archived)."""
+
+        p = self._dialect.bind
+        team = KnowledgeSpace.TEAM.value
+        page_expr = " + ".join(self._dialect.text_bytes(col) for col in _PAGE_TEXT_COLUMNS)
+        rev_expr = " + ".join(self._dialect.text_bytes(col) for col in _REVISION_TEXT_COLUMNS)
+        try:
+            with self._connect() as conn:
+                page_row = conn.execute(
+                    f"SELECT COALESCE(SUM({page_expr}), 0) FROM knowledge_pages WHERE team_id = {p} AND space = {p}",
+                    (team_id, team),
+                ).fetchone()
+                rev_row = conn.execute(
+                    f"SELECT COALESCE(SUM({rev_expr}), 0) FROM knowledge_revisions WHERE team_id = {p} AND space = {p}",
+                    (team_id, team),
+                ).fetchone()
+        except Exception as exc:
+            if _is_missing_table_error(exc):
+                return 0
+            raise
+        return int((page_row[0] or 0) if page_row else 0) + int((rev_row[0] or 0) if rev_row else 0)
+
+    def announced_revision_milestones(self, *, team_id: str) -> dict[str, int]:
+        """Highest announced milestone per ``page_id`` for ``team_id``."""
+
+        p = self._dialect.bind
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT page_id, MAX(milestone)
+                    FROM {KNOWLEDGE_REVISION_MILESTONE_NOTICES_TABLE}
+                    WHERE team_id = {p}
+                    GROUP BY page_id
+                    """,
+                    (team_id,),
+                ).fetchall()
+        except Exception as exc:
+            if _is_missing_table_error(exc):
+                return {}
+            raise
+        return {str(row[0]): int(row[1]) for row in rows if row[1] is not None}
+
+    def max_announced_revision_milestone(self, *, team_id: str, page_id: str) -> int:
+        """Highest announced milestone recorded for ``(team_id, page_id)`` (0 if none)."""
+
+        p = self._dialect.bind
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    f"""
+                    SELECT MAX(milestone)
+                    FROM {KNOWLEDGE_REVISION_MILESTONE_NOTICES_TABLE}
+                    WHERE team_id = {p} AND page_id = {p}
+                    """,
+                    (team_id, page_id),
+                ).fetchone()
+        except Exception as exc:
+            if _is_missing_table_error(exc):
+                return 0
+            raise
+        return int(row[0]) if row and row[0] is not None else 0
+
+    def record_revision_milestone(
+        self, *, team_id: str, page_id: str, milestone: int, now: datetime
+    ) -> None:
+        """Record that ``(team_id, page_id, milestone)`` was announced to administrators."""
+
+        p = self._dialect.bind
+        with self._write() as conn:
+            conn.execute(
+                f"""
+                INSERT INTO {KNOWLEDGE_REVISION_MILESTONE_NOTICES_TABLE}
+                    (team_id, page_id, milestone, announced_at_utc)
+                VALUES ({p}, {p}, {p}, {p})
+                ON CONFLICT (team_id, page_id, milestone) DO NOTHING
+                """,
+                (team_id, page_id, int(milestone), utc_text(now)),
+            )
 
     # -- write helpers ---------------------------------------------------------------------
 
