@@ -1,8 +1,37 @@
 """Golden behavioral and schema-size tests for turn-decision schema trimming.
 
 The golden fixture at ``tests/fixtures/turn_decision_schema_trim_golden.json``
-was recorded from unmodified base code before any schema-trimming edits. Every
-golden case exercises the full path from model-facing structured output through:
+started from unmodified base code (``release/0.10`` ``959d252b``) before any
+schema-trimming edits. Every other original base case remains untouched from
+``959d252b``; the intentional exceptions and post-base additions are:
+
+- Four base cases re-recorded on purpose because
+  ``turn_action_outbox_runtime._supply_reply_linkage`` now sets omitted
+  ``parent_task_id`` before outbox serialization, and the stale
+  ``secure_credential_request_parent_task_id_filled`` and
+  ``signup_automation_request_parent_task_id_filled`` repair records no longer
+  appear: ``lead_secure_credential_collection``, ``lead_signup_automation``,
+  ``compat_lead_credential_collection``, and ``compat_lead_signup_automation``.
+- Two base cases re-recorded on purpose because credential and signup
+  ``parent_task_id`` is now runtime-owned (a mismatched supplied value is still
+  accepted by Pydantic validation, then overwritten from the batch's source task
+  before outbox save with ``secure_credential_request_parent_task_id_corrected``
+  / ``signup_automation_request_parent_task_id_corrected``):
+  ``supplied_credential_runtime_fields_and_extra_compat`` and
+  ``supplied_signup_runtime_fields_and_extra_compat``.
+- Post-base cases added to cover role-scoped ``manager_escalation`` validation,
+  compatible/Fireworks variants, and incoming-``TaskQuery`` credential/signup
+  parent linkage: ``lead_delegate_task_with_manager_escalation``,
+  ``compat_lead_delegate_task_with_manager_escalation``,
+  ``compat_lead_manager_escalation``, ``compat_worker_noop``,
+  ``compat_worker_schedule_message_with_response``,
+  ``compat_worker_task_query``, ``fireworks_lead_delegate_task``,
+  ``fireworks_lead_schedule_message``,
+  ``lead_secure_credential_collection_from_task_query``, and
+  ``lead_signup_automation_from_task_query``.
+
+Every golden case exercises the full path from model-facing structured output
+through:
 
 1. ``model_validate`` (and ``to_model_agent_turn_decision`` on compatible wrappers)
 2. ``to_runtime_decision``
@@ -47,6 +76,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
+from jsonschema import Draft202012Validator
+from pydantic import ValidationError
 from strands.models._strict_schema import ensure_strict_json_schema
 from strands.models.anthropic import AnthropicModel
 from strands.models.bedrock import BedrockModel
@@ -79,6 +110,7 @@ from custom_agents.structured_llm_messages import (
     StructuredAgentTurnDecision,
     _CONTRACT_SCHEMA_DESCRIPTIONS,
     _HIDDEN_CONTRACT_SCHEMA_FIELDS,
+    _prune_unreferenced_defs,
     _strip_schema_titles,
     _validate_contract_schema_descriptions,
     _validate_hidden_contract_schema_fields,
@@ -189,6 +221,8 @@ def _make_incoming(kind: str) -> Task | TaskQuery:
 
 class _RepairCaptureAgent:
     """Minimal agent stub exercising the exact production helper methods."""
+
+    _history_task_id_for_content = UniversalAgent._history_task_id_for_content
 
     def __init__(self, *, is_team_lead: bool) -> None:
         self.is_team_lead = is_team_lead
@@ -1097,6 +1131,44 @@ GOLDEN_CASES: tuple[GoldenCase, ...] = (
             ],
         },
     ),
+    GoldenCase(
+        case_id="lead_secure_credential_collection_from_task_query",
+        model_cls=ModelAgentTurnDecision,
+        is_team_lead=True,
+        incoming_kind="incoming_query",
+        payload={
+            "selected_message_type": "AgentTurnDecision",
+            "actions": [
+                {
+                    "action_type": "secure_credential_collection_request",
+                    "secure_credential_collection_request": {
+                        "service_name": "Acme Cloud",
+                        "credential_key": "acme_api_token",
+                        "purpose": "Query Acme Cloud after worker question.",
+                    },
+                }
+            ],
+        },
+    ),
+    GoldenCase(
+        case_id="lead_signup_automation_from_task_query",
+        model_cls=ModelAgentTurnDecision,
+        is_team_lead=True,
+        incoming_kind="incoming_query",
+        payload={
+            "selected_message_type": "AgentTurnDecision",
+            "actions": [
+                {
+                    "action_type": "signup_automation_request",
+                    "signup_automation_request": {
+                        "service_name": "Acme Cloud",
+                        "signup_url": "https://acme.example.com/signup",
+                        "credential_key": "acme_signup",
+                    },
+                }
+            ],
+        },
+    ),
 )
 
 
@@ -1113,14 +1185,22 @@ def _run_golden_case(case: GoldenCase) -> dict[str, Any]:
     runtime_decision = parsed.to_runtime_decision()
     incoming = _make_incoming(case.incoming_kind)
     agent = _RepairCaptureAgent(is_team_lead=case.is_team_lead)
+    source_task_id = agent._history_task_id_for_content(incoming)
 
     outbox_actions: list[dict[str, Any]] = []
     comms_messages: list[dict[str, Any] | None] = []
     schedule_timings: list[dict[str, Any]] = []
 
     for action in runtime_decision.actions:
-        # Mirror turn_action_outbox_runtime._execute_turn_decision_outbox line 2250-2251.
-        turn_action_outbox_runtime._supply_reply_linkage(action, incoming)
+        # Mirror turn_action_outbox_runtime._execute_turn_decision_outbox.
+        asyncio.run(
+            turn_action_outbox_runtime._supply_reply_linkage(
+                action,
+                incoming,
+                source_task_id=source_task_id,
+                repair_recorder=agent._record_runtime_repair_anomaly,
+            )
+        )
         outbox_actions.append(action.model_dump(mode="json", exclude_none=True))
         comms = turn_action_outbox_runtime._comms_message_from_turn_action(agent, action)
         if comms is None:
@@ -1821,20 +1901,35 @@ def test_model_schemas_preserve_required_behavioral_description_phrases() -> Non
         assert "Required" in answer_desc and "task_response" in answer_desc
         assert "user-visible answer" in answer_desc.lower()
 
-    # expires_at must state timezone-aware UTC with an explicit offset (validator rejects naive datetimes).
+    # expires_at, continue_task, and secure_credential_collection_request must keep
+    # their behavioral rules across all lead models.
     for lead_cls in (
         ModelAgentTurnDecision,
         CompatibleModelAgentTurnDecision,
         FireworksModelAgentTurnDecision,
     ):
         by_action = _action_properties_by_type(specs[lead_cls]["inputSchema"]["json"])
-        expires_desc = by_action["secure_credential_collection_request"][
+        cred_field = by_action["secure_credential_collection_request"][
             "secure_credential_collection_request"
-        ]["properties"]["expires_at"]["description"]
+        ]
+        assert "user-confirmed" in cred_field["description"].lower()
+        assert "credential_deletion" in cred_field["description"]
+
+        cred_props = cred_field["properties"]
+        expires_desc = cred_props["expires_at"]["description"]
         assert "timezone-aware" in expires_desc.lower()
         assert "UTC" in expires_desc
         assert "offset" in expires_desc.lower() and "Z" in expires_desc
         assert "never offer a reminder instead" in expires_desc.lower()
+
+        continue_desc = cred_props["continue_task"]["description"]
+        assert "runtime answers the person itself" in continue_desc.lower()
+
+    # attachment_ids must keep the failure rule on disallowed ids across all five models.
+    for model_cls, spec in specs.items():
+        by_action = _action_properties_by_type(spec["inputSchema"]["json"])
+        att_desc = by_action["delegate_task"]["attachment_ids"]["description"]
+        assert "fails the delegation" in att_desc.lower(), (model_cls.__name__, att_desc)
 
     # manager_escalation keeps the specialist-only cue in canonical schemas.
     for canonical_cls in (ModelAgentTurnDecision, ModelWorkerTurnDecision):
@@ -1895,6 +1990,7 @@ def test_discriminated_union_and_compatible_action_types_intact() -> None:
             tag_prop = variant["properties"]["action_type"]
             assert "const" in tag_prop and isinstance(tag_prop["const"], str)
             assert "default" not in tag_prop
+            assert "action_type" in variant.get("required", [])
             consts.append(tag_prop["const"])
         assert len(consts) == len(variants) == len(set(consts))
         assert set(consts) == expected_types
@@ -1948,6 +2044,7 @@ def test_discriminated_union_and_compatible_action_types_intact() -> None:
             "actions"
         ]["items"]
         assert "oneOf" not in items
+        assert "action_type" in items.get("required", [])
         assert set(items["properties"]["action_type"]["enum"]) == expected_types
 
 
@@ -1981,6 +2078,410 @@ def test_strands_structured_output_tool_validates_all_golden_cases(
     tool_result, stored = asyncio.run(_run())
     assert tool_result["status"] == "success", tool_result
     assert isinstance(stored, case.model_cls)
+
+
+_GOLDEN_CASES_WITH_HIDDEN_FORBIDDEN_SCHEMA_FIELDS = frozenset(
+    {
+        "lead_delegate_task_with_manager_escalation",
+        "compat_lead_delegate_task_with_manager_escalation",
+        "supplied_schedule_created_at_only",
+    }
+)
+
+
+def test_sent_json_schema_validates_all_non_hidden_golden_payloads() -> None:
+    """Validate every golden payload against the exact Strands-sent JSON Schema (F7).
+
+    Only the golden cases that intentionally pass a hidden field on a closed
+    (additionalProperties=false) model may fail JSON Schema validation; every
+    other golden payload must validate cleanly against the sent schema.
+    """
+
+    validators = {
+        model_cls: Draft202012Validator(
+            convert_pydantic_to_tool_spec(model_cls)["inputSchema"]["json"]
+        )
+        for model_cls in ALL_MODEL_DECISION_CLASSES
+    }
+    refused: set[str] = set()
+    for case in GOLDEN_CASES:
+        errors = list(validators[case.model_cls].iter_errors(case.payload))
+        if errors:
+            refused.add(case.case_id)
+        else:
+            assert case.case_id not in _GOLDEN_CASES_WITH_HIDDEN_FORBIDDEN_SCHEMA_FIELDS, (
+                f"{case.case_id} was expected to be refused by the sent schema because it supplies a hidden field."
+            )
+
+    assert refused == _GOLDEN_CASES_WITH_HIDDEN_FORBIDDEN_SCHEMA_FIELDS
+
+    # Confirm the validator rejects a broken payload (missing required field).
+    broken_payload = {
+        "selected_message_type": "AgentTurnDecision",
+        "actions": [{"action_type": "delegate_task", "task": {}}],
+    }
+    assert list(validators[ModelAgentTurnDecision].iter_errors(broken_payload))
+
+
+def test_missing_action_type_rejected_by_sent_and_bedrock_strict_schemas() -> None:
+    """Omitting action_type fails sent JSON Schema, Bedrock strict schema, and Pydantic (F2)."""
+
+    sample_actions_without_tag: dict[type[Any], list[dict[str, Any]]] = {
+        ModelAgentTurnDecision: [
+            {"task": {"problem_statement": "Do work."}},
+            {
+                "task": {"problem_statement": "Escalate."},
+                "escalation": {"escalation_type": "needs_user_input"},
+            },
+            {"task": {"answer": "Done."}},
+            {"task_query": {"query_type": "request", "message": "Which one?"}},
+            {"scheduled_message": {"payload": {"problem_statement": "Run later."}}},
+            {
+                "secure_credential_collection_request": {
+                    "service_name": "Acme",
+                    "credential_key": "acme_key",
+                    "purpose": "Call Acme.",
+                }
+            },
+            {
+                "signup_automation_request": {
+                    "service_name": "Acme",
+                    "signup_url": "https://acme.example.com/signup",
+                    "credential_key": "acme_signup",
+                }
+            },
+            {"reason": "Nothing to do."},
+            {},
+        ],
+        ModelWorkerTurnDecision: [
+            {"task": {"problem_statement": "Do work."}},
+            {
+                "task": {"problem_statement": "Escalate."},
+                "escalation": {"escalation_type": "needs_user_input"},
+            },
+            {"task": {"answer": "Done."}},
+            {"task_query": {"query_type": "request", "message": "Which one?"}},
+            {"scheduled_message": {"payload": {"problem_statement": "Run later."}}},
+            {"reason": "Nothing to do."},
+            {},
+        ],
+        CompatibleModelAgentTurnDecision: [{"task": {"answer": "Done."}}, {}],
+        CompatibleWorkerTurnDecision: [{"task": {"answer": "Done."}}, {}],
+        FireworksModelAgentTurnDecision: [{"task": {"answer": "Done."}}, {}],
+    }
+
+    for model_cls, action_payloads in sample_actions_without_tag.items():
+        sent_schema = convert_pydantic_to_tool_spec(model_cls)["inputSchema"]["json"]
+        strict_bedrock = ensure_strict_json_schema(
+            sent_schema, require_all_properties=False
+        )
+        sent_validator = Draft202012Validator(sent_schema)
+        strict_validator = Draft202012Validator(strict_bedrock)
+
+        for action in action_payloads:
+            payload = {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [action],
+            }
+            assert list(sent_validator.iter_errors(payload)), (
+                f"{model_cls.__name__} sent schema unexpectedly accepted action without action_type: {action}"
+            )
+            assert list(strict_validator.iter_errors(payload)), (
+                f"{model_cls.__name__} Bedrock strict schema unexpectedly accepted action without action_type: {action}"
+            )
+            with pytest.raises(ValidationError):
+                model_cls.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "payload"),
+    [
+        # Empty actions list
+        (ModelAgentTurnDecision, {"selected_message_type": "AgentTurnDecision", "actions": []}),
+        (ModelWorkerTurnDecision, {"selected_message_type": "AgentTurnDecision", "actions": []}),
+        (CompatibleModelAgentTurnDecision, {"selected_message_type": "AgentTurnDecision", "actions": []}),
+        (CompatibleWorkerTurnDecision, {"selected_message_type": "AgentTurnDecision", "actions": []}),
+        (FireworksModelAgentTurnDecision, {"selected_message_type": "AgentTurnDecision", "actions": []}),
+        # Wrong selected_message_type
+        (
+            ModelAgentTurnDecision,
+            {"selected_message_type": "WrongType", "actions": [{"action_type": "noop"}]},
+        ),
+        (
+            CompatibleModelAgentTurnDecision,
+            {"selected_message_type": "WrongType", "actions": [{"action_type": "noop"}]},
+        ),
+        # Unknown action_type
+        (
+            ModelAgentTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [{"action_type": "not_a_real_action"}],
+            },
+        ),
+        (
+            CompatibleWorkerTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [{"action_type": "not_a_real_action"}],
+            },
+        ),
+        # Worker forbidden actions (credential form and signup automation)
+        (
+            ModelWorkerTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [
+                    {
+                        "action_type": "secure_credential_collection_request",
+                        "secure_credential_collection_request": {
+                            "service_name": "Acme",
+                            "credential_key": "acme_key",
+                            "purpose": "Forbidden for worker.",
+                        },
+                    }
+                ],
+            },
+        ),
+        (
+            ModelWorkerTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [
+                    {
+                        "action_type": "signup_automation_request",
+                        "signup_automation_request": {
+                            "service_name": "Acme",
+                            "signup_url": "https://acme.example.com/signup",
+                            "credential_key": "acme_signup",
+                        },
+                    }
+                ],
+            },
+        ),
+        (
+            CompatibleWorkerTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [
+                    {
+                        "action_type": "secure_credential_collection_request",
+                        "secure_credential_collection_request": {
+                            "service_name": "Acme",
+                            "credential_key": "acme_key",
+                            "purpose": "Forbidden for worker.",
+                        },
+                    }
+                ],
+            },
+        ),
+        (
+            CompatibleWorkerTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [
+                    {
+                        "action_type": "signup_automation_request",
+                        "signup_automation_request": {
+                            "service_name": "Acme",
+                            "signup_url": "https://acme.example.com/signup",
+                            "credential_key": "acme_signup",
+                        },
+                    }
+                ],
+            },
+        ),
+        # Unknown extra fields on closed (extra="forbid") models
+        (
+            ModelAgentTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [{"action_type": "noop"}],
+                "unexpected_top_level": True,
+            },
+        ),
+        (
+            ModelAgentTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [
+                    {
+                        "action_type": "delegate_task",
+                        "task": {"problem_statement": "Run.", "unknown_field": 1},
+                    }
+                ],
+            },
+        ),
+        # Schedule cannot specify schedule_id (create-only model payload)
+        (
+            ModelAgentTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [
+                    {
+                        "action_type": "schedule_message",
+                        "scheduled_message": {
+                            "schedule_id": "sched_existing_1",
+                            "payload": {"problem_statement": "Overwrite attempt."},
+                        },
+                    }
+                ],
+            },
+        ),
+        # Empty task_query rejected on canonical and compatible wrappers
+        (
+            ModelAgentTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [{"action_type": "task_query", "task_query": {}}],
+            },
+        ),
+        (
+            CompatibleModelAgentTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [{"action_type": "task_query", "task_query": {}}],
+            },
+        ),
+        (
+            CompatibleWorkerTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [{"action_type": "task_query", "task_query": {}}],
+            },
+        ),
+        # attachment_ids constraints: forbidden on non-delegate, blank id, >20 ids
+        (
+            ModelAgentTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [
+                    {
+                        "action_type": "delegate_task",
+                        "task": {"problem_statement": "Inspect."},
+                        "attachment_ids": ["   "],
+                    }
+                ],
+            },
+        ),
+        (
+            ModelAgentTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [
+                    {
+                        "action_type": "delegate_task",
+                        "task": {"problem_statement": "Inspect."},
+                        "attachment_ids": [f"att_{i}" for i in range(21)],
+                    }
+                ],
+            },
+        ),
+        (
+            CompatibleModelAgentTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [
+                    {
+                        "action_type": "task_response",
+                        "task": {"answer": "Done."},
+                        "attachment_ids": ["att_1"],
+                    }
+                ],
+            },
+        ),
+        # Naive expires_at without timezone offset rejected
+        (
+            ModelAgentTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [
+                    {
+                        "action_type": "secure_credential_collection_request",
+                        "secure_credential_collection_request": {
+                            "service_name": "Acme",
+                            "credential_key": "acme_key",
+                            "purpose": "Temporary access.",
+                            "expires_at": "2026-12-31T23:59:00",
+                        },
+                    }
+                ],
+            },
+        ),
+        # check_back_after_minutes out of range
+        (
+            ModelAgentTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [
+                    {
+                        "action_type": "delegate_task",
+                        "task": {"problem_statement": "Run."},
+                        "check_back_after_minutes": 0,
+                    }
+                ],
+            },
+        ),
+        # reason on non-noop action in compatible wrapper
+        (
+            CompatibleModelAgentTurnDecision,
+            {
+                "selected_message_type": "AgentTurnDecision",
+                "actions": [
+                    {
+                        "action_type": "task_response",
+                        "task": {"answer": "Done."},
+                        "reason": "Not a noop.",
+                    }
+                ],
+            },
+        ),
+    ],
+)
+def test_model_turn_decisions_refuse_base_invalid_payloads(
+    model_cls: type[Any],
+    payload: dict[str, Any],
+) -> None:
+    """Inputs refused by base validation remain refused after schema trimming (F8)."""
+
+    with pytest.raises(ValidationError):
+        model_cls.model_validate(payload)
+
+
+def test_prune_unreferenced_defs_respects_identifier_maps_and_skips_literal_data() -> None:
+    """_prune_unreferenced_defs walks property names default/const/enum/examples while ignoring literal data (F9)."""
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "default": {"$ref": "#/$defs/DefaultModel"},
+            "const": {"$ref": "#/$defs/ConstModel"},
+            "enum": {"$ref": "#/$defs/EnumModel"},
+            "examples": {"$ref": "#/$defs/ExamplesModel"},
+            "note": {
+                "type": "string",
+                "examples": [{"$ref": "#/$defs/UnusedLiteralExampleRef"}],
+                "default": {"$ref": "#/$defs/UnusedLiteralDefaultRef"},
+            },
+        },
+        "$defs": {
+            "DefaultModel": {"type": "object"},
+            "ConstModel": {"type": "object"},
+            "EnumModel": {"type": "object"},
+            "ExamplesModel": {"type": "object"},
+            "UnusedLiteralExampleRef": {"type": "object"},
+            "UnusedLiteralDefaultRef": {"type": "object"},
+            "UnreferencedModel": {"type": "object"},
+        },
+    }
+
+    pruned = _prune_unreferenced_defs(schema, ref_prefix="#/$defs/")
+    assert set(pruned["$defs"].keys()) == {
+        "DefaultModel",
+        "ConstModel",
+        "EnumModel",
+        "ExamplesModel",
+    }
 
 
 @pytest.mark.parametrize("model_cls", ALL_MODEL_DECISION_CLASSES)

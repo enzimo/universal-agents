@@ -3914,15 +3914,19 @@ place while leaving internal message contracts (`custom_messages/contracts/`),
   `examples`).
 - OpenAPI `discriminator` blocks (whose `#/$defs/...` mapping pointers break
   when Strands flattens `$defs`) and redundant `default` values beside each
-  `oneOf` variant's `action_type` `const` are omitted; every variant remains
-  uniquely identified by `action_type.const`.
+  `oneOf` variant's `action_type` `const` are omitted, and `action_type` is
+  added to every `oneOf` variant's `required` list so every variant remains
+  strictly and uniquely identified by `action_type.const`.
 - Runtime-owned or constant fields are hidden from JSON Schema only via
   `_HIDDEN_CONTRACT_SCHEMA_FIELDS` (validated fail-fast at import time, with
   orphaned `$defs` pruned) and `SkipJsonSchema` (`ModelTaskAnswer.message_class`,
   `ModelScheduledMessagePayload.created_at`). `turn_action_outbox_runtime._supply_reply_linkage`
-  sets omitted `parent_task_id` on `SecureCredentialCollectionAction` and
-  `SignupAutomationAction` before durable outbox serialization, matching
-  `TaskResponseAction` and `TaskQueryAction`.
+  enforces the batch's source task (`_history_task_id_for_content`, regardless
+  of incoming message type) as `parent_task_id` on
+  `SecureCredentialCollectionAction` and `SignupAutomationAction` before durable
+  outbox serialization and before dispatch: missing or empty values are filled
+  quietly, and a non-empty supplied value that differs is overwritten with a
+  `*_parent_task_id_corrected` repair anomaly.
 - Embedded contract descriptions are shortened for the model schema via
   `_CONTRACT_SCHEMA_DESCRIPTIONS` (validated fail-fast against real, visible
   fields, and pinned in `tests/test_turn_decision_schema_trim.py` against the

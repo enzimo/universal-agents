@@ -2441,6 +2441,93 @@
       "summary_for_history": null
     }
   },
+  "lead_secure_credential_collection_from_task_query": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "automation_steps": [],
+          "continue_task": false,
+          "credential_key": "acme_api_token",
+          "credential_request_id": "<gen:cred_req>",
+          "display_name": null,
+          "expires_at": null,
+          "fields": [],
+          "flow": "credential_collection",
+          "message_class": "SecureCredentialCollectionRequest",
+          "parent_task_id": "task_in_parent",
+          "purpose": "Query Acme Cloud after worker question.",
+          "request_type": "request",
+          "save_template_variant_on_approval": false,
+          "service_name": "Acme Cloud",
+          "signup_url": null,
+          "source": null,
+          "source_item_id": null,
+          "source_item_name": null,
+          "store_target": "default",
+          "template_reference": null,
+          "template_variant": null,
+          "user_approved": false
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "secure_credential_collection_request",
+        "secure_credential_collection_request": {
+          "automation_steps": [],
+          "continue_task": false,
+          "credential_key": "acme_api_token",
+          "credential_request_id": "<gen:cred_req>",
+          "fields": [],
+          "flow": "credential_collection",
+          "message_class": "SecureCredentialCollectionRequest",
+          "parent_task_id": "task_in_parent",
+          "purpose": "Query Acme Cloud after worker question.",
+          "request_type": "request",
+          "save_template_variant_on_approval": false,
+          "service_name": "Acme Cloud",
+          "store_target": "default",
+          "user_approved": false
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "secure_credential_collection_request",
+          "secure_credential_collection_request": {
+            "automation_steps": [],
+            "continue_task": false,
+            "credential_key": "acme_api_token",
+            "credential_request_id": "<gen:cred_req>",
+            "display_name": null,
+            "expires_at": null,
+            "fields": [],
+            "flow": "credential_collection",
+            "message_class": "SecureCredentialCollectionRequest",
+            "parent_task_id": "task_in_parent",
+            "purpose": "Query Acme Cloud after worker question.",
+            "request_type": "request",
+            "save_template_variant_on_approval": false,
+            "service_name": "Acme Cloud",
+            "signup_url": null,
+            "source": null,
+            "source_item_id": null,
+            "source_item_name": null,
+            "store_target": "default",
+            "template_reference": null,
+            "template_variant": null,
+            "user_approved": false
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
   "lead_signup_automation": {
     "comms_messages": [
       {
@@ -2508,6 +2595,70 @@
             "signup_url": "https://acme.example.com/signup",
             "store_target": "default",
             "user_approved": true
+          }
+        }
+      ],
+      "selected_message_type": "AgentTurnDecision",
+      "summary_for_history": null
+    }
+  },
+  "lead_signup_automation_from_task_query": {
+    "comms_messages": [
+      {
+        "message_class": "CommsMessage",
+        "msg_content": {
+          "automation_steps": [],
+          "credential_key": "acme_signup",
+          "desired_username": null,
+          "message_class": "SignupAutomationRequest",
+          "parent_task_id": "task_in_parent",
+          "password_field_name": "password",
+          "request_type": "request",
+          "service_name": "Acme Cloud",
+          "signup_request_id": "<gen:signup_req>",
+          "signup_url": "https://acme.example.com/signup",
+          "store_target": "default",
+          "user_approved": false
+        },
+        "msg_meta": null
+      }
+    ],
+    "outbox_actions": [
+      {
+        "action_type": "signup_automation_request",
+        "signup_automation_request": {
+          "automation_steps": [],
+          "credential_key": "acme_signup",
+          "message_class": "SignupAutomationRequest",
+          "parent_task_id": "task_in_parent",
+          "password_field_name": "password",
+          "request_type": "request",
+          "service_name": "Acme Cloud",
+          "signup_request_id": "<gen:signup_req>",
+          "signup_url": "https://acme.example.com/signup",
+          "store_target": "default",
+          "user_approved": false
+        }
+      }
+    ],
+    "repairs": [],
+    "runtime_decision": {
+      "actions": [
+        {
+          "action_type": "signup_automation_request",
+          "signup_automation_request": {
+            "automation_steps": [],
+            "credential_key": "acme_signup",
+            "desired_username": null,
+            "message_class": "SignupAutomationRequest",
+            "parent_task_id": "task_in_parent",
+            "password_field_name": "password",
+            "request_type": "request",
+            "service_name": "Acme Cloud",
+            "signup_request_id": "<gen:signup_req>",
+            "signup_url": "https://acme.example.com/signup",
+            "store_target": "default",
+            "user_approved": false
           }
         }
       ],
@@ -2981,7 +3132,7 @@
           "fields": [],
           "flow": "credential_collection",
           "message_class": "SecureCredentialCollectionRequest",
-          "parent_task_id": "task_custom_parent",
+          "parent_task_id": "task_in_top",
           "purpose": "Read Acme.",
           "request_type": "request",
           "save_template_variant_on_approval": false,
@@ -3009,7 +3160,7 @@
           "fields": [],
           "flow": "credential_collection",
           "message_class": "SecureCredentialCollectionRequest",
-          "parent_task_id": "task_custom_parent",
+          "parent_task_id": "task_in_top",
           "purpose": "Read Acme.",
           "request_type": "request",
           "save_template_variant_on_approval": false,
@@ -3019,7 +3170,9 @@
         }
       }
     ],
-    "repairs": [],
+    "repairs": [
+      "secure_credential_request_parent_task_id_corrected"
+    ],
     "runtime_decision": {
       "actions": [
         {
@@ -3034,7 +3187,7 @@
             "fields": [],
             "flow": "credential_collection",
             "message_class": "SecureCredentialCollectionRequest",
-            "parent_task_id": "task_custom_parent",
+            "parent_task_id": "task_in_top",
             "purpose": "Read Acme.",
             "request_type": "request",
             "save_template_variant_on_approval": false,
@@ -3331,7 +3484,7 @@
           "credential_key": "acme_signup",
           "desired_username": null,
           "message_class": "SignupAutomationRequest",
-          "parent_task_id": "task_custom_parent",
+          "parent_task_id": "task_in_top",
           "password_field_name": "password",
           "request_type": "request",
           "service_name": "Acme",
@@ -3350,7 +3503,7 @@
           "automation_steps": [],
           "credential_key": "acme_signup",
           "message_class": "SignupAutomationRequest",
-          "parent_task_id": "task_custom_parent",
+          "parent_task_id": "task_in_top",
           "password_field_name": "password",
           "request_type": "request",
           "service_name": "Acme",
@@ -3361,7 +3514,9 @@
         }
       }
     ],
-    "repairs": [],
+    "repairs": [
+      "signup_automation_request_parent_task_id_corrected"
+    ],
     "runtime_decision": {
       "actions": [
         {
@@ -3371,7 +3526,7 @@
             "credential_key": "acme_signup",
             "desired_username": null,
             "message_class": "SignupAutomationRequest",
-            "parent_task_id": "task_custom_parent",
+            "parent_task_id": "task_in_top",
             "password_field_name": "password",
             "request_type": "request",
             "service_name": "Acme",

@@ -378,7 +378,7 @@ _CONTRACT_SCHEMA_DESCRIPTIONS: Mapping[
             "user_approved": "User approved this request.",
             "continue_task": (
                 "True to resume this task after form submission; "
-                "false when the form completes the request."
+                "false when the form completes the request and the runtime answers the person itself."
             ),
             "expires_at": (
                 "Proposed timezone-aware UTC ISO-8601 auto-delete time with offset (e.g. Z) "
@@ -459,18 +459,38 @@ def _strip_schema_titles(schema: JsonSchemaValue) -> JsonSchemaValue:
     return out
 
 
-def _collect_def_refs(node: Any, seen: set[str], *, ref_prefix: str) -> None:
+def _record_schema_ref(node: dict[str, Any], seen: set[str], *, ref_prefix: str) -> None:
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref.startswith(ref_prefix):
+        seen.add(ref[len(ref_prefix) :])
+
+
+def _collect_def_refs(
+    node: Any,
+    seen: set[str],
+    *,
+    ref_prefix: str,
+    in_identifier_map: bool = False,
+) -> None:
     if isinstance(node, dict):
-        ref = node.get("$ref")
-        if isinstance(ref, str) and ref.startswith(ref_prefix):
-            seen.add(ref[len(ref_prefix) :])
+        if not in_identifier_map:
+            _record_schema_ref(node, seen, ref_prefix=ref_prefix)
         for key, value in node.items():
-            if key in _SCHEMA_LITERAL_DATA_KEYS:
+            if not in_identifier_map and key in _SCHEMA_LITERAL_DATA_KEYS:
                 continue
-            _collect_def_refs(value, seen, ref_prefix=ref_prefix)
+            _collect_def_refs(
+                value,
+                seen,
+                ref_prefix=ref_prefix,
+                in_identifier_map=(
+                    not in_identifier_map and key in _SCHEMA_IDENTIFIER_MAP_KEYS
+                ),
+            )
     elif isinstance(node, list):
         for item in node:
-            _collect_def_refs(item, seen, ref_prefix=ref_prefix)
+            _collect_def_refs(
+                item, seen, ref_prefix=ref_prefix, in_identifier_map=False
+            )
 
 
 def _prune_unreferenced_defs(
@@ -539,15 +559,35 @@ def _apply_schema_descriptions(
             prop["description"] = field_desc
 
 
+def _normalize_union_variant_tag(target: JsonSchemaValue, prop_name: str) -> None:
+    """Drop redundant tag default beside const and require the tag property."""
+
+    props = target.get("properties")
+    if not isinstance(props, dict):
+        return
+    tag_schema = props.get(prop_name)
+    if not (isinstance(tag_schema, dict) and "const" in tag_schema):
+        return
+    if tag_schema.get("default") == tag_schema["const"]:
+        tag_schema.pop("default", None)
+    required = target.get("required")
+    if isinstance(required, list):
+        if prop_name not in required:
+            required.append(prop_name)
+    else:
+        target["required"] = [prop_name]
+
+
 class _TurnDecisionJsonSchema(GenerateJsonSchema):
     """Presentation-only JSON Schema generator for model-facing turn decisions.
 
     Strips Pydantic's automatic ``title`` annotations, hides runtime-owned
     fields on embedded contract models (``_HIDDEN_CONTRACT_SCHEMA_FIELDS``),
     shortens embedded contract descriptions (``_CONTRACT_SCHEMA_DESCRIPTIONS``),
-    and drops OpenAPI ``discriminator`` blocks plus redundant ``default`` beside
-    each union variant's ``action_type`` ``const``, while leaving internal
-    message contracts and Pydantic validation unchanged.
+    drops OpenAPI ``discriminator`` blocks plus redundant ``default`` beside
+    each union variant's ``action_type`` ``const``, and marks ``action_type``
+    required on every union variant, while leaving internal message contracts
+    and Pydantic validation unchanged.
     """
 
     hidden_contract_fields: Mapping[type[BaseModel], frozenset[str]] = (
@@ -589,19 +629,10 @@ class _TurnDecisionJsonSchema(GenerateJsonSchema):
         )
         if isinstance(prop_name, str):
             for choice in json_schema.get("oneOf", ()):
-                if not isinstance(choice, dict):
-                    continue
-                target = self.resolve_ref_schema(choice)
-                props = target.get("properties")
-                if not isinstance(props, dict):
-                    continue
-                tag_schema = props.get(prop_name)
-                if (
-                    isinstance(tag_schema, dict)
-                    and "const" in tag_schema
-                    and tag_schema.get("default") == tag_schema["const"]
-                ):
-                    tag_schema.pop("default", None)
+                if isinstance(choice, dict):
+                    _normalize_union_variant_tag(
+                        self.resolve_ref_schema(choice), prop_name
+                    )
         return json_schema
 
     def generate(
@@ -1103,7 +1134,12 @@ class StructuredLLMResponse(BaseModel):
 # text on every model-facing delegation variant and the runtime action.
 DELEGATION_ATTACHMENT_IDS_DESCRIPTION = (
     f"Attachment ids for the delegated task (never file paths, max {INVENTORY_LIMIT}). "
-    "Leave it out to send this task's own files; [] sends none; a list sends exactly those files."
+    "Leave it out to send this task's own files; [] sends none; a list sends exactly those files. "
+    "An id this task may not use fails the delegation."
+)
+_SECURE_CREDENTIAL_COLLECTION_REQUEST_DESCRIPTION = (
+    "Gateway credential collection, signup, or deletion request. "
+    "Use flow='credential_deletion' for user-confirmed deletion forms."
 )
 # One id as a model names it: surrounding spaces removed, never empty.
 DelegatedAttachmentId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -1267,7 +1303,7 @@ class ModelSecureCredentialCollectionAction(_ModelTurnSchemaBase):
 
     action_type: Literal["secure_credential_collection_request"] = "secure_credential_collection_request"
     secure_credential_collection_request: SecureCredentialCollectionRequest = Field(
-        description="Gateway credential collection, signup, or deletion request."
+        description=_SECURE_CREDENTIAL_COLLECTION_REQUEST_DESCRIPTION
     )
 
     def to_runtime_action(self) -> "SecureCredentialCollectionAction":
@@ -1504,7 +1540,7 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
     scheduled_message: Optional[Dict[str, Any]] = Field(default=None, description="New schedule payload.")
     secure_credential_collection_request: Optional[SecureCredentialCollectionRequest] = Field(
         default=None,
-        description="Gateway credential collection, signup, or deletion request.",
+        description=_SECURE_CREDENTIAL_COLLECTION_REQUEST_DESCRIPTION,
     )
     signup_automation_request: Optional[Dict[str, Any]] = Field(
         default=None,
