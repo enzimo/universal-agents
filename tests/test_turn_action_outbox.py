@@ -14,7 +14,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from assistant_gateway.config import _migrate_instance_config_dict
 from config_loader import _migrate_config_dict
 from tests.task_work_support import bind_task
-from tests.task_work_support import strands_parts
 from custom_agents.structured_llm_messages import (
     DelegateTaskAction,
     ModelAgentTurnDecision,
@@ -35,7 +34,6 @@ from custom_agents.provider_error_runtime import (
 )
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.pending_work_runtime import close_pending_work
-from custom_tools.tool_stop import ToolStop
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.credentials_v1 import (
@@ -2552,143 +2550,59 @@ def test_a_cancel_after_the_outbox_dispatched_leaves_the_note_released(tmp_path)
     assert decision_note not in _saved_note(tmp_path, parent.task_id)
 
 
-def test_an_approval_pause_keeps_the_note_until_the_resumed_turns_decision(tmp_path) -> None:
-    """A paused turn is mid-work: its note stays saved (a restart that loses
-    the live session gives the fresh turn the note again), and the resumed
-    turn's recorded decision releases it."""
+def test_a_durable_wait_pause_releases_consumed_note_and_keeps_new_wait_note_until_resumed_decision(tmp_path) -> None:
+    """A durable wait ends this turn cleanly: it records its turn work and releases
+    the consumed start note before WAITING is saved (so a fast resolution cannot
+    race and the next fresh turn won't re-read stale notes), and the new wait's
+    resume note stays saved until the fresh resumed turn records its decision."""
     import dataclasses
-
-    from custom_agents import task_steering_runtime
-    from custom_messages.contracts.task_v1 import TaskSteering
-    from custom_messages.enums import TaskSteeringType
+    from custom_agents.durable_wait_runtime import DurableWaitPaused, pause_for_durable_wait
+    from custom_tools.runtime_context import request_durable_wait
 
     manager = _make_task_manager(tmp_path)
     parent = _add_active_parent_task(manager)
     setup_note = "The tool setup this task paused for ended while the task was paused. Continue the task."
     manager.append_runtime_resume_directive(parent.task_id, setup_note)
     agent = _make_agent(tmp_path, task_manager=manager)
-    handed: dict[str, object] = {}
 
-    async def model_call(_prompt, **_kwargs):
-        return SimpleNamespace(stop_reason="interrupt", structured_output=None)
+    async def model_call_pause(_prompt, **_kwargs):
+        request_durable_wait(
+            kind="access_request",
+            wait_id="areq_pause",
+            reason={"kind": "access_request", "access_request_id": "areq_pause"},
+            tool_name="request_access",
+        )
+        return SimpleNamespace(stop_reason="end_turn", structured_output=None)
 
-    async def pause_for_approval(**kwargs):
-        handed.update(kwargs)
-        return TaskSteering(steering_type=TaskSteeringType.INTERRUPT_REQUEST, target_task_id=parent.task_id)
-
-    executor = _turn_on_the_real_outbox(agent, manager, model_call)
-    executor.effects = dataclasses.replace(executor.effects, send_interrupt_request_for_result=pause_for_approval)
+    executor = _turn_on_the_real_outbox(agent, manager, model_call_pause)
+    executor.effects = dataclasses.replace(
+        executor.effects,
+        pause_for_durable_wait=lambda **kwargs: pause_for_durable_wait(agent, **kwargs),
+    )
     info = manager.get_task_info(parent.task_id)
-    asyncio.run(executor.process_llm_interaction(parent, info.header, info.meta))
-    assert setup_note in _saved_note(tmp_path, parent.task_id)  # still saved while the task waits
-    start_notes = handed["start_notes"]
-    assert start_notes is not None and start_notes.resume_directive == setup_note
+    paused = asyncio.run(executor.process_llm_interaction(parent, info.header, info.meta))
+    assert isinstance(paused, DurableWaitPaused)
+    assert setup_note not in _saved_note(tmp_path, parent.task_id)  # consumed start note released before WAITING
 
-    # The decision arrives: the live session resumes and its decision is recorded.
-    resumed_strands_agent = SimpleNamespace(
-        invoke_async=AsyncMock(
-            return_value=SimpleNamespace(
-                stop_reason="end_turn",
-                structured_output=StructuredAgentTurnDecision(
-                    actions=[
-                        TaskResponseAction(
-                            task=StructuredTaskPayload(task_type=MessageMetaType.RESPONSE, answer="Set up and done.")
-                        )
-                    ]
-                ),
-            )
-        )
-    )
-    session = task_steering_runtime.StrandsInterruptedTurnSession(
-        task_id=parent.task_id,
-        strands=strands_parts(resumed_strands_agent),
-        invoke_kwargs={},
-        callback_handler=lambda **_: None,
-        full_prompt="",
-        msg_content=parent,
-        msg_header=info.header,
-        msg_meta=info.meta,
-        created_at=_now(),
-        interrupts=[],
-        start_notes=start_notes,
-    )
-    object.__setattr__(agent, "_apply_task_processing_result", AsyncMock())
-    steering = TaskSteering(steering_type=TaskSteeringType.INTERRUPT_RESPONSE, target_task_id=parent.task_id)
-    tool_stop = ToolStop(agent_id=agent.id, task_id=parent.task_id)
-    asyncio.run(
-        task_steering_runtime._run_resumed_turn(
-            agent, session, steering, info, [{"interruptResponse": {}}], tool_stop
-        )
-    )
-    assert setup_note not in _saved_note(tmp_path, parent.task_id)
-
-
-def test_a_resumed_approval_turn_cancelled_at_shutdown_ends_its_tool_work_and_keeps_its_note(tmp_path) -> None:
-    """Both rules meet here: a cancelled turn ends its commands (task stop), and a
-    turn cancelled before its decision is recorded keeps the note it read."""
-    from custom_agents import task_steering_runtime
-    from custom_agents.task_runtime_state import TurnStartNotes
-    from custom_messages.contracts.task_v1 import TaskSteering, TaskSteeringInterruptRecord
-    from custom_messages.enums import TaskSteeringType
-
-    manager = _make_task_manager(tmp_path)
-    parent = _add_active_parent_task(manager)
+    # When the wait resolves, a new resume note is saved and stays until the resumed turn records its decision.
     manager.append_runtime_resume_directive(parent.task_id, ACCESS_NOTE)
-    info = manager.get_task_info(parent.task_id)
-    stops: list[ToolStop] = []
+    assert ACCESS_NOTE in _saved_note(tmp_path, parent.task_id)
 
-    async def scenario() -> None:
-        model_called = asyncio.Event()
-
-        async def resumed_model_call(_prompt, **_kwargs):
-            model_called.set()
-            await asyncio.Event().wait()
-
-        session = task_steering_runtime.StrandsInterruptedTurnSession(
-            task_id=parent.task_id,
-            strands=strands_parts(SimpleNamespace(invoke_async=resumed_model_call)),
-            invoke_kwargs={},
-            callback_handler=lambda **_: None,
-            full_prompt="",
-            msg_content=parent,
-            msg_header=info.header,
-            msg_meta=info.meta,
-            created_at=_now(),
-            interrupts=[TaskSteeringInterruptRecord(interrupt_id="interrupt_1", reason={"access_request_id": "areq_1"})],
-            start_notes=TurnStartNotes(parent.task_id, resume_directive=ACCESS_NOTE),
+    async def model_call_finish(_prompt, **_kwargs):
+        return SimpleNamespace(
+            stop_reason="end_turn",
+            structured_output=StructuredAgentTurnDecision(
+                actions=[
+                    TaskResponseAction(
+                        task=StructuredTaskPayload(task_type=MessageMetaType.RESPONSE, answer="Set up and done.")
+                    )
+                ]
+            ),
         )
-        steering = TaskSteering(
-            steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
-            target_task_id=parent.task_id,
-            interrupt_responses=[
-                {"interrupt_id": "interrupt_1", "response": {"access_request_id": "areq_1", "status": "granted"}}
-            ],
-        )
-        agent = SimpleNamespace(
-            id="agent_id_manager",
-            name="manager",
-            task_manager=manager,
-            _interrupted_turn_sessions={parent.task_id: session},
-            _pending_interrupt_responses={parent.task_id: steering},
-            _strands_agent=None,
-            _strands_agent_replacement_required=False,
-            _set_active_execution_context=lambda task_id: stops.append(
-                ToolStop(agent_id="agent_id_manager", task_id=task_id)
-            )
-            or stops[-1],
-            _clear_active_execution_context=lambda: None,
-            _refresh_self_agent_state=AsyncMock(),
-            _logger=logging.getLogger("test_turn_action_outbox"),
-        )
-        resumed = asyncio.create_task(task_steering_runtime.resume_interrupted_task_turn(agent, parent.task_id))
-        await asyncio.wait_for(model_called.wait(), 5)
-        resumed.cancel()  # shutdown cancels the resumed turn before its decision
-        with pytest.raises(asyncio.CancelledError):
-            await resumed
 
-    asyncio.run(scenario())
-    assert stops and stops[0].reason == "turn_cancelled"  # its tool work was ended
-    assert ACCESS_NOTE in _saved_note(tmp_path, parent.task_id)  # and its note kept
+    executor_resumed = _turn_on_the_real_outbox(agent, manager, model_call_finish)
+    asyncio.run(executor_resumed.process_llm_interaction(parent, info.header, info.meta))
+    assert ACCESS_NOTE not in _saved_note(tmp_path, parent.task_id)
 
 
 def test_a_recorded_batch_and_its_released_note_are_saved_together(tmp_path) -> None:

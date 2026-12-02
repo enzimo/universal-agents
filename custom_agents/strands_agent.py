@@ -113,6 +113,7 @@ from custom_agents.automation_runtime import handle_automation_message
 from custom_agents.agent_instructions import MESSAGE_FILL_NAME
 from custom_agents.agent_result_transformers import load_agent_result_transformer
 from custom_agents.agent_state_store import AgentStateStore
+from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
 from custom_agents.conversation_runtime import (
     build_conversation_prompt_context,
     build_turn_summary,
@@ -259,9 +260,7 @@ from custom_agents.turn_action_refusal import TurnActionRefused
 from custom_agents.turn_failure_runtime import fail_task_after_turn_error
 from custom_agents.task_wait_limit import MAX_WAITS_PER_TASK
 from custom_agents.task_steering_runtime import (
-    StrandsInterruptedTurnSession,
     handle_task_steering_message,
-    resume_interrupted_task_turn,
 )
 from custom_agents.pool_intake import mailbox_has_room, may_take_pool_task
 from custom_agents.provider_limits import handle_delegated_provider_limit
@@ -1324,12 +1323,6 @@ class UniversalAgent(BaseModel):
         default=None
     )
     _pending_proactive_task_steering: Dict[str, List[TaskSteering]] = PrivateAttr(
-        default_factory=dict
-    )
-    _pending_interrupt_responses: Dict[str, TaskSteering] = PrivateAttr(
-        default_factory=dict
-    )
-    _interrupted_turn_sessions: Dict[str, StrandsInterruptedTurnSession] = PrivateAttr(
         default_factory=dict
     )
     _processed_task_steering_ids: set[str] = PrivateAttr(default_factory=set)
@@ -5579,13 +5572,6 @@ class UniversalAgent(BaseModel):
             self, *args, **kwargs
         )
 
-    async def _resume_interrupted_task_turn(self, task_id: str):
-        lane = await lane_of(self, task_id)
-        if self._execution_lanes.lane_busy(lane) and not self._execution_lanes.owned_by_current_task(lane):
-            return None
-        async with self._execution_scope(lane):
-            return await resume_interrupted_task_turn(self, task_id)
-
     async def _handle_task_response(self, *args, **kwargs):
         return await task_message_runtime._handle_task_response(self, *args, **kwargs)
 
@@ -6076,6 +6062,9 @@ class UniversalAgent(BaseModel):
                     is_plan_step_task=self.task_manager.is_plan_step_task,
                     summarize_task_history_markdown=self.task_manager.summarize_task_history_markdown,
                     objective_work_coordinator=self.task_manager.objective_work_coordinator,
+                    get_human_interaction_blocker=partial(
+                        get_human_interaction_blocker, self.task_manager
+                    ),
                 ),
                 effects=TurnRuntimeEffects(
                     clear_active_execution_context=self._clear_active_execution_context,
@@ -6127,13 +6116,11 @@ class UniversalAgent(BaseModel):
                             self, task_id
                         )
                     ),
-                    send_interrupt_request_for_result=lambda **kwargs: (
-                        task_steering_runtime.send_interrupt_request_for_result(
-                            self, **kwargs
-                        )
-                    ),
                     pause_for_durable_wait=lambda **kwargs: (
                         durable_wait_runtime.pause_for_durable_wait(self, **kwargs)
+                    ),
+                    replace_corrupted_strands_agent=lambda: (
+                        task_steering_runtime.replace_strands_agent_for_current_turn(self)
                     ),
                     transform_result=self._transform_turn_result,
                     publish=lambda **kwargs: self.team_comms.send_message(**kwargs),
@@ -6180,7 +6167,7 @@ class UniversalAgent(BaseModel):
 
     async def process_llm_interaction(
         self, msg_content: ContentType, msg_header: MessageHeader, msg_meta: MessageMeta
-    ) -> ContentType:
+    ) -> ContentType | durable_wait_runtime.DurableWaitPaused:
         """Run one model turn for ``msg_content`` inside its task's handling.
 
         The caller binds the task's work record (``runtime_context.task_work``)

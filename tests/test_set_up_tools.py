@@ -431,8 +431,6 @@ def _restarted(lead, tmp_path: Path) -> SimpleNamespace:
         **{
             **state,
             "task_manager": manager,
-            "_interrupted_turn_sessions": {},
-            "_pending_interrupt_responses": {},
             "_pending_work_task": None,
             "_logger": logging.getLogger("test.set_up_tools.restart"),
             # What restart recovery reads (runtime_recovery.recover_runtime_after_restart).
@@ -933,3 +931,219 @@ async def test_recovery_and_a_copy_of_a_result_whose_handling_failed_resume_the_
     assert _page_on_its_step(lead, github.setup_request_id)[1] == "completed"
     assert _github_history(lead) == ["Setup page (sign_in) for cli:github: completed."]
     assert github.setup_request_id in the_run(lead).results_handled
+
+
+# -- C22 & C23: unpausable turns and wait-pair compatibility ----------------------------------
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["auth_on", "auth_off"])
+def test_c23_set_up_tools_in_unpausable_turn_refuses_without_side_effects(
+    tmp_path: Path, monkeypatch, enabled: bool
+) -> None:
+    """C23: in a non-pausable (question) turn, set_up_tools refuses before creating a run, workflow, or Inbox request."""
+
+    from custom_agents.tool_setup_run_runtime import run_repository
+
+    lead = lead_agent(tmp_path, enabled=enabled)
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+    set_agent_ref(lead)
+    tool_call = ToolCall("tu-c23", "set_up_tools")
+    with task_work("task-lead", can_pause=False):
+        out = json.loads(set_up_tools._tool_func(tool_ids=[GITHUB], purpose="list repos", tool_context=tool_call))
+        wait_req = pending_durable_wait()
+
+    assert out["status"] == "refused"
+    assert "cannot wait" in out["reason"].lower()
+    assert "authorization is off" not in out["reason"].lower()
+    assert wait_req is None
+    assert run_repository(lead).for_task(team_id=TEAM, task_id="task-lead") == []
+    if enabled:
+        assert store(lead).list_requests(TEAM) == []
+    assert workflow_service_for(lead).repository.for_task(team_id=TEAM, task_id="task-lead") == []
+
+
+def test_c23_set_up_tools_in_unpausable_turn_returns_ready_when_no_setup_needed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """C23: read-only planning still runs in a non-pausable turn, so already-ready tools return ready."""
+
+    lead = lead_agent(tmp_path, enabled=False)
+    broker_states(monkeypatch, {GITHUB: {"sign_in": {"state": "signed_in", "account": "exampleuser"}}})
+    set_agent_ref(lead)
+    tool_call = ToolCall("tu-c23-ready", "set_up_tools")
+    with task_work("task-lead", can_pause=False):
+        out = json.loads(set_up_tools._tool_func(tool_ids=[GITHUB], tool_context=tool_call))
+        wait_req = pending_durable_wait()
+
+    assert out["status"] == "ready"
+    assert wait_req is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("existing_kind", "existing_blocker"),
+    [
+        ("access_request", {"kind": "access_request", "access_request_id": "req-existing", "access_request_ids": ["req-existing"]}),
+        (TOOL_SETUP_RUN_KIND, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-existing"}),
+    ],
+    ids=["existing_access_request", "existing_setup_run"],
+)
+async def test_c22_set_up_tools_refuses_when_incompatible_wait_already_held(
+    tmp_path: Path, monkeypatch, existing_kind: str, existing_blocker: dict
+) -> None:
+    """C22: while a task already holds an access or setup-run wait, set_up_tools refuses cleanly without side effects,
+    and durable_wait_runtime raises if an incompatible pair ever reaches it directly."""
+
+    from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
+    from custom_agents.tool_setup_run_runtime import run_repository
+
+    lead = lead_agent(tmp_path, enabled=True)
+    mgr = lead.task_manager
+    mgr.get_next_task_to_process()
+    mgr.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    record_human_interaction_blocker(mgr, "task-lead", existing_blocker)
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+
+    set_agent_ref(lead)
+    tool_call = ToolCall("tu-c22", "set_up_tools")
+    with task_work("task-lead", existing_wait_kind=existing_kind):
+        out = json.loads(set_up_tools._tool_func(tool_ids=[GITHUB], purpose="list repos", tool_context=tool_call))
+        wait_req = pending_durable_wait()
+
+    assert out["status"] == "refused"
+    assert wait_req is None
+    assert run_repository(lead).for_task(team_id=TEAM, task_id="task-lead") == []
+    assert store(lead).list_requests(TEAM) == []
+    assert workflow_service_for(lead).repository.for_task(team_id=TEAM, task_id="task-lead") == []
+    assert get_human_interaction_blocker(mgr, "task-lead") == existing_blocker
+
+    # Defense-in-depth: direct runtime call with the incompatible pair raises RuntimeError.
+    info = mgr.get_task_info("task-lead")
+    with pytest.raises(RuntimeError, match="cannot start"):
+        await durable_wait_runtime.pause_for_durable_wait(
+            lead,
+            wait_request=DurableWaitRequest(
+                kind=TOOL_SETUP_RUN_KIND,
+                wait_id="run-impossible",
+                reason={"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-impossible"},
+                tool_name="set_up_tools",
+            ),
+            task=info.task,
+            msg_meta=info.meta,
+        )
+    assert get_human_interaction_blocker(mgr, "task-lead") == existing_blocker
+
+
+@pytest.mark.asyncio
+async def test_c22_setup_run_and_timed_wait_pairs_behave_cleanly(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """C22: a timer yields to an existing setup run (0 minutes charged), and a setup run replaces an existing timer."""
+
+    from datetime import timezone
+    from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
+    from custom_agents.timed_waits import WaitLedger, timed_wait_record
+
+    # 1. Existing tool_setup_run + new timed_wait -> timer yields, setup run stays, 0 minutes charged.
+    lead1 = lead_agent(tmp_path / "case1", enabled=False)
+    mgr1 = lead1.task_manager
+    mgr1.get_next_task_to_process()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    mgr1.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, now_iso)
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+    _tc1, wait_setup1 = start(lead1, [GITHUB])
+    await pause_turn(lead1, wait_setup1)
+    run_id_1 = the_run(lead1).run_id
+    # Simulate a wake-up turn running while the setup run still waits.
+    mgr1.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, now_iso)
+
+    set_agent_ref(lead1)
+    with task_work("task-lead", existing_wait_kind=TOOL_SETUP_RUN_KIND):
+        out_tw = json.loads(await timed_waits.wait._tool_func(minutes=5, reason="Wait for CI", tool_context=ToolCall("tu-tw", "wait")))
+        wait_tw = pending_durable_wait()
+    assert out_tw["status"] == "waiting" and wait_tw is not None
+    info1 = mgr1.get_task_info("task-lead")
+    with caplog.at_level(logging.INFO):
+        await durable_wait_runtime.pause_for_durable_wait(
+            lead1, wait_request=wait_tw, task=info1.task, msg_meta=info1.meta
+        )
+    assert "event=timed_wait_deferred" in caplog.text and "active_kind=tool_setup_run" in caplog.text
+    blocker1 = get_human_interaction_blocker(mgr1, "task-lead")
+    assert blocker1 is not None and blocker1["kind"] == TOOL_SETUP_RUN_KIND and blocker1["run_id"] == run_id_1
+    assert mgr1.get_task_info("task-lead").state == ProgressState.WAITING
+    assert WaitLedger.from_history(mgr1.get_task_info("task-lead")).total_minutes == 0
+
+    # 2. Existing timed_wait + new tool_setup_run -> setup run replaces timer cleanly.
+    caplog.clear()
+    lead2 = lead_agent(tmp_path / "case2", enabled=False)
+    mgr2 = lead2.task_manager
+    mgr2.get_next_task_to_process()
+    mgr2.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, now_iso)
+    record_human_interaction_blocker(
+        mgr2,
+        "task-lead",
+        timed_wait_record(
+            wait_id="tw-old",
+            tool="wait",
+            tool_use_id="tu-old",
+            minutes=30,
+            reason="Wait for build",
+            requested_at=now_iso,
+            resume_at=now_iso,
+        ),
+    )
+    set_agent_ref(lead2)
+    with task_work("task-lead", existing_wait_kind=TIMED_WAIT_BLOCKER):
+        out_s2 = json.loads(set_up_tools._tool_func(tool_ids=[GITHUB], tool_context=ToolCall("tu-s2", "set_up_tools")))
+        wait_s2 = pending_durable_wait()
+    assert out_s2["status"] == "waiting" and wait_s2 is not None
+    with caplog.at_level(logging.INFO):
+        await pause_turn(lead2, wait_s2)
+    assert (
+        "event=durable_wait_existing_blocker_replaced" in caplog.text
+        and "previous_kind=timed_wait new_kind=tool_setup_run" in caplog.text
+    )
+    blocker2 = get_human_interaction_blocker(mgr2, "task-lead")
+    assert blocker2 is not None and blocker2["kind"] == TOOL_SETUP_RUN_KIND
+    assert mgr2.get_task_info("task-lead").state == ProgressState.WAITING
+
+
+@pytest.mark.asyncio
+async def test_c22_llm_turn_executor_populates_existing_wait_kind_from_task_blocker() -> None:
+    """C22: LLMTurnExecutor._prepare_invocation reads the task's current blocker kind onto TaskWork."""
+
+    from collections import deque
+    from custom_agents.structured_llm_messages import (
+        StructuredAgentTurnDecision,
+        StructuredTaskPayload,
+        TaskResponseAction,
+    )
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from custom_tools.runtime_context import existing_wait_kind
+    from tests.test_runtime_owner_boundaries import build_turn_owner
+
+    observed: list[str | None] = []
+    decision = StructuredAgentTurnDecision(
+        actions=[TaskResponseAction(task=StructuredTaskPayload(task_type=MessageMetaType.RESPONSE, answer="done"))]
+    )
+
+    async def invoke(prompt, **kwargs):
+        observed.append(existing_wait_kind())
+        return SimpleNamespace(stop_reason="end_turn", structured_output=decision)
+
+    executor, _ = build_turn_owner(
+        invoke=invoke,
+        guidance=deque(["", ""]),
+        committed=[],
+        cleared=[],
+        task_operations={
+            "get_human_interaction_blocker": lambda _task_id: {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-xyz"},
+        },
+    )
+    task = Task(task_id="task-c22-exec", task_type=MessageMetaType.REQUEST, problem_statement="Continue")
+    with task_work(task.task_id):
+        await executor.process_llm_interaction(task, MessageHeader(), MessageMeta())
+
+    assert observed == [TOOL_SETUP_RUN_KIND]

@@ -121,7 +121,6 @@ def make_agent(
         task_manager=manager,
         instance_root=None,
         test_task_id=task_id,  # the task the agent is running now
-        _interrupted_turn_sessions={},
         paused=False,
         is_executing=False,
         main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)
@@ -691,7 +690,6 @@ def _restarted(worker):
 
     restarted = SimpleNamespace(**vars(worker))
     restarted.id = "agent-WebResearchAgent-after-restart"
-    restarted._interrupted_turn_sessions = {}
     restarted._should_exit = asyncio.Event()
     restarted._pending_work_task = None
     restarted._continue_pending_work = AsyncMock()
@@ -882,15 +880,16 @@ async def test_c17_wake_up_turn_requesting_second_access_merges_blocker_preservi
 
 
 @pytest.mark.asyncio
-async def test_c17_wake_up_turn_request_access_does_not_replace_existing_setup_run_blocker(
-    storage, tmp_path, caplog
+async def test_c22_wake_up_turn_request_access_refuses_when_setup_run_blocker_exists(
+    storage, tmp_path
 ) -> None:
-    """C17: an existing tool_setup_run blocker is never replaced by an access-request pause."""
+    """C22: while a task already waits for tool setup, request_access refuses in-tool, withdraws
+    its Inbox request, leaves the setup-run blocker untouched, and the runtime rejects the pair."""
 
-    import logging
     from custom_agents.task_human_interaction_blockers import SETUP_RUN_BLOCKER, record_human_interaction_blocker
     from custom_agents.tool_setup_run_runtime import run_repository
     from custom_agents.tool_setup_runs import RunPieceV1, ToolSetupRunV1
+    from custom_tools.runtime_context import DurableWaitRequest
 
     worker = make_agent(storage, tmp_path)
     task_id = worker.test_task_id
@@ -922,18 +921,32 @@ async def test_c17_wake_up_turn_request_access_does_not_replace_existing_setup_r
             )
         )
         wait_req = pending_durable_wait()
-    assert out["status"] == "waiting" and wait_req is not None
+    assert out["status"] == "refused"
+    assert "tool setup" in out["reason"].lower()
+    assert wait_req is None
+    pending_inbox = [
+        req
+        for req in access_runtime.runtime_requests(worker).service.store.list_requests(TEAM)
+        if req.status == AccessRequestStatus.WAITING
+    ]
+    assert pending_inbox == [], "refused access request must be withdrawn from Inbox"
+    assert get_human_interaction_blocker(mgr, task_id) == {"kind": SETUP_RUN_BLOCKER, "run_id": "run-keep"}
 
+    # Defense-in-depth: if an incompatible (tool_setup_run, access_request) ever reached the runtime, it raises.
     info = mgr.get_task_info(task_id)
-    with caplog.at_level(logging.INFO):
+    with pytest.raises(RuntimeError, match="cannot start"):
         await durable_wait_runtime.pause_for_durable_wait(
-            worker, wait_request=wait_req, task=info.task, msg_meta=info.meta
+            worker,
+            wait_request=DurableWaitRequest(
+                kind="access_request",
+                wait_id="req-impossible",
+                reason={"kind": "access_request", "access_request_id": "req-impossible"},
+                tool_name="request_access",
+            ),
+            task=info.task,
+            msg_meta=info.meta,
         )
-
-    assert "event=durable_wait_deferred_to_setup_run" in caplog.text
-    blocker = get_human_interaction_blocker(mgr, task_id)
-    assert blocker == {"kind": SETUP_RUN_BLOCKER, "run_id": "run-keep"}
-    assert mgr.get_task_info(task_id).state == ProgressState.WAITING
+    assert get_human_interaction_blocker(mgr, task_id) == {"kind": SETUP_RUN_BLOCKER, "run_id": "run-keep"}
 
 
 def test_c18_question_turn_allows_non_waiting_request_access_and_withdraws_waiting_request(

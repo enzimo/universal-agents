@@ -36,6 +36,13 @@ def turn_executor_for(subject) -> LLMTurnExecutor:
     task_operations["objective_work_coordinator"] = getattr(
         task_manager, "objective_work_coordinator", None
     )
+    task_operations["get_human_interaction_blocker"] = getattr(
+        task_manager,
+        "get_human_interaction_blocker",
+        lambda task_id: (
+            getattr(getattr(task_manager, "task_state", None), "human_interaction_blockers", None) or {}
+        ).get(task_id),
+    )
     task_operations["runtime"] = getattr(
         task_manager, "operations_runtime", TaskOperationRuntime()
     )
@@ -66,8 +73,8 @@ def turn_executor_for(subject) -> LLMTurnExecutor:
                 subject, task_id
             )
         ),
-        send_interrupt_request_for_result=lambda **kwargs: (
-            task_steering_runtime.send_interrupt_request_for_result(subject, **kwargs)
+        replace_corrupted_strands_agent=lambda: (
+            task_steering_runtime.replace_strands_agent_for_current_turn(subject)
         ),
         pause_for_durable_wait=lambda **kwargs: (
             durable_wait_runtime.pause_for_durable_wait(subject, **kwargs)

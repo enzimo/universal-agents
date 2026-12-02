@@ -192,7 +192,16 @@ def register_turn(host: Any, task_id: str, owner: Any, tool_stop: Any = None) ->
 def acting_as(agent: Any) -> Iterator[TaskWork]:
     """Bind the task ``agent`` works on (``declared_task_id``) for the block only."""
 
-    with task_work(declared_task_id(agent)) as work:
+    task_id = declared_task_id(agent)
+    existing_kind: str | None = None
+    mgr = getattr(agent, "task_manager", None)
+    if task_id and mgr is not None:
+        from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+
+        blocker = get_human_interaction_blocker(mgr, task_id)
+        if isinstance(blocker, dict):
+            existing_kind = str(blocker.get("kind") or "") or None
+    with task_work(task_id, existing_wait_kind=existing_kind) as work:
         yield work
 
 

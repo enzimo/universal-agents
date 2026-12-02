@@ -94,6 +94,7 @@ def build_turn_owner(
         turn_decision_from_structured_output=lambda output: output,
         execute_turn_decision_outbox=publish_result,
         emit_activity_event=lambda **kwargs: None,
+        replace_corrupted_strands_agent=lambda: None,
     )
     effects.update(effect_overrides or {})
     tasks = {item.name: unexpected(item.name) for item in fields(TurnTaskOperations)}
@@ -104,6 +105,7 @@ def build_turn_owner(
         is_plan_step_task=lambda task_id: False,
         read_runtime_resume_directive=lambda task_id: None,
         read_partial_tool_call_limit=lambda task_id: None,
+        get_human_interaction_blocker=lambda task_id: None,
     )
     tasks.update(task_operations or {})
     settings = TurnRuntimeSettings(

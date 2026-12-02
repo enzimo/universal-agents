@@ -12,26 +12,19 @@ import pytest
 from custom_agents import paused_wait_resume
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
-    ANSWER_HELD_AT_KEY,
-    ANSWER_HELD_BY_KEY,
     SETUP_RUN_BLOCKER,
     TIMED_WAIT_BLOCKER,
-    answer_held,
-    clear_answer_marks,
-    clear_answered_blocker,
     clear_human_interaction_blocker,
     get_human_interaction_blocker,
     is_setup_run_blocker,
     is_timed_wait_blocker,
     is_wait_blocker,
-    mark_answer_held,
     record_human_interaction_blocker,
-    remove_answer_mark,
 )
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering
-from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringStatus, TaskSteeringType
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import MessageMetaType, ProgressState
 
 TASK = "task-wait"
 AGENT_ID = "agent-worker"
@@ -66,18 +59,14 @@ def _timed_record(wait_id: str = "w-wait") -> dict:
     }
 
 
-def _setup_record(run_id: str = "run-1", *, interrupt_id: str = "i-setup", held_by: str | None = None) -> dict:
-    record = {
+def _setup_record(run_id: str = "run-1") -> dict:
+    return {
         "kind": SETUP_RUN_BLOCKER,
         "run_id": run_id,
-        "interrupt_id": interrupt_id,
     }
-    if held_by is not None:
-        record |= {ANSWER_HELD_AT_KEY: _now(), ANSWER_HELD_BY_KEY: held_by}
-    return record
 
 
-def test_wait_blocker_predicates_and_mark_lifecycle(manager: TaskManager) -> None:
+def test_wait_blocker_predicates_and_lifecycle(manager: TaskManager) -> None:
     record = _timed_record("w-wait")
     assert is_timed_wait_blocker(record)
     assert is_timed_wait_blocker(record, "w-wait")
@@ -87,248 +76,16 @@ def test_wait_blocker_predicates_and_mark_lifecycle(manager: TaskManager) -> Non
 
     setup = _setup_record("run-1")
     record_human_interaction_blocker(manager, TASK, setup)
-    assert not answer_held(get_human_interaction_blocker(manager, TASK))
-
-    # Wrong kind or wrong wait id refuses to mark.
-    assert not mark_answer_held(manager, TASK, TIMED_WAIT_BLOCKER, "run-1", holder_id=AGENT_ID, at=_now())
-    assert not mark_answer_held(manager, TASK, SETUP_RUN_BLOCKER, "run-other", holder_id=AGENT_ID, at=_now())
-
-    # Compare-and-set marks once.
-    assert mark_answer_held(manager, TASK, SETUP_RUN_BLOCKER, "run-1", holder_id=AGENT_ID, at=_now())
-    assert not mark_answer_held(manager, TASK, SETUP_RUN_BLOCKER, "run-1", holder_id=AGENT_ID, at=_now())
-
-    stored = get_human_interaction_blocker(manager, TASK)
-    assert answer_held(stored)
-    assert answer_held(stored, AGENT_ID)
-    assert not answer_held(stored, "agent-other")
-
-    # Removing the mark keeps the record unmarked.
-    assert remove_answer_mark(manager, TASK, SETUP_RUN_BLOCKER, "run-other") is None
-    unmarked = remove_answer_mark(manager, TASK, SETUP_RUN_BLOCKER, "run-1")
-    assert unmarked == setup
-    assert not answer_held(get_human_interaction_blocker(manager, TASK))
-
+    assert is_setup_run_blocker(get_human_interaction_blocker(manager, TASK), "run-1")
     assert clear_human_interaction_blocker(manager, TASK)
     assert get_human_interaction_blocker(manager, TASK) is None
 
 
-def test_clear_answer_marks_clears_setup_marks(manager: TaskManager) -> None:
-    record_human_interaction_blocker(manager, TASK, _setup_record("run-1", held_by=AGENT_ID))
-
-    cleared = clear_answer_marks(manager)
-    assert cleared == [TASK]
-    assert not answer_held(get_human_interaction_blocker(manager, TASK))
-
-
-@pytest.mark.parametrize(
-    ("record", "answers", "resumed_ids", "answered_ids", "expected"),
-    [
-        # Unmarked setup run is NOT cleared by answered_interrupt_ids alone.
-        ({"kind": SETUP_RUN_BLOCKER, "run_id": "run-1", "interrupt_id": "i1"}, [], ["i1"], ["i1"], False),
-        # Access request is NOT cleared by answered_interrupt_ids alone.
-        (
-            {"kind": ACCESS_REQUEST_BLOCKER, "access_request_id": "req-1", "access_request_ids": ["req-1"], "interrupt_id": "i1"},
-            [],
-            ["i1"],
-            ["i1"],
-            False,
-        ),
-    ],
-)
-def test_clear_answered_blocker_existing_rules(
-    manager: TaskManager,
-    record: dict,
-    answers: list,
-    resumed_ids: list[str],
-    answered_ids: list[str],
-    expected: bool,
-) -> None:
-    record_human_interaction_blocker(manager, TASK, record)
-    removed = clear_answered_blocker(
-        manager,
-        TASK,
-        answers,
-        resumed_interrupt_ids=resumed_ids,
-        answered_interrupt_ids=answered_ids,
-    )
-    assert removed is expected
-    assert (get_human_interaction_blocker(manager, TASK) is None) is expected
-
-
-# -- shared paused_wait_resume helpers (Unit 9) ---------------------------------------------
-
-
-def _fake_agent(manager: TaskManager, *, interrupt_id: str | None = "i-setup") -> SimpleNamespace:
-    sessions = {}
-    if interrupt_id is not None:
-        sessions[TASK] = SimpleNamespace(
-            task_id=TASK,
-            interrupts=[SimpleNamespace(interrupt_id=interrupt_id)],
-            strands=SimpleNamespace(replace_before_next_turn=False),
-        )
+def _fake_agent(manager: TaskManager, **_kwargs) -> SimpleNamespace:
     return SimpleNamespace(
         id=AGENT_ID,
         task_manager=manager,
-        _interrupted_turn_sessions=sessions,
-        _pending_interrupt_responses={},
     )
-
-
-def _setup_steering(run_id: str = "run-1", interrupt_id: str = "i-setup") -> TaskSteering:
-    return TaskSteering(
-        steering_id=f"setup_run_resume_{run_id}",
-        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
-        target_task_id=TASK,
-        target_agent_id=AGENT_ID,
-        interrupt_responses=[{"interrupt_id": interrupt_id, "response": {"kind": "setup_done", "run_id": run_id}}],
-        status=TaskSteeringStatus.PENDING,
-    )
-
-
-@pytest.mark.asyncio
-async def test_hand_answer_to_paused_turn_refuses_to_overwrite_when_replace_pending_is_false(
-    manager: TaskManager, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    woken: list = []
-    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
-    record_human_interaction_blocker(manager, TASK, _setup_record("run-1", interrupt_id="i-setup"))
-    agent = _fake_agent(manager, interrupt_id="i-setup")
-    existing = TaskSteering(
-        steering_id="existing-answer",
-        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
-        target_task_id=TASK,
-        guidance_text="already pending",
-        status=TaskSteeringStatus.PENDING,
-    )
-    agent._pending_interrupt_responses[TASK] = existing
-
-    held = await paused_wait_resume.hand_answer_to_paused_turn(
-        agent,
-        task_id=TASK,
-        kind=SETUP_RUN_BLOCKER,
-        wait_id="run-1",
-        steering=_setup_steering("run-1", "i-setup"),
-        interrupt_id="i-setup",
-        replace_pending=False,
-    )
-
-    assert held is False
-    assert agent._pending_interrupt_responses[TASK] is existing
-    assert not answer_held(get_human_interaction_blocker(manager, TASK))
-    assert not woken
-
-
-@pytest.mark.asyncio
-async def test_hand_answer_to_paused_turn_unmarks_if_other_answer_arrives_during_save(
-    manager: TaskManager, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    woken: list = []
-    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
-    record_human_interaction_blocker(manager, TASK, _setup_record("run-1", interrupt_id="i-setup"))
-    agent = _fake_agent(manager, interrupt_id="i-setup")
-    arrived = TaskSteering(
-        steering_id="person-answer-mid-save",
-        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
-        target_task_id=TASK,
-        guidance_text="arrived while marking",
-        status=TaskSteeringStatus.PENDING,
-    )
-    original_run = manager.operations_runtime.run
-    placed = False
-
-    async def racing_run(fn, *args, **kwargs):
-        nonlocal placed
-        result = await original_run(fn, *args, **kwargs)
-        if not placed and result is True:
-            placed = True
-            agent._pending_interrupt_responses[TASK] = arrived
-        return result
-
-    monkeypatch.setattr(manager.operations_runtime, "run", racing_run)
-
-    held = await paused_wait_resume.hand_answer_to_paused_turn(
-        agent,
-        task_id=TASK,
-        kind=SETUP_RUN_BLOCKER,
-        wait_id="run-1",
-        steering=_setup_steering("run-1", "i-setup"),
-        interrupt_id="i-setup",
-        replace_pending=False,
-    )
-
-    assert placed is True
-    assert held is False
-    assert agent._pending_interrupt_responses[TASK] is arrived
-    assert not answer_held(get_human_interaction_blocker(manager, TASK))
-    assert not woken
-
-
-@pytest.mark.asyncio
-async def test_hand_answer_to_paused_turn_unmarks_if_turn_stops_during_save(
-    manager: TaskManager, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    woken: list = []
-    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
-    record_human_interaction_blocker(manager, TASK, _setup_record("run-1", interrupt_id="i-setup"))
-    agent = _fake_agent(manager, interrupt_id="i-setup")
-    original_run = manager.operations_runtime.run
-    stopped = False
-
-    async def racing_stop(fn, *args, **kwargs):
-        nonlocal stopped
-        result = await original_run(fn, *args, **kwargs)
-        if not stopped and result is True:
-            stopped = True
-            agent._interrupted_turn_sessions.pop(TASK, None)
-        return result
-
-    monkeypatch.setattr(manager.operations_runtime, "run", racing_stop)
-
-    held = await paused_wait_resume.hand_answer_to_paused_turn(
-        agent,
-        task_id=TASK,
-        kind=SETUP_RUN_BLOCKER,
-        wait_id="run-1",
-        steering=_setup_steering("run-1", "i-setup"),
-        interrupt_id="i-setup",
-        replace_pending=False,
-    )
-
-    assert stopped is True
-    assert held is False
-    assert TASK not in agent._pending_interrupt_responses
-    assert not answer_held(get_human_interaction_blocker(manager, TASK))
-    assert not woken
-
-
-@pytest.mark.asyncio
-async def test_hand_answer_to_paused_turn_marks_and_wakes_for_setup_run(
-    manager: TaskManager, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    woken: list = []
-    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
-    record_human_interaction_blocker(manager, TASK, _setup_record("run-1", interrupt_id="i-setup"))
-    agent = _fake_agent(manager, interrupt_id="i-setup")
-    steering = _setup_steering("run-1", "i-setup")
-
-    assert paused_wait_resume.paused_turn_waits(agent, TASK, "i-setup")
-    assert not paused_wait_resume.paused_turn_waits(agent, TASK, "")
-    assert not paused_wait_resume.paused_turn_waits(agent, TASK, "i-other")
-
-    held = await paused_wait_resume.hand_answer_to_paused_turn(
-        agent,
-        task_id=TASK,
-        kind=SETUP_RUN_BLOCKER,
-        wait_id="run-1",
-        steering=steering,
-        interrupt_id="i-setup",
-        replace_pending=False,
-    )
-
-    assert held is True
-    assert agent._pending_interrupt_responses[TASK] is steering
-    assert answer_held(get_human_interaction_blocker(manager, TASK), AGENT_ID)
-    assert woken == [agent]
 
 
 @pytest.mark.asyncio

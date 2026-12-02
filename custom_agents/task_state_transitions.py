@@ -1,32 +1,21 @@
 """Shared task history and atomic state-transition helpers outside the TaskManager facade.
 
-Extracted so single-write persistence paths (atomic timed-wait staging, atomic
-note-based wait resume, and atomic live-turn timed-wait blocker clearing) share
-the exact same task-link resolution and in-memory state-transition rules as
-``TaskManager`` without growing the facade class.
+Extracted so single-write persistence paths (atomic wait staging and atomic
+note-based wait resume) share the exact same task-link resolution and in-memory
+state-transition rules as ``TaskManager`` without growing the facade class.
 """
 
 from __future__ import annotations
 
 import logging
 from collections import deque
-from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-from custom_agents import timed_waits as timed_waits_rules
 from custom_agents.execution_lanes import lane_for_task
-from custom_agents.task_human_interaction_blockers import (
-    clear_human_interaction_blocker,
-    is_timed_wait_blocker,
-    is_wait_blocker,
-    should_clear_answered_blocker,
-    unmark_wait_record,
-)
+from custom_agents.task_human_interaction_blockers import is_wait_blocker
 from custom_agents.task_queue_safety import is_ready
 from custom_agents.task_runtime_state import (
     add_runtime_resume_directive,
-    drop_resume_directive_blocks,
     restore_runtime_resume_directive,
     snapshot_runtime_resume_directive,
 )
@@ -396,106 +385,9 @@ def requeue_task_with_note(
     )
 
 
-def clear_answered_blocker_with_resume_note(
-    manager: Any,
-    task_id: str,
-    answers: Iterable[tuple[str, Mapping[str, Any]]],
-    *,
-    resumed_interrupt_ids: Iterable[str] = (),
-    answered_interrupt_ids: Iterable[str] = (),
-    replace_directives: tuple[str, ...] = (),
-    now: datetime | None = None,
-) -> tuple[bool, Optional[str]]:
-    """Consume an answered wait blocker; for a timed wait, save its resume note in the same write.
-
-    For a live paused turn resuming after a timed wait, clearing the blocker and
-    persisting ``resume_note(blocker, now=...)`` atomically closes both crash
-    windows (between blocker clear and ``IN_PROGRESS``, and during the resumed
-    turn before a decision batch is recorded): if the worker crashes before the
-    resumed turn records a decision, restart recovery delivers the note so the
-    next turn knows the wait already finished; when the live turn records its
-    decision normally, ``TurnStartNotes`` releases that note cleanly.
-
-    Any prior live-wait directives named in ``replace_directives`` are removed
-    in the same write so repeated waits inside one turn keep only the latest
-    wait note. If persistence raises, the directive slot is rolled back and the
-    blocker is restored *unmarked* (matching ``mark_answer_held`` /
-    ``remove_answer_mark``) because the caller already popped the pending
-    answer from memory: leaving a held-answer mark without an answer would hide
-    the task from both the next timed-wait pass and the stuck-task check.
-
-    Returns ``(cleared, added_timed_wait_note)``.
-    """
-
-    blocker = manager.task_state.human_interaction_blockers.get(task_id)
-    if not should_clear_answered_blocker(
-        blocker,
-        answers,
-        resumed_interrupt_ids=resumed_interrupt_ids,
-        answered_interrupt_ids=answered_interrupt_ids,
-    ):
-        return False, None
-    assert blocker is not None
-    if not is_timed_wait_blocker(blocker):
-        return clear_human_interaction_blocker(manager, task_id), None
-
-    task_info = manager.get_task_info(task_id)
-    moment = (now or timed_waits_rules.utc_now()).astimezone(timezone.utc)
-    now_iso = moment.isoformat()
-    note = timed_waits_rules.resume_note(blocker, now=moment)
-    raw_minutes = blocker.get("minutes")
-    fallback_minutes = raw_minutes if isinstance(raw_minutes, int) and not isinstance(raw_minutes, bool) else 0
-    elapsed = timed_waits_rules.waited_minutes(blocker.get("requested_at"), moment, fallback_minutes)
-    ended_entry = (
-        build_task_history_entry(
-            manager,
-            task_id,
-            f"Timed wait ended after {elapsed} minutes; resuming paused turn.",
-            entry_type=TaskHistoryType.QUERY_EVENT,
-            importance=TaskHistoryImportance.HIGH,
-            timestamp=now_iso,
-            details={
-                "event": timed_waits_rules.TIMED_WAIT_ENDED_EVENT,
-                "interrupt_id": blocker.get("interrupt_id"),
-                "call_id": blocker.get("call_id"),
-                "tool": blocker.get("tool"),
-                "tool_use_id": blocker.get("tool_use_id"),
-                "minutes": blocker.get("minutes"),
-                "waited_minutes": elapsed,
-                "resumed_at": now_iso,
-                "how": "live_turn",
-            },
-        )
-        if task_info is not None
-        else None
-    )
-    unmarked_blocker = unmark_wait_record(blocker)
-    previous_directive = snapshot_runtime_resume_directive(manager.task_state, task_id)
-    previous_history_count = len(task_info.task.execution_history) if task_info is not None else 0
-    manager.task_state.human_interaction_blockers.pop(task_id, None)
-    if replace_directives:
-        drop_resume_directive_blocks(manager.task_state, task_id, replace_directives)
-    added = add_runtime_resume_directive(manager.task_state, task_id, note)
-    if task_info is not None and ended_entry is not None:
-        task_info.task.execution_history.append(ended_entry)
-    try:
-        manager._persist_runtime_state()
-    except Exception:
-        if task_info is None or manager.get_task_info(task_id) is task_info:
-            manager.task_state.human_interaction_blockers[task_id] = unmarked_blocker
-            restore_runtime_resume_directive(manager.task_state, task_id, previous_directive)
-            if task_info is not None:
-                del task_info.task.execution_history[previous_history_count:]
-        raise
-    if task_info is not None and manager.get_task_info(task_id) is not task_info:
-        return False, None
-    return True, (note if added else None)
-
-
 __all__ = [
     "apply_task_state_tracking",
     "build_task_history_entry",
-    "clear_answered_blocker_with_resume_note",
     "record_blocker_with_history",
     "requeue_task_with_note",
     "resume_wait_from_note",

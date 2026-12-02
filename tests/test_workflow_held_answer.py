@@ -52,15 +52,13 @@ from custom_messages.contracts.access_workflow_v2 import (
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery, TaskSteering
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskSteeringType
-from custom_tools.tool_stop import ToolStop
 from custom_agents.context_engine import ContextAssemblyRequest
-from custom_agents.task_steering_runtime import _as_provider_timeout
 from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
 from custom_agents.turn_failure_runtime import task_runtime_error_message
 from custom_agents.turn_work_notes import EARLIER_TURN_WORK_HEADING, ENDED_BY_ANSWER_HELD, turn_work_notes
 from storage.access_workflow_repository import AccessWorkflowRepository
 from runtime_hosting.agent_execution import MAIN_LANE
-from tests.task_work_support import bind_task, strands_parts
+from tests.task_work_support import bind_task
 from tests.test_context_engine import _engine
 from tests.test_runtime_owner_boundaries import build_turn_owner
 from tests.test_turn_action_outbox import (
@@ -175,48 +173,6 @@ def test_a_final_answer_held_for_open_workflow_steps_queues_the_task_to_run_agai
     _assert_held_to_run_again(manager, agent, parent.task_id, workflow.workflow_id)
     held = [record for record in caplog.records if "event=turn_output_held" in record.getMessage()]
     assert len(held) == 1 and "state=partial" in held[0].getMessage()
-    assert manager.get_next_task_to_process() == parent.task_id
-
-
-def _resume_with_final_answer(agent, manager, parent: Task, answer: str):
-    """A turn paused for an approval resumes and gives ``answer`` (task_steering_runtime._run_resumed_turn)."""
-
-    info = manager.get_task_info(parent.task_id)
-    resumed_model = AsyncMock(return_value=SimpleNamespace(stop_reason="end_turn", structured_output=_final_answer(answer)))
-    session = task_steering_runtime.StrandsInterruptedTurnSession(
-        task_id=parent.task_id,
-        strands=strands_parts(SimpleNamespace(invoke_async=resumed_model)),
-        invoke_kwargs={},
-        callback_handler=lambda **_: None,
-        full_prompt="",
-        msg_content=parent,
-        msg_header=info.header,
-        msg_meta=info.meta,
-        created_at=_now(),
-        interrupts=[],
-    )
-    agent._interrupted_turn_sessions[parent.task_id] = session
-    steering = TaskSteering(steering_type=TaskSteeringType.INTERRUPT_RESPONSE, target_task_id=parent.task_id)
-    tool_stop = ToolStop(agent_id=agent.id, task_id=parent.task_id)
-    return task_steering_runtime._run_resumed_turn(agent, session, steering, info, [{"interruptResponse": {}}], tool_stop)
-
-
-def test_a_final_answer_held_in_a_resumed_turn_also_queues_the_task_to_run_again(tmp_path) -> None:
-    """The turn resumed after an approval ends through the same end-of-turn handling."""
-
-    manager = _make_task_manager(tmp_path)
-    parent = _add_active_parent_task(manager)
-    agent = _make_agent(tmp_path, task_manager=manager)
-    workflow = _open_workflow(manager, parent.task_id)
-
-    result = asyncio.run(_resume_with_final_answer(agent, manager, parent, "Set up; here are the prices."))
-
-    assert isinstance(result, Task) and result.task_id == parent.task_id
-    _assert_held_to_run_again(manager, agent, parent.task_id, workflow.workflow_id)
-    [note] = turn_work_notes(manager.get_task(parent.task_id))
-    assert note.details["ended_by"] == ENDED_BY_ANSWER_HELD
-    assert note.details["sent"] == ["final answer, held back and not sent: Set up; here are the prices."]
-    assert parent.task_id not in agent._interrupted_turn_sessions
     assert manager.get_next_task_to_process() == parent.task_id
 
 
@@ -700,7 +656,6 @@ def test_a_refusal_whose_plan_title_mentions_a_timeout_keeps_its_own_message() -
         attempted_answer="Done.",
     )
 
-    assert _as_provider_timeout(refusal) is refusal
     assert task_runtime_error_message(refusal).startswith(
         'This task was stopped because its plan "Rerun the backup job that timed out"'
     )
@@ -794,29 +749,3 @@ def test_the_next_turn_sees_what_the_held_turn_did_and_answered(tmp_path, fault)
     assert "then gave a final answer that was held back" in prompt
     assert "called `http_request` (success)" in prompt
     assert "sent final answer, held back and not sent: Here are the prices from the first registrar." in prompt
-
-
-
-def test_a_resumed_turn_whose_held_answer_meets_a_fault_still_leaves_its_note(tmp_path) -> None:
-    """The fault right after the hold (project review F2) stops the outbox before it returns, so the note is
-    saved where the outbox raised; the retry then holds the answer again and the task runs again."""
-
-    manager = _make_task_manager(tmp_path)
-    parent = _add_active_parent_task(manager)
-    agent = _make_agent(tmp_path, task_manager=manager, turn_action_outbox=RETRY_AT_ONCE)
-    object.__setattr__(agent, "_continue_pending_work", AsyncMock())  # the retry timer is not part of this test
-    _open_workflow(manager, parent.task_id)
-    _fail_once_after_the_hold(manager, parent.task_id, "held_back_save")
-
-    async def scenario() -> None:
-        try:
-            with pytest.raises(TurnActionRecoveryScheduled):
-                await _resume_with_final_answer(agent, manager, parent, "Set up; here are the prices.")
-        finally:
-            await close_pending_work(agent)
-
-    asyncio.run(scenario())
-
-    [note] = turn_work_notes(manager.get_task(parent.task_id))
-    assert note.details["ended_by"] == ENDED_BY_ANSWER_HELD
-    assert note.details["sent"] == ["final answer, held back and not sent: Set up; here are the prices."]

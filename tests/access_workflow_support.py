@@ -88,7 +88,6 @@ def make_agent(
         task_manager=manager,
         instance_root=None,
         test_task_id=task_id,
-        _interrupted_turn_sessions={},
         paused=False,
         is_executing=False,
         main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)

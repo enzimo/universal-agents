@@ -93,7 +93,6 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         instance_root=str(layout.root),
         workspace_dir=str(layout.workspaces_dir),
         test_task_id="task-1",
-        _interrupted_turn_sessions={},
         paused=False,
         is_executing=False,
         main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)

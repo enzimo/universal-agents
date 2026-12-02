@@ -210,7 +210,6 @@ def _lead(world, *, roles: tuple[str, ...] = ("owner",), enabled: bool = True, l
         task_manager=manager,
         instance_root=None,
         test_task_id="task-lead",
-        _interrupted_turn_sessions={},
         paused=False,
         is_executing=False,
         main_lane_busy=False,

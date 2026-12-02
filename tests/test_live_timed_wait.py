@@ -195,7 +195,7 @@ async def test_live_scheduled_one_time_job_waits_one_minute_and_resumes_in_same_
             manager.model_id = str(settings["model_id"])
             manager.backstory = strip_access_prompt(shared_agent_base_prompt)
             manager.tools = [wait]
-            manager._strands_parts.replace_before_next_turn = True
+            manager._create_strands_agent()
 
             agent_tasks: list[tuple[Any, asyncio.Task[Any]]] = []
             connection = await _connect_nats(team_id)

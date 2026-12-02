@@ -8,8 +8,8 @@
 - ``gateway_result`` and ``decide``: what the gateway sends back when a page
   ends and when a person decides an access request, delivered through the
   agent's real handlers.
-- ``pause_turn``: what the runtime does when a turn stops on an interrupt
-  (``task_steering_runtime.send_interrupt_request_for_result``).
+- ``pause_turn``: what the runtime does when a turn pauses durably
+  (``durable_wait_runtime.pause_for_durable_wait``).
 """
 
 from __future__ import annotations
@@ -70,8 +70,6 @@ def lead_agent(
         instance_root=str(instance_root) if instance_root else None,
         instance_config_path=None,
         test_task_id=task_id,
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
         _pending_work_task=None,
         _should_exit=asyncio.Event(),
         paused=False,
@@ -79,7 +77,6 @@ def lead_agent(
         main_lane_busy=False,
         _continue_pending_work=AsyncMock(),
         _access_workflow_limits_loaded=True,
-        # What the steering runtime needs to record an interrupt.
         mid_turn_steering={},
         _agent_id_by_name={},
         named_agent_type_queue_map={},

@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any
 from strands.hooks import AfterToolsEvent, HookRegistry
 from strands.tools.executors import ConcurrentToolExecutor
 from strands.tools.executors._executor import ToolExecutor
-from strands.types._events import ToolInterruptEvent, ToolResultEvent, TypedEvent
+from strands.types._events import ToolResultEvent
 from strands.types.tools import ToolResult, ToolUse
 from typing_extensions import override
 
@@ -124,18 +124,16 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
         cycle_span: Any,
         invocation_state: dict[str, Any],
         structured_output_context: "StructuredOutputContext | None" = None,
-    ) -> AsyncGenerator[TypedEvent, None]:
+    ) -> AsyncGenerator[Any, None]:
         first_result = len(tool_results)
         changes, others = self._split_record_changes(tool_uses)
         trace = (cycle_trace, cycle_span, invocation_state, structured_output_context)
         for index, tool_use in enumerate(changes):
-            paused = False
             async for event in ToolExecutor._stream_with_trace(agent, tool_use, tool_results, *trace):
-                paused = paused or isinstance(event, ToolInterruptEvent)
                 yield event
             waited = pending_durable_wait() is not None
-            if waited or paused or not _succeeded(tool_results, tool_use):
-                outcome = "waiting" if waited else ("paused" if paused else "failed")
+            if waited or not _succeeded(tool_results, tool_use):
+                outcome = "waiting" if waited else "failed"
                 text = NOT_RUN_WAIT_TEXT if waited else NOT_RUN_TEXT
                 for skipped in _skip(agent, tool_use, outcome, changes[index + 1 :] + others, tool_results, text=text):
                     yield skipped
@@ -152,7 +150,7 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
         calls: list[ToolUse],
         tool_results: list[ToolResult],
         trace: tuple[Any, ...],
-    ) -> AsyncGenerator[TypedEvent, None]:
+    ) -> AsyncGenerator[Any, None]:
         """Run non-change calls preserving model order around each pure waiting tool."""
 
         remaining = list(calls)
@@ -168,15 +166,10 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
             if before:
                 async for event in super()._execute(agent, before, tool_results, *trace):
                     yield event
-            paused = False
             async for event in ToolExecutor._stream_with_trace(agent, waiting_call, tool_results, *trace):
-                paused = paused or isinstance(event, ToolInterruptEvent)
                 yield event
-            waited = pending_durable_wait() is not None
-            if waited or paused:
-                outcome = "waiting" if waited else "paused"
-                text = NOT_RUN_WAIT_TEXT if waited else NOT_RUN_TEXT
-                for skipped in _skip(agent, waiting_call, outcome, after, tool_results, text=text):
+            if pending_durable_wait() is not None:
+                for skipped in _skip(agent, waiting_call, "waiting", after, tool_results, text=NOT_RUN_WAIT_TEXT):
                     yield skipped
                 return
             remaining = after

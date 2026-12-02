@@ -26,27 +26,12 @@ Read from the agent's saved work (``RuntimeSnapshotV3``):
 - ``RECOVERABLE_PAUSE``: a pause still waits for the person's choice
   (``get_pending_recoverable_pause``).
 - ``PERSON_DECISION``: an access, change or proposal request's record
-  (``task_human_interaction_blockers``). Every interrupt the code raises today
-  records one (a ``set_up_tools`` run's and a ``wait``/``long_wait`` pause's
-  below), so a paused turn's live session, which only its own process holds in
-  memory, needs no saved record of its own.
-- ``ANSWER_HELD``: a ``set_up_tools`` run or ``wait``/``long_wait`` timer ended
-  while its paused turn was live, and the answer waits in memory for the task's
-  lane, which can be busy with another turn or paused
-  (``execution_lanes_runtime``). The wait's record stays, marked with the agent
-  process that holds the answer (``mark_answer_held``), until the turn resumes.
-  The runtime keeps a mark only while a paused turn of that process waits for
-  the answer (``task_human_interaction_blockers``); agent start removes every
-  mark. A mark also counts only when that process owns the saved work, so one
-  left by another process (taken-over work, or a start that has not run its
-  recovery yet) falls back to the wait's own rule below, and the task is
-  reported once the run has ended or the timer is overdue.
+  (``task_human_interaction_blockers``).
 - ``TIMED_WAIT``: a ``wait`` or ``long_wait`` record
   (``task_human_interaction_blockers``, kind ``timed_wait``) whose timer is
   still running (``timed_waits.timer_running``: its saved ``resume_at`` plus
-  ``OVERDUE_GRACE_SECONDS`` has not passed). Once overdue past the grace period
-  without a held answer from this process, it explains nothing so
-  ``task_waiting_on_nothing`` reports the task.
+  ``OVERDUE_GRACE_SECONDS`` has not passed). Once overdue past the grace period,
+  it explains nothing so ``task_waiting_on_nothing`` reports the task.
 - ``OUTSIDE_RESULT``: the task's latest action batch stopped to wait for a
   secure credential form or signup automation (the outbox's external-wait
   barrier, ``BATCH_WAITING_EXTERNAL_RESULT``), and since then neither has the
@@ -54,11 +39,6 @@ Read from the agent's saved work (``RuntimeSnapshotV3``):
   too) nor has the task run again. The batch keeps its status after the wait
   ends, and a later pause (``set_up_tools``) adds no batch, so the status alone
   would excuse the task for good. Earlier batches do not count.
-- ``REQUESTER_ANSWER``: the turn paused on an interrupt it sent to its
-  requester (the chat), after the task last started
-  (``INTERRUPT_REQUEST_EVENT`` with ``INTERRUPT_WAITS_ON_REQUESTER_KEY``). No
-  interrupt raised today does this; access and setup-run interrupts wait
-  through their blocker instead, so their history entry never counts here.
 - ``ISOLATED_RECOVERY``: a recovery task started for this one is still open and
   not merged back (``recovery_links``).
 - ``QUEUE_PAUSE``: a person paused the task in the queue
@@ -103,12 +83,7 @@ from custom_agents.agent_liveness import parse_utc
 from custom_agents.runtime_task_controls import is_explicit_queue_pause
 from custom_agents.task_manager_plans import plan_execution_active
 from custom_agents.task_message_runtime import SECURE_CREDENTIAL_RESULT_EVENT
-from custom_agents.task_steering_runtime import (
-    INTERRUPT_REQUEST_EVENT,
-    INTERRUPT_WAITS_ON_REQUESTER_KEY,
-)
 from custom_agents.task_human_interaction_blockers import (
-    answer_held,
     is_setup_run_blocker,
     is_timed_wait_blocker,
 )
@@ -156,8 +131,6 @@ class WaitReason(StrEnum):
     RECOVERABLE_PAUSE = "recoverable_pause"
     PERSON_DECISION = "person_decision"
     OUTSIDE_RESULT = "outside_result"
-    REQUESTER_ANSWER = "requester_answer"
-    ANSWER_HELD = "answer_held"
     TIMED_WAIT = "timed_wait"
     ISOLATED_RECOVERY = "isolated_recovery"
     QUEUE_PAUSE = "queue_pause"
@@ -205,11 +178,9 @@ class SavedWork:
     tasks_in_isolated_recovery: frozenset[str]
     # Records of waits for people (every kind but setup runs and timed waits).
     tasks_waiting_on_person: frozenset[str]
-    # Setup-run or timed-wait records whose answer this owner holds for the task's lane.
-    tasks_with_answer_held: frozenset[str]
     # Timed-wait records whose timer (plus overdue grace) is still running.
     tasks_with_running_timer: frozenset[str]
-    # The run each other setup-run record names; the run store decides those.
+    # The run each setup-run record names; the run store decides those.
     setup_run_waited: Mapping[str, str]
 
     @classmethod
@@ -225,11 +196,6 @@ class SavedWork:
         blockers = snapshot.human_interaction_blockers
         setup_records = {task_id: blocker for task_id, blocker in blockers.items() if is_setup_run_blocker(blocker)}
         timed_records = {task_id: blocker for task_id, blocker in blockers.items() if is_timed_wait_blocker(blocker)}
-        held = frozenset(
-            task_id
-            for task_id, blocker in setup_records.items()
-            if answer_held(blocker, owner_agent_id)
-        )
         running_timers = frozenset(
             task_id
             for task_id, blocker in timed_records.items()
@@ -273,12 +239,10 @@ class SavedWork:
                 if link.merge_status == UNMERGED_RECOVERY and is_open(link.recovery_task_id)
             ),
             tasks_waiting_on_person=frozenset(set(blockers) - set(setup_records) - set(timed_records)),
-            tasks_with_answer_held=held,
             tasks_with_running_timer=running_timers,
             setup_run_waited={
                 task_id: str(blocker.get("run_id") or "")
                 for task_id, blocker in setup_records.items()
-                if task_id not in held
             },
         )
 
@@ -329,19 +293,6 @@ class SavedWork:
         return None
 
 
-def _waits_on_requester(task: Task) -> bool:
-    """An interrupt sent to the requester after the task last started (``REQUESTER_ANSWER``)."""
-    started = last_started_at(task)
-    for entry in task.execution_history or []:
-        details = entry.details or {}
-        if details.get("event") != INTERRUPT_REQUEST_EVENT or details.get(INTERRUPT_WAITS_ON_REQUESTER_KEY) is not True:
-            continue
-        asked = parse_utc(entry.timestamp)
-        if asked is not None and (started is None or asked > started):
-            return True
-    return False
-
-
 def _awaits_outside_result(work: SavedWork, record: TaskSnapshotRecord) -> bool:
     """The latest batch waits for an outside result that has not arrived, and the task has not run since."""
     latest = work.latest_batch.get(record.task_id)
@@ -375,7 +326,6 @@ def saved_wait_reason(work: SavedWork, record: TaskSnapshotRecord) -> WaitReason
         (WaitReason.DELEGATED_WORK, task_id in work.parents_with_open_delegations),
         (WaitReason.RECOVERABLE_PAUSE, task_id in work.tasks_with_pending_pause),
         (WaitReason.PERSON_DECISION, task_id in work.tasks_waiting_on_person),
-        (WaitReason.ANSWER_HELD, task_id in work.tasks_with_answer_held),
         (WaitReason.TIMED_WAIT, task_id in work.tasks_with_running_timer),
         (WaitReason.ISOLATED_RECOVERY, task_id in work.tasks_in_isolated_recovery),
     )
@@ -387,8 +337,6 @@ def saved_wait_reason(work: SavedWork, record: TaskSnapshotRecord) -> WaitReason
         return WaitReason.OUTSIDE_RESULT
     if _asks_unanswered_question(work, task_id):
         return WaitReason.QUESTION
-    if _waits_on_requester(record.task):
-        return WaitReason.REQUESTER_ANSWER
     if is_explicit_queue_pause(record.task):
         return WaitReason.QUEUE_PAUSE
     return None

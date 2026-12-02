@@ -191,7 +191,6 @@ def _agent(**overrides):
         _pool_draining=False,
         _provider_cooldown_until=None,
         _lease_loss_wind_down=None,
-        _pending_interrupt_responses={},
         deferred_inbox=_Inbox(0, 100),
         task_manager=manager,
         get_exit_event=lambda: asyncio.Event(),
@@ -214,7 +213,6 @@ def test_a_free_worker_may_take_a_task():
         {"_pool_draining": True},
         {"_lease_loss_wind_down": object()},
         {"_provider_cooldown_until": lambda: time.monotonic() + 60},
-        {"_pending_interrupt_responses": {"t": object()}},
         {"deferred_inbox": _Inbox(1, 100)},
     ],
 )

@@ -10,14 +10,12 @@ turn; otherwise the task stays IN_PROGRESS with no turn running, and the
 queue never starts another task, silently.
 
 That happened on 2026-09-28: a turn resumed after a ``set_up_tools`` sign-in
-(``task_steering_runtime.resume_interrupted_task_turn``) raised, the task kept
-the slot, and every later message was "added and queued" and never started
-until the person stopped the task by hand.
+raised, the task kept the slot, and every later message was "added and queued"
+and never started until the person stopped the task by hand.
 
 - ``fail_task_after_turn_error`` is the one handling for a failed turn: log
   it, fail the task, close its conversation turn, and tell the requester. The
-  queue loop, the resumed-turn path and the resume-with-directive paths all
-  use it.
+  queue loop and the resume-with-directive paths all use it.
 - ``release_orphaned_execution_slot`` is the safety net for any path that
   still misses it. It runs where the next task is chosen, with the main lane
   freshly held, so no main-lane turn can be running in this process: an
@@ -61,8 +59,8 @@ MODEL_OUTPUT_LIMIT_MESSAGE = (
     "The model reached its output limit before completing this request. "
     "Please retry with a smaller request or split it into steps."
 )
-class UnroutableTaskInterruptError(RuntimeError):
-    """Input cannot wake this task because there is no external requester route."""
+class UnexpectedStrandsInterruptError(RuntimeError):
+    """A model turn returned an unsupported Strands interrupt instead of a durable wait."""
 
 
 # A turn that raises one of these handed its task on (outbox recovery paused
@@ -121,8 +119,8 @@ def _log_turn_failure(agent: Any, task_id: str, error: Exception) -> None:
             "[%s] A refused action ended its task. event=turn_action_refused task_id=%s error_type=%s outcome=failed",
             agent.id, task_id, type(error).__name__,
         )
-    elif isinstance(error, UnroutableTaskInterruptError):
-        logger.warning("event=task_input_unroutable task_id=%s outcome=failed message=%s", task_id, error)
+    elif isinstance(error, UnexpectedStrandsInterruptError):
+        logger.error("event=unexpected_strands_interrupt task_id=%s outcome=failed message=%s", task_id, error)
     elif isinstance(error, ProviderTimeoutError):
         logger.warning(
             "[%s] event=model_provider_timeout task_id=%s outcome=failed message=%s",
@@ -311,7 +309,7 @@ __all__ = [
     "ORPHANED_SLOT_MESSAGE",
     "TURN_HANDED_OFF",
     "TaskWaitLimitReached",
-    "UnroutableTaskInterruptError",
+    "UnexpectedStrandsInterruptError",
     "fail_task_after_turn_error",
     "release_orphaned_execution_slot",
     "release_orphaned_parallel_tasks",

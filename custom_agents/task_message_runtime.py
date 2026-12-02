@@ -1784,14 +1784,6 @@ async def _apply_task_processing_result(
         # post-WAITING hooks ran; a fast resolution may already have resumed it.
         return
 
-    if isinstance(task_result, TaskSteering):
-        self._logger.info(
-            "Task %s generated TaskSteering: %s", task_id, task_result.steering_id
-        )
-        # send_interrupt_request_for_result persisted WAITING before publication.
-        # A fast delegated decision may already have resumed this task.
-        return
-
 
 async def _keep_held_answer_state(self: Any, task_id: str) -> None:
     """Leave a task whose turn output was held back in the state its hold saved.

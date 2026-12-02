@@ -852,3 +852,51 @@ async def test_f8_setup_run_recovery_does_not_repeat_failed_workflow_announcemen
 
     assert send_mock.await_count == 1
     assert caplog.text.count("event=tool_setup_workflow_notice_failed") == 1
+
+
+@pytest.mark.asyncio
+async def test_c24_stage_run_returns_false_when_blocker_write_loses_custody_and_pause_stops_cleanly(
+    lead, monkeypatch
+) -> None:
+    """C24: if recording the setup-run blocker loses custody, stage_run returns (run_id, False)
+    and pause_for_durable_wait stops cleanly without starting the run or saving WAITING."""
+
+    manager = lead.task_manager
+    manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
+    run_repository(lead).create(
+        ToolSetupRunV1(
+            run_id="run-c24",
+            team_id="team",
+            person_id="user-1",
+            task_id=TASK,
+            agent_id=AGENT_ID,
+            agent_type="TeamArchitect",
+            tool_ids=("cli:github",),
+            pieces=(RunPieceV1(piece_id="sign_in", tool_id="cli:github", kind="sign_in", status="pending", attempt=0),),
+        )
+    )
+    start_run_mock = AsyncMock()
+    monkeypatch.setattr(tool_setup_run_runtime, "start_run", start_run_mock)
+
+    info = manager.get_task_info(TASK)
+
+    def lose_custody(host, task_id, *a, **k):
+        host.task_state.tasks.pop(task_id, None)
+        return False
+
+    monkeypatch.setattr(tool_setup_run_runtime, "record_blocker_with_history", lose_custody)
+
+    wait_req = DurableWaitRequest(
+        kind=TOOL_SETUP_RUN_KIND,
+        wait_id="run-c24",
+        reason={"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-c24", "summary": "Set up GitHub"},
+        tool_name="set_up_tools",
+    )
+    paused = await durable_wait_runtime.pause_for_durable_wait(
+        lead, wait_request=wait_req, task=info.task, msg_meta=info.meta
+    )
+
+    assert paused.kind == TOOL_SETUP_RUN_KIND
+    start_run_mock.assert_not_awaited()
+    assert manager.get_task_info(TASK) is None
+    assert get_human_interaction_blocker(manager, TASK) is None

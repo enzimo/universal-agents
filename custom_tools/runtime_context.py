@@ -82,6 +82,10 @@ class TaskWork:
     - ``can_pause``: whether this turn is a ``Task`` request turn that can
       enter ``ProgressState.WAITING`` on a durable wait (False for ``TaskQuery``
       turns).
+    - ``existing_wait_kind``: the kind of durable wait record the task already
+      holds at turn start (``"timed_wait"``, ``"access_request"``,
+      ``"tool_setup_run"``), or ``None``. Used to refuse incompatible second
+      waits before a tool creates external requests, runs, or workflows.
     - ``pending_wait``: the single durable wait requested by a tool in this
       turn, committed by ``durable_wait_runtime.pause_for_durable_wait``.
     - ``handling_finished``: the runner left its scope. Inherited timer
@@ -96,6 +100,7 @@ class TaskWork:
     person_model: Any = None
     context_assembly: Any = None
     can_pause: bool = True
+    existing_wait_kind: str | None = None
     pending_wait: DurableWaitRequest | None = None
     handling_finished: bool = False
     _wait_reserved: bool = field(default=False, repr=False)
@@ -116,14 +121,23 @@ def get_agent_ref() -> UniversalAgent | None:
 
 
 @contextmanager
-def task_work(task_id: str | None, *, can_pause: bool = True) -> Iterator[TaskWork]:
+def task_work(
+    task_id: str | None,
+    *,
+    can_pause: bool = True,
+    existing_wait_kind: str | None = None,
+) -> Iterator[TaskWork]:
     """Make ``task_id`` this context's task until the block ends; yields its work record.
 
     Asynchronous tasks and threads started inside the block, such as a model
     turn's child task and its tool calls, keep the same record.
     """
 
-    work = TaskWork(task_id=task_id, can_pause=can_pause)
+    work = TaskWork(
+        task_id=task_id,
+        can_pause=can_pause,
+        existing_wait_kind=existing_wait_kind,
+    )
     token = _task_work.set(work)
     try:
         yield work
@@ -156,6 +170,81 @@ DEFAULT_CANNOT_PAUSE_REASON = (
     "This turn answers a question and cannot wait for a person. "
     "Continue without this access, or say what is missing in your answer."
 )
+
+# Incompatible (existing_wait_kind, new_wait_kind) pairs refused before a tool
+# creates external Inbox requests, runs, or workflows (C22).
+_INCOMPATIBLE_WAIT_REASONS: dict[tuple[str, str], str] = {
+    (
+        "tool_setup_run",
+        "access_request",
+    ): (
+        "This task is already waiting for tool setup to finish. End this turn; "
+        "the task continues when setup ends, and you can ask then."
+    ),
+    (
+        "tool_setup_run",
+        "tool_setup_run",
+    ): (
+        "This task is already waiting for tool setup to finish. End this turn; "
+        "the task continues when setup ends, and you can start another setup then."
+    ),
+    (
+        "access_request",
+        "tool_setup_run",
+    ): (
+        "This task is already waiting for an access decision. End this turn; "
+        "the task continues when that decision arrives, and you can set up tools then."
+    ),
+}
+
+
+def can_pause_turn() -> bool:
+    """Whether the active task turn is allowed to pause and wait."""
+
+    work = _task_work.get()
+    return bool(work is not None and work.task_id and work.can_pause)
+
+
+def existing_wait_kind() -> str | None:
+    """The wait kind the active task already holds at turn start, or None."""
+
+    work = _task_work.get()
+    return work.existing_wait_kind if work is not None else None
+
+
+def _check_can_start_durable_wait_locked(
+    work: TaskWork,
+    kind: str,
+    *,
+    cannot_pause_reason: str | None = None,
+) -> None:
+    if not work.can_pause:
+        raise DurableWaitRefused(cannot_pause_reason or DEFAULT_CANNOT_PAUSE_REASON)
+    if work.existing_wait_kind:
+        conflict = _INCOMPATIBLE_WAIT_REASONS.get((work.existing_wait_kind, kind))
+        if conflict is not None:
+            raise DurableWaitRefused(conflict)
+
+
+def check_can_start_durable_wait(
+    kind: str,
+    *,
+    cannot_pause_reason: str | None = None,
+) -> None:
+    """Raise ``DurableWaitRefused`` if the active turn cannot start a wait of ``kind``.
+
+    Called by tools such as ``set_up_tools`` right after read-only planning so
+    an unpausable turn or an incompatible existing wait refuses before creating
+    any run, workflow, or Inbox request.
+    """
+
+    work = _task_work.get()
+    if work is None or not work.task_id:
+        raise DurableWaitRefused("This operation can only pause an active task turn.")
+    with work._wait_lock:
+        if work.pending_wait is not None:
+            raise DurableWaitRefused("Another wait is already pending in this turn.")
+        _check_can_start_durable_wait_locked(work, kind, cannot_pause_reason=cannot_pause_reason)
 
 
 @contextmanager
@@ -208,8 +297,7 @@ def request_durable_wait(
         tool_use_id=tool_use_id,
     )
     with work._wait_lock:
-        if not work.can_pause:
-            raise DurableWaitRefused(cannot_pause_reason or DEFAULT_CANNOT_PAUSE_REASON)
+        _check_can_start_durable_wait_locked(work, kind, cannot_pause_reason=cannot_pause_reason)
         if work.pending_wait is not None:
             raise DurableWaitRefused("Another wait is already pending in this turn.")
         work.pending_wait = wait

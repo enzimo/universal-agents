@@ -25,33 +25,24 @@ cleanly via ``AfterToolsEvent.end_turn``.
      and resume immediately if the run already settled.
 
 Rule when a wake-up turn asks to wait while the task already holds a wait
-record (all nine ``(existing, new)`` pairs):
+record (C22):
 
-- ``(timed_wait, timed_wait)``: defer — keep the earlier timer intact, return
-  the task to ``WAITING`` on it, flush, and run its due check.
-- ``(timed_wait, access_request)``: replace the earlier timer (logged; the
-  timer's charged minutes stay charged).
-- ``(timed_wait, tool_setup_run)``: replace the earlier timer (logged; the
-  timer's charged minutes stay charged).
-- ``(access_request, timed_wait)``: defer — keep the earlier access record,
-  return the task to ``WAITING`` on it, flush, and check whether all its
-  requests are already decided.
-- ``(access_request, access_request)``: merge ``request_ids`` (earlier ids
-  first, deduplicated), so a decision that arrived for the earlier request
-  during the wake-up turn is never lost and the resume note reports every
-  decision once all are decided.
-- ``(access_request, tool_setup_run)``: preserve any already-decided earlier
-  access decisions in the task's resume directive before replacing the access
-  record with the setup run (logged).
-- ``(tool_setup_run, timed_wait)``: defer — never replace an active setup-run
-  record; return the task to ``WAITING`` on it, flush, and check whether the
-  setup run already settled.
-- ``(tool_setup_run, access_request)``: defer — never replace an active
-  setup-run record; return the task to ``WAITING`` on it, flush, and check
-  whether the setup run already settled.
-- ``(tool_setup_run, tool_setup_run)``: same ``run_id`` returns to ``WAITING``
-  and runs ``start_run``; a different ``run_id`` defers to the existing
-  setup-run record without replacing it.
+- **No existing record**: record the new wait.
+- **Access after access** (``(access_request, access_request)``): merge
+  ``request_ids`` (earlier ids first, deduplicated), so a decision that arrived
+  for the earlier request during the wake-up turn is never lost and the resume
+  note reports every decision once all are decided.
+- **Timer pairs**: a new timer gives way to an existing wait without charging
+  minutes (returning the task to ``WAITING`` on the existing record and running
+  its post-``WAITING`` check); a new access wait or setup run replaces an
+  existing timer (logged; the timer's charged minutes stay charged).
+- **Incompatible pairs** (``(tool_setup_run, access_request)``,
+  ``(tool_setup_run, tool_setup_run)`` with a different ``run_id``, and
+  ``(access_request, tool_setup_run)``): refused in-tool by
+  ``custom_tools.runtime_context.check_can_start_durable_wait`` /
+  ``request_durable_wait`` before creating any run, workflow, or Inbox request
+  (or withdrawing any newly-created request). ``pause_for_durable_wait`` raises
+  ``RuntimeError`` if an incompatible pair ever reaches it.
 
 Invariant: ``pause_for_durable_wait`` returns ``DurableWaitPaused`` ONLY when
 the task has been placed in ``ProgressState.WAITING`` with a durable blocker
@@ -162,41 +153,6 @@ async def _finish_existing_blocker_after_waiting(agent: Any, task_id: str, exist
             await resume_if_settled(agent, task_id=task_id, run_id=run_id)
 
 
-async def _defer_to_existing_setup_run(
-    agent: Any,
-    *,
-    task_id: str,
-    existing_blocker: dict[str, Any],
-    incoming_kind: str,
-    incoming_wait_id: str,
-) -> DurableWaitPaused:
-    """Keep an active setup-run blocker intact, return to WAITING on it, flush, and check settlement."""
-
-    existing_run_id = str(existing_blocker.get("run_id") or incoming_wait_id)
-    logger.warning(
-        "Keeping an existing setup-run wait instead of replacing it with a new wait. "
-        "event=durable_wait_deferred_to_setup_run task_id=%s existing_run_id=%s incoming_kind=%s incoming_wait_id=%s",
-        task_id,
-        existing_run_id,
-        incoming_kind,
-        incoming_wait_id,
-    )
-    moved = bool(
-        await agent.task_manager.operations_runtime.run(
-            agent.task_manager.update_main_task_state,
-            task_id,
-            ProgressState.WAITING,
-            datetime.now(timezone.utc).isoformat(),
-        )
-    )
-    if not moved:
-        await _ensure_task_not_stuck_in_progress(agent, task_id, f"defer_to_setup_run_{incoming_kind}")
-    else:
-        await make_pause_durable(agent, task_id)
-        await _finish_existing_blocker_after_waiting(agent, task_id, existing_blocker)
-    return DurableWaitPaused(task_id=task_id, kind=SETUP_RUN_BLOCKER, wait_id=existing_run_id)
-
-
 async def _pause_timed_wait(
     agent: Any,
     *,
@@ -279,12 +235,8 @@ async def _pause_access_request(
     if existing_blocker is not None:
         existing_kind = str(existing_blocker.get("kind") or "")
         if existing_kind == SETUP_RUN_BLOCKER:
-            return await _defer_to_existing_setup_run(
-                agent,
-                task_id=task_id,
-                existing_blocker=existing_blocker,
-                incoming_kind=ACCESS_REQUEST_BLOCKER,
-                incoming_wait_id=wait_request.wait_id,
+            raise RuntimeError(
+                f"Task {task_id} already holds a {SETUP_RUN_BLOCKER} wait and cannot start an {ACCESS_REQUEST_BLOCKER} wait."
             )
         if existing_kind == ACCESS_REQUEST_BLOCKER:
             earlier_ids = access_interrupt_request_ids(existing_blocker)
@@ -359,49 +311,6 @@ async def _pause_access_request(
     return DurableWaitPaused(task_id=task_id, kind=ACCESS_REQUEST_BLOCKER, wait_id=wait_request.wait_id)
 
 
-async def _preserve_decided_access_before_setup_run(
-    agent: Any, *, task_id: str, earlier_blocker: dict[str, Any]
-) -> None:
-    """Append a note for any already-decided earlier access requests before a setup run replaces the record."""
-
-    earlier_ids = access_interrupt_request_ids(earlier_blocker)
-    if not earlier_ids:
-        return
-    try:
-        from custom_agents.access_request_runtime import decision_response
-        from custom_agents.access_runtime import AuthorizationOff, runtime_requests
-        from custom_messages.contracts.access_v2 import AccessRequestStatus
-        import json
-
-        run_ops = agent.task_manager.operations_runtime.run
-
-        def _read_decided() -> list[dict[str, Any]]:
-            store = runtime_requests(agent).service.store
-            decided = []
-            for req_id in earlier_ids:
-                req = store.get_request(req_id)
-                if req is not None and req.status is not AccessRequestStatus.WAITING:
-                    decided.append(decision_response(req))
-            return decided
-
-        summaries = await run_ops(_read_decided)
-        if summaries:
-            note = (
-                "Earlier access request(s) on this task were decided before tool setup started: "
-                + json.dumps(summaries, sort_keys=True)
-            )
-            await run_ops(agent.task_manager.append_runtime_resume_directive, task_id, note)
-    except AuthorizationOff:
-        return
-    except Exception as exc:  # noqa: BLE001 - best-effort preservation; setup run still proceeds
-        logger.warning(
-            "Could not preserve earlier access decision note before setup run. "
-            "event=durable_wait_preserve_access_note_failed task_id=%s error_type=%s",
-            task_id,
-            type(exc).__name__,
-        )
-
-
 async def _pause_setup_run(
     agent: Any,
     *,
@@ -417,30 +326,31 @@ async def _pause_setup_run(
     if existing_blocker is not None:
         existing_kind = str(existing_blocker.get("kind") or "")
         if existing_kind == SETUP_RUN_BLOCKER and str(existing_blocker.get("run_id") or "") != run_id:
-            return await _defer_to_existing_setup_run(
-                agent,
-                task_id=task_id,
-                existing_blocker=existing_blocker,
-                incoming_kind=SETUP_RUN_BLOCKER,
-                incoming_wait_id=run_id,
+            raise RuntimeError(
+                f"Task {task_id} already holds setup run {existing_blocker.get('run_id')!r} and cannot start {run_id!r}."
             )
         if existing_kind == ACCESS_REQUEST_BLOCKER:
-            await _preserve_decided_access_before_setup_run(agent, task_id=task_id, earlier_blocker=existing_blocker)
+            raise RuntimeError(
+                f"Task {task_id} already holds an {ACCESS_REQUEST_BLOCKER} wait and cannot start a {SETUP_RUN_BLOCKER} wait."
+            )
         if existing_kind != SETUP_RUN_BLOCKER:
             logger.warning(
-                "Replacing an existing wait blocker with a tool setup run wait. "
+                "Replacing an existing wait blocker with a tool setup run wait (charged timer minutes stay charged). "
                 "event=durable_wait_existing_blocker_replaced task_id=%s previous_kind=%s new_kind=%s wait_id=%s",
                 task_id,
                 existing_kind,
                 SETUP_RUN_BLOCKER,
                 run_id,
             )
-    staged_run_id = await stage_run(
+    staged_run_id, recorded = await stage_run(
         agent,
         task_id=task_id,
         reason=wait_request.reason,
         msg_meta=msg_meta,
     )
+    if not recorded:
+        await _ensure_task_not_stuck_in_progress(agent, task_id, "setup_run_custody_lost")
+        return DurableWaitPaused(task_id=task_id, kind=SETUP_RUN_BLOCKER, wait_id=staged_run_id)
     moved = bool(
         await run_ops(
             agent.task_manager.update_main_task_state,

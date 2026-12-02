@@ -196,8 +196,6 @@ def _make_runtime_agent(
         timed_wait_limits=TimedWaitLimits(),
         authorization_config={"enabled": True},
         tools=[wait],
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
         _processed_task_steering_ids=set(),
         _pending_proactive_task_steering={},
         _scheduler_wake=wake,
@@ -304,8 +302,6 @@ async def test_a2_wait_pauses_frees_slot_and_resumes_through_scheduler_pass(
     assert model.step == 1
     assert agent.team_comms.send_message.await_count == 0
     assert agent._scheduler_wake.count == 1
-    assert agent._interrupted_turn_sessions == {}
-    assert agent._pending_interrupt_responses == {}
 
     mgr = agent.task_manager
     task_info = mgr.get_task_info(TASK_ID)
@@ -1040,7 +1036,6 @@ async def test_a6_stopping_a_waiting_task_clears_blocker_and_never_resumes(
     result, _parts = await _invoke_and_pause(agent, _make_strands_agent(model))
     assert result.stop_reason == "end_turn"
     assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is not None
-    assert agent._interrupted_turn_sessions == {}
 
     # Stop/cancel the waiting task: terminal cleanup removes the blocker.
     now_box[0] = BASE_TIME + timedelta(minutes=2)

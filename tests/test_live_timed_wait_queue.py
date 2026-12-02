@@ -223,7 +223,7 @@ async def test_live_timed_wait_allows_b_meanwhile_resumes_a_and_runs_c() -> None
             )
             manager.authorization_config = {"enabled": False}
             manager.tools = [wait]
-            manager._strands_parts.replace_before_next_turn = True
+            manager._create_strands_agent()
             agent_tasks = []
             connection = await _connect_nats(team_id)
             set_agent_ref(manager)
@@ -302,7 +302,7 @@ async def test_live_timed_wait_due_while_b_is_running_holds_answer_then_resumes_
             )
             manager.authorization_config = {"enabled": False}
             manager.tools = [wait]
-            manager._strands_parts.replace_before_next_turn = True
+            manager._create_strands_agent()
             agent_tasks = []
             connection = await _connect_nats(team_id)
             set_agent_ref(manager)
@@ -332,8 +332,6 @@ async def test_live_timed_wait_due_while_b_is_running_holds_answer_then_resumes_
                     and task_a in tasks.task_state.task_queue,
                     timeout=15.0,
                 )
-                assert manager._interrupted_turn_sessions == {}
-                assert manager._pending_interrupt_responses == {}
 
                 # 4. Release B: B answers, then the drain resumes A right after B.
                 release_b.set()

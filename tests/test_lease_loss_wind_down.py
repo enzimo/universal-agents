@@ -746,15 +746,6 @@ async def test_wind_down_fails_hopeless_timed_wait_immediately_on_wind_down_star
     )
     # Full 30-minute wind-down deadline: waiting for it would time out the test.
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    fake_strands = SimpleNamespace(replace_before_next_turn=False)
-    agent._interrupted_turn_sessions = {
-        "waiting": SimpleNamespace(
-            task_id="waiting",
-            interrupts=[SimpleNamespace(interrupt_id="int-late")],
-            strands=fake_strands,
-        )
-    }
-    agent._pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
@@ -774,8 +765,6 @@ async def test_wind_down_fails_hopeless_timed_wait_immediately_on_wind_down_star
     assert "task_id=waiting" in caplog.text
     assert f"resume_at={resume_at}" in caplog.text
     assert get_human_interaction_blocker(manager, "waiting") is None
-    assert "waiting" not in agent._interrupted_turn_sessions
-    assert fake_strands.replace_before_next_turn is True
     archived = manager.get_task_from_db("waiting")
     assert archived is not None and archived["status"] == ProgressState.FAILED.value
 
@@ -799,8 +788,6 @@ async def test_wind_down_fails_hopeless_timed_wait_started_after_classification_
         {"kind": "access_request", "access_request_id": "req-1"},
     )
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING):
         state = wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
@@ -860,8 +847,6 @@ async def test_wind_down_keeps_deadline_message_when_timed_wait_expires_at_deadl
     )
     monkeypatch.setattr(wind_down, "resume_due_timed_waits", AsyncMock(return_value=0))
     agent = _worker(manager, wait_seconds=0.05, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
@@ -917,8 +902,6 @@ async def test_wind_down_does_not_early_fail_in_window_timed_wait_or_person_wait
     )
 
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
 
     state = wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
     await asyncio.sleep(0.04)
@@ -960,8 +943,6 @@ async def test_wind_down_isolates_hopeless_timed_wait_error_from_handbacks_and_r
         ),
     )
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
 
     orig_fail = wind_down.fail_timed_wait_outlasting_deadline
     attempts = [0]
@@ -1027,8 +1008,6 @@ async def test_wind_down_early_failure_stops_pending_subtasks(manager, monkeypat
 
     monkeypatch.setattr(wind_down, "request_subtask_stop", record_stop)
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
 
     wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
     await _wait_for_exit(agent, timeout=2.0)
@@ -1055,8 +1034,6 @@ async def test_f1_wind_down_treats_wait_in_last_poll_margin_as_hopeless(
     _add(manager, "near_deadline", ProgressState.IN_PROGRESS)
     manager.update_main_task_state("near_deadline", ProgressState.WAITING, start.isoformat())
     agent = _worker(manager, wait_seconds=60.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
 
     state = wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
     state.deadline = datetime.now(timezone.utc) + timedelta(seconds=3)
@@ -1108,8 +1085,6 @@ async def test_wind_down_poll_after_deadline_fails_due_wait_with_timed_wait_mess
         ),
     )
     agent = _worker(manager, wait_seconds=0.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
     woken: list = []
     monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
 
@@ -1167,8 +1142,6 @@ async def test_f5_wind_down_early_failure_finishes_followups_when_post_fail_writ
 
     monkeypatch.setattr(wind_down, "request_subtask_stop", record_stop)
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
 
     orig_append = manager.append_history_entry
     failed_once = [False]
@@ -1232,8 +1205,6 @@ async def test_wind_down_leaves_a_taken_over_timed_wait_alone_without_answering_
 
     monkeypatch.setattr(wind_down, "request_subtask_stop", record_stop)
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")

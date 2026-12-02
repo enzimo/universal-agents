@@ -56,7 +56,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from access_control.ownership import answer_context_id
 from assistant_gateway.config import GatewayInstanceConfig
-from custom_agents import task_message_runtime, task_steering_runtime
+from custom_agents import task_message_runtime
 from custom_agents.conversation_attachments import (
     ESCALATION_RESULT_MESSAGE_TYPE,
     QUESTION_ANSWER_MESSAGE_TYPE,
@@ -123,7 +123,6 @@ def _keys(monkeypatch: pytest.MonkeyPatch):
 def _no_background_work(monkeypatch: pytest.MonkeyPatch):
     # Each test plays the model turns itself.
     monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
-    monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
 
 
 @pytest.fixture

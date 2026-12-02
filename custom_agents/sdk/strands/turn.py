@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError
+from custom_agents.turn_failure_runtime import UnexpectedStrandsInterruptError
 from custom_agents.task_wait_limit import TaskWaitLimitReached
 from custom_agents.turn_action_refusal import TurnActionRefused
 from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
@@ -24,8 +24,6 @@ from custom_agents.sdk.strands.turn_tool_stop import (
     invoke_with_tool_stop,
     stop_tool_calls,
 )
-from custom_agents.sdk.strands.paused_tool_calls import call_paused
-from custom_agents.strands_parts import mark_paused
 from custom_agents.task_runtime_state import TurnStartNotes
 from custom_agents.sdk.strands.turn_ports import (
     TurnRuntimeSettings,
@@ -275,19 +273,11 @@ async def _finalize_objective_work_invocation(
         reason = (
             session.yield_reason or "The configured work-session boundary was reached."
         )
-    if call_paused(result) or durable_wait_requested:
-        # The call paused for a person (an access decision, a setup step), so
-        # the turn's work is not finished and the turn saves its pause next
-        # (_complete_turn). The checkpoint-only call below would fail on the
-        # paused agent, which takes only interrupt answers, and a yield here
-        # would drop the pause. The usage up to the pause is recorded above;
-        # the work after the resume is not counted against the session budget:
-        # each resumed call gets this turn's per-call limits again, and the
-        # tool-call cap is not checked after a resume. The boundary applies
-        # after the resume: missing skills stop the resumed turn before its
-        # decision is carried out (LLMTurnExecutor.yield_for_missing_work_skills),
-        # and the saved session status refuses the next plan step
-        # (ObjectiveWorkSessionCoordinator.admits_plan_step).
+    if durable_wait_requested:
+        # A waiting tool requested a durable wait so the turn's work is not
+        # finished and the turn saves its pause next (_complete_turn). A yield
+        # here would drop the pause. The usage up to the pause is recorded
+        # above, and the boundary applies when the task resumes on a fresh turn.
         logger.info(
             "An Objective work session reached its boundary in a call that paused; the pause is kept and the "
             "boundary applies after the resume. event=objective_work_boundary_after_pause session_id=%s "
@@ -2071,7 +2061,7 @@ class LLMTurnExecutor:
 
     async def process_llm_interaction(
         self, msg_content: ContentType, msg_header: MessageHeader, msg_meta: MessageMeta
-    ) -> ContentType:
+    ) -> ContentType | DurableWaitPaused:
         """Execute one turn through explicit preparation, model, and result phases."""
         completed_session = await self._finish_checkpointed_work_session(
             msg_content, msg_header, msg_meta
@@ -2124,7 +2114,7 @@ class LLMTurnExecutor:
                 task_id,
             )
 
-    async def _run_prepared_turn(self, turn: _TurnState) -> ContentType:
+    async def _run_prepared_turn(self, turn: _TurnState) -> ContentType | DurableWaitPaused:
         """Run and recover inside the cancellation owner, including error-handler awaits."""
 
         try:
@@ -2224,7 +2214,7 @@ class LLMTurnExecutor:
                 error=e,
             )
             if isinstance(
-                e, (ProviderTimeoutError, UnroutableTaskInterruptError, TaskWaitLimitReached, TurnActionRefused)
+                e, (ProviderTimeoutError, UnexpectedStrandsInterruptError, TaskWaitLimitReached, TurnActionRefused)
             ):
                 # The task owner records and reports this classified failure once.
                 raise
@@ -2463,6 +2453,18 @@ class LLMTurnExecutor:
                 isinstance(turn.msg_content, Task)
                 and turn.msg_content.task_type == MessageMetaType.REQUEST
             )
+            existing_blocker = (
+                await self.tasks.runtime.run(
+                    self.tasks.get_human_interaction_blocker, turn.active_task_id
+                )
+                if turn.active_task_id
+                else None
+            )
+            work.existing_wait_kind = (
+                str(existing_blocker.get("kind") or "") or None
+                if isinstance(existing_blocker, dict)
+                else None
+            )
             work.pending_wait = None
         self.effects.ensure_fresh_strands_agent_for_new_turn(
             task_id=turn.active_task_id
@@ -2654,17 +2656,16 @@ class LLMTurnExecutor:
                         callback_handler=turn.callback_handler,
                         logger=self.logger,
                     )
-                    if call_paused(turn.result):
-                        # A paused Strands agent takes only interrupt answers:
-                        # called again with text it raises TypeError and stays
-                        # paused. It is marked first, so no later turn reuses
-                        # it even if this one ends before saving the pause.
-                        # For a Task, _complete_turn hands the pause to
-                        # send_interrupt_request_for_result; guidance waits for
-                        # the resumed turn (its next new tool call, or
-                        # task_steering_runtime._call_until_guidance_read).
-                        self._keep_new_turns_off_paused_agent(turn, model)
-                        break
+                    if getattr(turn.result, "stop_reason", None) == "interrupt":
+                        # C06: Strands interrupts are unsupported (all waiting
+                        # tools use durable waits). Discard the interrupted
+                        # Strands agent immediately so no later turn sees a
+                        # TypeError on reuse, and fail this turn cleanly.
+                        self.effects.replace_corrupted_strands_agent()
+                        raise UnexpectedStrandsInterruptError(
+                            f"Unexpected Strands interrupt returned on task {turn.active_task_id or '-'}; "
+                            "Strands interrupts are no longer supported (use durable waits)."
+                        )
                     if pending_durable_wait() is not None:
                         # A waiting tool requested a durable wait and AfterToolsEvent
                         # ended the Strands loop cleanly. Do not re-invoke for late
@@ -2675,6 +2676,8 @@ class LLMTurnExecutor:
                         continue
                     break
                 except Exception as invoke_error:
+                    if isinstance(invoke_error, UnexpectedStrandsInterruptError):
+                        raise
                     if pending_durable_wait() is not None:
                         # Never call the model again once a tool has already requested a
                         # durable wait: go straight to saving the pause in _complete_turn.
@@ -2689,18 +2692,6 @@ class LLMTurnExecutor:
                         )
                         break
                     await self._recover_invocation(turn, invoke_error)
-
-    def _keep_new_turns_off_paused_agent(self, turn: _TurnState, model: Any) -> None:
-        """Mark the agent whose call just paused for replacement before the next turn (``strands_parts.mark_paused``)."""
-
-        if mark_paused(model):
-            return
-        self.logger.warning(
-            "A call paused on a Strands agent that the turn's work record does not hold, so it could not be "
-            "marked for replacement before the next turn. event=paused_strands_agent_unmarked agent_id=%s task_id=%s",
-            self.settings.id,
-            turn.active_task_id,
-        )
 
     async def _reinvoke_for_late_guidance(self, turn: _TurnState) -> bool:
         """Prepare another call when guidance arrived during a call that did not pause; return whether it did.
@@ -3214,20 +3205,6 @@ class LLMTurnExecutor:
         turn.result = self._apply_agent_result_transformer(
             turn.msg_content, turn.result
         )
-        if call_paused(turn.result) and isinstance(turn.msg_content, Task):
-            # The task is mid-work: the resumed turn's decision releases what
-            # this turn read (TurnStartNotes).
-            turn.start_notes_handed_over = True
-            return await self.effects.send_interrupt_request_for_result(
-                result=turn.result,
-                task=turn.msg_content,
-                msg_header=turn.msg_header,
-                msg_meta=turn.msg_meta,
-                invoke_kwargs=turn.invoke_kwargs,
-                callback_handler=turn.callback_handler,
-                full_prompt=turn.full_prompt,
-                start_notes=turn.start_notes,
-            )
         if (
             turn.tool_call_limit_handler is not None
             and turn.tool_call_limit_handler.limit_error is not None

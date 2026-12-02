@@ -171,13 +171,15 @@ def _names(agent: Any, run: ToolSetupRunV1) -> dict[str, str]:
 
 async def stage_run(
     agent: Any, *, task_id: str, reason: dict[str, Any], msg_meta: Any
-) -> str:
+) -> tuple[str, bool]:
     """Persist the setup-run blocker and history entry atomically before ``ProgressState.WAITING`` is saved.
 
-    Saving the record before ``WAITING`` (matching access requests and timed waits)
-    prevents a crash right after ``WAITING`` from leaving an unblocked task that
-    recovery immediately re-queues. Workflow announcement and opening pages stay
-    in ``start_run`` after ``WAITING`` so an immediately settled run cannot wake
+    Returns ``(run_id, recorded)`` where ``recorded`` is False if the task left
+    this agent's custody or became terminal during the write. Saving the record
+    before ``WAITING`` (matching access requests and timed waits) prevents a
+    crash right after ``WAITING`` from leaving an unblocked task that recovery
+    immediately re-queues. Workflow announcement and opening pages stay in
+    ``start_run`` after ``WAITING`` so an immediately settled run cannot wake
     the task before the state transition completes.
     """
 
@@ -190,26 +192,28 @@ async def stage_run(
         "correlation_id": getattr(msg_meta, "msg_correlation_id", None),
         "conversation_id": getattr(msg_meta, "conversation_id", None),
     }
-    await agent.task_manager.operations_runtime.run(
-        partial(
-            record_blocker_with_history,
-            agent.task_manager,
-            task_id,
-            blocker,
-            history_summary=summary,
-            history_details={
-                "event": DURABLE_WAIT_STARTED_EVENT,
-                "wait_kind": SETUP_RUN_BLOCKER,
-                "wait_id": run_id,
-                "run_id": run_id,
-            },
-            entry_type=TaskHistoryType.QUERY_EVENT,
-            importance=TaskHistoryImportance.HIGH,
+    recorded = bool(
+        await agent.task_manager.operations_runtime.run(
+            partial(
+                record_blocker_with_history,
+                agent.task_manager,
+                task_id,
+                blocker,
+                history_summary=summary,
+                history_details={
+                    "event": DURABLE_WAIT_STARTED_EVENT,
+                    "wait_kind": SETUP_RUN_BLOCKER,
+                    "wait_id": run_id,
+                    "run_id": run_id,
+                },
+                entry_type=TaskHistoryType.QUERY_EVENT,
+                importance=TaskHistoryImportance.HIGH,
+            )
         )
     )
-    if await _load(agent, run_id) is None:
+    if recorded and await _load(agent, run_id) is None:
         logger.warning("A paused turn names no stored setup run. event=tool_setup_run_missing run_id=%s", run_id)
-    return run_id
+    return run_id, recorded
 
 
 async def resume_if_settled(agent: Any, *, task_id: str, run_id: str) -> bool:
@@ -649,7 +653,7 @@ async def on_access_decided(agent: Any, request: AccessRequestV1, header: Any, m
 # -- resume --------------------------------------------------------------------------------
 
 
-# The note a task resumes from when no paused turn can take the run's answer.
+# The note a task resumes from when its setup run finishes.
 RUN_ENDED_NOTE = (
     "The tool setup this task paused for ended while the task was paused. Continue the task using this "
     "result; do the work if every tool is ready, otherwise tell the person plainly what is not set up: "

@@ -39,13 +39,12 @@ from typing import Any
 from strands import tool
 from strands.types.tools import ToolContext
 
-from access_control.decisions import HandDownRefused
 from access_control.identity import IdentityRejected
 from access_control.people import is_administrator
 from custom_messages.contracts.access_v2 import AccessLevel, AccessRequestStatus, TargetKind, TargetRefV1
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.runtime_context import (
-    DurableWaitRefused,
+    check_can_start_durable_wait,
     durable_wait_reservation,
     get_agent_ref,
     request_durable_wait,
@@ -133,6 +132,15 @@ class _Start:
             return _stop_answer(plan.stops)
         if not plan.pieces:
             return _ready_answer(reports, names, notes)
+        from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND
+
+        check_can_start_durable_wait(
+            TOOL_SETUP_RUN_KIND,
+            cannot_pause_reason=(
+                "This turn answers a question and cannot wait for tool setup. "
+                "Say what is not set up in your answer; set it up from the task itself."
+            ),
+        )
         run = ToolSetupRunV1(
             run_id=run_id_for(person.team_id, str(context["task_id"]), self.tool_use_id),
             team_id=person.team_id,
@@ -303,26 +311,6 @@ def _wait(run: Any, tool_context: ToolContext) -> dict[str, Any]:
     }
 
 
-def _cancel_unpausable_run(agent: Any, run: Any) -> None:
-    """Stop a newly-created waiting setup run and withdraw its waiting access requests when the turn cannot pause."""
-
-    from custom_agents.access_runtime import runtime_requests
-    from custom_agents.tool_setup_run_runtime import run_repository
-    from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_STOPPED, WAITING
-
-    requests = runtime_requests(agent)
-    for piece in run.pieces:
-        if piece.kind == PIECE_ACCESS and piece.status == WAITING and piece.request_id:
-            try:
-                requests.withdraw(piece.request_id, why="Turn cannot pause to wait for tool setup.")
-            except HandDownRefused:
-                pass
-    stopped = run.model_copy(
-        update={"status": RUN_STOPPED, "stop_reason": "Turn cannot pause to wait for tool setup."}
-    )
-    run_repository(agent).save(stopped)
-
-
 def _set_up(
     tool_ids: list[str], tool_context: ToolContext, *, agent_type: str, purpose: str, level: str,
     extra_steps: list[dict[str, Any]],
@@ -346,12 +334,7 @@ def _set_up(
                 return started
             run = started
         if run.status == RUN_WAITING:
-            try:
-                return _wait(run, tool_context)
-            except DurableWaitRefused:
-                if existing is None:
-                    _cancel_unpausable_run(agent, run)
-                raise
+            return _wait(run, tool_context)
     return outcome_for(agent, run)
 
 

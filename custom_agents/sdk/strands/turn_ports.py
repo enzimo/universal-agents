@@ -26,7 +26,6 @@ from custom_messages.contracts.task_v1 import (
     Task,
     TaskHistoryEntry,
     TaskQuery,
-    TaskSteering,
 )
 from custom_messages.enums import (
     RecoverablePauseTrigger,
@@ -339,19 +338,8 @@ class PauseForDurableWaitOperation(Protocol):
     ) -> DurableWaitPaused: ...
 
 
-class SendInterruptRequestForResultOperation(Protocol):
-    async def __call__(
-        self,
-        *,
-        result: Any,
-        task: Task,
-        msg_header: MessageHeader,
-        msg_meta: MessageMeta,
-        invoke_kwargs: Dict[str, Any],
-        callback_handler: Callable[..., None],
-        full_prompt: str,
-        start_notes: Optional[TurnStartNotes] = ...,
-    ) -> TaskSteering: ...
+class ReplaceCorruptedStrandsAgentOperation(Protocol):
+    def __call__(self) -> None: ...
 
 
 class ShouldNotifyUserOperation(Protocol):
@@ -405,11 +393,11 @@ class TurnRuntimeEffects:
     refresh_persistent_llm_override: RefreshPersistentLlmOverrideOperation
     refresh_runtime_llm_selection: RefreshRuntimeLlmSelectionOperation
     requeue_task_after_failover: RequeueTaskAfterFailoverOperation
-    send_interrupt_request_for_result: SendInterruptRequestForResultOperation
     should_notify_user: ShouldNotifyUserOperation
     transform_result: Callable[[ContentType, AgentResult], AgentResult]
     publish: PublishTurnMessage
     pause_for_durable_wait: PauseForDurableWaitOperation
+    replace_corrupted_strands_agent: ReplaceCorruptedStrandsAgentOperation = lambda: None
 
 
 class PublishTurnMessage(Protocol):
@@ -434,3 +422,4 @@ class TurnTaskOperations:
     is_plan_step_task: IsPlanStepTaskOperation
     summarize_task_history_markdown: SummarizeTaskHistoryMarkdownOperation
     objective_work_coordinator: ObjectiveWorkSessionCoordinator | None
+    get_human_interaction_blocker: Callable[[str], Optional[Dict[str, Any]]] = lambda _task_id: None
