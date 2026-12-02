@@ -1790,18 +1790,14 @@ def test_c10_host_watch_survives_30s_ttl_restart_and_prevents_window_revival(tmp
             assert reply_after_restart["outcome"] == "custody_window_open"
             assert reply_after_restart["window_ends_at"] == format_timestamp(NOW + timedelta(seconds=635 + 330))
 
-            # (3) Gap > seconds (T=600 -> T=950, 350s > 300s) followed by a fresh host record at T=950
-            # MUST NOT revive the already-ended host_record window (README lines 621-624)!
-            clock.now = NOW + timedelta(seconds=950)
-            await env["write_host_record"](env["w1_id"], issued_at=clock.now)
-            await asyncio.sleep(0)
-            clock.now = NOW + timedelta(seconds=955)
-            reply_no_revival = await env["custody_ops"].handle(
+            # (3a) Decide between T=930 and T=950 while host has NO record (T=935 > 600+330) -> approved (C14).
+            clock.now = NOW + timedelta(seconds=935)
+            reply_during_gap = await env["custody_ops"].handle(
                 env["verify_svc_team_frame"](
                     env["w2_id"],
                     kind="custody.decide",
                     body={
-                        "request_id": "dec_c10_after_gap",
+                        "request_id": "dec_c14_during_gap",
                         "task_id": "task_long",
                         "seen_custody_token": 1,
                         "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
@@ -1810,7 +1806,60 @@ def test_c10_host_watch_survives_30s_ttl_restart_and_prevents_window_revival(tmp
                     session="s-w2",
                 )
             )
-            assert reply_no_revival == {"outcome": "ok", "custody_token": 2, "holder": "worker_2"}
+            assert reply_during_gap == {"outcome": "ok", "custody_token": 2, "holder": "worker_2"}
+
+            # (3b) Separate task claimed at T=0, heartbeating until T=600, gap until T=950, then host record
+            # returns at T=950: decide at T=955 MUST be refused with window_ends_at=T=1280 (C14 lead ruling).
+            clock.now = NOW
+            await env["work_inbox"].handle_delivery(
+                env["verify_to_team_work"](
+                    env["lead_id"],
+                    kind="task.request",
+                    body={
+                        "task_id": "task_long_resumed",
+                        "target": {"kind": "pool", "id": "Researcher"},
+                        "work": {
+                            "origin": "delegation",
+                            "root_task_id": "root_c14",
+                            "parent_task_id": "root_c14",
+                            "reply_to": {"target": "agent", "id": "lead_1"},
+                            "topology": "hub_and_spoke",
+                        },
+                        "instructions": "long work resumed after pause",
+                    },
+                    agent="lead_1",
+                    session="s-lead",
+                )
+            )
+            await env["work_inbox"].handle_delivery(
+                env["verify_to_team_work"](
+                    env["w1_id"],
+                    kind="task.claimed",
+                    body={"claim_id": "clm_long_resumed", "task_id": "task_long_resumed", "recovered": False},
+                    agent="worker_1",
+                    session="s-w1",
+                )
+            )
+            clock.now = NOW + timedelta(seconds=950)
+            await env["write_host_record"](env["w1_id"], issued_at=clock.now)
+            await asyncio.sleep(0)
+            clock.now = NOW + timedelta(seconds=955)
+            reply_after_return = await env["custody_ops"].handle(
+                env["verify_svc_team_frame"](
+                    env["w2_id"],
+                    kind="custody.decide",
+                    body={
+                        "request_id": "dec_c14_after_return",
+                        "task_id": "task_long_resumed",
+                        "seen_custody_token": 1,
+                        "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+                    },
+                    agent="worker_2",
+                    session="s-w2",
+                )
+            )
+            assert reply_after_return["outcome"] == "custody_window_open"
+            assert reply_after_return["window_ends_at"] == format_timestamp(NOW + timedelta(seconds=1280))
         finally:
             stop_watch.set()
             watch_task.cancel()
@@ -2395,5 +2444,129 @@ def test_c13_fresh_revocations_renewed_target_cert_and_public_session_lookup(tmp
             now=clock.now,
         )
         assert resolved_revoked_w1 is None
+
+    asyncio.run(_run())
+
+
+def test_c15_host_watch_reopen_silence_and_refused_record_logging(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C15: Reopening a closed or silent UA1_HOSTS watch raises _started_at so missed records never
+    cut a holder's window short, and refused host records are logged with runtime and code."""
+
+    import logging
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        await env["place_and_open_session"](
+            "worker_2", host_identity=env["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.request",
+                body={
+                    "task_id": "task_c15",
+                    "target": {"kind": "pool", "id": "Researcher"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_c15",
+                        "parent_task_id": "root_c15",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "c15 work",
+                },
+                agent="lead_1",
+                session="s-lead",
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w1_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_c15", "task_id": "task_c15", "recovered": False},
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+        await env["write_host_record"](env["w1_id"], issued_at=NOW)
+
+        ops = CustodyOperations(
+            team_id=TEAM,
+            custody_service=env["custody_svc"],
+            people=env["people"],
+            records_fn=lambda: env["records"],
+            trust_fn=lambda: env["persistent"],
+            clock=lambda: clock.now,
+            watch_retry_seconds=0.02,
+            watch_silence_seconds=0.08,
+        )
+        await ops.prepare()
+
+        # (1) Close the watch right after initial replay; advance clock during blind interval
+        #     while KV entry expires -> reopened watch raises _started_at to T=400, protecting window!
+        env["records"].close_next_watch_after_init = True
+        stop_watch = asyncio.Event()
+        with caplog.at_level(logging.WARNING, logger="team_services.custody_operations"):
+            watch_task = asyncio.create_task(ops.run(stop_watch))
+            try:
+                await asyncio.sleep(0.01)
+                hosts_bucket = await env["js"].key_value("UA1_HOSTS")
+                await hosts_bucket.delete(env["w1_id"].runtime)
+                clock.now = NOW + timedelta(seconds=400)
+                await asyncio.sleep(0.05)
+
+                # Even though last observed host record was at T=0 and KV is empty at T=405,
+                # reopening the watch raised _started_at to T=400 -> window ends at T=730!
+                clock.now = NOW + timedelta(seconds=405)
+                reply = await ops.handle(
+                    env["verify_svc_team_frame"](
+                        env["w2_id"],
+                        kind="custody.decide",
+                        body={
+                            "request_id": "dec_c15_after_close",
+                            "task_id": "task_c15",
+                            "seen_custody_token": 1,
+                            "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+                        },
+                        agent="worker_2",
+                        session="s-w2",
+                    )
+                )
+                assert reply["outcome"] == "custody_window_open"
+                assert reply["window_ends_at"] == format_timestamp(NOW + timedelta(seconds=400 + 330))
+
+                # (2) Silent watch (no deliveries for watch_silence_seconds=0.08s) logs and raises _started_at.
+                clock.now = NOW + timedelta(seconds=500)
+                await asyncio.sleep(0.12)
+                assert ops._started_at >= NOW + timedelta(seconds=500)
+                assert any("event=custody_host_watch_silent" in rec.message for rec in caplog.records)
+
+                # (3) Refused host record (bad signature / malformed) logs runtime and refusal code.
+                await ops._observe_raw_host_record(
+                    env["w1_id"].runtime,
+                    b"{not-valid-json",
+                    records=env["records"],
+                    trust=env["persistent"],
+                )
+                assert any(
+                    "event=custody_host_record_refused" in rec.message
+                    and env["w1_id"].runtime in rec.message
+                    and "code=malformed" in rec.message
+                    for rec in caplog.records
+                )
+            finally:
+                stop_watch.set()
+                watch_task.cancel()
+                await asyncio.gather(watch_task, return_exceptions=True)
 
     asyncio.run(_run())

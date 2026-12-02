@@ -60,11 +60,10 @@ _LOGGER = logging.getLogger(__name__)
 
 CUSTODY_DECIDE_KIND = "custody.decide"
 _MESSAGE_MAX = 500
-# Contract minimum host_record custody window (README "Custody windows": 60..3600s); consecutive
-# host heartbeats within this bound cannot contain a window-ending gap, so they merge into one span.
-_HOST_SPAN_MERGE_SECONDS = 60
-_MAX_HOST_SPANS_PER_RUNTIME = 256
 _WATCH_RETRY_SECONDS = 1.0
+# team_services writes its own UA1_HOSTS record every 10s (LIVENESS_INTERVAL), so 45s without any
+# watch delivery indicates a silently stalled watcher that must be reopened (C15).
+_WATCH_SILENCE_SECONDS = 45.0
 
 
 async def _stopped_within(stop: asyncio.Event, seconds: float) -> bool:
@@ -166,6 +165,8 @@ class CustodyOperations:
         records_fn: Callable[[], Optional[StateRecords]],
         trust_fn: Callable[[], Optional[PersistentTrustStore]],
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        watch_retry_seconds: float = _WATCH_RETRY_SECONDS,
+        watch_silence_seconds: float = _WATCH_SILENCE_SECONDS,
         logger: logging.Logger = _LOGGER,
     ) -> None:
         self._team_id = team_id
@@ -175,15 +176,15 @@ class CustodyOperations:
         self._records_fn = records_fn
         self._trust_fn = trust_fn
         self._clock = clock
+        self._watch_retry_seconds = max(0.01, float(watch_retry_seconds))
+        self._watch_silence_seconds = max(0.05, float(watch_silence_seconds))
         self._logger = logger
-        # Conservative startup lower bound (refreshed in prepare() on lock acquisition) so a
-        # team_services restart never collapses an active host_record custody window while
-        # in-memory heartbeat history is cold (C10).
+        # Conservative lower bound refreshed in prepare() on lock acquisition and whenever the
+        # UA1_HOSTS watcher reopens after a close/error/silence so a restart or blind watch never
+        # collapses an active host_record custody window while heartbeat history is cold (C10, C15).
         self._started_at: datetime = _utc(clock())
-        # runtime_id -> chronological list of contiguous verified host_record issued_at spans
-        # (span_start, span_end) where consecutive heartbeats within _HOST_SPAN_MERGE_SECONDS
-        # extend the active span, preserving gaps > seconds so an ended window is never revived (C10).
-        self._host_spans: dict[str, list[tuple[datetime, datetime]]] = {}
+        # runtime_id -> newest verified UA1_HOSTS issued_at observed by prepare(), watch, or decide (C14).
+        self._last_host_issued_at: dict[str, datetime] = {}
 
     def family(self) -> OperationFamily:
         return OperationFamily(
@@ -194,48 +195,44 @@ class CustodyOperations:
             upkeep=self.purge_outcomes,
         )
 
+    def _raise_started_at_bound(self) -> datetime:
+        """Advance the conservative lower bound to ``now`` when starting or reopening the host watch (C15)."""
+
+        now = _utc(self._clock())
+        if now > self._started_at:
+            self._started_at = now
+        return self._started_at
+
     def observe_host_issued_at(self, runtime: str, issued_at: datetime) -> None:
-        """Record one verified ``UA1_HOSTS`` ``issued_at`` timestamp into the runtime's span history."""
+        """Record the newest verified ``UA1_HOSTS`` ``issued_at`` timestamp for ``runtime`` (C14)."""
 
         if not runtime:
             return
         issued = _utc(issued_at)
-        spans = self._host_spans.setdefault(runtime, [])
-        if not spans:
-            spans.append((issued, issued))
-            return
-        last_start, last_end = spans[-1]
-        if issued <= last_end:
-            return
-        if issued - last_end <= timedelta(seconds=_HOST_SPAN_MERGE_SECONDS):
-            spans[-1] = (last_start, issued)
-        else:
-            spans.append((issued, issued))
-            if len(spans) > _MAX_HOST_SPANS_PER_RUNTIME:
-                del spans[:-_MAX_HOST_SPANS_PER_RUNTIME]
+        previous = self._last_host_issued_at.get(runtime)
+        if previous is None or issued > previous:
+            self._last_host_issued_at[runtime] = issued
 
-    def _effective_last_host_issued_at(
+    def _latest_host_issued_at(
         self,
         runtime: Optional[str],
         *,
         claimed_at: datetime,
-        seconds: int,
     ) -> datetime:
-        """Compute the last continuous host_record timestamp without reviving an ended window (C10)."""
+        """Return ``max(claimed_at, _started_at, last_seen[runtime])`` for host_record window checks (C14).
 
-        effective = max(_utc(claimed_at), self._started_at)
-        if not runtime:
-            return effective
-        max_gap = timedelta(seconds=max(1, int(seconds)))
-        for span_start, span_end in self._host_spans.get(runtime, ()):
-            if span_end <= effective:
-                continue
-            if span_start - effective > max_gap:
-                # README "Custody windows": once a host has had no acknowledged host record for
-                # ``seconds``, the window ended and later heartbeats must never revive it.
-                break
-            effective = max(effective, span_end)
-        return effective
+        Per lead ruling on C14 (Phase 3 / decision 91 boundary): count a connected host's custody
+        window from the newest verified host record seen rather than permanently ending the window
+        after a transient pause; host-side holds and ``custody.confirmed(reason='renewed')`` belong
+        to Phase 5.
+        """
+
+        latest = max(_utc(claimed_at), self._started_at)
+        if runtime:
+            seen = self._last_host_issued_at.get(runtime)
+            if seen is not None and seen > latest:
+                latest = seen
+        return latest
 
     async def prepare(self) -> None:
         """Reset startup lower bound on lock acquisition and seed any currently live UA1_HOSTS entries."""
@@ -258,7 +255,14 @@ class CustodyOperations:
         for key in host_keys:
             try:
                 stored = await records.read_report("host", key, now=now)
-            except FrameRefused:
+            except FrameRefused as refused:
+                self._logger.warning(
+                    "Refused UA1_HOSTS record during CustodyOperations.prepare. "
+                    "event=custody_host_record_refused team=%s runtime=%s code=%s",
+                    self._team_id,
+                    key,
+                    refused.code,
+                )
                 continue
             except Exception:
                 continue
@@ -284,41 +288,117 @@ class CustodyOperations:
             verified = candidate
         except FrameRefused as refused:
             if refused.code != "unknown_key":
+                self._logger.warning(
+                    "Refused UA1_HOSTS record during custody watch. "
+                    "event=custody_host_record_refused team=%s runtime=%s code=%s",
+                    self._team_id,
+                    key,
+                    refused.code,
+                )
                 return
             try:
                 stored = await records.read_report("host", key, now=now)
-            except FrameRefused:
+            except FrameRefused as fallback_refused:
+                self._logger.warning(
+                    "Refused UA1_HOSTS record after trust refresh during custody watch. "
+                    "event=custody_host_record_refused team=%s runtime=%s code=%s",
+                    self._team_id,
+                    key,
+                    fallback_refused.code,
+                )
                 return
             verified = stored.record if stored is not None else None
         if verified is not None:
             self.observe_host_issued_at(key, parse_timestamp(verified.document.issued_at))
 
-    async def run(self, stop: asyncio.Event) -> None:
-        """Continuously watch ``UA1_HOSTS`` so host_record custody windows survive the 30s KV TTL (C10)."""
+    async def _watch_hosts_once(
+        self,
+        *,
+        records: StateRecords,
+        trust: PersistentTrustStore,
+        stop: asyncio.Event,
+    ) -> str:
+        """Consume one ``UA1_HOSTS`` watch until stop, silence timeout, or stream end (C15)."""
 
-        while not stop.is_set():
-            records = self._records_fn()
-            trust = self._trust_fn()
-            if records is None or trust is None:
-                if await _stopped_within(stop, 0.25):
-                    return
-                continue
-            try:
-                async for key, raw in records.watch("host", ">"):
-                    if stop.is_set():
+        raw_stream: Any = records.watch("host", ">")
+        async with contextlib.aclosing(raw_stream) as stream:
+            while not stop.is_set():
+                try:
+                    async with asyncio.timeout(self._watch_silence_seconds):
+                        key, raw = await stream.__anext__()
+                except TimeoutError:
+                    return "silent"
+                except StopAsyncIteration:
+                    return "closed"
+                await self._observe_raw_host_record(key, raw, records=records, trust=trust)
+        return "stopped"
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Continuously watch ``UA1_HOSTS`` so host_record custody windows survive the 30s KV TTL (C10, C15)."""
+
+        opened_once = False
+        stop_task: asyncio.Task[bool] = asyncio.create_task(stop.wait())
+        try:
+            while not stop.is_set():
+                records = self._records_fn()
+                trust = self._trust_fn()
+                if records is None or trust is None:
+                    if await _stopped_within(stop, 0.25):
                         return
-                    await self._observe_raw_host_record(key, raw, records=records, trust=trust)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                self._logger.warning(
-                    "UA1_HOSTS watcher for custody windows stopped; reopening. "
-                    "event=custody_host_watch_failed team=%s",
-                    self._team_id,
-                    exc_info=True,
+                    continue
+                if opened_once:
+                    # Raise the conservative lower bound on reopen so records missed while the watch
+                    # was closed, errored, or silently stalled never cut short an active holder's window (C15).
+                    self._raise_started_at_bound()
+                opened_once = True
+                watch_task: asyncio.Task[str] = asyncio.create_task(
+                    self._watch_hosts_once(records=records, trust=trust, stop=stop)
                 )
-            if await _stopped_within(stop, _WATCH_RETRY_SECONDS):
-                return
+                try:
+                    done, _ = await asyncio.wait(
+                        {watch_task, stop_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if stop_task in done or stop.is_set():
+                        if not watch_task.done():
+                            watch_task.cancel()
+                        await asyncio.gather(watch_task, return_exceptions=True)
+                        return
+                    outcome = watch_task.result()
+                    if outcome == "silent":
+                        self._raise_started_at_bound()
+                        self._logger.warning(
+                            "UA1_HOSTS watcher delivered no records within silence window; reopening. "
+                            "event=custody_host_watch_silent team=%s silence_seconds=%.1f",
+                            self._team_id,
+                            self._watch_silence_seconds,
+                        )
+                    elif outcome == "closed":
+                        self._raise_started_at_bound()
+                        self._logger.warning(
+                            "UA1_HOSTS watcher for custody windows ended unexpectedly; reopening. "
+                            "event=custody_host_watch_closed team=%s",
+                            self._team_id,
+                        )
+                except asyncio.CancelledError:
+                    if not watch_task.done():
+                        watch_task.cancel()
+                    await asyncio.gather(watch_task, return_exceptions=True)
+                    raise
+                except Exception:
+                    self._raise_started_at_bound()
+                    self._logger.warning(
+                        "UA1_HOSTS watcher for custody windows stopped; reopening. "
+                        "event=custody_host_watch_failed team=%s",
+                        self._team_id,
+                        exc_info=True,
+                    )
+                if await _stopped_within(stop, self._watch_retry_seconds):
+                    return
+        finally:
+            if not stop_task.done():
+                stop_task.cancel()
+            await asyncio.gather(stop_task, return_exceptions=True)
 
     async def purge_outcomes(self) -> None:
         purged = await asyncio.to_thread(self._repository.purge_command_outcomes, self._clock())
@@ -574,6 +654,13 @@ class CustodyOperations:
             except FrameRefused as refused:
                 if refused.code == "revoked":
                     return None
+                self._logger.warning(
+                    "Refused UA1_HOSTS record during custody.decide window check. "
+                    "event=custody_host_record_refused team=%s runtime=%s code=%s",
+                    self._team_id,
+                    holder_runtime,
+                    refused.code,
+                )
                 stored_host = None
             if stored_host is not None:
                 self.observe_host_issued_at(
@@ -581,10 +668,9 @@ class CustodyOperations:
                     parse_timestamp(stored_host.record.document.issued_at),
                 )
 
-        latest_issued = self._effective_last_host_issued_at(
+        latest_issued = self._latest_host_issued_at(
             holder_runtime,
             claimed_at=row.claimed_at or row.updated_at,
-            seconds=seconds,
         )
         window_end = latest_issued + timedelta(seconds=seconds + CLOCK_SKEW_SECONDS)
         if now < window_end:
