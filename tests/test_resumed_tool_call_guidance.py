@@ -561,14 +561,69 @@ async def test_f1_proactive_guidance_consumed_before_durable_wait_is_not_replaye
     pending_after_restart, _seen2 = _saved_proactive_guidance(restarted_manager.get_task_info(TASK))
     assert pending_after_restart == {}
 
-    # Also verify timed_wait_started, tool_setup_run_started, and timed_wait_refused_at_start all retire read_by_turn.
-    for boundary_event in ("timed_wait_started", "tool_setup_run_started", "timed_wait_refused_at_start"):
+    # Also verify timed_wait_started, timed_wait_refused_at_start, and timed_wait_deferred all retire read_by_turn.
+    from custom_agents.timed_waits import (
+        TIMED_WAIT_DEFERRED_EVENT,
+        TIMED_WAIT_REFUSED_AT_START_EVENT,
+        TIMED_WAIT_STARTED_EVENT,
+    )
+
+    for boundary_event in (
+        TIMED_WAIT_STARTED_EVENT,
+        TIMED_WAIT_REFUSED_AT_START_EVENT,
+        TIMED_WAIT_DEFERRED_EVENT,
+    ):
         key = f"steer-{boundary_event}"
         await _send_guidance(host, f"Guidance for {boundary_event}", key=key)
         assert f"Guidance for {boundary_event}" in await consume_pending_proactive_guidance_message(host, TASK)
         manager.append_history_entry(TASK, f"Committed {boundary_event}", details={"event": boundary_event})
         pending_now, _ = _saved_proactive_guidance(manager.get_task_info(TASK))
         assert key not in pending_now
+
+
+@pytest.mark.asyncio
+async def test_c44_guidance_cancelling_earlier_call_skips_waiting_call_in_same_step(
+    tmp_path: Path,
+) -> None:
+    """C44: in a two-call step [report, staged_apply_change(action='wait')], when guidance cancels
+    the first call, the waiting call is skipped (not run) so the turn does NOT pause before the
+    model reads the guidance on the next model step."""
+
+    from custom_agents.tool_step_results import NOT_RUN_GUIDANCE_TEXT
+    from custom_tools.runtime_context import pending_durable_wait
+
+    _manager, host = _runtime_host(tmp_path)
+    await _send_guidance(host, GUIDANCE, key="steer-two-call-step")
+
+    model = StepsModel(
+        [
+            [
+                ("report", {"label": "before-wait"}),
+                ("staged_apply_change", {"change_id": "chg-c44", "action": "wait"}),
+            ],
+            "Read guidance and skipped waiting.",
+        ]
+    )
+    sdk_agent = _strands_agent(host, model)
+
+    with task_work(TASK):
+        result = await invoke_with_tool_stop(
+            sdk_agent,
+            "Report and wait on chg-c44.",
+            tool_stop=ToolStop(agent_id="lead", task_id=TASK),
+            invoke_kwargs={},
+            callback_handler=lambda **_: None,
+            logger=LOGGER,
+        )
+        wait_req = pending_durable_wait()
+
+    assert wait_req is None, "waiting call must NOT start after guidance cancelled an earlier call in the step"
+    assert CALLS == [], "neither the cancelled call nor the skipped waiting call may execute"
+    assert len(model.inputs) == 2
+    assert CANCELLED_PREFIX in model.inputs[1]
+    assert GUIDANCE in model.inputs[1]
+    assert NOT_RUN_GUIDANCE_TEXT in model.inputs[1]
+    assert "Read guidance and skipped waiting." in str(result)
 
 
 @pytest.mark.asyncio

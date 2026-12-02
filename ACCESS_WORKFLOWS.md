@@ -205,7 +205,7 @@ setup.
   does not resume; for an unfinished task that carries an older setup record,
   new access decisions raise a validation error and then continue up to a minute
   late with an error in the log, while new setup page results raise a validation
-  error and stay stuck. Existing databases keep the unused `access_grant_uses`
+  error and stay stuck (stop the task and ask again). Existing databases keep the unused `access_grant_uses`
   table and the unused nullable `access_requests.tool_use_key` column without
   requiring a migration. To inspect and remove retired tables, run
   `assistant_cli.py access drop-old-tables --config <instance_config.yaml>` to

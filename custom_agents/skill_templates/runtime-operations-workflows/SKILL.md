@@ -445,9 +445,11 @@ skill with generic file, shell, GitHub, or Python tools.
     change, not a retry.
 4. After presenting the report, call `apply_change(change_id, reason)`. Team
    skills are the team's: if an administrator let you manage them, the skill
-   installs at once and administrators get a notice; otherwise your task
-   waits until a person approves the exact install in the Inbox, and then it
-   installs. With authorization off, get the person's agreement in the
+   installs at once and administrators get a notice; otherwise the call returns
+   `status: "waiting"` and your task pauses until a person approves the exact
+   install in the Inbox, then resumes on a fresh turn with a note telling you
+   to call `apply_change(change_id, reason)` again to apply the approved
+   install. With authorization off, get the person's agreement in the
    conversation and pass `confirmed=true`.
 5. A denied install stays denied; stage a new plan only when the person asks
    for something different.
@@ -559,9 +561,11 @@ Use `installed_permissions(action="list")` to discover installed definitions and
 one. Arguments must match the trusted object schema. Each call is checked as the
 catalog tool `procedure:<handler_id>` at the level trusted code set. If the call
 is refused with `access_denied`, call `request_access` with the `tool_id` and
-`level` it names and a plain reason, and retry only when the result says
-`granted`. A worker's task gets that access from you when you hold it and may
-hand it on.
+`level` it names and a plain reason. If the call returns `status: "waiting"`,
+the task pauses until a person decides in the Inbox and resumes on a fresh turn
+with a note stating the decision; retry the blocked call only when the decision
+says `granted`. A worker's task gets that access from you when you hold it and
+may hand it on.
 
 ## Runtime Settings Changes
 
@@ -1087,8 +1091,11 @@ Who decides what:
   (`authorization_expired`). Do not imply that a completed creation workflow
   guarantees a later run.
 - Managed services and typing into an SSH session are exact changes a person approves
-  in the Inbox (an administrator). Your task waits in `apply_change` until they
-  decide. If the service, revision, profile, or session changes first, the plan is
+  in the Inbox (an administrator). `apply_change(change_id, reason)` returns
+  `status: "waiting"` and pauses your task until they decide; when approved, the
+  task resumes on a fresh turn with a note telling you to call
+  `apply_change(change_id, reason)` again to apply the approved plan once. If
+  the service, revision, profile, or session changes first, the plan is
   refused; stage it again.
 - With authorization off, explain the exact revision, schedule, service, or session,
   get the person's agreement, and pass `confirmed=true` (to `create_execution_job`
@@ -1152,8 +1159,11 @@ digest from another schedule.
 - **A schedule the runtime manages** (memory review, heartbeat, Objective work
   sessions, other system timers) returns `status="approval_required"` with a
   `change_id`, the exact `effect`, and nothing changed yet. Explain the change,
-  then call `apply_change(change_id, reason)`: a person approves it in the Inbox
-  and your call resumes with the result. With authorization off, get the
+  then call `apply_change(change_id, reason)`: with authorization on, the call
+  returns `status: "waiting"` and your task pauses until a person approves it in
+  the Inbox, then resumes on a fresh turn with a note telling you to call
+  `apply_change(change_id, reason)` again to apply the approved change once.
+  With authorization off, get the
   person's agreement and pass `confirmed=true`. A refused change ("the schedule
   changed after this change was staged", because someone changed its settings)
   needs a fresh read and a fresh call of the same tool; never retry the old

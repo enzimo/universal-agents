@@ -107,9 +107,33 @@ class TaskWork:
     can_pause: bool = True
     existing_wait_kind: str | None = None
     pending_wait: DurableWaitRequest | None = None
+    guidance_cancelled_tool_step: bool = False
     handling_finished: bool = False
     _wait_reserved: bool = field(default=False, repr=False)
     _wait_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+
+def mark_guidance_cancelled_tool_call() -> None:
+    """Record that mid-turn guidance cancelled a tool call in the current model step."""
+
+    work = _task_work.get()
+    if work is not None:
+        work.guidance_cancelled_tool_step = True
+
+
+def clear_guidance_cancelled_tool_call() -> None:
+    """Clear the per-step guidance-cancellation mark at the start of a new tool step."""
+
+    work = _task_work.get()
+    if work is not None:
+        work.guidance_cancelled_tool_step = False
+
+
+def guidance_cancelled_tool_call() -> bool:
+    """Whether mid-turn guidance cancelled an earlier tool call in the current model step."""
+
+    work = _task_work.get()
+    return bool(work is not None and work.guidance_cancelled_tool_step)
 
 
 _task_work: ContextVar[TaskWork | None] = turn_scoped(ContextVar("task_work", default=None), None)

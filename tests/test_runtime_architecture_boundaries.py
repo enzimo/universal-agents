@@ -1061,6 +1061,10 @@ _REMOVED_STRANDS_INTERRUPT_STRINGS = _REMOVED_STRANDS_INTERRUPT_SYMBOLS | frozen
 # storage/old_access_tables.py intentionally names the retired table so
 # ``assistant_cli access drop-old-tables`` can drop it from upgraded databases.
 _OLD_ACCESS_GRANT_USES_ALLOWED = frozenset({"storage/old_access_tables.py"})
+# custom_agents/sdk/strands/turn.py inspects ``getattr(exc, "interrupt", None)``
+# inside ``_is_unexpected_strands_interrupt`` to detect and replace a corrupted
+# Strands agent if an unexpected interrupt is raised directly.
+_GETATTR_INTERRUPT_ALLOWED = frozenset({"custom_agents/sdk/strands/turn.py"})
 
 
 def _find_removed_strands_interrupt_violations(source: str, relative: str) -> list[str]:
@@ -1069,7 +1073,17 @@ def _find_removed_strands_interrupt_violations(source: str, relative: str) -> li
     tree = ast.parse(source)
     violations: list[str] = []
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "interrupt"
+            and relative not in _GETATTR_INTERRUPT_ALLOWED
+        ):
+            violations.append(f"{relative}:{node.lineno} call getattr(..., 'interrupt')")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if node.name in _REMOVED_STRANDS_INTERRUPT_SYMBOLS:
                 violations.append(f"{relative}:{node.lineno} def {node.name}")
         elif isinstance(node, ast.arg):
@@ -1134,6 +1148,7 @@ def test_strands_interrupt_boundary_checker_catches_planted_violations() -> None
     planted = [
         ("custom_tools/providers/sample.py", "def f(tool_context):\n    tool_context.interrupt('id', reason={})\n"),
         ("custom_tools/providers/sample.py", "async def f(tool_context):\n    await asyncio.to_thread(tool_context.interrupt, 'id')\n"),
+        ("custom_tools/providers/sample.py", "def f(tool_context):\n    getattr(tool_context, 'interrupt')('id', reason={})\n"),
         ("custom_agents/sample.py", "from strands.types.exceptions import InterruptException\n"),
         ("custom_agents/sample.py", "from custom_agents.sdk.strands.paused_tool_calls import PausedToolCalls\n"),
         ("custom_agents/sample.py", "from custom_agents.sdk.strands import paused_tool_calls\n"),

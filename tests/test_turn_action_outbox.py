@@ -2846,10 +2846,13 @@ def test_timed_wait_defer_and_refuse_branches_release_start_notes_atomically(
 
 
 def test_f5_update_main_task_state_syncs_plan_after_persist_and_rolls_back_else_branch_on_persist_failure(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, caplog
 ) -> None:
-    """F5: _sync_plan_from_task runs only AFTER _persist_runtime_state succeeds (warning-only on error),
-    and a failed _persist_runtime_state in the else branch rolls back tracking mutations cleanly."""
+    """F5 / C48(c): _sync_plan_from_task runs only AFTER _persist_runtime_state succeeds (warning-only on error),
+    and a failed _persist_runtime_state in the else branch rolls back tracking mutations cleanly and logs
+    event=task_state_tracking_rolled_back while preserving the already-saved WAITING state."""
+
+    import logging
 
     manager = _make_task_manager(tmp_path)
     parent = _add_active_parent_task(manager)
@@ -2875,13 +2878,17 @@ def test_f5_update_main_task_state_syncs_plan_after_persist_and_rolls_back_else_
     monkeypatch.setattr(manager, "_persist_runtime_state", fail_on_else_persist)
     monkeypatch.setattr(manager, "_sync_plan_from_task", record_sync)
 
-    with pytest.raises(RuntimeError, match="transient persist failure"):
-        manager.update_main_task_state(parent.task_id, ProgressState.WAITING, _now())
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(RuntimeError, match="transient persist failure"):
+            manager.update_main_task_state(parent.task_id, ProgressState.WAITING, _now())
 
     assert "sync_plan" not in events, "_sync_plan_from_task must not run before _persist_runtime_state succeeds"
-    # Tracking rolled back: execution slot and waiting_top_level_task_ids restored to pre-tracking state.
+    # State was already saved by _save_task_state_change, while tracking rolled back accurately.
+    assert manager.get_task_info(parent.task_id).state == ProgressState.WAITING
     assert manager.task_state.current_in_progress_task_id == parent.task_id
     assert parent.task_id not in manager.task_state.waiting_top_level_task_ids
+    assert "event=task_state_tracking_rolled_back" in caplog.text
+    assert "event=task_state_change_rolled_back" not in caplog.text
 
     # 2. On normal persist success, _sync_plan_from_task runs AFTER persist, and a failure inside
     #    _sync_plan_from_task logs a warning without failing or rolling back the persisted transition.

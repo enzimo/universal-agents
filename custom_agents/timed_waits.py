@@ -30,6 +30,8 @@ LONG_WAIT_TOOL_ID = "fn:long_wait"
 # Task history event names (stored in TaskHistoryEntry.details["event"]).
 TIMED_WAIT_STARTED_EVENT = "timed_wait_started"
 TIMED_WAIT_ENDED_EVENT = "timed_wait_ended"
+TIMED_WAIT_REFUSED_AT_START_EVENT = "timed_wait_refused_at_start"
+TIMED_WAIT_DEFERRED_EVENT = "timed_wait_deferred"
 
 # Grace window past resume_at before an unheld timed wait is reported as stuck.
 OVERDUE_GRACE_SECONDS = 300
@@ -426,8 +428,10 @@ __all__ = [
     "LONG_WAIT_TOOL_NAME",
     "MAX_REASON_CHARS",
     "OVERDUE_GRACE_SECONDS",
+    "TIMED_WAIT_DEFERRED_EVENT",
     "TIMED_WAIT_ENDED_EVENT",
     "TIMED_WAIT_KIND",
+    "TIMED_WAIT_REFUSED_AT_START_EVENT",
     "TIMED_WAIT_STARTED_EVENT",
     "WAIT_TOOL_ID",
     "WAIT_TOOL_NAME",

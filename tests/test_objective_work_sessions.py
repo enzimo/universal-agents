@@ -2305,11 +2305,13 @@ def test_resumed_objective_work_turn_below_limit_receives_reduced_limits(
 
 
 def test_f6_finish_checkpointed_session_preserves_unread_notes_and_bounds_in_flight_effects(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """F6: _finish_checkpointed_work_session persists unread directives/guidance into checkpoint.in_flight_effects
-    and hands start_notes to the outbox, and in_flight_effects is bounded by item length and count."""
+    """F6 / C45: _finish_checkpointed_work_session persists unread directives/guidance into checkpoint.in_flight_effects
+    and hands start_notes to the outbox; real approval notes and decision batches stay whole without truncation;
+    overflowing items are bounded with a warning log."""
 
+    from custom_agents.access_request_runtime import _resume_directive
     from custom_agents.objective_work_sessions import (
         MAX_IN_FLIGHT_EFFECT_CHARS,
         MAX_IN_FLIGHT_EFFECTS,
@@ -2318,6 +2320,17 @@ def test_f6_finish_checkpointed_session_preserves_unread_notes_and_bounds_in_fli
         StructuredAgentTurnDecision,
         StructuredTaskPayload,
         TaskResponseAction,
+    )
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        ChangeProposalV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
     )
     from custom_tools.runtime_context import task_work
 
@@ -2381,13 +2394,84 @@ def test_f6_finish_checkpointed_session_preserves_unread_notes_and_bounds_in_fli
     assert "Approved late change chg-99." in saved_cp.in_flight_effects
     assert "Requester guidance: - Please note final caveat." in saved_cp.in_flight_effects
 
-    # 2. Verify in_flight_effects bounds item length and count across repeated wake-ups.
+    # 2. Verify real approval note (>500 chars) and real 3-decision batch (~1000 chars) are kept 100% whole.
+    from datetime import datetime, timezone
+
+    now_utc = datetime.now(timezone.utc)
+    long_reviewer_note = (
+        "Approved for staging first; verify the backup digest matches the rollout manifest before touching production settings."
+    )
+    single_req = AccessRequestV1(
+        request_id="access_req_single_1",
+        team_id="team-1",
+        kind=AccessRequestKind.CHANGE,
+        change=ChangeProposalV1(
+            change_id="chg_real_123",
+            kind="runtime_settings",
+            title="Update model selection",
+            summary="Update model selection",
+            effect=("Switch TeamArchitect model",),
+            plan_digest="sha256:abc123",
+        ),
+        requester_agent_id="agent-lead",
+        requester_agent_type="TeamArchitect",
+        person_id="user-1",
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="team-1/TeamArchitect"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="fn:changes"),
+        level=AccessLevel.WRITE,
+        reason="Update model",
+        task_id=task.task_id,
+        status=AccessRequestStatus.GRANTED,
+        decision_note=long_reviewer_note,
+        created_at_utc=now_utc,
+    )
+    real_single_note = _resume_directive(SimpleNamespace(), single_req, ["access_req_single_1"])
+    assert len(real_single_note) > 500
+    batch_reqs = [
+        single_req.model_copy(
+            update={
+                "request_id": f"access_req_batch_{i}",
+                "change": single_req.change.model_copy(update={"change_id": f"chg_batch_{i}"}),
+                "decision_note": f"Batch reviewer note #{i}: proceed carefully and verify output.",
+            }
+        )
+        for i in range(1, 4)
+    ]
+    fake_store = SimpleNamespace(
+        get_request=lambda rid: next((r for r in batch_reqs if r.request_id == rid), None)
+    )
+    fake_agent = SimpleNamespace(
+        _test_requests=SimpleNamespace(service=SimpleNamespace(store=fake_store))
+    )
+    from custom_agents import access_request_runtime as arr_mod
+
+    orig_read = arr_mod._read_requests
+    arr_mod._read_requests = lambda _a, ids: [r for r in batch_reqs if r.request_id in ids]
+    try:
+        real_batch_note = _resume_directive(
+            fake_agent, batch_reqs[-1], [r.request_id for r in batch_reqs]
+        )
+    finally:
+        arr_mod._read_requests = orig_read
+    assert len(real_batch_note) > 900
+
+    with caplog.at_level(logging.WARNING):
+        kept_whole = coord.record_in_flight_effects(session, [real_single_note, real_batch_note])
+    assert kept_whole is not None
+    assert real_single_note in kept_whole.in_flight_effects
+    assert real_batch_note in kept_whole.in_flight_effects
+    assert "event=objective_work_in_flight_effects_bounded" not in caplog.text
+
+    # 3. Verify oversized/overflowing entries are bounded and emit a structured warning.
     many_long = [f"item-{i}-" + ("x" * (MAX_IN_FLIGHT_EFFECT_CHARS + 120)) for i in range(30)]
-    bounded = coord.record_in_flight_effects(session, many_long)
+    with caplog.at_level(logging.WARNING):
+        bounded = coord.record_in_flight_effects(session, many_long)
     assert bounded is not None
     assert len(bounded.in_flight_effects) == MAX_IN_FLIGHT_EFFECTS
     assert all(len(entry) <= MAX_IN_FLIGHT_EFFECT_CHARS for entry in bounded.in_flight_effects)
     assert bounded.in_flight_effects[-1].startswith("item-29-")
+    assert "event=objective_work_in_flight_effects_bounded" in caplog.text
+    assert "truncated_count=30" in caplog.text and "dropped_count=" in caplog.text
 
 
 def test_f6_direct_strands_interrupt_replaces_corrupted_agent_in_main_and_checkpoint_passes(

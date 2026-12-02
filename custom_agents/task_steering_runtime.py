@@ -52,7 +52,11 @@ from custom_agents.task_human_interaction_blockers import (
     DURABLE_WAIT_STARTED_EVENT,
     clear_human_interaction_blocker,
 )
-from custom_agents.timed_waits import TIMED_WAIT_STARTED_EVENT
+from custom_agents.timed_waits import (
+    TIMED_WAIT_DEFERRED_EVENT,
+    TIMED_WAIT_REFUSED_AT_START_EVENT,
+    TIMED_WAIT_STARTED_EVENT,
+)
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -654,8 +658,8 @@ _DURABLE_WAIT_BOUNDARY_EVENTS = frozenset(
     {
         DURABLE_WAIT_STARTED_EVENT,
         TIMED_WAIT_STARTED_EVENT,
-        "tool_setup_run_started",
-        "timed_wait_refused_at_start",
+        TIMED_WAIT_REFUSED_AT_START_EVENT,
+        TIMED_WAIT_DEFERRED_EVENT,
     }
 )
 
@@ -789,6 +793,9 @@ class RuntimeSteeringPlugin:
         text = await consume_pending_proactive_guidance_message(agent, task_id)
         if not text:
             return
+        from custom_tools.runtime_context import mark_guidance_cancelled_tool_call
+
+        mark_guidance_cancelled_tool_call()
         event.cancel_tool = (
             "Tool call cancelled because new requester steering arrived while this task was in flight. "
             "You MUST incorporate this guidance immediately before deciding whether to retry the tool or choose a different path.\n"

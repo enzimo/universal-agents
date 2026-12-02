@@ -90,16 +90,26 @@ _TERMINAL_SESSION_STATES = {
 
 
 MAX_IN_FLIGHT_EFFECTS = 20
-MAX_IN_FLIGHT_EFFECT_CHARS = 500
+MAX_IN_FLIGHT_EFFECT_CHARS = 4_000
 
 
-def _bound_in_flight_effects(existing: List[str], additions: List[str]) -> List[str]:
-    """Deduplicate and bound ``in_flight_effects`` item length and count (keeping newest)."""
+def _bound_in_flight_effects(
+    existing: List[str], additions: List[str]
+) -> tuple[List[str], int, int]:
+    """Deduplicate and bound ``in_flight_effects`` item length and count (keeping newest).
+
+    Returns ``(bounded_items, truncated_count, dropped_count)`` so callers log
+    whenever any text is clipped or any oldest entry is dropped.
+    """
+
+    truncated_count = 0
 
     def _clip(text: str) -> str:
+        nonlocal truncated_count
         stripped = text.strip()
         if len(stripped) <= MAX_IN_FLIGHT_EFFECT_CHARS:
             return stripped
+        truncated_count += 1
         return stripped[: MAX_IN_FLIGHT_EFFECT_CHARS - 3].rstrip() + "..."
 
     merged: List[str] = []
@@ -112,9 +122,11 @@ def _bound_in_flight_effects(existing: List[str], additions: List[str]) -> List[
             continue
         seen.add(clipped)
         merged.append(clipped)
+    dropped_count = 0
     if len(merged) > MAX_IN_FLIGHT_EFFECTS:
-        return merged[-MAX_IN_FLIGHT_EFFECTS:]
-    return merged
+        dropped_count = len(merged) - MAX_IN_FLIGHT_EFFECTS
+        merged = merged[-MAX_IN_FLIGHT_EFFECTS:]
+    return merged, truncated_count, dropped_count
 
 
 class ObjectiveWorkSessionCoordinator:
@@ -1320,7 +1332,17 @@ class ObjectiveWorkSessionCoordinator:
         if checkpoint is None:
             return None
         existing = list(checkpoint.in_flight_effects)
-        bounded = _bound_in_flight_effects(existing, cleaned)
+        bounded, truncated_count, dropped_count = _bound_in_flight_effects(existing, cleaned)
+        if truncated_count or dropped_count:
+            self._logger.warning(
+                "Bounded Objective work-session checkpoint in_flight_effects. "
+                "event=objective_work_in_flight_effects_bounded session_id=%s objective_id=%s "
+                "truncated_count=%d dropped_count=%d",
+                session.session_id,
+                session.objective_id,
+                truncated_count,
+                dropped_count,
+            )
         if bounded == existing:
             return checkpoint
         updated = checkpoint.model_copy(update={"in_flight_effects": bounded})
@@ -1345,7 +1367,19 @@ class ObjectiveWorkSessionCoordinator:
              if getattr(getattr(step, "status", None), "value", None) in {"planned", "in_progress", "blocked"}),
             None,
         )
-        cleaned_effects = _bound_in_flight_effects([], list(in_flight_effects or ()))
+        cleaned_effects, truncated_count, dropped_count = _bound_in_flight_effects(
+            [], list(in_flight_effects or ())
+        )
+        if truncated_count or dropped_count:
+            self._logger.warning(
+                "Bounded Objective work-session degraded checkpoint in_flight_effects. "
+                "event=objective_work_in_flight_effects_bounded session_id=%s objective_id=%s "
+                "truncated_count=%d dropped_count=%d",
+                session.session_id,
+                session.objective_id,
+                truncated_count,
+                dropped_count,
+            )
         return self.checkpoint(
             session.session_id,
             health=ObjectiveHealthDisposition.NEEDS_HUMAN if self.missing_required_skills(session) else ObjectiveHealthDisposition.AT_RISK,

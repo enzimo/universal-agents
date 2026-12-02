@@ -3643,6 +3643,7 @@ class TaskManager(
         timestamp: str,
         *,
         release_notes: Optional[TurnStartNotes] = None,
+        history_event: Optional[str] = None,
     ) -> bool:
         """
         Updates a task's state and manages local execution tracking.
@@ -3671,6 +3672,12 @@ class TaskManager(
             previous_history_count = len(task_info.task.execution_history)
             notes_task_id = release_notes.task_id
             previous_notes = snapshot_turn_start_notes(self.task_state, notes_task_id)
+            entry_details: Dict[str, Any] = {
+                "from_state": previous_state.value,
+                "to_state": new_state.value,
+            }
+            if history_event:
+                entry_details["event"] = history_event
             state_entry = build_task_history_entry(
                 self,
                 task_id,
@@ -3678,7 +3685,7 @@ class TaskManager(
                 entry_type=TaskHistoryType.STATE_CHANGE,
                 importance=TaskHistoryImportance.NORMAL,
                 timestamp=timestamp,
-                details={"from_state": previous_state.value, "to_state": new_state.value},
+                details=entry_details,
             )
             if state_entry is None:
                 return False
@@ -3732,6 +3739,7 @@ class TaskManager(
                     previous_queue=previous_queue,
                     previous_waiting=previous_waiting,
                     previous_final_review=previous_final_review,
+                    tracking_only=True,
                 )
                 raise
         # Saving may release just this task while successfully saving the rest.

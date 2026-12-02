@@ -137,6 +137,7 @@ def rollback_task_state_change(
     previous_history_count: Optional[int] = None,
     notes_task_id: Optional[str] = None,
     previous_notes: Any = None,
+    tracking_only: bool = False,
 ) -> None:
     """Roll back in-memory task state mutations when persistence fails.
 
@@ -161,13 +162,22 @@ def rollback_task_state_change(
             manager.plan_state.final_review_pending_task_ids = previous_final_review
         if notes_task_id is not None and previous_notes is not None:
             restore_turn_start_notes(manager.task_state, notes_task_id, previous_notes)
-        manager._logger.warning(
-            "Task state change was not saved; retained its previous state. "
-            "event=task_state_change_rolled_back task_id=%s previous_state=%s attempted_state=%s",
-            task_id,
-            previous_state.value,
-            attempted_state.value,
-        )
+        if tracking_only:
+            manager._logger.warning(
+                "Task state was saved, but execution tracking persistence failed; "
+                "rolled back tracking state. event=task_state_tracking_rolled_back "
+                "task_id=%s state=%s",
+                task_id,
+                attempted_state.value,
+            )
+        else:
+            manager._logger.warning(
+                "Task state change was not saved; retained its previous state. "
+                "event=task_state_change_rolled_back task_id=%s previous_state=%s attempted_state=%s",
+                task_id,
+                previous_state.value,
+                attempted_state.value,
+            )
 
 
 def record_blocker_with_history(

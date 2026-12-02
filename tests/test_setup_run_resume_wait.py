@@ -1000,3 +1000,79 @@ async def test_f3_early_access_decision_during_in_progress_setup_does_not_open_p
     manager.update_main_task_state(TASK, ProgressState.WAITING, _now())
     await tool_setup_run_runtime.advance(lead, "run-f3-early", info.header, info.meta)
     assert opened_pages == ["sign_in:cli:github"]
+
+
+@pytest.mark.asyncio
+async def test_c46_early_access_decision_ending_setup_run_still_closes_workflow_access_steps(
+    lead, woken, monkeypatch
+) -> None:
+    """C46: when an early access decision arrives while the task is IN_PROGRESS and ends the
+    setup run (no remaining page pieces), advance() still calls complete_access_steps so the
+    workflow's access steps do not stay open."""
+
+    from custom_agents.tool_setup_runs import PIECE_ACCESS, WAITING, RunPieceV1, ToolSetupRunV1
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+
+    manager = lead.task_manager
+    manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
+    run = ToolSetupRunV1(
+        run_id="run-c46-access-only",
+        team_id=str(lead.team_id),
+        person_id="user-1",
+        person_roles=("owner",),
+        task_id=TASK,
+        agent_id="agent-lead",
+        agent_type="TeamArchitect",
+        workflow_id="wf-c46",
+        tool_ids=("cli:github",),
+        level="write",
+        pieces=(
+            RunPieceV1(
+                piece_id="access:cli:github",
+                tool_id="cli:github",
+                kind=PIECE_ACCESS,
+                status=WAITING,
+                request_id="req-c46-1",
+                workflow_step_id="step-access-github",
+            ),
+        ),
+    )
+    run_repository(lead).create(run)
+
+    completed_steps_runs: list[str] = []
+    monkeypatch.setattr(
+        tool_setup_run_runtime,
+        "complete_access_steps",
+        lambda _agent, cur_run: completed_steps_runs.append(cur_run.run_id),
+    )
+
+    decided = AccessRequestV1(
+        request_id="req-c46-1",
+        team_id=str(lead.team_id),
+        kind=AccessRequestKind.ACCESS,
+        requester_agent_id="agent-lead",
+        requester_agent_type="TeamArchitect",
+        person_id="user-1",
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{lead.team_id}/TeamArchitect"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+        level=AccessLevel.WRITE,
+        reason="Need GitHub",
+        task_id=TASK,
+        status=AccessRequestStatus.GRANTED,
+        created_at_utc=datetime.now(timezone.utc),
+    )
+    info = manager.get_task_info(TASK)
+
+    assert await tool_setup_run_runtime.on_access_decided(lead, decided, info.header, info.meta) is True
+    saved = run_repository(lead).get("run-c46-access-only")
+    assert saved is not None and saved.status != WAITING
+    assert completed_steps_runs == ["run-c46-access-only"]

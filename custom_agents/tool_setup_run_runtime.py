@@ -425,6 +425,7 @@ async def advance(agent: Any, run_id: str, header: Any = None, meta: Any = None,
     """
 
     manager = agent.task_manager
+    deferred = False
     async with _lock(agent, run_id):
         run = await _load(agent, run_id)
         if run is None or run.status != RUN_WAITING:
@@ -441,7 +442,7 @@ async def advance(agent: Any, run_id: str, header: Any = None, meta: Any = None,
         if is_executing or not is_setup_run_blocker(blocker, run_id):
             settled = settle(run)
             if settled.status != run.status:
-                await _save(agent, settled)
+                run = await _save(agent, settled)
             logger.info(
                 "Deferred setup-run page opening while pausing turn is still committing WAITING. "
                 "event=tool_setup_run_advance_deferred run_id=%s task_id=%s state=%s has_blocker=%s",
@@ -450,14 +451,15 @@ async def advance(agent: Any, run_id: str, header: Any = None, meta: Any = None,
                 task_info.state.value,
                 is_setup_run_blocker(blocker, run_id),
             )
-            return False
-        for piece in openable(run):
-            run = await _open(agent, run, piece, task_info)
-        settled = settle(run)
-        if settled.status != run.status:
-            run = await _save(agent, settled)
+            deferred = True
+        else:
+            for piece in openable(run):
+                run = await _open(agent, run, piece, task_info)
+            settled = settle(run)
+            if settled.status != run.status:
+                run = await _save(agent, settled)
     await asyncio.to_thread(complete_access_steps, agent, run)
-    if run.status == RUN_WAITING:
+    if deferred or run.status == RUN_WAITING:
         return False
     return await _resume(agent, run, header, meta, wake=wake)
 

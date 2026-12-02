@@ -204,7 +204,10 @@ async def _pause_timed_wait(
     if decision.action == "defer" and decision.existing_blocker is not None:
         # Keep the earlier wait record intact and release start notes atomically
         # with the transition back to WAITING via update_main_task_state so queue
-        # removal, plan sync, and waiting activity stay consistent.
+        # removal, plan sync, waiting activity, and the durable-wait boundary event
+        # stay consistent.
+        from custom_agents.timed_waits import TIMED_WAIT_DEFERRED_EVENT
+
         moved = bool(
             await agent.task_manager.operations_runtime.run(
                 partial(
@@ -213,6 +216,7 @@ async def _pause_timed_wait(
                     ProgressState.WAITING,
                     datetime.now(timezone.utc).isoformat(),
                     release_notes=start_notes,
+                    history_event=TIMED_WAIT_DEFERRED_EVENT,
                 )
             )
         )

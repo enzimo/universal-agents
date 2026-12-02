@@ -47,8 +47,16 @@ from strands.types.tools import ToolResult, ToolUse
 from typing_extensions import override
 
 from custom_messages.enums import ChangeRecordKind
-from custom_agents.tool_step_results import NOT_RUN_TEXT, NOT_RUN_WAIT_TEXT
-from custom_tools.runtime_context import pending_durable_wait
+from custom_agents.tool_step_results import (
+    NOT_RUN_GUIDANCE_TEXT,
+    NOT_RUN_TEXT,
+    NOT_RUN_WAIT_TEXT,
+)
+from custom_tools.runtime_context import (
+    clear_guidance_cancelled_tool_call,
+    guidance_cancelled_tool_call,
+    pending_durable_wait,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from strands import Agent
@@ -126,6 +134,7 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
         structured_output_context: "StructuredOutputContext | None" = None,
     ) -> AsyncGenerator[Any, None]:
         first_result = len(tool_results)
+        clear_guidance_cancelled_tool_call()
         changes, others = self._split_record_changes(tool_uses)
         trace = (cycle_trace, cycle_span, invocation_state, structured_output_context)
         for index, tool_use in enumerate(changes):
@@ -166,6 +175,17 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
             if before:
                 async for event in super()._execute(agent, before, tool_results, *trace):
                     yield event
+                if guidance_cancelled_tool_call():
+                    for skipped in _skip(
+                        agent,
+                        before[-1],
+                        "guidance_cancelled",
+                        [waiting_call, *after],
+                        tool_results,
+                        text=NOT_RUN_GUIDANCE_TEXT,
+                    ):
+                        yield skipped
+                    return
             async for event in ToolExecutor._stream_with_trace(agent, waiting_call, tool_results, *trace):
                 yield event
             if pending_durable_wait() is not None:

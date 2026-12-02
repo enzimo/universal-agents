@@ -58,6 +58,7 @@ from custom_agents.task_state_transitions import (
 )
 from custom_agents.timed_waits import (
     TIMED_WAIT_ENDED_EVENT,
+    TIMED_WAIT_REFUSED_AT_START_EVENT,
     TIMED_WAIT_STARTED_EVENT,
     WAIT_TOOL_NAME,
     is_due,
@@ -300,7 +301,7 @@ async def _refuse_at_start(
             ),
             history=f"Timed wait refused at start time: {refusal}",
             history_details={
-                "event": "timed_wait_refused_at_start",
+                "event": TIMED_WAIT_REFUSED_AT_START_EVENT,
                 "wait_id": wait_id,
                 "reason": refusal,
             },

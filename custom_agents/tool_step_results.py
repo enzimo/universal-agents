@@ -26,6 +26,13 @@ NOT_RUN_WAIT_TEXT = (
     "Send it again when the task resumes if it still makes sense."
 )
 
+# Returned for waiting/later calls skipped because mid-turn requester guidance
+# cancelled an earlier tool call in the same step.
+NOT_RUN_GUIDANCE_TEXT = (
+    f"{NOT_RUN_PREFIX}new requester guidance cancelled an earlier tool call in this step; "
+    "read the guidance before deciding whether to call this tool."
+)
+
 
 def is_not_run_tool_result(tool_result: Mapping[str, Any]) -> bool:
     """Return True when ``tool_result`` was synthesized because the call never ran."""
@@ -42,6 +49,7 @@ def is_not_run_tool_result(tool_result: Mapping[str, Any]) -> bool:
 
 
 __all__ = [
+    "NOT_RUN_GUIDANCE_TEXT",
     "NOT_RUN_PREFIX",
     "NOT_RUN_TEXT",
     "NOT_RUN_WAIT_TEXT",
