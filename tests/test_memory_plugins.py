@@ -171,3 +171,137 @@ def test_memory_plugin_manager_prunes_expired_pinned_memory(tmp_path: Path) -> N
 
     assert any(result.plugin_id == "pinned_memory_pruner" and result.pruned_count == 1 for result in results)
     assert repository.list_coremem(team_id="team_test") == []
+
+
+def test_fact_summary_defaults_are_consistent_across_schemas_and_example(tmp_path: Path) -> None:
+    import yaml
+
+    from assistant_gateway.config import GatewayInstanceConfig, dump_instance_config_yaml
+    from custom_agents.memory_plugins.config import DEFAULT_MEMORY_CONFIG
+    from default_values import AGENT_DEFAULTS
+    from runtime_settings.memory import DEFAULT_FACT_SUMMARY_MAX_CHARS, DEFAULT_FACT_SUMMARY_MIN_CHARS
+
+    assert AGENT_DEFAULTS.memory.value["review"]["fact_summary_min_chars"] == DEFAULT_FACT_SUMMARY_MIN_CHARS == 400
+    assert AGENT_DEFAULTS.memory.value["review"]["fact_summary_max_chars"] == DEFAULT_FACT_SUMMARY_MAX_CHARS == 240
+    assert DEFAULT_MEMORY_CONFIG["review"]["fact_summary_min_chars"] == 400
+    assert DEFAULT_MEMORY_CONFIG["review"]["fact_summary_max_chars"] == 240
+
+    example = yaml.safe_load(Path("config.example.yaml").read_text(encoding="utf-8"))
+    assert example["agent"]["memory"]["review"]["fact_summary_min_chars"] == 400
+    assert example["agent"]["memory"]["review"]["fact_summary_max_chars"] == 240
+
+    instance = GatewayInstanceConfig.create(
+        instance_name="alpha",
+        instance_root=str(tmp_path / "inst"),
+        team_id="team_a",
+        timezone="UTC",
+    )
+    rendered = dump_instance_config_yaml(instance.to_yaml_dict())
+    assert "fact_summary_min_chars: 400" in rendered
+    assert "fact_summary_max_chars: 240" in rendered
+    assert "summarized in the background for compact context" in rendered
+    assert "Maximum length in characters of a stored fact summary" in rendered
+
+
+@pytest.mark.parametrize(
+    ("review_override", "match"),
+    [
+        ({"fact_summary_min_chars": True}, "fact_summary_min_chars must be an integer"),
+        ({"fact_summary_min_chars": 400.0}, "fact_summary_min_chars must be an integer"),
+        ({"fact_summary_min_chars": "400"}, "fact_summary_min_chars must be an integer"),
+        ({"fact_summary_min_chars": None}, "fact_summary_min_chars must be an integer"),
+        ({"fact_summary_max_chars": False}, "fact_summary_max_chars must be an integer"),
+        ({"fact_summary_max_chars": "240"}, "fact_summary_max_chars must be an integer"),
+        ({"fact_summary_min_chars": 49}, "at least 50"),
+        ({"fact_summary_max_chars": 19}, "at least 20"),
+        ({"fact_summary_max_chars": 400}, "must be less than"),
+        ({"fact_summary_min_chars": 200}, "must be less than"),
+        ({"fact_summary_min_chars": 200, "fact_summary_max_chars": 200}, "must be less than"),
+    ],
+)
+def test_fact_summary_settings_reject_invalid_values_on_merged_config(
+    review_override: dict[str, object], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        normalize_memory_config({"review": review_override})
+
+
+def test_fact_summary_settings_accept_minimum_boundary_values() -> None:
+    normalized = normalize_memory_config(
+        {"review": {"fact_summary_min_chars": 50, "fact_summary_max_chars": 20}}
+    )
+    assert normalized["review"]["fact_summary_min_chars"] == 50
+    assert normalized["review"]["fact_summary_max_chars"] == 20
+
+    tight = normalize_memory_config(
+        {"review": {"fact_summary_min_chars": 50, "fact_summary_max_chars": 49}}
+    )
+    assert tight["review"]["fact_summary_max_chars"] == 49
+
+
+def test_fact_summary_per_type_override_validates_ordering_on_merged_settings(tmp_path: Path) -> None:
+    import yaml
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from config_loader import CONFIG_SCHEMA_VERSION, Config, load_config, resolve_agent_type_settings
+    from runtime_settings.agents import AgentRuntimeOverrideSettings
+
+    # Partial override setting only max=600 is valid on its own (C08: do not compare against built-in 400).
+    override = AgentRuntimeOverrideSettings(memory={"review": {"fact_summary_max_chars": 600}})
+    assert override.memory == {"review": {"fact_summary_max_chars": 600}}
+
+    # When both keys are present in the partial override, max >= min is rejected immediately.
+    with pytest.raises(ValueError, match="must be less than"):
+        AgentRuntimeOverrideSettings(
+            memory={"review": {"fact_summary_min_chars": 200, "fact_summary_max_chars": 200}}
+        )
+
+    # Merged instance config: team default min=1000 + per-type override max=600 is valid.
+    base = GatewayInstanceConfig.create(
+        instance_name="alpha",
+        instance_root=str(tmp_path / "inst"),
+        team_id="team_a",
+        timezone="UTC",
+    ).to_yaml_dict()
+    base["agent"]["memory"]["review"]["fact_summary_min_chars"] = 1000
+    base["agent_types"] = {"TeamLead": {"agent": {"memory": {"review": {"fact_summary_max_chars": 600}}}}}
+    valid_instance = GatewayInstanceConfig.model_validate(base)
+    assert valid_instance.agent.memory["review"]["fact_summary_min_chars"] == 1000
+    assert valid_instance.agent_types["TeamLead"].agent.memory["review"]["fact_summary_max_chars"] == 600
+
+    # Merged instance config: team default min=400 + per-type override max=600 fails.
+    invalid = GatewayInstanceConfig.create(
+        instance_name="alpha",
+        instance_root=str(tmp_path / "inst2"),
+        team_id="team_a",
+        timezone="UTC",
+    ).to_yaml_dict()
+    invalid["agent_types"] = {"TeamLead": {"agent": {"memory": {"review": {"fact_summary_max_chars": 600}}}}}
+    with pytest.raises(ValueError, match="must be less than"):
+        GatewayInstanceConfig.model_validate(invalid)
+
+    # Generic config.yaml loader + resolve_agent_type_settings: valid cross-layer merge succeeds.
+    valid_yaml = {
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "agent": {"memory": {"review": {"fact_summary_min_chars": 1000}}},
+        "agent_types": {"TeamLead": {"agent": {"memory": {"review": {"fact_summary_max_chars": 600}}}}},
+    }
+    valid_path = tmp_path / "valid_config.yaml"
+    valid_path.write_text(yaml.safe_dump(valid_yaml, sort_keys=False), encoding="utf-8")
+    loaded = load_config(str(valid_path), search_default_paths=False)
+    resolved = resolve_agent_type_settings(loaded, agent_type="TeamLead")
+    assert resolved["memory_config"]["review"]["fact_summary_min_chars"] == 1000
+    assert resolved["memory_config"]["review"]["fact_summary_max_chars"] == 600
+
+    # Generic config.yaml loader + resolve_agent_type_settings: invalid cross-layer merge fails fast.
+    invalid_yaml = {
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "agent": {"memory": {"review": {"fact_summary_min_chars": 400}}},
+        "agent_types": {"TeamLead": {"agent": {"memory": {"review": {"fact_summary_max_chars": 600}}}}},
+    }
+    invalid_path = tmp_path / "invalid_config.yaml"
+    invalid_path.write_text(yaml.safe_dump(invalid_yaml, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="must be less than"):
+        load_config(str(invalid_path), search_default_paths=False)
+    with pytest.raises(ValueError, match="must be less than"):
+        resolve_agent_type_settings(Config(invalid_yaml), agent_type="TeamLead")

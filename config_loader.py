@@ -12,7 +12,12 @@ from runtime_settings.security import (
     normalize_security_layer_mode,
     reject_removed_security_layer_settings,
 )
-from runtime_settings.resolution import normalize_runtime_sections, validate_agent_tool_lists
+from runtime_settings.memory import validate_merged_memory_config
+from runtime_settings.resolution import (
+    normalize_runtime_sections,
+    validate_agent_tool_lists,
+    validate_memory_configurations,
+)
 from runtime_settings.instance_layout import InstanceLayout
 from runtime_settings.legacy_layout import (
     drop_removed_location_settings,
@@ -584,6 +589,7 @@ def load_config(
             )
             removed_secret_fields = _drop_env_owned_api_key_fields(config_data)
             validate_agent_tool_lists(config_data)
+            validate_memory_configurations(config_data)
             logger.info(f"Loaded configuration from {config_file}")
             for step in applied_steps:
                 logger.warning(
@@ -1134,6 +1140,7 @@ def resolve_agent_type_settings(
     # Any agent type's override refuses every resolution, not only that type's start.
     for type_name, overrides in _mapping_or_empty(raw_config.get("agent_types")).items():
         refuse_per_type_wait_limits(_mapping_or_empty(_mapping_or_empty(overrides).get("agent")), str(type_name))
+    validate_memory_configurations(raw_config)
     if agent_type:
         agent_overrides = _mapping_or_empty(
             _mapping_or_empty(raw_config.get("agent_types")).get(agent_type)
@@ -1408,6 +1415,7 @@ def resolve_agent_type_settings(
         dict(AGENT_DEFAULTS.memory.value),
         dict(agent_cfg.get("memory", {}) or {}),
     )
+    validate_merged_memory_config(memory_config)
     schedule_maintenance = deep_merge_dicts(
         dict(AGENT_DEFAULTS.schedule_maintenance.value),
         dict(agent_cfg.get("schedule_maintenance", {}) or {}),

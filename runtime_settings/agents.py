@@ -81,7 +81,12 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     default_request_timezone: str = AGENT_DEFAULTS.default_request_timezone.value
     memory_graph_enabled: bool = AGENT_DEFAULTS.memory_graph_enabled.value
     memory: MemoryConfig = Field(
-        default_factory=lambda: copy.deepcopy(AGENT_DEFAULTS.memory.value)
+        default_factory=lambda: copy.deepcopy(AGENT_DEFAULTS.memory.value),
+        description=(
+            "Memory plugin, pinned-memory, domain-topic, and review settings, including "
+            "review.fact_summary_min_chars (default 400, min 50) and "
+            "review.fact_summary_max_chars (default 240, min 20, strictly less than min_chars)."
+        ),
     )
     knowledge: KnowledgeSettings = Field(default_factory=KnowledgeSettings)
     schedule_maintenance: Dict[str, Any] = Field(
