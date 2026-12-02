@@ -73,7 +73,7 @@ def test_action_arguments_exist_and_list_every_supported_value(catalog):
         "objective_work_profiles": {"list", "export", "apply", "remove"},
         "maintain_memory_review_jobs": {"archive", "purge"},
         # Action tools (custom_tools.action_inputs) that replaced several functions each.
-        "memory": {"list", "create", "replace", "delete", "undo"},
+        "memory": {"list", "create", "replace", "delete", "undo", "summarize"},
         "topic_tags": {"list", "tag_thread", "tag_turn", "untag", "find"},
     }
     split = {name: binding for name, binding in catalog.functions.items() if binding.argument}
@@ -93,9 +93,11 @@ def test_memory_actions_keep_the_levels_of_the_functions_they_replaced(catalog):
     levels = {name: level for name, level in catalog.functions["memory"].values.items()}
     assert levels == {
         "list": AccessLevel.READ, "create": AccessLevel.WRITE, "replace": AccessLevel.WRITE,
-        "delete": AccessLevel.FULL, "undo": AccessLevel.WRITE,
+        "delete": AccessLevel.FULL, "undo": AccessLevel.WRITE, "summarize": AccessLevel.WRITE,
     }
     assert catalog.resolve_function("memory", {"action": "delete", "bank": "usermem"}).level is AccessLevel.FULL
+    assert catalog.resolve_function("memory", {"action": "summarize", "bank": "usermem"}).level is AccessLevel.WRITE
+    assert catalog.record_kind("memory", {"action": "summarize"}) is None
     unknown = catalog.resolve_function("memory", {"action": "purge"})
     assert (unknown.operation, unknown.level) == ("memory.purge", AccessLevel.FULL), "an unlisted action needs full"
     assert catalog.resolve_function("topic_tags", {"action": "find"}).level is AccessLevel.READ

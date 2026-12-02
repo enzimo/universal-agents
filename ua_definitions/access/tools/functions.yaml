@@ -304,8 +304,8 @@ tools:
     functions:
       memory:
         argument: action
-        values: {list: read, create: write, replace: write, delete: full, undo: write}
-        record_kinds: {create: memory_fact, replace: memory_fact, delete: memory_fact, undo: memory_fact}
+        values: {list: read, create: write, replace: write, delete: full, undo: write, summarize: write}
+        record_kinds: {create: memory_fact, replace: memory_fact, delete: memory_fact, undo: memory_fact, summarize: none}
         always_shown: true
       # Topic tags are not ordered with other changes yet.
       topic_tags:

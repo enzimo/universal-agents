@@ -10,6 +10,7 @@ decided per action, so a block can still stop exactly one of them.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,12 +19,15 @@ import pytest
 
 from custom_agents import access_runtime
 from custom_agents.conversation_store import ConversationStore
+from custom_agents.pinned_memory_runtime import PinnedMemoryRequestContext, PinnedMemoryService
 from custom_messages.contracts.access_v2 import SubjectKind, SubjectRefV1, TargetKind, TargetRefV1
 from custom_tools.providers.memory import memory, topic_tags
+from custom_tools.providers.memory_read import read_memory_facts
 from tests.task_work_support import set_agent_ref
 from custom_tools.tool_results import result_text
 from storage.change_ledger import ChangeRequestStore, ChangeWriter, ChangeWriterKind
 from storage.pinned_memory_changes import MemoryWriter
+from storage.pinned_memory_repository import fact_text_sha256
 from tests.test_access_request_tools import BINARY, OWNER, TEAM, decide, make_agent, owner_service
 from tests.test_access_request_tools import storage as access_storage
 from tests.test_strands_user_scope_tools import _FakeAgent, _signed_task_contexts  # noqa: F401 - signing keys
@@ -111,7 +115,37 @@ def test_every_memory_action_works_on_both_banks(agent, bank) -> None:
             "memory(action='delete') does not take fact_text.",
         ),
         ({"action": "list", "bank": "coremem", "event_id": "e1"}, "memory(action='list') does not take event_id."),
-        ({"action": "purge", "bank": "coremem"}, "memory has no action 'purge'; use one of: list, create, replace, delete, undo."),
+        (
+            {"action": "summarize", "bank": "coremem"},
+            "memory(action='summarize') needs memory_id, record_digest, summary_text.",
+        ),
+        (
+            {"action": "summarize", "bank": "usermem", "memory_id": 1, "record_digest": "0" * 64, "summary_text": ""},
+            "memory(action='summarize') needs summary_text.",
+        ),
+        (
+            {
+                "action": "summarize",
+                "bank": "coremem",
+                "memory_id": 1,
+                "record_digest": "0" * 64,
+                "summary_text": "Short.",
+                "fact_text": "Extra.",
+            },
+            "memory(action='summarize') does not take fact_text.",
+        ),
+        (
+            {"action": "summarize", "bank": "coremem", "memory_id": True, "record_digest": "0" * 64, "summary_text": "Short."},
+            "memory_id must be a positive integer, not True.",
+        ),
+        (
+            {"action": "summarize", "bank": "coremem", "memory_id": 0, "record_digest": "0" * 64, "summary_text": "Short."},
+            "memory_id must be a positive integer, not 0.",
+        ),
+        (
+            {"action": "purge", "bank": "coremem"},
+            "memory has no action 'purge'; use one of: list, create, replace, delete, undo, summarize.",
+        ),
         ({"action": "list", "bank": "teammem"}, "memory takes bank coremem or usermem, not 'teammem'."),
     ],
 )
@@ -228,6 +262,254 @@ def test_undo_after_a_later_edit_is_refused(agent, bank) -> None:
     assert _facts(bank) == {1: "C"}
 
 
+# -- fact summaries (memory(action="summarize")) -----------------------------------------
+
+
+@pytest.mark.parametrize("bank", ["coremem", "usermem"])
+def test_memory_summarize_saves_with_audit_log_and_leaves_digest_undo_and_ledger_unchanged(
+    agent, caplog, bank: str
+) -> None:
+    long_fact = (
+        "Synthetic team release policy for quarterly deployment windows: keep staging frozen on Fridays, "
+        "require two independent approvals before shipping database schema changes, run backup drills on "
+        "Monday mornings at 09:00 UTC, and keep rollback notes attached to every release ticket. "
+        + ("Extra policy context. " * 12).strip()
+    )
+    summary_text = "Quarterly release policy: Friday staging freeze, two schema approvals, Monday 09:00 UTC backup drills."
+
+    created_first = call(memory, action="create", bank=bank, fact_text=long_fact, tags=["policy"])
+    created_second = call(memory, action="create", bank=bank, fact_text=long_fact + " (second)", tags=["policy"])
+    created_third = call(memory, action="create", bank=bank, fact_text=long_fact + " (third)", tags=["policy"])
+    assert created_first["ok"] and created_second["ok"] and created_third["ok"]
+
+    digest_1 = created_first["fact"]["record_digest"]
+    digest_2 = created_second["fact"]["record_digest"]
+    digest_3 = created_third["fact"]["record_digest"]
+
+    with caplog.at_level(logging.INFO):
+        summarized = call(
+            memory,
+            action="summarize",
+            bank=bank,
+            memory_id=1,
+            record_digest=digest_1,
+            summary_text=f"  {summary_text}\n",
+        )
+    assert summarized["ok"] is True, summarized
+    assert summarized["action"] == "summarize"
+    assert summarized["bank"] == bank
+    assert summarized["memory_id"] == 1
+    assert summarized["summary_text"] == summary_text
+    assert summarized["record_digest"] == digest_1
+    assert "fact" not in summarized
+
+    saved_records = [rec.message for rec in caplog.records if "event=pinned_memory_summary_saved" in rec.message]
+    assert len(saved_records) == 1
+    audit_line = saved_records[0]
+    assert f"agent_id={agent.id}" in audit_line
+    assert "verified_person_id=usr_a" in audit_line
+    assert f"bank={bank}" in audit_line
+    assert "memory_id=1" in audit_line
+    assert f"fact_text_sha256={fact_text_sha256(long_fact)}" in audit_line
+    assert f"summary_length={len(summary_text)}" in audit_line
+    assert "Friday staging freeze" not in audit_line
+    assert "quarterly deployment windows" not in audit_line
+
+    # read_memory_facts sees both full text and current summary with unchanged digest.
+    looked_up = call(read_memory_facts, bank=bank, memory_ids=[1])
+    assert looked_up["facts"][0]["fact_text"] == long_fact
+    assert looked_up["facts"][0]["summary_text"] == summary_text
+    assert looked_up["facts"][0]["record_digest"] == digest_1
+
+    # 1. Lead replace using the digest read BEFORE summarize still succeeds without conflict.
+    replaced = call(
+        memory,
+        action="replace",
+        bank=bank,
+        memory_id=1,
+        fact_text="Updated release policy after review.",
+        record_digest=digest_1,
+    )
+    assert replaced["ok"] is True, replaced
+
+    # 2. Person's later /usermem (or /coremem) edit succeeds without change-ledger conflict after summarize.
+    assert call(
+        memory, action="summarize", bank=bank, memory_id=2, record_digest=digest_2, summary_text=summary_text
+    )["ok"] is True
+    person_service = PinnedMemoryService(agent._pinned_memory_repository, config=MEMORY_CONFIG, command_origin="manual")
+    person_ctx = PinnedMemoryRequestContext(
+        team_id=agent.team_id,
+        canonical_user_id="usr_a",
+        writer=ChangeWriter(ChangeWriterKind.PERSON, person_id="usr_a"),
+    )
+    person_edit = person_service.replace(bank=bank, context=person_ctx, memory_id=2, fact_text="Edited directly by person.")
+    assert person_edit["ok"] is True
+
+    # 3. Undo of the pre-summary create event still succeeds cleanly after summarize.
+    assert call(
+        memory, action="summarize", bank=bank, memory_id=3, record_digest=digest_3, summary_text=summary_text
+    )["ok"] is True
+    undone = call(memory, action="undo", bank=bank, event_id=created_third["event_id"])
+    assert undone["ok"] is True and undone["deleted"] is True
+
+
+@pytest.mark.parametrize("bank", ["coremem", "usermem"])
+def test_memory_summarize_refuses_changed_fact_and_reused_number(agent, bank: str) -> None:
+    original = call(memory, action="create", bank=bank, fact_text="Long original fact " + ("A" * 420))["fact"]
+    # Another edit changes the fact before summarize runs.
+    edited = call(
+        memory,
+        action="replace",
+        bank=bank,
+        memory_id=1,
+        fact_text="Long edited fact " + ("B" * 420),
+        record_digest=original["record_digest"],
+    )["fact"]
+    payload = _refused(
+        memory(
+            action="summarize",
+            bank=bank,
+            memory_id=1,
+            record_digest=original["record_digest"],
+            summary_text="Summary of original fact.",
+        )
+    )
+    assert "read_memory_facts" in payload["message"]
+    assert call(read_memory_facts, bank=bank, memory_ids=[1])["facts"][0]["summary_text"] is None
+
+    # Deleting and creating a new fact that reuses #1 also refuses the old digest.
+    call(memory, action="delete", bank=bank, memory_id=1, record_digest=edited["record_digest"])
+    call(memory, action="create", bank=bank, fact_text="Replacement long fact " + ("C" * 420))
+    reused_payload = _refused(
+        memory(
+            action="summarize",
+            bank=bank,
+            memory_id=1,
+            record_digest=edited["record_digest"],
+            summary_text="Summary of deleted fact.",
+        )
+    )
+    assert "read_memory_facts" in reused_payload["message"]
+    assert call(read_memory_facts, bank=bank, memory_ids=[1])["facts"][0]["summary_text"] is None
+
+
+@pytest.mark.parametrize("bank", ["coremem", "usermem"])
+def test_memory_summarize_refuses_invalid_summaries_disabled_writes_and_missing_fact(
+    agent, caplog, bank: str
+) -> None:
+    agent.memory_config = {
+        "coremem": {"max_facts_per_team": 10},
+        "usermem": {"max_facts_per_user": 10},
+        "review": {"fact_summary_min_chars": 120, "fact_summary_max_chars": 80},
+    }
+    long_fact = call(memory, action="create", bank=bank, fact_text="Detailed project constraint " + ("Z" * 400))["fact"]
+    short_fact = call(memory, action="create", bank=bank, fact_text="Prefers trains.")["fact"]
+
+    secret_summary = "Sensitive summary payload that must not appear in logs " + ("X" * 40)
+    with caplog.at_level(logging.INFO):
+        # 1. Whitespace-only summary.
+        blank_raw = memory(
+            action="summarize", bank=bank, memory_id=long_fact["memory_id"],
+            record_digest=long_fact["record_digest"], summary_text="   \n\t  ",
+        )
+        # 2. Longer than configured review.fact_summary_max_chars (80).
+        too_long_raw = memory(
+            action="summarize", bank=bank, memory_id=long_fact["memory_id"],
+            record_digest=long_fact["record_digest"], summary_text=secret_summary,
+        )
+        # 3. Not shorter than the fact text.
+        not_shorter_raw = memory(
+            action="summarize", bank=bank, memory_id=short_fact["memory_id"],
+            record_digest=short_fact["record_digest"], summary_text="Prefers trains.",
+        )
+        # 4. Unknown memory_id.
+        missing_raw = memory(
+            action="summarize", bank=bank, memory_id=99,
+            record_digest=long_fact["record_digest"], summary_text="Short summary.",
+        )
+
+    for raw in (blank_raw, too_long_raw, not_shorter_raw):
+        assert raw["status"] == "error"
+        payload = json.loads(result_text(raw))
+        assert payload["ok"] is False and payload["error_code"] == "invalid_input"
+
+    too_long_payload = json.loads(result_text(too_long_raw))
+    assert "80" in too_long_payload["message"]
+
+    assert missing_raw["status"] == "error"
+    missing_payload = json.loads(result_text(missing_raw))
+    assert missing_payload["ok"] is False and missing_payload["error_code"] == "not_found"
+
+    assert "event=pinned_memory_summary_refused" in caplog.text
+    assert "event=pinned_memory_request_refused" in caplog.text
+    assert "Sensitive summary payload" not in caplog.text
+
+    # 5. Disabled agent write tools on the bank refuses summarize with the setting name.
+    agent.memory_config = {
+        bank: {"agent_write_tools_enabled": False},
+        "review": {"fact_summary_min_chars": 120, "fact_summary_max_chars": 80},
+    }
+    disabled_raw = memory(
+        action="summarize",
+        bank=bank,
+        memory_id=long_fact["memory_id"],
+        record_digest=long_fact["record_digest"],
+        summary_text="Short valid summary.",
+    )
+    assert disabled_raw["status"] == "error"
+    disabled_payload = json.loads(result_text(disabled_raw))
+    assert disabled_payload["error_code"] == "invalid_input"
+    assert f"agent.memory.{bank}.agent_write_tools_enabled" in disabled_payload["message"]
+
+
+def test_memory_summarize_refuses_usermem_without_verified_person(tmp_path: Path, caplog) -> None:
+    unverified_agent = _FakeAgent(tmp_path / "memory.db", "")
+    unverified_agent.memory_config = MEMORY_CONFIG
+    set_agent_ref(unverified_agent)
+    try:
+        with caplog.at_level(logging.WARNING, logger="custom_tools.providers.memory"):
+            raw = memory(
+                action="summarize",
+                bank="usermem",
+                memory_id=1,
+                record_digest="a" * 64,
+                summary_text="Short summary.",
+            )
+        assert raw["status"] == "error"
+        payload = json.loads(result_text(raw))
+        assert payload["ok"] is False
+        assert payload["error_code"] == "canonical_user_required"
+        assert "event=pinned_memory_request_refused" in caplog.text
+        assert "reason=canonical_user_required" in caplog.text
+    finally:
+        set_agent_ref(None)
+
+
+def test_memory_logs_unexpected_store_fault_at_error_level_with_exc_info(agent, caplog) -> None:
+    class _BrokenRepo:
+        def summarize_coremem(self, **_kwargs):
+            raise RuntimeError("sqlite busy during summarize")
+
+    agent._pinned_memory_repository = _BrokenRepo()
+    with caplog.at_level(logging.WARNING, logger="custom_tools.providers.memory"):
+        raw = memory(
+            action="summarize",
+            bank="coremem",
+            memory_id=1,
+            record_digest="a" * 64,
+            summary_text="Short summary.",
+        )
+    assert raw["status"] == "error"
+    payload = json.loads(result_text(raw))
+    assert payload["error_code"] == "pinned_memory_error"
+    error_records = [rec for rec in caplog.records if rec.levelno == logging.ERROR]
+    assert len(error_records) == 1
+    assert "event=pinned_memory_request_failed" in error_records[0].message
+    assert "error_type=RuntimeError" in error_records[0].message
+    assert error_records[0].exc_info is not None and error_records[0].exc_info[0] is RuntimeError
+    assert "event=pinned_memory_request_refused" not in caplog.text
+
+
 # -- topic tags ----------------------------------------------------------------------
 
 
@@ -273,25 +555,41 @@ def test_topic_tag_limits_apply_to_agent_tools_before_any_write(agent) -> None:
 def test_access_is_decided_per_action_so_a_block_stops_exactly_one(storage, tmp_path) -> None:
     lead = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True)
     worker = make_agent(storage, tmp_path / "worker", agent_type="WebResearchAgent")
+    reviewer = make_agent(storage, tmp_path, agent_type="MemReviewAgent")
+    reviewer.access_role = "system"
     service = owner_service(storage)
     try:
-        for action in ("list", "create", "replace", "delete", "undo"):
+        for action in ("list", "create", "replace", "delete", "undo", "summarize"):
             decision = decide(lead, "memory", {"action": action, "bank": "coremem"})
             assert decision.allowed, (action, decision.reason)
             assert decision.operation == f"memory.{action}"
+        reviewer_decision = decide(reviewer, "memory", {"action": "summarize", "bank": "usermem"})
+        assert reviewer_decision.allowed, reviewer_decision.reason
+        assert reviewer_decision.operation == "memory.summarize"
         assert not decide(worker, "memory", {"action": "list", "bank": "coremem"}).allowed
+        assert not decide(worker, "memory", {"action": "summarize", "bank": "coremem"}).allowed
 
         from access_control.requests import AccessRequests
 
-        AccessRequests(service=service, inbox=SimpleNamespace(), lead_agent_type="TeamArchitect").block(
+        requests = AccessRequests(service=service, inbox=SimpleNamespace(), lead_agent_type="TeamArchitect")
+        requests.block(
             OWNER,
             subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
             target=TargetRefV1(kind=TargetKind.OPERATION, id="fn:memory#memory.delete"),
             reason="No deleting facts this week",
         )
+        requests.block(
+            OWNER,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/MemReviewAgent"),
+            target=TargetRefV1(kind=TargetKind.OPERATION, id="fn:memory#memory.summarize"),
+            reason="Pause summarizing during audit",
+        )
 
         assert not decide(lead, "memory", {"action": "delete", "bank": "usermem"}).allowed
         assert decide(lead, "memory", {"action": "create", "bank": "usermem"}).allowed
+        assert decide(lead, "memory", {"action": "summarize", "bank": "usermem"}).allowed
+        assert not decide(reviewer, "memory", {"action": "summarize", "bank": "usermem"}).allowed
+        assert decide(reviewer, "memory", {"action": "list", "bank": "usermem"}).allowed
         assert decide(lead, "topic_tags", {"action": "tag_thread"}).allowed
     finally:
         service.cedar.close()

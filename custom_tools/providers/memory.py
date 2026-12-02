@@ -1,7 +1,7 @@
 """The team lead's and the memory review agent's memory tools (catalog tool ``fn:memory``).
 
 - ``memory``: pinned memory facts, the team's (coremem) or the person's
-  (usermem), one action per call (list, create, replace, delete, undo).
+  (usermem), one action per call (list, create, replace, delete, undo, summarize).
 - ``topic_tags``: topic tags on conversations and their turns.
 - ``resolve_memory_review_job``: record the outcome of one memory review job.
 
@@ -16,12 +16,15 @@ person the task works for, from its signed context
 
 A memory change can arrive long after the model read the fact, and another
 request may have changed the fact, or deleted it and given its number to a new
-fact, meanwhile. So ``replace`` and ``delete`` take the fact's
-``record_digest`` from the result the model read (a list, or its own create
-or replace), and the store acts only on that exact version
-(``storage.pinned_memory_repository``). A change refused because the fact is
-no longer that version, and an undo refused because the fact changed after
-the event, are failed results with the shared reason ``changed_since_read``.
+fact, meanwhile. So ``replace``, ``delete``, and ``summarize`` take the fact's
+``record_digest`` from the result the model read (a list, ``read_memory_facts``,
+or its own create or replace), and the store acts only on that exact version
+(``storage.pinned_memory_repository``). ``summarize`` writes only a derived
+summary bound to the exact fact text, leaving the fact, its ``record_digest``,
+undo history, and the change ledger untouched. A change or summary refused
+because the fact is no longer that version, and an undo refused because the
+fact changed after the event, are failed results with the shared reason
+``changed_since_read``.
 """
 
 from __future__ import annotations
@@ -50,11 +53,16 @@ from custom_tools.runtime_context import get_agent_ref
 from custom_tools.tool_results import failed
 from topic_tags import normalize_topic_tag, normalize_topic_tags
 from storage.change_ledger import ChangeRefused
-from storage.pinned_memory_repository import USERMEM_BANK, PinnedMemoryConflictError
+from storage.pinned_memory_repository import (
+    USERMEM_BANK,
+    PinnedMemoryConflictError,
+    PinnedMemoryInputError,
+    PinnedMemoryNotFoundError,
+)
 
 logger = logging.getLogger(__name__)
 
-MemoryAction = Literal["list", "create", "replace", "delete", "undo"]
+MemoryAction = Literal["list", "create", "replace", "delete", "undo", "summarize"]
 MemoryBank = Literal["coremem", "usermem"]
 MemorySort = Literal["memory_id", "newest", "valid_from_utc", "invalid_after_utc"]
 TopicTagsAction = Literal["list", "tag_thread", "tag_turn", "untag", "find"]
@@ -66,6 +74,7 @@ MEMORY_ACTIONS = actions(
     replace=(("memory_id", "record_digest"), ("fact_text", *_FACT_DETAILS)),
     delete=(("memory_id", "record_digest"), ()),
     undo=(("event_id",), ()),
+    summarize=(("memory_id", "record_digest", "summary_text"), ()),
 )
 TOPIC_TAGS_ACTIONS = actions(
     list=((), ("limit",)),
@@ -83,11 +92,54 @@ def _memory_error(error_code: str, message: str) -> dict[str, Any]:
     return failed({"ok": False, "error_code": error_code, "message": message, "error": message})
 
 
+def _refuse_memory(
+    action: Any,
+    bank: Any,
+    memory_id: Any,
+    reason: str,
+    message: str,
+    *,
+    agent: Any = None,
+    error_code: str | None = None,
+) -> dict[str, Any]:
+    logger.warning(
+        "Refused memory request. event=pinned_memory_request_refused "
+        "action=%s bank=%s memory_id=%s reason=%s agent_id=%s team_id=%s",
+        action,
+        bank,
+        memory_id,
+        reason,
+        getattr(agent, "id", None),
+        getattr(agent, "team_id", None),
+    )
+    return _memory_error(error_code or reason, message)
+
+
+def _validate_memory_inputs(action: Any, bank: Any, inputs: dict[str, Any]) -> str | None:
+    problem = input_problem("memory", action, MEMORY_ACTIONS, inputs)
+    if problem is not None:
+        return problem
+    if bank not in PINNED_MEMORY_BANKS:
+        return f"memory takes bank {' or '.join(sorted(PINNED_MEMORY_BANKS))}, not {bank!r}."
+    memory_id = inputs.get("memory_id")
+    if "memory_id" in MEMORY_ACTIONS[action].required and (
+        isinstance(memory_id, bool) or not isinstance(memory_id, int) or memory_id <= 0
+    ):
+        return f"memory_id must be a positive integer, not {memory_id!r}."
+    return None
+
+
 def _changed_since_read(action: str, bank: str, memory_id: Optional[int], error: PinnedMemoryConflictError) -> dict[str, Any]:
     """The failed result of a change or undo refused because the fact is no longer the version it was based on."""
 
     if action == "undo":
         message = f"{error} Nothing was undone. List {bank} again to see the fact as it is now."
+    elif action == "summarize":
+        message = (
+            f"{bank} #{memory_id} changed after you read it, so no summary was saved. "
+            f"Read it again with read_memory_facts(bank={bank!r}, memory_ids=[{memory_id}]) and, "
+            "if a summary is still needed, send it with the fact's current record_digest."
+        )
     else:
         message = (
             f"{bank} #{memory_id} changed after you read it, so nothing was changed. List {bank} again and, "
@@ -120,6 +172,7 @@ def memory(
     memory_id: Optional[int] = None,
     record_digest: Optional[str] = None,
     fact_text: Optional[str] = None,
+    summary_text: Optional[str] = None,
     tags: Optional[List[str]] = None,
     valid_from_utc: Optional[str] = None,
     invalid_after_utc: Optional[str] = None,
@@ -146,12 +199,14 @@ def memory(
     - `delete`: remove fact `memory_id`. Needs `record_digest`.
     - `undo`: reverse a create, replace, delete or expiry by its `event_id`, while the fact is still as that
       change left it.
+    - `summarize`: store a short `summary_text` for long fact `memory_id` without changing the fact, its
+      `record_digest`, undo history or the change ledger. Needs `record_digest`.
 
-    `record_digest` is the fact's record_digest in the result you based the change on: a `list`, or your own
-    create or replace. Facts shown in your instructions carry none; list them first. If the fact changed
-    after you read it (another request edited it, or deleted it and its number now names another fact),
-    the change is refused with `changed_since_read` and nothing changes: list again and decide with the
-    current fact.
+    `record_digest` is the fact's record_digest in the result you based the change on: a `list`,
+    `read_memory_facts`, or your own create or replace. Facts shown in your instructions carry none; read or
+    list them first. If the fact changed after you read it (another request edited it, or deleted it and its
+    number now names another fact), the call is refused with `changed_since_read` and nothing changes: read or
+    list again and decide with the current fact.
 
     While this request runs, someone else may change a fact too: another of the person's requests, one of
     their scheduled jobs, the person in Settings, or for coremem another team member. Your next change to
@@ -164,9 +219,10 @@ def memory(
     Args:
         action: What to do; see Actions.
         bank: coremem for the team's facts, usermem for the person's.
-        memory_id: The fact to replace or delete.
-        record_digest: The record_digest of fact memory_id as you read it (replace and delete).
+        memory_id: The fact to replace, delete or summarize.
+        record_digest: The record_digest of fact memory_id as you read it (replace, delete and summarize).
         fact_text: The fact, as one durable statement.
+        summary_text: Short summary for summarize (shorter than the fact and within the configured limit).
         tags: Topic tags for the fact.
         valid_from_utc: When the fact starts to hold, ISO 8601 UTC.
         invalid_after_utc: When the fact stops holding, ISO 8601 UTC ("never" with replace clears it).
@@ -179,11 +235,12 @@ def memory(
 
     agent = get_agent_ref()
     if agent is None:
-        return _memory_error("agent_ref_missing", "Agent reference not set")
+        return _refuse_memory(action, bank, memory_id, "agent_ref_missing", "Agent reference not set")
     inputs = {
         "memory_id": memory_id,
         "record_digest": record_digest,
         "fact_text": fact_text,
+        "summary_text": summary_text,
         "tags": tags,
         "valid_from_utc": valid_from_utc,
         "invalid_after_utc": invalid_after_utc,
@@ -193,18 +250,17 @@ def memory(
         "end": end,
         "sort": sort,
     }
-    problem = input_problem("memory", action, MEMORY_ACTIONS, inputs)
-    if problem is None and bank not in PINNED_MEMORY_BANKS:
-        problem = f"memory takes bank {' or '.join(sorted(PINNED_MEMORY_BANKS))}, not {bank!r}."
+    problem = _validate_memory_inputs(action, bank, inputs)
     if problem is not None:
-        return _memory_error("invalid_input", problem)
+        return _refuse_memory(action, bank, memory_id, "invalid_input", problem, agent=agent)
     try:
         person = ""
         if bank == USERMEM_BANK:
             # The person the task works for; usermem has no other owner here.
             resolved, denial = _private_user_scope(agent, resource_name="User memory")
             if denial is not None:
-                return failed(_pinned_memory_scope_denial_payload(denial))
+                payload = _pinned_memory_scope_denial_payload(denial)
+                return _refuse_memory(action, bank, memory_id, payload["error_code"], payload["message"], agent=agent)
             person = resolved or ""
         command = PinnedMemoryCommand(
             bank=bank,
@@ -212,6 +268,7 @@ def memory(
             memory_id=memory_id,
             event_id=event_id or None,
             fact_text=fact_text or None,
+            summary_text=summary_text or None,
             tags=tags,
             metadata=metadata,
             valid_from_utc=valid_from_utc or None,
@@ -229,7 +286,22 @@ def memory(
         return _changed_since_read(action, bank, memory_id, exc)
     except ChangeRefused as refused:
         return _refused_by_ledger(bank, memory_id, refused)
+    except PinnedMemoryInputError as exc:
+        return _refuse_memory(action, bank, memory_id, "invalid_input", str(exc), agent=agent)
+    except PinnedMemoryNotFoundError as exc:
+        return _refuse_memory(action, bank, memory_id, "not_found", str(exc), agent=agent)
     except Exception as exc:  # noqa: BLE001 - the model gets the reason and may try again
+        logger.error(
+            "Failed memory request. event=pinned_memory_request_failed "
+            "action=%s bank=%s memory_id=%s error_type=%s agent_id=%s team_id=%s",
+            action,
+            bank,
+            memory_id,
+            type(exc).__name__,
+            getattr(agent, "id", None),
+            getattr(agent, "team_id", None),
+            exc_info=True,
+        )
         return _memory_error("pinned_memory_error", str(exc))
 
 
