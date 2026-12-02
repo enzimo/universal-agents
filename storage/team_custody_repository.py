@@ -42,6 +42,7 @@ from storage.protocol1_replay_ledger import (
     ReplayAdmission,
     ReplayStatus,
     ensure_replay_ledger_table,
+    lookup_replay,
     record_replay,
 )
 from storage.schema_setup import begin_schema_setup
@@ -1094,6 +1095,25 @@ class TeamCustodyRepository:
             conn.commit()
             return CustodyClaimOutcome("claimed_elsewhere", updated, outbox_entry, status)
 
+    def _existing_replay_status(
+        self,
+        conn: Any,
+        replay_admission: Optional[ReplayAdmission],
+    ) -> Optional[ReplayStatus]:
+        if replay_admission is None:
+            return None
+        existing_digest = lookup_replay(
+            conn,
+            self.dialect,
+            receiver_scope=replay_admission.receiver_scope,
+            key=replay_admission.replay_key,
+        )
+        if existing_digest is None:
+            return None
+        if existing_digest == replay_admission.frame_digest:
+            return ReplayStatus.DUPLICATE
+        return ReplayStatus.CONFLICT
+
     def record_task_result_copy(
         self,
         *,
@@ -1106,7 +1126,7 @@ class TeamCustodyRepository:
         now: datetime,
         replay_admission: Optional[ReplayAdmission] = None,
     ) -> CustodyTransitionResult:
-        """Enforce holder + custody_token and transition custody on a ``task.result`` copy."""
+        """Enforce open-claim + holder + custody_token and transition custody on a ``task.result`` copy."""
 
         p = self.dialect.bind
         now_utc = _utc(now)
@@ -1114,18 +1134,46 @@ class TeamCustodyRepository:
 
         with self._connect() as conn:
             conn.begin_write()
+            prior_replay = self._existing_replay_status(conn, replay_admission)
+            if prior_replay is not None:
+                row = self._select_one(conn, team_id, task_id)
+                conn.commit()
+                return CustodyTransitionResult(False, row, None, prior_replay)
+
             row = self._select_one(conn, team_id, task_id, for_update=True)
             if row is None:
                 # Untracked local-only tasks (for example local scheduled runs) have no custody row.
-                if replay_admission is not None:
-                    status = record_replay(conn, self.dialect, replay_admission)
-                else:
-                    status = ReplayStatus.NEW
+                status = (
+                    record_replay(conn, self.dialect, replay_admission)
+                    if replay_admission is not None
+                    else ReplayStatus.NEW
+                )
                 conn.commit()
                 return CustodyTransitionResult(False, None, None, status)
 
-            if not sender_is_team_services:
-                if not sender_agent_id or row.holder_agent_id != sender_agent_id:
+            if sender_is_team_services:
+                status = (
+                    record_replay(conn, self.dialect, replay_admission)
+                    if replay_admission is not None
+                    else ReplayStatus.NEW
+                )
+                # C13: team_services' own copy_to:[work.team] loop-back (such as _build_edge_failure)
+                # on an already-terminal row is an idempotent no-op after recording replay.
+                if status is not ReplayStatus.NEW or row.is_terminal:
+                    conn.commit()
+                    return CustodyTransitionResult(False, row, None, status)
+            else:
+                if row.is_terminal:
+                    conn.rollback()
+                    return CustodyTransitionResult(
+                        False,
+                        row,
+                        None,
+                        ReplayStatus.NEW,
+                        refusal_code="task_closed",
+                        refusal_reason=f"task {task_id!r} is already closed in state {row.state!r}",
+                    )
+                if row.state != STATE_CLAIMED or not sender_agent_id or row.holder_agent_id != sender_agent_id:
                     conn.rollback()
                     return CustodyTransitionResult(
                         False,
@@ -1133,32 +1181,45 @@ class TeamCustodyRepository:
                         None,
                         ReplayStatus.NEW,
                         refusal_code="not_holder",
-                        refusal_reason=f"sender {sender_agent_id!r} is not holder {row.holder_agent_id!r}",
-                    )
-                if (
-                    outcome_custody_token is not None
-                    and row.custody_token > 0
-                    and int(outcome_custody_token) != row.custody_token
-                ):
-                    conn.rollback()
-                    return CustodyTransitionResult(
-                        False,
-                        row,
-                        None,
-                        ReplayStatus.NEW,
-                        refusal_code="stale_custody",
                         refusal_reason=(
-                            f"custody_token {outcome_custody_token} does not match current {row.custody_token}"
+                            f"sender {sender_agent_id!r} is not active holder {row.holder_agent_id!r} "
+                            f"(state={row.state!r})"
                         ),
                     )
-
-            if replay_admission is not None:
-                status = record_replay(conn, self.dialect, replay_admission)
+                if row.custody_token > 0:
+                    if outcome_custody_token is None:
+                        if outcome_state != "rejected":
+                            conn.rollback()
+                            return CustodyTransitionResult(
+                                False,
+                                row,
+                                None,
+                                ReplayStatus.NEW,
+                                refusal_code="stale_custody",
+                                refusal_reason=(
+                                    f"custody_token is required while current custody_token is {row.custody_token}"
+                                ),
+                            )
+                    elif int(outcome_custody_token) != row.custody_token:
+                        conn.rollback()
+                        return CustodyTransitionResult(
+                            False,
+                            row,
+                            None,
+                            ReplayStatus.NEW,
+                            refusal_code="stale_custody",
+                            refusal_reason=(
+                                f"custody_token {outcome_custody_token} does not match current {row.custody_token}"
+                            ),
+                        )
+                status = (
+                    record_replay(conn, self.dialect, replay_admission)
+                    if replay_admission is not None
+                    else ReplayStatus.NEW
+                )
                 if status is not ReplayStatus.NEW:
                     conn.commit()
                     return CustodyTransitionResult(False, row, None, status)
-            else:
-                status = ReplayStatus.NEW
 
             progress = _PROGRESS_FOR_OUTCOME.get(outcome_state, row.progress_state)
             if outcome_state in TERMINAL_CUSTODY_STATES:
@@ -1206,7 +1267,7 @@ class TeamCustodyRepository:
         replay_admission: Optional[ReplayAdmission] = None,
         build_edge_failure_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
     ) -> CustodyTransitionResult:
-        """Enforce holder + C01 omitted-token guard and transition custody on ``task.handback``."""
+        """Enforce open-claim + holder + C01 omitted-token guard and transition custody on ``task.handback``."""
 
         p = self.dialect.bind
         now_utc = _utc(now)
@@ -1214,13 +1275,29 @@ class TeamCustodyRepository:
 
         with self._connect() as conn:
             conn.begin_write()
+            prior_replay = self._existing_replay_status(conn, replay_admission)
+            if prior_replay is not None:
+                row = self._select_one(conn, team_id, task_id)
+                conn.commit()
+                return CustodyTransitionResult(False, row, None, prior_replay)
+
             row = self._select_one(conn, team_id, task_id, for_update=True)
             if row is None:
                 conn.rollback()
                 return CustodyTransitionResult(
                     False, None, None, ReplayStatus.NEW, refusal_code="task_unknown", refusal_reason="task not found"
                 )
-            if not sender_agent_id or row.holder_agent_id != sender_agent_id:
+            if row.is_terminal:
+                conn.rollback()
+                return CustodyTransitionResult(
+                    False,
+                    row,
+                    None,
+                    ReplayStatus.NEW,
+                    refusal_code="task_closed",
+                    refusal_reason=f"task {task_id!r} is already closed in state {row.state!r}",
+                )
+            if row.state != STATE_CLAIMED or not sender_agent_id or row.holder_agent_id != sender_agent_id:
                 conn.rollback()
                 return CustodyTransitionResult(
                     False,
@@ -1228,7 +1305,10 @@ class TeamCustodyRepository:
                     None,
                     ReplayStatus.NEW,
                     refusal_code="not_holder",
-                    refusal_reason=f"sender {sender_agent_id!r} is not holder {row.holder_agent_id!r}",
+                    refusal_reason=(
+                        f"sender {sender_agent_id!r} is not active holder {row.holder_agent_id!r} "
+                        f"(state={row.state!r})"
+                    ),
                 )
             if handback_custody_token is None:
                 # C01: omitted custody_token is valid ONLY for unconfirmed initial not_started handback.
@@ -1318,21 +1398,38 @@ class TeamCustodyRepository:
         progress_state: Optional[str],
         now: datetime,
         replay_admission: Optional[ReplayAdmission] = None,
+        require_custody_token: bool = False,
     ) -> CustodyTransitionResult:
-        """Enforce holder + custody_token on ``task.progress`` / ``task.account`` copies."""
+        """Enforce open-claim + holder + custody_token on ``task.progress`` / ``task.account`` copies."""
 
         p = self.dialect.bind
         now_text = _iso_utc(now)
 
         with self._connect() as conn:
             conn.begin_write()
+            prior_replay = self._existing_replay_status(conn, replay_admission)
+            if prior_replay is not None:
+                row = self._select_one(conn, team_id, task_id)
+                conn.commit()
+                return CustodyTransitionResult(False, row, None, prior_replay)
+
             row = self._select_one(conn, team_id, task_id, for_update=True)
             if row is None:
                 conn.rollback()
                 return CustodyTransitionResult(
                     False, None, None, ReplayStatus.NEW, refusal_code="task_unknown", refusal_reason="task not found"
                 )
-            if not sender_agent_id or row.holder_agent_id != sender_agent_id:
+            if row.is_terminal:
+                conn.rollback()
+                return CustodyTransitionResult(
+                    False,
+                    row,
+                    None,
+                    ReplayStatus.NEW,
+                    refusal_code="task_closed",
+                    refusal_reason=f"task {task_id!r} is already closed in state {row.state!r}",
+                )
+            if row.state != STATE_CLAIMED or not sender_agent_id or row.holder_agent_id != sender_agent_id:
                 conn.rollback()
                 return CustodyTransitionResult(
                     False,
@@ -1340,18 +1437,35 @@ class TeamCustodyRepository:
                     None,
                     ReplayStatus.NEW,
                     refusal_code="not_holder",
-                    refusal_reason=f"sender {sender_agent_id!r} is not holder {row.holder_agent_id!r}",
+                    refusal_reason=(
+                        f"sender {sender_agent_id!r} is not active holder {row.holder_agent_id!r} "
+                        f"(state={row.state!r})"
+                    ),
                 )
-            if custody_token is not None and row.custody_token > 0 and int(custody_token) != row.custody_token:
-                conn.rollback()
-                return CustodyTransitionResult(
-                    False,
-                    row,
-                    None,
-                    ReplayStatus.NEW,
-                    refusal_code="stale_custody",
-                    refusal_reason=f"custody_token {custody_token} does not match current {row.custody_token}",
-                )
+            if row.custody_token > 0:
+                if custody_token is None:
+                    if require_custody_token:
+                        conn.rollback()
+                        return CustodyTransitionResult(
+                            False,
+                            row,
+                            None,
+                            ReplayStatus.NEW,
+                            refusal_code="stale_custody",
+                            refusal_reason=(
+                                f"custody_token is required while current custody_token is {row.custody_token}"
+                            ),
+                        )
+                elif int(custody_token) != row.custody_token:
+                    conn.rollback()
+                    return CustodyTransitionResult(
+                        False,
+                        row,
+                        None,
+                        ReplayStatus.NEW,
+                        refusal_code="stale_custody",
+                        refusal_reason=f"custody_token {custody_token} does not match current {row.custody_token}",
+                    )
             if replay_admission is not None:
                 status = record_replay(conn, self.dialect, replay_admission)
                 if status is not ReplayStatus.NEW:
@@ -1361,16 +1475,15 @@ class TeamCustodyRepository:
                 status = ReplayStatus.NEW
 
             mapped = _PROGRESS_FOR_TASK_PROGRESS.get(progress_state or "", progress_state or row.progress_state)
-            if row.state == STATE_CLAIMED:
-                conn.execute(
-                    f"""UPDATE {TEAM_CUSTODY_TABLE}
-                        SET progress_state = {p},
-                            team_view_sequence = team_view_sequence + 1,
-                            team_view_dirty = 1,
-                            updated_at = {p}
-                        WHERE team_id = {p} AND task_id = {p}""",
-                    (mapped, now_text, team_id, task_id),
-                )
+            conn.execute(
+                f"""UPDATE {TEAM_CUSTODY_TABLE}
+                    SET progress_state = {p},
+                        team_view_sequence = team_view_sequence + 1,
+                        team_view_dirty = 1,
+                        updated_at = {p}
+                    WHERE team_id = {p} AND task_id = {p}""",
+                (mapped, now_text, team_id, task_id),
+            )
             updated = self._select_one(conn, team_id, task_id)
             conn.commit()
             return CustodyTransitionResult(True, updated, None, status)

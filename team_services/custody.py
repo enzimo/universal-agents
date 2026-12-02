@@ -445,9 +445,24 @@ class TeamCustodyService:
                 result.refusal_code,
                 result.refusal_reason,
             )
-            raise DeliveryRefused(result.refusal_code)
+            current_token = (
+                int(result.record.custody_token)
+                if result.record is not None and result.record.custody_token > 0
+                else None
+            )
+            raise DeliveryRefused(
+                result.refusal_code,
+                task_id=task_id or None,
+                current_custody_token=current_token,
+            )
 
-        if result.replay_status is ReplayStatus.NEW and self._blobs is not None and task_id and outcome_state in _TERMINAL_OUTCOME_STATES:
+        if (
+            result.replay_status is ReplayStatus.NEW
+            and (result.applied or result.record is None)
+            and self._blobs is not None
+            and task_id
+            and outcome_state in _TERMINAL_OUTCOME_STATES
+        ):
             await self._blobs.mark_request_ended_for_task(
                 task_id,
                 ended_at=delivery.stored_at,
@@ -529,7 +544,16 @@ class TeamCustodyService:
                 result.refusal_code,
                 result.refusal_reason,
             )
-            raise DeliveryRefused(result.refusal_code)
+            current_token = (
+                int(result.record.custody_token)
+                if result.record is not None and result.record.custody_token > 0
+                else None
+            )
+            raise DeliveryRefused(
+                result.refusal_code,
+                task_id=task_id or None,
+                current_custody_token=current_token,
+            )
 
         await self._publish_entry_best_effort(result.outbox_entry)
         if result.applied and result.record is not None:
@@ -541,6 +565,18 @@ class TeamCustodyService:
                 disposition,
                 result.record.state,
             )
+            if (
+                result.record.is_terminal
+                and self._blobs is not None
+                and task_id
+                and result.record.task_id == result.record.root_task_id
+            ):
+                await self._blobs.mark_request_ended_for_task(
+                    task_id,
+                    ended_at=delivery.stored_at,
+                    sender_is_lead=False,
+                    sender_is_team_services=True,
+                )
             await self._sync_view_best_effort(result.record, now)
         return result.replay_status
 
@@ -567,9 +603,19 @@ class TeamCustodyService:
             progress_state=progress_state,
             now=now,
             replay_admission=delivery.admission,
+            require_custody_token=True,
         )
         if result.refusal_code is not None:
-            raise DeliveryRefused(result.refusal_code)
+            current_token = (
+                int(result.record.custody_token)
+                if result.record is not None and result.record.custody_token > 0
+                else None
+            )
+            raise DeliveryRefused(
+                result.refusal_code,
+                task_id=task_id or None,
+                current_custody_token=current_token,
+            )
         if result.applied and result.record is not None:
             await self._sync_view_best_effort(result.record, now)
         return result.replay_status

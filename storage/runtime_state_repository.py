@@ -832,43 +832,49 @@ class _RelationalRuntimeStateRepository:
     def clear_task_runtime(self, owner_agent_id: str) -> None:
         self._delete_rows("active_task_runtime", [owner_agent_id], "active task runtime")
 
+    def _team_custody_table_exists(self, conn: Any) -> bool:
+        if self._dialect == POSTGRES:
+            return conn.execute("SELECT to_regclass(%s)", ("team_services_task_custody",)).fetchone()[0] is not None
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_services_task_custody'"
+            ).fetchone()
+            is not None
+        )
+
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]:
         """Who holds each of these tasks (``team_services_task_custody`` first, then legacy ``runtime_task_custody``)."""
         ids = sorted({str(task_id) for task_id in task_ids if task_id})
         if not ids:
             return {}
         found: dict[str, TaskCustodyRow] = {}
+        seen_in_team_custody: set[str] = set()
         with self._connect() as conn:
-            team_table_exists = (
-                conn.execute("SELECT to_regclass(%s)", ("team_services_task_custody",)).fetchone()[0] is not None
-                if self._dialect == POSTGRES
-                else conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_services_task_custody'"
-                ).fetchone()
-                is not None
-            )
-            if team_table_exists:
+            if self._team_custody_table_exists(conn):
                 p = self._dialect.bind
                 placeholders = ",".join(p for _ in ids)
+                # C16: select all matching rows regardless of state so closed/handed-back tasks
+                # owned by team_services_task_custody never resurrect stale runtime_task_custody rows.
                 rows = conn.execute(
-                    f"""SELECT team_id, task_id, holder_agent_id, holder_agent_type,
+                    f"""SELECT team_id, task_id, state, holder_agent_id, holder_agent_type,
                                COALESCE(claimed_at, created_at)
                         FROM team_services_task_custody
                         WHERE team_id = {p}
-                          AND state = 'claimed'
-                          AND holder_agent_id IS NOT NULL
                           AND task_id IN ({placeholders})""",
                     (team_id, *ids),
                 ).fetchall()
                 for row in rows:
-                    found[str(row[1])] = TaskCustodyRow(
-                        team_id=str(row[0]),
-                        task_id=str(row[1]),
-                        holder_agent_id=str(row[2]),
-                        holder_named_agent_type=None if row[3] is None else str(row[3]),
-                        claimed_at=str(row[4]),
-                    )
-            missing = [task_id for task_id in ids if task_id not in found]
+                    tid = str(row[1])
+                    seen_in_team_custody.add(tid)
+                    if str(row[2]) == "claimed" and row[3] is not None:
+                        found[tid] = TaskCustodyRow(
+                            team_id=str(row[0]),
+                            task_id=tid,
+                            holder_agent_id=str(row[3]),
+                            holder_named_agent_type=None if row[4] is None else str(row[4]),
+                            claimed_at=str(row[5]),
+                        )
+            missing = [task_id for task_id in ids if task_id not in seen_in_team_custody]
             if missing:
                 found.update(custody.read_rows(conn, self._dialect, team_id, missing))
         return found
@@ -887,9 +893,20 @@ class _RelationalRuntimeStateRepository:
             return False
         if root_task_id:
             with self._connect() as conn:
-                legacy = custody.read_rows(conn, self._dialect, team_id, [root_task_id]).get(root_task_id)
-                if legacy is not None and legacy.holder_agent_id == agent_id:
-                    return True
+                owned_by_team_custody = False
+                if self._team_custody_table_exists(conn):
+                    p = self._dialect.bind
+                    owned_by_team_custody = (
+                        conn.execute(
+                            f"SELECT 1 FROM team_services_task_custody WHERE team_id = {p} AND task_id = {p}",
+                            (team_id, root_task_id),
+                        ).fetchone()
+                        is not None
+                    )
+                if not owned_by_team_custody:
+                    legacy = custody.read_rows(conn, self._dialect, team_id, [root_task_id]).get(root_task_id)
+                    if legacy is not None and legacy.holder_agent_id == agent_id:
+                        return True
         terminal = {"completed", "partial", "failed", "cancelled", "rejected", "abandoned"}
         for snapshot in self.load_task_runtime_by_owner(agent_id):
             if snapshot.team_id != team_id:

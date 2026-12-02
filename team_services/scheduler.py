@@ -50,6 +50,7 @@ from custom_messages.wire.authority_bindings import (
     SCHEDULER_ISSUER_ROLE,
     SCHEDULE_RUN_CONTEXT_PREFIX,
     UNVOUCHED_RUN_CONTEXT_PREFIX,
+    is_schedule_permit_binding,
 )
 from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.values import parse_timestamp
@@ -272,6 +273,15 @@ class SchedulerOperations:
         assert identity is not None
         if not asking_agent:
             return {"outcome": "claim_not_held", "message": "Only an agent session may ask to sign a scheduled run."}
+        # C14: never allow callers to mint AuthorityTokens with reserved schedule permit bindings.
+        if requested_root_task_id is not None and (
+            is_schedule_permit_binding(requested_root_task_id)
+            or is_schedule_permit_binding(requested_root_task_id.strip())
+        ):
+            return {
+                "outcome": "claim_not_held",
+                "message": "root_task_id must not use a reserved schedule permit prefix.",
+            }
         schedule = self._store.get_scheduled_message(schedule_id)
         if schedule is None:
             return {"outcome": "not_found", "message": f"Schedule {schedule_id} was not found."}

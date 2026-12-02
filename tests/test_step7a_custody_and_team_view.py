@@ -1518,5 +1518,805 @@ def test_scheduler_run_context_sign_root_task_id_and_claim_purpose_authorization
         assert lead_esc_ok["system_work"] is False
         assert lead_esc_ok["authority"]["bound_to"]["id"] == "task_esc_exact_1"
         assert lead_esc_ok["authority"]["person"] == broker_person_ref("ada")
+
+        # 4. C14: reserved schedule permit prefixes in root_task_id are rejected across all purposes.
+        for forged_prefix in (
+            "schedule_permit:sched_user_1",
+            "schedule_owner_permit:sched_maint_1",
+            "schedule_unvouched_permit:sched_user_1",
+        ):
+            forged_claim = scheduler.answer(
+                _sign_frame(
+                    {
+                        "request_id": f"req_forged_{forged_prefix}",
+                        "schedule_id": "sched_user_1",
+                        "claim_token": claimed["claim_token"],
+                        "root_task_id": forged_prefix,
+                        "scheduled_job_id": "sched_user_1",
+                        "conversation_id": "conv_1",
+                    },
+                    agent="worker_1",
+                    roles=frozenset({"worker_host"}),
+                    session_role="worker",
+                )
+            )
+            assert forged_claim["outcome"] == "claim_not_held"
+
+            forged_lead = scheduler.answer(
+                _sign_frame(
+                    {
+                        "request_id": f"req_forged_lead_{forged_prefix}",
+                        "schedule_id": "sched_maint_1",
+                        "claim_purpose": "lead_owner_escalation",
+                        "root_task_id": forged_prefix,
+                        "scheduled_job_id": "sched_maint_1",
+                        "conversation_id": "conv_1",
+                    },
+                    agent="lead_1",
+                    roles=frozenset({"lead_host"}),
+                    session_role="lead",
+                )
+            )
+            assert forged_lead["outcome"] == "claim_not_held"
     finally:
         forget_task_context_keys()
+
+
+def test_c13_terminal_custody_rows_refuse_late_copies_and_handle_ts_loopback(tmp_path: Path) -> None:
+    """C13: terminal custody rows cannot be overwritten or reopened by retained holders;
+    omitted custody_token on non-rejected task.result is refused; team_services' own edge-failure
+    loop-back is an idempotent no-op and edge handback ends root blobs directly."""
+
+    clock = _FakeClock(NOW)
+    persistent_trust, services_id, gw_id, lead_id = _make_identities(tmp_path / "trust", clock)
+    lead_id = lead_id.with_session("lead_1", "s-lead-1")
+    worker_id = lead_id.with_session("worker_1", "s-worker-1")
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c13.db")))
+    repo = TeamCustodyRepository(storage)
+    js = _InMemoryKVJetStream()
+    records = _InMemoryStateRecords(js, lambda: services_id, persistent_trust)
+    _, outbox = _make_outbox(storage, services_id, js, clock)
+    ended_blob_tasks: list[tuple[str, bool]] = []
+
+    class _FakeBlobs:
+        async def record_request_task(self, **kwargs: Any) -> None:
+            _ = kwargs
+
+        async def mark_request_ended_for_task(
+            self,
+            task_id: str,
+            *,
+            ended_at: datetime,
+            sender_is_lead: bool,
+            sender_is_team_services: bool,
+        ) -> None:
+            _ = (ended_at, sender_is_lead)
+            ended_blob_tasks.append((task_id, sender_is_team_services))
+
+    writer = TeamViewTaskWriter(team_id=TEAM, records_fn=lambda: records, repository=repo, clock=lambda: clock.now)
+    service = TeamCustodyService(
+        team_id=TEAM,
+        repository=repo,
+        team_view=writer,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALLATION,
+        blobs=_FakeBlobs(),  # type: ignore[arg-type]
+        clock=lambda: clock.now,
+    )
+    bucket_name = f"UA1_TEAM_VIEW_{TEAM}"
+    seq_counter = 0
+
+    def _signed_delivery(
+        *,
+        identity: Any,
+        kind: str,
+        body: dict[str, Any],
+        now: datetime,
+        agent: Optional[str] = None,
+        cert_roles: tuple[str, ...] = (),
+        cert_agent_types: tuple[str, ...] = (),
+        session_role: Optional[str] = None,
+        session_agent_type: Optional[str] = None,
+        authority: Optional[dict[str, Any]] = None,
+    ) -> DurableDelivery:
+        nonlocal seq_counter
+        seq_counter += 1
+        signed = sign_durable_frame(
+            identity=identity,
+            kind=kind,
+            team=TEAM,
+            body=body,
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+            authority=authority,
+            issued_at=now,
+            agent=agent,
+        )
+        auth_ns = None
+        if authority is not None:
+            auth_ns = SimpleNamespace(
+                token=SimpleNamespace(
+                    bound_to=SimpleNamespace(
+                        id=authority["bound_to"]["id"],
+                        request_id=authority["bound_to"].get("request_id"),
+                    ),
+                    person=authority.get("person"),
+                    schedule_id=authority.get("schedule_id"),
+                )
+            )
+        verified = SimpleNamespace(
+            frame=SimpleNamespace(
+                kind=kind,
+                message_id=signed.message_id,
+                idempotency_key=signed.idempotency_key,
+                issued_at=format_timestamp(now),
+                expires_at=format_timestamp(signed.expires_at_utc),
+                issuer=SimpleNamespace(
+                    installation=INSTALLATION,
+                    team=TEAM,
+                    runtime=identity.certificate.runtime,
+                    membership_epoch=identity.certificate.membership_epoch,
+                    agent=agent,
+                ),
+            ),
+            replay_key=SimpleNamespace(
+                installation=INSTALLATION,
+                runtime=identity.certificate.runtime,
+                membership_epoch=identity.certificate.membership_epoch,
+                message_id=signed.message_id,
+            ),
+            frame_digest=f"digest_c13_{seq_counter}",
+            certificate=SimpleNamespace(
+                roles=cert_roles,
+                agent_types=cert_agent_types,
+                connection_class="connected",
+            ),
+            session=(
+                SimpleNamespace(agent_role=session_role, agent_type=session_agent_type)
+                if session_role is not None
+                else None
+            ),
+            authority=auth_ns,
+            raw=json.loads(signed.frame_text),
+        )
+        return _delivery_from_signed(verified=verified, now=now)
+
+    async def _run() -> None:
+        # -- 1. Delegated task completed -> late result/handback/progress/account refused with task_closed.
+        req_del = _signed_delivery(
+            identity=lead_id,
+            kind="task.request",
+            body={
+                "task_id": "task_c13_del",
+                "target": {"kind": "agent", "id": "worker_1"},
+                "work": {
+                    "origin": "delegation",
+                    "reply_to": {"target": "agent", "id": "lead_1"},
+                    "root_task_id": "task_c13_root",
+                    "parent_task_id": "task_c13_root",
+                    "topology": "hub_and_spoke",
+                },
+                "instructions": "Run delegated work",
+            },
+            now=clock.now,
+            agent="lead_1",
+            cert_roles=("lead_host",),
+            session_role="lead",
+            session_agent_type="TeamLead",
+        )
+        await service.handle_task_request_copy(req_del)
+        claim_del = _signed_delivery(
+            identity=worker_id,
+            kind="task.claimed",
+            body={"claim_id": "cl_c13_1", "task_id": "task_c13_del", "recovered": False},
+            now=clock.now,
+            agent="worker_1",
+            cert_roles=("worker_host",),
+            cert_agent_types=("Researcher",),
+            session_role="worker",
+            session_agent_type="Researcher",
+        )
+        await service.handle_task_claimed(claim_del)
+
+        # Omitted custody_token on non-rejected task.result is refused (stale_custody).
+        missing_tok = repo.record_task_result_copy(
+            team_id=TEAM,
+            task_id="task_c13_del",
+            sender_agent_id="worker_1",
+            sender_is_team_services=False,
+            outcome_state="completed",
+            outcome_custody_token=None,
+            now=clock.now,
+        )
+        assert not missing_tok.applied and missing_tok.refusal_code == "stale_custody"
+
+        res_del = _signed_delivery(
+            identity=worker_id,
+            kind="task.result",
+            body={
+                "task_id": "task_c13_del",
+                "sequence": 1,
+                "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "done"}},
+            },
+            now=clock.now,
+            agent="worker_1",
+            cert_roles=("worker_host",),
+            session_role="worker",
+            session_agent_type="Researcher",
+        )
+        assert await service.handle_task_result_copy(res_del) is ReplayStatus.NEW
+        # Exact replay of the completing message_id returns DUPLICATE rather than task_closed.
+        assert await service.handle_task_result_copy(res_del) is ReplayStatus.DUPLICATE
+        assert team_view_task_key(TEAM, "task_c13_del") not in js.buckets[bucket_name].entries
+
+        # Late result, handback, progress, and account from retained holder all refuse with task_closed.
+        late_res = _signed_delivery(
+            identity=worker_id,
+            kind="task.result",
+            body={
+                "task_id": "task_c13_del",
+                "sequence": 2,
+                "outcome": {
+                    "state": "failed",
+                    "custody_token": 1,
+                    "failure": {"category": "error", "message": "late fail"},
+                },
+            },
+            now=clock.now,
+            agent="worker_1",
+            cert_roles=("worker_host",),
+            session_role="worker",
+            session_agent_type="Researcher",
+        )
+        with pytest.raises(DeliveryRefused) as exc_late_res:
+            await service.handle_task_result_copy(late_res)
+        assert exc_late_res.value.reason == "task_closed"
+
+        late_hb = _signed_delivery(
+            identity=worker_id,
+            kind="task.handback",
+            body={
+                "handback_id": "hb_c13_late",
+                "task_id": "task_c13_del",
+                "disposition": "interrupted",
+                "custody_token": 1,
+                "launch_id": "launch_1",
+                "reason": "late",
+                "actions": [],
+            },
+            now=clock.now,
+            agent="worker_1",
+            cert_roles=("worker_host",),
+            session_role="worker",
+            session_agent_type="Researcher",
+        )
+        with pytest.raises(DeliveryRefused) as exc_late_hb:
+            await service.handle_task_handback_copy(late_hb)
+        assert exc_late_hb.value.reason == "task_closed"
+
+        late_prog = _signed_delivery(
+            identity=worker_id,
+            kind="task.progress",
+            body={
+                "task_id": "task_c13_del",
+                "sequence": 3,
+                "custody_token": 1,
+                "status": "still running",
+                "state": "working",
+            },
+            now=clock.now,
+            agent="worker_1",
+            cert_roles=("worker_host",),
+            session_role="worker",
+            session_agent_type="Researcher",
+        )
+        with pytest.raises(DeliveryRefused) as exc_late_prog:
+            await service.handle_task_progress_copy(late_prog)
+        assert exc_late_prog.value.reason == "task_closed"
+
+        late_acct = _signed_delivery(
+            identity=worker_id,
+            kind="task.account",
+            body={
+                "task_id": "task_c13_del",
+                "steer_id": "st_1",
+                "sequence": 1,
+                "stage": {"type": "safe_point", "note": "late"},
+            },
+            now=clock.now,
+            agent="worker_1",
+            cert_roles=("worker_host",),
+            session_role="worker",
+            session_agent_type="Researcher",
+        )
+        with pytest.raises(DeliveryRefused) as exc_late_acct:
+            await service.handle_task_account_copy(late_acct)
+        assert exc_late_acct.value.reason == "task_closed"
+
+        row_del = repo.get(TEAM, "task_c13_del")
+        assert row_del is not None and row_del.state == STATE_COMPLETED
+        assert team_view_task_key(TEAM, "task_c13_del") not in js.buckets[bucket_name].entries
+
+        # -- 2. Edge-bound task completed -> not_started handback cannot overwrite or emit failed result.
+        req_edge_done = _signed_delivery(
+            identity=gw_id,
+            kind="task.request",
+            body={
+                "task_id": "task_c13_edge_done",
+                "target": {"kind": "agent", "id": "lead_1"},
+                "work": {
+                    "origin": "person_request",
+                    "reply_to": {"target": "edge", "id": "web"},
+                    "root_task_id": "task_c13_edge_done",
+                    "delivery_ref": "dr_c13_edge_done_0001",
+                    "conversation_id": "conv_c13_1",
+                    "topology": "hub_and_spoke",
+                },
+                "instructions": "Hello",
+            },
+            now=clock.now,
+            cert_roles=("gateway",),
+        )
+        await service.handle_task_request_copy(req_edge_done)
+        await service.handle_task_claimed(
+            _signed_delivery(
+                identity=lead_id,
+                kind="task.claimed",
+                body={"claim_id": "cl_c13_2", "task_id": "task_c13_edge_done", "recovered": False},
+                now=clock.now,
+                agent="lead_1",
+                cert_roles=("lead_host",),
+                session_role="lead",
+                session_agent_type="TeamLead",
+            )
+        )
+        await service.handle_task_result_copy(
+            _signed_delivery(
+                identity=lead_id,
+                kind="task.result",
+                body={
+                    "task_id": "task_c13_edge_done",
+                    "sequence": 1,
+                    "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "ok"}},
+                },
+                now=clock.now,
+                agent="lead_1",
+                cert_roles=("lead_host",),
+                session_role="lead",
+                session_agent_type="TeamLead",
+            )
+        )
+        published_before = len(js.published)
+        with pytest.raises(DeliveryRefused) as exc_edge_hb:
+            await service.handle_task_handback_copy(
+                _signed_delivery(
+                    identity=lead_id,
+                    kind="task.handback",
+                    body={
+                        "handback_id": "hb_c13_edge_spurious",
+                        "task_id": "task_c13_edge_done",
+                        "disposition": "not_started",
+                        "custody_token": 1,
+                        "launch_id": "launch_2",
+                        "reason": "spurious",
+                        "actions": [],
+                    },
+                    now=clock.now,
+                    agent="lead_1",
+                    cert_roles=("lead_host",),
+                    session_role="lead",
+                    session_agent_type="TeamLead",
+                )
+            )
+        assert exc_edge_hb.value.reason == "task_closed"
+        assert len(js.published) == published_before
+        row_edge_done = repo.get(TEAM, "task_c13_edge_done")
+        assert row_edge_done is not None and row_edge_done.state == STATE_COMPLETED
+
+        # -- 3. Edge-bound confirmation-timeout handback ends blobs directly; ts loop-back is no-op;
+        #       late holder task.result is refused with task_closed.
+        req_edge_hb = _signed_delivery(
+            identity=gw_id,
+            kind="task.request",
+            body={
+                "task_id": "task_c13_edge_hb",
+                "target": {"kind": "agent", "id": "lead_1"},
+                "work": {
+                    "origin": "person_request",
+                    "reply_to": {"target": "edge", "id": "web"},
+                    "root_task_id": "task_c13_edge_hb",
+                    "delivery_ref": "dr_c13_edge_hb_0002",
+                    "conversation_id": "conv_c13_2",
+                    "topology": "hub_and_spoke",
+                },
+                "instructions": "Timeout test",
+            },
+            now=clock.now,
+            cert_roles=("gateway",),
+        )
+        await service.handle_task_request_copy(req_edge_hb)
+        await service.handle_task_claimed(
+            _signed_delivery(
+                identity=lead_id,
+                kind="task.claimed",
+                body={"claim_id": "cl_c13_3", "task_id": "task_c13_edge_hb", "recovered": False},
+                now=clock.now,
+                agent="lead_1",
+                cert_roles=("lead_host",),
+                session_role="lead",
+                session_agent_type="TeamLead",
+            )
+        )
+        ended_blob_tasks.clear()
+        await service.handle_task_handback_copy(
+            _signed_delivery(
+                identity=lead_id,
+                kind="task.handback",
+                body={
+                    "handback_id": "hb_c13_timeout",
+                    "task_id": "task_c13_edge_hb",
+                    "disposition": "not_started",
+                    "launch_id": "launch_3",
+                    "reason": "custody_confirmation_timeout",
+                    "actions": [],
+                },
+                now=clock.now,
+                agent="lead_1",
+                cert_roles=("lead_host",),
+                session_role="lead",
+                session_agent_type="TeamLead",
+            )
+        )
+        assert ("task_c13_edge_hb", True) in ended_blob_tasks
+        row_before_loopback = repo.get(TEAM, "task_c13_edge_hb")
+        assert row_before_loopback is not None and row_before_loopback.state == STATE_FAILED
+
+        # team_services' own looped-back task.result copy is an idempotent no-op.
+        clock.advance(10)
+        ts_loopback = _signed_delivery(
+            identity=services_id,
+            kind="task.result",
+            body={
+                "task_id": "task_c13_edge_hb",
+                "sequence": 1,
+                "outcome": {
+                    "state": "failed",
+                    "custody_token": 1,
+                    "failure": {"category": "error", "message": "timeout"},
+                },
+            },
+            now=clock.now,
+            cert_roles=("team_services",),
+        )
+        ended_blob_tasks.clear()
+        assert await service.handle_task_result_copy(ts_loopback) is ReplayStatus.NEW
+        assert ended_blob_tasks == []
+        row_after_loopback = repo.get(TEAM, "task_c13_edge_hb")
+        assert row_after_loopback is not None
+        assert row_after_loopback.team_view_sequence == row_before_loopback.team_view_sequence
+        assert row_after_loopback.team_view_delete_after == row_before_loopback.team_view_delete_after
+
+        # Late holder task.result after edge-handback failure is refused with task_closed.
+        with pytest.raises(DeliveryRefused) as exc_post_hb:
+            await service.handle_task_result_copy(
+                _signed_delivery(
+                    identity=lead_id,
+                    kind="task.result",
+                    body={
+                        "task_id": "task_c13_edge_hb",
+                        "sequence": 2,
+                        "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "late"}},
+                    },
+                    now=clock.now,
+                    agent="lead_1",
+                    cert_roles=("lead_host",),
+                    session_role="lead",
+                    session_agent_type="TeamLead",
+                )
+            )
+        assert exc_post_hb.value.reason == "task_closed"
+
+        # -- 4. Post-departure cancellation: late result/handback cannot overwrite or re-publish to team view.
+        auth_alice = root_task_token(
+            gw_id,
+            team=TEAM,
+            root_task_id="task_c13_depart",
+            request_id="req_c13_depart",
+            person_ref="p-depart1111111111111111",
+            issued=clock.now,
+        )
+        await service.handle_task_request_copy(
+            _signed_delivery(
+                identity=gw_id,
+                kind="task.request",
+                body={
+                    "task_id": "task_c13_depart",
+                    "target": {"kind": "agent", "id": "lead_1"},
+                    "work": {
+                        "origin": "person_request",
+                        "reply_to": {"target": "edge", "id": "web"},
+                        "root_task_id": "task_c13_depart",
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "Departed person task",
+                },
+                now=clock.now,
+                cert_roles=("gateway",),
+                authority=auth_alice,
+            )
+        )
+        await service.handle_task_claimed(
+            _signed_delivery(
+                identity=lead_id,
+                kind="task.claimed",
+                body={"claim_id": "cl_c13_4", "task_id": "task_c13_depart", "recovered": False},
+                now=clock.now,
+                agent="lead_1",
+                cert_roles=("lead_host",),
+                session_role="lead",
+                session_agent_type="TeamLead",
+            )
+        )
+        assert await service.depart_person("p-depart1111111111111111") == 1
+        assert team_view_task_key(TEAM, "task_c13_depart") not in js.buckets[bucket_name].entries
+
+        with pytest.raises(DeliveryRefused) as exc_dep_res:
+            await service.handle_task_result_copy(
+                _signed_delivery(
+                    identity=lead_id,
+                    kind="task.result",
+                    body={
+                        "task_id": "task_c13_depart",
+                        "sequence": 1,
+                        "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "late"}},
+                    },
+                    now=clock.now,
+                    agent="lead_1",
+                    cert_roles=("lead_host",),
+                    session_role="lead",
+                    session_agent_type="TeamLead",
+                )
+            )
+        assert exc_dep_res.value.reason == "task_closed"
+        row_dep = repo.get(TEAM, "task_c13_depart")
+        assert row_dep is not None and row_dep.state == STATE_CANCELLED
+        assert team_view_task_key(TEAM, "task_c13_depart") not in js.buckets[bucket_name].entries
+
+        # -- 5. Rejected task.result without custody_token is still permitted for active holder.
+        req_rej = _signed_delivery(
+            identity=lead_id,
+            kind="task.request",
+            body={
+                "task_id": "task_c13_rej",
+                "target": {"kind": "agent", "id": "worker_1"},
+                "work": {
+                    "origin": "delegation",
+                    "reply_to": {"target": "agent", "id": "lead_1"},
+                    "root_task_id": "task_c13_root",
+                    "topology": "hub_and_spoke",
+                },
+                "instructions": "Reject me",
+            },
+            now=clock.now,
+            agent="lead_1",
+            cert_roles=("lead_host",),
+            session_role="lead",
+            session_agent_type="TeamLead",
+        )
+        await service.handle_task_request_copy(req_rej)
+        await service.handle_task_claimed(
+            _signed_delivery(
+                identity=worker_id,
+                kind="task.claimed",
+                body={"claim_id": "cl_c13_5", "task_id": "task_c13_rej", "recovered": False},
+                now=clock.now,
+                agent="worker_1",
+                cert_roles=("worker_host",),
+                cert_agent_types=("Researcher",),
+                session_role="worker",
+                session_agent_type="Researcher",
+            )
+        )
+        rej_res = repo.record_task_result_copy(
+            team_id=TEAM,
+            task_id="task_c13_rej",
+            sender_agent_id="worker_1",
+            sender_is_team_services=False,
+            outcome_state="rejected",
+            outcome_custody_token=None,
+            now=clock.now,
+        )
+        assert rej_res.applied and rej_res.refusal_code is None
+
+    asyncio.run(_run())
+
+
+def test_c15_concurrent_team_view_sync_never_clobbers_or_resurrects(tmp_path: Path) -> None:
+    """C15: interleaved stale sync_record calls serialize per task_id, re-read committed SQL state,
+    and never overwrite UA1_TEAM_VIEW_<team> with stale state or resurrect deleted entries."""
+
+    clock = _FakeClock(NOW)
+    persistent_trust, services_id, _, _ = _make_identities(tmp_path / "trust", clock)
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c15.db")))
+    repo = TeamCustodyRepository(storage)
+
+    class _PausingBucket(_InMemoryKVBucket):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pause_first_put = True
+            self.first_put_entered = asyncio.Event()
+            self.release_first_put = asyncio.Event()
+            self.put_bodies: list[dict[str, Any]] = []
+
+        async def put(self, key: str, value: bytes) -> int:
+            if self.pause_first_put:
+                self.pause_first_put = False
+                self.first_put_entered.set()
+                await self.release_first_put.wait()
+            doc = json.loads(value.decode("utf-8"))
+            self.put_bodies.append(doc["body"])
+            return await super().put(key, value)
+
+    js = _InMemoryKVJetStream()
+    bucket_name = f"UA1_TEAM_VIEW_{TEAM}"
+    pausing_bucket = _PausingBucket()
+    js.buckets[bucket_name] = pausing_bucket
+    records = _InMemoryStateRecords(js, lambda: services_id, persistent_trust)
+    writer = TeamViewTaskWriter(team_id=TEAM, records_fn=lambda: records, repository=repo, clock=lambda: clock.now)
+
+    async def _run() -> None:
+        # 1. Record queued row_v1 (seq=1), then claim row_v2 (seq=2) before stale sync_record finishes.
+        _, row_v1, _ = repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="task_c15_race",
+                root_task_id="task_c15_race",
+                parent_task_id=None,
+                request_id="req_c15_1",
+                task_number=1,
+                origin="delegation",
+                requester_id="lead_1",
+                requester_target="agent",
+                target_kind="pool",
+                target_id="Researcher",
+                dispatch_message_id="msg_c15_1",
+                authority_token=None,
+                person_ref="p-race111111111111111111",
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW,
+            )
+        )
+        assert row_v1 is not None
+
+        # Start a slow sync of row_v1 (holds per-task lock, pauses inside put).
+        t1 = asyncio.create_task(writer.sync_record(row_v1, now=NOW))
+        await pausing_bucket.first_put_entered.wait()
+
+        # Meanwhile, claim commits row_v2 (seq=2, holder=worker_1) and kicks off sync_record(row_v2).
+        t_claim = NOW + timedelta(seconds=2)
+        claim = repo.process_claim(
+            team_id=TEAM,
+            task_id="task_c15_race",
+            claimant_agent_id="worker_1",
+            claimant_runtime_id="worker-host-1",
+            claimant_agent_type="Researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"Researcher"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=t_claim,
+        )
+        assert claim.decision == "confirmed" and claim.record is not None
+        row_v2 = claim.record
+
+        # Launch BOTH a newer sync (row_v2) and a stale upkeep sync (row_v1) while t1 holds the lock.
+        t2 = asyncio.create_task(writer.sync_record(row_v2, now=t_claim))
+        t3 = asyncio.create_task(writer.sync_record(row_v1, now=NOW))
+        pausing_bucket.release_first_put.set()
+        await asyncio.gather(t1, t2, t3)
+
+        key = team_view_task_key(TEAM, "task_c15_race")
+        stored = await records.read_report("team_view", key, now=t_claim)
+        assert stored is not None
+        assert stored.record.body.state == "accepted"
+        assert stored.record.body.holder == "worker_1"
+        assert stored.record.body.custody_token == 1
+        final_row = repo.get(TEAM, "task_c15_race")
+        assert final_row is not None and not final_row.team_view_dirty
+
+        # 2. Stale sync_record(row_v2) racing against person departure delete never resurrects KV entry.
+        t_depart = NOW + timedelta(seconds=5)
+        affected = repo.depart_person_tasks(team_id=TEAM, person_ref="p-race111111111111111111", now=t_depart)
+        assert len(affected) == 1
+        await asyncio.gather(
+            writer.sync_record(affected[0], now=t_depart),
+            writer.sync_record(row_v2, now=t_claim),
+        )
+        assert key not in pausing_bucket.entries
+        after_depart = repo.get(TEAM, "task_c15_race")
+        assert after_depart is not None and not after_depart.team_view_dirty
+
+    asyncio.run(_run())
+
+
+def test_c16_migrated_closed_custody_not_resurrected_from_legacy_runtime_table(tmp_path: Path) -> None:
+    """C16: once a migrated row closes or hands back in team_services_task_custody,
+    RuntimeStateRepository.get_task_custody and holds_local_scheduled_run do not resurrect
+    the stale runtime_task_custody holder."""
+
+    db_path = tmp_path / "c16.db"
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    runtime_repo = create_runtime_state_repository(storage)
+
+    # Seed legacy runtime_task_custody row before team_services_task_custody migration.
+    with sqlite3.connect(str(db_path)) as conn:
+        ensure_legacy_custody_schema(conn)
+        conn.execute(
+            f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (TEAM, "task_c16_done", "worker_legacy", "Researcher", format_timestamp(NOW)),
+        )
+        conn.execute(
+            f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (TEAM, "task_c16_hb", "worker_legacy", "Researcher", format_timestamp(NOW)),
+        )
+        conn.execute(
+            f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (TEAM, "task_c16_legacy_only", "worker_only_legacy", "Researcher", format_timestamp(NOW)),
+        )
+        conn.commit()
+
+    # Running TeamCustodyRepository schema setup migrates all three rows into team_services_task_custody.
+    custody_repo = TeamCustodyRepository(storage)
+    assert "task_c16_done" in runtime_repo.get_task_custody(TEAM, ["task_c16_done"])
+    assert "task_c16_hb" in runtime_repo.get_task_custody(TEAM, ["task_c16_hb"])
+
+    # Remove task_c16_legacy_only from team_services_task_custody to simulate a pure 7b legacy row.
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "DELETE FROM team_services_task_custody WHERE team_id = ? AND task_id = ?",
+            (TEAM, "task_c16_legacy_only"),
+        )
+        conn.commit()
+
+    # Complete task_c16_done and hand back task_c16_hb in team_services_task_custody.
+    done_res = custody_repo.record_task_result_copy(
+        team_id=TEAM,
+        task_id="task_c16_done",
+        sender_agent_id="worker_legacy",
+        sender_is_team_services=False,
+        outcome_state="completed",
+        outcome_custody_token=1,
+        now=NOW + timedelta(seconds=10),
+    )
+    assert done_res.applied
+    hb_res = custody_repo.record_task_handback_copy(
+        team_id=TEAM,
+        task_id="task_c16_hb",
+        sender_agent_id="worker_legacy",
+        disposition="interrupted",
+        handback_custody_token=1,
+        now=NOW + timedelta(seconds=10),
+    )
+    assert hb_res.applied
+
+    # Neither closed/handed-back row is resurrected from runtime_task_custody, while pure legacy row stays visible.
+    active = runtime_repo.get_task_custody(TEAM, ["task_c16_done", "task_c16_hb", "task_c16_legacy_only"])
+    assert "task_c16_done" not in active
+    assert "task_c16_hb" not in active
+    assert "task_c16_legacy_only" in active
+    assert active["task_c16_legacy_only"].holder_agent_id == "worker_only_legacy"
+
+    # holds_local_scheduled_run also respects team_services_task_custody ownership over stale legacy rows.
+    assert not runtime_repo.holds_local_scheduled_run(
+        TEAM, "worker_legacy", schedule_id="sched_1", root_task_id="task_c16_done"
+    )
+    assert not runtime_repo.holds_local_scheduled_run(
+        TEAM, "worker_legacy", schedule_id="sched_1", root_task_id="task_c16_hb"
+    )
+    assert runtime_repo.holds_local_scheduled_run(
+        TEAM, "worker_only_legacy", schedule_id="sched_1", root_task_id="task_c16_legacy_only"
+    )

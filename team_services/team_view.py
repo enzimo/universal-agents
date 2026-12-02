@@ -23,9 +23,11 @@ Write lifecycle:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
+from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
@@ -101,10 +103,30 @@ class TeamViewTaskWriter:
         self._clock = clock
         self._logger = logger
         self._last_sequences: dict[str, int] = {}
+        # C15: per-task refcounted lock serializing concurrent sync_record / delete_task calls.
+        self._task_locks: dict[str, list[Any]] = {}
 
     @property
     def team_id(self) -> str:
         return self._team_id
+
+    @contextlib.asynccontextmanager
+    async def _lock_task(self, task_id: str) -> AsyncIterator[None]:
+        entry = self._task_locks.get(task_id)
+        if entry is None:
+            lock = asyncio.Lock()
+            entry = [lock, 0]
+            self._task_locks[task_id] = entry
+        else:
+            lock = entry[0]
+        entry[1] += 1
+        try:
+            async with lock:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0 and self._task_locks.get(task_id) is entry:
+                self._task_locks.pop(task_id, None)
 
     async def _delete_key(self, records: StateRecords, key: str) -> bool:
         """Delete ``key`` from ``UA1_TEAM_VIEW_<team>`` with CAS retry; returns True when absent."""
@@ -126,48 +148,64 @@ class TeamViewTaskWriter:
         if records is None:
             return False
         key = team_view_task_key(self._team_id, task_id)
-        return await self._delete_key(records, key)
+        async with self._lock_task(task_id):
+            return await self._delete_key(records, key)
 
     async def sync_record(
         self,
         record: TeamTaskCustodyRecord,
         *,
         now: Optional[datetime] = None,
+        force: bool = False,
     ) -> bool:
-        """Mirror ``record`` into ``UA1_TEAM_VIEW_<team>`` (put or delete) and clear its dirty flag."""
+        """Mirror the latest committed SQL row for ``record.task_id`` into ``UA1_TEAM_VIEW_<team>`` (C15)."""
 
         records = self._records_fn()
         if records is None:
             return False
-        moment = now or self._clock()
         key = team_view_task_key(self._team_id, record.task_id)
+        async with self._lock_task(record.task_id):
+            latest = await asyncio.to_thread(self._repository.get, self._team_id, record.task_id)
+            if latest is None:
+                return await self._delete_key(records, key)
 
-        if record.should_delete_team_view(moment):
-            deleted = await self._delete_key(records, key)
-            if deleted:
-                await asyncio.to_thread(
-                    self._repository.clear_terminal_team_view_deadline,
-                    self._team_id,
-                    record.task_id,
-                    expected_sequence=record.team_view_sequence,
-                )
-            return deleted
+            moment = (now or self._clock()).astimezone(timezone.utc)
+            if latest.updated_at > moment:
+                moment = latest.updated_at
 
-        prev_seq = self._last_sequences.get(key)
-        if prev_seq is None:
-            prev_seq = _stored_sequence(await records.raw(TEAM_VIEW_RECORD, key))
-        sequence = rising_sequence(max(prev_seq, record.team_view_sequence - 1), moment)
-        body = team_view_task_body(record)
-        document = records.signed(TEAM_VIEW_RECORD, key, body, sequence=sequence, issued_at=moment)
-        await records.put(TEAM_VIEW_RECORD, key, document)
-        self._last_sequences[key] = sequence
-        await asyncio.to_thread(
-            self._repository.mark_team_view_synced,
-            self._team_id,
-            record.task_id,
-            expected_sequence=record.team_view_sequence,
-        )
-        return True
+            if latest.should_delete_team_view(moment):
+                deleted = await self._delete_key(records, key)
+                if deleted:
+                    await asyncio.to_thread(
+                        self._repository.clear_terminal_team_view_deadline,
+                        self._team_id,
+                        latest.task_id,
+                        expected_sequence=latest.team_view_sequence,
+                    )
+                return deleted
+
+            if (
+                not force
+                and not latest.team_view_dirty
+                and latest.team_view_sequence > record.team_view_sequence
+            ):
+                return True
+
+            prev_seq = self._last_sequences.get(key)
+            if prev_seq is None:
+                prev_seq = _stored_sequence(await records.raw(TEAM_VIEW_RECORD, key))
+            sequence = rising_sequence(max(prev_seq, latest.team_view_sequence - 1), moment)
+            body = team_view_task_body(latest)
+            document = records.signed(TEAM_VIEW_RECORD, key, body, sequence=sequence, issued_at=moment)
+            await records.put(TEAM_VIEW_RECORD, key, document)
+            self._last_sequences[key] = sequence
+            await asyncio.to_thread(
+                self._repository.mark_team_view_synced,
+                self._team_id,
+                latest.task_id,
+                expected_sequence=latest.team_view_sequence,
+            )
+            return True
 
     async def reconcile_startup(self, *, now: Optional[datetime] = None) -> tuple[int, int]:
         """Reconcile ``UA1_TEAM_VIEW_<team>`` task keys against ``team_services_task_custody`` at startup."""
@@ -193,7 +231,7 @@ class TeamViewTaskWriter:
 
         published = 0
         for row in active_rows:
-            if await self.sync_record(row, now=moment):
+            if await self.sync_record(row, now=moment, force=True):
                 published += 1
 
         # Clear any remaining dirty rows whose target state is deletion.
