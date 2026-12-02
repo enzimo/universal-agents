@@ -1,7 +1,7 @@
 """Run a model step's record changes first; stop later calls when a change fails or a tool pauses.
 
 Why: a model often sends several tool calls in one step, and Strands runs them
-side by side (``ConcurrentToolExecutor``). Two cases require ordering:
+side by side (``ConcurrentToolExecutor``). Three cases require ordering:
 
 1. **Record changes** (catalog operations with a ``record_kind``,
    ``custom_messages.enums.ChangeRecordKind``,
@@ -19,6 +19,12 @@ side by side (``ConcurrentToolExecutor``). Two cases require ordering:
    (``pending_durable_wait()``), only calls listed *after* it in the step are
    skipped (with ``NOT_RUN_WAIT_TEXT``) and ``DurableWaitStopHook`` ends the
    Strands loop cleanly via ``AfterToolsEvent.end_turn``.
+3. **Mid-turn guidance cancellation**: if ``RuntimeSteeringPlugin`` cancels an
+   earlier call in the step because new requester guidance arrived
+   (``guidance_cancelled_tool_call()``), no subsequent waiting tool in the step
+   may start—the waiting tool and any calls after it are skipped with
+   ``NOT_RUN_GUIDANCE_TEXT`` so the turn does not pause and retire the guidance
+   before the model reads it on the next model step.
 
 Skipped calls never start, so no ``BeforeToolCallEvent`` or
 ``AfterToolCallEvent`` hook sees them, and ``custom_agents.turn_work_notes``
@@ -175,17 +181,20 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
             if before:
                 async for event in super()._execute(agent, before, tool_results, *trace):
                     yield event
-                if guidance_cancelled_tool_call():
-                    for skipped in _skip(
-                        agent,
-                        before[-1],
-                        "guidance_cancelled",
-                        [waiting_call, *after],
-                        tool_results,
-                        text=NOT_RUN_GUIDANCE_TEXT,
-                    ):
-                        yield skipped
-                    return
+            # Never start a waiting tool after mid-turn guidance cancelled an earlier
+            # call in this step; otherwise pausing would end the turn and retire the
+            # guidance before the model reads it.
+            if guidance_cancelled_tool_call():
+                for skipped in _skip(
+                    agent,
+                    None,
+                    "guidance_cancelled",
+                    [waiting_call, *after],
+                    tool_results,
+                    text=NOT_RUN_GUIDANCE_TEXT,
+                ):
+                    yield skipped
+                return
             async for event in ToolExecutor._stream_with_trace(agent, waiting_call, tool_results, *trace):
                 yield event
             if pending_durable_wait() is not None:
@@ -197,7 +206,7 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
 
 def _skip(
     agent: "Agent",
-    failed: ToolUse,
+    failed: ToolUse | None,
     outcome: str,
     skipped: list[ToolUse],
     tool_results: list[ToolResult],
@@ -212,15 +221,24 @@ def _skip(
         tool_results.append(result)
         events.append(ToolResultEvent(result))
     if skipped:
-        logger.info(
-            "A change or wait in a model step stopped further calls; skipped the step's later calls. "
-            "event=changes_first_step_stopped agent=%s tool=%s tool_use_id=%s outcome=%s skipped=%s",
-            getattr(agent, "name", ""),
-            failed["name"],
-            failed["toolUseId"],
-            outcome,
-            ",".join(tool_use["name"] for tool_use in skipped),
-        )
+        if failed is None:
+            logger.info(
+                "Mid-turn guidance cancelled an earlier call in a model step; skipped remaining waiting/later calls. "
+                "event=changes_first_step_stopped agent=%s outcome=%s skipped=%s",
+                getattr(agent, "name", ""),
+                outcome,
+                ",".join(tool_use["name"] for tool_use in skipped),
+            )
+        else:
+            logger.info(
+                "A change or wait in a model step stopped further calls; skipped the step's later calls. "
+                "event=changes_first_step_stopped agent=%s tool=%s tool_use_id=%s outcome=%s skipped=%s",
+                getattr(agent, "name", ""),
+                failed["name"],
+                failed["toolUseId"],
+                outcome,
+                ",".join(tool_use["name"] for tool_use in skipped),
+            )
     return events
 
 

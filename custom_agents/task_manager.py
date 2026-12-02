@@ -3570,7 +3570,12 @@ class TaskManager(
         return task_info.meta if task_info else None
 
     def _save_task_state_change(
-        self, task_info: TaskInfo, new_state: ProgressState, timestamp: str
+        self,
+        task_info: TaskInfo,
+        new_state: ProgressState,
+        timestamp: str,
+        *,
+        history_event: Optional[str] = None,
     ) -> ProgressState:
         """Save the state and its history before running the transition's effects.
 
@@ -3585,6 +3590,12 @@ class TaskManager(
         checkpoint = self.runtime_snapshot_coordinator.state.checkpoint()
         previous_state = task_info.state
         previous_states_count = len(task_info.task.task_state)
+        entry_details: Dict[str, Any] = {
+            "from_state": previous_state.value,
+            "to_state": new_state.value,
+        }
+        if history_event:
+            entry_details["event"] = history_event
         try:
             if not self.is_runnable_state(new_state):
                 from custom_agents.task_queue_safety import remove_queue_entry
@@ -3597,7 +3608,7 @@ class TaskManager(
                 entry_type=TaskHistoryType.STATE_CHANGE,
                 importance=TaskHistoryImportance.NORMAL,
                 timestamp=timestamp,
-                details={"from_state": previous_state.value, "to_state": new_state.value},
+                details=entry_details,
             )
         except Exception:
             rollback_task_state_change(
@@ -3716,7 +3727,9 @@ class TaskManager(
                 )
                 raise
         else:
-            previous_state = self._save_task_state_change(task_info, new_state, timestamp)
+            previous_state = self._save_task_state_change(
+                task_info, new_state, timestamp, history_event=history_event
+            )
             if self.get_task_info(task_id) is not task_info:
                 return False
 

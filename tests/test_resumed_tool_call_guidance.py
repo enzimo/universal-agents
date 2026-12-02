@@ -582,12 +582,26 @@ async def test_f1_proactive_guidance_consumed_before_durable_wait_is_not_replaye
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "step_calls",
+    [
+        [
+            ("report", {"label": "before-wait"}),
+            ("staged_apply_change", {"change_id": "chg-c44", "action": "wait"}),
+        ],
+        [
+            ("staged_apply_change", {"change_id": "chg-c50-a", "action": "wait"}),
+            ("staged_apply_change", {"change_id": "chg-c50-b", "action": "wait"}),
+        ],
+    ],
+    ids=["ordinary_then_waiting", "two_waiting_calls"],
+)
 async def test_c44_guidance_cancelling_earlier_call_skips_waiting_call_in_same_step(
-    tmp_path: Path,
+    tmp_path: Path, step_calls: list[tuple[str, dict[str, Any]]]
 ) -> None:
-    """C44: in a two-call step [report, staged_apply_change(action='wait')], when guidance cancels
-    the first call, the waiting call is skipped (not run) so the turn does NOT pause before the
-    model reads the guidance on the next model step."""
+    """C44 / C50: whether guidance cancels an ordinary call before a waiting call OR cancels the
+    first of two waiting calls in the same step, the subsequent waiting call is skipped (not run)
+    so the turn does NOT pause before the model reads the guidance on the next model step."""
 
     from custom_agents.tool_step_results import NOT_RUN_GUIDANCE_TEXT
     from custom_tools.runtime_context import pending_durable_wait
@@ -597,10 +611,7 @@ async def test_c44_guidance_cancelling_earlier_call_skips_waiting_call_in_same_s
 
     model = StepsModel(
         [
-            [
-                ("report", {"label": "before-wait"}),
-                ("staged_apply_change", {"change_id": "chg-c44", "action": "wait"}),
-            ],
+            step_calls,
             "Read guidance and skipped waiting.",
         ]
     )
@@ -609,7 +620,7 @@ async def test_c44_guidance_cancelling_earlier_call_skips_waiting_call_in_same_s
     with task_work(TASK):
         result = await invoke_with_tool_stop(
             sdk_agent,
-            "Report and wait on chg-c44.",
+            "Run step with waiting call.",
             tool_stop=ToolStop(agent_id="lead", task_id=TASK),
             invoke_kwargs={},
             callback_handler=lambda **_: None,
@@ -624,6 +635,68 @@ async def test_c44_guidance_cancelling_earlier_call_skips_waiting_call_in_same_s
     assert GUIDANCE in model.inputs[1]
     assert NOT_RUN_GUIDANCE_TEXT in model.inputs[1]
     assert "Read guidance and skipped waiting." in str(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_start_notes", [True, False], ids=["with_start_notes", "without_start_notes"])
+async def test_c51_deferred_timed_wait_writes_boundary_event_and_retires_guidance_with_or_without_start_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_start_notes: bool
+) -> None:
+    """C51(a): deferring a timed wait behind an existing blocker writes TIMED_WAIT_DEFERRED_EVENT
+    and retires consumed proactive guidance whether the turn had start_notes or not."""
+
+    from custom_agents.task_runtime_state import TurnStartNotes
+    from custom_agents.task_steering_runtime import (
+        _saved_proactive_guidance,
+        consume_pending_proactive_guidance_message,
+    )
+    from custom_agents.timed_waits import TIMED_WAIT_DEFERRED_EVENT
+    from custom_tools.runtime_context import DurableWaitRequest
+
+    manager, host = _runtime_host(tmp_path)
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", lambda _a: None)
+
+    # Seed an existing access_request blocker so pause_for_durable_wait(timed_wait) takes the defer branch.
+    manager.task_state.human_interaction_blockers[TASK] = {
+        "kind": "access_request",
+        "wait_id": "req-existing",
+        "access_request_id": "req-existing",
+    }
+    manager._persist_runtime_state()
+
+    # Turn consumes proactive guidance before attempting a timed wait.
+    await _send_guidance(host, "Defer cleanly without replaying this guidance.", key="steer-defer")
+    assert "Defer cleanly" in await consume_pending_proactive_guidance_message(host, TASK)
+
+    start_notes = None
+    if with_start_notes:
+        manager.append_runtime_resume_directive(TASK, "Earlier resume note.")
+        start_notes = TurnStartNotes(TASK, resume_directive="Earlier resume note.")
+
+    info = manager.get_task_info(TASK)
+    await durable_wait_runtime.pause_for_durable_wait(
+        host,
+        wait_request=DurableWaitRequest(
+            kind="timed_wait",
+            wait_id="tw-defer-c51",
+            reason={"kind": "timed_wait", "wait_id": "tw-defer-c51", "duration_seconds": 300, "reason": "Wait"},
+            tool_name="wait",
+        ),
+        task=info.task,
+        msg_meta=info.meta,
+        start_notes=start_notes,
+    )
+
+    updated = manager.get_task_info(TASK)
+    assert updated is not None and updated.state == ProgressState.WAITING
+    assert any(
+        isinstance(entry.details, dict) and entry.details.get("event") == TIMED_WAIT_DEFERRED_EVENT
+        for entry in updated.task.execution_history
+    ), "TIMED_WAIT_DEFERRED_EVENT must be written regardless of start_notes"
+    pending_after, _ = _saved_proactive_guidance(updated)
+    assert "steer-defer" not in pending_after
+    host._consumed_task_steering_ids.pop(TASK, None)
+    assert await consume_pending_proactive_guidance_message(host, TASK) == ""
 
 
 @pytest.mark.asyncio
