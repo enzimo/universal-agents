@@ -1055,6 +1055,9 @@ _REMOVED_STRANDS_INTERRUPT_SYMBOLS = frozenset(
     }
 )
 _REMOVED_STRANDS_INTERRUPT_MODULES = frozenset({"paused_tool_calls"})
+_REMOVED_STRANDS_INTERRUPT_STRINGS = _REMOVED_STRANDS_INTERRUPT_SYMBOLS | frozenset(
+    {"interrupt_request", "interrupt_response"}
+)
 # storage/old_access_tables.py intentionally names the retired table so
 # ``assistant_cli access drop-old-tables`` can drop it from upgraded databases.
 _OLD_ACCESS_GRANT_USES_ALLOWED = frozenset({"storage/old_access_tables.py"})
@@ -1092,13 +1095,14 @@ def _find_removed_strands_interrupt_violations(source: str, relative: str) -> li
             for alias in node.names:
                 if set(alias.name.split(".")) & _REMOVED_STRANDS_INTERRUPT_MODULES:
                     violations.append(f"{relative}:{node.lineno} import {alias.name}")
-        elif (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and "access_grant_uses" in node.value
-            and relative not in _OLD_ACCESS_GRANT_USES_ALLOWED
-        ):
-            violations.append(f"{relative}:{node.lineno} string access_grant_uses")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in _REMOVED_STRANDS_INTERRUPT_STRINGS:
+                violations.append(f"{relative}:{node.lineno} string {node.value!r}")
+            elif (
+                "access_grant_uses" in node.value
+                and relative not in _OLD_ACCESS_GRANT_USES_ALLOWED
+            ):
+                violations.append(f"{relative}:{node.lineno} string access_grant_uses")
     return violations
 
 
@@ -1125,8 +1129,11 @@ def test_strands_interrupt_boundary_checker_catches_planted_violations() -> None
         ("custom_agents/sample.py", "from strands.types.exceptions import InterruptException\n"),
         ("custom_agents/sample.py", "from custom_agents.sdk.strands.paused_tool_calls import PausedToolCalls\n"),
         ("custom_agents/sample.py", "x = agent._interrupted_turn_sessions\n"),
+        ("custom_agents/sample.py", "x = getattr(agent, '_pending_interrupt_responses', None)\n"),
+        ("custom_agents/sample.py", "x = getattr(agent, '_interrupted_turn_sessions', {})\n"),
         ("custom_agents/sample.py", "strands_parts.mark_paused(agent)\n"),
         ("custom_agents/sample.py", "k = TaskSteeringType.INTERRUPT_REQUEST\n"),
+        ("custom_agents/sample.py", "payload = {'type': 'interrupt_request'}\n"),
         ("custom_agents/sample.py", "op = call_operation_id(agent, strands_agent, 'tu_1')\n"),
         ("storage/access_repository.py", "SQL = 'CREATE TABLE access_grant_uses (grant_id TEXT)'\n"),
     ]

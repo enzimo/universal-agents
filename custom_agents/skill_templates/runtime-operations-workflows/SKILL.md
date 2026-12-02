@@ -1024,6 +1024,8 @@ provide one.
 
 Branch on the `request_access` result:
 
+- `waiting`: the task pauses now; the decision arrives in a note when the task
+  resumes on a fresh turn.
 - `granted`: retry the original call. Read `message` first; an approval for
   reading only or for this task only may not cover what you planned next.
 - `denied`: do not retry. Find another way or tell the person.

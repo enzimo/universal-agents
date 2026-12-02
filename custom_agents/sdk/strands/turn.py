@@ -844,6 +844,9 @@ def _model_failover_notification_id(
     )
 
 
+_REQUESTER_GUIDANCE_BOUNDARY_PREFIX = "Requester guidance:"
+
+
 @dataclass
 class _TurnState:
     """Invocation-local state; retained across provider recovery and SDK replacement."""
@@ -2249,11 +2252,11 @@ class LLMTurnExecutor:
         }
         if session.status in ended_statuses:
             status_value = session.status.value
-            dropped_notes = list(turn.unread_boundary_notes)
-            dropped_guidance = any(
-                note.startswith("Requester guidance:") for note in dropped_notes
+            kept_notes = list(turn.unread_boundary_notes)
+            kept_guidance = any(
+                note.startswith(_REQUESTER_GUIDANCE_BOUNDARY_PREFIX) for note in kept_notes
             )
-            if dropped_notes and turn.active_task_id:
+            if kept_notes and turn.active_task_id:
                 await self.tasks.runtime.run(
                     partial(
                         self.tasks.append_history_entry,
@@ -2261,31 +2264,32 @@ class LLMTurnExecutor:
                         (
                             f"Stopped before invoking model because Objective work session "
                             f"{session.session_id} already ended ({status_value}); "
-                            f"preserved {len(dropped_notes)} unread boundary note(s)."
+                            f"kept {len(kept_notes)} unread boundary note(s) in the task history."
                         ),
                         entry_type=TaskHistoryType.TASK_EVENT,
                         importance=TaskHistoryImportance.HIGH,
                         details={
                             "session_id": session.session_id,
                             "session_status": status_value,
-                            "unread_boundary_notes": dropped_notes,
-                            "dropped_requester_guidance": dropped_guidance,
+                            "unread_boundary_notes": kept_notes,
+                            "kept_requester_guidance": kept_guidance,
                         },
                     )
                 )
             self.logger.warning(
                 "An Objective work session already ended before this turn started; "
-                "stopping without writing a new checkpoint or changing its status. "
+                "stopping without writing a new checkpoint or changing its status "
+                "(unread notes kept in the task history). "
                 "event=objective_work_already_ended_before_model agent_id=%s task_id=%s "
-                "session_id=%s objective_id=%s status=%s dropped_unread_notes_count=%d "
-                "dropped_requester_guidance=%s",
+                "session_id=%s objective_id=%s status=%s kept_unread_notes_count=%d "
+                "kept_requester_guidance=%s",
                 self.settings.id,
                 turn.active_task_id,
                 session.session_id,
                 session.objective_id,
                 status_value,
-                len(dropped_notes),
-                dropped_guidance,
+                len(kept_notes),
+                kept_guidance,
             )
             return _objective_work_stop_response(
                 msg_content=turn.msg_content,
@@ -2798,7 +2802,9 @@ class LLMTurnExecutor:
             turn.runtime_instruction_parts.append(
                 f"Runtime mid-turn requester steering was received before this task turn resumed. Treat this requester input as authoritative and update the task objective accordingly:\n{queued_guidance}"
             )
-            turn.unread_boundary_notes.append(f"Requester guidance: {queued_guidance.strip()}")
+            turn.unread_boundary_notes.append(
+                f"{_REQUESTER_GUIDANCE_BOUNDARY_PREFIX} {queued_guidance.strip()}"
+            )
         if turn.partial_finalization_requested:
             turn.runtime_instruction_parts.append(
                 "Runtime partial-result instruction: the requester asked for the best partial result(s) now. Use existing evidence and task history; avoid broad new research or exploratory tool use. Return the clearest useful partial answer you can."

@@ -2191,7 +2191,7 @@ def test_ended_objective_work_session_stops_before_model_without_checkpoint_or_s
         "Late approval note.",
         "Requester guidance: - Late guidance.",
     ]
-    assert preserved_entries[0].details["dropped_requester_guidance"] is True
+    assert preserved_entries[0].details["kept_requester_guidance"] is True
     persisted = manager.objective_work_repository.get_session(
         session.session_id, owner_agent_id=session.owner_agent_id
     )
