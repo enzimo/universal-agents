@@ -382,7 +382,7 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
     parent_corr_id = running_reqs[0].correlation_id
     steering = TaskSteering(
         steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-        message="Use this updated file",
+        guidance_text="Use this updated file",
         target_task_id=chat_task_id,
         target_correlation_id=parent_corr_id,
         attachments=[attachment],
@@ -1194,7 +1194,7 @@ async def test_gateway_refuses_unsigned_person_request_and_maintenance_waits_for
     # Held guidance also stays held (never published unsigned) when host is unavailable.
     steering = TaskSteering(
         steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-        message="Wait, use Q2 instead.",
+        guidance_text="Wait, use Q2 instead.",
         target_task_id="task_running",
         target_correlation_id="corr_running",
     )
