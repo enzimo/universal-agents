@@ -34,6 +34,7 @@ from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessNoticeKind,
     AccessReviewChoice,
+    GrantLifetime,
     GrantV1,
     SubjectKind,
     SubjectRefV1,
@@ -506,3 +507,91 @@ def test_c18_held_access_model_change_succeeds_in_a_non_pausable_question_turn(t
     assert applied["status"] == "applied", applied
     assert applied["approval"]["mode"] == "held_access"
     assert agent.live.activated == [NEW_MODEL]
+
+
+@needs_cedar
+def test_one_time_model_choice_grant_applies_once_then_opens_inbox_and_preserves_admin_grant(
+    tmp_path: Path,
+) -> None:
+    """F13 / A1 / C01: one-time fn:model_choice applies once, then opens Inbox; admin person grant keeps its use (std:admin)."""
+
+    agent = _agent(tmp_path)
+    service = access_runtime.runtime_requests(agent).service
+    admin = owner(agent)
+    work_id = agent.task_manager.meta.gateway_context.task_context.context.context_id
+
+    agent_grant = service.grant_by_person(
+        admin,
+        GrantV1(
+            grant_id="new",
+            team_id=agent.team_id,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type_id(agent.team_id, LEAD)),
+            target=MODEL_CHOICE_TOOL,
+            level=AccessLevel.WRITE,
+            for_person_id=admin.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=work_id,
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            reason="one-time model switch for agent",
+            created_at_utc=service.clock(),
+        ),
+    )
+    # Administrator also holds a one-time person grant: std:admin already permits the person side,
+    # so under the unified rule this grant keeps its use while the agent's one-time grant is spent.
+    admin_grant = service.grant_by_person(
+        admin,
+        GrantV1(
+            grant_id="new",
+            team_id=agent.team_id,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            target=MODEL_CHOICE_TOOL,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=work_id,
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            reason="redundant admin one-time grant",
+            created_at_utc=service.clock(),
+        ),
+    )
+
+    first_plan = _model_switch(agent)
+    applied = run_apply_change(agent, first_plan["change_id"], _NoPause("tooluse_mc_1"))
+    assert applied["status"] == "applied", applied
+    assert applied["approval"]["mode"] == "held_access"
+    assert service.store.get(agent_grant.grant_id).uses_remaining == 0
+    assert service.store.get(admin_grant.grant_id).uses_remaining == 1
+
+    # Second model choice in the same request cannot apply at once; it opens an Inbox request.
+    second_plan = _stage(agent, [{"path": "current_agent.llm.model_id", "value": "deepseek/deepseek-v4.2"}])
+    waiting_call = _waits_for_inbox(agent, second_plan["change_id"])
+    assert stored_request(agent, waiting_call).change.kind == MODEL_CHOICE_CHANGE_KIND
+
+    # A call routed to the Inbox (a mixed plan beyond model_choice) leaves a fresh one-time grant untouched.
+    fresh_grant = service.grant_by_person(
+        admin,
+        GrantV1(
+            grant_id="new",
+            team_id=agent.team_id,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type_id(agent.team_id, LEAD)),
+            target=MODEL_CHOICE_TOOL,
+            level=AccessLevel.WRITE,
+            for_person_id=admin.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=work_id,
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            reason="fresh one-time model choice",
+            created_at_utc=service.clock(),
+        ),
+    )
+    mixed_plan = _stage(
+        agent,
+        [
+            {"path": "current_agent.llm.model_id", "value": "deepseek/deepseek-v4.3"},
+            {"path": "workspace_default.llm.reasoning_effort", "value": "high", "target_scope": "team"},
+        ],
+    )
+    _waits_for_inbox(agent, mixed_plan["change_id"])
+    assert service.store.get(fresh_grant.grant_id).uses_remaining == 1

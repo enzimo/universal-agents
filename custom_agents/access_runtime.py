@@ -18,8 +18,10 @@ through the tool catalog and asks the access service (``access_control``):
   the call runs, except for functions in ``DEFERRED_CONSUME_FUNCTIONS``
   (``apply_change``), which check access without consuming in the hook so an
   approval-waiting call preserves its one-time grant across the durable wait
-  and restarts, and then atomically consume through ``decide_call(..., consume=True)``
-  immediately before applying.
+  and restarts, and then atomically consume immediately before applying — via
+  ``decide_held_change`` (consuming ``fn:changes`` and the change target
+  together on ``held_access``) or ``decide_call_and_claim_change`` (consuming
+  ``fn:changes`` and claiming the Inbox approval in one store transaction).
 
 A refusal cancels the call with the tool, operation, level, the reason and the
 exact next step; there are no denial receipts.
@@ -39,7 +41,7 @@ from strands.tools.structured_output.structured_output_tool import StructuredOut
 
 from access_catalog.catalog import CatalogSource, ToolCatalog
 from access_control.cedar import CedarAccessClient
-from access_control.decisions import AccessService, HandDownRefused
+from access_control.decisions import AccessService, HandDownRefused, OperationCheck
 from access_control.entities import (
     AGENT_ROLE_SYSTEM,
     AGENT_ROLE_TEAM_LEAD,
@@ -56,6 +58,7 @@ from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessNoticeKind,
     AccessNoticeV1,
+    AccessRequestV1,
     OperationResolutionV1,
     TaskContextV1,
     ToolKind,
@@ -347,10 +350,31 @@ def decided_elsewhere(catalog: ToolCatalog, function: str, resolution: Operation
 # Functions whose pre-tool hook checks access without consuming a one-time
 # grant, because their first call may only submit an Inbox approval request and
 # pause on a durable wait. Trusted code inside each listed function consumes
-# any one-time grant atomically via ``decide_call(..., consume=True)`` right
-# before applying its effect. Keyed by function name (not tool id) so any new
-# function added to ``fn:changes`` later still consumes on entry by default.
+# any one-time grant atomically right before applying its effect — via
+# ``decide_held_change`` (``held_access``: ``fn:changes`` + change target
+# together) or ``decide_call_and_claim_change`` (Inbox-approved: ``fn:changes``
+# + approval claim in one transaction). Keyed by function name (not tool id) so
+# any new function added to ``fn:changes`` later still consumes on entry by
+# default.
 DEFERRED_CONSUME_FUNCTIONS = frozenset({"apply_change"})
+
+
+def _task_access_or_denied(
+    agent: Any,
+    access: RuntimeAccess,
+    resolution: OperationResolutionV1,
+) -> tuple[AgentPrincipal, PersonPrincipal | None, str | None] | AccessDecisionV1:
+    try:
+        return task_access(agent, access)
+    except (IdentityRejected, ValueError) as exc:
+        return AccessDecisionV1(
+            allowed=False,
+            tool_id=resolution.tool_id,
+            operation=resolution.operation,
+            level=resolution.level,
+            reason=f"Nobody verifiably asked for this task ({exc}).",
+            next_step="Tell the person; their request needs to come through the gateway again.",
+        )
 
 
 def decide_call(
@@ -364,10 +388,10 @@ def decide_call(
 
     When ``consume`` is omitted, functions in ``DEFERRED_CONSUME_FUNCTIONS``
     are checked with ``consume=False`` in the pre-tool hook and decided a
-    second time with ``consume=True`` inside trusted tool code immediately
-    before the effect runs. That intentional second decision record captures
-    the exact moment the one-time grant is spent (after approval and digest
-    checks).
+    second time inside trusted tool code immediately before the effect runs
+    (``decide_held_change`` or ``decide_call_and_claim_change``). That
+    intentional second decision record captures the exact moment any one-time
+    grant is spent (after approval and digest checks).
     """
 
     access = runtime_access(agent)
@@ -376,17 +400,10 @@ def decide_call(
     if not access.enabled or decided_elsewhere(catalog, function, resolution):
         return None
     assert access.service is not None
-    try:
-        principal, person, task_id = task_access(agent, access)
-    except (IdentityRejected, ValueError) as exc:
-        return AccessDecisionV1(
-            allowed=False,
-            tool_id=resolution.tool_id,
-            operation=resolution.operation,
-            level=resolution.level,
-            reason=f"Nobody verifiably asked for this task ({exc}).",
-            next_step="Tell the person; their request needs to come through the gateway again.",
-        )
+    identity = _task_access_or_denied(agent, access, resolution)
+    if isinstance(identity, AccessDecisionV1):
+        return identity
+    principal, person, _task_id = identity
     should_consume = (function not in DEFERRED_CONSUME_FUNCTIONS) if consume is None else consume
     # A worker's task gets what the team lead may hand on at once ("access follows the work").
     return access.service.decide(
@@ -395,6 +412,82 @@ def decide_call(
         resolution=resolution,
         task_id=principal.work_id,
         consume=should_consume,
+        hand_on_for_task=True,
+    )
+
+
+def decide_held_change(
+    agent: Any,
+    *,
+    change_id: str,
+    change_kind: str,
+) -> AccessDecisionV1 | None:
+    """Decide and consume ``apply_change`` and the change kind's target together for ``held_access``.
+
+    Uses the exact ``catalog.resolve_change(change_kind)`` operation that
+    ``AccessRequests.submit_change`` checked non-consumingly via ``holds()``,
+    and consumes any needed one-time grants across both checks and both sides
+    in one all-or-nothing store transaction right before ``adapter.apply``.
+    """
+
+    access = runtime_access(agent)
+    catalog = access.catalog
+    changes_resolution = catalog.resolve_function("apply_change", {"change_id": change_id})
+    if not access.enabled or decided_elsewhere(catalog, "apply_change", changes_resolution):
+        return None
+    target_resolution = catalog.resolve_change(change_kind)
+    if target_resolution is None:
+        raise HandDownRefused(f"{change_kind} is not a kind of change in the tool catalog.")
+    assert access.service is not None
+    identity = _task_access_or_denied(agent, access, target_resolution)
+    if isinstance(identity, AccessDecisionV1):
+        return identity
+    principal, person, _task_id = identity
+    decisions = access.service.decide_all(
+        agent=principal,
+        person=person,
+        checks=(
+            OperationCheck(resolution=changes_resolution, hand_on_for_task=True),
+            OperationCheck(resolution=target_resolution, hand_on_for_task=False),
+        ),
+        task_id=principal.work_id,
+        consume=True,
+    )
+    for decision in decisions:
+        if not decision.allowed:
+            return decision
+    return decisions[-1]
+
+
+def decide_call_and_claim_change(
+    agent: Any,
+    *,
+    change_id: str,
+    request_id: str,
+) -> tuple[AccessDecisionV1 | None, AccessRequestV1 | None]:
+    """Decide ``apply_change``, consume any one-time ``fn:changes`` grant, and claim ``request_id`` in one transaction.
+
+    Used by ``_apply_approved`` so a crash or conflict between spending the
+    deferred ``fn:changes`` grant and claiming the approved change rolls back
+    both tables atomically.
+    """
+
+    access = runtime_access(agent)
+    catalog = access.catalog
+    resolution = catalog.resolve_function("apply_change", {"change_id": change_id})
+    if not access.enabled or decided_elsewhere(catalog, "apply_change", resolution):
+        return None, None
+    assert access.service is not None
+    identity = _task_access_or_denied(agent, access, resolution)
+    if isinstance(identity, AccessDecisionV1):
+        return identity, None
+    principal, person, _task_id = identity
+    return access.service.decide_and_claim_change(
+        agent=principal,
+        person=person,
+        resolution=resolution,
+        task_id=principal.work_id,
+        request_id=request_id,
         hand_on_for_task=True,
     )
 
@@ -841,6 +934,8 @@ __all__ = [
     "RuntimeAccess",
     "agent_principal",
     "decide_call",
+    "decide_call_and_claim_change",
+    "decide_held_change",
     "decided_elsewhere",
     "refusal_text",
     "register_task_access_cleanup",

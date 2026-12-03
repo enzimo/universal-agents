@@ -57,7 +57,7 @@ from access_control.entities import (
 )
 from access_control.people import PERSON_ROLE_ADMIN, is_administrator
 from access_control.standard_grants import is_standard_grant
-from access_catalog.catalog import change_operation, missing_operation
+from access_catalog.catalog import missing_operation
 from custom_messages.contracts.access_v2 import (
     TASK_BOUND_LIFETIMES,
     AccessLevel,
@@ -671,10 +671,10 @@ class AccessRequests:
     # -- staged changes (access_control.changes) ----------------------------------
 
     def change_target(self, kind: str) -> tuple[TargetRefV1, AccessLevel]:
-        tool_id, level = self.service.catalog.changes.get(kind, (None, None))
-        if tool_id is None or level is None:
+        resolution = self.service.catalog.resolve_change(kind)
+        if resolution is None:
             raise HandDownRefused(f"{kind} is not a kind of change in the tool catalog.")
-        return TargetRefV1(kind=TargetKind.OPERATION, id=f"{tool_id}#{change_operation(kind)}"), level
+        return TargetRefV1(kind=TargetKind.OPERATION, id=f"{resolution.tool_id}#{resolution.operation}"), resolution.level
 
     def submit_change(
         self,
