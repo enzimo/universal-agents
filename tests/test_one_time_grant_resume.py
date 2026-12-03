@@ -47,7 +47,9 @@ from custom_agents.default_tools import builtin_tool_catalog
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor, DurableWaitStopHook
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
+    AccessRequestKind,
     AccessRequestStatus,
+    AccessRequestV1,
     GrantLifetime,
     GrantV1,
     SubjectKind,
@@ -64,7 +66,7 @@ from custom_tools.runtime_context import (
     set_agent_ref,
     task_work,
 )
-from storage.access_repository import AccessRepository
+from storage.access_repository import AccessRepository, AccessStoreConflict, ChangeClaimConflict
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import context_signer, context_verify_keys
 
@@ -823,3 +825,162 @@ def test_revocation_after_eligibility_refuses_consumption(
         assert uses_taken(store_settings, grant) == 0
     finally:
         cedar.close()
+
+
+def _granted_change_request(request_id: str) -> AccessRequestV1:
+    return AccessRequestV1(
+        request_id=request_id,
+        team_id=TEAM,
+        kind=AccessRequestKind.CHANGE,
+        change=ChangeProposalV1(
+            change_id=f"chg_{request_id}",
+            kind="team_skill_install",
+            title="Install team skill",
+            summary="Install a skill",
+            plan_digest="sha256:plan",
+            effect=("Installs skill",),
+        ),
+        requester_agent_id=WORKER_ID,
+        requester_agent_type=WORKER_TYPE,
+        person_id=OWNER.person_id,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="fn:team_skills"),
+        level=AccessLevel.WRITE,
+        reason="Install skill",
+        status=AccessRequestStatus.GRANTED,
+        created_at_utc=NOW,
+    )
+
+
+def test_consume_all_succeeds_atomically_and_deduplicates(store_settings: Any) -> None:
+    ua_agent = worker(store_settings)
+    g1 = give_one_use(store_settings, ua_agent, "apply_change")
+    g2 = give_one_use(store_settings, ua_agent, "set_up_tools")
+    repo = AccessRepository(store_settings)
+
+    version_before = repo.version(TEAM)
+    assert repo.consume_all((), at=NOW) == ()
+    assert repo.version(TEAM) == version_before
+
+    consumed = repo.consume_all((g1.grant_id, g2.grant_id, g1.grant_id), at=NOW)
+    assert consumed == (g1.grant_id, g2.grant_id)
+    stored_g1 = repo.get(g1.grant_id)
+    stored_g2 = repo.get(g2.grant_id)
+    assert stored_g1 is not None and stored_g1.uses_remaining == 0
+    assert stored_g2 is not None and stored_g2.uses_remaining == 0
+    assert uses_taken(store_settings, g1) == 1
+    assert uses_taken(store_settings, g2) == 1
+    assert repo.version(TEAM) == version_before + 1
+
+
+def test_consume_all_rolls_back_when_any_grant_is_spent_revoked_or_missing(store_settings: Any) -> None:
+    ua_agent = worker(store_settings)
+    g_fresh = give_one_use(store_settings, ua_agent, "apply_change")
+    g_spent = give_one_use(store_settings, ua_agent, "set_up_tools")
+    g_revoked = give_one_use(store_settings, ua_agent, "list_execution_profiles")
+    repo = AccessRepository(store_settings)
+
+    repo.consume_all((g_spent.grant_id,), at=NOW)
+    repo.revoke(g_revoked.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
+    version_before = repo.version(TEAM)
+
+    for bad_id in (g_spent.grant_id, g_revoked.grant_id, "missing_grant_id"):
+        with pytest.raises(AccessStoreConflict):
+            repo.consume_all((g_fresh.grant_id, bad_id), at=NOW)
+        stored_fresh = repo.get(g_fresh.grant_id)
+        assert stored_fresh is not None and stored_fresh.uses_remaining == 1
+        assert uses_taken(store_settings, g_fresh) == 0
+        assert repo.version(TEAM) == version_before
+
+    # Even inside an outer joined write that catches the conflict and commits,
+    # validation runs before any UPDATE so the first grant keeps its use.
+    with repo._connect() as conn:
+        conn.begin_write()
+        with repo._joining(conn):
+            with pytest.raises(AccessStoreConflict):
+                repo.consume_all((g_fresh.grant_id, g_spent.grant_id), at=NOW)
+        conn.commit()
+    stored_fresh = repo.get(g_fresh.grant_id)
+    assert stored_fresh is not None and stored_fresh.uses_remaining == 1
+    assert uses_taken(store_settings, g_fresh) == 0
+    assert repo.version(TEAM) == version_before
+
+
+def test_consume_and_claim_change_is_atomic_and_retries_after_mid_transaction_failure(
+    store_settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ua_agent = worker(store_settings)
+    g1 = give_one_use(store_settings, ua_agent, "apply_change")
+    g2 = give_one_use(store_settings, ua_agent, "set_up_tools")
+    repo = AccessRepository(store_settings)
+    req = _granted_change_request("access_req_atomic_1")
+    repo.create_request(req)
+    version_before = repo.version(TEAM)
+
+    # Simulated failure right between consuming the grant and claiming the change
+    # rolls back both tables completely.
+    with monkeypatch.context() as patch:
+        def fail_claim(_conn: Any, _claimed: AccessRequestV1) -> None:
+            raise RuntimeError("simulated crash after consume")
+
+        patch.setattr(repo, "_apply_claim_in", fail_claim)
+        with pytest.raises(RuntimeError, match="simulated crash after consume"):
+            repo.consume_and_claim_change((g1.grant_id,), req.request_id, at=NOW)
+
+    stored_g1 = repo.get(g1.grant_id)
+    assert stored_g1 is not None and stored_g1.uses_remaining == 1
+    assert uses_taken(store_settings, g1) == 0
+    assert repo.version(TEAM) == version_before
+    stored_req = repo.get_request(req.request_id)
+    assert stored_req is not None and stored_req.applied_at_utc is None
+
+    # Retry succeeds once: consumes g1 and claims req atomically.
+    claimed = repo.consume_and_claim_change((g1.grant_id,), req.request_id, at=NOW)
+    assert claimed.applied_at_utc == NOW
+    stored_g1 = repo.get(g1.grant_id)
+    assert stored_g1 is not None and stored_g1.uses_remaining == 0
+    assert uses_taken(store_settings, g1) == 1
+    assert repo.version(TEAM) == version_before + 1
+
+    # A second claim attempt raises ChangeClaimConflict without spending g2,
+    # even inside an outer joined write that catches the error and commits.
+    with repo._connect() as conn:
+        conn.begin_write()
+        with repo._joining(conn):
+            with pytest.raises(ChangeClaimConflict):
+                repo.consume_and_claim_change((g2.grant_id,), req.request_id, at=NOW)
+        conn.commit()
+    stored_g2 = repo.get(g2.grant_id)
+    assert stored_g2 is not None and stored_g2.uses_remaining == 1
+    assert uses_taken(store_settings, g2) == 0
+
+
+def test_consume_and_claim_change_concurrent_race_allows_exactly_one(store_settings: Any) -> None:
+    ua_agent = worker(store_settings)
+    g1 = give_one_use(store_settings, ua_agent, "apply_change")
+    repo = AccessRepository(store_settings)
+    req = _granted_change_request("access_req_race_1")
+    repo.create_request(req)
+
+    start = threading.Barrier(2)
+    outcomes: list[Any] = [None, None]
+
+    def compete(idx: int) -> None:
+        local = AccessRepository(store_settings)
+        start.wait()
+        try:
+            outcomes[idx] = local.consume_and_claim_change((g1.grant_id,), req.request_id, at=NOW)
+        except Exception as exc:  # noqa: BLE001 - asserted below
+            outcomes[idx] = exc
+
+    threads = [threading.Thread(target=compete, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sum(isinstance(o, AccessRequestV1) for o in outcomes) == 1, outcomes
+    assert sum(isinstance(o, ChangeClaimConflict) for o in outcomes) == 1, outcomes
+    assert uses_taken(store_settings, g1) == 1
+    stored_g1 = repo.get(g1.grant_id)
+    assert stored_g1 is not None and stored_g1.uses_remaining == 0
