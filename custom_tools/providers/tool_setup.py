@@ -196,11 +196,18 @@ class _Start:
         )
         task_id = str(context["task_id"])
         repository = run_repository(self.agent)
-        waiting_runs = [
-            item
-            for item in repository.for_task(team_id=person.team_id, task_id=task_id)
-            if item.status == RUN_WAITING
-        ]
+        stored_runs, unreadable_runs = repository.for_task_partitioned(
+            team_id=person.team_id, task_id=task_id
+        )
+        if unreadable_runs:
+            logger.warning(
+                "Ignoring unreadable historical setup run(s) while starting set_up_tools. "
+                "event=tool_setup_unreadable_historical_run_ignored task_id=%s count=%s run_ids=%s",
+                task_id,
+                len(unreadable_runs),
+                ",".join(err.run_id or "-" for err in unreadable_runs),
+            )
+        waiting_runs = [item for item in stored_runs if item.status == RUN_WAITING]
         reusable = self._find_reusable_run(
             waiting_runs, person=person, tool_ids=tool_ids, plan_pieces=plan.pieces
         )

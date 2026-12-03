@@ -79,6 +79,8 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any
 
+from pydantic import ValidationError
+
 from custom_agents.agent_liveness import parse_utc
 from custom_agents.runtime_task_controls import is_explicit_queue_pause
 from custom_agents.task_manager_plans import plan_execution_active
@@ -98,6 +100,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.records.plans import PlanRecord
 from custom_messages.system_schedules import PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX
+from storage.tool_setup_run_repository import UnreadableToolSetupRunError
 
 # The runtime's state classes (TaskManager.is_terminal_state and
 # is_executing_state); tests keep them equal. A running state means a turn runs
@@ -401,7 +404,10 @@ class OutsideRecords:
         """The run the task's record names still waits (module docstring, ``SETUP_RUN``)."""
         try:
             return any(run.run_id == run_id and still_waits(run) for run in self.setup_runs_for_task(task_id))
-        except Exception as exc:  # a bad row (another version, damaged JSON) or a failed read
+        except (UnreadableToolSetupRunError, ValidationError):
+            # Permanently unreadable row (e.g. saved by an older version): does not excuse the wait.
+            return False
+        except Exception as exc:  # a failed read or other transient store error
             raise UnreadableWaitRecord(SETUP_RUN_STORE, task_id) from exc
 
     def _plan(self, plan_id: str, plan_scope: str, task_id: str) -> PlanRecord | None:

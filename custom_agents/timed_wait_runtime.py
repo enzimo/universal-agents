@@ -44,7 +44,7 @@ from access_control.identity import ISSUER_SCHEDULER
 from custom_agents import timed_waits as timed_waits_rules
 from custom_agents.custody_loss import custody_moved
 from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS
-from custom_agents.paused_wait_resume import resume_from_note
+from custom_agents.paused_wait_resume import fail_unreadable_wait_task, resume_from_note
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_human_interaction_blockers import (
     TIMED_WAIT_BLOCKER,
@@ -72,6 +72,13 @@ from custom_messages.enums import ProgressState
 from custom_tools.runtime_context import active_schedule_run, active_signed_task_context
 
 logger = logging.getLogger(__name__)
+UNREADABLE_TIMED_WAIT_MESSAGE = (
+    "This task was waiting on a timer saved by an older version and cannot continue. Ask again."
+)
+
+
+def _missing_wait_id(blocker: Mapping[str, Any] | None) -> bool:
+    return bool(blocker is not None and is_timed_wait_blocker(blocker) and not str(blocker.get("wait_id") or "").strip())
 
 
 # -- locking & scheduler wake ----------------------------------------------------------------
@@ -598,25 +605,24 @@ async def _resume_one_due_task(agent: Any, task_id: str, moment: datetime, *, wa
         if task_info is None or await run_ops(manager.is_terminal_state, task_info.state):
             return False
         blocker = await run_ops(partial(get_human_interaction_blocker, manager), task_id)
-        if blocker is None or not is_timed_wait_blocker(blocker) or not is_due(blocker, moment):
+        if blocker is None or not is_timed_wait_blocker(blocker):
             return False
-        wait_id = str(blocker.get("wait_id") or "")
+        wait_id = str(blocker.get("wait_id") or "").strip()
         resume_at_raw = str(blocker.get("resume_at") or "")
         if not wait_id:
-            level = _anomaly_log_level(
+            await fail_unreadable_wait_task(
                 agent,
                 task_id=task_id,
-                wait_id="",
-                resume_at=resume_at_raw,
-                anomaly="missing_wait_id",
+                message=UNREADABLE_TIMED_WAIT_MESSAGE,
+                log_event="timed_wait_unreadable_failed",
+                log_fields={
+                    "reason": "missing_wait_id",
+                    "resume_at": resume_at_raw or "-",
+                },
+                expected_blocker=_missing_wait_id,
             )
-            logger.log(
-                level,
-                "Timed wait record has no wait_id; cannot resume. "
-                "event=timed_wait_resume_failed task_id=%s wait_id=- agent_id=%s reason=missing_wait_id",
-                task_id,
-                getattr(agent, "id", "-"),
-            )
+            return False
+        if not is_due(blocker, moment):
             return False
         if await run_ops(manager.is_executing_state, task_info.state):
             level = _anomaly_log_level(
@@ -656,16 +662,16 @@ async def resume_due_timed_waits(
     wake = not at_start
     still_active: set[tuple[str, str, str]] = set()
     for task_id, blocker in candidates:
-        wait_id = str(blocker.get("wait_id") or "")
+        wait_id = str(blocker.get("wait_id") or "").strip()
         resume_at_raw = str(blocker.get("resume_at") or "")
         record_key = (task_id, wait_id, resume_at_raw)
-        if not is_due(blocker, moment):
+        if wait_id and not is_due(blocker, moment):
             still_active.add(record_key)
             continue
         try:
             if await _resume_one_due_task(agent, task_id, moment, wake=wake):
                 resumed += 1
-            else:
+            elif wait_id:
                 still_active.add(record_key)
         except Exception as exc:  # noqa: BLE001 - one task must not stop other due waits
             still_active.add(record_key)
@@ -717,6 +723,8 @@ def _next_resume_delay_sync(agent: Any, moment: datetime) -> float | None:
     earliest_delay: float | None = None
     for task_id, blocker in list(blockers.items()):
         if not is_timed_wait_blocker(blocker):
+            continue
+        if not str(blocker.get("wait_id") or "").strip():
             continue
         info = manager.get_task_info(task_id)
         if info is None or manager.is_terminal_state(info.state):
@@ -871,6 +879,7 @@ async def fail_timed_wait_outlasting_deadline(
 __all__ = [
     "HopelessTimedWaitFailure",
     "TimedWaitDecision",
+    "UNREADABLE_TIMED_WAIT_MESSAGE",
     "check_schedule_next_run",
     "decide_timed_wait",
     "fail_timed_wait_outlasting_deadline",

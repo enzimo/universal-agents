@@ -1058,3 +1058,93 @@ async def test_an_unreadable_team_wide_list_stops_the_pass_and_keeps_every_warni
     assert "event=stuck_task_scan_failed" in caplog.text
     assert open_incidents(lead) == told
     assert [envelope.msg_content.reason for envelope in chats(lead)] == ["work_stuck"]
+
+
+@pytest.mark.asyncio
+async def test_a2_unreadable_old_setup_run_and_missing_wait_id_timed_wait_report_stuck_not_unreadable(
+    lead, caplog
+) -> None:
+    """A2: pre-PR252 ToolSetupRunV1 rows and timed waits without wait_id are reported stuck, not hidden as unreadable."""
+
+    import json
+
+    from custom_agents.timed_waits import TIMED_WAIT_KIND
+
+    now = datetime.now(timezone.utc)
+    # 1. Insert a pre-PR252 ToolSetupRunV1 row (extra interrupt_id) for task-old-setup.
+    setup_repo = ToolSetupRunRepository(lead.task_manager.storage_settings)
+    legacy_payload = ToolSetupRunV1(
+        run_id="run-old-stuck",
+        team_id="team",
+        person_id="user-1",
+        task_id="task-old-setup",
+        agent_id="lead",
+        agent_type="TeamArchitect",
+        tool_ids=("cli:github",),
+        level="write",
+        pieces=(RunPieceV1(piece_id="access:cli:github", tool_id="cli:github", kind="access", status="waiting"),),
+    ).model_dump(mode="json")
+    legacy_payload["interrupt_id"] = "old-interrupt-id"
+    with setup_repo._connect() as conn:
+        conn.begin_write()
+        conn.execute(
+            "INSERT INTO tool_setup_runs (run_id, team_id, task_id, status, version, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("run-old-stuck", "team", "task-old-setup", "waiting", 1, iso(now), json.dumps(legacy_payload)),
+        )
+        conn.commit()
+
+    # 2. Also create a task with BOTH an old unreadable finished row AND a valid new WAITING setup run
+    #    to prove the old row never causes a false positive on the new valid run.
+    mixed_legacy = {**legacy_payload, "run_id": "run-old-finished", "task_id": "task-mixed", "status": "finished"}
+    with setup_repo._connect() as conn:
+        conn.begin_write()
+        conn.execute(
+            "INSERT INTO tool_setup_runs (run_id, team_id, task_id, status, version, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("run-old-finished", "team", "task-mixed", "finished", 1, iso(now), json.dumps(mixed_legacy)),
+        )
+        conn.commit()
+    setup_repo.create(
+        ToolSetupRunV1(
+            run_id="run-valid-waiting",
+            team_id="team",
+            person_id="user-1",
+            task_id="task-mixed",
+            agent_id="lead",
+            agent_type="TeamArchitect",
+            tool_ids=("cli:github",),
+            level="write",
+            status=RUN_WAITING,
+            pieces=(RunPieceV1(piece_id="access:cli:github", tool_id="cli:github", kind="access", status="waiting"),),
+        )
+    )
+
+    save(
+        lead,
+        "lead",
+        "TeamArchitect",
+        [
+            record("task-old-setup", state=ProgressState.WAITING),
+            record("task-old-timer", state=ProgressState.WAITING),
+            record("task-mixed", state=ProgressState.WAITING),
+        ],
+        human_interaction_blockers={
+            "task-old-setup": {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-stuck"},
+            "task-old-timer": {
+                "kind": TIMED_WAIT_KIND,
+                "tool": WAIT_TOOL_NAME,
+                "minutes": 30,
+                "resume_at": iso(now + timedelta(minutes=30)),
+            },
+            "task-mixed": {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-valid-waiting"},
+        },
+    )
+
+    with caplog.at_level(logging.WARNING):
+        await report_stuck_tasks(lead, now=now)
+        await report_stuck_tasks(lead, now=now + PAST_THRESHOLD)
+
+    assert "event=stuck_task_wait_reason_unreadable" not in caplog.text
+    waiting_nothing = {i.subject_id for i in open_incidents(lead) if i.reason == TASK_WAITING_ON_NOTHING}
+    assert waiting_nothing == {"task-old-setup", "task-old-timer"}

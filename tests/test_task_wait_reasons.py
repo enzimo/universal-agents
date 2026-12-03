@@ -490,3 +490,31 @@ def test_an_unreadable_team_wide_list_fails_the_whole_check() -> None:
     saved = work(record())
     with pytest.raises(RuntimeError):
         wait_reason(saved, saved.tasks["t"], Readers(failing="schedules").records(), plan_scope=SCOPE)
+
+
+def test_a2_schema_unreadable_setup_run_and_missing_wait_id_timer_do_not_excuse_wait() -> None:
+    """A2: UnreadableToolSetupRunError and timed waits without wait_id return None rather than excusing or raising."""
+
+    from storage.tool_setup_run_repository import UnreadableToolSetupRunError
+
+    saved_setup = work(record(), human_interaction_blockers=setup_record())
+    outside = Readers().records()
+    outside.setup_runs_for_task = lambda _task_id: (_ for _ in ()).throw(
+        UnreadableToolSetupRunError("old schema", run_id="run-1", task_id="t")
+    )
+    assert wait_reason(saved_setup, saved_setup.tasks["t"], outside, plan_scope=SCOPE) is None
+
+    now = datetime.now(timezone.utc)
+    saved_timer = work(
+        record(),
+        human_interaction_blockers={
+            "t": {
+                "kind": TIMED_WAIT_KIND,
+                "tool": WAIT_TOOL_NAME,
+                "minutes": 10,
+                "resume_at": (now + timedelta(minutes=10)).isoformat(),
+            }
+        },
+        now=now,
+    )
+    assert wait_reason(saved_timer, saved_timer.tasks["t"], Readers().records(), plan_scope=SCOPE) is None

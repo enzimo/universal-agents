@@ -1076,3 +1076,251 @@ async def test_c46_early_access_decision_ending_setup_run_still_closes_workflow_
     saved = run_repository(lead).get("run-c46-access-only")
     assert saved is not None and saved.status != WAITING
     assert completed_steps_runs == ["run-c46-access-only"]
+
+
+def _insert_legacy_setup_run(agent: SimpleNamespace, run_id: str, *, task_id: str = TASK) -> None:
+    """Insert a raw pre-PR252 tool_setup_runs row containing the removed interrupt_id field."""
+
+    repo = run_repository(agent)
+    payload = ToolSetupRunV1(
+        run_id=run_id,
+        team_id=str(agent.team_id),
+        person_id="user-1",
+        task_id=task_id,
+        agent_id=agent.id,
+        agent_type="TeamArchitect",
+        tool_ids=("cli:github",),
+        level="write",
+        pieces=(RunPieceV1(piece_id="access:cli:github", tool_id="cli:github", kind="access", status="waiting"),),
+    ).model_dump(mode="json")
+    payload["interrupt_id"] = "legacy-int-1"
+    with repo._connect() as conn:
+        conn.begin_write()
+        conn.execute(
+            "INSERT INTO tool_setup_runs (run_id, team_id, task_id, status, version, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (run_id, str(agent.team_id), task_id, "waiting", 1, _now(), json.dumps(payload)),
+        )
+        conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_a2_unreadable_setup_run_recovery_fails_task_once_and_stops_retrying(
+    lead, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: a pre-PR252 ToolSetupRunV1 row (extra interrupt_id) fails the task once cleanly and stops retrying."""
+
+    lead._send_task_error_response = AsyncMock()
+    record_human_interaction_blocker(lead.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-1"})
+    _insert_legacy_setup_run(lead, "run-old-1")
+
+    with caplog.at_level(logging.WARNING):
+        resumed = await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS)
+
+    assert resumed == 0
+    assert get_human_interaction_blocker(lead.task_manager, TASK) is None
+    assert lead.task_manager.get_task_info(TASK) is None
+    archived = lead.task_manager.get_task_from_db(TASK)
+    assert archived is not None and archived["status"] == ProgressState.FAILED
+    assert any(tool_setup_run_runtime.UNREADABLE_SETUP_RUN_MESSAGE in err for err in archived["main_task"].errors)
+    lead._send_task_error_response.assert_awaited_once()
+    assert lead._send_task_error_response.await_args.args[3] == tool_setup_run_runtime.UNREADABLE_SETUP_RUN_MESSAGE
+
+    warnings = [r for r in caplog.records if "event=tool_setup_run_unreadable_failed" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "event=tool_setup_run_recovery_failed" not in caplog.text
+
+    # Subsequent recovery pass sees nothing and emits no more warnings or retries.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS + 120.0) == 0
+    assert caplog.records == []
+    assert lead._send_task_error_response.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a2_unreadable_setup_run_ordinary_db_error_still_retries(
+    lead, results, woken, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: ordinary database errors during recovery or failing still log recovery_failed and keep retrying."""
+
+    import sqlite3
+
+    lead._send_task_error_response = AsyncMock()
+    pause_on_setup(lead, "run-db-err", page=DONE)
+    repo = run_repository(lead)
+    orig_get = repo.get
+    calls = 0
+
+    def _flaky_get(run_id: str):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_get(run_id)
+
+    monkeypatch.setattr(repo, "get", _flaky_get)
+
+    with caplog.at_level(logging.WARNING):
+        assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS) == 0
+    assert "event=tool_setup_run_recovery_failed" in caplog.text
+    assert get_human_interaction_blocker(lead.task_manager, TASK) is not None
+    assert lead.task_manager.get_task_info(TASK).state == ProgressState.WAITING
+    lead._send_task_error_response.assert_not_awaited()
+
+    # Once the DB recovers, the next pass resumes the valid run normally.
+    assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS + 120.0) == 1
+    assert lead.task_manager.get_task_info(TASK).state == ProgressState.ACCEPTED
+    assert get_human_interaction_blocker(lead.task_manager, TASK) is None
+
+
+@pytest.mark.asyncio
+async def test_a2_unreadable_setup_run_access_decision_page_result_and_advance_paths(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: on_access_decided, apply_page_result/handle_tool_setup_result, and advance fail closed without raising."""
+
+    from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER
+    from custom_agents.tool_setup_runtime import handle_tool_setup_result
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from custom_messages.contracts.credentials_v1 import ToolSetupResultV1
+
+    def _make_lead(name: str) -> SimpleNamespace:
+        manager = TaskManager(db_path=str(tmp_path / f"{name}.db"))
+        manager.set_owner_identity(AGENT_ID, "TeamArchitect", "team", "TeamArchitect")
+        assert manager.add_task(
+            Task(task_id=TASK, task_type=MessageMetaType.REQUEST),
+            MessageHeader(from_agent_id="gateway"),
+            MessageMeta(),
+            owner_person_id=None,
+        )
+        assert manager.get_next_task_to_process() == TASK
+        manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
+        manager.update_main_task_state(TASK, ProgressState.WAITING, _now())
+        return SimpleNamespace(
+            id=AGENT_ID,
+            name="TeamArchitect",
+            team_id="team",
+            named_agent_type="TeamArchitect",
+            task_manager=manager,
+            _send_task_error_response=AsyncMock(),
+            _logger=logging.getLogger(f"test.{name}"),
+        )
+
+    decided = AccessRequestV1(
+        request_id="req-old-1",
+        team_id="team",
+        kind=AccessRequestKind.ACCESS,
+        requester_agent_id=AGENT_ID,
+        requester_agent_type="TeamArchitect",
+        person_id="user-1",
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="team/TeamArchitect"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+        level=AccessLevel.WRITE,
+        reason="Need GitHub",
+        task_id=TASK,
+        status=AccessRequestStatus.GRANTED,
+        created_at_utc=datetime.now(timezone.utc),
+    )
+
+    # 1. on_access_decided on a task waiting on an unreadable setup run fails the task and claims the notice.
+    lead_setup = _make_lead("access-setup")
+    record_human_interaction_blocker(lead_setup.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-a"})
+    _insert_legacy_setup_run(lead_setup, "run-old-a")
+    info_a = lead_setup.task_manager.get_task_info(TASK)
+    assert await tool_setup_run_runtime.on_access_decided(lead_setup, decided, info_a.header, info_a.meta) is True
+    assert lead_setup.task_manager.get_task_from_db(TASK)["status"] == ProgressState.FAILED
+    assert get_human_interaction_blocker(lead_setup.task_manager, TASK) is None
+    lead_setup._send_task_error_response.assert_awaited_once()
+
+    # 2. on_access_decided when an old unreadable row exists alongside an active access_request blocker returns False
+    #    without raising or failing the task so access_request_runtime resumes immediately.
+    lead_req = _make_lead("access-req")
+    record_human_interaction_blocker(
+        lead_req.task_manager, TASK, {"kind": ACCESS_REQUEST_BLOCKER, "request_ids": ["req-old-1"]}
+    )
+    _insert_legacy_setup_run(lead_req, "run-old-finished")
+    info_r = lead_req.task_manager.get_task_info(TASK)
+    with caplog.at_level(logging.WARNING):
+        assert await tool_setup_run_runtime.on_access_decided(lead_req, decided, info_r.header, info_r.meta) is False
+    assert "event=tool_setup_run_unreadable_skipped_for_access_decision" in caplog.text
+    assert lead_req.task_manager.get_task_info(TASK).state == ProgressState.WAITING
+    lead_req._send_task_error_response.assert_not_awaited()
+
+    # 3. handle_tool_setup_result on an unreadable active setup run fails the task cleanly without raising.
+    lead_page = _make_lead("page-result")
+    record_human_interaction_blocker(lead_page.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-p"})
+    _insert_legacy_setup_run(lead_page, "run-old-p")
+    info_p = lead_page.task_manager.get_task_info(TASK)
+    page_result = ToolSetupResultV1(
+        setup_request_id="setup-req-old-1",
+        parent_task_id=TASK,
+        tool_id="cli:github",
+        kind="sign_in",
+        owner="person",
+        status="completed",
+    )
+    await handle_tool_setup_result(lead_page, page_result, info_p.header, info_p.meta)
+    assert lead_page.task_manager.get_task_from_db(TASK)["status"] == ProgressState.FAILED
+    assert get_human_interaction_blocker(lead_page.task_manager, TASK) is None
+    lead_page._send_task_error_response.assert_awaited_once()
+
+    # 4. advance on an unreadable setup run fails the task cleanly without raising.
+    lead_adv = _make_lead("advance-old")
+    record_human_interaction_blocker(lead_adv.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-adv"})
+    _insert_legacy_setup_run(lead_adv, "run-old-adv")
+    assert await tool_setup_run_runtime.advance(lead_adv, "run-old-adv") is False
+    assert lead_adv.task_manager.get_task_from_db(TASK)["status"] == ProgressState.FAILED
+    assert get_human_interaction_blocker(lead_adv.task_manager, TASK) is None
+    lead_adv._send_task_error_response.assert_awaited_once()
+
+    # 5. An older unreadable row on the same task must NOT kill a newer valid setup run when an unrelated
+    #    decision or late page result arrives, and a terminal task's page result returns NO_RUN cleanly.
+    lead_mixed = _make_lead("mixed-runs")
+    _insert_legacy_setup_run(lead_mixed, "run-old-history")
+    run_repository(lead_mixed).create(
+        ToolSetupRunV1(
+            run_id="run-new-valid",
+            team_id="team",
+            person_id="user-1",
+            task_id=TASK,
+            agent_id=AGENT_ID,
+            agent_type="TeamArchitect",
+            tool_ids=("cli:github",),
+            level="write",
+            pieces=(
+                RunPieceV1(
+                    piece_id="access:cli:github",
+                    tool_id="cli:github",
+                    kind="access",
+                    status="waiting",
+                    request_id="req-new-valid",
+                ),
+            ),
+        )
+    )
+    record_human_interaction_blocker(
+        lead_mixed.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-new-valid"}
+    )
+    info_m = lead_mixed.task_manager.get_task_info(TASK)
+    assert await tool_setup_run_runtime.on_access_decided(lead_mixed, decided, info_m.header, info_m.meta) is False
+    applied_mixed = await tool_setup_run_runtime.apply_page_result(lead_mixed, page_result)
+    assert applied_mixed.outcome is tool_setup_run_runtime.PageResultOutcome.NO_RUN
+    assert lead_mixed.task_manager.get_task_info(TASK).state == ProgressState.WAITING
+    lead_mixed._send_task_error_response.assert_not_awaited()
+
+    # Terminal task with unreadable old setup row returns NO_RUN cleanly (so orphaned answer path runs).
+    lead_term = _make_lead("terminal-page")
+    _insert_legacy_setup_run(lead_term, "run-old-term")
+    lead_term.task_manager.fail_task(TASK, "earlier failure", _now())
+    applied_term = await tool_setup_run_runtime.apply_page_result(lead_term, page_result)
+    assert applied_term.outcome is tool_setup_run_runtime.PageResultOutcome.NO_RUN

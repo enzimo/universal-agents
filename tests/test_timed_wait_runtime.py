@@ -1586,3 +1586,104 @@ async def test_c16_requeued_accepted_task_holding_timed_wait_blocker_resumes_onc
     assert woken == [agent]
     # Second pass is a no-op once blocker is cleared.
     assert await resume_due_timed_waits(agent) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minutes_offset", [-5, 30])
+async def test_a2_timed_wait_missing_wait_id_fails_task_once_clears_blocker_and_stops_retrying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, minutes_offset: int
+) -> None:
+    """A2: a pre-PR252 timed-wait blocker without wait_id fails closed cleanly (due or future) and stops retrying."""
+
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    agent._send_task_error_response = AsyncMock()
+    mgr = agent.task_manager
+    mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    legacy_blocker = {
+        "kind": TIMED_WAIT_KIND,
+        "tool": WAIT_TOOL_NAME,
+        "minutes": 5,
+        "reason": "old version wait",
+        "requested_at": (BASE_TIME - timedelta(minutes=10)).isoformat(),
+        "resume_at": (BASE_TIME + timedelta(minutes=minutes_offset)).isoformat(),
+    }
+    record_human_interaction_blocker(mgr, TASK_ID, legacy_blocker)
+    assert timed_waits_rules.timer_running(legacy_blocker, BASE_TIME) is False
+    assert await seconds_until_next_resume(agent, now=BASE_TIME) is None
+
+    with caplog.at_level(logging.WARNING):
+        resumed = await resume_due_timed_waits(agent, now=BASE_TIME)
+
+    assert resumed == 0
+    assert get_human_interaction_blocker(mgr, TASK_ID) is None
+    assert mgr.get_task_info(TASK_ID) is None
+    archived = mgr.get_task_from_db(TASK_ID)
+    assert archived is not None and archived["status"] == ProgressState.FAILED
+    assert any(timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE in err for err in archived["main_task"].errors)
+    agent._send_task_error_response.assert_awaited_once()
+    assert agent._send_task_error_response.await_args.args[3] == timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE
+
+    warnings = [r for r in caplog.records if "event=timed_wait_unreadable_failed" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "reason=missing_wait_id" in warnings[0].getMessage()
+
+    # Second pass sees no blocker and logs nothing.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert await resume_due_timed_waits(agent, now=BASE_TIME + timedelta(minutes=1)) == 0
+    assert caplog.records == []
+    assert agent._send_task_error_response.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a2_timed_wait_missing_wait_id_ordinary_db_error_still_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: an ordinary DB error while failing a missing-wait_id timed wait keeps the blocker and retries."""
+
+    import sqlite3
+
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    agent._send_task_error_response = AsyncMock()
+    mgr = agent.task_manager
+    mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    record_human_interaction_blocker(
+        mgr,
+        TASK_ID,
+        {
+            "kind": TIMED_WAIT_KIND,
+            "tool": WAIT_TOOL_NAME,
+            "minutes": 5,
+            "reason": "old version wait",
+            "requested_at": (BASE_TIME - timedelta(minutes=10)).isoformat(),
+            "resume_at": (BASE_TIME - timedelta(minutes=5)).isoformat(),
+        },
+    )
+
+    orig_fail = mgr.fail_task
+    attempts = 0
+
+    def _flaky_fail(task_id: str, error_msg: str, timestamp: str) -> bool:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_fail(task_id, error_msg, timestamp)
+
+    monkeypatch.setattr(mgr, "fail_task", _flaky_fail)
+
+    with caplog.at_level(logging.WARNING):
+        assert await resume_due_timed_waits(agent, now=BASE_TIME) == 0
+    assert "event=timed_wait_resume_failed" in caplog.text
+    assert get_human_interaction_blocker(mgr, TASK_ID) is not None
+    assert mgr.get_task_info(TASK_ID).state == ProgressState.WAITING
+    agent._send_task_error_response.assert_not_awaited()
+    assert await seconds_until_next_resume(agent, now=BASE_TIME) is None
+
+    # Pass 2 succeeds once the DB recovers.
+    assert await resume_due_timed_waits(agent, now=BASE_TIME + timedelta(seconds=30)) == 0
+    assert get_human_interaction_blocker(mgr, TASK_ID) is None
+    assert mgr.get_task_from_db(TASK_ID)["status"] == ProgressState.FAILED
+    agent._send_task_error_response.assert_awaited_once()
