@@ -227,7 +227,16 @@ class _Planner:
         person_id = self.person.person_id if self.person else None
         return self.service.holds(
             self.principal, internet, AccessLevel.READ, task_id=self.task_id, person_id=person_id
-        ) and (self.person is None or self.service.holds(self.person, internet, AccessLevel.READ, task_id=self.task_id))
+        ) and (
+            self.person is None
+            or self.service.holds(
+                self.person,
+                internet,
+                AccessLevel.READ,
+                task_id=self.task_id,
+                agent_type=self.principal.agent_type,
+            )
+        )
 
     def grants(self) -> tuple[list[GrantV1], list[GrantV1]]:
         """The agent's grants for this person's work (with what was shared with the person), and the person's."""
@@ -235,7 +244,13 @@ class _Planner:
         person_id = self.person.person_id if self.person else None
         agent_grants = self.service.agent_grants(self.principal, task_id=self.task_id, person_id=person_id)
         agent_grants += self.service.shared_with(self.principal, self.person, self.task_id)
-        person_grants = self.service.valid_grants(self.person.subjects(), task_id=self.task_id) if self.person else []
+        person_grants = (
+            self.service.valid_grants(
+                self.person.subjects(), task_id=self.task_id, agent_type=self.principal.agent_type
+            )
+            if self.person
+            else []
+        )
         return agent_grants, person_grants
 
     def level(self, folder_id: str, writable_root: bool) -> AccessLevel | None:

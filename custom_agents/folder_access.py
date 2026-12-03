@@ -20,12 +20,13 @@ A one-time folder grant allows one tool call, however many files that call
 checks in the folder (for example ``status`` followed by ``read_bytes`` on a
 local media file, or reading multiple files in a shared folder). While a tool
 call runs, this module remembers in memory only the one-time grant ids spent by
-``(task_id, tool_call_id)`` (scoped to the agent and person) and passes them
-into ``AccessService.decide_folders(..., reusable_grant_ids=...)``. Every
-repeat check still goes through the real Cedar decision — blocks, revocations,
-levels, and file-vs-folder scope are evaluated fresh — without consuming those
-remembered grants again. That memory is dropped as soon as the tool call ends
-(success or error) and is never shared with another call, task or person.
+the call's hook-minted scope token (scoped to the task, agent and person) and
+passes them into ``AccessService.decide_folders(..., reusable_grant_ids=...)``.
+Every repeat check still goes through the real Cedar decision — blocks,
+revocations, levels, and file-vs-folder scope are evaluated fresh — without
+consuming those remembered grants again. That memory is dropped as soon as the
+tool call ends (success or error) and is never shared with another call, task
+or person.
 """
 
 from __future__ import annotations
@@ -148,11 +149,11 @@ def _identity_key(
     )
 
 
-def _active_call_key(task_id: str | None) -> tuple[str | None, str] | None:
+def _active_call_token(task_id: str | None) -> str | None:
     active = active_tool_call()
-    if active is None or active[0] != task_id or not active[1]:
+    if active is None or active.task_id != task_id:
         return None
-    return active
+    return active.call_token
 
 
 def _cache_key(
@@ -252,8 +253,10 @@ def _keep_cacheable(
 ) -> None:
     if len(decisions) != len(prepared) or not all(decision.allowed for decision in decisions):
         return
-    consumed_any = any(decision.consumed_grant_ids for decision in decisions)
-    if consumed_any:
+    consumed_in_batch = frozenset(
+        grant_id for decision in decisions for grant_id in decision.consumed_grant_ids
+    )
+    if consumed_in_batch:
         # Our own consume_all bumped the team's store version by +1; if any
         # other write also bumped it concurrently, skip caching fail-closed.
         if version_after != version_before + 1:
@@ -263,8 +266,12 @@ def _keep_cacheable(
         if version_after != version_before:
             return
         cache_version = version_before
+    # Include grants consumed by an earlier check in this same batch (since
+    # _record_allowed attributes each consumed id once) so a later check on
+    # the same one-time grant is never cached.
+    one_time_ids = reusable_grant_ids | consumed_in_batch
     for decision, item in zip(decisions, prepared):
-        if not _used_one_time_grant(decision, reusable_grant_ids):
+        if not _used_one_time_grant(decision, one_time_ids):
             key = (item.cache_key[0], cache_version, *item.cache_key[2:])
             _keep(key)
 
@@ -296,15 +303,15 @@ def _identity_refusal(first: FolderCheck, exc: Exception) -> tuple[AccessDecisio
 
 
 def _remember_consumed(
-    call_key: tuple[str | None, str] | None,
+    call_token: str | None,
     identity_key: tuple[Any, ...],
     decisions: tuple[AccessDecisionV1, ...],
 ) -> None:
-    if call_key is None:
+    if call_token is None:
         return
     consumed = tuple(dict.fromkeys(gid for decision in decisions for gid in decision.consumed_grant_ids))
     if consumed:
-        remember_tool_call_grants(call_key, identity_key, consumed)
+        remember_tool_call_grants(call_token, identity_key, consumed)
 
 
 def _merge_decisions(
@@ -356,9 +363,9 @@ def decide_folders_use(agent: Any, checks: Sequence[FolderCheck]) -> tuple[Acces
     uncovered_indices = [idx for idx, item in enumerate(prepared) if not _kept_answer(item.cache_key)]
     if not uncovered_indices:
         return tuple(_allowed_from_cache(item) for item in prepared)
-    call_key = _active_call_key(task_id)
+    call_token = _active_call_token(task_id)
     identity_key = _identity_key(team_id=access.team_id, principal=principal, person=person)
-    reusable = tool_call_grants(call_key, identity_key) if call_key is not None else frozenset()
+    reusable = tool_call_grants(call_token, identity_key) if call_token is not None else frozenset()
     uncovered = [prepared[idx] for idx in uncovered_indices]
     decisions = access.service.decide_folders(
         agent=principal,
@@ -378,7 +385,7 @@ def decide_folders_use(agent: Any, checks: Sequence[FolderCheck]) -> tuple[Acces
         version_after=version_after,
         reusable_grant_ids=reusable,
     )
-    _remember_consumed(call_key, identity_key, decisions)
+    _remember_consumed(call_token, identity_key, decisions)
     return _merge_decisions(prepared, uncovered_indices, decisions)
 
 

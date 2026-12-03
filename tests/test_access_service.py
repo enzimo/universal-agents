@@ -1106,7 +1106,8 @@ def test_decide_and_claim_change_atomic_paths(world, monkeypatch):
     assert claimed_ok is not None and claimed_ok.applied_at_utc == clock.now
     assert service.store.get(g_ok.grant_id).uses_remaining == 0
 
-    # 4. Already-claimed approval raises HandDownRefused and leaves a fresh one-time grant intact.
+    # 4. Already-claimed approval records a refused decision (F8), raises HandDownRefused,
+    #    and leaves a fresh one-time grant intact.
     g_extra = service.grant_by_person(
         ALICE,
         spec(
@@ -1119,11 +1120,19 @@ def test_decide_and_claim_change_atomic_paths(world, monkeypatch):
             uses_remaining=1,
         ),
     )
+    events_before = len(service.store.events(TEAM))
     with pytest.raises(HandDownRefused):
         service.decide_and_claim_change(
             agent=BOA, person=ALICE, resolution=apply_res, task_id="task-claim", request_id=req1.request_id
         )
     assert service.store.get(g_extra.grant_id).uses_remaining == 1
+    new_decisions = [
+        event for event in service.store.events(TEAM)[events_before:] if event.kind == "decision"
+    ]
+    assert len(new_decisions) == 1
+    assert new_decisions[0].detail["allowed"] is False
+    assert new_decisions[0].detail["consumed_grant_ids"] == []
+    assert "already applied" in new_decisions[0].detail["reason"].lower()
 
     # 5. C14(1): lasting access (no one-time grant to consume) still claims the approval atomically.
     service.grant_by_person(

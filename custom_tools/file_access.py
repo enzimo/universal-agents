@@ -300,6 +300,109 @@ def remove_tree(raw: str | Path, *, agent: Any = None) -> FileLocation:
     return location
 
 
+def _find_denied_indexed_decision(
+    indexed_checks: Sequence[tuple[int, Any, Path]],
+    decisions: Sequence[Any],
+) -> tuple[int, Any] | None:
+    """Match a refused decision from ``decide_folders_use`` back to its input path index."""
+
+    if len(decisions) == len(indexed_checks):
+        for (index, _check, _real), decision in zip(indexed_checks, decisions):
+            if not decision.allowed:
+                return index, decision
+        return None
+    denied = next((decision for decision in decisions if not decision.allowed), None)
+    if denied is None:
+        return None
+    denied_index = next(
+        (index for index, check, _real in indexed_checks if check.target_id == denied.folder_id),
+        indexed_checks[0][0],
+    )
+    return denied_index, denied
+
+
+def _decide_indexed_read_paths(
+    resolved: Sequence[tuple[int, Path, FileLocation]], scope: WorkspaceScope, *, agent: Any
+) -> list[tuple[int, PathPolicyError]]:
+    """Run one all-or-nothing read decision across all registered paths, mapping denials to their index."""
+
+    roots = FolderRoots(Path(os.path.realpath(scope.workspaces_dir)), configured_data_folders(agent))
+    from custom_agents.folder_access import FolderCheck, decide_folders_use
+
+    indexed_checks = [
+        (index, FolderCheck(target_id=target_id, is_file=not os.path.isdir(real), level=AccessLevel.READ), real)
+        for index, real, _location in resolved
+        if (target_id := roots.folder_id_of(real)) is not None
+    ]
+    if not indexed_checks:
+        return []
+    try:
+        decisions = decide_folders_use(agent, [check for _, check, _ in indexed_checks])
+    except RuntimeError as exc:
+        first_index, _, first_real = indexed_checks[0]
+        return [
+            (
+                first_index,
+                PathPolicyError(
+                    f"The access check for {first_real} could not run: {exc}",
+                    reason_code=ACCESS_DENIED,
+                ),
+            )
+        ]
+    if decisions is None:
+        return []
+    found = _find_denied_indexed_decision(indexed_checks, decisions)
+    if found is None:
+        return []
+    denied_index, denied = found
+    return [
+        (
+            denied_index,
+            PathPolicyError(f"{denied.reason} {denied.next_step}".strip(), reason_code=ACCESS_DENIED),
+        )
+    ]
+
+
+def check_readable_paths(
+    paths: Sequence[str | Path], *, agent: Any = None
+) -> list[tuple[int, PathPolicyError]]:
+    """Verify every path can be read together without burning one-time grants on refusal.
+
+    Resolves all paths against folder policy first; if any fail policy, returns
+    those indexed errors without asking the access service. Otherwise decides
+    every registered folder path in one all-or-nothing ``decide_folders_use``
+    call, then verifies each path with ``safe_open.entry_status``.
+    """
+
+    if not paths:
+        return []
+    resolved_agent = agent if agent is not None else get_agent_ref()
+    scope = current_workspace_scope(resolved_agent)
+    resolved: list[tuple[int, Path, FileLocation]] = []
+    policy_errors: list[tuple[int, PathPolicyError]] = []
+    for index, raw in enumerate(paths):
+        try:
+            real, location = _resolve_location(raw, for_write=False, scope=scope, agent=resolved_agent)
+        except PathPolicyError as exc:
+            policy_errors.append((index, exc))
+            continue
+        resolved.append((index, real, location))
+    if policy_errors:
+        return policy_errors
+    if resolved_agent is not None:
+        access_errors = _decide_indexed_read_paths(resolved, scope, agent=resolved_agent)
+        if access_errors:
+            return access_errors
+    status_errors: list[tuple[int, PathPolicyError]] = []
+    for index, _real, location in resolved:
+        try:
+            with _safely(location):
+                safe_open.entry_status(location.root, location.parts)
+        except PathPolicyError as exc:
+            status_errors.append((index, exc))
+    return status_errors
+
+
 def status(raw: str | Path, *, agent: Any = None) -> tuple[FileLocation, os.stat_result | None]:
     """The checked location and its own status (a link is not followed); None when missing."""
 
@@ -385,6 +488,7 @@ __all__ = [
     "PathPolicyError",
     "SEVERAL_HARD_LINKS",
     "UNSAFE_PATH",
+    "check_readable_paths",
     "copy_to",
     "inspect_regular_file",
     "list_directory",

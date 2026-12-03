@@ -182,6 +182,7 @@ class AccessService:
         now: datetime,
         task_id: str | None,
         person_id: str | None,
+        agent_type: str | None = None,
         depth: int = 0,
         reusable_grant_ids: frozenset[str] = frozenset(),
     ) -> bool:
@@ -190,6 +191,10 @@ class AccessService:
         # Decision D13: a grant for one person's work is valid only while the
         # task works for that person.
         if grant.for_person_id is not None and grant.for_person_id != person_id:
+            return False
+        # A person_lacks_access one-time grant belongs to the requesting agent
+        # type's call, so another agent in the same request cannot spend it.
+        if grant.for_agent_type is not None and grant.for_agent_type != agent_type:
             return False
         if grant.expires_at_utc is not None and now >= grant.expires_at_utc:
             return False
@@ -212,6 +217,7 @@ class AccessService:
             now=now,
             task_id=parent.task_id or task_id,
             person_id=person_id,
+            agent_type=agent_type,
             depth=depth + 1,
             reusable_grant_ids=reusable_grant_ids,
         )
@@ -222,6 +228,7 @@ class AccessService:
         *,
         task_id: str | None,
         person_id: str | None = None,
+        agent_type: str | None = None,
         now: datetime | None = None,
         reusable_grant_ids: frozenset[str] = frozenset(),
     ) -> list[GrantV1]:
@@ -229,7 +236,9 @@ class AccessService:
 
         For an agent, ``person_id`` is the person its task works for (None for
         work for nobody): grants for another person's work are left out
-        (decision D13). A person's own grants never name a person to work for.
+        (decision D13). A person's own grants never name a person to work for;
+        when ``agent_type`` is given, a person's one-time grant bound to a
+        requesting agent type counts only for that agent type.
         Agents' grants come from ``agent_grants``, which also applies where
         an agent's access comes from ("access follows the work").
 
@@ -250,6 +259,7 @@ class AccessService:
                 now=moment,
                 task_id=task_id,
                 person_id=person_id,
+                agent_type=agent_type,
                 reusable_grant_ids=reusable_grant_ids,
             )
         ]
@@ -260,6 +270,7 @@ class AccessService:
         *,
         task_id: str | None,
         person_id: str | None,
+        agent_type: str | None = None,
         reusable_grant_ids: frozenset[str] = frozenset(),
     ) -> list[GrantV1]:
         """Valid grants of an agent (on work for ``person_id``) or of a person."""
@@ -268,7 +279,12 @@ class AccessService:
             return self.agent_grants(
                 principal, task_id=task_id, person_id=person_id, reusable_grant_ids=reusable_grant_ids
             )
-        return self.valid_grants(principal.subjects(), task_id=task_id, reusable_grant_ids=reusable_grant_ids)
+        return self.valid_grants(
+            principal.subjects(),
+            task_id=task_id,
+            agent_type=agent_type,
+            reusable_grant_ids=reusable_grant_ids,
+        )
 
     def agent_grants(
         self,
@@ -328,7 +344,10 @@ class AccessService:
         return [
             grant.model_copy(update={"grant_id": f"{SHARED_GRANT_PREFIX}{grant.grant_id}", "subject": agent_subject})
             for grant in self.valid_grants(
-                person.subjects(), task_id=task_id, reusable_grant_ids=reusable_grant_ids
+                person.subjects(),
+                task_id=task_id,
+                agent_type=agent.agent_type,
+                reusable_grant_ids=reusable_grant_ids,
             )
             if grant.kind is GrantKind.ACCESS
             and grant.target.kind in {TargetKind.FOLDER, TargetKind.FILE}
@@ -407,11 +426,16 @@ class AccessService:
         return result, grants
 
     def _person_side(
-        self, person: PersonPrincipal, resolution: OperationResolutionV1, task_id: str | None
+        self,
+        person: PersonPrincipal,
+        resolution: OperationResolutionV1,
+        task_id: str | None,
+        *,
+        agent_type: str | None = None,
     ) -> tuple[_SideResult, list[GrantV1]]:
         tool = self.catalog.tools.get(resolution.tool_id)
         personal = tool is not None and tool.account is AccountMode.PERSONAL_LOGIN
-        grants = self.valid_grants(person.subjects(), task_id=task_id)
+        grants = self.valid_grants(person.subjects(), task_id=task_id, agent_type=agent_type)
         resource, entities = target_entities(
             self.catalog, self.team_id, resolution, owner=person.person_id if personal else None
         )
@@ -503,7 +527,9 @@ class AccessService:
         person_result: _SideResult | None = None
         person_grants: list[GrantV1] = []
         if person is not None:
-            person_result, person_grants = self._person_side(person, resolution, task_id)
+            person_result, person_grants = self._person_side(
+                person, resolution, task_id, agent_type=agent.agent_type if agent is not None else None
+            )
             if not person_result.allowed:
                 person_blocked = bool(_blocks(person_result.blocking))
                 return _EvaluatedDecision(
@@ -539,14 +565,22 @@ class AccessService:
             next_step="Ask again for access.",
         )
 
+    def _claim_conflict_decision(self, decision: AccessDecisionV1, exc: ChangeClaimConflict) -> AccessDecisionV1:
+        return AccessDecisionV1(
+            allowed=False,
+            tool_id=decision.tool_id,
+            operation=decision.operation,
+            level=decision.level,
+            folder_id=decision.folder_id,
+            reason=f"The approved change was already applied or could not be claimed ({exc}).",
+            next_step="Do not apply this change again.",
+        )
+
     def _apply_commit_write(
         self, to_consume: tuple[str, ...], claim_request_id: str | None
     ) -> AccessRequestV1 | None:
         if claim_request_id is not None:
-            try:
-                return self.store.consume_and_claim_change(to_consume, claim_request_id, at=self.clock())
-            except ChangeClaimConflict as exc:
-                raise HandDownRefused(str(exc)) from exc
+            return self.store.consume_and_claim_change(to_consume, claim_request_id, at=self.clock())
         if to_consume:
             self.store.consume_all(to_consume, at=self.clock())
         return None
@@ -561,8 +595,12 @@ class AccessService:
         task_id: str | None,
     ) -> tuple[AccessDecisionV1, ...]:
         recorded: list[AccessDecisionV1] = []
+        # Attribute each consumed grant id once (to the first decision that
+        # selected it) so decision audit rows agree with grant_consumed events.
+        remaining = set(consumed_set)
         for item in evaluated:
-            consumed_here = tuple(grant_id for grant_id in item.to_consume if grant_id in consumed_set)
+            consumed_here = tuple(grant_id for grant_id in item.to_consume if grant_id in remaining)
+            remaining.difference_update(consumed_here)
             decision = (
                 item.decision.model_copy(update={"consumed_grant_ids": consumed_here})
                 if consumed_here
@@ -585,9 +623,10 @@ class AccessService:
 
         Shared commit tail for every decision entry point: if any evaluated
         check is denied, nothing is written and that denial is recorded. On
-        ``ChangeClaimConflict`` the transaction rolled back and
-        ``HandDownRefused`` is raised; on any other ``AccessStoreConflict`` the
-        transaction rolled back and an already-used refusal is recorded.
+        ``ChangeClaimConflict`` the transaction rolled back, a refused
+        already-applied decision is recorded, and ``HandDownRefused`` is
+        raised; on any other ``AccessStoreConflict`` the transaction rolled
+        back and an already-used refusal is recorded.
         """
 
         denied_item = next((item for item in evaluated if not item.decision.allowed), None)
@@ -600,6 +639,10 @@ class AccessService:
         )
         try:
             claimed = self._apply_commit_write(to_consume, claim_request_id)
+        except ChangeClaimConflict as exc:
+            refusal = self._claim_conflict_decision(evaluated[0].decision, exc)
+            self._finish(refusal, agent, person, task_id)
+            raise HandDownRefused(str(exc)) from exc
         except AccessStoreConflict as exc:
             conflict_item = next((item for item in evaluated if item.to_consume), evaluated[0])
             refusal = self._already_used_decision(conflict_item.decision, exc)
@@ -800,7 +843,7 @@ class AccessService:
         except HandDownRefused:
             return False
         grants = self.agent_grants(agent, task_id=task_id, person_id=person.person_id)
-        return self.holds(person, target, level, task_id=task_id) and self.holds(
+        return self.holds(person, target, level, task_id=task_id, agent_type=agent.agent_type) and self.holds(
             agent, target, level, task_id=task_id, person_id=person.person_id, grants=[*grants, child]
         )
 
@@ -970,7 +1013,10 @@ class AccessService:
         person_grants: list[GrantV1] = []
         if person is not None:
             person_grants = self.valid_grants(
-                person.subjects(), task_id=task_id, reusable_grant_ids=reusable_grant_ids
+                person.subjects(),
+                task_id=task_id,
+                agent_type=agent.agent_type if agent is not None else None,
+                reusable_grant_ids=reusable_grant_ids,
             )
             person_result = self._evaluate(
                 principal=person.uid(),
@@ -1075,13 +1121,15 @@ class AccessService:
         *,
         task_id: str | None,
         person_id: str | None = None,
+        agent_type: str | None = None,
         grants: list[GrantV1] | None = None,
     ) -> bool:
         """Whether the agent or person may already use the whole target at the level.
 
         For an agent, ``person_id`` is the person its task works for (decision
-        D13). Pass ``grants`` (from ``valid_grants``) when checking many
-        targets at once.
+        D13). For a person, ``agent_type`` identifies which agent acts for them
+        so agent-bound one-time person grants count only for that agent. Pass
+        ``grants`` (from ``valid_grants``) when checking many targets at once.
         """
 
         owner_hint = principal.person_id if isinstance(principal, PersonPrincipal) else person_id
@@ -1093,7 +1141,13 @@ class AccessService:
         return self._evaluate(
             principal=principal.uid(),
             principal_entities=principal_entities,
-            grants=grants if grants is not None else self._principal_grants(principal, task_id=task_id, person_id=person_id),
+            grants=(
+                grants
+                if grants is not None
+                else self._principal_grants(
+                    principal, task_id=task_id, person_id=person_id, agent_type=agent_type
+                )
+            ),
             action=f"use.{level.value}",
             resource=resource,
             resource_entities=entities,
@@ -1222,7 +1276,12 @@ class AccessService:
         ]
         if person is not None:
             sides.append(
-                (person.uid(), person_entities(person), self.valid_grants(person.subjects(), task_id=task_id), None)
+                (
+                    person.uid(),
+                    person_entities(person),
+                    self.valid_grants(person.subjects(), task_id=task_id, agent_type=agent.agent_type),
+                    None,
+                )
             )
         for principal, principal_entities, side_grants, context_person in sides:
             grants = [grant for grant in side_grants if grant.uses_remaining is None]

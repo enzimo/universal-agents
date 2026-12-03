@@ -328,8 +328,10 @@ class AccessRequests:
         expires_at: datetime | None = None,
         delegation_depth: int = 0,
         for_person_id: str | None = None,
+        for_agent_type: str | None = None,
     ) -> GrantV1:
         task_bound = lifetime in {GrantLifetime.TASK, GrantLifetime.ONE_TIME}
+        bound_agent = str(for_agent_type or "").strip() or None
         return GrantV1(
             grant_id="new",
             team_id=self.service.team_id,
@@ -345,6 +347,11 @@ class AccessRequests:
             reason=reason,
             created_at_utc=self.service.clock(),
             for_person_id=for_person_id if subject.kind is not SubjectKind.USER else None,
+            for_agent_type=(
+                bound_agent
+                if subject.kind is SubjectKind.USER and lifetime is GrantLifetime.ONE_TIME
+                else None
+            ),
         )
 
     def approval_specs(
@@ -380,7 +387,13 @@ class AccessRequests:
         lasting = lifetime not in TASK_BOUND_LIFETIMES
         is_lead = request.requester_agent_type == self.lead_agent_type
 
-        def grant(subject: SubjectRefV1, when: GrantLifetime, *, depth: int = 0) -> GrantV1:
+        def grant(
+            subject: SubjectRefV1,
+            when: GrantLifetime,
+            *,
+            depth: int = 0,
+            for_agent_type: str | None = None,
+        ) -> GrantV1:
             return self._spec(
                 subject=subject,
                 target=request.target,
@@ -392,6 +405,7 @@ class AccessRequests:
                 reason=reason,
                 expires_at=expires_at,
                 for_person_id=request.person_id,
+                for_agent_type=for_agent_type,
                 delegation_depth=depth,
             )
 
@@ -407,7 +421,13 @@ class AccessRequests:
             if request.work_id:
                 specs.append(grant(request.subject, GrantLifetime.TASK))
         if request.person_lacks_access and request.person_id:
-            specs.append(grant(SubjectRefV1(kind=SubjectKind.USER, id=request.person_id), lifetime))
+            specs.append(
+                grant(
+                    SubjectRefV1(kind=SubjectKind.USER, id=request.person_id),
+                    lifetime,
+                    for_agent_type=request.requester_agent_type if lifetime is GrantLifetime.ONE_TIME else None,
+                )
+            )
         return specs
 
     def access_beside(self, request: AccessRequestV1) -> tuple[SubjectRefV1 | None, list[GrantV1], list[GrantV1]]:
@@ -500,7 +520,9 @@ class AccessRequests:
         agent_holds = self.service.holds(requester, target, level, task_id=work_id, person_id=person_id) and (
             not hand_on or self.service.may_give(requester, target, level, task_id=work_id, person_id=person_id)
         )
-        person_lacks = person is not None and not self.service.holds(person, target, level, task_id=work_id)
+        person_lacks = person is not None and not self.service.holds(
+            person, target, level, task_id=work_id, agent_type=requester.agent_type
+        )
         if agent_holds and not person_lacks:
             return RequestOutcome(
                 f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True
@@ -693,7 +715,9 @@ class AccessRequests:
         agent_holds = self.service.holds(
             requester, target, level, task_id=requester.work_id, person_id=person.person_id if person else None
         )
-        person_holds = person is None or self.service.holds(person, target, level, task_id=requester.work_id)
+        person_holds = person is None or self.service.holds(
+            person, target, level, task_id=requester.work_id, agent_type=requester.agent_type
+        )
         if agent_holds and person_holds:
             return RequestOutcome(f"You may make this change: {proposal.title}.", already_held=True)
         request = AccessRequestV1(
@@ -780,7 +804,9 @@ class AccessRequests:
         if request.kind is AccessRequestKind.ACCESS and request.person_id and not request.person_lacks_access:
             if request.person_id != person.person_id:
                 return False
-            return self.service.holds(person, request.target, request.level, task_id=request.task_id)
+            return self.service.holds(
+                person, request.target, request.level, task_id=request.task_id, agent_type=request.requester_agent_type
+            )
         return self.service.may_give(person, request.target, request.level, task_id=request.task_id)
 
     def may_change_directly(self, person: PersonPrincipal, kind: str) -> bool:

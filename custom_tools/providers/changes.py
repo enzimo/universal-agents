@@ -175,7 +175,7 @@ def _access_denied_result(decision: AccessDecisionV1, *, note: str | None = None
     return refusal
 
 
-def _consume_held_change_access(agent: Any, proposal: ChangeProposalV1) -> dict[str, Any] | None:
+def _consume_held_change_access(agent: Any, proposal: ChangeProposalV1) -> AccessDecisionV1 | None:
     """Atomically consume one-time ``fn:changes`` and change-target grants right before a ``held_access`` apply.
 
     ``AccessDecisionHook`` checks ``apply_change`` with ``consume=False``
@@ -184,6 +184,7 @@ def _consume_held_change_access(agent: Any, proposal: ChangeProposalV1) -> dict[
     Inbox or refused during ``adapter.describe`` burn nothing. Right before
     ``adapter.apply`` on the ``held_access`` path, ``decide_held_change``
     re-evaluates and consumes both together in one all-or-nothing write.
+    Returns the refusing ``AccessDecisionV1`` when denied, or None when allowed.
     """
 
     from custom_agents.access_runtime import decide_held_change
@@ -191,7 +192,52 @@ def _consume_held_change_access(agent: Any, proposal: ChangeProposalV1) -> dict[
     decision = decide_held_change(agent, change_id=proposal.change_id, change_kind=proposal.kind)
     if decision is None or decision.allowed:
         return None
-    return _access_denied_result(decision)
+    return decision
+
+
+def _changes_still_allowed(agent: Any, change_id: str) -> bool:
+    """Read-only check whether ``apply_change`` (``fn:changes``) itself is still allowed."""
+
+    from custom_agents.access_runtime import decide_call
+
+    decision = decide_call(agent, "apply_change", {"change_id": change_id})
+    return decision is None or decision.allowed
+
+
+def _apply_or_fallback_held_change(
+    agent: Any,
+    adapter: ChangeAdapter,
+    requests: AccessRequests,
+    *,
+    principal: Any,
+    person: Any,
+    proposal: ChangeProposalV1,
+    reason: str,
+    task_id: str | None,
+    conversation_id: str | None,
+    tool_use_id: str | None,
+) -> dict[str, Any] | _Applied | AccessRequestV1:
+    """Apply a held-access change after atomic consumption, or open an Inbox request if the target grant ran out."""
+
+    denied = _consume_held_change_access(agent, proposal)
+    if denied is None:
+        approval = ChangeApproval(
+            ChangeApprovalMode.HELD_ACCESS, principal.agent_type, datetime.now(timezone.utc)
+        )
+        return _Applied(agent, adapter, approval, adapter.apply(agent, proposal.change_id, approval))
+    if not denied.blocking_policy_ids and _changes_still_allowed(agent, proposal.change_id):
+        fallback = requests.submit_change(
+            requester=principal,
+            person=person,
+            proposal=proposal,
+            reason=reason,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            tool_use_id=tool_use_id,
+        )
+        if not fallback.already_held and fallback.request is not None:
+            return fallback.request
+    return _access_denied_result(denied)
 
 
 def _consume_changes_and_claim(
@@ -354,24 +400,35 @@ def _decide_and_apply(
         created_request = False
         if request is None:
             _task, meta = active_task_context(agent)
+            submit_reason = str(reason or "").strip() or proposal.title
+            conversation_id = getattr(meta, "conversation_id", None)
             outcome = requests.submit_change(
                 requester=principal,
                 person=person,
                 proposal=proposal,
-                reason=str(reason or "").strip() or proposal.title,
+                reason=submit_reason,
                 task_id=task_id,
-                conversation_id=getattr(meta, "conversation_id", None),
+                conversation_id=conversation_id,
                 tool_use_id=tool_use_id,
             )
             if outcome.already_held or outcome.request is None:
-                denied = _consume_held_change_access(agent, proposal)
-                if denied is not None:
-                    return denied
-                approval = ChangeApproval(
-                    ChangeApprovalMode.HELD_ACCESS, principal.agent_type, datetime.now(timezone.utc)
+                resolved = _apply_or_fallback_held_change(
+                    agent,
+                    adapter,
+                    requests,
+                    principal=principal,
+                    person=person,
+                    proposal=proposal,
+                    reason=submit_reason,
+                    task_id=task_id,
+                    conversation_id=conversation_id,
+                    tool_use_id=tool_use_id,
                 )
-                return _Applied(agent, adapter, approval, adapter.apply(agent, change_id, approval))
-            request = outcome.request
+                if not isinstance(resolved, AccessRequestV1):
+                    return resolved
+                request = resolved
+            else:
+                request = outcome.request
             created_request = True
         if request.status is AccessRequestStatus.WAITING:
             try:

@@ -267,11 +267,12 @@ words. On an access request:
   removes it. Approving replaces it."
 - **One use, in this task** (`one_time`) lets the agent use the access once
   during this request. When the person the task works for did not already hold
-  that access, the approval gives that person one use for the same request too.
-  The first allowed call uses up every one-time grant it relied on across both
-  sides in one step; a refused call, a read-only check, or a staged change
-  waiting in the Inbox uses nothing, and a side that already holds lasting or
-  standard access for the call keeps any one-time grant untouched. For a
+  that access, the approval gives that person one use for that agent in the
+  same request too. The first allowed call uses up one one-time grant on each
+  side that needs one, in one step; a refused call, a read-only check, or a
+  staged change waiting in the Inbox uses nothing, and a side that already
+  holds lasting or standard access for the call keeps any one-time grant
+  untouched. For a
   folder, one use is one tool call: that call may check or open several files
   in the folder (for example, reading and then writing with a write grant), and
   the next tool call is refused. One-time access to a single shared file covers

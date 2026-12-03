@@ -214,7 +214,9 @@ def test_decide_folders_is_atomic_deduplicates_and_prefers_deepest_folder(world)
         task_id="task-1",
     )
     assert len(allowed_pair) == 2 and all(d.allowed for d in allowed_pair)
-    assert all(d.consumed_grant_ids == (bob_grant.grant_id,) for d in allowed_pair)
+    # F7: each consumed grant id is attributed once (to the first decision that selected it).
+    assert allowed_pair[0].consumed_grant_ids == (bob_grant.grant_id,)
+    assert allowed_pair[1].consumed_grant_ids == ()
     assert service.store.get(bob_grant.grant_id).uses_remaining == 0
     assert not decide(service, BOA, BOB, "data/reports/b.md", WRITE).allowed
 

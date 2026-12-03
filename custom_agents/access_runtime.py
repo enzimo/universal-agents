@@ -867,6 +867,11 @@ class AccessDecisionHook:
         registry.add_callback(AfterToolCallEvent, self.after_tool_call, order=-ACCESS_HOOK_ORDER)
 
     async def before_tool_call(self, event: BeforeToolCallEvent) -> None:
+        from custom_tools.runtime_context import begin_tool_call, bound_task_id, drop_active_tool_call
+
+        # Always drop any stale per-call scope from an earlier call that unwound
+        # without AfterToolCallEvent before evaluating, skipping, or cancelling.
+        drop_active_tool_call()
         if event.cancel_tool or _is_turn_output(event):
             return
         if event.selected_tool is None:
@@ -905,19 +910,13 @@ class AccessDecisionHook:
         if decision is not None and not decision.allowed:
             event.cancel_tool = refusal_text(decision)
             return
-        tool_use_id = str(event.tool_use.get("toolUseId") or "").strip()
-        if tool_use_id:
-            from custom_tools.runtime_context import begin_tool_call, bound_task_id
-
-            begin_tool_call(bound_task_id(), tool_use_id)
+        begin_tool_call(bound_task_id())
 
     def after_tool_call(self, event: AfterToolCallEvent) -> None:
-        tool_use_id = str(event.tool_use.get("toolUseId") or "").strip()
-        if not tool_use_id:
-            return
-        from custom_tools.runtime_context import bound_task_id, end_tool_call
+        del event
+        from custom_tools.runtime_context import end_tool_call
 
-        end_tool_call(bound_task_id(), tool_use_id)
+        end_tool_call()
 
 
 __all__ = [

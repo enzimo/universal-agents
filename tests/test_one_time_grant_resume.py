@@ -50,7 +50,9 @@ from custom_messages.contracts.access_v2 import (
     AccessRequestKind,
     AccessRequestStatus,
     AccessRequestV1,
+    ChangeApprovalMode,
     ClassificationSource,
+    GrantKind,
     GrantLifetime,
     GrantV1,
     OperationResolutionV1,
@@ -645,16 +647,24 @@ def test_apply_change_refuses_when_one_time_grant_spent_between_hook_and_apply(
     assert uses_taken(storage, grant) == 1
 
 
-@pytest.mark.parametrize("spent_first", ["fn:changes", "fn:team_skills"])
-def test_apply_change_held_access_refuses_when_one_time_grant_spent_between_hook_and_apply(
+@pytest.mark.parametrize("spent_first", ["fn:changes", "fn:team_skills", "fn:model_choice"])
+def test_apply_change_held_access_race_refuses_on_changes_and_falls_back_to_inbox_on_target(
     storage, monkeypatch: pytest.MonkeyPatch, spent_first: str
 ) -> None:
-    """F13 / A3: in the real held_access branch, a race spending either grant leaves the other intact."""
+    """F13 / A3 / F5: a race spending fn:changes refuses without burning the target; spending the target falls back to Inbox."""
 
     ua_agent = worker(storage)
     changes_grant = give_one_use(storage, ua_agent, "apply_change")
-    skill_grant = give_one_use(storage, ua_agent, "apply_change", tool_id="fn:team_skills", level=AccessLevel.FULL)
-    adapter = _RecordingChangeAdapter("chg-held-race-1", kind="team_skill_install")
+    if spent_first == "fn:model_choice":
+        target_tool = "fn:model_choice"
+        change_kind = "model_choice"
+        target_level = AccessLevel.WRITE
+    else:
+        target_tool = "fn:team_skills"
+        change_kind = "team_skill_install"
+        target_level = AccessLevel.FULL
+    target_grant = give_one_use(storage, ua_agent, "apply_change", tool_id=target_tool, level=target_level)
+    adapter = _RecordingChangeAdapter("chg-held-race-1", kind=change_kind)
     monkeypatch.setattr(change_approvals, "change_adapter", lambda cid: adapter)
 
     if spent_first == "fn:changes":
@@ -666,12 +676,12 @@ def test_apply_change_held_access_refuses_when_one_time_grant_spent_between_hook
 
         monkeypatch.setattr(adapter, "describe", racing_describe)
     else:
-        skill_res = load_catalog(None).resolve_change("team_skill_install")
-        assert skill_res is not None
+        target_res = load_catalog(None).resolve_change(change_kind)
+        assert target_res is not None
         real_consume = changes_provider._consume_held_change_access
 
-        def racing_consume(agent: Any, proposal: ChangeProposalV1) -> dict[str, Any] | None:
-            _spend_operation_from_second_service(storage, ua_agent, skill_res)
+        def racing_consume(agent: Any, proposal: ChangeProposalV1) -> Any:
+            _spend_operation_from_second_service(storage, ua_agent, target_res)
             return real_consume(agent, proposal)
 
         monkeypatch.setattr(changes_provider, "_consume_held_change_access", racing_consume)
@@ -684,6 +694,90 @@ def test_apply_change_held_access_refuses_when_one_time_grant_spent_between_hook
     try:
         with task_work("task-1"):
             asyncio.run(agent.invoke_async("Apply chg-held-race-1."))
+            wait_req = pending_durable_wait()
+    finally:
+        set_agent_ref(None)
+
+    [[result]] = [list(step.values()) for step in step_results(agent)]
+    body = json.loads(result["content"][0]["text"])
+    assert adapter.applied == []
+    if spent_first == "fn:changes":
+        assert result["status"] == "error", result
+        assert body["status"] == "access_denied", body
+        assert wait_req is None
+        assert uses_taken(storage, changes_grant) == 1
+        assert AccessRepository(storage).get(target_grant.grant_id).uses_remaining == 1
+        assert uses_taken(storage, target_grant) == 0
+    else:
+        # F5: target one-time grant lost the race while fn:changes is still held -> open Inbox request.
+        assert result["status"] == "success", result
+        assert body["status"] == "waiting", body
+        assert wait_req is not None and wait_req.wait_id == body["request_id"]
+        assert uses_taken(storage, target_grant) == 1
+        assert AccessRepository(storage).get(changes_grant.grant_id).uses_remaining == 1
+        assert uses_taken(storage, changes_grant) == 0
+
+        # Approving the fallback Inbox request applies the change once and consumes fn:changes.
+        access_runtime.runtime_requests(ua_agent).decide(
+            wait_req.wait_id, OWNER, AccessReviewChoice.APPROVE, note="Approved after race."
+        )
+        agent2 = strands_agent(
+            ua_agent,
+            [[("apply_change", "call-2", {"change_id": "chg-held-race-1", "reason": "Apply approved"})]],
+        )
+        set_agent_ref(ua_agent)
+        try:
+            with task_work("task-1"):
+                asyncio.run(agent2.invoke_async("Continue."))
+        finally:
+            set_agent_ref(None)
+        assert len(adapter.applied) == 1
+        assert adapter.applied[0].mode is ChangeApprovalMode.PERSON_APPROVAL
+        assert AccessRepository(storage).get(changes_grant.grant_id).uses_remaining == 0
+
+
+def test_apply_change_held_access_refuses_without_inbox_fallback_when_target_is_blocked(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5: a block added on the change target between holds() and apply must refuse, never open an Inbox review."""
+
+    ua_agent = worker(storage)
+    changes_grant = give_one_use(storage, ua_agent, "apply_change")
+    give_one_use(storage, ua_agent, "apply_change", tool_id="fn:team_skills", level=AccessLevel.FULL)
+    adapter = _RecordingChangeAdapter("chg-held-block-1", kind="team_skill_install")
+    monkeypatch.setattr(change_approvals, "change_adapter", lambda cid: adapter)
+
+    real_consume = changes_provider._consume_held_change_access
+
+    def block_before_consume(agent: Any, proposal: ChangeProposalV1) -> Any:
+        svc = access_runtime.runtime_access(agent).service
+        assert svc is not None
+        svc.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                kind=GrantKind.BLOCK,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{ua_agent.named_agent_type}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:team_skills"),
+                level=AccessLevel.FULL,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=svc.clock(),
+            ),
+        )
+        return real_consume(agent, proposal)
+
+    monkeypatch.setattr(changes_provider, "_consume_held_change_access", block_before_consume)
+
+    agent = strands_agent(
+        ua_agent,
+        [[("apply_change", "call-1", {"change_id": "chg-held-block-1", "reason": "Blocked apply"})]],
+    )
+    set_agent_ref(ua_agent)
+    try:
+        with task_work("task-1"):
+            asyncio.run(agent.invoke_async("Apply chg-held-block-1."))
+            wait_req = pending_durable_wait()
     finally:
         set_agent_ref(None)
 
@@ -691,15 +785,9 @@ def test_apply_change_held_access_refuses_when_one_time_grant_spent_between_hook
     assert result["status"] == "error", result
     body = json.loads(result["content"][0]["text"])
     assert body["status"] == "access_denied", body
+    assert wait_req is None
     assert adapter.applied == []
-    if spent_first == "fn:changes":
-        assert uses_taken(storage, changes_grant) == 1
-        assert AccessRepository(storage).get(skill_grant.grant_id).uses_remaining == 1
-        assert uses_taken(storage, skill_grant) == 0
-    else:
-        assert uses_taken(storage, skill_grant) == 1
-        assert AccessRepository(storage).get(changes_grant.grant_id).uses_remaining == 1
-        assert uses_taken(storage, changes_grant) == 0
+    assert AccessRepository(storage).get(changes_grant.grant_id).uses_remaining == 1
 
 
 def test_apply_approved_rolls_back_grant_and_approval_on_mid_transaction_failure_and_retries_once(

@@ -204,6 +204,8 @@ def inspect_user_attachment(
     """
     requested_chars = _safe_int(max_chars, default=DEFAULT_MAX_CHARS, minimum=1, maximum=HARD_MAX_CHARS)
     requested_lines = _safe_int(max_lines, default=DEFAULT_MAX_LINES, minimum=1, maximum=HARD_MAX_LINES)
+    if not attachment_id and path and copy_to_workspace:
+        return tool_result("error", {"error": "copy_to_workspace needs an attachment_id."})
     source = _source(attachment_id, path)
     if isinstance(source, dict):
         return source
